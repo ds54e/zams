@@ -30,13 +30,27 @@ fn terminal_name(name: &str) -> String {
 
 // Keep arbitrary XWF2 column names such as sweep axes in their original case.
 pub(super) fn canonical_label(label: String) -> String {
-    if let Ok(signal) =
-        crate::measure::Signal::parse(&label, "tran", &terminal_name, &terminal_name)
-    {
-        return signal.label();
-    }
-    label
+    probe_label(&label).unwrap_or(label)
 }
+
+pub(super) fn probe_label(label: &str) -> Option<String> {
+    crate::measure::Signal::parse(label, "tran", &terminal_name, &terminal_name)
+        .ok()
+        .map(|signal| signal.label())
+}
+
+fn open_probes(file: File, wanted: &[String]) -> io::Result<Recording> {
+    Recording::open_filtered_by(
+        file,
+        |label| {
+            wanted
+                .iter()
+                .any(|p| p == label || super::hierarchy_match(p, label))
+        },
+        canonical_label,
+    )
+}
+
 impl Probe {
     fn new(label: String) -> Self {
         let terminals = label
@@ -46,14 +60,19 @@ impl Probe {
             .map(|(a, b)| [format!("v({})", a.trim()), format!("v({})", b.trim())]);
         Self { label, terminals }
     }
-    fn resolve(&self, r: &Recording) -> Result<Input> {
-        if let Some([a, b]) = &self.terminals {
-            if let Ok(index) = column(r, &self.label) {
-                return Ok(Input(Some(index), None));
-            }
-            return Ok(Input(terminal(r, a)?, terminal(r, b)?));
+    fn resolve(&mut self, r: &Recording) -> Result<Input> {
+        let index = if let Some([a, b]) = &self.terminals {
+            let Some(i) = super::find_column(r, &self.label)? else {
+                return Ok(Input(terminal(r, a)?, terminal(r, b)?));
+            };
+            Some(i)
+        } else {
+            terminal(r, &self.label)?
+        };
+        if let Some(i) = index {
+            self.label.clone_from(&r.labels()[i]);
         }
-        Ok(Input(terminal(r, &self.label)?, None))
+        Ok(Input(index, None))
     }
 }
 
@@ -189,7 +208,7 @@ pub(super) fn run(
     } else {
         None
     };
-    let probes = if let Some(m) = &measure {
+    let mut probes = if let Some(m) = &measure {
         m.signals().map(|s| s.map(|s| Probe::new(s.label())))
     } else {
         let label = canonical_label(get("--probe")?.trim().to_owned());
@@ -202,7 +221,7 @@ pub(super) fn run(
             wanted.extend_from_slice(pair);
         }
     }
-    let mut r = Recording::open_projected_by(file, &wanted, canonical_label)?;
+    let mut r = open_probes(file, &wanted)?;
     let run = selected_run(r.run_count(), run)?;
     let rows = window.rows(&mut r, run)?;
     if rows.is_empty() {
@@ -210,7 +229,7 @@ pub(super) fn run(
     }
     let mut inputs = [Input::default(); 3];
     inputs[0] = Input(Some(r.time_column()?), None);
-    for (slot, probe) in inputs[1..].iter_mut().zip(&probes) {
+    for (slot, probe) in inputs[1..].iter_mut().zip(&mut probes) {
         if let Some(p) = probe {
             *slot = p.resolve(&r)?;
         }

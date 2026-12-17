@@ -9,6 +9,10 @@ mod json;
 #[path = "../../zams-solve/tests/support/tier2.rs"]
 mod tier2;
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
 use std::{
     fmt::Write as _,
     fs,
@@ -16,6 +20,8 @@ use std::{
     process::{Command, Output},
     sync::OnceLock,
 };
+
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -27,7 +33,11 @@ fn root() -> &'static Path {
 const IHP: &str = "pdk_models/ihp-sg13g2-models/models";
 const SKY: &str = "pdk_models/sky130-models";
 const SKY130_LNA_INPUTS: &[&str] = &[
-    "local/bin/ngspice",
+    if cfg!(windows) {
+        "local/bin/ngspice.exe"
+    } else {
+        "local/bin/ngspice"
+    },
     "pdk_manifest.json",
     "pdk_models/sky130-models/models/parameters/lod.spice",
 ];
@@ -39,7 +49,7 @@ fn library(name: &str) -> PathBuf {
 }
 
 fn verify_manifest(bundle: &Path) -> Output {
-    Command::new("python3")
+    Command::new(crate::PYTHON)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/pdk/verify_manifest.py"
@@ -84,13 +94,14 @@ impl Bench {
     }
 
     fn ngspice(&self) -> Command {
-        let bundled = root().join("local/bin/ngspice");
+        let bundled = zams_cli::env_compat::bundled_ngspice(root());
         let mut command = if bundled.try_exists().unwrap() {
             Command::new(bundled)
         } else {
             Command::new("ngspice")
         };
-        command.current_dir(&self.0).env("TMPDIR", &self.0);
+        command.current_dir(&self.0);
+        zams_cli::env_compat::set_child_temp_dir(&mut command, &self.0);
         command
     }
 
@@ -109,7 +120,7 @@ impl Bench {
             };
             let supported = version.split_whitespace().any(|s| s == "ngspice-47");
             assert!(
-                supported || !root().join("local/bin/ngspice").exists(),
+                supported || !zams_cli::env_compat::bundled_ngspice(root()).exists(),
                 "{version}"
             );
             supported
@@ -125,7 +136,7 @@ impl Bench {
         ECL_INSTALLED.get_or_init(|| success(verify_manifest(root())).trim() == "installed");
         // ngspice pre_osdi treats quotes as part of the filename. Use a relative
         // path in the decks so installations with spaces work in both engines.
-        std::os::unix::fs::symlink(root(), bench.0.join("bundle")).unwrap();
+        symlink_dir(root(), bench.0.join("bundle")).unwrap();
         Some(bench)
     }
 
@@ -147,7 +158,7 @@ impl Bench {
                         let dir = self.0.join(format!("case-{i}"));
                         fs::create_dir(&dir).unwrap();
                         let bench = Bench(dir);
-                        std::os::unix::fs::symlink(root(), bench.0.join("bundle")).unwrap();
+                        symlink_dir(root(), bench.0.join("bundle")).unwrap();
                         run(&bench, i)
                     }));
                 }
@@ -166,7 +177,7 @@ impl Bench {
         let dest = self.0.join("bsim4_ecl.osdi");
         let bytes = ECL.get_or_init(|| {
             success(
-                Command::new("python3")
+                Command::new(crate::PYTHON)
                     .arg(concat!(
                         env!("CARGO_MANIFEST_DIR"),
                         "/../zams-osdi/pdk/prepare_bsim4_ecl.py"
@@ -535,7 +546,7 @@ fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle()
         );
     };
     let manifest = b.0.join("pdk_manifest.json");
-    failure(run(), &manifest, "No such file");
+    failure(run(), &manifest, "missing PDK manifest");
     let entries: Vec<_> = gate1::LIBRARIES
         .iter()
         .map(|file| format!(r#"{{"file":"{file}","sha256":"{}"}}"#, "0".repeat(64)))
@@ -550,7 +561,7 @@ fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle()
     fs::write(&bad, "corrupt").unwrap();
     failure(run(), &bad, "SHA-256 mismatch");
 
-    let ecl = b.0.join("osdi/bsim4_ecl.osdi");
+    let ecl = b.0.join("osdi").join("bsim4_ecl.osdi");
     fs::write(&ecl, "corrupt").unwrap();
     let mut entries = entries;
     entries.sort_by_key(|e| !e.contains("bsim4_ecl"));
@@ -566,10 +577,16 @@ fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle()
 fn ngspice_uses_the_bench_scratch_directory_for_temporary_files() {
     let b = Bench::scratch();
     let cmd = b.ngspice();
-    let (_, path) = cmd.get_envs().find(|(k, _)| *k == "TMPDIR").unwrap();
-    let path = Path::new(path.unwrap());
-    assert_eq!(path, b.0);
-    fs::File::create(path.join("writable")).unwrap();
+    let keys: &[&str] = if cfg!(windows) {
+        &["TMPDIR", "TMP", "TEMP"]
+    } else {
+        &["TMPDIR"]
+    };
+    for &key in keys {
+        let (_, path) = cmd.get_envs().find(|(k, _)| *k == key).unwrap();
+        assert_eq!(Path::new(path.unwrap()), b.0);
+    }
+    fs::File::create(b.0.join("writable")).unwrap();
 }
 
 mod margin {
@@ -748,7 +765,7 @@ mod gate1 {
     fn gm_id_bsim4_schema() {
         let Some(b) = Bench::models() else { return };
         success(
-            Command::new("python3")
+            Command::new(crate::PYTHON)
                 .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/schema_v1"))
                 .args([
                     "-I",
@@ -1071,12 +1088,13 @@ Vsense in supply 0\nRload supply out 2k"
 
     fn verify_ihp_file(file: &str, hash: &str) {
         let digest = success(
-            Command::new("sha256sum")
+            Command::new(crate::PYTHON)
+                .args(["-I", "-c", "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())"])
                 .arg(root().join(IHP).join(file))
                 .output()
                 .unwrap(),
         );
-        assert_eq!(digest.split_whitespace().next(), Some(hash), "{file}");
+        assert_eq!(digest.trim(), hash, "{file}");
     }
 
     #[test]
@@ -1468,7 +1486,9 @@ Cload out 0 20f",
         assert!(
             error.contains("sky130.lib.spice:")
                 && error.contains("cannot open include")
-                && error.contains("cells/nfet_01v8/sky130_fd_pr__nfet_01v8__tt.corner.spice"),
+                && error
+                    .replace('\\', "/")
+                    .contains("cells/nfet_01v8/sky130_fd_pr__nfet_01v8__tt.corner.spice"),
             "{error}"
         );
     }
@@ -1932,7 +1952,7 @@ Ediff out 0 a b 1
         let Some(bench) = Bench::installed() else {
             return;
         };
-        let out = Command::new("python3")
+        let out = Command::new(crate::PYTHON)
             .current_dir(&bench.0)
             .args(["-B", "-E", "-s"])
             .arg(concat!(
@@ -1952,7 +1972,7 @@ Ediff out 0 a b 1
         let Some(bench) = Bench::installed() else {
             return;
         };
-        let out = Command::new("python3")
+        let out = Command::new(crate::PYTHON)
             .current_dir(&bench.0)
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -2416,7 +2436,7 @@ fn qpac_qpxf_sg13g2_mixer_and_lna_vs_ngspice47() {
     eprint!(
         "{}",
         success(
-            Command::new("python3")
+            Command::new(crate::PYTHON)
                 .current_dir(&b.0)
                 .arg(script)
                 .arg(env!("CARGO_BIN_EXE_zams"))
@@ -2537,11 +2557,12 @@ fn missing_explicit_vacask_fails_the_benchmark() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn offline_pdk_install_and_doctor() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk");
     success(
-        Command::new("python3")
+        Command::new(crate::PYTHON)
             .current_dir(tests)
             .args(["-I", "-B", "install.py", env!("CARGO_BIN_EXE_zams")])
             .arg(root())

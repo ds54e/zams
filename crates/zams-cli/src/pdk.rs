@@ -1,4 +1,5 @@
 //! Offline PDK installation. A kit receipt is the last file replaced on update.
+use crate::compile::tool_path;
 use crate::{compile, env_compat, osdi_dir, quoted, Result, Scratch, SpiceDeck};
 use std::{
     collections::BTreeSet,
@@ -17,13 +18,21 @@ in descriptor order. Repeat --osdi to inspect multiple libraries.
 Install from a trusted offline bundle (default ZAMS_OSDI_DIR). Python 3 stages
 prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
 with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
-The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME or ~/.cache.
+The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache.
 Use .lib sg13g2 mos_tt or .lib sky130 tt when the bundle includes model cards.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
 const KITS: [&str; 3] = ["sg13g2", "sky130", "bsim4-ecl"];
 const STAGE: &str = include_str!("../pdk/stage.py");
 const SKY_INDEX: &str = "models/sky130.lib.spice";
+
+fn python_bin() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
 
 fn card_index(kit: &str) -> &'static str {
     if kit == "sg13g2" {
@@ -89,10 +98,12 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
 fn checked_digest(path: &Path) -> Result<String> {
     let recorded = fs::read_to_string(path.with_added_extension("sha256"))
         .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
-    if compile::osdi_sha256(path)? != recorded {
+    let digest = compile::osdi_sha256(path)?;
+    // A sidecar may end in LF or CRLF. Only the digest belongs in the cache path.
+    if !recorded.lines().eq([digest.as_str()]) {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
     }
-    Ok(recorded)
+    Ok(digest)
 }
 
 fn verify(path: &Path, digest: &str) -> Result<()> {
@@ -201,6 +212,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     let base = base.canonicalize()?;
     // A temporary directory can itself be hosted under an outer checkout.
     let temp = std::env::temp_dir();
+    let temp = temp.canonicalize().unwrap_or(temp);
     if base
         .ancestors()
         .take_while(|p| *p != temp)
@@ -234,7 +246,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         );
     }
     let name = model(kit).0;
-    let mut command = Command::new("python3");
+    let mut command = Command::new(python_bin());
     // A standalone SKY130 model tree can use the installed Berkeley engine.
     if kit == "sky130"
         && (root.join(SKY_INDEX).is_file()
@@ -257,11 +269,11 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     }
     let output = command
         .args(["-I", "-c", STAGE])
-        .args([&root, &base, stage])
+        .args([&root, &base, stage].map(|p| tool_path(p).into_owned()))
         .args([kit, name])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../zams-osdi/pdk"))
         .output()
-        .map_err(|e| format!("running python3: {e}"))?;
+        .map_err(|e| format!("running {}: {e}", python_bin()))?;
     if !output.status.success() {
         return Err(format!(
             "install {kit}: {}",
@@ -314,8 +326,18 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         publish(stage, &base.join(format!("build-{key}")), &digest)?;
     }
     publish(stage, &base.join(kit), &format!("{digest} {cards}\n"))?;
-    println!("{}", installed_path.display());
+    println!("{}", tool_path(&installed_path).display());
     Ok(())
+}
+
+fn probe_tool(path: &Path) -> std::io::Result<std::process::Output> {
+    let msvc = cfg!(windows)
+        && path
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cl"));
+    Command::new(tool_path(path).as_os_str())
+        .arg(if msvc { "/?" } else { "--version" })
+        .output()
 }
 
 fn doctor(json: bool) -> Result<()> {
@@ -324,7 +346,9 @@ fn doctor(json: bool) -> Result<()> {
     let compiler = env_compat::OPENVAF_BIN
         .absolute_path()?
         .unwrap_or_else(|| bundle.join("bin/openvaf-r"));
-    let ngspice = crate::ngspice_binary(None).unwrap_or_else(|_| bundle.join("local/bin/ngspice"));
+    let compiler = env_compat::executable_path(compiler);
+    let ngspice =
+        crate::ngspice_binary(None).unwrap_or_else(|_| env_compat::bundled_ngspice(&bundle));
     let mut tools = Vec::new();
     let mut kits = Vec::new();
     if !json {
@@ -334,24 +358,34 @@ fn doctor(json: bool) -> Result<()> {
             base.display()
         );
     }
-    for (name, path) in [
+    let cc = std::env::var_os("CC");
+    for (name, mut path) in [
         ("openvaf", compiler),
         ("ngspice", ngspice),
-        ("python3", "python3".into()),
-        (
-            "cc",
-            std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into(),
-        ),
+        (python_bin(), python_bin().into()),
+        ("cc", cc.as_deref().unwrap_or("cc".as_ref()).into()),
     ] {
-        let output = Command::new(&path).arg("--version").output();
+        let mut output = probe_tool(&path);
+        if cfg!(windows)
+            && name == "cc"
+            && cc.is_none()
+            && !output.as_ref().is_ok_and(|out| out.status.success())
+        {
+            path = "cl".into();
+            output = probe_tool(&path);
+        }
         let ok = output.as_ref().is_ok_and(|out| out.status.success());
         let version = match output {
-            Ok(out) => String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .find(|s| s.contains(|c: char| c.is_alphanumeric()))
-                .unwrap_or_default()
-                .trim_matches(['*', ' '])
-                .to_owned(),
+            Ok(out) => String::from_utf8_lossy(if out.stdout.is_empty() {
+                &out.stderr
+            } else {
+                &out.stdout
+            })
+            .lines()
+            .find(|s| s.contains(|c: char| c.is_alphanumeric()))
+            .unwrap_or_default()
+            .trim_matches(['*', ' '])
+            .to_owned(),
             Err(e) => e.to_string(),
         };
         tools.push(format!(
@@ -378,11 +412,11 @@ fn doctor(json: bool) -> Result<()> {
                     return Err(format!("missing {}", index.display()).into());
                 }
                 // Reuse the installer's exact path ordering and JSON encoding.
-                let check = Command::new("python3")
+                let check = Command::new(python_bin())
                     .args(["-I", "-c", STAGE, "--verify-cards"])
-                    .arg(&cards)
+                    .arg(tool_path(&cards).as_os_str())
                     .output()
-                    .map_err(|e| format!("verifying model cards with python3: {e}"))?;
+                    .map_err(|e| format!("verifying model cards with {}: {e}", python_bin()))?;
                 if !check.status.success() {
                     return Err(String::from_utf8_lossy(&check.stderr)
                         .trim()
@@ -458,6 +492,153 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inspect_paths_keep_windows_prefixes_until_ngspice_conversion() -> Result<()> {
+        let drive = r"\\?\C:\Model Kits\部品\psp103.osdi";
+        let unc = r"\\?\UNC\host\Shared Models\bsim4_ecl.osdi";
+        let relative = r".\Local Models\extra.osdi";
+        let flags = crate::parse_flags(
+            [
+                "--osdi".into(),
+                format!("{drive}, {unc}"),
+                "--osdi".into(),
+                relative.into(),
+            ],
+            &["--osdi", "--format"],
+        )?
+        .unwrap();
+        let paths: Vec<_> = flags["--osdi"].split(',').collect();
+        assert_eq!(paths, [drive, unc, relative]);
+        let converted: Vec<_> = paths.into_iter().map(crate::ngspice_windows_path).collect();
+        assert_eq!(
+            converted,
+            [
+                "C:/Model Kits/部品/psp103.osdi",
+                "//host/Shared Models/bsim4_ecl.osdi",
+                "./Local Models/extra.osdi",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sg13g2_staging_checks_both_digests_and_fingerprints_cards() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("Model Kits 回路");
+        let cache = dir.0.join("local cache");
+        let stage = cache.join("install stage");
+        let models = root.join("ihp_sg13g2/models");
+        for path in [
+            root.join("osdi"),
+            models.clone(),
+            stage.join("builder"),
+            stage.join("object"),
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        let name = model("sg13g2").0;
+        let src = root.join("osdi").join(name);
+        let dest = stage.join("object").join(name);
+        fs::write(&src, b"offline model\0\xff")?;
+        let digest = compile::osdi_sha256(&src)?;
+        let sidecar = src.with_added_extension("sha256");
+        let index = "cornerMOSlv.lib";
+        fs::write(models.join(index), b".include device.lib\r\n")?;
+        fs::write(models.join("device.lib"), b"* device parameters\r\n")?;
+        fs::write(models.join("notes.txt"), b"unrelated")?;
+        let run_stage = || {
+            Command::new(python_bin())
+                .args(["-I", "-c", STAGE])
+                .args([&root, &cache, &stage])
+                .args(["sg13g2", name])
+                .arg(dir.0.join("no checkout"))
+                .output()
+        };
+        let bad = "0".repeat(64);
+        for (manifest, checksum) in [(&bad, &digest), (&digest, &bad), (&digest, &digest)] {
+            fs::write(
+                root.join("pdk_manifest.json"),
+                format!(r#"{{"osdi_libraries":[{{"file":"{name}","sha256":"{manifest}"}}]}}"#),
+            )?;
+            fs::write(&sidecar, format!("{checksum}\r\n"))?;
+            let output = run_stage()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if manifest != checksum {
+                assert!(!output.status.success());
+                assert!(stderr.contains("SHA-256 mismatch"), "{stderr}");
+                assert!(!dest.exists());
+                assert!(!stage.join("cards").exists());
+            } else {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+        assert_eq!(checked_digest(&dest)?, digest);
+        let cards = cache.join(fs::read_to_string(stage.join("cards-key"))?);
+        fs::rename(stage.join("cards"), &cards)?;
+        for file in [index, "device.lib"] {
+            assert_eq!(fs::read(cards.join(file))?, fs::read(models.join(file))?);
+        }
+        assert!(!cards.join("notes.txt").exists());
+        let verify_cards = || {
+            Command::new(python_bin())
+                .args(["-I", "-c", STAGE, "--verify-cards"])
+                .arg(tool_path(&cards).as_os_str())
+                .output()
+        };
+        let output = verify_cards()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::write(cards.join("device.lib"), b"* changed")?;
+        let output = verify_cards()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("model card SHA-256 mismatch"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_crlf_receipts_resolve_model_and_optional_cards_under_cache() -> Result<()> {
+        let dir = Scratch::new()?;
+        let base = dir.0.join("Local Cache 回路");
+        fs::create_dir(&base)?;
+        let cards = "a".repeat(64);
+        let digest = compile::digest(b"offline model".as_slice())?;
+        let path = base.join(&digest).join("bsim4_ecl.osdi");
+        fs::create_dir(path.parent().unwrap())?;
+        fs::write(&path, b"offline model")?;
+        fs::write(path.with_added_extension("sha256"), format!("{digest}\r\n"))?;
+        for (kit, key) in [("sky130", cards.as_str()), ("bsim4-ecl", "-")] {
+            fs::write(base.join(kit), format!("{digest} {key}\r\n"))?;
+            let entry = installed(&base, kit)?.unwrap();
+            assert_eq!(entry.path, path);
+            assert_eq!(entry.digest, digest);
+            assert_eq!(entry.cards, (kit == "sky130").then(|| base.join(&cards)));
+            verify(&entry.path, &entry.digest)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn digest_accepts_one_line_with_optional_terminator() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("model.osdi");
+        fs::write(&path, b"model")?;
+        let digest = compile::osdi_sha256(&path)?;
+        let sidecar = path.with_added_extension("sha256");
+        for ending in ["", "\n", "\r\n"] {
+            fs::write(&sidecar, format!("{digest}{ending}"))?;
+            assert_eq!(checked_digest(&path)?, digest);
+        }
+        for extra in [" ", "\r", "\r\n\r\n", "\r\nother"] {
+            fs::write(&sidecar, format!("{digest}{extra}"))?;
+            assert!(checked_digest(&path).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn stale_bsim4_warning_checks_exported_symbols() -> Result<()> {
         let dir = Scratch::new()?;

@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
 
 const TYPED: [&str; 2] = ["--typed-vams", "law.va"];
 fn law(b: &Bench, terminals: &str, body: &str) {
@@ -169,12 +173,12 @@ fn sg13g2_psp103_ldo_loop_response_and_load_step() {
     let model = "pdk_models/ihp-sg13g2-models/models/cornerMOSlv.lib";
     if !bundle.join(model).is_file()
         || !bundle.join("osdi/psp103.osdi").is_file()
-        || !bundle.join("bin/ngspice").is_file()
+        || !ngspice().is_file()
     {
         return;
     }
     let b = Bench::new("typed-ldo");
-    std::os::unix::fs::symlink(bundle.canonicalize().unwrap(), b.0.join("bundle")).unwrap();
+    symlink_dir(bundle.canonicalize().unwrap(), b.0.join("bundle")).unwrap();
     let preload = "pre_osdi ./bundle/osdi/psp103.osdi";
     let core = format!(
         "compensated PMOS LDO

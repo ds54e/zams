@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     cards::{Cards, ControlRun},
-    front::DrawKey,
+    front::{views, DrawKey},
     Result,
 };
 use std::{
@@ -36,8 +36,22 @@ pub(super) struct Replay {
     plot_count: usize,
     meter_native_lines: bool,
     periodic_stb: bool,
+    check_ie_invariance: bool,
+    external: Option<Arc<views::Config>>,
+    nominal_config: Option<Arc<views::Config>>,
     nominal: Vec<bool>,
     defaults: BTreeMap<String, String>,
+}
+
+fn check_branch_ie(nominal: Option<&views::Config>, branch: Option<&views::Config>) -> Result<()> {
+    if views::same_ie_settings(nominal, branch) {
+        Ok(())
+    } else {
+        Err(
+            "conditional Spectre branch changes embedded amsd IE settings; per-point IE sweeps are not supported"
+                .into(),
+        )
+    }
 }
 
 impl Replay {
@@ -74,10 +88,15 @@ impl Replay {
         }
         let mut branch = Cards {
             analysis: self.wanted.clone(),
+            cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
             meter_native_lines: self.meter_native_lines,
             periodic_stb: self.periodic_stb,
+            check_ie_invariance: self.check_ie_invariance,
             ..Default::default()
         };
+        if self.check_ie_invariance {
+            check_branch_ie(self.nominal_config.as_deref(), branch.cosim_config.as_ref())?;
+        }
         Template::read_lines(
             flat.lines,
             dir,
@@ -87,6 +106,11 @@ impl Replay {
             true,
             &mut branch,
         )?;
+        // Replay bypasses front::Template::build, so enforce availability
+        // before using the selected layout directly.
+        if !branch.view_errors.is_empty() {
+            return Err(branch.view_errors.join("\n").into());
+        }
         inputs.append(&mut branch.inputs);
         let (layout, stats) = branch
             .spectre
@@ -129,18 +153,23 @@ pub(super) fn compile(
     path: &Path,
     dir: &Path,
     wanted: Option<&str>,
-    flat: input::Flat,
+    mut flat: input::Flat,
     runs: &[ControlRun],
     cards: &mut Cards,
 ) -> Result<()> {
+    // A selected include or arm can supply its own amsd block. Always
+    // merge it with the external config, never with the nominal block.
     let source = Source {
         nominal: flat.conditions.path.clone(),
+        external: cards.cosim_config.take().map(Arc::new),
         src,
         path,
         dir,
         wanted,
         alters: schedule(&flat.lines),
     };
+    cards.cosim_config =
+        super::merge_config(source.external.as_deref().cloned(), flat.amsd.take())?;
     if source.alters.is_empty() || runs.len() > 1 {
         source.compile_epoch(None, flat.lines, runs, &[], cards)
     } else {
@@ -160,6 +189,7 @@ fn schedule(lines: &[Line]) -> Vec<(SourceLine, String)> {
 
 struct Source<'a> {
     nominal: Vec<bool>,
+    external: Option<Arc<views::Config>>,
     src: &'a str,
     path: &'a Path,
     dir: &'a Path,
@@ -223,8 +253,9 @@ impl Source<'_> {
                 return Err("structural condition changes the alter schedule".into());
             }
             let path = flat.conditions.path.clone();
+            let amsd = flat.amsd.take();
             let Some(index) = epoch else {
-                return Ok((path, Some(flat.lines), runs));
+                return Ok((path, Some(flat.lines), runs, amsd));
             };
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
@@ -235,16 +266,17 @@ impl Source<'_> {
                 selected = Some(lines);
                 Ok(())
             })?;
-            Ok((path, selected, runs))
+            Ok((path, selected, runs, amsd))
         };
-        let lines = if overrides.is_empty() {
-            lines
+        let (lines, selection) = if overrides.is_empty() {
+            (lines, None)
         } else {
-            let Some(selected) = select(defaults.clone(), &mut cards.inputs)?.1 else {
+            let (path, Some(selected), _, amsd) = select(defaults.clone(), &mut cards.inputs)?
+            else {
                 // The bound epoch has no analysis of the requested kind.
                 return Ok(());
             };
-            selected
+            (selected, Some((path, amsd)))
         };
         let analysis = sweep::row_analysis(wanted, epoch);
         let mut src: Option<Arc<str>> = None;
@@ -268,6 +300,9 @@ impl Source<'_> {
                         plot_count,
                         meter_native_lines: cards.meter_native_lines,
                         periodic_stb: cards.periodic_stb,
+                        check_ie_invariance: cards.check_ie_invariance,
+                        external: self.external.clone(),
+                        nominal_config: cards.cosim_config.clone().map(Arc::new),
                         nominal,
                         defaults,
                     }));
@@ -279,8 +314,22 @@ impl Source<'_> {
         let defs = sweep::top_defaults(&schedule_lines)?;
         let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if rows.is_none() && grid.shape.axes().is_empty() {
+            let mut nominal = self.nominal.clone();
+            let previous = if let Some((path, amsd)) = selection {
+                nominal = path;
+                let config = super::merge_config(self.external.as_deref().cloned(), amsd)?;
+                if cards.check_ie_invariance {
+                    check_branch_ie(cards.cosim_config.as_ref(), config.as_ref())?;
+                }
+                Some(std::mem::replace(&mut cards.cosim_config, config))
+            } else {
+                None
+            };
             for (plot, lines) in input::plots(lines, runs) {
-                compile(lines, self.nominal.clone(), plot, runs.len().max(1), cards)?;
+                compile(lines, nominal.clone(), plot, runs.len().max(1), cards)?;
+            }
+            if let Some(config) = previous {
+                cards.cosim_config = config;
             }
             return Ok(());
         }
@@ -310,11 +359,11 @@ impl Source<'_> {
                 select(active, &mut cards.inputs)
             };
             let coordinates = grid.structural_coordinates(point % inner, bindings, |prefix| {
-                let (_, lines, _) = select_prefix(prefix)?;
+                let (_, lines, _, _) = select_prefix(prefix)?;
                 let lines = lines.ok_or("structural condition changes the alter analyses")?;
                 sweep::top_defaults(&lines)
             })?;
-            let (path, lines, runs) = select_prefix(&coordinates)?;
+            let (path, lines, runs, amsd) = select_prefix(&coordinates)?;
             let lines = lines.ok_or("structural condition changes the alter analyses")?;
             let indices = match paths.entry(path) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -326,11 +375,22 @@ impl Source<'_> {
                     let mut indices = Vec::new();
                     for (plot, lines) in input::plots(lines, &runs) {
                         let mut branch = Cards {
+                            cosim_config: super::merge_config(
+                                self.external.as_deref().cloned(),
+                                amsd.clone(),
+                            )?,
                             meter_native_lines: cards.meter_native_lines,
                             analysis: cards.analysis.clone(),
                             periodic_stb: cards.periodic_stb,
+                            check_ie_invariance: cards.check_ie_invariance,
                             ..Default::default()
                         };
+                        if cards.check_ie_invariance {
+                            check_branch_ie(
+                                cards.cosim_config.as_ref(),
+                                branch.cosim_config.as_ref(),
+                            )?;
+                        }
                         compile(
                             lines,
                             entry.key().clone(),
@@ -344,6 +404,7 @@ impl Source<'_> {
                             .ok_or("conditional sweep requires a Spectre circuit")?;
                         validate_grid(&template, &grid, rows.as_ref())?;
                         cards.inputs.append(&mut branch.inputs);
+                        cards.view_errors.append(&mut branch.view_errors);
                         cards.statistics = cards.statistics.take().or(branch.statistics);
                         if plots.len() == indices.len() {
                             plots.push(Plot::default());
@@ -843,7 +904,8 @@ simulator lang=spice
             .into_iter()
             .enumerate()
         {
-            let coords = template.trial_coordinates(i, 0)?;
+            let coords =
+                template.trial_coordinates(i, 0, crate::spectre::statistics::Variation::All)?;
             assert_eq!((coords["alter"], coords["x"]), (plot as f64, x));
             let (deck, _, measures, ..) = template.elaborate(i, &mut BTreeSet::new())?;
             assert_eq!(

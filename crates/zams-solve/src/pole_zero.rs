@@ -185,8 +185,15 @@ impl PoleZero {
             .collect();
         scales.sort_by(f64::total_cmp);
         let mid = scales.get(scales.len() / 2).copied().unwrap_or(1.);
-        [0.13, 0.83, 3.7].map(|ratio| {
-            let mut w = mid * ratio;
+        // A low-frequency zero pair can have the wrong product yet agree
+        // with XF to roundoff around a much faster median pole.
+        // Keep the original samples when they already span the slowest root.
+        let low = scales
+            .first()
+            .copied()
+            .filter(|&w| w < mid * 0.13)
+            .unwrap_or(mid);
+        [low * 0.13, mid * 0.83, mid * 3.7].map(|mut w| {
             // Avoid sampling on imaginary-axis poles and transmission nulls.
             for &scale in &scales {
                 if (w - scale).abs() < 1e-4 * scale {
@@ -403,7 +410,38 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Resul
     }
 }
 
+fn retain_diagonal_blocks(rows: &mut [Row], kind: Pencil) -> Result<()> {
+    // A matched block triangular pencil has the same determinant after
+    // removing all off-block entries. Do this before either elimination:
+    // otherwise pivoting can mix feedforward stages, and roundoff in the
+    // shifted solve can turn a cascade of close roots into a dense QR block.
+    // Keep the original row and column order for the determinant sign.
+    let mut pattern = Matrix::new(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        for &j in row.g.keys().chain(row.c.keys()) {
+            pattern.add(i, j, 1.);
+        }
+    }
+    let blocks = crate::sparse_lu::dc_blocks(&pattern).map_err(|_| kind.singular())?;
+    let mut column_block = vec![usize::MAX; rows.len()];
+    for (id, block) in blocks.into_iter().enumerate() {
+        for &(_, j) in &block {
+            column_block[j] = id;
+        }
+        for (i, _) in block {
+            rows[i].g.retain(|&j, _| column_block[j] == id);
+            rows[i].c.retain(|&j, _| column_block[j] == id);
+        }
+    }
+    Ok(())
+}
+
 fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>, Leading)> {
+    // With at most one storage row the determinant is at most linear.
+    // No modes can mix, so preserve the original pivot and gain rounding.
+    if rows.iter().filter(|row| !row.c.is_empty()).nth(1).is_some() {
+        retain_diagonal_blocks(&mut rows, kind)?;
+    }
     let mut columns = (0..rows.len()).collect();
     let lead = deflate(&mut rows, &mut columns, kind)?;
     let order = rows.len();

@@ -49,6 +49,7 @@ pub(crate) use sources::Sources;
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::ReferenceHierarchy;
 mod instance;
+pub(crate) mod views;
 mod w;
 use instance::{instance_text, mos_header, scale_geometry, vbic_instance};
 
@@ -225,6 +226,12 @@ pub(super) fn selected_dc_for_temperature(cards: &Cards, seed: u64) -> Result<Op
         .cloned())
 }
 
+pub(super) struct DcRow<'a> {
+    pub source: &'a str,
+    pub preceding: &'a [Vec<f64>],
+    pub value: f64,
+}
+
 /// One lexical hierarchy and one sweep grid for the entire invocation.
 pub struct Template<'a> {
     meter_native_lines: bool,
@@ -286,7 +293,7 @@ pub(crate) fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
     let cards = Cards::load(path)?;
     // Re-reading the original file would drop control options or restore
     // unexpanded functions in a mixed-language input.
-    if cards.control.present || cards.mixed_functions {
+    if cards.control.present || cards.mixed_functions || cards.cosim_config.is_some() {
         let template = Template::new(&cards, 0)?;
         if template.point_count() != 1 {
             return Err("expected a single deck point".into());
@@ -580,6 +587,9 @@ impl<'a> Template<'a> {
         grid_key: DrawKey,
         preserve_transient_names: bool,
     ) -> Result<Self> {
+        if !cards.view_errors.is_empty() {
+            return Err(cards.view_errors.join("\n").into());
+        }
         if let Some(first) = cards.spectre.first() {
             let case = |template: &'a crate::spectre::Template| {
                 Self {
@@ -604,14 +614,34 @@ impl<'a> Template<'a> {
                 .collect::<Result<_>>()?;
             return Self::alter_cases(cards, seed, pins.clone(), cases);
         }
+        // A guard can change the master at any depth, including inside an
+        // adapter. Only precompute swaps when the hierarchy is static.
+        let deferred_views = cards.cosim_config.as_ref().filter(|config| {
+            config.needs_hierarchy()
+                && cards.lines.iter().any(|line| {
+                    let cmd = split(&line.text).0;
+                    cmd.eq_ignore_ascii_case(".if") || crate::cards::is_include(cmd)
+                })
+        });
         if cards
             .lines
             .iter()
             .any(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
         {
-            return Self::alter(cards, seed, pins, grid_key);
+            return Self::alter(cards, seed, pins, grid_key, deferred_views);
         }
-        let mut specialize = cards.rows.is_some()
+        let swaps = if deferred_views.is_some() {
+            None
+        } else if let Some(config) = &cards.cosim_config {
+            let plan = views::check_spice(config, &cards.lines)?;
+            plan.require_available()?;
+            plan.into_swaps()
+        } else {
+            None
+        };
+        let mut specialize = deferred_views.is_some()
+            || swaps.is_some()
+            || cards.rows.is_some()
             || cards.hb_spectrum
             || cards.statistics.is_some()
             || !cards.waves.is_empty()
@@ -733,15 +763,17 @@ impl<'a> Template<'a> {
         // The native SPICE reader only recognizes m on a subcircuit header.
         specialize |=
             multiplied_call && (body_m || (nested_current && !solver_scales_current_bias()));
-        subcircuits::check_calls(&cards.lines)?;
+        // The static walk follows the original masters. For swapped decks
+        // the expander checks missing calls, cycles and depth on the selected body.
+        if swaps.is_none() && deferred_views.is_none() {
+            subcircuits::check_calls(&cards.lines)?;
+        }
         let expand_reference = specialize || parameters::needs_expansion(&cards.lines);
         let body = if expand_reference || resistor_assignments {
-            Self::specialized(
-                Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?,
-                grid_key,
-                cards,
-                !expand_reference,
-            )?
+            let mut root = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
+            root.swaps = swaps;
+            root.deferred_views = deferred_views;
+            Self::specialized(root, grid_key, cards, !expand_reference)?
         } else {
             let sources = Sources::new(cards.lines.iter().map(|l| l.text.as_str()), cards);
             let mut lines: Vec<SpiceLine> = cards
@@ -891,6 +923,7 @@ impl<'a> Template<'a> {
         seed: u64,
         pins: Option<Arc<crate::rc::Network>>,
         grid_key: DrawKey,
+        deferred_views: Option<&'a views::Config>,
     ) -> Result<Self> {
         let mut sections = cards
             .lines
@@ -909,6 +942,13 @@ impl<'a> Template<'a> {
                 let overlay = Block::indexed(&mut lines.iter(), None, &cards.preloaded.bins)?;
                 root.overlay(overlay);
                 root.swept_analyses = cards.rows.as_ref().map(|r| &r.swept_analyses);
+            }
+            if let Some(config) = deferred_views {
+                root.deferred_views = Some(config);
+            } else if let Some(config) = &cards.cosim_config {
+                let plan = views::check_paths(config, &root, false)?;
+                plan.require_available()?;
+                root.swaps = plan.into_swaps();
             }
             let case = Self {
                 rows: cards.rows.as_ref(),
@@ -999,6 +1039,24 @@ impl<'a> Template<'a> {
         }
     }
 
+    // Scalar MC schedules one output point per row. Its private circuit must
+    // reach that row through the preceding biases, even on a list reversal.
+    pub(super) fn dc_row(&self, index: usize) -> Result<Option<DcRow<'_>>> {
+        let (case, point, _) = self.case(index)?;
+        let Body::Spectre(template) = case.body else {
+            return Ok(None);
+        };
+        let Some(rows) = template.dc_source_rows() else {
+            return Ok(None);
+        };
+        let row = case.plot_point(point).1 / case.grid().point_count();
+        Ok(rows.dc_source.as_deref().map(|source| DcRow {
+            source,
+            preceding: &rows.rows[..row],
+            value: rows.rows[row][0],
+        }))
+    }
+
     fn plot_point(&self, index: usize) -> (Option<usize>, usize) {
         if let Body::Spectre(template) = self.body {
             return (
@@ -1062,6 +1120,30 @@ impl<'a> Template<'a> {
                 Ok(bindings)
             }
         }
+    }
+
+    pub(super) fn spectre_parameters(
+        &self,
+        index: usize,
+        key: DrawKey,
+        trial: Option<&Trial>,
+    ) -> Result<Env> {
+        let (case, point, _) = self.case(index)?;
+        if let (Body::Spectre(template), Some(trial)) = (&case.body, trial) {
+            if let Some(grid) = &template.at_point(point).dynamic_grid {
+                let (inner, bindings) = case.row_point(point)?;
+                return trial.guard(|| {
+                    grid.evaluate_lists(
+                        inner,
+                        key.named(""),
+                        bindings,
+                        Some((key, trial)),
+                        |_, _| Ok(None),
+                    )
+                });
+            }
+        }
+        case.point_parameters(point)
     }
 
     pub fn point_count(&self) -> usize {
@@ -1300,9 +1382,23 @@ impl<'a> Template<'a> {
 
     // A device can fail to elaborate after the grid was successfully drawn.
     // Replay only the grid with the same key to recover that trial's labels.
-    pub(super) fn trial_coordinates(&self, index: usize, run: u64) -> Result<Env> {
+    pub(super) fn trial_coordinates(
+        &self,
+        index: usize,
+        run: u64,
+        variation: Variation,
+    ) -> Result<Env> {
         let (case, point, alter) = self.case(index)?;
-        let (mut coordinates, _) = case.trial_parameters(point, self.draw_key(run))?;
+        let key = self.draw_key(run);
+        let mut coordinates = if let Some(stats) = case
+            .spectre_at(point)?
+            .and_then(|t| t.statistics.as_deref())
+        {
+            let trial = Trial::new(stats, variation);
+            trial.replay(|| case.spectre_parameters(point, key, Some(&trial)))?
+        } else {
+            case.trial_parameters(point, key)?.0
+        };
         case.label_row(point, &mut coordinates);
         if let Some(alter) = alter {
             coordinates.insert("alter".into(), alter as f64);
@@ -1326,7 +1422,7 @@ impl<'a> Template<'a> {
         key: DrawKey,
         inputs: &mut BTreeSet<PathBuf>,
         statistics: Option<&Trial>,
-        sampled: Option<&crate::spectre::Template>,
+        sampled: Option<(&crate::spectre::Template, Env)>,
     ) -> Result<(ParsedDeck, Env)> {
         if let (case, point, Some(alter)) = self.case(index)? {
             let (deck, mut coordinates) =
@@ -1334,7 +1430,13 @@ impl<'a> Template<'a> {
             coordinates.insert("alter".into(), alter as f64);
             return Ok((deck, coordinates));
         }
-        let (mut coordinates, trial_temperature) = self.trial_parameters(index, key)?;
+        let (sampled, mut coordinates, trial_temperature) = match sampled {
+            Some((template, coordinates)) => (Some(template), coordinates, None),
+            None => {
+                let (coordinates, temperature) = self.trial_parameters(index, key)?;
+                (None, coordinates, temperature)
+            }
+        };
         let mut data = Expansion {
             statistics,
             seed: key,
@@ -1914,7 +2016,7 @@ pub(super) fn table_fields(s: &str) -> Result<Vec<&str>> {
 enum Fields {
     Spice,
     Spectre,
-    Initial,
+    Assignments,
     Comma,
     CommaOnly,
     SourcePins,
@@ -1922,7 +2024,7 @@ enum Fields {
     Table,
 }
 fn scan_fields(s: &str, mode: Fields) -> Result<Vec<&str>> {
-    let spectre = matches!(mode, Fields::Spectre | Fields::Initial);
+    let spectre = matches!(mode, Fields::Spectre | Fields::Assignments);
     let commas = mode != Fields::Spice;
     let mut out = vec![];
     let mut start = None;
@@ -1982,8 +2084,8 @@ fn scan_fields(s: &str, mode: Fields) -> Result<Vec<&str>> {
                         return Ok(out);
                     }
                 }
-                // Startup cards allow commas only between complete assignments.
-                if c == '=' || (mode == Fields::Initial && c == ',') {
+                // Keep separators for callers that validate complete assignments.
+                if c == '=' || (mode == Fields::Assignments && c == ',') {
                     out.push(&s[i..i + 1]);
                 }
             }
@@ -2355,19 +2457,14 @@ impl Selection<'_> {
             return trial.guard(|| {
                 eval_constant(expr, &args, &mut |k| {
                     resolve_with(k, &bindings.defs, &mut env, scope_key, &mut |name| {
-                        if trial.stats.laws(name).is_none() {
-                            return Ok(None);
-                        }
-                        let samples = match &mut samples {
-                            Some(samples) => samples,
-                            None => samples.insert(statistics::TrialBindings::new(
-                                scope,
-                                &bindings.defs,
-                                seed,
-                                trial,
-                            )?),
-                        };
-                        samples.value(name).map(Some)
+                        statistics::TrialBindings::varied(
+                            &mut samples,
+                            name,
+                            scope,
+                            &bindings.defs,
+                            seed,
+                            trial,
+                        )
                     })
                 })
             });
@@ -2421,6 +2518,8 @@ fn instance_depth_error() -> String {
 
 #[derive(Clone, Default)]
 struct Block<'a> {
+    swaps: Option<views::Swaps>,
+    deferred_views: Option<&'a views::Config>,
     functions: Option<Arc<Functions>>,
     name: String,
     opening: Option<&'a SourceLine>,
@@ -3048,7 +3147,7 @@ impl StepGrid {
         sources: &Sources,
         coordinates: Env,
     ) -> Result<Env> {
-        self.evaluate_lists(index, key.named(""), coordinates, |prefix, list| {
+        self.evaluate_lists(index, key.named(""), coordinates, None, |prefix, list| {
             list.deferred
                 .then(|| sources.list_bindings(root, prefix, key))
                 .transpose()
@@ -3060,7 +3159,7 @@ impl StepGrid {
     }
 
     pub(super) fn spectre_coordinates(&self, index: usize, bindings: Env) -> Result<Env> {
-        self.evaluate_lists(index, DrawKey::default(), bindings, |_, _| Ok(None))
+        self.evaluate_lists(index, DrawKey::default(), bindings, None, |_, _| Ok(None))
     }
 
     pub(super) fn structural_coordinates(
@@ -3069,7 +3168,7 @@ impl StepGrid {
         bindings: Env,
         mut select: impl FnMut(&Env) -> Result<Defs>,
     ) -> Result<Env> {
-        self.evaluate_lists(index, DrawKey::default(), bindings, |prefix, _| {
+        self.evaluate_lists(index, DrawKey::default(), bindings, None, |prefix, _| {
             // An alias in the selected arm can read a different set of
             // earlier axes. Expose every parameter coordinate in the prefix.
             let mut params = ScopedEnv::default();
@@ -3119,6 +3218,7 @@ impl StepGrid {
         index: usize,
         rng: DrawKey,
         mut coordinates: Env,
+        trial: Option<(DrawKey, &Trial)>,
         mut select: impl FnMut(&Env, &StepList) -> Result<Option<ListBindings>>,
     ) -> Result<Env> {
         if self.lists.is_empty() {
@@ -3161,6 +3261,20 @@ impl StepGrid {
                 } else {
                     &list.defs
                 };
+                // Bind lazily, like a statistical guard. An earlier LIST may
+                // supply the nominal value of a parameter needed only later.
+                let scope = trial.map(|(key, trial)| {
+                    let mut prefix: Env = list
+                        .inputs
+                        .iter()
+                        .map(|k| (k.clone(), coordinates[k]))
+                        .collect();
+                    if let Some(&temp) = prefix.get("temp") {
+                        prefix.insert("temper".into(), temp);
+                    }
+                    (Scope::point(prefix), key, trial)
+                });
+                let mut samples = None;
                 grid_operand(
                     &expr,
                     name == "temp",
@@ -3168,6 +3282,16 @@ impl StepGrid {
                     &mut |k| {
                         resolve_with(k, defs, &mut bindings.params, rng, &mut |k| {
                             bindings.guards.check_param(k, name == "temp")?;
+                            if let Some((scope, key, trial)) = &scope {
+                                return statistics::TrialBindings::varied(
+                                    &mut samples,
+                                    k,
+                                    scope,
+                                    defs,
+                                    *key,
+                                    trial,
+                                );
+                            }
                             Ok(None)
                         })
                     },
@@ -3756,6 +3880,8 @@ impl ExprCache {
 
 #[derive(Default)]
 struct Scope {
+    // Solver names fold case. View paths retain the source spelling.
+    view_path: String,
     expressions: Rc<ExprCache>,
     // Extracted devices bypass the solver's hierarchy expansion.
     multiplier: f64,
@@ -4015,14 +4141,29 @@ fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
     .map_err(|e| located(line, format!(".model {name}: {e}")).into())
 }
 
-fn visit_model_params(params: &str, visit: impl FnMut(&str, &[&str]) -> Result<()>) -> Result<()> {
+fn visit_model_params(
+    params: &str,
+    mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
+) -> Result<()> {
     let params = match params.strip_prefix('(') {
         Some(body) => body
             .strip_suffix(')')
             .ok_or("unclosed model parameter list")?,
         None => params,
     };
-    visit_param_fields(&grouped_fields(params, true)?, visit)
+    let fields = scan_fields(params, Fields::Assignments)?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+    // A top-level comma terminates an assignment. Nested function arguments
+    // and quoted strings remain single fields.
+    for group in fields.split(|field| *field == ",") {
+        if group.is_empty() {
+            return Err("expected model parameter and value".into());
+        }
+        visit_param_fields(group, &mut visit)?;
+    }
+    Ok(())
 }
 
 fn parameter_name_start(token: &str) -> bool {
@@ -4870,6 +5011,7 @@ fn group_values_with<'a>(
 
 #[derive(Default)]
 struct Expansion<'a> {
+    views: Option<Box<views::Resolver>>,
     control: Option<ControlSelection<'a>>,
     hb_spectrum: bool,
     dc_replaced: bool,
@@ -4990,6 +5132,7 @@ impl<'a> Expansion<'a> {
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
         self.measures.append(&mut devices.measures);
+        self.soa.append(&mut devices.soa);
         self.current_multipliers
             .append(&mut devices.current_multipliers);
         Ok(())
@@ -5289,7 +5432,7 @@ impl<'a> Expansion<'a> {
             // Mixed-language R= cards are absent from the native deck. Keep
             // parameter-only expressions on the solver's linear resistor stamp.
             self.extra.push((
-                Extra::Resistor(terminals()?, x / scope.multiplier),
+                Extra::Resistor(scope.name(&cmd), terminals()?, x / scope.multiplier),
                 line.source.clone(),
             ));
             return Ok(None);
@@ -6028,6 +6171,8 @@ impl<'a> Expansion<'a> {
             }
             block.params = defs;
             block.swept_analyses = b.swept_analyses;
+            block.swaps.clone_from(&b.swaps);
+            block.deferred_views = b.deferred_views;
             block.name.clone_from(&b.name);
             block.ports.clone_from(&b.ports);
             let depth = self.includes.len();
@@ -6209,6 +6354,9 @@ impl<'a> Expansion<'a> {
                 })?;
             &merged
         };
+        if let Some(config) = b.deferred_views {
+            self.views = Some(Box::new(views::Resolver::new(config)?));
+        }
         // Only the selected root cards can disambiguate a literal X name
         // from a legacy dotted path. Index taps before descending into calls.
         if let Some(network) = self.pending_network.take() {
@@ -6683,7 +6831,7 @@ impl<'a> Expansion<'a> {
                     } = crate::touchstone::spice_args(a).map_err(|e| located(l, e))?;
                     let origin = l.source.clone().ok_or("missing nport source location")?;
                     let file =
-                        crate::touchstone::filename(file, &origin).map_err(|e| located(l, e))?;
+                        crate::cards::nport_path(file, &origin).map_err(|e| located(l, e))?;
                     let local = multiplier
                         .map(|expr| scope.value(expr, key.named("m")))
                         .transpose()
@@ -6788,6 +6936,23 @@ impl<'a> Expansion<'a> {
                             .iter()
                             .any(|f| f.models.exact.contains_key(sub.as_ref()))
                     {
+                        let root = frames[0].block;
+                        if root.swaps.is_some() || root.deferred_views.is_some() {
+                            let view_path = views::child_path(&scope.view_path, &cmd[1..]);
+                            let shadowed = root
+                                .swaps
+                                .as_ref()
+                                .is_some_and(|swaps| swaps.has_path_or_descendant(&view_path))
+                                || root.deferred_views.is_some_and(|config| {
+                                    config.has_binding_at_or_under(&view_path)
+                                });
+                            if shadowed {
+                                return Err(call_error(format!(
+                                    "{view_path}: explicit view binding cannot apply to local model {sub}"
+                                ))
+                                .into());
+                            }
+                        }
                         let layout = self.spectre_hierarchy.unwrap();
                         let text = layout
                             .bind_card(index.parse()?, &scope.env, &scope.path)
@@ -6795,6 +6960,49 @@ impl<'a> Expansion<'a> {
                         out.push(rendered(text));
                         continue;
                     }
+                    let mut view_path = String::new();
+                    let root = frames[0].block;
+                    let (sub, child) = if root.swaps.is_some() || root.deferred_views.is_some() {
+                        let name = if self.spectre_hierarchy.is_some() {
+                            &cmd[1..]
+                        } else {
+                            cmd
+                        };
+                        view_path = views::child_path(&scope.view_path, name);
+                        let target = match (&mut self.views, root.deferred_views) {
+                            (Some(resolver), Some(config)) => resolver.active_adapter(
+                                config,
+                                &view_path,
+                                l,
+                                &sub,
+                                pos.len(),
+                                frames[i].block,
+                            )?,
+                            _ => root
+                                .swaps
+                                .as_ref()
+                                .and_then(|swaps| swaps.adapter(&view_path)),
+                        };
+                        if let Some(target) = target {
+                            let adapter =
+                                frames[i].block.children.get(target).ok_or_else(|| {
+                                    call_error(format!(
+                                        "{view_path}: missing view implementation {target}"
+                                    ))
+                                })?;
+                            if adapter.ports != child.ports {
+                                return Err(call_error(format!(
+                                    "{view_path}: {target} pin mismatch"
+                                ))
+                                .into());
+                            }
+                            (Cow::Borrowed(target.as_str()), adapter)
+                        } else {
+                            (sub, child)
+                        }
+                    } else {
+                        (sub, child)
+                    };
                     let identity = Arc::as_ptr(child).cast();
                     let violation = if let Some(start) =
                         self.active.iter().position(|(id, _)| *id == identity)
@@ -6905,6 +7113,7 @@ impl<'a> Expansion<'a> {
                         parent
                     };
                     let child_scope = Scope {
+                        view_path,
                         expressions: scope.expressions.clone(),
                         multiplier: scope.multiplier,
                         pending_m,
@@ -7275,6 +7484,15 @@ impl<'a> Expansion<'a> {
             }
         }
         conditions.finish()?;
+        // Temperature discovery can skip entire subtrees. Only a complete
+        // device pass can diagnose unmatched paths and unavailable views.
+        if outer.is_empty() && !self.collecting_temperature {
+            if let Some(resolver) = self.views.take() {
+                let mut plan = resolver.finish()?;
+                plan.require_available()?;
+                plan.warn();
+            }
+        }
         // Passives have already used the root binding. Supply the same value
         // to the solver when no temperature directive selected it.
         if let Some(temp) = bound_temperature {
@@ -7309,6 +7527,8 @@ impl<'a> Expansion<'a> {
     }
 }
 
+#[cfg(test)]
+mod cosim_project_tests;
 #[cfg(test)]
 mod router_tests;
 
@@ -8186,6 +8406,37 @@ V2 ref 0 {twice(tiny())}",
     }
 
     #[test]
+    fn continued_param_preserves_function_commas_and_forward_references() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("continued.sp");
+        std::fs::write(
+            &path,
+            "continued parameters
+.param result={max(base + 2 * delta, min(20, limit))}
++ , DELTA='base / 2', limit=9
+.param Base=4
+V1 out 0 {result}
+V2 ref 0 {(base + 2) * delta}",
+        )?;
+        let deck = elaborate(&path)?;
+        assert_eq!(deck.parameters["delta"], 2.);
+        assert_eq!(deck.parameters["result"], 9.);
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[1].args),
+            Some(12.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_param_value_does_not_consume_the_next_assignment() {
+        for args in ["first= next=2", "next=2 first="] {
+            let error = param_defs(args).unwrap_err().to_string();
+            assert_eq!(error, "missing parameter value for first", "{args}");
+        }
+    }
+
+    #[test]
     fn parameter_cycles_report_only_the_loop_at_the_closing_expression() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let path = dir.0.join("loop.sp");
@@ -8724,6 +8975,56 @@ I1 0 out 1m
 .end";
         let v = output(deck, "R1 p 0 1k")?;
         assert!((v - 1.).abs() < 1e-12, "{v}");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_pre_osdi_keeps_drive_letter_spaces_and_case() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("driver.sp");
+        let model = r"c:\Model Kits\部品\BSIM4_ecl.osdi";
+        std::fs::write(&deck, format!("title\r\npre_osdi \"{model}\"\r\n.end\r\n"))?;
+        let cards = Cards::load(&deck)?;
+        let [line] = cards.lines.as_slice() else {
+            panic!("expected one pre_osdi card");
+        };
+        let path = line.text.strip_prefix("pre_osdi ").unwrap();
+        if cfg!(windows) {
+            assert_eq!(path, model);
+        } else {
+            assert_eq!(Path::new(path).file_name().unwrap(), model);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_crlf_deferred_corner_resolves_nested_paths_from_library() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let models = dir.0.join("Model Kits 回路");
+        std::fs::create_dir_all(models.join("TT cards"))?;
+        let library = models.join("Corners.lib");
+        std::fs::write(
+            &library,
+            ".lib ss\r\n.include missing.inc\r\n.endl\r\n.lib tt\r\n.include 'TT cards\\Load.inc'\r\n.endl\r\n",
+        )?;
+        std::fs::write(models.join("TT cards/Load.inc"), "R1 p 0\r\n+ 1000\r\n")?;
+        let deck = dir.0.join("driver.sp");
+        for path in [Path::new(r"Model Kits 回路\Corners.lib"), &library] {
+            std::fs::write(
+                &deck,
+                format!(
+                    "title\r\n.subckt cell p\r\n.lib \"{}\" TT\r\n.ends\r\nX1 out cell\r\n.end\r\n",
+                    path.display()
+                ),
+            )?;
+            let cards = Cards::load(&deck)?;
+            let (parsed, ..) = Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new())?;
+            let [load] = parsed.elements() else {
+                panic!("expected one load from {}", path.display());
+            };
+            assert_eq!(load.nodes, ["out", "0"]);
+            assert_eq!(load.args[0].parse::<f64>()?, 1000.);
+        }
         Ok(())
     }
 
@@ -9292,9 +9593,9 @@ X1 out ref cell
         for run in [0, 7] {
             let key = template.draw_key(run).named("").grid_operand("x", 0);
             let expected = value("agauss(2,1,1)", &Env::new(), key)?;
-            assert_eq!(template.trial_coordinates(0, run)?["x"], 2.);
+            assert_eq!(template.trial_coordinates(0, run, Variation::All)?["x"], 2.);
             assert_eq!(
-                template.trial_coordinates(1, run)?["x"].to_bits(),
+                template.trial_coordinates(1, run, Variation::All)?["x"].to_bits(),
                 expected.to_bits()
             );
         }
@@ -9314,7 +9615,7 @@ X1 out ref cell
             let root = template.draw_key(run).named("");
             let draw = |key| value("agauss(2,1,1)", &Env::new(), key);
             for i in 0..8 {
-                let coordinates = template.trial_coordinates(i, run)?;
+                let coordinates = template.trial_coordinates(i, run, Variation::All)?;
                 let x = draw(root.grid_operand("x", i / 4))?;
                 let y = draw(if i % 4 < 2 {
                     root.grid_operand("y", i % 4)

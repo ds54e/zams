@@ -3,13 +3,13 @@ use std::{fs, path::Path, process::Command};
 
 fn oracle(bench: &Bench, case: &str) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sp/hbsp.py");
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(crate::PYTHON);
     cmd.current_dir(&bench.0)
         .arg(script)
         .args([env!("CARGO_BIN_EXE_zams"), case]);
     if case == "mixer" {
         let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
-        let ng = bundle.join("local/bin/ngspice");
+        let ng = zams_cli::env_compat::bundled_ngspice(&bundle);
         if ng.is_file() || zams_cli::env_compat::OSDI_DIR.get().is_some() {
             cmd.arg(ng.canonicalize().unwrap());
         }

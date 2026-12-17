@@ -153,6 +153,28 @@ pub struct WarmStart {
     pub rtol: f64,
 }
 
+impl WarmStart {
+    fn closure_error(self, start: &[f64], end: &[f64]) -> Result<f64> {
+        if start.len() != end.len() {
+            return Err(error("Floquet state dimension changed during recording").into());
+        }
+        let mut peak = 0_f64;
+        for (i, (&a, &b)) in start.iter().zip(end).enumerate() {
+            let scale = self.atol + self.rtol * a.abs().max(b.abs());
+            let discrepancy = (a - b).abs() / scale;
+            // An infinite scale can hide an open orbit, and max ignores NaN.
+            if !scale.is_finite() || !discrepancy.is_finite() {
+                return Err(error(format!(
+                    "non-finite Floquet closure scale or residual at component {i}"
+                ))
+                .into());
+            }
+            peak = peak.max(discrepancy);
+        }
+        Ok(peak)
+    }
+}
+
 /// A settled cell trajectory can be reused across the entire wave-number sweep.
 pub struct PeriodicOrbit {
     tape: CellTape,
@@ -211,6 +233,14 @@ impl PeriodicOrbit {
             .into());
         }
         let origin = sim.time;
+        if !origin.is_finite()
+            || !(origin + period).is_finite()
+            || origin + period <= origin
+            || sim.x.len() != sim.circuit.initial().len()
+            || sim.x.iter().any(|x| !x.is_finite())
+        {
+            return Err(error("invalid Floquet initial state or strobe time").into());
+        }
         let startup = clocks.is_empty()
             && origin == 0.
             && max_periods > 1
@@ -224,19 +254,24 @@ impl PeriodicOrbit {
         for periods in 1 + usize::from(startup)..=max_periods {
             let start = sim.time;
             let end = origin + periods as f64 * period;
-            let ticks: Vec<_> = clocks
-                .iter()
-                .map(|&t| if t == period { end } else { start + t })
-                .collect();
+            let mut ticks = Vec::with_capacity(clocks.len());
+            for &offset in clocks {
+                let tick = if offset == period {
+                    end
+                } else {
+                    start + offset
+                };
+                // Only an explicit T clock may coincide with the strobe.
+                if offset < period && tick >= end {
+                    return Err(error("Floquet clock offset rounds to the strobe").into());
+                }
+                ticks.push(tick);
+            }
             let x = sim.x.clone();
             let circuit = sim.circuit.clone();
             let guards = sim.guards.clone();
             let tape = CellTape::record(sim, end, &ticks, &mut drive)?;
-            closure_error = x
-                .iter()
-                .zip(sim.x.iter())
-                .map(|(&a, &b)| (a - b).abs() / (atol + rtol * a.abs().max(b.abs())))
-                .fold(0., f64::max);
+            closure_error = config.closure_error(&x, &sim.x)?;
             let closed = circuit
                 .switches
                 .iter()
@@ -290,3 +325,63 @@ pub use shooting::{
     AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
     PacPoint, PhaseDiffusion, PstbReport, Shooting,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Config, GROUND};
+
+    const WARM: WarmStart = WarmStart {
+        period: 1.,
+        max_periods: 1,
+        atol: 1e-8,
+        rtol: 1e-6,
+    };
+
+    #[test]
+    fn closure_checks_each_component_before_taking_the_maximum() -> Result<()> {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(WARM.closure_error(&[0., 1.], &[-0., v]).is_err());
+        }
+        let loose = WarmStart { rtol: 2., ..WARM };
+        assert!(loose.closure_error(&[f64::MAX], &[0.]).is_err());
+        assert!(WARM.closure_error(&[f64::MAX], &[-f64::MAX]).is_err());
+        assert_eq!(WARM.closure_error(&[-0.], &[0.])?.to_bits(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_explicit_endpoint_clock_can_land_on_the_strobe() -> Result<()> {
+        for osdi_workers in [1, 20] {
+            let mut b = CircuitBuilder::new();
+            let v = b.node("v");
+            b.resistor(v, GROUND, 1.);
+            let config = Config {
+                method: Method::BackwardEuler,
+                initial_step: 1.,
+                max_step: 1.,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+            sim.advance(1.)?;
+            assert!(PeriodicOrbit::settle_clocked(
+                &mut sim,
+                WARM,
+                &[1_f64.next_down()],
+                |_, _| panic!("rounded clock fired")
+            )
+            .is_err());
+            assert_eq!(sim.time, 1.);
+            let mut ticks = Vec::new();
+            let orbit = PeriodicOrbit::settle_clocked(&mut sim, WARM, &[1.], |i, s| {
+                ticks.push((i, s.time));
+                vec![]
+            })?;
+            assert_eq!(ticks, [(0, 2.)]);
+            assert_eq!(orbit.closure_error.to_bits(), 0);
+        }
+        Ok(())
+    }
+}

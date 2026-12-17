@@ -132,6 +132,11 @@ impl GridTransform {
                 }
             },
         )?;
+        // Finite coefficients can overflow when the conjugate bins add.
+        // Never pass such a bias to device Jacobians or noise callbacks.
+        if states.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(crate::error("non-finite HB conversion bias"));
+        }
         Ok(states)
     }
 }

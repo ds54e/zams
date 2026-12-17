@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 

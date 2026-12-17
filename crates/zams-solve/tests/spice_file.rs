@@ -1,4 +1,6 @@
 use std::path::Path;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 use osdi_dir::osdi_dir;

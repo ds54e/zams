@@ -1,6 +1,7 @@
 // Common ABI plumbing for the three analytic devices. Each C file supplies the
 // terminal count, parameter access, setup and constitutive equations.
 #pragma once
+#include "exports.h"
 #ifdef VERSION_04
 #include "osdi_0_4.h"
 #else
@@ -61,7 +62,13 @@ static uint32_t evaluate(Instance *,Model *,OsdiSimInfo *);
 
 static void setup_model(void *h,void *m,OsdiSimParas *p,OsdiInitInfo *out) {
     (void)h;
-    if (!p->names || strcmp(p->names[0],"gmin") || !(p->vals[0]>0.0))
+    if (!p->names || strcmp(p->names[0],"gmin"))
+        abort();
+#ifdef SIGNED_ZERO_GMIN
+    if (!(p->vals[0]>=0.0))
+#else
+    if (!(p->vals[0]>0.0))
+#endif
         abort();
     ((Model *)m)->setup_gmin = p->vals[0];
     configure(m,out);

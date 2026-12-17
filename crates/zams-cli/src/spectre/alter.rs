@@ -825,6 +825,37 @@ last dc",
     }
 
     #[test]
+    fn altergroup_switches_the_same_library_across_windows_and_slash_paths() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        let kit = dir.join("Model Kits 回路");
+        std::fs::create_dir(&kit)?;
+        let lib = kit.join("Corners.scs");
+        std::fs::write(&lib, "section tt\r\nparameters gain=1 ttOnly=7\r\nendsection\r\nsection ff\r\nparameters gain=3\r\nendsection\r\n")?;
+        let src = r#"include "Model Kits 回路\Corners.scs" section=tt
+base dc
+raise alter param=gain value=2
+switch altergroup {
+include "Model Kits 回路/./Corners.scs" section=ff
+}"#;
+        let mut inputs = BTreeSet::new();
+        let flat = super::super::input::read(src, &dir.join("deck.scs"), dir, &mut inputs)?;
+        assert_eq!(inputs, BTreeSet::from([lib.canonicalize()?]));
+        let mut runs = Vec::new();
+        epochs(flat, Some("dc"), None, |index, lines, _| {
+            let defs = super::super::sweep::top_defaults(&lines)?;
+            runs.push((
+                index,
+                defs["gain"].parse::<f64>()?,
+                defs.contains_key("ttonly"),
+            ));
+            Ok(())
+        })?;
+        assert_eq!(runs, [(0, 1., true), (1, 2., true), (2, 3., false)]);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_spice_parameter_alters_fold_names_but_use_native_units() -> Result<()> {
         let flat = plan(
             "simulator lang=spice

@@ -545,6 +545,10 @@ pub(crate) fn export(
         previous: PhysTime(0),
         number: 0,
     };
+    // Windows editors may prepend a UTF-8 BOM before the header or first event.
+    if events.input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+        events.input.consume(3);
+    }
     // A headerless recording uses the original 1 ps wire format.
     let quantum = if events.input.fill_buf()?.first() == Some(&b'#') {
         events.input.read_line(&mut events.line)?;

@@ -378,6 +378,27 @@ mod tests {
     }
 
     #[test]
+    fn sky130_sar_256_ideal_quantization_at_coherent_bins() {
+        // B01 stimulus, 1.8 V reference and 90% of full scale. The quarter
+        // phase step keeps every ideal sample away from a code boundary.
+        // Direct DFT of floor(2048 * Vin / 1.8) at bin 31, with HD2..HD5
+        // at 62, 93, 124 and 101. Odd bins permute the same 256 phases.
+        let expected = [10.9761744402, 67.8365701300, 79.7421485524, -81.3539879875];
+        for bin in [1, 31, 127] {
+            let metrics = analyze(256, bin, 5, |i| {
+                let phase = TAU * (((i * bin) % 256) as f64 + 0.25) / 256.;
+                u64::from(crate::ideal_sar_code(0.9 + 0.81 * phase.sin(), 1.8, 11))
+            });
+            for ((name, value), reference) in LABELS.into_iter().zip(metrics).zip(expected) {
+                assert!(
+                    (value - reference).abs() < 1e-8,
+                    "bin {bin} {name}: {value} vs {reference}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ideal_full_scale_16_bit_quantizer() {
         let n = 1 << 18;
         let bin = 997;

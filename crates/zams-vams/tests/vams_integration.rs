@@ -6,6 +6,8 @@
 mod openvaf_roundtrip;
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use zams_api::{AmsManifest, Coupling, Direction};
 use zams_vams::{
@@ -152,6 +154,10 @@ endmodule
     assert!(va.contains("`include \"disciplines.vams\""));
     assert!(va.contains("I(vin, vout) <+ (V(vin, vout) / R);"));
     assert!(va.contains("ddt(V(vout, gnd))"));
+
+    let crlf = src.replace('\n', "\r\n");
+    let windows = compile_vams(&crlf, &ElaborateOptions::default()).unwrap();
+    assert_eq!(windows.analog_ir.emit_openvaf_va(), va);
 }
 
 #[test]
@@ -531,6 +537,49 @@ fn connectrules_selection_and_parameter_override_precedence() {
 }
 
 #[test]
+fn electrical_net_rejects_wreal_monitor_and_logic_driver_in_either_order() {
+    // #545: choosing the first discrete endpoint silently dropped one domain.
+    let compile = |instances: &str| {
+        let src = format!(
+            "{STD_DISCIPLINES}
+module monitor(input wreal x); endmodule
+module driver(output logic y); endmodule
+module load(inout electrical p);
+  analog I(p) <+ V(p) / 1000.0;
+endmodule
+module top;
+  electrical net1;
+  {instances}
+  load u_load(.p(net1));
+endmodule"
+        );
+        compile_vams(&src, &Default::default())
+    };
+    let monitor = "monitor u_mon(.x(net1));";
+    let driver = "driver u_drv(.y(net1));";
+    for instances in [format!("{monitor} {driver}"), format!("{driver} {monitor}")] {
+        let errors = compile(&instances).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.code == "VAMS-L002"
+                && d.message.contains("top.net1")
+                && d.message.contains("logic")
+                && d.message.contains("wreal")),
+            "{errors:?}"
+        );
+    }
+    for (instance, direction, coupling) in [
+        (monitor, Direction::RealSense, Coupling::Sense),
+        (driver, Direction::L2e, Coupling::Lumped),
+    ] {
+        let boundaries = compile(instance).unwrap().manifest.boundaries;
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].hier_path, "top.net1");
+        assert_eq!(boundaries[0].direction, direction);
+        assert_eq!(boundaries[0].coupling, coupling);
+    }
+}
+
+#[test]
 fn wreal_to_electrical_inserts_real_sense_boundary() {
     let src = format!(
         r#"{STD_DISCIPLINES}
@@ -828,6 +877,17 @@ fn openvaf_override_prefers_nonempty_zams_setting() {
 }
 
 #[test]
+fn openvaf_override_preserves_windows_executable_paths() {
+    for path in [
+        r"C:\Program Files\OpenVAF\openvaf-r.exe",
+        r"\\server\tool kit\openvaf-r.EXE",
+    ] {
+        let bin = openvaf_override(|key| (key == "ZAMS_OPENVAF_BIN").then(|| path.into()));
+        assert_eq!(bin.unwrap().as_os_str(), path);
+    }
+}
+
+#[test]
 fn live_openvaf_r_va_to_osdi_roundtrip() {
     let src = format!(
         r#"{STD_DISCIPLINES}
@@ -899,16 +959,16 @@ fn live_openvaf_r_integer_helpers() {
 // Call only after checking the IR. A missing PATH fallback is optional, but
 // an explicit compiler override or an installed compiler must work.
 fn compile_osdi_if_available(module: &str, va_source: &str) {
+    let name = format!("openvaf-r{}", std::env::consts::EXE_SUFFIX);
     let configured = openvaf_override(|key| std::env::var_os(key)).or_else(|| {
-        let local = osdi_dir::osdi_dir().join("bin/openvaf-r");
+        let local = osdi_dir::osdi_dir().join("bin").join(&name);
         local.is_file().then_some(local)
     });
     let openvaf = configured
         .as_deref()
-        .unwrap_or_else(|| std::path::Path::new("openvaf-r"));
-    let tmp_dir =
-        std::env::temp_dir().join(format!("zams_vams_openvaf_{module}_{}", std::process::id()));
-    std::fs::create_dir(&tmp_dir).expect("create temp dir");
+        .unwrap_or_else(|| std::path::Path::new(&name));
+    let scratch = scratch::Scratch::new().expect("create OpenVAF temp dir");
+    let tmp_dir = &scratch.0;
     let va_path = tmp_dir.join(format!("{module}.va"));
     let osdi_path = tmp_dir.join(format!("{module}.osdi"));
     std::fs::write(&va_path, va_source).expect("write .va");
@@ -920,7 +980,6 @@ fn compile_osdi_if_available(module: &str, va_source: &str) {
         .output();
 
     let osdi_len = std::fs::metadata(&osdi_path).map(|m| m.len()).unwrap_or(0);
-    std::fs::remove_dir_all(&tmp_dir).expect("remove OpenVAF temp dir");
     if configured.is_none() && matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         eprintln!("skipping OSDI compilation for {module}, openvaf-r is unavailable");
@@ -1870,5 +1929,50 @@ fn emitted_operator_tolerances_resolve_natures_and_keep_parameter_references() {
         let bad = src.replace("ddt(V(p),Sense)", expr);
         let errors = compile_vams(&bad, &Default::default()).unwrap_err();
         assert!(errors[0].message.contains(reason), "{errors:?}");
+    }
+}
+
+#[test]
+fn named_branches_require_custom_accessors_even_when_direct_probes_accept_aliases() {
+    for (roles, direct, accessor, reason) in [
+        (
+            "potential Level; flow Current;",
+            "I(out) <+ V(pin)",
+            "V",
+            "potential nature 'Level' uses accessor ReadLevel",
+        ),
+        (
+            "potential Voltage; flow Drain;",
+            "I(pin) <+ V(out)",
+            "I",
+            "flow nature 'Drain' uses accessor ReadDrain",
+        ),
+    ] {
+        let src = format!(
+            "module top(inout pad pin, inout electrical out);
+                branch (pin) path;
+                analog {direct};
+            endmodule
+            discipline pad; {roles} enddiscipline
+            nature Level; access=ReadLevel; endnature
+            nature Drain; access=ReadDrain; endnature"
+        );
+        let opts = ElaborateOptions::default();
+        compile_vams(&src, &opts).unwrap();
+        zams_vams::compile_typed_vams(&src, &opts).unwrap();
+
+        let named = src.replace(&format!("{accessor}(pin)"), &format!("{accessor}(path)"));
+        for errors in [
+            compile_vams(&named, &opts).unwrap_err(),
+            zams_vams::compile_typed_vams(&named, &opts).unwrap_err(),
+        ] {
+            let error = &errors[0];
+            assert_eq!(error.code, "VAMS-L002");
+            assert_eq!(
+                error.span.start,
+                named.find(&format!("{accessor}(path)")).unwrap()
+            );
+            assert!(error.message.contains(reason), "{error}");
+        }
     }
 }

@@ -28,6 +28,52 @@ fn close(actual: f64, expected: f64, rel: f64) {
 }
 
 #[test]
+fn phase_noise_preserves_representable_extremes_and_exact_silence() -> Result<()> {
+    let scale = HbPhaseNoisePoint::scale_power;
+    close(scale(1e-300, 1e200), 1e100, 1e-14);
+    close(scale(1e300, 1e-200), 1e-100, 1e-14);
+    assert_eq!(scale(-0., f64::INFINITY).to_bits(), (-0_f64).to_bits());
+    let tiny = HbPhaseNoisePoint::from_psd(f64::from_bits(1), 0.)?;
+    close(
+        tiny.l_dbc_per_hz,
+        -10750. * std::f64::consts::LOG10_2,
+        1e-14,
+    );
+    let silent = HbPhaseNoisePoint::from_psd(0., 0.)?;
+    assert_eq!(silent.l_dbc_per_hz, f64::NEG_INFINITY);
+    assert!(HbPhaseNoisePoint::from_psd(scale(1., 1e200), 0.).is_err());
+    Ok(())
+}
+
+#[test]
+fn malformed_orbits_fail_before_noise_sampling() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let mut orbit = c.harmonic_balance(F0, 1)?;
+        orbit.harmonics[0][out.0].im = -0.;
+        let good = c.hb_pnoise(&orbit, 0., out, |_, _| Ok(vec![]))?;
+        for (h, z) in [(0, Z::new(0., 1.)), (1, Z::new(f64::MAX, 0.))] {
+            orbit.harmonics[0][out.0].im = -0.;
+            orbit.harmonics[h][out.0] = z;
+            let err = c
+                .hb_pnoise(&orbit, 0., out, |_, _| {
+                    panic!("invalid bias reached callback")
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("HB conversion"), "{err}");
+        }
+        Ok([good.output_psd.to_bits(), good.half_band_psd.to_bits()])
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
 fn rc_thermal_noise() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let out = b.node("out");
@@ -1668,4 +1714,85 @@ fn noise_transfers_and_cross_psd_four_way_zero_ulp() -> Result<()> {
         words.extend(matrices.into_iter().flatten().flatten().flat_map(bits));
         Ok(words)
     })
+}
+
+#[test]
+fn capacitive_loop_meter_leaves_driven_noise_unchanged() -> Result<()> {
+    let run = |workers, meter| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "Vin in 0 SIN(0 0.05 1G)
+Rin in out 50
+C1 out 0 5p
+{meter}
+D1 out 0 dmod
+Vbias db 0 -2
+Rd db out 1k
+.model dmod D(IS=1e-16 CJO=2p)"
+        ))?;
+        c.set_osdi_workers(workers);
+        let out = c.node("out").unwrap();
+        let orbit = c.harmonic_balance(1e9, 9)?;
+        Ok(c.hb_pnoise_devices(&orbit, 1e7, [(out, GROUND); 2])?
+            .output_psd[0][0]
+            .re)
+    };
+    let reference = run(1, "C2 out 0 5p")?;
+    let meter = "Vmeter out cm 0\nC2 cm 0 5p";
+    let psd = run(1, meter)?;
+    close(psd, reference, 1e-10);
+    assert_eq!(psd.to_bits(), run(20, meter)?.to_bits());
+    Ok(())
+}
+
+#[test]
+fn filtered_mixer_white_noise_cross_spectrum_includes_outer_band_correlation() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [pump, input, out] = ["pump", "in", "out"].map(|name| b.node(name));
+        b.voltage(pump, GROUND, tone(0., 1., 127.)?);
+        b.resistor(input, GROUND, 1.);
+        b.resistor(out, GROUND, 1.);
+        b.capacitor(out, GROUND, T / TAU);
+        b.device(Box::new(Mixer([pump, input, out])));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let mut bits = Vec::new();
+        let s0 = 4. * KB * TEMP;
+        for (a, d) in [(0., 0.), (0.4, -0.5), (-0.4, 0.5)] {
+            for hz in [-0., F0 / 2., 2. * F0] {
+                let pt =
+                    c.hb_pnoise_cross(&orbit, hz, (out, GROUND), (input, GROUND), |_, x| {
+                        let u = x[pump.0];
+                        let density = s0 * (1. + a * u + d * (2. * u * u - 1.));
+                        Ok(vec![NoiseSource::between(
+                            input,
+                            GROUND,
+                            NoiseSpectrum::White(density),
+                        )])
+                    })?;
+                // Average the density times g or g² for g = 1 + B cos(theta).
+                // Only the +/-1 pair sees the second harmonic of the density.
+                // The half band retains just the unit DC gain before filtering.
+                let filter = Z::new(1., 0.) / Z::new(1., hz / F0);
+                let mean = 1. + a * B / 2.;
+                let square = 1. + a * B + B * B * (0.5 + d / 4.);
+                for (matrix, gain, power) in
+                    [(pt.output_psd, mean, square), (pt.half_band_psd, 1., 1.)]
+                {
+                    close(matrix[0][0].re, s0 * filter.norm2() * power, 1e-12);
+                    close(matrix[1][1].re, s0, 1e-12);
+                    assert!((matrix[0][1] - filter * (s0 * gain)).abs() < 1e-12 * s0);
+                    assert_eq!(matrix[1][0].im.to_bits(), (-matrix[0][1].im).to_bits());
+                    assert_eq!(matrix[1][0].re.to_bits(), matrix[0][1].re.to_bits());
+                    for z in matrix.into_iter().flatten() {
+                        bits.extend([z.re.to_bits(), z.im.to_bits()]);
+                    }
+                }
+            }
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
 }

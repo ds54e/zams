@@ -57,7 +57,9 @@ fn converged(h: &[Vec<Complex64>], mu: Complex64, beta: f64) -> bool {
             if i == 0 || h[i][i - 1] == Complex64::default() {
                 let tail = if end == h.len() { beta } else { 0. };
                 let residual = r.abs().hypot(tail) / length;
-                if residual <= 1e-9 * mu.abs().max(1.) {
+                // An overflowing Ritz vector norm would make even a large
+                // finite residual look exactly zero.
+                if length.is_finite() && residual <= 1e-9 * mu.abs().max(1.) {
                     return true;
                 }
                 end = i;
@@ -71,7 +73,13 @@ fn converged(h: &[Vec<Complex64>], mu: Complex64, beta: f64) -> bool {
 }
 
 fn leading(h: Vec<Vec<Complex64>>) -> Result<Vec<Complex64>> {
+    if h.iter().flatten().any(|z| !z.is_finite()) {
+        return Err(error("non-finite Floquet Arnoldi projection").into());
+    }
     let mut values = eigen(h)?;
+    if values.iter().any(|z| !z.abs().is_finite()) {
+        return Err(error("non-finite Floquet multiplier magnitude").into());
+    }
     values.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
     values.truncate(8);
     Ok(values)
@@ -176,6 +184,17 @@ impl Monodromy {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, GROUND};
+
+    #[test]
+    fn overflow_cannot_certify_a_ritz_pair() {
+        // Back substitution at mu=0 yields (a, a, 1), whose norm overflows.
+        // Its relative residual is about 1/sqrt(2).
+        let a = 1.3e308;
+        let h = [[0., 1., 0.], [1., -1., 0.], [0., 1., -a]]
+            .map(|row| row.map(|v| Complex64::new(v, 0.)).to_vec());
+        assert!(!converged(&h, Complex64::default(), 0.));
+        assert!(leading(vec![vec![Complex64::new(f64::NAN, 0.)]]).is_err());
+    }
 
     #[test]
     fn repeated_leading_rc_modes_survive_early_breakdown() -> Result<()> {

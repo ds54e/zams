@@ -51,6 +51,15 @@ impl Rnm {
         for drive in &map.d2a_real {
             // Output-only pins have no voltage observer or crossing deadline.
             let (i, node) = islands::observe(groups, &drive.node, drive.island.as_deref())?;
+            if let Some(expected) = &drive.ie_owner {
+                if groups[i].name != expected {
+                    return Err(format!(
+                        "analog node {:?} resolved to island {:?}, but its IE card was bound to island {expected:?}",
+                        drive.node, groups[i].name
+                    )
+                    .into());
+                }
+            }
             if groups[i].rails.contains(&node) {
                 return Err("d2a_real cannot drive ground or a supply rail".into());
             }

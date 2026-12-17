@@ -3,6 +3,7 @@ use super::{
     Work,
 };
 use std::fmt::Write as _;
+use zams_cli::env_compat::executable_path;
 
 // Shared with pdk_certification, including the activity and grid requirements.
 include!("../../../tests/silicon_corpus/inventory.rs");
@@ -19,7 +20,7 @@ struct Engines<'a> {
 
 pub(super) fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
     if let Some(path) = env::var_os(key).filter(|path| !path.is_empty()) {
-        let p = PathBuf::from(path);
+        let p = executable_path(path);
         return Some(if p.components().count() > 1 {
             std::path::absolute(&p).ok()?
         } else {
@@ -29,14 +30,14 @@ pub(super) fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
         names
             .iter()
-            .map(|name| dir.join(name))
+            .map(|name| executable_path(dir.join(name)))
             .find(|p| p.is_file())
             .and_then(|p| p.canonicalize().ok())
     })
 }
 
 fn ngspice(work: &Work, bundle: &Path) -> super::Result<Option<PathBuf>> {
-    let bundled = bundle.join("local/bin/ngspice");
+    let bundled = zams_cli::env_compat::bundled_ngspice(bundle);
     let ng = if env::var_os("NGSPICE").is_none_or(|v| v.is_empty()) && bundled.is_file() {
         Some(bundled)
     } else {
@@ -333,7 +334,7 @@ impl Trace<'_> {
     ) {
         let mut row = Row::new(
             model
-                .and_then(|m| m.rsplit('/').next())
+                .and_then(|m| Path::new(m).file_name()?.to_str())
                 .unwrap_or("divider"),
             name,
         );

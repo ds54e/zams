@@ -1,5 +1,6 @@
 """DC mismatch in draw coordinates. The oracle changes one standardized draw
 in the original SPICE equations and solves both operating points in ngspice."""
+from contextlib import ExitStack
 import csv
 import io
 import json
@@ -12,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 
-cli, bundle = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
-ng = bundle / "local/bin/ngspice"
+cli, bundle = (Path(arg).resolve() for arg in sys.argv[1:])
+ng = bundle / "local/bin" / ("ngspice.exe" if os.name == "nt" else "ngspice")
 h = 0.001
 
 
@@ -262,7 +263,8 @@ Xn d g 0 0 sg13_lv_nmos w=2u l=0.34u mm_ok=1
     assert slopes["xn.nsg13_lv_nmos.w.[0]"] == 0 and slopes["xn.nsg13_lv_nmos.l.[0]"] != 0
 
 
-with tempfile.TemporaryDirectory() as work:
+with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
+    cleanup.callback(os.chdir, Path.cwd())
     os.chdir(work)
     if ng.exists():
         assert "ngspice-47" in run(ng, "--version")

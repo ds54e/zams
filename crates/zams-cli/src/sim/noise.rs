@@ -5,6 +5,15 @@ use zams_solve::Config;
 
 type Map = BTreeMap<String, String>;
 
+// The solver XORs the seed with splitmix64(cell). Advance the trial counter
+// by SplitMix's odd stride so it cannot cancel the cell counter at base zero.
+// Translation preserves the standalone stream for run zero.
+pub(crate) fn trial_seed(base: u64, run: u64) -> u64 {
+    use crate::analysis::{splitmix64, SPLITMIX_GAMMA};
+    let state = base.wrapping_add(run.wrapping_mul(SPLITMIX_GAMMA));
+    base ^ splitmix64(base) ^ splitmix64(state)
+}
+
 pub(crate) fn spice_options(
     args: &str,
     bind: impl Fn(&str, &str) -> Result<String>,

@@ -17,6 +17,7 @@
 //! e.g. L11, L12, L22, C11, C12, C22. Omitted entries are zero. R and G
 //! follow the same convention. C denotes C_inf. For wideband dielectric
 //! loss specify FLO, FHI (Hz) and DCij = Cij(0) - Cij(infinity).
+//! M accepts four terminals and an explicit NMOS/PMOS level 1 card or a native model.
 //! Q accepts C B E [S] model [area | area=value] [m=value] for a level-1 NPN or PNP.
 //! L accepts an optional IC=current, positive from the first pin to the second.
 use crate::{
@@ -567,6 +568,18 @@ fn stamp_inductor(
     Ok(())
 }
 
+// SPICE TEMP overrides both the deck temperature and an instance DTEMP.
+fn instance_temperature(params: &BTreeMap<&str, f64>, ambient: f64) -> Result<f64> {
+    let temp = params
+        .get("temp")
+        .copied()
+        .unwrap_or_else(|| ambient + params.get("dtemp").copied().unwrap_or(0.));
+    if !temp.is_finite() || temp <= -273.15 {
+        return Err(error("instance temperature must exceed absolute zero"));
+    }
+    Ok(temp)
+}
+
 fn stamp_diode<'a>(
     builder: &mut CircuitBuilder,
     (p, n): (crate::Node, crate::Node),
@@ -574,7 +587,7 @@ fn stamp_diode<'a>(
     params: &[&str],
     mut copies: f64,
     lookup: impl Fn(&str) -> Option<&'a ModelCard>,
-    temperatures: Option<(f64, f64)>,
+    mut temperatures: Option<(f64, f64)>,
 ) -> Result<()> {
     const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
     let card = params.first().and_then(|name| lookup(name));
@@ -582,7 +595,11 @@ fn stamp_diode<'a>(
         if card.model_type != "d" {
             return Err(error("expected diode model"));
         }
-        let instance = instance_values(&params[1..], &["area", "pj", "m", "off"])?;
+        let instance = instance_values(&params[1..], &["area", "pj", "m", "off", "temp", "dtemp"])?;
+        if instance.contains_key("temp") || instance.contains_key("dtemp") {
+            let (ambient, nominal) = temperatures.unwrap_or((27., 27.));
+            temperatures = Some((instance_temperature(&instance, ambient)?, nominal));
+        }
         if instance.get("off").is_some_and(|v| !matches!(*v, 0. | 1.)) {
             return Err(error("diode OFF must be zero or one"));
         }
@@ -641,6 +658,7 @@ fn stamp_diode<'a>(
                 trs2: get("trs2", 0.),
             };
             model.foundry = Some(process);
+            let kelvin = temperatures.map_or(27., |t| t.0) + 273.15;
             // LEVEL=1 and positive geometry alone still describe one
             // Shockley junction. Retain model-card units for sensitivities.
             if process.level == 1
@@ -653,7 +671,6 @@ fn stamp_diode<'a>(
                 })
             {
                 let nominal = tnom + 273.15;
-                let kelvin = temperatures.map_or(27., |t| t.0) + 273.15;
                 if nominal <= 0. || kelvin <= 0. || vt <= 0. {
                     return Err(error("invalid diode temperature scaling"));
                 }
@@ -670,7 +687,7 @@ fn stamp_diode<'a>(
                 builder.record_sens_diode(name, model.capacitance);
                 return Ok(());
             }
-            return builder.diode_model(p, n, model);
+            return builder.diode_model_at(p, n, model, kelvin);
         }
     } else if !matches!(params, [] | [_, _]) {
         return Err(error("expected diode model or IS VT"));
@@ -833,11 +850,19 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     )?;
     // The compact reader has a single option and model namespace. Resolve
     // subcircuit declarations before collecting any of their local options.
+    // MOS cards also need hierarchical model selection even in a flat deck.
     if template.is_some()
         || input.lines().any(|line| {
-            line.split_whitespace()
-                .next()
-                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".subckt"))
+            let mut fields = line.split_whitespace();
+            let Some(cmd) = fields.next() else {
+                return false;
+            };
+            cmd.eq_ignore_ascii_case(".subckt")
+                || (cmd.eq_ignore_ascii_case(".model")
+                    && fields.nth(1).is_some_and(|ty| {
+                        let kind = ty.split('(').next().unwrap_or_default();
+                        kind.eq_ignore_ascii_case("nmos") || kind.eq_ignore_ascii_case("pmos")
+                    }))
         })
     {
         let deck = match template {
@@ -1372,8 +1397,18 @@ impl ModelCard {
             && crate::circuit::Bsim::from_card(&self.model_type, &self.numeric).is_some()
     }
 
-    fn is_mos1(&self) -> bool {
+    /// Whether an M instance uses the built-in MOS1 stamp. This covers
+    /// lowered Spectre MOS1 cards and SPICE NMOS/PMOS cards whose last
+    /// numeric `level` is explicitly 1.
+    pub fn is_mos1(&self) -> bool {
         matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
+            || (matches!(self.model_type.as_str(), "nmos" | "pmos")
+                && self
+                    .numeric
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "level")
+                    .is_some_and(|(_, level)| *level == 1.))
     }
 
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
@@ -2280,11 +2315,9 @@ impl SpiceDeck {
                             .get(*model)
                             .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
                         if element.kind == 'm' && card.is_mos1() {
-                            let mos = card
-                                .mos1(element.nodes, params, gmin, geometry_scale)
-                                .map_err(|e| located(loc, e))?;
-                            b.named_mos1(name, mos);
-                            return Ok(());
+                            return card
+                                .stamp_mos1(b, name, element.nodes, params, geometry_scale)
+                                .map_err(|e| located(loc, e));
                         }
                         let scale = if card.scaled_mos() {
                             geometry_scale

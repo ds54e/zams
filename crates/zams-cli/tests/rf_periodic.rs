@@ -1,11 +1,13 @@
 //! End-to-end deck checks for RF, periodic shooting and stability.
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
 use std::{
     f64::consts::TAU,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
 };
 
@@ -178,11 +180,12 @@ fn aliases_and_invalid_rf_cards_fail_before_output() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn native_resistor_and_extracted_rc_set_the_orbit_noise_and_floquet_rates() {
     let b = Bench::new();
-    let mock =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
     assert!(Command::new("cc")
         .args([
             "-std=c11",
@@ -520,4 +523,115 @@ Rout cap out 80
     // A control that reads the rail makes the same supply observable.
     let controlled = sweep(4, "(4+v(ref))", "-50", "-47");
     close(controlled[4] - reference[4], 10. * 2_f64.log10(), 0.001);
+}
+
+#[test]
+fn pnoise_hb_reports_thermal_rc_sweep_in_csv_and_json() {
+    let bench = Bench::new();
+    bench.write(
+        "rc.sp",
+        "Thermal RC
+Vin in 0 SIN(0 0.01 1meg)
+R1 in out 1k
+C1 out 0 1n
+.hb 1meg 2
+.pnoise v(out) lin 3 100k 300k
+.end",
+    );
+    let run = |fmt| {
+        bench.report(&[
+            "pnoise",
+            "--netlist",
+            "rc.sp",
+            "--engine",
+            "hb",
+            "--format",
+            fmt,
+        ])
+    };
+    let csv = run("csv");
+    let mut lines = csv.lines();
+    let report = json::parse(&run("json"));
+    let columns = ["frequency_hz", "output_psd", "units", "half_band_psd"];
+    assert_eq!(lines.next().unwrap(), columns.join(","));
+    assert_eq!(report["schema_version"].number(), 1.);
+    assert_eq!(
+        report["columns"]
+            .array()
+            .iter()
+            .map(json::Json::string)
+            .collect::<Vec<_>>(),
+        columns
+    );
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 3);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.array().len(), columns.len());
+        let hz = (i + 1) as f64 * 1e5;
+        let expected = 4. * 1.380649e-23 * 300.15 * 1e3 / (1. + (TAU * hz * 1e-6).powi(2));
+        assert_eq!(row.at(0), hz);
+        assert_eq!(row.array()[2].string(), "V^2/Hz");
+        // With no mixing the half-band truncation loses no power.
+        for j in [1, 3] {
+            close(row.at(j) / expected, 1., 2e-12);
+        }
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("{hz},{},\"V^2/Hz\",{}", row.at(1), row.at(3))
+        );
+    }
+    assert!(lines.next().is_none());
+}
+
+#[test]
+fn hbsp_reports_signed_one_port_rc_reflections() {
+    let bench = Bench::new();
+    bench.write(
+        "rc.sp",
+        "Matched shunt RC
+Idrive out 0 SIN(0 1u 1meg)
+Pin out 0 port=1 z0=50
+R1 out 0 50
+C1 out 0 1n
+.hb 1meg 2
+.end",
+    );
+    let csv = bench.report(&[
+        "hb",
+        "--netlist",
+        "rc.sp",
+        "--sp",
+        "--sidebands",
+        "-1,0,1",
+        "--offsets",
+        "100k",
+    ]);
+    let mut lines = csv.lines();
+    let header: Vec<_> = lines.next().unwrap().split(',').collect();
+    let frequencies = [-900_000_f64, 100_000., 1_100_000.];
+    for output in frequencies {
+        for input in frequencies {
+            let row: Vec<_> = lines.next().unwrap().split(',').collect();
+            assert_eq!(row.len(), header.len());
+            let field = |name| row[header.iter().position(|&s| s == name).unwrap()];
+            let value = |name| field(name).parse::<f64>().unwrap();
+            assert_eq!(value("output_signed_hz"), output);
+            assert_eq!(value("input_signed_hz"), input);
+            assert_eq!(value("output_hz"), output.abs());
+            assert_eq!(value("input_hz"), input.abs());
+            let conjugated = |name| field(name).parse::<bool>().unwrap();
+            assert_eq!(conjugated("output_conjugated"), output < 0.);
+            assert_eq!(conjugated("input_conjugated"), input < 0.);
+            // Gamma = (1 - Z0 Y)/(1 + Z0 Y) for Y = 1/Z0 + jwC.
+            // The linear shunt cannot convert between sidebands.
+            let x = if output == input {
+                TAU * output * 50. * 1e-9
+            } else {
+                0.
+            };
+            close(value("real"), -x * x / (4. + x * x), 2e-12);
+            close(value("imag"), -2. * x / (4. + x * x), 2e-12);
+        }
+    }
+    assert!(lines.next().is_none());
 }

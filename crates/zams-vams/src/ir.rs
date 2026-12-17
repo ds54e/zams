@@ -1117,7 +1117,23 @@ fn render_operand(
             }
         }
         Expr::Number(n, _) => format!("{n:e}"),
-        Expr::StringLit(s, _) => format!("{s:?}"),
+        Expr::StringLit(s, _) => {
+            // Rust debug formatting can introduce Unicode escapes that
+            // Verilog-A does not understand (e.g. for combining marks).
+            let mut literal = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => literal.push_str("\\\""),
+                    '\\' => literal.push_str("\\\\"),
+                    '\n' => literal.push_str("\\n"),
+                    '\r' => literal.push_str("\\r"),
+                    '\t' => literal.push_str("\\t"),
+                    _ => literal.push(c),
+                }
+            }
+            literal.push('"');
+            literal
+        }
         Expr::Ident(s, span) => {
             let parameter = params.get(s);
             kind = parameter.map_or(NumericKind::Real, |n| n.kind);

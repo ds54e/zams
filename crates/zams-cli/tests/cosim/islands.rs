@@ -230,6 +230,137 @@ fn hierarchical_node_and_named_island_require_an_unambiguous_owner() {
 }
 
 #[test]
+fn hierarchical_node_uses_unnamed_deck_ie_card_instead_of_named_island_prefix() {
+    let b = Bench::new();
+    // Unnamed deck drives hierarchical node x1.out to 0.8 V with embedded vsup=1.0 V
+    // (0.8 V > 0.7 V -> logic 1). Named island x1 has vsup=3.0 V (0.8 V < 0.9 V -> logic 0)
+    // and no node named out, so x1.out belongs to the unnamed deck.
+    b.put(
+        "main.sp",
+        "simulator lang=spectre
+subckt divider (p)
+R1 (p out) resistor r=200
+R2 (out 0) resistor r=800
+ends
+Vdd (vdd 0) vsource dc=1.0
+x1 (vdd) divider
+amsd { ie vsup=1.0 }
+run tran stop=10p",
+    );
+    b.put(
+        "other.sp",
+        "simulator lang=spectre
+Vdd (vdd 0) vsource dc=3.0
+amsd { ie vsup=3.0 }
+run tran stop=10p",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(input wire a); endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"islands":{"x1":"other.sp"},"a2d":[{"port":"a","node":"x1.out"}]}"#,
+    );
+    let out = success(b.cosim_top(
+        "main.sp",
+        "dut",
+        &[
+            "--probe",
+            "d(a)",
+            "--wave",
+            "ie.xwf2",
+            "--event-log",
+            "ie.events",
+        ],
+    ));
+    let logic = out
+        .lines()
+        .find_map(|line| line.strip_prefix("d(a) = "))
+        .unwrap();
+    assert_eq!(
+        logic.trim().parse::<f64>().unwrap(),
+        1.0,
+        "expected unnamed deck vsup=1.0 IE card: {out}"
+    );
+    // Under vsup=auto with domains for both unnamed deck and named island x1,
+    // x1.out (owned by unnamed deck) must exclude x1's domain without false ambiguity.
+    b.put(
+        "main.sp",
+        "simulator lang=spectre
+subckt divider (p)
+R1 (p out) resistor r=200
+R2 (out 0) resistor r=800
+ends
+Vdd (vdd 0) vsource dc=1.0
+x1 (vdd) divider
+amsd { ie vsup=auto }
+run tran stop=10p",
+    );
+    b.put(
+        "map.json",
+        r#"{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vdd","vss":"0"}},"a2d":[{"port":"a","node":"x1.out"}]}"#,
+    );
+    let out = success(b.cosim_top(
+        "main.sp",
+        "dut",
+        &[
+            "--probe",
+            "d(a)",
+            "--wave",
+            "auto.xwf2",
+            "--event-log",
+            "auto.events",
+        ],
+    ));
+    let logic = out
+        .lines()
+        .find_map(|line| line.strip_prefix("d(a) = "))
+        .unwrap();
+    assert_eq!(
+        logic.trim().parse::<f64>().unwrap(),
+        1.0,
+        "expected unnamed deck auto domain (core vdd=1.0 V) without ambiguity: {out}"
+    );
+    // Conversely, a named island pin with an unqualified local vdd override must still
+    // match that named island's qualified domain even when an unnamed deck is present.
+    b.put(
+        "other.sp",
+        "simulator lang=spectre
+Vvi (vi 0) vsource dc=1.0
+Vss (ss 0) vsource dc=0.0
+Vsig (sig 0) vsource dc=0.8
+amsd { ie vsup=auto }
+run tran stop=10p",
+    );
+    b.put(
+        "map.json",
+        r#"{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vi","vss":"x1.ss"}},"a2d":[{"port":"a","island":"x1","node":"sig","vdd":"vi"}]}"#,
+    );
+    let out = success(b.cosim_top(
+        "main.sp",
+        "dut",
+        &[
+            "--probe",
+            "d(a)",
+            "--wave",
+            "local_vdd.xwf2",
+            "--event-log",
+            "local_vdd.events",
+        ],
+    ));
+    let logic = out
+        .lines()
+        .find_map(|line| line.strip_prefix("d(a) = "))
+        .unwrap();
+    assert_eq!(
+        logic.trim().parse::<f64>().unwrap(),
+        1.0,
+        "expected named island local vdd=vi override to match aux domain x1.vi/x1.ss: {out}"
+    );
+}
+
+#[test]
 fn parasitics_require_one_loaded_island() {
     let b = Bench::new();
     let rc = "grounded RC\nVdd vdd 0 1\nR1 vdd out 1k\nC1 out 0 1p\n.tran 1p 10p";

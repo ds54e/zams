@@ -25,6 +25,7 @@ pub(crate) fn variables(nets: &[NetDecl], ports: &[PortDecl]) -> Variables {
 
 struct Flow<'a> {
     variables: &'a Variables,
+    osdi: Option<&'a mut BTreeMap<&'static str, Span>>,
     assigned: BTreeSet<String>,
     reachable: bool,
     indices: BTreeMap<String, i32>,
@@ -40,8 +41,10 @@ pub(crate) fn prepare(
     variables: &Variables,
     params: Option<&Parameters>,
     remaining: &mut i64,
+    osdi: Option<&mut BTreeMap<&'static str, Span>>,
 ) -> Result<(), Diagnostic> {
     let mut flow = Flow {
+        osdi,
         variables,
         params,
         remaining,
@@ -109,11 +112,26 @@ fn statement_count(stmt: &AnalogStmt) -> i64 {
 }
 
 impl Flow<'_> {
-    fn read(&self, expr: &mut Expr) -> Result<(), Diagnostic> {
+    fn read(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         self.operand(expr, self.reachable)
     }
 
-    fn operand(&self, expr: &mut Expr, reachable: bool) -> Result<(), Diagnostic> {
+    fn operand(&mut self, expr: &mut Expr, reachable: bool) -> Result<(), Diagnostic> {
+        // Record the first reachable use per extension across the elaborated
+        // hierarchy, including nested calls and expanded loop bodies.
+        if let (true, Some(sites), Expr::Call { name, span, .. }) =
+            (reachable, &mut self.osdi, &*expr)
+        {
+            let feature = match name.as_str() {
+                "transition" => Some("transition"),
+                "absdelay" => Some("absdelay"),
+                "$discontinuity" => Some("discontinuity"),
+                _ => None,
+            };
+            if let Some(feature) = feature {
+                sites.entry(feature).or_insert(*span);
+            }
+        }
         match expr {
             Expr::Ident(name, span) => {
                 if let Some(&value) = self.indices.get(name) {
@@ -276,7 +294,7 @@ impl Flow<'_> {
         Ok(())
     }
 
-    fn bound(&self, expr: &mut Expr, part: &str) -> Result<i32, Diagnostic> {
+    fn bound(&mut self, expr: &mut Expr, part: &str) -> Result<i32, Diagnostic> {
         self.read(expr)?;
         let requirement = format!("analog for {part} must be a constant 32-bit integer");
         let empty = Parameters::new();
@@ -361,6 +379,10 @@ impl Flow<'_> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/scratch.rs"]
+mod scratch;
 
 #[cfg(test)]
 mod tests {
@@ -695,12 +717,28 @@ mod tests {
     }
 
     #[test]
+    fn compiler_scratch_dirs_are_absolute_and_isolated() -> std::io::Result<()> {
+        let first = super::scratch::Scratch::new()?;
+        let second = super::scratch::Scratch::new()?;
+        let root = std::path::absolute(std::env::temp_dir())?;
+        assert_eq!(first.0.parent(), Some(root.as_path()));
+        assert_ne!(first.0, second.0);
+        let input = first.0.join("model.va");
+        std::fs::write(&input, "")?;
+        drop(first);
+        assert!(!input.try_exists()?);
+        assert!(second.0.is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn live_openvaf_analog_control_flow() {
-        let bin = ["ZAMS_OPENVAF_BIN", "XEZIM_OPENVAF_BIN"]
+        let configured = ["ZAMS_OPENVAF_BIN", "XEZIM_OPENVAF_BIN"]
             .into_iter()
             .filter_map(std::env::var_os)
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| "openvaf-r".into());
+            .find(|s| !s.is_empty());
+        let fallback = format!("openvaf-r{}", std::env::consts::EXE_SUFFIX);
+        let bin = configured.as_deref().unwrap_or(fallback.as_ref());
         let mut opts = ElaborateOptions::default();
         opts.lint.strict_discontinuity = false;
         let src = source(&format!(
@@ -719,20 +757,19 @@ mod tests {
             .unwrap()
             .analog_ir
             .emit_openvaf_va();
-        let dir = std::env::temp_dir().join(format!("zams_analog_flow_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = super::scratch::Scratch::new().unwrap();
+        let dir = &scratch.0;
         let input = dir.join("model.va");
         let output = dir.join("model.osdi");
         std::fs::write(&input, &va).unwrap();
-        let result = Command::new(&bin)
+        let result = Command::new(bin)
             .arg(&input)
             .arg("-o")
             .arg(&output)
             .output();
         let len = output.metadata().map_or(0, |m| m.len());
-        let _ = std::fs::remove_dir_all(dir);
         if matches!(&result, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-            && bin == "openvaf-r"
+            && configured.is_none()
         {
             return;
         }

@@ -159,6 +159,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spice_level_one_mosfets_take_no_osdi_op_or_trial_slots() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("mixed.sp");
+        let load = |rd| -> Result<_> {
+            std::fs::write(
+                &file,
+                format!(
+                    "mixed MOS devices
+.param lv=1
+.model nch NMOS(kp=100u LEVEL={{lv}})
+.model pch pmos(level=1)
+.model native mos4
+M1 d g 0 0 nch
+M2 d g 0 0 native rd=10
+M3 d g s s pch
+N4 d g 0 0 native rd={rd}
+.end"
+                ),
+            )?;
+            load_deck(&file, &BTreeMap::new())
+        };
+        let base = load(20)?;
+        let instances: Vec<_> = base
+            .elements()
+            .iter()
+            .filter(|e| osdi_instance(&base, e))
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(instances, ["m2", "n4"]);
+        let edits = TrialCircuit::new(&base).edits(&load(30)?, false).unwrap();
+        assert_eq!(edits.instance, [(1, "rd", 30.)]);
+        Ok(())
+    }
+
+    #[test]
     fn current_multiplier_changes_and_scaled_biases_require_rebuild() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let file = dir.0.join("current.sp");

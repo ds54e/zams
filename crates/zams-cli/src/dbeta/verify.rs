@@ -1,7 +1,12 @@
 //! Each holdout die uses the same 122 independent shifts for all four decisions.
 use super::{parallel, WitnessDeck, DIMS, SIGNS, STOP, STROBES};
 use crate::{analysis::standard_normal, ng_readouts, Result, Scratch};
-use std::{fmt::Write as _, fs, io::Read, path::Path};
+use std::{
+    fmt::Write as _,
+    fs,
+    hash::{BuildHasher, RandomState},
+    path::Path,
+};
 use zams_solve::SpiceDeck;
 
 const RUNS: usize = 2000;
@@ -32,14 +37,7 @@ pub(super) fn holdout(
     workers: usize,
     seed: Option<u64>,
 ) -> Result<()> {
-    let mut state = match seed {
-        Some(s) => s,
-        None => {
-            let mut bytes = [0; 8];
-            fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            u64::from_ne_bytes(bytes)
-        }
-    };
+    let mut state = seed.unwrap_or_else(|| RandomState::new().hash_one("holdout"));
     eprintln!("ngspice-47 holdout seed={state} dies={RUNS}");
     let draws: Vec<[f64; DIMS]> = (0..RUNS)
         .map(|_| std::array::from_fn(|_| standard_normal(&mut state)))

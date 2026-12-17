@@ -10,10 +10,19 @@ pub fn read_deck(path: &Path) -> String {
     for line in source.lines() {
         if let Some((cmd, arg)) = line.trim().split_once(char::is_whitespace) {
             let arg = arg.trim().trim_matches(['"', '\'']);
-            if (cmd.eq_ignore_ascii_case(".include") || cmd.eq_ignore_ascii_case("pre_osdi"))
-                && Path::new(arg).is_absolute()
-            {
-                if let Some((_, tail)) = arg.split_once("/third_party/osdi/") {
+            if cmd.eq_ignore_ascii_case(".include") || cmd.eq_ignore_ascii_case("pre_osdi") {
+                // The generator and the test runner can have different path
+                // syntax. A rooted Unix path is not absolute on Windows.
+                let normalized = arg.replace('\\', "/");
+                let rooted = normalized.starts_with('/')
+                    || matches!(
+                        normalized.as_bytes(),
+                        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]
+                    );
+                if let Some((_, tail)) = normalized
+                    .split_once("/third_party/osdi/")
+                    .filter(|_| rooted)
+                {
                     writeln!(text, "{cmd} \"{}\"", root.join(tail).display()).unwrap();
                     continue;
                 }

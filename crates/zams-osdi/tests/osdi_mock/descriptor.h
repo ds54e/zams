@@ -52,17 +52,19 @@ static OsdiDescriptor make_descriptor(void) {
 }
 
 #ifndef CUSTOM_DESCRIPTORS
-uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
-uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
+MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
+#ifndef MISSING_SIZE
+MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor);
+#endif
 #ifdef VERSION_04
 #define DESCRIPTOR_COUNT 2
 #else
 #define DESCRIPTOR_COUNT 1
 #endif
-uint32_t OSDI_NUM_DESCRIPTORS=DESCRIPTOR_COUNT;
-OsdiDescriptor OSDI_DESCRIPTORS[DESCRIPTOR_COUNT];
+MOCK_EXPORT uint32_t OSDI_NUM_DESCRIPTORS=DESCRIPTOR_COUNT;
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[DESCRIPTOR_COUNT];
 
-__attribute__((constructor)) static void descriptor_init(void) {
+MOCK_INIT(descriptor_init) {
     OsdiDescriptor d=make_descriptor();
 #ifdef WRONG_SIZE
     OSDI_DESCRIPTOR_SIZE--;

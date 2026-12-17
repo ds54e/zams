@@ -45,3 +45,19 @@ counts before quoting a result. An unavailable simulator provides no comparison.
   waveform queries use piecewise-linear interpolation between stored samples;
   narrow spikes between saved grid points are not reconstructed. See the
   [co-simulation guide](../crates/zams-cli/examples/cosim.md).
+
+## Platform notes (Windows x64)
+
+- Prebuilt native `windows-x86_64` binaries statically link the MSVC C runtime
+  and run without a separate Visual C++ Redistributable.
+- Co-simulation on Windows supports pipe-mode Icarus Verilog (`--sync sv`).
+  VPI shared-library synchronization (`--sync vpi`, `--tick 1fs`) and
+  Verilator DPI adapters remain Unix-only.
+- Building `bsim4-ecl` from `ngspice-47` source on Windows via `zams pdk install`
+  requires `python` and MSVC `cl.exe` (Visual Studio Build Tools); building
+  `sg13g2` from Verilog-A source requires the pinned `openvaf-r` digest
+  (prebuilt `.osdi` bundles remain installable offline).
+- When verifying published benchmark seals (`zams-bench --verify`) from a Git
+  checkout on Windows, check out with LF line endings
+  (`git config --global core.autocrlf false`) so SHA-256 digests match the
+  published Unix files byte for byte.

@@ -21,6 +21,8 @@ pub(super) enum XEnable {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct IoModel {
+    /// The DUT exposes one wire. Its Z state supplies the enable.
+    pub raw: bool,
     pub mode: DriveMode,
     pub active_low: bool,
     pub x_enable: XEnable,

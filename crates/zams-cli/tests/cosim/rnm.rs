@@ -512,7 +512,7 @@ endmodule"#,
                 let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/cosim/rnm_replay.py");
                 let replay = || {
-                    Command::new("python3")
+                    Command::new(if cfg!(windows) { "python" } else { "python3" })
                         .current_dir(&b.0)
                         .arg("-B")
                         .env("PYTHONOPTIMIZE", "1")
@@ -529,6 +529,81 @@ endmodule"#,
                 assert!(String::from_utf8_lossy(&failed.stderr)
                     .contains("pad: error exceeds voltage tolerance"));
             }
+        }
+    }
+}
+
+#[test]
+fn filelist_native_real_roundtrip_preserves_binary64_and_packed_ports() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "native real\nVin n 0 1.0000000000000002\nRload a 0 10\n.tran 1p 4p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{
+        "a2d_real":[{"port":"sense","node":"n"}],
+        "d2a_real":[{"port":"drive","r_port":"resistance","node":"a"}]
+    }"#,
+    );
+    std::fs::create_dir(b.0.join("rtl")).unwrap();
+    std::fs::create_dir(b.0.join("inc")).unwrap();
+    b.put(
+        "project.f",
+        "+incdir+inc +define+BITS=64\n-f rtl/design.f\n",
+    );
+    b.put("rtl/design.f", "load.sv top.sv\n");
+    b.put("inc/value.svh", "`define LOAD 10.0\n");
+    b.put(
+        "rtl/load.sv",
+        r#"`include "value.svh"
+module load(output [63:0] r);
+    assign r = $realtobits(`LOAD);
+endmodule
+"#,
+    );
+    b.put(
+        "rtl/top.sv",
+        r#"module sar #(parameter int N = `BITS)
+    (input real sense, output real drive, output wire [N-1:0] resistance);
+    assign drive = sense;
+    load u_load(.r(resistance));
+endmodule
+"#,
+    );
+    let mut peers = vec![("icarus", std::path::PathBuf::from("iverilog"))];
+    peers.extend(super::xezim::binary().map(|bin| ("xezim", bin)));
+    for (backend, bin) in peers {
+        for mode in ["event", "sampled"] {
+            let path = format!("{backend}-{mode}.xwf2");
+            success(b.run(&[
+                "cosim",
+                "--netlist",
+                "dut.sp",
+                "--top",
+                "sar",
+                "--connect",
+                "map.json",
+                "-f",
+                "project.f",
+                "--sv-backend",
+                backend,
+                "--sv-bin",
+                bin.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--wave",
+                &path,
+                "--event-log",
+                &format!("{backend}-{mode}.events"),
+            ]));
+            let mut wave = b.wave(&path);
+            assert_eq!(
+                column(&mut wave, "r(drive)")[0].to_bits(),
+                0x3ff0000000000001
+            );
+            assert_eq!(column(&mut wave, "r(resistance)")[0], 10.);
         }
     }
 }

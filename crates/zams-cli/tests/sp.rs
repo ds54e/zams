@@ -1,5 +1,7 @@
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 use std::{
     fs,
@@ -7,16 +9,12 @@ use std::{
     process::{Command, Output},
 };
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 struct Bench(PathBuf);
 impl Bench {
     fn new() -> Self {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "rf-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(test_dir::create("zams-rf"))
     }
     fn run(&self, file: &str, deck: &str, args: &[&str]) -> Output {
         self.analysis("sp", file, deck, args)
@@ -55,6 +53,60 @@ fn csv(text: &str) -> Vec<Vec<f64>> {
 }
 fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 2e-12, "{a} != {b}");
+}
+
+#[test]
+fn touchstone_v2_ignores_later_option_lines_in_header_and_network_data() {
+    let bench = Bench::new();
+    let deck = r#"simulator lang=spectre
+P1 (p1 0) port r=50 num=1
+N1 (p1 0) nport file="load.s1p"
+sp1 sp ports=[P1] start=1G stop=2G lin=2"#;
+    let network = "[Version] 2.0
+# GHz S RI R 50
+[Number of Ports] 1
+[Number of Frequencies] 2
+[Network Data]
+1 -0.25 0
+2 -0.25 0
+[End]";
+    for before in ["[Number of Ports]", "1 -0.25 0"] {
+        let text = network.replace(before, &format!("# Hz S MA R 75\n{before}"));
+        fs::write(bench.0.join("load.s1p"), text).unwrap();
+        let rows = csv(&success(bench.run("host.scs", deck, &[])));
+        assert_eq!(rows.len(), 3);
+        for (row, hz) in rows.iter().zip([1e9, 1.5e9, 2e9]) {
+            assert_eq!(row[0], hz);
+            close(row[1], -0.25);
+            close(row[2], 0.);
+        }
+    }
+}
+
+#[test]
+fn comma_separated_nport_terminals_connect_both_ports_in_dc() {
+    // #426: a comma attached to a terminal must not create a new node.
+    let bench = Bench::new();
+    fs::write(
+        bench.0.join("pad.s2p"),
+        "[Version] 2.0
+# GHZ S RI R 50
+[Number of Ports] 2
+[Two-Port Data Order] 21_12
+[Number of Frequencies] 2
+[Network Data]
+1 0 0 0.5 0 0.5 0 0 0
+2 0 0 0.5 0 0.5 0 0 0
+[End]",
+    )
+    .unwrap();
+    let deck = "matched pad
+V1 in 0 1
+Y1 in, 0, out, 0 nport file=\"pad.s2p\"
+Rload out 0 50
+.op";
+    let result = success(bench.analysis("dc", "pad.sp", deck, &["--probe", "v(out)"]));
+    close(cell(&result, 0, "v(out)"), 0.5);
 }
 
 #[test]
@@ -956,6 +1008,7 @@ fn hb_ip3_accounts_for_the_output_network_at_the_im3_frequency() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn osdi_nonlinear_charge_ip3_matches_shooting_and_closed_form() {
     let bench = Bench::new();
@@ -1077,6 +1130,7 @@ fn opposing_pac_currents_cancel_on_the_ac_card_grid() {
     close(named[0][6], 20. * 120_f64.log10());
 }
 
+#[cfg(unix)]
 #[test]
 fn hb_pac_and_hbac_resolve_the_high_harmonic_mixer_jacobian() {
     let bench = Bench::new();
@@ -1597,7 +1651,7 @@ fn hb_readouts_psp103_s2p_vs_ngspice47_and_shooting() {
     }
     let bench = Bench::new();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/sp/hb_mixer.py");
-    let output = Command::new("python3")
+    let output = Command::new(crate::PYTHON)
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
@@ -2250,6 +2304,41 @@ Rl out 0 50";
         )
         .replace("Vin src 0 SIN", "Vin src 0 0\nVlo lo 0 SIN");
     compare(&qp, &["vin", "vlo"]);
+}
+
+#[test]
+fn inherited_current_multiplier_balances_shooting_and_hb_pac() {
+    // #424: the two copies of the 1 mA PAC drive cancel the 2 mA bypass.
+    // Different AC magnitudes keep accidental fallback from cancelling too.
+    let bench = Bench::new();
+    let deck = "simulator lang=spectre
+subckt gen (o)
+inj (0 o) isource type=sine ampl=1m freq=1k mag=3m pacmag=1m
+ends gen
+x1 (out) gen m=2
+bypass (out 0) isource dc=0 mag=2m pacmag=2m
+r (out 0) resistor r=1k
+c (out 0) capacitor c=100n
+tone hb fund=1k harms=3
+t tran step=1u stop=10m";
+    for (cmd, args) in [
+        ("pac", &["--period", "1m", "--frequency", "370"][..]),
+        ("hb", &["--pac", "370"]),
+    ] {
+        let flags = [args, &["--sideband", "0", "--probe", "v(out)"]].concat();
+        let run = |text| success(bench.analysis(cmd, "cancel.scs", text, &flags));
+        let result = run(deck);
+        assert_eq!(result.lines().count(), 2);
+        close(cell(&result, 0, "output_hz"), 370.);
+        close(cell(&result, 0, "real"), 0.);
+        close(cell(&result, 0, "imag"), 0.);
+
+        // With one copy, the remaining -1 mA drives the parallel RC load.
+        let single = run(&deck.replace("gen m=2", "gen m=1"));
+        let wrc = std::f64::consts::TAU * 370. * 100e-6;
+        close(cell(&single, 0, "real"), -1. / (1. + wrc * wrc));
+        close(cell(&single, 0, "imag"), wrc / (1. + wrc * wrc));
+    }
 }
 
 #[test]

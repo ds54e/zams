@@ -90,7 +90,7 @@ fn nominal_temperature(line: &Line) -> Result<Option<String>> {
 
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
-    hierarchy: Hierarchy,
+    pub(super) hierarchy: Hierarchy,
     source_steps: BTreeSet<String>,
     pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
@@ -98,6 +98,7 @@ pub(crate) struct Layout {
 }
 
 pub(crate) struct Hierarchy {
+    pub(crate) swaps: Option<front::views::Swaps>,
     pub(crate) lines: Vec<SpiceLine>,
     // These markers replay an explicit temperature after parameter binding.
     pub(crate) temperature_cards: BTreeSet<usize>,
@@ -228,6 +229,7 @@ impl Hierarchy {
             }
         }
         Ok(Self {
+            swaps: None,
             lines: hierarchy,
             temperature_cards,
             sources: Default::default(),

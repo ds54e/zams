@@ -1,13 +1,16 @@
 //! Conservative event-driven and sampled pipe coupling of ordinary SV ports to the analog solver.
 mod adc;
 mod checkpoint;
+mod dpi;
 #[cfg(all(test, unix))]
 mod event_tests;
+mod filelist;
+mod ie_report;
 mod io;
 mod islands;
 mod jitter;
 mod timing;
-pub(crate) use islands::{address, paths as deck_paths};
+pub(crate) use islands::address;
 mod map;
 mod ports;
 mod profile;
@@ -19,10 +22,11 @@ pub(crate) mod rnm;
 mod tick;
 mod transcript;
 use crate::{
-    deck::LoadedDeck,
+    deck::{DeckPlan, LoadedDeck},
     digital::{
         drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerOutput, PreparedSv, SV_FLAGS,
     },
+    front::views::Config as ViewConfig,
     output_path, parse_flags_with, Result, Scratch,
 };
 use io::{PadActivity, Participant};
@@ -49,7 +53,11 @@ use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
 
 const HELP: &str =
-    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] --sv FILE.sv --top MODULE --connect MAP.json
+    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] (--sv FILE.sv | -f PROJECT.f) --top MODULE --connect MAP.json
+       zams cosim --ie-report CONFIG             Print resolved views and IE cards (dry run)
+       zams cosim --ie-report --connect MAP.json Print the ACMI boundary table (dry run)
+  --config CONFIG                Apply JSON, amsd or IEEE config to deck views and map IE cards
+  --format table|json            IE report format (default table). JSON lists instances or boundaries.
   --sweep                        Run trial zero at each deck corner, scalar output only
   --format csv|json              Sweep table format (default csv)
   --mode event|sampled           Event-driven (default) or fixed-period exchanges
@@ -57,6 +65,7 @@ const HELP: &str =
   --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
   --sv-backend icarus|xezim|cmd   Digital simulator (default icarus)
   --sv-bin PATH                  Simulator executable, required for cmd
+  -f PROJECT.f                    Ordered SV sources, nested -f, +incdir+ and +define+
   --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
                                  Repeat in search order (Icarus and Xezim). Alias --include-dir
   --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
@@ -88,9 +97,26 @@ Qualify nodes as island.node. The decks share a transient stop. The JSON map bin
   {\"vdd\":\"dd\",\"d2a\":[{\"port\":\"dac\",\"nodes\":[\"b0\",\"b1\"]}],
    \"a2d\":[{\"port\":\"cmp\",\"node\":\"out\"}],\"sample_ps\":1}
 Use probes to record nodes or V(node,ref) differences within one island.
-Use io entries with out, oe, in and node for a bidirectional pad.
-Use d2a_real, a2d_real and split io_real entries for packed [63:0] IEEE-754 ports.
-Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256) under xezim.
+Use acmi entries with port and node or nodes to infer logic, real and EEnet crossings
+from --sv/-f and --top. Real outputs default to the IE high resistance unless r_ohm is set.
+For an SV top, use paths relative to --top in acmi, d2a, a2d and real bindings.
+For example, map u_rc.vin and u_rc.vout to deck nodes with
+  {\"acmi\":[{\"port\":\"u_rc.vin\",\"node\":\"in\"},{\"port\":\"u_rc.vout\",\"node\":\"out\"}]}
+Instantiate an empty ANSI module such as module rc(input vin, output vout); endmodule.
+Stub inputs drive analog nodes and stub outputs receive analog values. Use simple
+module instances, logic vectors or real ports. Paths also select the instance IE card.
+Set instance on the map or logic binding to override the --top scope.
+IE fields cascade from * through ancestors to the instance, then map defaults, rule and pin.
+With vsup=auto, explicit rails win. Missing rails come from the nearest enclosing
+instance domain, then a short instance name, island, or unique compatible domain.
+For ambiguous domains set domain or both rails. Without domains the defaults are vdd and 0.
+Use acmi, io or inout with port and node for a scalar ANSI inout wire.
+Drive it with assign pad = en ? data : 1'bz. Reads see the analog receiver.
+Use acmi or io entries with out, oe, in and node for a split bidirectional pad.
+Use d2a_real, a2d_real and split io_real entries for real or packed [63:0] IEEE-754 ports.
+Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256).
+Icarus lowers direct ee_thv and ee_isrc assignments and .V, .G, .J reads.
+Use xezim for native nettype resolution across module boundaries.
 Use return on real drives for a two-terminal source (default ground).
 Use jitter with node and period_ps for committed-edge period, c2c and TIE RMS and matched floors.
 In event mode, adc_spectrum captures unsigned or signed codes with a coherent odd bin.
@@ -136,18 +162,96 @@ enum Mode {
     Sampled,
 }
 
-fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period: u64) -> String {
-    let mut connections = Vec::new();
+#[derive(Default)]
+struct Connections {
+    named: Vec<String>,
+    bindings: String,
+}
+
+impl Connections {
+    // Top ports use ordinary named associations. An analog leaf is already
+    // instantiated by the design, so preserve its actuals and bind its formals.
+    fn connect(&mut self, name: &str, signal: &str, drive: bool) {
+        if !name.contains('.') {
+            self.named.push(format!(".{name}({signal})"));
+        } else if drive {
+            writeln!(self.bindings, "assign {signal} = dut.{name};").unwrap();
+        } else {
+            writeln!(self.bindings, "assign dut.{name} = {signal};").unwrap();
+        }
+    }
+}
+
+enum RealPort {
+    Input(usize),
+    Output(usize),
+}
+
+impl RealPort {
+    // The peer and event watcher always see binary64 words. Only the DUT
+    // connection changes type. Use plain real variables here because Xezim
+    // rejects wire real and Icarus cannot width-check a real with $bits.
+    fn connect(
+        self,
+        name: Option<&str>,
+        native: &BTreeSet<String>,
+        connections: &mut Connections,
+        decl: &mut String,
+        checks: &mut String,
+    ) -> String {
+        let (role, index) = match self {
+            Self::Input(i) => ("sense", i),
+            Self::Output(i) => ("drive", i),
+        };
+        let bits = format!("real_{role}_{index}");
+        match self {
+            Self::Input(i) => writeln!(decl, "reg [63:0] {bits}, real_reply_{i};"),
+            Self::Output(_) => writeln!(decl, "wire [63:0] {bits};"),
+        }
+        .unwrap();
+        // EEnet inputs use the same reply words but connect via ee_host below.
+        let Some(name) = name else { return bits };
+        if !native.contains(name) {
+            writeln!(
+                checks,
+                "if ($bits(dut.{name}) != 64) $fatal(1, \"width mismatch on port {name}\");"
+            )
+            .unwrap();
+            connections.connect(name, &bits, matches!(self, Self::Output(_)));
+            return bits;
+        }
+        let signal = format!("native_{role}_{index}");
+        writeln!(decl, "real {signal};").unwrap();
+        match self {
+            Self::Input(_) => writeln!(decl, "assign {signal} = $bitstoreal({bits});"),
+            Self::Output(_) => writeln!(decl, "assign {bits} = $realtobits({signal});"),
+        }
+        .unwrap();
+        connections.connect(name, &signal, matches!(self, Self::Output(_)));
+        bits
+    }
+}
+
+fn harness(
+    map: &Map,
+    top: &str,
+    real: &BTreeSet<String>,
+    stop: SvTick,
+    mode: Mode,
+    quantum: Tick,
+    period: u64,
+) -> String {
+    let mut connections = Connections::default();
     let mut checks = String::new();
-    for (ports, bus) in [(&map.d2a, "drives"), (&map.a2d, "senses")] {
+    for (ports, bus, drive) in [(&map.d2a, "drives", true), (&map.a2d, "senses", false)] {
         let mut offset = 0;
         for port in ports {
             let n = port.nodes.len();
-            connections.push(format!(
-                ".{}({bus}[{}:{offset}])",
-                port.name,
-                offset + n - 1
-            ));
+            connections.connect(
+                &port.name,
+                &format!("{bus}[{}:{offset}]", offset + n - 1),
+                drive,
+            );
             writeln!(
                 checks,
                 "if ($bits(dut.{0}) != {n}) $fatal(1, \"width mismatch on port {0}\");",
@@ -164,7 +268,20 @@ fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period
     let mut watched_signals = Vec::new();
     let mut read_args = String::new();
     let mut deliver = String::new();
-    if map.udn != 0 {
+    if map.portable_udn {
+        decl.push_str(
+            "wire [63:0] canary_g, canary_j;
+            __zams_ee_resolve #(6) canary({
+                zams_ee_pkg::ee_thv(1, 2.0, 4.0),
+                zams_ee_pkg::ee_thv(0, 1.0, 0.0),
+                zams_ee_pkg::ee_isrc(1, -0.5),
+                zams_ee_pkg::ee_isrc(1, 1e-12),
+                zams_ee_pkg::ee_isrc(1, 1e16),
+                zams_ee_pkg::ee_isrc(1, -1e16)}, canary_g, canary_j);\n",
+        );
+        checks
+            .push_str("#0; if (canary_g !== $realtobits(0.25) || canary_j !== $realtobits(1e-12))");
+    } else if map.udn != 0 {
         decl.push_str(
             "import zams_ee_pkg::*;
             EEnet canary;
@@ -181,7 +298,12 @@ fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period
             #0;
             if (canary.role !== EE_HOST || $realtobits(canary.V) !== $realtobits(3.0)
                 || $realtobits(canary.G) !== $realtobits(0.25)
-                || $realtobits(canary.J) !== $realtobits(1e-12))
+                || $realtobits(canary.J) !== $realtobits(1e-12))"#,
+        );
+    }
+    if map.udn != 0 {
+        checks.push_str(
+            r#"
                 $fatal(1, "COSIM-UDN-BACKEND: EEnet resolution failed");
             `ifndef ZAMS_VPI
             else $display("\nZAMS_COSIM_UDN_V1");
@@ -189,31 +311,48 @@ fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period
         "#,
         );
     }
-    let output_ports = map.packed_drives();
-    for (i, name) in output_ports.enumerate() {
-        let wire = format!("real_drive_{i}");
-        connections.push(format!(".{name}({wire})"));
-        writeln!(decl, "wire [63:0] {wire};").unwrap();
-        watched_signals.push(wire.clone());
+    for (i, name) in map.packed_drives().enumerate() {
+        let wire =
+            RealPort::Output(i).connect(Some(name), real, &mut connections, &mut decl, &mut checks);
         write!(drive_args, ", {wire}").unwrap();
+        watched_signals.push(wire);
     }
-    for (i, port) in map.a2d_real.iter().enumerate() {
-        if i < map.packed_senses().len() {
-            connections.push(format!(".{}(real_sense_{i})", port.port));
-        }
-        writeln!(decl, "reg [63:0] real_sense_{i}, real_reply_{i};").unwrap();
+    for i in 0..map.a2d_real.len() {
+        let name = map.packed_senses().get(i).map(|p| p.port.as_str());
+        let sense =
+            RealPort::Input(i).connect(name, real, &mut connections, &mut decl, &mut checks);
         write!(read_args, ", real_reply_{i}").unwrap();
-        writeln!(deliver, "real_sense_{i} = real_reply_{i};").unwrap();
+        writeln!(deliver, "{sense} = real_reply_{i};").unwrap();
     }
     for (k, port) in map.udn_ports().iter().enumerate() {
         let i = map.packed_senses().len() + k;
+        if map.portable_udn {
+            let (base, index) = port
+                .port
+                .split_once('[')
+                .map_or((port.port.as_str(), "0"), |(base, index)| {
+                    (base, index.trim_end_matches(']'))
+                });
+            let pin = format!("__zams_ee_{base}_{index}");
+            connections.named.push(format!(".{pin}_v(real_sense_{i})"));
+            for field in ["g", "j"] {
+                let wire = format!("real_drive_{}", watched_signals.len());
+                writeln!(decl, "wire [63:0] {wire};").unwrap();
+                connections.named.push(format!(".{pin}_{field}({wire})"));
+                write!(drive_args, ", {wire}").unwrap();
+                watched_signals.push(wire);
+            }
+            continue;
+        }
         let pad = if let Some((base, element)) = port.port.split_once('[') {
             let index = element.trim_end_matches(']');
-            connections.push(format!(".__zams_{base}_{index}(real_sense_{i})"));
+            connections
+                .named
+                .push(format!(".__zams_{base}_{index}(real_sense_{i})"));
             format!("dut.{}", port.port)
         } else {
             let pad = format!("ee_pad_{k}");
-            connections.push(format!(".{}({pad})", port.port));
+            connections.named.push(format!(".{}({pad})", port.port));
             writeln!(
                 decl,
                 "EEnet {pad}; assign {pad} = ee_host($bitstoreal(real_sense_{i}));"
@@ -229,16 +368,6 @@ fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period
             write!(drive_args, ", {wire}").unwrap();
             watched_signals.push(wire);
         }
-    }
-    for name in map
-        .packed_drives()
-        .chain(map.packed_senses().iter().map(|p| &p.port))
-    {
-        writeln!(
-            checks,
-            "if ($bits(dut.{name}) != 64) $fatal(1, \"width mismatch on port {name}\");"
-        )
-        .unwrap();
     }
     let real_count = watched_signals.len();
     let mut adc_args = String::new();
@@ -306,7 +435,8 @@ fn harness(map: &Map, top: &str, stop: SvTick, mode: Mode, quantum: Tick, period
     .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
     .replace("@REAL_DELIVER@", &deliver)
     .replace("@TOP@", top)
-    .replace("@CONNECTIONS@", &connections.join(", "))
+    .replace("@CONNECTIONS@", &connections.named.join(", "))
+    .replace("@BINDINGS@", &connections.bindings)
     .replace("@CHECK_WIDTHS@", &checks)
     .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
     .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
@@ -458,7 +588,7 @@ impl<'a> Circuit<'a> {
             ss,
         } in islands::pins(&mut groups, map)?
         {
-            let e = &port.electrical;
+            let e = &port.electrical.ie;
             let differential = if let Some((name, low, high)) = &port.differential {
                 Some(zams_solve::Threshold::Differential {
                     reference: islands::local_node(&mut groups, group, name)?,
@@ -1287,15 +1417,6 @@ fn send_reply(pipe: &mut impl Write, value: &str, tick: u64, quantum: Tick) -> R
     }
 }
 
-// The solver XORs the seed with splitmix64(cell). Advance the trial counter
-// by SplitMix's odd stride so it cannot cancel the cell counter at base zero.
-// Translation preserves the standalone stream for run zero.
-fn mix64(base: u64, run: u64) -> u64 {
-    use crate::analysis::{splitmix64, SPLITMIX_GAMMA};
-    let state = base.wrapping_add(run.wrapping_mul(SPLITMIX_GAMMA));
-    base ^ splitmix64(base) ^ splitmix64(state)
-}
-
 fn configure(
     deck: &LoadedDeck,
     flags: &BTreeMap<String, String>,
@@ -1321,7 +1442,8 @@ fn configure(
     Ok(config)
 }
 
-const DECK_FLAGS: [&str; 5] = [
+const DECK_FLAGS: [&str; 6] = [
+    "--config",
     "--osdi",
     "--parasitics",
     "--param-seed",
@@ -1330,12 +1452,138 @@ const DECK_FLAGS: [&str; 5] = [
 ];
 type Flags = BTreeMap<String, String>;
 
-pub(crate) fn read_map(flags: &Flags) -> Result<(PathBuf, Map)> {
-    let connect = Path::new(flags.get("--connect").ok_or("missing --connect")?).canonicalize()?;
+fn sv_project(
+    flags: &Flags,
+    include_dirs: &[PathBuf],
+    backend: &DigitalBackend,
+) -> Result<(filelist::FileList, Vec<std::ffi::OsString>)> {
+    let mut project = match flags.get("-f") {
+        Some(path) => filelist::FileList::read(Path::new(path))?,
+        None => filelist::FileList::default(),
+    };
+    if let Some(source) = flags.get("--sv") {
+        project.sources.push(source.into());
+    }
+    if project.sources.is_empty() {
+        return Err("missing --sv source or nonempty -f filelist".into());
+    }
+    for path in &mut project.sources {
+        *path = path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    project.includes.extend_from_slice(include_dirs);
+    for path in project.sources.iter_mut().chain(&mut project.includes) {
+        filelist::tool_path(path);
+    }
+    let mut include_args = backend.include_args(&project.sources, &project.includes)?;
+    for define in std::mem::take(&mut project.defines) {
+        if matches!(backend, DigitalBackend::Cmd(_)) {
+            return Err("filelist defines require the icarus or xezim backend".into());
+        }
+        include_args.extend(["-D".into(), define.into()]);
+    }
+    Ok((project, include_args))
+}
+
+fn ie_for_scope(
+    config: &crate::front::views::Config,
+    scope: &str,
+) -> zams_cli::cosim_config::IeCard {
+    // The wildcard denotes global defaults, outside the design root's hierarchy.
+    if scope == "*" {
+        config.default_ie
+    } else {
+        config.ie_for(scope)
+    }
+}
+
+fn read_map(
+    flags: &Flags,
+    include_dirs: &[PathBuf],
+    load: impl FnOnce(&Map, &Path, bool) -> Result<BTreeMap<String, map::DeckBinding>>,
+) -> Result<Map> {
+    let path = flags.get("--connect").ok_or("missing --connect")?;
+    let config = flags
+        .get("--config")
+        .map(|file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}")))
+        .transpose()?;
+    let connect = Path::new(path).canonicalize()?;
+    let dir = connect.parent().unwrap();
     let map_text = fs::read_to_string(&connect)?;
-    let map = Map::parse_at(&map_text, connect.parent().unwrap())
-        .map_err(|e| format!("{}: {e}", connect.display()))?;
-    Ok((connect, map))
+    Map::elaborate_with(
+        &map_text,
+        dir,
+        config.as_deref(),
+        flags,
+        include_dirs,
+        |map, needs_ie| load(map, dir, needs_ie),
+    )
+    .map_err(|e| format!("{}: {e}", connect.display()).into())
+}
+
+pub(crate) type NodeProbe = Box<dyn Fn(&str) -> Result<bool>>;
+
+// Both standalone and batch runs must use the IE cards returned by the
+// same deck load that selected the analog views, including embedded amsd.
+pub(crate) fn read_project<T>(
+    flags: &Flags,
+    include_dirs: &[PathBuf],
+    deck_flags: &Flags,
+    mut load: impl FnMut(
+        &str,
+        &Path,
+        &Map,
+        bool,
+        bool,
+    ) -> Result<(T, Option<ViewConfig>, Option<NodeProbe>)>,
+) -> Result<(Map, Vec<(String, T)>)> {
+    let mut inputs = Vec::new();
+    let map = read_map(flags, include_dirs, |map, dir, needs_ie| {
+        let mut decks = BTreeMap::new();
+        let paths = islands::paths(flags.get("--netlist"), dir, map, deck_flags)?;
+        let needs_probe = needs_ie && paths.len() > 1;
+        for (name, path) in paths {
+            let (input, config, has_node) = load(&name, &path, map, needs_ie, needs_probe)?;
+            decks.insert(name.clone(), map::DeckBinding { config, has_node });
+            inputs.push((name, input));
+        }
+        Ok(decks)
+    })?;
+    Ok((map, inputs))
+}
+
+fn standalone(flags: &Flags, include_dirs: &[PathBuf]) -> Result<(Map, Vec<(String, LoadedDeck)>)> {
+    let deck_flags = deck_flags(flags);
+    read_project(
+        flags,
+        include_dirs,
+        &deck_flags,
+        |island, path, map, needs_ie, needs_probe| {
+            if !needs_ie {
+                return Ok((crate::deck::load_cosim_deck(path, &deck_flags)?, None, None));
+            }
+            let (cards, rc) =
+                crate::deck::load_cosim_inputs(path, &deck_flags, false, Some("tran"))?;
+            let plan = DeckPlan::new(&cards, &deck_flags, rc)?;
+            if plan.template.point_count() != 1 {
+                return Err(
+                    "this command requires a single deck point; use cosim --sweep for scalar results"
+                        .into(),
+                );
+            }
+            let deck = plan.point_for_run(0, 0, &plan.models)?;
+            let probe = if needs_probe {
+                Some(deck.node_probe(island, |name, builder| {
+                    map.bind_drivers(name, builder, 0)?;
+                    Ok(())
+                })?)
+            } else {
+                None
+            };
+            Ok((deck, cards.cosim_config, probe))
+        },
+    )
 }
 
 pub(crate) fn deck_flags(flags: &Flags) -> Flags {
@@ -1364,6 +1612,9 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
 }
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+    if args.iter().any(|arg| arg == "--ie-report") {
+        return ie_report::run(&args, &mut std::io::stdout().lock());
+    }
     const INCLUDE_FLAGS: &[&str] = &["--sv-include", "--include-dir", "-I"];
     let mut options = vec![
         "--sweep",
@@ -1373,6 +1624,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         "--sync",
         "--netlist",
         "--sv",
+        "-f",
         "--top",
         "--connect",
         "--wave-out",
@@ -1440,14 +1692,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     }
     let profile = Profile::new(flags.contains_key("--profile"));
     let clock = Clock::from_flags(&flags)?;
-    let (connect, map) = read_map(&flags)?;
-    let deck_flags = deck_flags(&flags);
-    let mut decks = islands::load(
-        flags.get("--netlist"),
-        connect.parent().unwrap(),
-        &map,
-        &deck_flags,
-    )?;
+    let (map, mut decks) = standalone(&flags, &include_dirs)?;
     let end = prepare_decks(&mut decks, &map)?;
     let session = Session::new(&flags, map, end, clock)?;
     check_columns(&session.scalar_labels(&decks, &flags))?;
@@ -1456,11 +1701,14 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let recording = CliRecording::new(&flags, save, profile, &session)?;
     let runner = session.prepare_sv(&flags, &include_dirs)?;
     let scalars = session.run(&runner, trial, Some(recording))?;
-    let mut stdout = std::io::stdout().lock();
-    for (label, value) in scalars.values {
+    write_scalars(&mut std::io::stdout().lock(), scalars.values)
+}
+
+fn write_scalars(out: &mut impl Write, values: Vec<(String, Option<f64>)>) -> Result<()> {
+    for (label, value) in values {
         match value {
-            Some(v) => writeln!(stdout, "{label} = {v:.17e}")?,
-            None => writeln!(stdout, "{label} = unresolved")?,
+            Some(v) => writeln!(out, "{label} = {v:.17e}")?,
+            None => writeln!(out, "{label} = unresolved")?,
         }
     }
     Ok(())
@@ -1521,7 +1769,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(flags: &Flags, map: Map, end: f64, clock: Clock) -> Result<Self> {
+    pub(crate) fn new(flags: &Flags, mut map: Map, end: f64, clock: Clock) -> Result<Self> {
         let mode = match flags.get("--mode").map(String::as_str).unwrap_or("event") {
             "event" => Mode::Event,
             "sampled" => Mode::Sampled,
@@ -1533,14 +1781,15 @@ impl Session {
         };
         let Clock { quantum, mut vpi } = clock;
         if map.udn != 0 {
-            if matches!(
+            map.portable_udn = matches!(
                 DigitalBackend::from_flags(flags, None)?,
                 DigitalBackend::Icarus(_)
-            ) {
-                return Err("COSIM-UDN-BACKEND: io_udn requires SystemVerilog nettype resolution (use xezim)".into());
-            }
+            );
             // Xezim 0.11.7's VPI path can silently leave struct nets at zero.
-            if flags.get("--sync").is_some_and(|s| s == "auto") && quantum != Tick::Fs1 {
+            if !map.portable_udn
+                && flags.get("--sync").is_some_and(|s| s == "auto")
+                && quantum != Tick::Fs1
+            {
                 vpi = false;
             }
         }
@@ -1633,6 +1882,18 @@ impl Session {
         self.stop.0 * self.quantum.fs()
     }
 
+    #[cfg(unix)]
+    fn vpi_schema(&self) -> crate::digital::vpi_protocol::Schema {
+        let map = &self.map;
+        crate::digital::vpi_protocol::Schema {
+            event: self.mode == Mode::Event,
+            drives: width(&map.d2a),
+            split: !map.io.is_empty(),
+            real_out: map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
+            adc: map.adc.is_some(),
+        }
+    }
+
     pub(crate) fn prepare_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<PreparedSv> {
         let Self {
             ref map,
@@ -1646,59 +1907,69 @@ impl Session {
         let backend = DigitalBackend::from_flags(flags, None)?;
         let top = required("--top")?;
         map::identifier(top)?;
-        let source = Path::new(required("--sv")?).canonicalize()?;
-        let include_args = backend.include_args(&source, include_dirs)?;
-        let (check_timescales, lowered) =
-            ports::validate(&source, top, map, &backend, &include_args)?;
-        let mut sv = harness(map, top, stop, mode, quantum, period);
-        let (dir, vpi) = if self.vpi {
+        let (mut project, include_args) = sv_project(flags, include_dirs, &backend)?;
+        let ports::Validated {
+            check_timescales,
+            lowered,
+            real,
+        } = ports::validate(&project.sources, top, map, &backend, &include_args)?;
+        let sv = harness(map, top, &real, stop, mode, quantum, period);
+        let (dir, vpi, sv) = if self.vpi {
             #[cfg(unix)]
             {
                 use crate::digital::vpi;
                 let dir = vpi::private_dir()?;
-                let words = map.d2a_real.iter().flat_map(|p| p.source.ports()).count();
+                let schema = self.vpi_schema();
                 let lib = vpi::compile(
                     &dir,
                     &backend,
                     &[
-                        format!("-DEVENT={}", u8::from(mode == Mode::Event)),
+                        format!("-DEVENT={}", u8::from(schema.event)),
                         map.adc.as_ref().map_or_else(
                             || "-UADC_CODE".into(),
                             |adc| format!("-DADC_CODE=\"zams_cosim_harness.dut.{}\"", adc.code),
                         ),
                         format!("-DQUANTUM={}", quantum.fs()),
-                        format!("-DDRIVES={}", width(&map.d2a)),
+                        format!("-DDRIVES={}", schema.drives),
                         format!("-DSENSES={}", width(&map.a2d)),
-                        format!("-DSPLIT={}", u8::from(!map.io.is_empty())),
+                        format!("-DSPLIT={}", u8::from(schema.split)),
                         format!("-DREAL_IN={}", map.a2d_real.len()),
-                        format!("-DREAL_OUT={words}"),
+                        format!("-DREAL_OUT={}", schema.real_out),
                     ],
                 )?;
-                sv.insert_str(0, "`define ZAMS_VPI\n");
-                (dir, Some(lib))
+                (dir, Some((lib, schema)), format!("`define ZAMS_VPI\n{sv}"))
             }
             #[cfg(not(unix))]
             return Err("--sync vpi requires Unix".into());
         } else {
-            (Scratch::new()?, None)
+            (Scratch::new()?, None, sv)
         };
+        // An SV-top command wrapper can compile these siblings instead of
+        // cosim.sv. Keep the existing command argument list unchanged.
+        if matches!(backend, DigitalBackend::Cmd(_)) && mode == Mode::Event && map.udn == 0 {
+            dpi::write(&dir.0, map, stop, quantum)?;
+        }
         let wrapper = dir.0.join("cosim.sv");
         fs::write(&wrapper, sv)?;
         let package = dir.0.join("zams_ee_pkg.sv");
         let mut sources = Vec::new();
         if map.udn != 0 {
-            fs::write(&package, include_str!("cosim/zams_ee_pkg.sv"))?;
+            let source = if map.portable_udn {
+                include_str!("cosim/portable_ee.sv")
+            } else {
+                include_str!("cosim/zams_ee_pkg.sv")
+            };
+            fs::write(&package, source)?;
             sources.push(package.as_path());
         }
         let dut = dir.0.join("dut.sv");
-        if let Some(text) = &lowered {
+        if let Some((index, text)) = lowered {
             fs::write(&dut, text)?;
-            sources.push(dut.as_path());
-        } else {
-            sources.push(source.as_path());
+            project.sources[index] = dut;
         }
+        sources.extend(project.sources.iter().map(PathBuf::as_path));
         sources.push(&wrapper);
-        backend.prepare(
+        let prepared = backend.prepare(
             dir,
             "zams_cosim_harness",
             &sources,
@@ -1708,7 +1979,12 @@ impl Session {
                 include_args,
                 vpi,
             }),
-        )
+        );
+        if map.portable_udn {
+            prepared.map_err(|e| format!("COSIM-UDN-BACKEND: compiling lowered EEnet: {e}").into())
+        } else {
+            prepared
+        }
     }
 
     /// Run a fresh trial against a previously compiled peer. Scalar workers pass None.
@@ -1934,7 +2210,9 @@ impl Session {
         let mut keys = Vec::new();
         for (name, deck) in decks {
             let mut config = configure(deck, flags, end)?;
-            config.white_noise_seed = config.white_noise_seed.map(|base| mix64(base, run));
+            config.white_noise_seed = config
+                .white_noise_seed
+                .map(|base| crate::sim::noise::trial_seed(base, run));
             if named_islands {
                 config.white_noise_seed = config
                     .white_noise_seed
@@ -2621,6 +2899,217 @@ fn publish_events_after_wave(events: &Path, event_path: &Path, wave_path: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAR_MAP: &str = r#"{"adc_spectrum":{"code":"d","strobe":"dv","samples":256,"bin":31}}"#;
+
+    #[test]
+    fn embedded_ie_follows_the_analog_island_without_external_config() -> Result<()> {
+        let dir = Scratch::new()?;
+        for (name, rhi) in [("core", 60), ("io", 90)] {
+            fs::write(
+                dir.0.join(format!("{name}.scs")),
+                format!("simulator lang=spectre\nR1 (p 0) resistor r=1k\namsd {{ ie rhi={rhi} }}\nrun tran stop=10p"),
+            )?;
+        }
+        let connect = dir.0.join("map.json");
+        let flags = Flags::from([("--connect".into(), connect.display().to_string())]);
+        fs::write(
+            &connect,
+            r#"{"islands":{"core":"core.scs","io":"io.scs"},
+                "d2a":[{"port":"a","node":"io.p"},{"port":"b","island":"core","node":"p"}]}"#,
+        )?;
+        let (map, _) = standalone(&flags, &[])?;
+        assert_eq!(map.d2a[0].electrical.ie.model.rhi, 90.);
+        assert_eq!(map.d2a[1].electrical.ie.model.rhi, 60.);
+
+        fs::write(
+            &connect,
+            r#"{"islands":{"core":"core.scs","io":"io.scs"},
+                "d2a":[{"port":"bus","nodes":["io.p","core.p"]}]}"#,
+        )?;
+        let err = standalone(&flags, &[])
+            .err()
+            .expect("one vector needs one IE model");
+        assert!(
+            err.to_string()
+                .contains("bus spans islands with different IE cards"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cosim_config_reaches_map_and_deck_view_selection() -> Result<()> {
+        let dir = Scratch::new()?;
+        let config = dir.0.join("views.cfg");
+        let connect = dir.0.join("map.json");
+        fs::write(
+            dir.0.join("die.sp"),
+            "views\n.subckt cell p\nR1 p 0 10\n.ends\n.subckt cell__rtl p\nR1 p 0 42\n.ends\nX1 out cell\n.tran 1n 2n\n.end",
+        )?;
+        fs::write(
+            &connect,
+            r#"{"islands":{"die":"die.sp"},"a2d":[{"port":"rx","node":"die.out"}]}"#,
+        )?;
+        let flags = Flags::from([
+            ("--config".into(), config.display().to_string()),
+            ("--connect".into(), connect.display().to_string()),
+        ]);
+        for (src, resistance) in [
+            (
+                "config c; design chip; instance chip.X1 use work.rtl; endconfig",
+                42.,
+            ),
+            (
+                r#"{"views":{"X1":{"view":"osdi","fallback":"spice"}}}"#,
+                10.,
+            ),
+        ] {
+            fs::write(&config, src)?;
+            let (_, decks) = standalone(&flags, &[])?;
+            let deck = &decks[0].1;
+            assert!(deck.inputs.contains(&config.canonicalize()?));
+            assert_eq!(
+                crate::expr::scalar(&deck.elements()[0].args[0])?,
+                resistance
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_sar_fft_256_event_frame_golden() -> Result<()> {
+        let map = Map::parse(SAR_MAP)?;
+        let mut aperture = adc::Aperture::new(map.adc.as_ref().unwrap());
+        for i in 0..256 {
+            // Synthetic 11-bit bus with folded HD5, a larger unrelated spur
+            // at bin 7 and a Nyquist component with single-sided weight.
+            let t = std::f64::consts::TAU * i as f64 / 256.;
+            let code = (1024.
+                + 910. * (31. * t + 0.1).sin()
+                + 9. * (155. * t).cos()
+                + 13. * (7. * t).sin()
+                + if i % 2 == 0 { 4. } else { -4. })
+            .floor() as u16;
+            let frame = format!("01 1 {code:011b}");
+            let (pins, dv, bits) = adc::split_frame(&frame)?;
+            assert_eq!(pins, "01");
+            aperture.observe(4 * i, "0", "x")?;
+            aperture.observe(4 * i + 1, dv, bits)?;
+            aperture.observe(4 * i + 2, "1", "x")?;
+        }
+        // Independent direct DFT of the integer codes with HD2..5 at
+        // bins 62, 93, 124 and 101. DC is excluded from the noise power.
+        let expected = [
+            ("adc_enob", 5.466297097436),
+            ("adc_sinad_db", 34.667108526562),
+            ("adc_sfdr_dbc", 36.877461074321),
+            ("adc_thd_dbc", -40.116791150501),
+        ];
+        let values = aperture.finish_with_fom(false, None, 1024)?;
+        assert_eq!(values.len(), expected.len());
+        for ((label, value), (name, reference)) in values.into_iter().zip(expected) {
+            assert_eq!(label, name);
+            let actual = value.unwrap();
+            assert!(
+                (actual - reference).abs() < 1e-9,
+                "{label}: {actual} vs {reference}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_sar_fft_256_incomplete_aperture_golden() -> Result<()> {
+        let map = Map::parse(SAR_MAP)?;
+        let mut aperture = adc::Aperture::new(map.adc.as_ref().unwrap());
+        for i in 0..255 {
+            aperture.observe(2 * i, "0", "x")?;
+            aperture.observe(2 * i + 1, "1", "10000000000")?;
+        }
+        assert_eq!(
+            aperture
+                .finish_with_fom(false, None, 512)
+                .unwrap_err()
+                .to_string(),
+            "incomplete ADC aperture: collected 255 of 256 samples"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cosim_cli_scalar_output_golden() -> Result<()> {
+        let mut out = Vec::new();
+        write_scalars(
+            &mut out,
+            vec![
+                ("v(out)".into(), Some(0.125)),
+                ("adc_enob".into(), None),
+                ("adc_thd_dbc".into(), Some(-40.5)),
+            ],
+        )?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            concat!(
+                "v(out) = 1.25000000000000000e-1\n",
+                "adc_enob = unresolved\n",
+                "adc_thd_dbc = -4.05000000000000000e1\n",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cosim_cli_option_errors_golden() {
+        for (args, expected) in [
+            (["--format", "json"], "--format requires --sweep"),
+            (["--sync", "bad"], "--sync requires sv, vpi or auto"),
+        ] {
+            assert_eq!(
+                run(args.map(String::from).into()).unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_converts_native_real_only_at_the_dut_boundary() -> Result<()> {
+        let map = Map::parse(
+            r#"{
+            "a2d_real":[{"port":"sense","node":"a"}],
+            "d2a_real":[{"port":"drive","r_port":"resistance","node":"b"}]
+        }"#,
+        )?;
+        let real = BTreeSet::from(["sense".into(), "drive".into()]);
+        for mode in [Mode::Sampled, Mode::Event] {
+            let sv = harness(&map, "model", &real, SvTick(10), mode, Tick::Ps, 1);
+            assert!(sv.contains("assign native_sense_0 = $bitstoreal(real_sense_0);"));
+            assert!(sv.contains("assign real_drive_0 = $realtobits(native_drive_0);"));
+            assert!(sv.contains(".drive(native_drive_0)"));
+            assert!(sv.contains(".sense(native_sense_0)"));
+            assert!(sv.contains(".resistance(real_drive_1)"));
+            assert!(!sv.contains("native_drive_1"));
+            assert!(!sv.contains("$bits(dut.drive)"));
+            assert!(sv.contains("$bits(dut.resistance)"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn auto_uses_sv_and_explicit_vpi_reports_unsupported() -> Result<()> {
+        let mut flags = Flags::from([
+            ("--sync".into(), "auto".into()),
+            ("--sv-backend".into(), "icarus".into()),
+        ]);
+        assert!(!Clock::from_flags(&flags)?.vpi);
+        flags.insert("--sync".into(), "vpi".into());
+        let Err(error) = Clock::from_flags(&flags) else {
+            panic!("accepted Unix-only VPI");
+        };
+        assert_eq!(error.to_string(), "--sync vpi requires Unix");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

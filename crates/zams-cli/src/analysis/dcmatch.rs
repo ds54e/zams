@@ -5,8 +5,8 @@ use crate::{
     expr::scalar,
     front::DrawLedger,
 };
-use std::sync::{Arc, OnceLock};
-use zams_osdi::{abi, OsdiLibrary, ParamScope};
+use std::sync::OnceLock;
+use zams_osdi::{abi, ParamScope};
 use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter};
 
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
@@ -40,7 +40,6 @@ impl Axis {
         loading: f64,
         deck: &LoadedDeck,
         native: &[&zams_solve::SpiceElement],
-        libs: &[Arc<OsdiLibrary>],
     ) -> Result<Option<DcMismatchParameter>> {
         let (instance, model, position) = match self {
             Self::Primitive(name) => return Ok(Some(DcMismatchParameter::Primitive(name.clone()))),
@@ -60,7 +59,7 @@ impl Axis {
         };
         // A later assignment (including a descriptor alias) wins. Label the
         // slot on an unconfigured builder; no device setup or OP is needed.
-        let mut marker = crate::native::instance(libs, &card.model_type)?;
+        let mut marker = crate::native::instance(&deck.osdi_libraries, &card.model_type)?;
         marker.set_real_param(scope, name, 0.)?;
         if *model {
             for (key, _) in &card.numeric[position + 1..] {
@@ -100,7 +99,7 @@ enum FixedDevice<'a> {
     Linear(&'a str, &'a str, &'a str, bool, &'a crate::devices::Control),
     Mutual(&'a str, &'a str, &'a str),
     Mos1(&'a [String; 4], zams_solve::MosType, &'a str, &'a str),
-    Resistor(&'a [String; 2]),
+    Resistor(&'a str, &'a [String; 2]),
     Laplace(&'a str, &'a str, &'a str, bool, &'a [String; 2], usize),
 }
 
@@ -121,7 +120,7 @@ fn fixed_device(extra: &crate::devices::Extra) -> FixedDevice<'_> {
         } => FixedDevice::Linear(name, p, n, *voltage, control),
         Extra::Mutual(name, a, b, _) => FixedDevice::Mutual(name, a, b),
         Extra::Mos1(pins, m, name, model) => FixedDevice::Mos1(pins, m.kind, name, model),
-        Extra::Resistor(pins, _) => FixedDevice::Resistor(pins),
+        Extra::Resistor(name, pins, _) => FixedDevice::Resistor(name, pins),
         Extra::Laplace {
             name,
             p,
@@ -155,7 +154,6 @@ fn changes(
     center: &LoadedDeck,
     side: &LoadedDeck,
     layouts: &[OnceLock<std::result::Result<Layout, String>>],
-    libs: &[Arc<OsdiLibrary>],
     command: &str,
     hz: Option<f64>,
 ) -> Result<Changes> {
@@ -185,7 +183,7 @@ fn changes(
         use crate::devices::Extra::{Laplace, Linear, Mos1, Mutual, Resistor};
         let changed = match (a, b) {
             (Mos1(_, a, ..), Mos1(_, b, ..)) => a != b,
-            (Resistor(_, a), Resistor(_, b)) => a != b,
+            (Resistor(.., a), Resistor(.., b)) => a != b,
             (Laplace { transfer: a, .. }, Laplace { transfer: b, .. }) => a != b,
             _ => false,
         };
@@ -274,13 +272,14 @@ fn changes(
                     .collect::<Vec<_>>();
                 let nominal = layouts[instance]
                     .get_or_init(|| {
-                        crate::native::configured_arena(center, e, libs, &pins)
+                        crate::native::configured_arena(center, e, &center.osdi_libraries, &pins)
                             .map(|arena| Layout::of(&arena))
                             .map_err(|e| e.to_string())
                     })
                     .as_ref()
                     .map_err(Clone::clone)?;
-                let shifted = crate::native::configured_arena(side, f, libs, &pins)?;
+                let shifted =
+                    crate::native::configured_arena(side, f, &side.osdi_libraries, &pins)?;
                 if nominal.collapsed != shifted.collapsed_pairs()
                     || nominal.mapping != shifted.scatter().node_mapping
                     || nominal.external != shifted.scatter().local_to_external
@@ -501,12 +500,6 @@ pub(super) fn run(
     let mut parameters = Vec::new();
     let mut indices = BTreeMap::new();
     let mut columns = Vec::new();
-    // DeckPlan has verified the selected native libraries.
-    let libs = deck
-        .libraries
-        .iter()
-        .map(|p| unsafe { zams_osdi::OsdiLibrary::load(p) })
-        .collect::<zams_osdi::Result<Vec<_>>>()?;
     let native: Vec<_> = deck
         .elements()
         .iter()
@@ -562,7 +555,7 @@ pub(super) fn run(
             {
                 return Err("draw changes transient mesh or initial conditions".into());
             }
-            let mut delta = changes(deck, &shifted, &layouts, &libs, command, drive_hz)?;
+            let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
             if let Some(grid) = &dc {
                 // A sweep replaces the card bias but retains M. A zero
                 // start hides multiplier changes in the clamped source.
@@ -654,12 +647,12 @@ pub(super) fn run(
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     indices.entry(axis.clone())
                 {
-                    let index =
-                        axis.parameter(nominal, weight, deck, &native, &libs)?
-                            .map(|parameter| {
-                                parameters.push(parameter);
-                                parameters.len() - 1
-                            });
+                    let index = axis
+                        .parameter(nominal, weight, deck, &native)?
+                        .map(|parameter| {
+                            parameters.push(parameter);
+                            parameters.len() - 1
+                        });
                     entry.insert(index);
                 }
                 if let Some(index) = indices[&axis] {
@@ -926,8 +919,8 @@ fn ac_draw_preserves_card_phase_at_zero_and_signed_magnitude() -> Result<()> {
     };
     let center = deck(-1, 30)?;
     let mut sides = [(
-        changes(&center, &deck(-2, -90)?, &[], &[], "acmatch", Some(100.))?,
-        changes(&center, &deck(0, 150)?, &[], &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(-2, -90)?, &[], "acmatch", Some(100.))?,
+        changes(&center, &deck(0, 150)?, &[], "acmatch", Some(100.))?,
     )];
     acmatch::resolve_drives(&center.circuit()?, 100., &mut sides)?;
     let [(lo, hi)] = sides;

@@ -23,8 +23,8 @@
 #endif
 #include "device.h"
 
-OsdiLimFunction OSDI_LIM_TABLE[]={{"fetlim",1,NULL},{"limvds",0,NULL}};
-uint32_t OSDI_LIM_TABLE_LEN=2;
+MOCK_EXPORT OsdiLimFunction OSDI_LIM_TABLE[]={{"fetlim",1,NULL},{"limvds",0,NULL}};
+MOCK_EXPORT uint32_t OSDI_LIM_TABLE_LEN=2;
 typedef double (*Fetlim)(bool,bool*,double,double,double);
 
 static char *node_names[]={"d","g","s","b","di"};

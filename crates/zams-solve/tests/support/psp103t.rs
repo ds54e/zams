@@ -12,7 +12,9 @@ pub fn library() -> Result<PathBuf, Box<dyn std::error::Error>> {
     }
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("psp103t-{}.osdi", std::process::id()));
-    let bundled_compiler = root.join("bin/openvaf-r");
+    let bundled_compiler = root
+        .join("bin/openvaf-r")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let compiler = if bundled_compiler.try_exists()? {
         bundled_compiler
     } else {

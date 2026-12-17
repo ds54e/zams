@@ -790,6 +790,61 @@ mod tests {
     }
 
     #[test]
+    fn process_correlation_rebinds_at_each_sweep_point() -> Result<()> {
+        let stats = statistics(
+            "statistics { process {
+                vary x dist=gauss std=2 vary y dist=gauss std=3
+                correlate param=[x y] cc=rho
+            } }",
+        )?;
+        let defs = BTreeMap::from([
+            ("x".into(), "10".into()),
+            ("y".into(), "20".into()),
+            ("rho".into(), "0".into()),
+        ]);
+        for run in 0..8 {
+            let sample = |rho| {
+                let trial = Trial::new(&stats, Variation::Process);
+                let point = BTreeMap::from([("rho".into(), rho)]);
+                trial.replay(|| {
+                    crate::front::sampled_overrides(&defs, &point, DrawKey::new(42, run), &trial)
+                })
+            };
+            for sign in [1., -1.] {
+                let values = sample(sign)?;
+                let x = (values["x"] - 10.) / 2.;
+                let y = (values["y"] - 20.) / 3.;
+                assert!((y - sign * x).abs() < 1e-12, "{values:?}");
+            }
+            let err = sample(1.25).unwrap_err().to_string();
+            assert!(
+                err.contains("joint.scs") && err.contains("cc=1.25 outside [-1, 1]"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn individually_valid_pairs_can_form_an_invalid_correlation_matrix() {
+        let err = statistics(
+            "statistics { process {
+                vary x dist=gauss std=1 vary y dist=gauss std=1 vary z dist=gauss std=1
+                correlate param=[x y] cc=.9
+                correlate param=[y z] cc=.9
+                correlate param=[x z] cc=-.9
+            } }",
+        )
+        .err()
+        .expect("inconsistent correlations")
+        .to_string();
+        assert!(
+            err.contains("joint.scs") && err.contains("non-PSD correlation matrix"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn mismatch_coefficients_use_the_shared_process_sample() -> Result<()> {
         let source = "statistics {
             process { vary p dist=gauss std=.1 vary q dist=gauss std=.1

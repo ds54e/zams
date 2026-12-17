@@ -21,6 +21,28 @@ pub fn arguments() -> Result<Vec<String>, &'static str> {
         .collect()
 }
 
+/// File probes and canonicalization need the native suffix before Command runs.
+/// Keep explicit extensions (including .exe and custom launchers) intact.
+pub fn executable_path(path: impl Into<PathBuf>) -> PathBuf {
+    let mut path = path.into();
+    if path.extension().is_none() && !env::consts::EXE_EXTENSION.is_empty() {
+        path.set_extension(env::consts::EXE_EXTENSION);
+    }
+    path
+}
+
+pub fn bundled_ngspice(bundle: &Path) -> PathBuf {
+    executable_path(bundle.join("local").join("bin").join("ngspice"))
+}
+
+/// Keep child scratch files in the run directory for both POSIX tools
+/// and native Windows programs using GetTempPath.
+pub fn set_child_temp_dir(command: &mut std::process::Command, dir: &Path) {
+    command.env("TMPDIR", dir);
+    #[cfg(windows)]
+    command.env("TMP", dir).env("TEMP", dir);
+}
+
 pub struct Setting(&'static [&'static str]);
 
 pub const OSDI_DIR: Setting = Setting(&["ZAMS_OSDI_DIR"]);
@@ -97,6 +119,50 @@ pub fn osdi_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_executables_preserve_directories_and_explicit_extensions() {
+        let dir = Path::new("tool kit").join("v1.0");
+        let name = format!("ngspice{}", env::consts::EXE_SUFFIX);
+        assert_eq!(executable_path(dir.join("ngspice")), dir.join(name));
+        for explicit in ["tool.exe", "tool.EXE", "tool.cmd"] {
+            let path = dir.join(explicit);
+            assert_eq!(executable_path(&path), path);
+        }
+    }
+
+    #[test]
+    fn absolute_settings_require_a_fully_qualified_native_path() {
+        for value in [r"C:\Program Files\ZAMS", r"\\server\share\model kit"] {
+            let path = absolute("ZAMS_OSDI_DIR", value.into());
+            if cfg!(windows) {
+                assert_eq!(path.unwrap().as_os_str(), value);
+            } else {
+                assert!(path.is_err());
+            }
+        }
+        for value in [r"C:models", r"\models", "models"] {
+            assert_eq!(
+                absolute("ZAMS_OSDI_DIR", value.into()).unwrap_err(),
+                "ZAMS_OSDI_DIR must be an absolute path"
+            );
+        }
+    }
+
+    #[test]
+    fn child_temp_settings_use_the_same_run_directory() {
+        let dir = Path::new(r"C:\Users\テスト\run 1");
+        let mut command = std::process::Command::new("ngspice");
+        set_child_temp_dir(&mut command, dir);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            let value = command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value);
+            let required = name == "TMPDIR" || cfg!(windows);
+            assert_eq!(value, required.then_some(dir.as_os_str()), "{name}");
+        }
+    }
 
     #[test]
     fn preferred_name_wins_and_empty_or_missing_values_fall_back() {

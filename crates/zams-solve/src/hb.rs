@@ -6,6 +6,9 @@ use crate::sparse_lu::{ComplexGpLu, CscPattern, PatternMap, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "hb/preconditioner.rs"]
+mod preconditioner;
+use preconditioner::{BandSolves, MeanRows, Operator};
 #[path = "hb/scratch.rs"]
 mod scratch;
 use scratch::{resize_rows, HbGmresScratch, PhaseGrid, TransformBuffers};
@@ -385,7 +388,7 @@ fn collocation_size(k: usize) -> Result<usize> {
     Ok((4 * k).next_power_of_two().max(16))
 }
 
-fn driven_grid(f0: f64, k: usize, oversampling: usize) -> Result<usize> {
+fn driven_grid(behavioral: bool, f0: f64, k: usize, oversampling: usize) -> Result<usize> {
     if !f0.is_finite() || f0 <= 0. {
         return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
             "harmonic balance requires finite f0 > 0, got {f0} Hz"
@@ -399,7 +402,7 @@ fn driven_grid(f0: f64, k: usize, oversampling: usize) -> Result<usize> {
         )));
     }
     let n = (base * oversampling).next_power_of_two();
-    if !(TAU * f0 * (verification_size(n) / 2) as f64).is_finite() {
+    if !(TAU * f0 * (verification_size(n, behavioral) / 2) as f64).is_finite() {
         return Err(HbInputDiagnostic::InvalidFrequency.error(format!(
             "harmonic balance frequency grid overflow at f0={f0:e} Hz"
         )));
@@ -407,8 +410,11 @@ fn driven_grid(f0: f64, k: usize, oversampling: usize) -> Result<usize> {
     Ok(n)
 }
 
-fn verification_size(n: usize) -> usize {
-    (16 * n).max(1024)
+fn verification_size(n: usize, behavioral: bool) -> usize {
+    // Behavioral laws can switch inside a narrow voltage interval
+    // without any tangent on the Newton grid. Resolve at least 1/8192
+    // of a cycle before accepting their out-of-band residual.
+    (16 * n).max(if behavioral { 8192 } else { 1024 })
 }
 
 impl Circuit {
@@ -450,7 +456,7 @@ impl Circuit {
     }
 
     fn hb_forcing(&self, f0: f64, k: usize) -> Result<()> {
-        driven_grid(f0, k, 1)?;
+        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
         self.hb_drives([f0])?;
         Ok(())
     }
@@ -639,7 +645,7 @@ impl Circuit {
         division: usize,
         fundamental: &[Z],
     ) -> Result<(HarmonicBalance, usize)> {
-        driven_grid(f0, k, 1)?;
+        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
         if !(2..=k).contains(&division)
             || fundamental.len() != self.core.init.len()
             || fundamental.iter().any(|z| !z.is_finite())
@@ -698,7 +704,7 @@ impl Circuit {
                 "harmonic balance does not support {control}"
             )));
         }
-        let n = driven_grid(f0, k, oversampling)?;
+        let n = driven_grid(self.core.has_behavioral_sources, f0, k, oversampling)?;
         let (bias, [drive]) = self.hb_drives([f0])?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let waves = (0..=k)
@@ -925,6 +931,9 @@ impl PhaseSamples {
         ac_magnitudes: &[f64],
         outputs: (&mut Vec<f64>, &mut Vec<f64>),
     ) -> Result<()> {
+        if s.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite harmonic balance phase state"));
+        }
         circuit.hb_sample_phase(s, outputs.0, outputs.1, &mut self.scale[0])?;
         if mode != SampleMode::LineSearch {
             let (g, c) = circuit.transient_jacobians(0., s)?;
@@ -1176,7 +1185,10 @@ impl DrivenSystem {
     // between the original mesh and its half-step shift. Inspect all bins so
     // short conduction pulses cannot fold solely into the retained band.
     fn verify(&self, x: &[Vec<Z>]) -> Result<()> {
-        let n = verification_size(self.system.n);
+        let n = verification_size(
+            self.system.n,
+            self.system.workers[0].core.has_behavioral_sources,
+        );
         let mut grid = PhaseGrid::default();
         let samples = self
             .system
@@ -1445,57 +1457,30 @@ fn scaled_peak(
     peak
 }
 
-// The target pattern is fixed for the lifetime of Blocks. Flow and charge
-// may have different CSR layouts, and a nonlinear stamp can change either
-// layout between phases even when the total number of entries is unchanged.
-#[derive(Default)]
-struct CsrSlots {
-    csr_to_csc: Vec<usize>,
-}
-
-impl CsrSlots {
-    fn accumulate(
-        &mut self,
-        pattern: &CscPattern,
-        matrix: &Matrix,
-        mut add: impl FnMut(usize, f64),
-    ) {
-        self.csr_to_csc.resize(matrix.nnz(), usize::MAX);
-        let mut slots = self.csr_to_csc.iter_mut();
-        for i in 0..matrix.dim() {
-            for &(j, value) in matrix.row(i) {
-                let dst = slots.next().unwrap();
-                let start = pattern.col_ptr[j];
-                let end = pattern.col_ptr[j + 1];
-                // Validate both coordinates before using a cached slot.
-                if !(start..end).contains(dst) || pattern.row_idx[*dst] != i {
-                    let Ok(offset) = pattern.row_idx[start..end].binary_search(&i) else {
-                        // As in a gather over the fixed CSC pattern, a stamp
-                        // outside the preconditioner contributes no entry.
-                        continue;
-                    };
-                    *dst = start + offset;
-                }
-                add(*dst, value);
-            }
-        }
-    }
-}
-
 struct HarmonicBlock {
     lu: ComplexGpLu,
     values: Vec<Z>,
     minor: Vec<Z>,
 }
 
+fn wave_slot(pattern: &CscPattern, row: usize, col: usize) -> Result<usize> {
+    if col < pattern.n {
+        let start = pattern.col_ptr[col];
+        if let Ok(offset) = pattern.row_idx[start..pattern.col_ptr[col + 1]].binary_search(&row) {
+            return Ok(start + offset);
+        }
+    }
+    Err(error("missing harmonic wave stamp slot"))
+}
+
 struct Blocks {
     linear_solves: usize,
-    flow_slots: CsrSlots,
-    charge_slots: CsrSlots,
+    rows: MeanRows,
     pattern: CscPattern,
     factors: Vec<HarmonicBlock>,
     mean: Vec<(f64, f64)>,
-    probe: Option<auto::Probe>,
+    clamp: Option<auto::ProbeClamp>,
+    solves: BandSolves,
 }
 
 impl Blocks {
@@ -1511,12 +1496,12 @@ impl Blocks {
             None => CscPattern::from_matrix(g)?,
         };
         let mut blocks = Self {
+            clamp: probe.map(|p| p.prepare_clamp(&pattern)),
+            solves: BandSolves::new(1, &pattern, count),
+            rows: MeanRows::new(&pattern, csr_to_csc),
             pattern,
-            flow_slots: CsrSlots { csr_to_csc },
-            charge_slots: CsrSlots::default(),
             factors: Vec::with_capacity(count),
             mean: Vec::new(),
-            probe,
             linear_solves: 0,
         };
         if count > 0 {
@@ -1542,25 +1527,6 @@ impl Blocks {
         Ok(())
     }
 
-    fn mean_jacobian(&mut self, jacobians: &[Jacobian]) {
-        let mean = &mut self.mean;
-        mean.clear();
-        mean.resize(self.pattern.row_idx.len(), (0., 0.));
-        // Scatter in sample order to preserve the reduction at every slot.
-        for (g, c) in jacobians {
-            self.flow_slots
-                .accumulate(&self.pattern, g, |s, v| mean[s].0 += v);
-            self.charge_slots
-                .accumulate(&self.pattern, c, |s, v| mean[s].1 += v);
-        }
-        for (g, c) in mean {
-            *g /= jacobians.len() as f64;
-            *c /= jacobians.len() as f64;
-        }
-    }
-
-    // Diagonal blocks of the exact Jacobian: the zeroth Fourier coefficients
-    // of dF/dx and dQ/dx, plus the exact linear wave terms at each frequency.
     fn factor(
         &mut self,
         workers: usize,
@@ -1568,22 +1534,34 @@ impl Blocks {
         waves: &[Vec<WaveTerm>],
         omega: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
-        self.mean_jacobian(jacobians);
+        self.factor_with(workers, jacobians, omega, |pattern, h, values| {
+            for &(row, col, gain) in &waves[h] {
+                values[wave_slot(pattern, row, col)?] += gain;
+            }
+            Ok(())
+        })
+    }
+
+    // Diagonal blocks of the exact Jacobian: the zeroth Fourier coefficients
+    // of dF/dx and dQ/dx, plus the exact linear wave terms at each frequency.
+    fn factor_with(
+        &mut self,
+        workers: usize,
+        jacobians: &[Jacobian],
+        omega: impl Fn(usize) -> f64 + Sync,
+        stamp: impl Fn(&CscPattern, usize, &mut [Z]) -> Result<()> + Sync,
+    ) -> Result<()> {
         let pattern = &self.pattern;
+        self.rows
+            .compute(workers, pattern, jacobians, &mut self.mean)?;
         parallel(&mut self.factors, workers, 1, |h, block| {
             let w = omega(h);
             let a = &mut block.values;
             a.clear();
             a.extend(self.mean.iter().map(|&(g, c)| Z::new(g, w * c)));
-            for &(i, j, gain) in &waves[h] {
-                let start = pattern.col_ptr[j];
-                let slot = pattern.row_idx[start..pattern.col_ptr[j + 1]]
-                    .binary_search(&i)
-                    .map_err(|_| error("missing harmonic wave stamp slot"))?;
-                a[start + slot] += gain;
-            }
-            let values = if let (1, Some(probe)) = (h, self.probe) {
-                probe.clamp_into(pattern, a, &mut block.minor);
+            stamp(pattern, h, a)?;
+            let values = if let (1, Some(clamp)) = (h, &self.clamp) {
+                clamp.apply(a.iter().copied(), &mut block.minor);
                 &block.minor
             } else {
                 &block.values
@@ -1593,20 +1571,24 @@ impl Blocks {
                 .factor_if_changed(values)
                 .map_err(|e| error(format!("harmonic {h} preconditioner: {e}")))
         })?;
+        self.solves = BandSolves::new(workers, pattern, self.factors.len());
         Ok(())
     }
 
     #[cfg(test)]
     fn solve(&self, mut rhs: Spectrum) -> Vec<f64> {
-        let mut work = vec![Z::default(); self.pattern.n];
-        self.solve_into(&mut rhs, &mut work);
+        self.solve_into(&mut rhs, &mut Vec::new());
         pack(&rhs)
     }
 
-    fn solve_into(&self, rhs: &mut [Vec<Z>], work: &mut [Z]) {
-        for (block, column) in self.factors.iter().zip(rhs) {
-            block.lu.solve(column, work);
-        }
+    fn solve_into(&self, rhs: &mut [Vec<Z>], work: &mut Vec<Z>) {
+        self.solve_bands(0, rhs, work, Operator::Forward);
+    }
+
+    fn solve_bands(&self, first: usize, rhs: &mut [Vec<Z>], work: &mut Vec<Z>, op: Operator) {
+        self.solves.apply(rhs, 1, work, |i, column, scratch| {
+            op.solve(&self.factors[first + i].lu, &mut column[0], scratch);
+        });
     }
 }
 

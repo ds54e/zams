@@ -1,8 +1,8 @@
 //! Adaptive transient accuracy on biased, oscillating and switched circuits.
 use std::f64::consts::TAU;
 use zams_solve::{
-    parse_spice_str, CircuitBuilder, Config, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Method,
-    Node, Quadratic, Result, Simulator, Source, Switch, GROUND,
+    parse_spice_str, AnalyticWaveform, CircuitBuilder, Config, DeviceEval, EvalFlags, EvalPoint,
+    LocalStamp, Method, Node, Quadratic, Result, Simulator, Source, Switch, GROUND,
 };
 
 // Include every accepted time and MNA state in the comparison, as well
@@ -610,6 +610,110 @@ C1 q 0 50f
                 sim.trajectory_hash,
                 (stats.accepted, stats.rejection_reasons, trace),
             ))
+        })?;
+    }
+    Ok(())
+}
+
+// K cards reach the solver as a mutual flux law on the winding currents.
+struct Mutual([Node; 2], f64);
+
+impl DeviceEval for Mutual {
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        false
+    }
+    fn charge_entry(&self, r: usize, c: usize) -> bool {
+        r != c
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.q.copy_from_slice(&[-self.1 * p.x[1], -self.1 * p.x[0]]);
+        s.jq[1] = -self.1;
+        s.jq[2] = -self.1;
+        EvalFlags::default()
+    }
+}
+
+#[test]
+fn issue_404_perfect_transformer_driven_through_ten_milliohms() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let drive = AnalyticWaveform::parse("sin", &[0., 1., 10e3], 1e-6, 200e-6)?;
+    b.voltage(input, GROUND, Source::Analytic(drive));
+    let p = b.node("p");
+    b.resistor(input, p, 0.01);
+    let l = 1e-3;
+    let ip = b.inductor(p, GROUND, l);
+    let s = b.node("s");
+    let is = b.inductor(s, GROUND, l);
+    // Match the K card's multiplication order even for identical windings.
+    let k = 1.;
+    b.record_sens_mutual("k1", (ip, is), (l, l), k);
+    b.device(Box::new(Mutual([ip, is], k * l.sqrt() * l.sqrt())));
+    b.resistor(s, GROUND, 0.1);
+    let circuit = b.build()?;
+    for print_step in ["1u", "500n"] {
+        let deck = parse_spice_str(&format!("transformer\n.tran {print_step} 200u"), None)?;
+        deterministic(|osdi_workers| {
+            let mut sim = Simulator::new(
+                circuit.worker_clone()?,
+                Config {
+                    osdi_workers,
+                    ..deck.transient_config()?
+                },
+                vec![],
+                true,
+            )?;
+            // Sample the unmodified adaptive mesh, without forcing a step at the peak.
+            let peak = loop {
+                let (step, _) = sim.step(200e-6)?;
+                if step.end >= 25e-6 {
+                    break step.node_at(s, (25e-6 - step.start) / (step.end - step.start));
+                }
+            };
+            assert!((peak - 0.908959).abs() < 1e-6, "{print_step}: {peak}");
+            sim.advance(200e-6)?;
+            assert_eq!(sim.time, 200e-6);
+            Ok((sim.trajectory_hash, peak.to_bits()))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_453_differentiator_crosses_pulse_edge_with_rout_first_or_last() -> Result<()> {
+    let stages = "Vin in 0 PULSE(0 0.1 10u 1u 1u 50u 100u)
+Ci in a 1n
+Ri a m 1k
+Rf m out 20k
+Cf m out 100p
+Gamp 0 pole 0 m 10m
+Rdom pole 0 10meg
+Cdom pole 0 1n
+Gbuf 0 out pole 0 1m";
+    let rout = "Rout out 0 1k";
+    for (first, last) in [(rout, stages), (stages, rout)] {
+        let text = format!("* differentiator\n{first}\n{last}\n.tran 100n 20u 0 1n");
+        deterministic(|workers| {
+            let mut sim = deck_sim(&text, workers, true)?;
+            let out = sim.circuit.node("out").unwrap();
+            sim.advance(12e-6)?;
+            let v = sim.voltage(out);
+            assert!((v + 0.387181).abs() < 1e-6, "first card: {first}, out={v}");
+            sim.advance(20e-6)?;
+            assert_eq!(sim.time, 20e-6);
+            Ok((sim.trajectory_hash, v.to_bits()))
         })?;
     }
     Ok(())

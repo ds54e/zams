@@ -4,13 +4,14 @@ import csv
 import io
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
 import sys
 import tempfile
 
-cli, bundle = map(Path, sys.argv[1:])
+cli, bundle = (Path(arg).resolve() for arg in sys.argv[1:])
 example = Path(__file__).resolve().parents[2] / "examples/hbmatch.scs"
 
 
@@ -105,7 +106,7 @@ def foundry(tmp):
     if not (lib.is_file() and model.is_file()):
         print("SG13G2 bundle unavailable")
         return
-    ng = bundle / "local/bin/ngspice"
+    ng = bundle / "local/bin" / ("ngspice.exe" if os.name == "nt" else "ngspice")
     assert b"ngspice-47" in subprocess.check_output([ng, "--version"])
     body = f"""SG13G2 common source
 .include "{model}"

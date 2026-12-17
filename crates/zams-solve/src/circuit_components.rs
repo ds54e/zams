@@ -247,6 +247,54 @@ impl Circuit {
         Ok(dc_boundaries)
     }
 
+    // A branch with an otherwise resistive KCL row can follow the
+    // interpolated voltages after a restart. A resistor may lead to a
+    // switched or reactive load, so propagate vetoes through resistors
+    // without joining independent networks through ground.
+    pub(crate) fn resistively_loaded_branches(&self) -> Vec<bool> {
+        let c = &self.core;
+        let veto = c.init.len();
+        let mut sets = Components::new(veto + 1);
+        let mut branches = vec![0usize; veto];
+        self.visit_connections(|stamp, pins| {
+            let rows = match stamp {
+                Stamp::Linear(_) => {
+                    let [p, n, a, b] = pins else { unreachable!() };
+                    if (p, n) == (a, b) {
+                        if *p != GROUND && *n != GROUND {
+                            sets.join(p.0, n.0);
+                        }
+                        return;
+                    }
+                    // KVL branch current injected into the terminal pair.
+                    if *b == GROUND && *a != GROUND && self.source_branch(a.0) {
+                        for &node in &[*p, *n] {
+                            if node != GROUND {
+                                branches[node.0] += 1;
+                            }
+                        }
+                        return;
+                    }
+                    &pins[..2]
+                }
+                _ => pins,
+            };
+            for &node in rows {
+                if node != GROUND {
+                    sets.join(veto, node.0);
+                }
+            }
+        });
+        let mut resistive = vec![false; veto];
+        for law in &c.kvl {
+            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+            resistive[law.row.0] = [p, n].into_iter().any(|node| {
+                node != GROUND && branches[node.0] == 1 && sets.root(node.0) != sets.root(veto)
+            });
+        }
+        resistive
+    }
+
     pub(super) fn branch_used_by_other_element(&self, kvl: &Kvl) -> bool {
         let mut used = false;
         self.visit_connections(|stamp, pins| {

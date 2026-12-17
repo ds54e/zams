@@ -1,6 +1,8 @@
 //! Offline mismatch qualification against independently configured native cards.
 #[path = "support/mock_mos.rs"]
 mod fixture;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 #[path = "support/geometry_probe.rs"]
@@ -148,7 +150,6 @@ fn configured_alias_multiplicity_and_fingers_reach_sensitivity_and_mismatch() ->
     }
 
     check_finger_scaling(&c, false)?;
-    std::fs::remove_file(lib).unwrap();
     Ok(())
 }
 
@@ -159,7 +160,6 @@ fn swgeo_selects_per_finger_or_total_width() -> Result<()> {
         let c = geometry_circuit(&lib, &format!("swgeo={mode}"))?;
         check_finger_scaling(&c, mode == 0)?;
     }
-    std::fs::remove_file(lib).unwrap();
     Ok(())
 }
 
@@ -167,13 +167,9 @@ fn swgeo_selects_per_finger_or_total_width() -> Result<()> {
 fn psp103_total_width_gives_the_same_draw_for_one_and_four_fingers() -> Result<()> {
     let root = osdi_dir::osdi_dir();
     let offline = std::env::var_os("ZAMS_OSDI_DIR").is_none() && !root.try_exists().unwrap();
-    let (lib, model, pins, parameter) = if offline {
-        (
-            geometry_probe(Some("-DGEOMETRY_SWITCH")),
-            "geometry_probe",
-            "d 0",
-            "l",
-        )
+    let probe = offline.then(|| geometry_probe(Some("-DGEOMETRY_SWITCH")));
+    let (lib, model, pins, parameter) = if let Some(probe) = &probe {
+        (probe.to_path_buf(), "geometry_probe", "d 0", "l")
     } else {
         (
             root.join("osdi/psp103.osdi"),
@@ -197,9 +193,6 @@ fn psp103_total_width_gives_the_same_draw_for_one_and_four_fingers() -> Result<(
     let one = draw(1)?;
     assert!(one.is_finite() && one != 0.);
     assert_eq!(one, draw(4)?);
-    if offline {
-        std::fs::remove_file(lib).unwrap();
-    }
     Ok(())
 }
 
@@ -237,7 +230,6 @@ fn hb_geometry_partial_checks_aliased_flow_and_charge_independently() -> Result<
         "alias\npre_osdi {}\n.model geom geometry_probe\nV1 d 0 SIN(0 1 1 0 0 90)\nN1 d 0 geom w=1 l=1",
         lib.display()), None)?;
     let c = unsafe { deck.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let output = (c.branch("v1").unwrap(), GROUND);
     let orbit = c.harmonic_balance(1., 1)?;
     for (h, kind) in [
@@ -306,7 +298,6 @@ fn repeated_alias_draws_start_with_cold_switches() -> Result<()> {
         None,
     )?;
     let c = unsafe { deck.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let before = c.dc(0., &Backend::Auto)?;
     let specs = ["l", "W"].map(|parameter| PelgromParameter {
         instance: 0,

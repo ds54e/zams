@@ -1,4 +1,6 @@
 //! Berkeley BSIM4 (ECL-2.0) four-terminal devices and a differential current switch.
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 #[path = "support/tier2.rs"]
@@ -171,6 +173,73 @@ fn bsim4_ecl_dc_ac_tran_1t_20t_zero_ulp() -> Result<()> {
     differential(path)
 }
 
+#[test]
+fn limiter_chord_saves_jacobians_and_replays_at_one_and_twenty_workers() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let mut src = String::from(
+        "shared gate with a small ramp followed by a switching edge
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vg g 0 PWL(0 0.2 20p 0.2005 40p 1.8 60p 1.798)
+",
+    );
+    // Each batch has a private drain and shares the gate and supply.
+    for bank in 0..20 {
+        writeln!(src, "R{bank} d d{bank} 10").unwrap();
+        for i in 0..64 {
+            writeln!(src, "M{bank}_{i} d{bank} g 0 0 dut w=1u l=0.5u").unwrap();
+        }
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            backend: Backend::Sparse,
+            method: Method::BackwardEuler,
+            osdi_workers,
+            adaptive: false,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(build_fixture(&deck)?, config, vec![], true)?;
+        let mark = sim.snapshot()?;
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let mut bits = vec![];
+            let before = sim.circuit.newton_timing();
+            sim.step(20e-12)?;
+            let after = sim.circuit.newton_timing();
+            let iterations = after.newton_iters_total() - before.newton_iters_total();
+            let jacobians = after.osdi_newton_evals - before.osdi_newton_evals;
+            // The second correction uses a residual-only pass and the
+            // original factor. A fresh unlimited endpoint is still required.
+            assert_eq!((iterations, jacobians), (2, 1));
+            assert!(sim.stats.last_linear.reused_factor);
+            assert!(after.osdi_residual_evals - before.osdi_residual_evals >= 2);
+            for t in [20e-12, 40e-12, 60e-12] {
+                sim.advance(t)?;
+                bits.push(sim.trajectory_hash);
+                for row in [
+                    &sim.x[..],
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                    sim.accepted_osdi_states(0).unwrap(),
+                    sim.accepted_osdi_states(1279).unwrap(),
+                ] {
+                    bits.extend(row.iter().map(|v| v.to_bits()));
+                }
+            }
+            Ok(bits)
+        };
+        let reference = trace(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(trace(&mut sim)?, reference);
+        Ok(reference)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
 fn differential(path: PathBuf) -> Result<()> {
     let mut src = String::from(
         "differential pair
@@ -308,42 +377,574 @@ Xnat dnat nat 0 0 gf180mcu_fd_pr__nfet_06v0_nvt w=2u l=1.8u
 }
 
 #[test]
+fn gf180mcu_6v_bins_match_ngspice47_across_temperature() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    // Signed drain currents in A from ngspice-47, using unbinned BSIM4
+    // 4.8.3 cards with the fixture's TOXE and VTH0, SI dimensions and NF=2.
+    // The .7 um device sits on the shared length edge. The native device
+    // needs W/NF >= .8 um, so dividing the width twice would miss its bin.
+    for (temp, expected) in [
+        (
+            -40,
+            [9.13179210e-6, 2.00836081e-5, -7.19629956e-6, 8.48112820e-5],
+        ),
+        (
+            27,
+            [7.59875306e-6, 1.57714083e-5, -5.66949248e-6, 6.18762950e-5],
+        ),
+        (
+            125,
+            [6.09395572e-6, 1.19482388e-5, -4.32445284e-6, 4.32267816e-5],
+        ),
+    ] {
+        let mut src = format!(
+            "GF180MCU 6 V devices
+            .options scale=1u tnom=27
+            .temp {temp}
+            .param fnoicor=0 sw_stat_mismatch=0
+            .lib 'tests/support/gf180_bins.lib' typical
+            Vshort a 0 1.5
+            Vedge b 0 1.5
+            Vp c 0 -1.5
+            Vnat d 0 1.5
+            .subckt row a b c d
+            Xshort a a 0 0 gf180mcu_fd_pr__nfet_06v0 l=.6 w=2 nf=2
+            Medge b b 0 0 nfet_06v0 l=.7 w=2 nf=2
+            Xp c c 0 0 gf180mcu_fd_pr__pfet_06v0 l=.5 w=2 nf=2
+            Xnat d d 0 0 gf180mcu_fd_pr__nfet_06v0_nvt l=1.8 w=2 nf=2
+            .ends
+"
+        );
+        // Give each of the 20 workers a full 64-device batch.
+        const ROWS: u32 = 320;
+        for i in 0..ROWS {
+            writeln!(src, "X{i} a b c d row").unwrap();
+        }
+        let ids = mos_currents(&src, path.clone(), &["vshort", "vedge", "vp", "vnat"])?;
+        for (id, reference) in ids.into_iter().zip(expected) {
+            close(id / f64::from(ROWS), reference);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_terminal_charge_and_capacitance_columns_balance() -> Result<()> {
+    let lib = native::build_dir().join("bsim_charge.osdi");
+    let mock =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
+    native::compile(&mock, &lib, &["-DBSIM3_CHARGE"]);
+    // Exercise a full batch per worker locally and the same probes on the
+    // native BSIM3 card when available. Keep all four return paths visible.
+    let native = std::env::var_os("ZAMS_BSIM3_OSDI").map(|p| (PathBuf::from(p), false));
+    for (library, is_mock) in std::iter::once((lib, true)).chain(native) {
+        let count = if is_mock { 20 * 64 } else { 1 };
+        let mut src = String::from("BSIM3 charge\n.model nb nmos level=49 version=3.3.0\n");
+        for i in 0..count {
+            writeln!(src, "M{i} d g s b nb l=1u w=4u").unwrap();
+        }
+        let mut deck = parse_spice_str(&src, None)?;
+        deck.libraries.push(library);
+        let run = |workers| -> Result<_> {
+            let c = build_fixture(&deck)?;
+            c.set_osdi_workers(workers);
+            let pins = ["d", "g", "s", "b"].map(|name| c.node(name).unwrap().0);
+            let mut bits = Vec::new();
+            for bulk in [-0.2, -0., 0., 0.05] {
+                let mut x = c.initial();
+                for (pin, v) in pins.into_iter().zip([0.8, 1.2, 0., bulk]) {
+                    x[pin] = v;
+                }
+                let q = c.charges(&x)?;
+                let (_, cap) = c.transient_jacobians(0., &x)?;
+                assert!(q[pins[1]].abs() > 0. && cap.get(pins[1], pins[1]) > 0.);
+                if is_mock {
+                    // Missing a whole device would still leave a balanced stamp.
+                    // Each gate stores 1 pF * 0.4 V + 3 pF * 1.2 V.
+                    close(q[pins[1]], f64::from(count) * 4e-12);
+                    close(cap.get(pins[1], pins[1]), f64::from(count) * 4e-12);
+                }
+                let mut check = |values: [f64; 4]| {
+                    let norm: f64 = values.iter().map(|v| v.abs()).sum();
+                    assert!(
+                        norm.is_finite() && values.iter().sum::<f64>().abs() <= 1e-9 * norm,
+                        "Vbs={bulk:?}, terminals={values:?}"
+                    );
+                    bits.extend(values.map(f64::to_bits));
+                };
+                check(pins.map(|i| q[i]));
+                for j in pins {
+                    check(pins.map(|i| cap.get(i, j)));
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn bsim3v3_native_geometry_bins() -> Result<()> {
+    const ROWS: usize = 256;
     let mut src = String::from("BSIM3 native binning
 .model nb.1 nmos level=8 version=3.3.0 binunit=1 tox=8n vtho=.5 lvtho=.1 wvtho=.08 pvtho=.04 lmin=.2u lmax=1u wmin=.2u wmax=5u
 .model nb.2 nmos level=49 version=3.3 binunit=1 tox=8n vth0=.5 lmin=1u lmax=2u wmin=.2u wmax=5u
 .model reference nmos level=49 tox=8n vth0=.78
 .model pb pmos level=53 tox=8n vth0=-.5
+.model pt.1 pmos level=53 version=3.3.0 tox=8n vth0=-.8 lmin=.5u lmax=2u wmin=1u wmax=2u
+.model pt.2 pmos level=53 version=3.3.0 tox=8n vth0=-.5 tnom=35 lmin=.5u lmax=2u wmin=2u wmax=4u
+.temp 27
 Vd d 0 1.5
 Vr r 0 1.5
 Vg g 0 2
 Vp p 0 -1.5
 Vb b 0 1.5
 Vsi si 0 1.5
+Vcold cold 0 -1.5
+Vcoldref coldref 0 -1.5
+Vhot hot 0 -1.5
+Vhotref hotref 0 -1.5
 .model metric nmos level=49 binunit=2 tox=8n vth0=.5 lvth0=1e-7 wvth0=8e-8 pvth0=4e-14
-.subckt devices d g r p b si
+.subckt devices d g r p b si cold coldref hot hotref
 M1 d g 0 0 nb l=.5u w=2u
 M2 r g 0 0 reference l=.5u w=2u
 M3 p p 0 0 pb l=1u w=2u
 M4 b g 0 0 nb l=1u w=2u
 M5 si g 0 0 metric l=.5u w=2u
+M6 cold p 0 0 pt l=1u w=2u dtemp=-67
+M7 coldref p 0 0 pt.2 l=1u w=2u temp=-40
+M8 hot p 0 0 pt l=1u w=2u dtemp=98
+M9 hotref p 0 0 pt.2 l=1u w=2u temp=125
 .ends
 ");
-    for i in 0..256 {
-        writeln!(src, "X{i} d g r p b si devices").unwrap();
+    for i in 0..ROWS {
+        writeln!(src, "X{i} d g r p b si cold coldref hot hotref devices").unwrap();
     }
     let deck = parse_spice_str(&src, None)?;
     let elements = deck.elements();
     let elements: Vec<_> = elements.iter().filter(|e| e.kind == 'm').collect();
-    assert_eq!(elements.len(), 1280);
-    assert_eq!(elements[0].args[0], "nb%2e1");
-    assert_eq!(elements[3].args[0], "nb%2e2");
+    assert_eq!(elements.len(), ROWS * 9);
+    for row in elements.as_chunks::<9>().0 {
+        assert_eq!(row[0].args[0], "nb%2e1");
+        assert_eq!(row[3].args[0], "nb%2e2");
+        assert!(row[5..].iter().all(|m| m.args[0] == "pt%2e2"));
+    }
     let Some(path) = std::env::var_os("ZAMS_BSIM3_OSDI") else {
         return Ok(());
     };
-    let ids = mos_currents(&src, path.into(), &["vd", "vr", "vp", "vb", "vsi"])?;
+    let ids = mos_currents(
+        &src,
+        path.into(),
+        &[
+            "vd", "vr", "vp", "vb", "vsi", "vcold", "vcoldref", "vhot", "vhotref",
+        ],
+    )?;
     assert!(ids[0] > 1e-6 && ids[2] < -1e-6 && ids[3] > 1e-6, "{ids:?}");
     close(ids[0], ids[1]);
     close(ids[4], ids[1]);
+    // Matching explicit and automatic bins must agree at each local
+    // temperature, without sharing a cached current across temperatures.
+    close(ids[5], ids[6]);
+    close(ids[7], ids[8]);
+    // ngspice-47, unbinned level 49 with the pt.2 parameters and TNOM=35.
+    // Use separate .temp runs at -40 and 125 to check local temperature.
+    close(ids[5] / ROWS as f64, -4.59920874e-5);
+    close(ids[7] / ROWS as f64, -2.07878812e-5);
     Ok(())
+}
+
+#[test]
+fn gf180_scaled_bin_charge_and_correlated_noise_match_explicit_member() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let run = |model: &str, local: &str, workers| -> Result<_> {
+        let mut deck = parse_spice_str(
+            &format!(
+                "GF180 shared edge
+            .options scale=1u temp=27 tnom=25
+            .model nmos_3p3.0 nmos level=54 lmin=.28u lmax=1u wmin=.5u wmax=1u vth0=.8
+            .model nmos_3p3.1 nmos level=54 lmin=.28u lmax=1u wmin=1u wmax=4u
+            + version=4.83 vth0=.55 k1=.53 k2=-.0186 tnoimod=2 fnoimod=0 kf=0
+            Vdd dd 0 1.8
+            Vin src 0 1 AC 1
+            Rd dd d 50
+            Rg src g 50
+            M1 d g 0 0 {model} w=2 l=.5 nf=2 {local}
+            M2 d g 0 0 {model} w=4 l=.5 nf=4 {local}"
+            ),
+            None,
+        )?;
+        deck.libraries.push(path.clone());
+        let c = build_fixture(&deck)?;
+        c.set_osdi_workers(workers);
+        let x = c.dc(0., &Backend::Sparse)?;
+        let q = c.charges(&x)?;
+        assert!(q.iter().all(|v| v.is_finite()) && q.iter().any(|v| *v != 0.));
+        let output = (c.node("d").unwrap(), zams_solve::GROUND);
+        let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e9).collect();
+        let ranked =
+            c.ranked_noise_sweep(&grid, output, "vin", usize::MAX, workers, &Backend::Sparse)?;
+        let mut bits: Vec<_> = x.into_iter().chain(q).map(f64::to_bits).collect();
+        for p in ranked {
+            assert_eq!(
+                p.contributors
+                    .iter()
+                    .filter(|(name, v)| name.ends_with(".corl") && *v > 0.)
+                    .count(),
+                2
+            );
+            let hz = p.point.frequency_hz;
+            let scalar =
+                c.noise_sweep_with_workers(&[hz], output, "vin", workers, &Backend::Sparse)?[0];
+            let psd = |p: zams_solve::NoisePoint| [p.output_psd, p.input_psd].map(f64::to_bits);
+            assert_eq!(psd(p.point), psd(scalar), "at {hz} Hz");
+            bits.extend(psd(scalar));
+        }
+        Ok(bits)
+    };
+    let reference = run("nmos_3p3.1", "temp=57", 1)?;
+    for workers in [1, 20] {
+        assert_eq!(
+            run("gf180mcu_fd_pr__nfet_03v3", "dtemp=30", workers)?,
+            reference
+        );
+    }
+    Ok(())
+}
+
+// Cross the 256-point native tape boundary with unsorted, repeated frequencies.
+// Compare each returned row with a fresh scalar solve at the requested frequency.
+fn check_binned_noise(
+    deck: &SpiceDeck,
+    source: &str,
+    check: impl Fn(f64, &[(std::sync::Arc<str>, f64)]),
+) -> Result<()> {
+    let frequencies = [1e6, 1., 1., 1e6, 1.];
+    let grid: Vec<_> = frequencies.into_iter().cycle().take(259).collect();
+    let bits =
+        |p: zams_solve::NoisePoint| [p.frequency_hz, p.output_psd, p.input_psd].map(f64::to_bits);
+    let run = |workers| -> Result<_> {
+        let c = build_fixture(deck)?;
+        c.set_osdi_workers(workers);
+        let output = (c.node("d").unwrap(), zams_solve::GROUND);
+        let scalar = |hz| -> Result<_> {
+            let p =
+                c.noise_sweep_with_workers(&[hz], output, source, workers, &Backend::Sparse)?[0];
+            assert!(p.output_psd > 0. && p.input_psd > 0.);
+            Ok(bits(p))
+        };
+        let low = scalar(1.)?;
+        let high = scalar(1e6)?;
+        // Reject DC even for a card with zero flicker power. The offending
+        // index refers to the original grid, before sorting for the tape.
+        let err = c
+            .ranked_noise_sweep(
+                &[1e6, 1., -0.0],
+                output,
+                source,
+                1,
+                workers,
+                &Backend::Sparse,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("frequency[2]=-0 Hz"), "{err}");
+        let rows =
+            c.ranked_noise_sweep(&grid, output, source, usize::MAX, workers, &Backend::Sparse)?;
+        assert_eq!(rows.len(), grid.len());
+        for (row, &hz) in rows.iter().zip(&grid) {
+            assert_eq!(bits(row.point), if hz == 1. { low } else { high });
+            check(hz, &row.contributors);
+        }
+        Ok(rows)
+    };
+    for (a, b) in run(1)?.iter().zip(run(20)?) {
+        assert_eq!(bits(a.point), bits(b.point));
+        assert_eq!(a.contributors.len(), b.contributors.len());
+        for ((name, x), (other, y)) in a.contributors.iter().zip(&b.contributors) {
+            assert_eq!((name, x.to_bits()), (other, y.to_bits()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gf180mcu_pfet_noise_bins_match_ngspice47() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    // ngspice-47, unbinned level 54 PMOS, W in um and NF=2. The last
+    // two columns are onoise.m1.id and onoise.m1.1overf in V/sqrt(Hz)
+    // at 1 Hz. Transfer magnitude changes by < 1e-9 through 1 MHz.
+    for (temp, w, thermal, flicker) in [
+        (-40, 1, 1.0972198270e-9, 0.),
+        (125, 1, 1.0156363530e-9, 0.),
+        (-40, 2, 1.5752648670e-9, 4.0367416266e-5),
+        (125, 2, 1.4573408748e-9, 3.1378481797e-5),
+    ] {
+        let mut deck = parse_spice_str(
+            &format!(
+                "GF180MCU per-finger width
+            .options scale=1u wnflag=1 tnom=25 temp={temp}
+            .model pmos_3p3.1 pmos level=54 lmin=.28u lmax=1u wmin=.5u wmax=1u
+            + version=4.83 vth0=-.55 k1=.53 k2=-.0186 tnoimod=0 fnoimod=0 kf=-0.0 ef=1
+            .model pmos_3p3.2 pmos level=54 lmin=.28u lmax=1u wmin=1u wmax=2u
+            + version=4.83 vth0=-.55 k1=.53 k2=-.0186 tnoimod=0 fnoimod=0 kf=1e-25 ef=1
+            Vdd dd 0 -1.8
+            Vin g 0 -1 AC 1
+            Rd dd d 1k
+            M1 d g 0 0 gf180mcu_fd_pr__pfet_03v3 w={w} l=.5 nf=2"
+            ),
+            None,
+        )?;
+        let kf = deck.models["pmos_3p3%2e1"]
+            .numeric
+            .iter()
+            .find(|(k, _)| k == "kf")
+            .unwrap()
+            .1;
+        assert_eq!(kf.to_bits(), (-0.0_f64).to_bits());
+        deck.libraries.push(path.clone());
+        check_binned_noise(&deck, "vin", |hz, sources| {
+            let power = |name: &str| sources.iter().find(|(k, _)| k.starts_with(name)).unwrap().1;
+            close(power("osdi[0].thermal[").sqrt(), thermal);
+            let actual = power("osdi[0].flicker[");
+            if flicker == 0. {
+                assert_eq!(actual.to_bits(), (-0.0_f64).to_bits());
+            } else {
+                close((actual * hz).sqrt(), flicker);
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_noise_uses_selected_tnom_scaled_area_and_local_temperature() -> Result<()> {
+    let lib = bsim3_noise_fixture();
+    let mut src = String::from(
+        "BSIM3v3 noise adapter
+        .options scale=1u temp=27 tnom=10
+        .model n.1 nmos level=8 version=3.3.0 lmin=.5u lmax=1u wmin=1u wmax=4u
+        .model n.2 nmos level=49 version=3.3.0 lmin=1u lmax=2u wmin=1u wmax=2u tnom=25
+        .model n.3 nmos level=53 version=3.3.0 lmin=1u lmax=2u wmin=2u wmax=4u tnom=50
+        Iin 0 d 1 AC 1
+        .subckt row d
+        Ma d 0 0 0 n l=.5 w=2 dtemp=-0.0
+        Mb d 0 0 0 n l=1 w=1 dtemp=-67
+        Mc d 0 0 0 n l=1 w=2 dtemp=98
+        Md d 0 0 0 n l=2 w=4 temp=-40
+        .ends
+",
+    );
+    // Twenty parallel 1 S branches. The two devices on n.3 share a
+    // nominal temperature, but have distinct operating temperatures.
+    for i in 0..5 {
+        writeln!(src, "X{i} d row").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(lib);
+    check_binned_noise(&deck, "iin", |hz, sources| {
+        assert_eq!(sources.len(), 40);
+        for i in 0..20 {
+            let (temp, nominal, area) = [
+                (27., 10., 1e-12),
+                (-40., 25., 1e-12),
+                (125., 50., 2e-12),
+                (-40., 50., 8e-12),
+            ][i % 4];
+            let kelvin = temp + 273.15;
+            let white = 4. * 1.380649e-23 * kelvin;
+            let flicker = 1e-30 * kelvin / (nominal + 273.15) / (area * hz);
+            for (label, expected) in [("thermal[0]", white), ("flicker[1]", flicker)] {
+                let name = format!("osdi[{i}].{label}");
+                let actual = sources.iter().find(|(k, _)| **k == name).unwrap().1;
+                let ratio = actual * 20. * 20. / expected;
+                assert!((ratio - 1.).abs() < 1e-12, "{name} at {hz} Hz: {ratio}");
+            }
+        }
+    })
+}
+
+fn temperature_points(body: &str) -> Result<zams_solve::SpiceTemplate> {
+    let template = zams_solve::SpiceTemplate::from_lines(
+        std::iter::once(".temp -40 27 125")
+            .chain(body.trim().lines())
+            .map(|line| zams_solve::SpiceLine {
+                text: line.trim().into(),
+                source: None,
+            })
+            .collect(),
+    )?;
+    assert_eq!(template.grid().point_count(), 3);
+    Ok(template)
+}
+
+#[test]
+fn gf180mcu_nfet_temperature_sweep_matches_explicit_noise_bin() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let cards = temperature_points(
+        "
+        .options scale=1u wnflag=1 tnom=25
+        .model nmos_3p3.1 nmos level=54 lmin=.28u lmax=1u wmin=.5u wmax=1u vth0=.8
+        .model nmos_3p3.2 nmos level=54 lmin=.28u lmax=1u wmin=1u wmax=2u \
+          version=4.83 vth0=.55 k1=.53 k2=-.0186 tnoimod=0 fnoimod=0 kf=-0.0
+        Vdd dd 0 1.8
+        Vin g 0 1 AC 1
+        Rd dd d 1k
+        M1 d g 0 0 gf180mcu_fd_pr__nfet_03v3 w=2 l=.5 nf=2 dtemp=5
+        Rref dd ref 1k
+        M2 ref g 0 0 nmos_3p3.2 w=2 l=.5 nf=2 temp={temp+5}",
+    )?;
+    let mut drain_voltages = Vec::new();
+    for index in [0, 1, 2, 0] {
+        let mut deck = cards.point(index)?;
+        deck.libraries.push(path.clone());
+        let run = |workers| -> Result<_> {
+            let c = build_fixture(&deck)?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Sparse)?;
+            let d = c.node("d").unwrap();
+            let reference = c.node("ref").unwrap();
+            assert!(x[d.0] > 0. && x[d.0] < 1.8);
+            close(x[d.0], x[reference.0]);
+            let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
+            let noise = |node| {
+                c.ranked_noise_sweep(
+                    &grid,
+                    (node, zams_solve::GROUND),
+                    "vin",
+                    usize::MAX,
+                    workers,
+                    &Backend::Sparse,
+                )
+            };
+            let rows = noise(d)?;
+            let refs = noise(reference)?;
+            assert_eq!(rows.len(), grid.len());
+            assert_eq!(refs.len(), grid.len());
+            let mut bits: Vec<_> = x.into_iter().map(f64::to_bits).collect();
+            for (row, other) in rows.iter().zip(refs) {
+                assert!(row.point.output_psd > 0. && row.point.input_psd > 0.);
+                close(row.point.output_psd, other.point.output_psd);
+                close(row.point.input_psd, other.point.input_psd);
+                let power = |prefix: &str| {
+                    row.contributors
+                        .iter()
+                        .find(|(name, _)| name.starts_with(prefix))
+                        .unwrap()
+                        .1
+                };
+                assert!(power("osdi[0].thermal[") > 0.);
+                assert_eq!(power("osdi[0].flicker[").to_bits(), (-0.0_f64).to_bits());
+                bits.extend(
+                    [
+                        row.point.frequency_hz,
+                        row.point.output_psd,
+                        row.point.input_psd,
+                    ]
+                    .map(f64::to_bits),
+                );
+                bits.extend(row.contributors.iter().map(|(_, v)| v.to_bits()));
+            }
+            Ok((bits[d.0], bits))
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(20)?);
+        drain_voltages.push(serial.0);
+    }
+    assert_ne!(drain_voltages[0], drain_voltages[1]);
+    assert_ne!(drain_voltages[1], drain_voltages[2]);
+    assert_eq!(drain_voltages[0], drain_voltages[3]);
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_temperature_sweep_separates_ambient_offset_and_fixed_noise() -> Result<()> {
+    let lib = bsim3_noise_fixture();
+    let cards = temperature_points(
+        "
+        .options scale=1u tnom=10
+        .model p.1 pmos level=53 version=3.3.0 lmin=.5u lmax=2u wmin=1u wmax=4u tnom=35
+        Iin 0 d 1 AC 1
+        Ma d 0 0 0 p l=.5 w=2 dtemp=-0.0
+        Mb d 0 0 0 p l=1 w=2 dtemp=15
+        Mc d 0 0 0 p l=2 w=4 temp=27",
+    )?;
+    for index in [0, 1, 2, 0] {
+        let mut deck = cards.point(index)?;
+        deck.libraries.push(lib.clone());
+        let ambient = [-40., 27., 125.][index];
+        // Three parallel 1 S mock channels give a transimpedance of 1/3 ohm.
+        check_binned_noise(&deck, "iin", |hz, sources| {
+            assert_eq!(sources.len(), 6);
+            for (i, (temp, area)) in [(ambient, 1e-12), (ambient + 15., 2e-12), (27., 8e-12)]
+                .into_iter()
+                .enumerate()
+            {
+                let kelvin = temp + 273.15;
+                for (label, expected) in [
+                    ("thermal[0]", 4. * 1.380649e-23 * kelvin),
+                    ("flicker[1]", 1e-30 * kelvin / (35. + 273.15) / (area * hz)),
+                ] {
+                    let name = format!("osdi[{i}].{label}");
+                    let actual = sources.iter().find(|(k, _)| **k == name).unwrap().1;
+                    assert!(
+                        (actual * 9. / expected - 1.).abs() < 1e-12,
+                        "{name} at {hz} Hz, {ambient} C"
+                    );
+                }
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tr1um_temperature_sweep_rejects_partial_noise_after_dc() -> Result<()> {
+    let cards = temperature_points(
+        "
+        .options scale=1u tnom=50 gmin=1e-30
+        .model tr.1 nmos level=1 lmin=1u lmax=2u wmin=1u wmax=4u \
+          tnom=27 vto=.45 kp=100u lambda=.02 tox=10n ld=.1u
+        Vd d 0 1
+        Vin g 0 1.2 AC 1
+        M1 d g 0 0 tr l=1.2 w=4 dtemp=-0.0
+        Rd d out 1k",
+    )?;
+    // Same ngspice-47 bias and effective L as the TR-1um geometry regression.
+    for index in [0, 1, 2, 0] {
+        let deck = cards.point(index)?;
+        let run = |workers| -> Result<_> {
+            let c = build_fixture(&deck)?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Sparse)?;
+            let id = -x[c.branch("vd").unwrap().0];
+            let expected = [1.397772092850943e-4, 1.1475000001e-4, 9.616317754194521e-5][index];
+            assert!((id / expected - 1.).abs() < 2e-12, "{id} vs {expected}");
+            let err = c
+                .noise_sweep_with_workers(
+                    &[1., 1e6],
+                    (c.node("out").unwrap(), zams_solve::GROUND),
+                    "vin",
+                    workers,
+                    &Backend::Sparse,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unsupported noise model") && err.contains("Mos1"),
+                "{err}"
+            );
+            Ok((x.into_iter().map(f64::to_bits).collect::<Vec<_>>(), err))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+fn bsim3_noise_fixture() -> PathBuf {
+    let lib = native::build_dir().join("bsim3v3.osdi");
+    let mock =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
+    native::compile(&mock, &lib, &["-DVERSION_04"]);
+    lib
 }

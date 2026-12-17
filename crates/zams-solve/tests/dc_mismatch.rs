@@ -1,5 +1,7 @@
 #[path = "support/mock_mos.rs"]
 mod fixture;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 
 use zams_solve::{
     adjoint::{ParamScope, ScopedParam},
@@ -42,11 +44,43 @@ fn bits(result: &DcMismatch) -> Vec<u64> {
 }
 
 #[test]
-fn divider_model_cards_and_signed_marginals() -> Result<()> {
+fn osdi_resistor_model_name_and_alias_set_the_same_dc_bias() -> Result<()> {
+    let solve = |key: &str, workers| -> Result<f64> {
+        let mut b = resistor_builder()?;
+        let out = b.node("out");
+        b.current(GROUND, out, Source::Dc(2e-3));
+        b.add_osdi_instance(
+            "resistor",
+            &[(key.into(), 500.)],
+            &[],
+            &[],
+            &[out, GROUND],
+            27.,
+        )?;
+        let mut c = b.build()?;
+        c.set_osdi_workers(workers);
+        Ok(c.operating_point(None, None, &Backend::Sparse)?[out.0])
+    };
+    // The stock descriptor exposes "current" only as an operating-point variable.
+    assert!(solve("current", 1).is_err());
+    let voltage = solve("R", 1)?;
+    close(voltage, 1.);
+    for key in ["R", "r", "resistance"] {
+        assert_eq!(solve(key, 20)?.to_bits(), voltage.to_bits());
+    }
+    Ok(())
+}
+
+fn resistor_builder() -> Result<CircuitBuilder> {
     let lib = fixture::compile_mock("resistor");
     let mut b = CircuitBuilder::new();
     unsafe { b.load_osdi_library(&lib)? };
-    std::fs::remove_file(lib).unwrap();
+    Ok(b)
+}
+
+#[test]
+fn divider_model_cards_and_signed_marginals() -> Result<()> {
+    let mut b = resistor_builder()?;
     let supply = b.node("vdd");
     let mid = b.node("mid");
     b.voltage(supply, GROUND, Source::Dc(2.));
@@ -299,7 +333,6 @@ fn osdi_and_primitive_share_a_draw() -> Result<()> {
         lib.display()
     ), None)?;
     let c = unsafe { deck.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let parameters = [
         primitive("rtop"),
         axis(0, ParamScope::Model, "r", 0.1, 1.).parameter.into(),
@@ -374,5 +407,45 @@ fn unsupported_ambiguous_and_invalid_projection_inputs_fail_closed() -> Result<(
         )
         .unwrap_err();
     assert!(err.to_string().contains("ambiguous"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn model_resistance_draws_use_card_ohms_and_active_switch_state() -> Result<()> {
+    let diode = "I1 0 out 1m\nD1 out 0 dmod\n.model dmod D(IS=1e-14 RS=10)";
+    let switch = |control| {
+        format!(
+            "Vctrl ctrl 0 {control}\nVin in 0 1\nS1 in out ctrl 0 swmod\n\
+             Rload out 0 100\n.model swmod SW(RON=10 ROFF=1meg VT=1)"
+        )
+    };
+    for (deck, name, resistance, expected) in [
+        (diode.to_owned(), "d1.rs", 10., 1e-3),
+        (switch(2), "s1.ron", 10., -100. / 110_f64.powi(2)),
+        (switch(0), "s1.roff", 1e6, -100. / 1_000_100_f64.powi(2)),
+    ] {
+        let c = zams_solve::parse_netlist(&deck)?;
+        let out = c.node("out").unwrap();
+        let axes = [DcMismatchAxis {
+            parameter: primitive(name),
+            sigma: 1.,
+        }];
+        let run = |num_workers| {
+            c.dc_mismatch(
+                (out, GROUND),
+                &axes,
+                None,
+                &Backend::Schur {
+                    border: vec![out.0],
+                    num_workers,
+                },
+            )
+        };
+        let result = run(1)?;
+        assert_eq!(result.axes[0].nominal, resistance);
+        close(result.axes[0].sensitivity, expected);
+        close(result.variance.sqrt(), expected.abs());
+        assert_eq!(bits(&result), bits(&run(20)?));
+    }
     Ok(())
 }

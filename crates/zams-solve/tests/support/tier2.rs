@@ -17,6 +17,14 @@ pub fn check_bundle(root: &Path, inputs: &[&str]) {
     );
     for input in inputs {
         let path = root.join(input);
+        #[cfg(windows)]
+        let path = if path.parent().is_some_and(|dir| dir.ends_with("bin"))
+            && path.extension().is_none()
+        {
+            path.with_extension(std::env::consts::EXE_EXTENSION)
+        } else {
+            path
+        };
         assert!(
             path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
             "ZAMS_REQUIRE_PDK_BUNDLES=1 missing bundle input or empty file {}",

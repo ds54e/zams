@@ -258,7 +258,7 @@ mod tests {
 
     fn fixture(name: &str) -> Arc<OsdiLibrary> {
         let dir = mock::build_dir();
-        mock::gcc(&dir, &format!("mock_{name}.c"), name, &[], true);
+        mock::compile(&dir, &format!("mock_{name}.c"), name, &[], true);
         // SAFETY: the in-tree MOS and domains fixtures use audited scalar state
         // and descriptor-declared Jacobian pointers.
         unsafe { OsdiLibrary::load(dir.join(format!("{name}.osdi"))) }.unwrap()

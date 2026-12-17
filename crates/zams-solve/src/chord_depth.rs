@@ -154,6 +154,55 @@ fn entry_chain_respects_each_depth() -> Result<()> {
 }
 
 #[test]
+fn entry_skips_distant_and_failed_predictors() -> Result<()> {
+    // The first stage reaches m. Extrapolation predicts about 1.71 m,
+    // but at the endpoint the slope quadruples and the root is 1.5 m.
+    for (m, cutoff) in [(0.005, false), (0.05, false), (0.005, true)] {
+        let (mut b, out) = resistor()?;
+        b.device(Box::new(Law([out], move |v, t| {
+            if t < 1. {
+                (0.999 * v - if t == 0. { 0. } else { m }, 0.999)
+            } else if cutoff && v > 1.6 * m {
+                (f64::NAN, f64::NAN)
+            } else {
+                (3.999 * v - 6. * m, 3.999)
+            }
+        })));
+        let c = b.build()?;
+        let run = |depth| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    adaptive: true,
+                    atol: 0.1,
+                    ..fixed(depth)
+                },
+                vec![],
+                true,
+            )?;
+            let step = sim.step(1.)?.0;
+            let work = counts(&sim.circuit);
+            assert_eq!(step.end, 1.);
+            assert_eq!(sim.stats.rejection_reasons.newton, u64::from(cutoff));
+            assert!((step.last[out.0] - 1.5 * m).abs() < 1e-14);
+            let probe = depth > 1 && m == 0.005;
+            assert_eq!(
+                work.entry_probes,
+                usize::from(probe),
+                "{m} {cutoff} {work:?}"
+            );
+            assert_eq!(work.entry_rollbacks, usize::from(probe && !cutoff));
+            Ok(step.last[out.0].to_bits())
+        };
+        let expected = run(1)?;
+        for depth in 2..=4 {
+            assert_eq!(run(depth)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_attempt_discards_the_tangent() -> Result<()> {
     let (mut b, out) = resistor()?;
     b.device(Box::new(Law([out], |v, t| {
@@ -385,6 +434,14 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
         sim.advance(0.1e-9)?;
         assert_eq!(trace(&mut sim)?, expected);
     }
+    let combined = |workers| -> Result<_> {
+        let mut sim = make(Method::TrBdf2, 4, workers)?;
+        sim.config.step_ladder = true;
+        let bits = trace(&mut sim)?;
+        assert!(counts(&sim.circuit).accepted > 0);
+        Ok(bits)
+    };
+    assert_eq!(combined(1)?, combined(20)?);
     Ok(())
 }
 

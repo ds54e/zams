@@ -1,0 +1,233 @@
+//! Token edits for the selected ANSI module only. Keep expressions in the DUT
+//! so parameter values, delay controls and event scheduling stay in its scope.
+use super::{boundary, Result};
+use std::fmt::Write;
+
+type Edits<'a> = Vec<(&'a str, String)>;
+
+pub(super) fn replace<'a>(edits: &mut Edits<'a>, tokens: &[&'a str], text: String) {
+    edits.push((tokens[0], text));
+    edits.extend(tokens[1..].iter().map(|&token| (token, String::new())));
+}
+
+// Separate the drive net from the receiver. In particular the analog reply
+// must never participate in resolution of the DUT's drive or enable.
+pub(super) fn wire<'a>(
+    name: &str,
+    body: &[&'a str],
+    words: &[&str],
+    edits: &mut Edits<'a>,
+    locals: &mut String,
+) -> Result<String> {
+    let out = format!("{name}__out");
+    let oe = format!("{name}__oe");
+    for pin in [&out, &oe] {
+        if words.contains(&pin.as_str()) {
+            return Err(format!("COSIM-INOUT: generated port {pin} already exists").into());
+        }
+    }
+    for (i, &word) in body.iter().enumerate() {
+        if word != name || body[..i].ends_with(&["."]) {
+            continue;
+        }
+        let tail = &body[i + 1..];
+        if body[..i].ends_with(&["assign"]) && tail.starts_with(&["="]) {
+            edits.push((word, out.clone()));
+        } else if matches!(tail, ["=", next, ..] if !matches!(*next, "=" | "?"))
+            || matches!(&body[..i], [.., "force" | "release" | "deassign"])
+        {
+            return Err(format!("COSIM-INOUT: use assign {name} = ... for wire drivers").into());
+        }
+    }
+    writeln!(locals, "assign {oe} = ({out} !== 1'bz);").unwrap();
+    // A missed driver (for example, a child inout) must not resolve against
+    // the receiver. uwire requires the harness to be its only driver.
+    Ok(format!("input uwire {name}, output wire {out}, {oe}"))
+}
+
+pub(super) fn eenet<'a>(
+    name: &str,
+    size: usize,
+    body: &[&'a str],
+    words: &[&str],
+    edits: &mut Edits<'a>,
+    locals: &mut String,
+) -> Result<String> {
+    let prefix = format!("__zams_ee_{name}_");
+    if words.iter().any(|w| w.starts_with(&prefix)) {
+        return Err(format!("COSIM-UDN-PORT: generated prefix {prefix} already in use").into());
+    }
+    let mut next_driver = 0;
+    let mut drivers = vec![Vec::new(); size.max(1)];
+    let dim = if size == 0 {
+        String::new()
+    } else {
+        format!("[0:{}]", size - 1)
+    };
+    for field in ["V", "G", "J"] {
+        writeln!(locals, "wire real {prefix}{field}{dim};").unwrap();
+    }
+    for (i, &word) in body.iter().enumerate() {
+        if word != name || body[..i].ends_with(&["."]) {
+            continue;
+        }
+        let tail = &body[i + 1..];
+        let (index, rest) = if size == 0 {
+            (None, tail)
+        } else {
+            let ["[", expr @ ..] = tail else {
+                return Err(format!("COSIM-UDN-PORT: expected index on {name}").into());
+            };
+            let end = boundary(expr, &["]"]);
+            let rest = expr
+                .get(end + 1..)
+                .ok_or("COSIM-UDN-PORT: unterminated index")?;
+            (Some(&expr[..end]), rest)
+        };
+        if let [dot @ ".", field @ ("V" | "G" | "J"), ..] = rest {
+            // Leave an array select intact, including dynamic read indices.
+            edits.push((word, format!("{prefix}{field}")));
+            edits.push((dot, String::new()));
+            edits.push((field, String::new()));
+            continue;
+        }
+        let unsupported = || {
+            format!("COSIM-UDN-DRIVER: {name}: portable lowering requires direct assign to ee_thv or ee_isrc and .V, .G or .J reads")
+        };
+        if !body[..i].ends_with(&["assign"]) {
+            return Err(unsupported().into());
+        }
+        let rhs = rest.strip_prefix(&["="]).ok_or_else(unsupported)?;
+        let call = rhs.strip_prefix(&["zams_ee_pkg", ":", ":"]).unwrap_or(rhs);
+        let [ctor @ ("ee_thv" | "ee_isrc"), "(", args @ ..] = call else {
+            return Err(unsupported().into());
+        };
+        if !args[boundary(args, &[")"])..].starts_with(&[")", ";"]) {
+            return Err(unsupported().into());
+        }
+        // Icarus does not import compilation-unit functions into this scope.
+        if rhs == call {
+            edits.push((ctor, format!("zams_ee_pkg::{ctor}")));
+        }
+        // Number only contributions. Preprocessing can change token offsets.
+        let driver = format!("{prefix}d{next_driver}");
+        next_driver += 1;
+        let target = &body[i..i + 1 + tail.len() - rest.len()];
+        let element = match index {
+            None => Some(0),
+            Some([k]) => k.parse::<usize>().ok(),
+            _ => return Err(unsupported().into()),
+        };
+        if let Some(k) = element {
+            drivers
+                .get_mut(k)
+                .ok_or_else(unsupported)?
+                .push(driver.clone());
+            writeln!(locals, "uwire [127:0] {driver};").unwrap();
+            replace(edits, target, driver);
+        } else {
+            // A generate loop can drive one contribution per array element.
+            // uwire rejects duplicate drivers. Missing words fail the X/Z check.
+            writeln!(locals, "uwire [127:0] {driver}{dim};").unwrap();
+            edits.push((word, driver.clone()));
+            for (k, terms) in drivers.iter_mut().enumerate() {
+                terms.push(format!("{driver}[{k}]"));
+            }
+        }
+    }
+    let mut ports = Vec::new();
+    for (k, terms) in drivers.iter().enumerate() {
+        let pin = format!("{prefix}{k}");
+        let sub = if size == 0 {
+            String::new()
+        } else {
+            format!("[{k}]")
+        };
+        ports.push(format!(
+            "input wire [63:0] {pin}_v, output wire [63:0] {pin}_g, {pin}_j"
+        ));
+        for field in ["V", "G", "J"] {
+            writeln!(
+                locals,
+                "assign {prefix}{field}{sub} = $bitstoreal({pin}_{});",
+                field.to_ascii_lowercase()
+            )
+            .unwrap();
+        }
+        if terms.is_empty() {
+            writeln!(locals, "assign {pin}_g = 0; assign {pin}_j = 0;").unwrap();
+        } else {
+            writeln!(
+                locals,
+                "__zams_ee_resolve #({}) {pin}_sum({{{}}}, {pin}_g, {pin}_j);",
+                terms.len(),
+                terms.join(",")
+            )
+            .unwrap();
+        }
+    }
+    Ok(ports.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{tokens, validate_ports, Map, Result};
+
+    fn lower(src: &str, map: &str) -> Result<String> {
+        let mut map = Map::parse(map)?;
+        map.portable_udn = map.udn != 0;
+        let validated = validate_ports(&[src.into()], &tokens(src), false, "dut", &map)?;
+        Ok(validated.lowered.unwrap().1)
+    }
+
+    #[test]
+    fn inout_wire_only_redirects_dut_drivers() -> Result<()> {
+        let src = r#"module other(inout wire p); assign p = 0; endmodule
+module dut(inout wire p, spare, output wire seen);
+    timeunit 1ps;
+    // assign p = 1;
+    initial $display("assign p = 0;");
+    assign p = spare ? 1'b0 : 1'bz;
+    assign p = 1'bz;
+    assign seen = p;
+endmodule"#;
+        let text = lower(src, r#"{"io":[{"port":"p","node":"pad"}]}"#)?;
+        assert!(text.starts_with("module other(inout wire p); assign p = 0; endmodule"));
+        assert!(text.contains("inout wire spare, output wire seen"));
+        assert!(text.contains("timeunit 1ps;\nassign p__oe = (p__out !== 1'bz);"));
+        assert_eq!(text.matches("assign p__out =").count(), 2);
+        assert!(text.contains("assign seen = p;"));
+        assert!(text.contains(r#"$display("assign p = 0;")"#));
+        Ok(())
+    }
+
+    #[test]
+    fn inout_wire_rejects_shape_direction_and_generated_port_conflicts() {
+        for decl in [
+            "input wire p",
+            "inout wire [1:0] p",
+            "inout wire p[0:1]",
+            "inout wire p, output p__oe",
+        ] {
+            let src = format!("module dut({decl}); endmodule");
+            let err = lower(&src, r#"{"inout":[{"port":"p","node":"pad"}]}"#).unwrap_err();
+            assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
+        }
+    }
+
+    #[test]
+    fn portable_scalar_keeps_nested_arguments_and_excludes_the_host() -> Result<()> {
+        let src = "module dut(inout zams_ee_pkg::EEnet p, q);
+            assign p = ee_thv(en, f(a,b), en ? r : 0.0);
+            assign p = ee_isrc(1, q.V);
+            endmodule";
+        let map = r#"{"io_udn":[{"port":"q","node":"n"},{"port":"p","node":"m"}]}"#;
+        let text = lower(src, map)?;
+        assert!(!text.contains("EEnet"));
+        assert!(text.contains("zams_ee_pkg::ee_thv(en, f(a,b), en ? r : 0.0)"));
+        assert!(text.contains("zams_ee_pkg::ee_isrc(1, __zams_ee_q_V)"));
+        assert!(text.contains("__zams_ee_resolve #(2)"));
+        assert!(text.contains("assign __zams_ee_q_0_g = 0; assign __zams_ee_q_0_j = 0;"));
+        Ok(())
+    }
+}

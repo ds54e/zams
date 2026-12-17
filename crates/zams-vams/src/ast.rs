@@ -277,6 +277,14 @@ pub struct NetDecl {
     pub span: Span,
 }
 
+/// Scalar continuous drive in a connectmodule (`assign out = expr;`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContinuousAssign {
+    pub lhs: String,
+    pub lhs_span: Span,
+    pub rhs: Expr,
+}
+
 /// `connectmodule <name>(...); ... endconnectmodule`
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectModuleDecl {
@@ -285,6 +293,7 @@ pub struct ConnectModuleDecl {
     pub params: Vec<ParamDecl>,
     pub nets: Vec<NetDecl>,
     pub branches: Vec<BranchDecl>,
+    pub assignments: Vec<ContinuousAssign>,
     pub analog_blocks: Vec<AnalogBlock>,
     pub span: Span,
 }

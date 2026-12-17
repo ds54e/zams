@@ -106,9 +106,7 @@ impl Write for Wire {
 }
 
 fn connect(mut endpoint: Endpoint, child: &mut Child) -> Result<fs::File> {
-    const BANNER: &[u8] = b"ZAMS_COSIM_VPI_V1\n";
-    let mut bytes = [0; BANNER.len()];
-    let mut used = 0;
+    let mut banner = vpi_protocol::Banner::default();
     let mut progress = Instant::now();
     loop {
         match &mut endpoint {
@@ -122,17 +120,10 @@ fn connect(mut endpoint: Endpoint, child: &mut Child) -> Result<fs::File> {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => (),
                 Err(e) => return Err(e.into()),
             },
-            Endpoint::Connected(stream) => match stream.read(&mut bytes[used..]) {
-                Ok(0) => return Err("missing ZAMS_COSIM_VPI_V1 banner".into()),
-                Ok(n) => {
+            Endpoint::Connected(stream) => match banner.read(stream) {
+                Ok(true) => return Ok(OwnedFd::from(stream.try_clone()?).into()),
+                Ok(false) => {
                     progress = Instant::now();
-                    used += n;
-                    if bytes[..used] != BANNER[..used] {
-                        return Err("invalid ZAMS_COSIM_VPI_V1 banner".into());
-                    }
-                    if used == BANNER.len() {
-                        return Ok(OwnedFd::from(stream.try_clone()?).into());
-                    }
                     continue;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => (),
@@ -175,6 +166,7 @@ fn mute_stdout(command: &mut Command) -> Result<()> {
 
 pub(super) fn exchange(
     peer: &PreparedSv,
+    schema: vpi_protocol::Schema,
     isolated: bool,
     mute: bool,
     limit: usize,
@@ -225,14 +217,8 @@ pub(super) fn exchange(
         let reader = connect(endpoint, &mut child)
             .map_err(|e| PeerStartError(format!("VPI startup failed: {e}")))?;
         let mut reply: Reply = Some(Box::new(Wire(reader.try_clone()?)));
-        read_peer_output(BufReader::new(Wire(reader)), limit, |output| match output {
-            PeerOutput::Line(line)
-                if line == "ZAMS_COSIM_RENEW_V1\n"
-                    || (line.starts_with("ZAMS_COSIM ") && line.ends_with('\n')) =>
-            {
-                handle(output, &mut reply)
-            }
-            _ => Err("invalid VPI frame".into()),
+        schema.read_frames(BufReader::new(Wire(reader)), limit, |output| {
+            handle(output, &mut reply)
         })?;
         drop(reply);
         // A peer can close its socket without actually exiting.
@@ -275,7 +261,7 @@ time.sleep(30)
         program: "python3".into(),
         args: vec!["-c".into(), script.into(), pid.clone().into()],
         xezim: false,
-        vpi: true,
+        vpi: Some(Default::default()),
         harness_stop_fs: None,
     };
     let err = peer

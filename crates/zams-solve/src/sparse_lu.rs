@@ -25,6 +25,25 @@ use std::sync::Arc;
 
 const NONE: usize = usize::MAX;
 const PIVOT_TOL: f64 = 0.1;
+// Four unsuccessful Newton solves warrant a new pivot search.
+pub(crate) const REPIVOT_ITER: usize = 4;
+
+// Compare a run of slots per branch on repeated CSC stamps. Integer
+// equality preserves the sign of zero and every bit of the final tail.
+pub(crate) fn same_stamp(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (a, tail_a) = a.as_chunks::<4>();
+    let (b, tail_b) = b.as_chunks::<4>();
+    a.iter()
+        .zip(b)
+        .all(|(x, y)| x.map(f64::to_bits) == y.map(f64::to_bits))
+        && tail_a
+            .iter()
+            .zip(tail_b)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+}
 
 #[derive(Clone, Debug)]
 pub struct CscPattern {
@@ -720,8 +739,7 @@ pub(crate) fn inverse_norm_1(probe: &mut [f64], mut solve: impl FnMut(&mut [f64]
 
 impl GpLu {
     pub(crate) fn update_stage(&mut self, iter: usize, value: impl Fn(usize) -> f64) -> Result<()> {
-        // Four unsuccessful Newton solves warrant a new pivot search.
-        if !self.valid || iter == 4 {
+        if !self.valid || iter == REPIVOT_ITER {
             for (slot, dst) in self.values.iter_mut().enumerate() {
                 *dst = value(slot);
             }
@@ -1439,6 +1457,19 @@ fn factor_singleton(dst: &mut f64, diag: f64) -> f64 {
     }
 }
 
+// Only normalized L entries feed later columns. Keep the common one-
+// and two-rail cases in registers, including the sign of a zero. Longer
+// columns conservatively propagate without copying the previous factor.
+#[inline]
+fn short_lower(lower: &[f64]) -> Option<[u64; 2]> {
+    match lower {
+        [] => Some([0; 2]),
+        [a] => Some([a.to_bits(), 0]),
+        [a, b] => Some([a.to_bits(), b.to_bits()]),
+        _ => None,
+    }
+}
+
 // Both HELIX schedules use a zero ratio to request a fresh pivot search.
 #[inline]
 fn normalize_lower(diag: f64, lower: &mut [f64]) -> f64 {
@@ -1603,6 +1634,19 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_comparison_checks_every_lane_and_tail_bit() {
+        let mut a = [0.; 35];
+        a[19] = f64::from_bits(f64::NAN.to_bits() + 1);
+        assert!(same_stamp(&a, &a));
+        assert!(!same_stamp(&a, &a[..34]));
+        for i in 0..a.len() {
+            let mut b = a;
+            b[i] = if i == 19 { f64::NAN } else { -0. };
+            assert!(!same_stamp(&a, &b), "slot {i}");
+        }
+    }
 
     #[test]
     fn gp_orders_diagonal_blocks_before_eliminating_their_couplings() -> Result<()> {
@@ -2049,6 +2093,44 @@ mod tests {
             assert!(bad.fixed_pivot([1.].into_iter()).is_none());
             assert!(1_f64.fixed_pivot([bad, 2.].into_iter()).is_none());
         }
+    }
+
+    #[test]
+    fn subnormal_pivot_threshold_distinguishes_one_bit_from_zero() -> Result<()> {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let t = f64::from_bits(1);
+        // In units of t, 0.1 * 14 rounds to 1 while 0.1 * 16 rounds to 2.
+        // For a peak of 4 the threshold rounds to zero, but a zero pivot
+        // must still lose to the off-diagonal candidate.
+        for (peak, rejected, new_peak) in [(14. * t, t, 16. * t), (4. * t, -0., 4. * t)] {
+            let mut lu = GpLu::analyze(&pattern)?;
+            lu.factor(&[2. * t, peak, t, -0.])?;
+            for (diag, lower, status, row) in [
+                (t, peak, RefactorStatus::Reused, 0),
+                (rejected, new_peak, RefactorStatus::Repivoted, 1),
+            ] {
+                let a = [diag, lower, t, -0.];
+                assert_eq!(lu.refactor(&a)?, status);
+                assert_eq!(lu.row_perm[0], row);
+                assert_eq!(lu.u_diag[0].to_bits(), a[row].to_bits());
+                assert_eq!(lu.stats.min_pivot_ratio, a[row] / lower);
+                assert_fresh(&lu, &pattern, &a);
+
+                // A [1, 2] and Aᵀ [2, 1] are exact even at this scale.
+                let mut x = [diag + 2. * t, lower];
+                let mut y = [2. * diag + lower, t * 2.];
+                lu.solve(&mut x, &mut [0.; 2]);
+                lu.solve_transpose(&mut y, &mut [0.; 2]);
+                assert_eq!(x, [1., 2.]);
+                assert_eq!(y, [2., 1.]);
+            }
+            assert_eq!(lu.stats.repivots, 1);
+        }
+        Ok(())
     }
 
     #[test]

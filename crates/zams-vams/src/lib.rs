@@ -11,13 +11,17 @@ pub mod lint;
 pub mod parser;
 mod range;
 pub mod typed;
+pub mod veryl;
+pub use veryl::{
+    VerylCompilationPlan, VerylManifest, VerylModule, VerylPort, VerylProject, VerylRunnerContract,
+};
 
 pub use ast::{
     AccessKind, AnalogBlock, AnalogEvent, AnalogFor, AnalogStmt, BinaryOp, BitRange, BranchAccess,
-    BranchDecl, ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic,
-    DisciplineDecl, DomainKind, Expr, GenerateFor, InstanceDecl, ModuleDecl, NatureDecl, NetDecl,
-    NumberLiteral, NumericKind, ParamConstraint, ParamDecl, ParamRange, PortConnection, PortDecl,
-    PortDir, Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
+    BranchDecl, ConnectMode, ConnectModuleDecl, ConnectRule, ConnectRulesDecl, ContinuousAssign,
+    Diagnostic, DisciplineDecl, DomainKind, Expr, GenerateFor, InstanceDecl, ModuleDecl,
+    NatureDecl, NetDecl, NumberLiteral, NumericKind, ParamConstraint, ParamDecl, ParamRange,
+    PortConnection, PortDecl, PortDir, Severity, SourceFile, Span, Timescale, TopItem, UnaryOp,
 };
 pub use elab::{
     elaborate, emit_ams_toml, ElaborateOptions, ElaborationOutput, InsertedConnectModule,
@@ -25,7 +29,9 @@ pub use elab::{
 pub use ir::{AnalogElement, AnalogIr};
 pub use lexer::{tokenize, Token, TokenKind};
 pub use lint::{lint_source, LintConfig};
-pub use parser::parse_vams;
+pub use parser::{
+    parse_config, parse_vams, ConfigAction, ConfigDecl, ConfigRule, ConfigSelector, InstanceUse,
+};
 pub use typed::constant::ParameterValues;
 pub use typed::{LaplaceSite, LaplaceTolerance, TypedAnalogIr};
 
@@ -74,7 +80,7 @@ fn compile_typed(
 ) -> Result<TypedAnalogIr, Vec<Diagnostic>> {
     let ast = parser::parse_typed_source(src)?;
     let mut typed = TypedAnalogIr::default();
-    elab::elaborate_inner(&ast, opts, Some(&mut typed))?;
+    elab::elaborate_inner(&ast, opts, Some(&mut typed), None)?;
     typed.resolve_contribution_kinds().map_err(|d| vec![d])?;
     typed.validate_voltage_branches().map_err(|d| vec![d])?;
     // A jump in an integrator input can also make its DC slope vanish.
@@ -96,4 +102,66 @@ pub fn compile_vams(
 ) -> Result<ElaborationOutput, Vec<Diagnostic>> {
     let ast = parse_vams(src)?;
     elaborate(&ast, opts)
+}
+
+/// Like [`compile_vams`], with source locations for features that can prevent
+/// loading the generated OSDI library. Only the compiled descriptor determines
+/// whether the compiler actually emitted an unsupported extension.
+pub fn compile_vams_for_osdi(
+    src: &str,
+    opts: &ElaborateOptions,
+) -> Result<ElaborationOutput, Vec<Diagnostic>> {
+    let ast = parse_vams(src)?;
+    let mut sites = std::collections::BTreeMap::new();
+    let mut out = elab::elaborate_inner(&ast, opts, None, Some(&mut sites))?;
+    for (feature, span) in sites {
+        out.diagnostics.push(Diagnostic::warning(
+            "VAMS-OSDI001",
+            span,
+            format!("zams cannot load an OSDI 0.5 descriptor that requires {feature}"),
+        ));
+    }
+    Ok(out)
+}
+
+#[test]
+fn osdi_warnings_follow_selected_hierarchy_and_leave_emission_unchanged() {
+    let src = r#"
+module unused(inout electrical p);
+    analog I(p) <+ absdelay(V(p), 42p);
+endmodule
+module cell_a(inout electrical p);
+    analog begin
+        I(p) <+ 2*absdelay(V(p), 1p) + $abstime;
+        $discontinuity(1);
+    end
+endmodule
+module top(inout electrical p, inout electrical q);
+    cell_a a(p);
+    cell_a b(p);
+    analog V(q) <+ transition(1,0,1p);
+endmodule"#;
+    let opts = ElaborateOptions {
+        top_module: Some("top".into()),
+        ..Default::default()
+    };
+    let plain = compile_vams(src, &opts).unwrap();
+    let out = compile_vams_for_osdi(src, &opts).unwrap();
+    assert_eq!(plain.analog_ir, out.analog_ir);
+    let warnings: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "VAMS-OSDI001")
+        .collect();
+    assert_eq!(warnings.len(), 3);
+    for (d, name) in warnings
+        .iter()
+        .zip(["absdelay", "$discontinuity", "transition"])
+    {
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(src[d.span.start..].starts_with(name), "{d}");
+        assert!(d.message.contains(name.trim_start_matches('$')));
+        assert!(d.message.contains("OSDI 0.5"));
+    }
+    assert_eq!(warnings[0].span.line, 7);
 }

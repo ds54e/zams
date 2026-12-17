@@ -12,9 +12,11 @@ fn pinned(banner: &str) -> bool {
 }
 
 pub fn executable(work: &Work) -> Result<Option<PathBuf>> {
-    let Some(path) = super::corpus::executable("VACASK", &["vacask", "VACASK"])
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".local/bin/vacask")))
-    else {
+    let Some(path) = super::corpus::executable("VACASK", &["vacask", "VACASK"]).or_else(|| {
+        Some(zams_cli::env_compat::executable_path(
+            PathBuf::from(env::var_os("HOME")?).join(".local/bin/vacask"),
+        ))
+    }) else {
         return Ok(None);
     };
     // 0.3.4 prints its banner with -h and rejects --version.
@@ -376,21 +378,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn successful_exit_does_not_hide_abort_on_either_stream() {
-        use std::os::unix::process::ExitStatusExt;
         let mut out = Output {
-            status: std::process::ExitStatus::from_raw(0),
+            status: std::process::ExitStatus::default(),
             stdout: b"Running analysis 'trace'.".to_vec(),
             stderr: vec![],
         };
         assert!(check(&out).is_ok());
+        #[cfg(unix)]
         for status in [11, 6, 1 << 8] {
+            use std::os::unix::process::ExitStatusExt;
             out.status = std::process::ExitStatus::from_raw(status);
             assert!(check(&out).is_err());
         }
-        out.status = std::process::ExitStatus::from_raw(0);
+        out.status = std::process::ExitStatus::default();
         out.stderr = b"Analysis ABORTED.".to_vec();
         assert!(check(&out).is_err());
         out.stderr.clear();

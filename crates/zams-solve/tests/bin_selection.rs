@@ -266,3 +266,45 @@ fn dotted_release_is_preserved_when_rebinding_a_compiled_bsim4_bin() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn gf180_explicit_members_respect_exact_names_and_skip_rebinning() -> Result<()> {
+    let cards = template(
+        ".options scale=1u
+         .model nmos_6p0.01 nmos level=54 lmin=.6u lmax=.7u wmin=.3u wmax=1u
+         .model nmos_6p0.2 nmos level=54 lmin=.7u lmax=50u wmin=.3u wmax=1u
+         .model nfet_06v0.2 nmos level=54
+         .subckt row d
+         X1 d g s 0 GF180MCU_FD_PR__NFET_06V0.01 l=.7 w=2 nf=2
+         M2 d g s 0 nfet_06v0.2 l=.7 w=2 nf=2
+         M3 d g s 0 GF180MCU_FD_PR__NFET_06V0 l=.7 w=2 nf=2
+         .ends
+         Xrow d row",
+    )?;
+    for deck in [cards.point(0)?, cards.point_flat(0)?] {
+        let names: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        assert_eq!(names, ["nmos_6p0%2e01", "nfet_06v0%2e2", "nmos_6p0%2e2"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_scaled_mos_geometry_cannot_select_a_zero_lower_edge() -> Result<()> {
+    for (level, params, key) in [
+        (49, "w=1 l=0", "l"),
+        (8, "w=1e-320 l=1", "w"),
+        (54, "w=1 l=1 nf=1.5 wnflag=0", "nf"),
+        (54, "w=1 l=1 nf=1.5", "nf"),
+    ] {
+        let cards = template(&format!(
+            ".model nch.1 nmos level={level} lmin=0 lmax=2u wmin=0 wmax=2u
+             M1 d g 0 0 nch {params}
+             .option scale=1u"
+        ))?;
+        for deck in [cards.point(0), cards.point_flat(0)] {
+            let err = deck.unwrap_err().to_string();
+            assert!(err.contains("bins.sp:2") && err.contains(key), "{err}");
+        }
+    }
+    Ok(())
+}

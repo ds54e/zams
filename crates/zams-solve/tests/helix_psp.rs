@@ -1,5 +1,7 @@
 //! Release scaling gate for a clock driver feeding 25,000 loaded PSP inverters.
 //! Both worker counts start from the same accepted transient state, with TRAL off.
+#![cfg(target_os = "linux")] // The peak memory gate uses Linux VmHWM.
+
 #[path = "support/archived_deck.rs"]
 mod archived_deck;
 #[path = "support/osdi_dir.rs"]

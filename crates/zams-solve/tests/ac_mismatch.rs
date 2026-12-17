@@ -1,3 +1,5 @@
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 #[path = "support/geometry_probe.rs"]
@@ -205,7 +207,6 @@ fn nonlinear_osdi_shared_draw_matches_rebiased_ac_solves() -> Result<()> {
     let solve = |d| build(d)?.map_ac_frequencies(&grid, None, 1, &Backend::Sparse, |p| p.x[out.0]);
     let h = 0.0001;
     let (plus, minus) = (solve(h)?, solve(-h)?);
-    std::fs::remove_file(lib).unwrap();
     for ((point, hi), lo) in serial.points.iter().zip(plus).zip(minus) {
         let fd = (hi - lo) * (0.5 / h);
         let got = point.sensitivities[0];
@@ -245,7 +246,6 @@ fn mixed_model_instance_and_primitive_draws_are_bit_exact_at_one_and_twenty_work
         deck.push_str(&format!("N{i} d 0 geom w=3\n"));
     }
     let c = unsafe { parse_spice_str(&deck, None)?.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let worker = c.worker_clone()?;
     let axes = [
         scoped(1111, ParamScope::Model, "gain"),

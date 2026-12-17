@@ -131,7 +131,7 @@ fn coarse_transient_reports_sine_peak_and_rms() {
 #[ignore = "Tier 2: requires third_party/osdi with the IHP PSP103 model, TT card and ngspice-47"]
 fn psp103_tables_match_ngspice47() {
     let root = osdi_dir::osdi_dir().canonicalize().unwrap();
-    let ng = root.join("bin/ngspice");
+    let ng = zams_cli::env_compat::executable_path(root.join("bin/ngspice"));
     assert!(success(Command::new(&ng).arg("--version").output().unwrap()).contains("ngspice-47"));
     let work = std::env::temp_dir().join(format!(
         "k12-psp103-{}-{}",

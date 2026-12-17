@@ -3,6 +3,10 @@
 use crate::osdi_dir;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
+pub fn python() -> Command {
+    Command::new(if cfg!(windows) { "python" } else { "python3" })
+}
+
 pub fn library() -> Option<PathBuf> {
     static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
     let root = osdi_dir::osdi_dir();
@@ -19,7 +23,7 @@ pub fn library() -> Option<PathBuf> {
         let output = dir.join("bsim4_ecl.osdi");
         let script =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/pdk/prepare_bsim4_ecl.py");
-        let build = Command::new("python3")
+        let build = python()
             .arg(script)
             .arg(root)
             .arg(&output)

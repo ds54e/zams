@@ -46,11 +46,15 @@ pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Op
 
 #[derive(Default)]
 pub struct Cards {
+    /// Instance selections and IE defaults, kept separate from analog cards.
+    pub(crate) view_errors: Vec<String>,
+    pub cosim_config: Option<crate::front::views::Config>,
     pub rows: Option<crate::rows::RowAxis>,
     pub analysis: Option<String>,
     // A lowered sweep already supplies the selected top-level DC analysis.
     pub dc_replaced: bool,
     pub periodic_stb: bool,
+    pub(crate) check_ie_invariance: bool,
     pub sampled_source: Option<String>,
     pub hb_spectrum: bool,
     pub mismatch: crate::spectre::MatchCard,
@@ -128,7 +132,32 @@ pub(crate) fn control_mask<'a>(
     keep
 }
 
-fn file_arg(s: &str) -> Result<(&str, &str)> {
+/// Resolve data files relative to the declaring deck. On Unix a backslash
+/// can be literal, so prefer an existing native name. Only reinterpret
+/// relative paths, never drive-qualified, rooted or UNC paths.
+fn deck_name<'a>(dir: &Path, name: &'a str) -> Cow<'a, str> {
+    if cfg!(unix)
+        && name.contains('\\')
+        && !name.starts_with(['/', '\\'])
+        && name.as_bytes().get(1) != Some(&b':')
+        && matches!(dir.join(name).try_exists(), Ok(false))
+    {
+        return Cow::Owned(name.replace('\\', "/"));
+    }
+    Cow::Borrowed(name)
+}
+
+pub(crate) fn deck_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(deck_name(dir, name).as_ref())
+}
+
+pub(crate) fn nport_path(token: &str, origin: &SourceLine) -> Result<PathBuf> {
+    let dir = origin.file.parent().unwrap_or(Path::new("."));
+    let name = deck_name(dir, token.trim_matches(['"', '\'']));
+    crate::touchstone::filename(&name, origin)
+}
+
+pub(crate) fn file_arg(s: &str) -> Result<(&str, &str)> {
     let s = s.trim();
     if let Some(q @ ('\'' | '"')) = s.chars().next() {
         let (file, tail) = s[1..]
@@ -692,11 +721,45 @@ impl Cards {
         periodic_stb: bool,
         sampled_source: Option<&str>,
     ) -> Result<Self> {
+        Self::load_with_options(
+            path,
+            meter_native_lines,
+            analysis,
+            periodic_stb,
+            sampled_source,
+            false,
+        )
+    }
+    pub(crate) fn load_for_cosim(
+        path: &Path,
+        meter_native_lines: bool,
+        analysis: Option<&str>,
+        periodic_stb: bool,
+        sampled_source: Option<&str>,
+    ) -> Result<Self> {
+        Self::load_with_options(
+            path,
+            meter_native_lines,
+            analysis,
+            periodic_stb,
+            sampled_source,
+            true,
+        )
+    }
+    fn load_with_options(
+        path: &Path,
+        meter_native_lines: bool,
+        analysis: Option<&str>,
+        periodic_stb: bool,
+        sampled_source: Option<&str>,
+        check_ie_invariance: bool,
+    ) -> Result<Self> {
         let mut cards = Self {
             sampled_source: sampled_source.map(str::to_ascii_lowercase),
             analysis: analysis.map(str::to_owned),
             periodic_stb,
             meter_native_lines,
+            check_ie_invariance,
             ..Self::default()
         };
         let path = path
@@ -901,7 +964,7 @@ pub(crate) struct Include<'a> {
 impl<'a> Include<'a> {
     pub fn resolve(raw: &'a str, origin: &'a SourceLine) -> Result<Self> {
         let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
-        let mut path = origin.file.parent().unwrap().join(file);
+        let mut path = deck_path(origin.file.parent().unwrap(), file);
         if section.is_some() && !path.try_exists()? {
             if let Some(installed) = crate::pdk::library(file)? {
                 path = installed;
@@ -1369,6 +1432,55 @@ V1 Out 0
     }
 
     #[test]
+    fn windows_relative_library_keeps_crlf_source_location() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let models = dir.0.join("model kit");
+        std::fs::create_dir(&models)?;
+        let lib = models.join("part.lib");
+        std::fs::write(&lib, ".lib tt\r\n* comment\r\nR1 p 0 1k\r\n.endl\r\n")?;
+        std::fs::write(&deck, "title\r\n.lib 'model kit\\part.lib' TT\r\n.end\r\n")?;
+        let cards = super::Cards::load(&deck)?;
+        assert_eq!(cards.title, "title");
+        let origin = cards.lines[0].source.as_ref().unwrap();
+        assert_eq!(origin.file.as_ref(), lib.canonicalize()?);
+        assert_eq!(origin.line, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn nport_paths_resolve_beside_the_declaring_card() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let origin = super::SourceLine {
+            file: dir.0.join("circuit.scs").into(),
+            line: 1,
+        };
+        assert_eq!(
+            super::nport_path(r#""rf data\load.s1p""#, &origin)?,
+            dir.0.join("rf data").join("load.s1p")
+        );
+        assert!(super::nport_path("''", &origin).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_names_and_windows_roots_are_preserved() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let literal = r"kit\part.inc";
+        std::fs::write(dir.0.join(literal), "")?;
+        for name in [
+            literal,
+            r"\\server\share\part",
+            r"C:\kit\part",
+            r"\kit\part",
+        ] {
+            assert_eq!(super::deck_path(&dir.0, name), dir.0.join(name));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn self_include_reports_the_closing_card_in_both_spice_readers() -> crate::Result<()> {
         let dir = crate::Scratch::new()?;
         let deck = dir.0.join("deck.sp");
@@ -1399,8 +1511,9 @@ V1 Out 0
         assert_eq!(
             err,
             format!(
-                "{}:2: cyclic include or .lib: a.inc -> nested/a.inc -> a.inc",
-                last.canonicalize()?.display()
+                "{}:2: cyclic include or .lib: a.inc -> {} -> a.inc",
+                last.canonicalize()?.display(),
+                std::path::Path::new("nested").join("a.inc").display()
             )
         );
         Ok(())

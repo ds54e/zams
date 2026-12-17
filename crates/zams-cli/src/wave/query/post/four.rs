@@ -253,3 +253,49 @@ pub(super) fn report(
     out.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{f64::consts::TAU, fs::File};
+
+    #[test]
+    fn sky130_sar_fft_256_wave_bins_match_direct_dft() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("sar.xwf2");
+        let mut writer =
+            zams_cli::xwf2::Writer::new(File::create(&path)?, &["time_s".into(), "d".into()])?;
+        // B01 stimulus with a quarter-sample phase offset. Add a one-LSB
+        // alternating error so a doubled Nyquist bin cannot pass unnoticed.
+        let mut codes = [0.; 256];
+        for (i, code) in codes.iter_mut().enumerate() {
+            let phase = TAU * (((31 * i) % 256) as f64 + 0.25) / 256.;
+            *code = f64::from(crate::ideal_sar_code(0.9 + 0.81 * phase.sin(), 1.8, 11))
+                + if i % 2 == 0 { 1. } else { -1. };
+            writer.row(&[i as f64, *code])?;
+        }
+        writer.finish()?;
+        let mut recording = Recording::open(File::open(path)?)?;
+        let bins = fft_bins(&mut recording, 0..256, Input(Some(1), None), false)?.unwrap();
+        assert_eq!(bins.len(), 129);
+        for (k, bin) in bins.iter().enumerate() {
+            let mut projection = Z::default();
+            for (i, &code) in codes.iter().enumerate() {
+                let (sin, cos) = (TAU * ((k * i) % 256) as f64 / 256.).sin_cos();
+                projection.re += code * cos;
+                projection.im -= code * sin;
+            }
+            let expected = projection
+                * if k == 0 || k == 128 {
+                    1. / 256.
+                } else {
+                    1. / 128.
+                };
+            assert!(
+                (*bin - expected).abs() < 1e-9,
+                "bin {k}: {bin:?} vs {expected:?}"
+            );
+        }
+        Ok(())
+    }
+}

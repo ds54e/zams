@@ -614,3 +614,87 @@ D1 a 0 dm area=2 m=3
     }
     Ok(())
 }
+
+#[test]
+fn local_temperature_tracks_current_charge_and_series_noise_at_one_and_twenty_workers() -> Result<()>
+{
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        for (model, geometry) in [
+            ("rs=10", ""),
+            ("level=1 rs=20", "area=2"),
+            (
+                "level=3 rs=10 trs=.01 jsw=1p rsw=8 cjp=3p tlevc=1 cta=.002 ctp=.003",
+                "pj=2",
+            ),
+        ] {
+            let run = |ambient, local: &str, workers| -> Result<_> {
+                let c = build(&format!(
+                    "* junctions
+                    .options gmin=0 temp={ambient}
+                    I1 0 a 10u ac 1
+                    D1 a 0 dj {geometry} {local}
+                    .model dj d(tnom=27 is=1p cjo=1p vj=.9 tt=1n kf=1e-14 af=1.5 {model})"
+                ))?;
+                c.set_osdi_workers(workers);
+                let a = c.node("a").unwrap();
+                let x = c.dc(0., &Backend::Auto)?;
+                let q = c.charges(&x)?;
+                let j = c.diode_anode(0);
+                let cap = c.ac_jacobians(0., &x)?.1.get(j.0, j.0);
+                assert!(q[j.0] > 0. && cap > 0.);
+                let white: Vec<_> = c.diode_white_noise(0, &x).map(|s| s.2).collect();
+                let rs = if geometry == "pj=2" { 13. } else { 10. };
+                relative(white[0], 4. * 1.380649e-23 * 330.15 / rs, 1e-14);
+                let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
+                let sweep = c.noise_sweep_with_workers(
+                    &grid,
+                    (a, zams_solve::GROUND),
+                    "i1",
+                    workers,
+                    &Backend::Auto,
+                )?;
+                Ok(x.into_iter()
+                    .chain(q)
+                    .chain([cap])
+                    .chain(white)
+                    .chain(sweep.into_iter().flat_map(|p| [p.input_psd, p.output_psd]))
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>())
+            };
+            let reference = run(57, "", 1)?;
+            for local in ["dtemp=30", "temp=57 dtemp=20"] {
+                for workers in [1, 20] {
+                    assert_eq!(run(27, local, workers)?, reference, "{model} {local}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_diode_temperature_is_private_and_checked_before_stamping() -> Result<()> {
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        let deck = |local: &str| {
+            build(&format!(
+                "* temperature
+            .temp 27
+            V1 a 0 .4
+            V2 b 0 .4
+            D1 a 0 dj {local}
+            D2 b 0 dj
+            .model dj d(is=1e-14 tnom=27)"
+            ))
+        };
+        let c = deck("temp=57 dtemp=20")?;
+        let x = c.dc(0., &Backend::Auto)?;
+        // ngspice-47, TEMP overrides DTEMP.
+        relative(-x[c.branch("v1").unwrap().0], 8.38975e-7, 1e-5);
+        assert!(x[c.branch("v2").unwrap().0].abs() < 1e-7);
+        for bad in ["temp=-273.15", "dtemp=-301"] {
+            let err = deck(bad).unwrap_err().to_string();
+            assert!(err.contains("temperature"), "{err}");
+        }
+    }
+    Ok(())
+}

@@ -2,23 +2,16 @@ use std::fs::{self, File};
 use std::io::{BufRead, Cursor, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use zams_cli::xwf2::Writer;
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("xwf2-wave-{}-{stamp}-{id}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        // The GTKWave compiler runs in a different working directory.
+        Self(std::path::absolute(test_dir::create("xwf2 wave")).unwrap())
     }
     fn writer(&self, name: &str, labels: &[&str]) -> Writer<File> {
         Writer::new(
@@ -170,17 +163,51 @@ fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
 }
 
 #[test]
+fn wave_soa_replays_a_hierarchical_spice_probe_with_its_original_case() {
+    let f = Fixture::new();
+    let deck = "hierarchical divider
+.subckt sub a
+R1 a mid 1k
+R2 mid 0 1k
+.ends
+V1 in 0 PWL(0 0 1n 2)
+X1 in sub
+.tran 100p 1n
+.end";
+    let probe = "V(X1.MID)";
+    f.record_accepted(deck, probe);
+    let report = f.post(&["soa", "a.xwf2", "--probe", probe, "--limit", "0.5"]);
+    assert_eq!(report["probe"].string(), "v(x1.mid)");
+    assert!((report["peak_abs"].number() - 1.).abs() < 1e-9);
+    assert!(matches!(report["violated"], json::Json::True));
+    assert_eq!(
+        f.success(&["slice", "a.xwf2", "--probe", probe]),
+        f.success(&["slice", "a.xwf2", "--probe", "v(x1.mid)"])
+    );
+}
+
+#[test]
 fn wave_keeps_case_distinct_island_probes_separate() {
     let f = Fixture::new();
-    let mut w = f.writer("a", &["time_s", "v(Plant.out)", "v(plant.out)"]);
+    let mut w = f.writer(
+        "a",
+        &["time_s", "v(Plant.out)", "v(plant.out)", "v(Plant.ref)"],
+    );
     w.start_run();
-    w.row(&[0., 2., 5.]).unwrap();
-    w.row(&[1., 3., 7.]).unwrap();
+    w.row(&[0., 2., 5., 0.]).unwrap();
+    w.row(&[1., 3., 7., 0.]).unwrap();
     w.finish().unwrap();
     for (probe, peak) in [("v(plant.out)", 7.), ("V(Plant.OUT)", 3.)] {
         let report = f.post(&["soa", "a", "--probe", probe, "--limit", "4"]);
         assert_eq!(report["value"].number(), peak);
     }
+    let ambiguous = f.run(&["soa", "a", "--probe", "V(PLANT.OUT)", "--limit", "4"]);
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous waveform column"));
+    assert!(!f
+        .run(&["slice", "a", "--probe", "V(plant.ref)"])
+        .status
+        .success());
     let card = ".MEAS tran delta FIND V(plant.out, Plant.out) AT=1";
     let report = f.post(&["meas", "a", "--meas", card]);
     assert_eq!(report["measurements"]["delta"].number(), 4.);
@@ -572,7 +599,6 @@ R1 out 0 1k
 
 #[test]
 fn measurement_units_and_clipped_edges_agree_online_and_in_replay() {
-    let f = Fixture::new();
     let cards = [
         ("hit", "WHEN V(out)=1V RISE=1 TD=1e-9s", 1e-9),
         (
@@ -583,13 +609,18 @@ fn measurement_units_and_clipped_edges_agree_online_and_in_replay() {
         ("mean", "AVG V(out) FROM=500PS TO={4.5ns + 0s}", 1.4375),
         ("area", "INTEG V(out) FROM=5e-1NS TO=4500pS", 5.75e-9),
     ];
-    let mut deck =
-        String::from("ramp with a flat top\nV1 out 0 PWL(0 0 2n 2 3n 2 5n 0)\n.tran 0.7n 5n\n");
-    for (name, op, _) in cards {
+    let deck = "ramp with a flat top\nV1 out 0 PWL(0 0 2n 2 3n 2 5n 0)\n.tran 0.7n 5n\n";
+    check_accepted_measurements(deck, "v(out)", &cards);
+}
+
+fn check_accepted_measurements(deck: &str, probes: &str, cards: &[(&str, &str, f64)]) {
+    let f = Fixture::new();
+    let mut deck = deck.to_owned();
+    for &(name, op, _) in cards {
         deck.push_str(&format!(".meas tran {name} {op}\n"));
     }
-    let online = f.record_accepted(&deck, "v(out)");
-    for (name, op, expected) in cards {
+    let online = f.record_accepted(&deck, probes);
+    for &(name, op, expected) in cards {
         let card = format!(".measure tran {name} {op}");
         let replay = f.post(&["meas", "a.xwf2", "--meas", &card]);
         let value = online["measurements"][name].number();
@@ -599,6 +630,25 @@ fn measurement_units_and_clipped_edges_agree_online_and_in_replay() {
             replay["measurements"][name].number().to_bits()
         );
     }
+}
+
+#[test]
+fn trap_current_integrals_clip_the_outgoing_pwl_ramp() {
+    let deck = "Across two ramps
+V1 hi 0 PWL(0 0 1u 1 2u 1)
+V2 lo 0 PWL(0 0 2u 2)
+R1 hi mid 1k
+R2 mid lo 1k
+C1 hi 0 1p
+.tran 10n 1.02u 0 100n\n";
+    // C1 stops drawing current at 1 us. The divider current then ramps
+    // from 2.5 to 10 uA over the clipped 15 ns window.
+    let cards = [
+        ("q1", "integ i(v1) from=1.005u to=1.02u", 93.75e-15),
+        ("q2", "integ i(v2) from=1.005u to=1.02u", -93.75e-15),
+        ("mean", "avg i(v1) from=1.005u to=1.02u", 6.25e-6),
+    ];
+    check_accepted_measurements(deck, "i(v1),i(v2)", &cards);
 }
 
 #[test]
@@ -1841,5 +1891,184 @@ fn diff_keeps_differential_columns_together_and_validates_scaled_tolerances() {
         "probe,samples,mismatches,max_abs,rms,time_s\n\"V(P, N)\",2,0,0,0,\ni(V1),2,0,0.001,0.001,0.000000001\n");
     for bad in ["999u", "-1n", "1e308k", "NaN"] {
         assert!(!f.run(&[&args[..], &[bad]].concat()).status.success());
+    }
+}
+
+fn sar_recording() -> (Fixture, [f64; 256]) {
+    let f = Fixture::new();
+    let mut w = f.writer("sar.xwf2", &["d(clk)", "time_s", "code", "bias"]);
+    // Split the aperture evenly across two 8192-row XWF2 groups. A different
+    // run and two out-of-window samples must stay out of both reports.
+    for i in 0..8063 {
+        w.row(&[0., f64::from(i) * 1e-6, -1., 42.]).unwrap();
+    }
+    w.start_run();
+    w.row(&[0., 0., -2., 42.]).unwrap();
+    let codes = std::array::from_fn(|i| {
+        // Coherent 11-bit SAR stimulus at 31/256 of the conversion rate,
+        // with an alternating one-code offset at Nyquist.
+        let phase = std::f64::consts::TAU * 31. * i as f64 / 256. + 0.3;
+        let code = (1024. + 921.6 * phase.sin()).floor() + if i % 2 == 0 { 1. } else { -1. };
+        w.row(&[(i % 2) as f64, (i + 1) as f64 * 1e-6, code, 42.])
+            .unwrap();
+        code
+    });
+    w.row(&[0., 257e-6, -3., 42.]).unwrap();
+    w.finish().unwrap();
+    (f, codes)
+}
+
+#[test]
+fn sar_fft_256_preserves_phase_and_one_sided_power_across_xwf2_blocks() {
+    let (f, codes) = sar_recording();
+    let args = [
+        "fft",
+        "sar.xwf2",
+        "--run",
+        "1",
+        "--probe",
+        "code",
+        "--sample-rate",
+        "1e6",
+        "--start",
+        "0.5u",
+        "--end",
+        "256.5u",
+    ];
+    let out = f.success(&args);
+    let report = json::parse(std::str::from_utf8(&out).unwrap());
+    let bins = report["bins"].array();
+    assert_eq!(bins.len(), 129);
+    let amplitude = |k: usize| bins[k]["amplitude"].number();
+    assert_eq!(amplitude(0), 1023.5);
+    assert_eq!(amplitude(128), 1.);
+    assert!((amplitude(31) - 921.6).abs() < 0.2);
+    let phase = bins[31]["phase_deg"].number();
+    assert!(
+        (phase - (0.3_f64.to_degrees() - 90.)).abs() < 0.01,
+        "{phase}"
+    );
+    let mut power = 0.;
+    for (k, bin) in bins.iter().enumerate() {
+        assert_eq!(bin["frequency_hz"].number(), k as f64 * 1e6 / 256.);
+        power += amplitude(k).powi(2) * if k == 0 || k == 128 { 1. } else { 0.5 };
+    }
+    let mean_square = codes.iter().map(|x| x * x).sum::<f64>() / 256.;
+    assert!(
+        (power - mean_square).abs() < 1e-8,
+        "{power} vs {mean_square}"
+    );
+
+    let mut short = args;
+    *short.last_mut().unwrap() = "255.5u";
+    let failed = f.run(&short);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("power-of-two"));
+}
+
+#[test]
+fn xwf2_fst_export_preserves_sar_codes_and_clock_across_blocks() {
+    use zams_cli::fst::{Kind, Writer as Fst};
+    let (f, codes) = sar_recording();
+    assert!(f
+        .success(&[
+            "export",
+            "sar.xwf2",
+            "--run",
+            "1",
+            "--probe",
+            "code,d(clk)",
+            "--start",
+            "0.5u",
+            "--end",
+            "256.5u",
+            "--format",
+            "fst",
+            "--out",
+            "sar.fst",
+        ])
+        .is_empty());
+    let vars = [("code", Kind::Real), ("d(clk)", Kind::Wire)];
+    let mut expected = Cursor::new(Vec::new());
+    let mut writer = Fst::new(&mut expected, &vars).unwrap();
+    for (i, code) in codes.into_iter().enumerate() {
+        writer
+            .row((i as u64 + 1) * 1_000_000_000, &[code, (i % 2) as f64])
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let actual = fs::read(f.0.join("sar.fst")).unwrap();
+    assert_eq!(actual.len(), expected.get_ref().len());
+    assert!(actual == expected.into_inner());
+}
+
+#[test]
+fn meas_counts_plateau_arrival_once_and_includes_a_jump_at_td() {
+    let f = Fixture::new();
+    let mut w = f.writer("edges", &["time_s", "v(clk)"]);
+    for i in 0..8191 {
+        w.row(&[f64::from(i), -1.]).unwrap();
+    }
+    // The plateau straddles a block boundary. Its departure is not a rise.
+    for row in [
+        [8191., 0.],
+        [8192., 0.],
+        [8193., 1.],
+        [8194., 1.],
+        [8194., -1.],
+        [8197., 1.],
+    ] {
+        w.row(&row).unwrap();
+    }
+    w.finish().unwrap();
+    for (op, expected) in [
+        ("when v(clk)=0 rise=2", 8195.5),
+        ("when v(clk)=0 cross=1 td=8194", 8194.),
+        ("trig v(clk) val=0 rise=last targ v(clk) val=0 fall=1", -1.5),
+    ] {
+        let card = format!(".meas tran edge {op}");
+        let report = f.post(&["meas", "edges", "--meas", &card]);
+        assert_eq!(report["measurements"]["edge"].number(), expected, "{card}");
+    }
+}
+
+#[test]
+fn sar_fft_256_matches_direct_dft_including_quantization_spurs() {
+    let (f, codes) = sar_recording();
+    let out = f.success(&[
+        "fft",
+        "sar.xwf2",
+        "--run",
+        "1",
+        "--probe",
+        "code",
+        "--sample-rate",
+        "1Meg",
+        "--start",
+        "0.5u",
+        "--end",
+        "256.5u",
+    ]);
+    let report = json::parse(std::str::from_utf8(&out).unwrap());
+    assert_eq!(report["probe"].string(), "code");
+    assert_eq!(report["sample_rate_hz"].number(), 1e6);
+    let bins = report["bins"].array();
+    let n = codes.len();
+    assert_eq!(bins.len(), n / 2 + 1);
+    for (k, bin) in bins.iter().enumerate() {
+        // Compare Cartesian components so phase wrapping and near-zero bins
+        // don't mask a sign error or require a phase tolerance at zero.
+        let mut re = 0.;
+        let mut im = 0.;
+        for (i, code) in codes.iter().enumerate() {
+            let angle = -std::f64::consts::TAU * ((i * k) % n) as f64 / n as f64;
+            re += code * angle.cos();
+            im += code * angle.sin();
+        }
+        let scale = if k == 0 || k == n / 2 { 1. } else { 2. } / n as f64;
+        let phase = bin["phase_deg"].number().to_radians();
+        let amp = bin["amplitude"].number();
+        let error = (amp * phase.cos() - scale * re).hypot(amp * phase.sin() - scale * im);
+        assert!(error < 1e-9, "bin {k}: complex error {error}");
     }
 }

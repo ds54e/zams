@@ -14,9 +14,9 @@
 #else
 #define LIMIT_ARGS 2
 #endif
-OsdiLimFunction OSDI_LIM_TABLE[]={{"pnjlim",LIMIT_ARGS,NULL}};
+MOCK_EXPORT OsdiLimFunction OSDI_LIM_TABLE[]={{"pnjlim",LIMIT_ARGS,NULL}};
 #ifndef MISSING_LIMIT_LEN
-uint32_t OSDI_LIM_TABLE_LEN=1;
+MOCK_EXPORT uint32_t OSDI_LIM_TABLE_LEN=1;
 #endif
 typedef double (*Pnjlim)(bool,bool*,double,double,double,double);
 static char *node_names[]={"a","k"};

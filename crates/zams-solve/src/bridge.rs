@@ -9,6 +9,8 @@ mod dense_tests;
 #[cfg(test)]
 mod slice_tests;
 pub use checkpoint::BridgeCheckpoint;
+mod eenet;
+pub use eenet::{EEDriver, EEnet};
 mod norton;
 mod prefix;
 use crate::{

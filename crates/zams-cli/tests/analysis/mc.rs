@@ -1,3 +1,5 @@
+#[path = "../support/test_dir.rs"]
+mod test_dir;
 use super::{json, success};
 use std::{fs, path::PathBuf, process::Command};
 
@@ -5,13 +7,7 @@ struct Deck(PathBuf);
 
 impl Deck {
     fn new() -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "{}-{}",
-            std::thread::current().name().unwrap(),
-            std::process::id()
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(test_dir::create("zams-mc"))
     }
 
     fn write(&self, text: &str) {
@@ -108,9 +104,8 @@ Vdraw draw 0 {{r}}
     let csv = d.mc("tran", &["--probe", "v(draw)"]);
     let mut lines = csv.lines();
     assert_eq!(lines.next(), Some("cap,run,status,v(draw),half"));
-    let ngspice = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .join("local/bin/ngspice");
+    let ngspice =
+        zams_cli::env_compat::bundled_ngspice(&zams_cli::env_compat::osdi_dir(None).unwrap());
     let live = zams_cli::env_compat::OSDI_DIR.get().is_some() || ngspice.exists();
     if live {
         assert!(
@@ -491,17 +486,61 @@ Vprobe p n 0
 }
 
 #[test]
+fn transient_noise_varies_by_trial_with_default_and_explicit_seeds() {
+    let d = Deck::new();
+    d.write(
+        "Noise-only Monte Carlo
+.options temp=27
+R1 out 0 1k
+.tran 1n 10n
+.meas tran early find v(out) at=2.5n
+.meas tran middle find v(out) at=5.5n
+.end",
+    );
+    let args = ["--noise-fmax", "500meg", "--probe", "v(out)"];
+    let default = d.mc("tran", &args);
+    let seeded = d.mc("tran", &[&args[..], &["--noise-seed", "1"]].concat());
+    assert_ne!(default, seeded);
+    for csv in [default, seeded] {
+        let rows: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let fields: Vec<_> = row.split(',').collect();
+                assert_eq!(fields[1], "ok");
+                fields
+            })
+            .collect();
+        assert_eq!(rows.len(), 8);
+        for column in 2..=4 {
+            let values: std::collections::BTreeSet<_> =
+                rows.iter().map(|row| row[column]).collect();
+            assert_eq!(values.len(), rows.len(), "{csv}");
+        }
+    }
+}
+
+#[test]
 fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
     let d = Deck::new();
-    let deck = |r| {
-        format!("thermal RC\n.param r={r}\nR1 out 0 {{r}}\nC1 out 0 1p\nVdraw draw 0 {{r}}\n.tran 0.25n 8n\n.trannoise fmax=500meg seed=57 scale=2\n.meas tran power rms v(out)\n.four 125meg v(out)\n.end")
+    let deck = |r, seed| {
+        format!("thermal RC\n.param r={r}\nR1 out 0 {{r}}\nC1 out 0 1p\nVdraw draw 0 {{r}}\n.tran 0.25n 8n\n.trannoise fmax=500meg seed={seed} scale=2\n.meas tran power rms v(out)\n.four 125meg v(out)\n.end")
     };
-    d.write(&deck("agauss(1000,20,1)"));
+    // Reconstruct each standalone sim seed from the documented MC stream.
+    let mix = |mut z: u64| {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    };
+    let base = 57_u64;
+    d.write(&deck("agauss(1000,20,1)", base));
     let csv = d.mc("tran", &["--probe", "v(draw),v(out)"]);
     for row in csv.lines().skip(1) {
         let fields: Vec<_> = row.split(',').collect();
         assert_eq!(fields[1], "ok");
-        d.write(&deck(fields[2]));
+        let run = fields[0].parse::<u64>().unwrap();
+        let state = base.wrapping_add(run.wrapping_mul(0x9e3779b97f4a7c15));
+        d.write(&deck(fields[2], base ^ mix(base) ^ mix(state)));
         let report = json::parse(&d.run("sim", &["--json-out", "-"]));
         let rms = report["measurements"]["power"].number();
         assert!(rms > 0.);
@@ -961,4 +1000,29 @@ Vtap tap 0 2
         ]
         .map(f64::to_bits)
     );
+}
+
+#[test]
+fn invalid_initial_step_draw_keeps_later_trials_and_indices() {
+    let d = Deck::new();
+    let deck = "sampled test levels
+.param offset=agauss(0.5,0.2,1)
+.step param level list 0 {sqrt(0.6-offset)}
+V1 out 0 {level}
+.end";
+    // With the lower limit the mean also fails, so trial two supplies the schedule.
+    for (limit, first_ok) in [("0.6", 1), ("0.45", 2)] {
+        d.write(&deck.replace("0.6", limit));
+        let csv = d.mc("dc", &["--param-seed", "2", "--probe", "v(out)"]);
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows[0], "0,0,failed,");
+        assert_eq!(rows[first_ok], format!("0,{first_ok},ok,0"));
+        assert!(rows[8].ends_with(",0,failed,"));
+        let (level, value) = rows[8 + first_ok]
+            .split_once(&format!(",{first_ok},ok,"))
+            .unwrap();
+        assert!(level.parse::<f64>().unwrap() > 0.);
+        assert_eq!(level, value);
+    }
 }

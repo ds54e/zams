@@ -1,10 +1,12 @@
 use super::*;
-use std::{env, path::Path, sync::OnceLock};
+use std::{env, path::Path};
 use zams_cli::fst::{Kind, Writer as Fst};
 
+#[cfg(unix)]
 const GTK: &str = "/usr/share/verilator/include/gtkwave";
 
 // Both fixtures declare a wire, a real and optionally a dense ramp.
+#[cfg(unix)]
 const READER: &str = r#"
 #include "fstapi.h"
 #include <string.h>
@@ -51,23 +53,35 @@ fn available(present: bool, name: &str) -> bool {
     present
 }
 
+#[cfg(not(unix))]
 fn gtk() -> Option<PathBuf> {
-    static BUILD: OnceLock<Option<Fixture>> = OnceLock::new();
-    BUILD
-        .get_or_init(|| {
-            if !available(
-                Path::new(GTK).join("fstapi.c").is_file(),
-                "GTKWave fstapi.c",
-            ) {
-                return None;
-            }
-            let dir = Fixture::new();
-            let src = dir.0.join("reader.c");
-            fs::write(&src, READER).unwrap();
-            // Only the libz.so.1 ABI used by fstapi.c on runtime-only hosts.
-            fs::write(
-                dir.0.join("zlib.h"),
-                r#"
+    None
+}
+
+#[cfg(unix)]
+fn gtk() -> Option<PathBuf> {
+    // Reuse the reader across mutations, then drop its directory with the test thread.
+    thread_local! {
+        static BUILD: Option<Fixture> = build_gtk();
+    }
+    BUILD.with(|build| build.as_ref().map(|dir| dir.0.join("reader")))
+}
+
+#[cfg(unix)]
+fn build_gtk() -> Option<Fixture> {
+    if !available(
+        Path::new(GTK).join("fstapi.c").is_file(),
+        "GTKWave fstapi.c",
+    ) {
+        return None;
+    }
+    let dir = Fixture::new();
+    let src = dir.0.join("reader.c");
+    fs::write(&src, READER).unwrap();
+    // Only the libz.so.1 ABI used by fstapi.c on runtime-only hosts.
+    fs::write(
+        dir.0.join("zlib.h"),
+        r#"
 #ifndef ZAMS_ZLIB_H
 #define ZAMS_ZLIB_H
 #define Z_OK 0
@@ -85,27 +99,24 @@ int uncompress(unsigned char *, unsigned long *,
                const unsigned char *, unsigned long);
 #endif
 "#,
-            )
-            .unwrap();
-            let mut cc = Command::new("cc");
-            if let Some(include) = env::var_os("ZAMS_ZLIB_INCLUDE").filter(|p| !p.is_empty()) {
-                cc.arg("-idirafter").arg(include);
-            }
-            let status = cc
-                .current_dir(GTK)
-                .arg("-idirafter")
-                .arg(&dir.0)
-                .args(["-I.", "-DFST_CONFIG_INCLUDE=\"fst_config.h\""])
-                .arg(src)
-                .args(["fstapi.c", "fastlz.c", "lz4.c", "-l:libz.so.1", "-o"])
-                .arg(dir.0.join("reader"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-            Some(dir)
-        })
-        .as_ref()
-        .map(|dir| dir.0.join("reader"))
+    )
+    .unwrap();
+    let mut cc = Command::new("cc");
+    if let Some(include) = env::var_os("ZAMS_ZLIB_INCLUDE").filter(|p| !p.is_empty()) {
+        cc.arg("-idirafter").arg(include);
+    }
+    let status = cc
+        .current_dir(GTK)
+        .arg("-idirafter")
+        .arg(&dir.0)
+        .args(["-I.", "-DFST_CONFIG_INCLUDE=\"fst_config.h\""])
+        .arg(src)
+        .args(["fstapi.c", "fastlz.c", "lz4.c", "-l:libz.so.1", "-o"])
+        .arg(dir.0.join("reader"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    Some(dir)
 }
 
 fn inspect() -> Option<PathBuf> {
@@ -115,6 +126,7 @@ fn inspect() -> Option<PathBuf> {
         .filter_map(env::var_os)
         .map(PathBuf::from)
         .chain(env::split_paths(&path).map(|dir| dir.join("fst-inspect")))
+        .map(zams_cli::env_compat::executable_path)
         .find(|p| {
             #[cfg(unix)]
             {
@@ -181,18 +193,22 @@ fn check(path: &Path, wire: &str, real: &str, large: bool) {
     }
 }
 
-fn word(b: &[u8], i: usize) -> usize {
-    u64::from_be_bytes(b[i..i + 8].try_into().unwrap()) as usize
+fn word(b: &[u8], i: usize) -> u64 {
+    u64::from_be_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+fn section_len(b: &[u8], i: usize) -> usize {
+    usize::try_from(word(b, i)).unwrap()
 }
 
 fn vc(b: &[u8]) -> usize {
     assert_eq!(b[0], 0);
     assert_eq!(word(b, 1), 329);
     assert_eq!(b[330], 6);
-    let geom = 331 + word(b, 331);
+    let geom = 331 + section_len(b, 331);
     assert_eq!(b[geom], 3);
     assert_eq!(&b[geom + 25..geom + 27], &[1, 0]);
-    let pos = geom + 1 + word(b, geom + 1);
+    let pos = geom + 1 + section_len(b, geom + 1);
     assert_eq!(b[pos], 8);
     pos
 }
@@ -242,7 +258,7 @@ fn fst_dual_oracle_and_three_mutations() {
     check(&path, "5:0 16:x 25:z 35:1", real, false);
 
     // Replace only the last chain by its raw endpoints, omitting the anchor.
-    let index = times - 8 - word(&b, times - 8);
+    let index = times - 8 - section_len(&b, times - 8);
     let mut dropped = b[..pack + 6].to_vec();
     dropped.extend([0, 1]);
     dropped.extend(1.25f64.to_le_bytes());
@@ -277,12 +293,48 @@ fn fst_section_boundary_preserves_held_state_and_anchor() {
     let b = fs::read(&path).unwrap();
     let a = vc(&b);
     assert_eq!(word(&b, 65), 2);
-    let second = a + 1 + word(&b, a + 1);
+    let second = a + 1 + section_len(&b, a + 1);
     assert_eq!(word(&b, a + 17), 838859);
     assert_eq!(word(&b, second + 9), word(&b, a + 17));
     assert_eq!(&b[second + 33..second + 37], &[17, 17, 3, b'z']);
     assert_eq!(&b[second + 37..second + 45], &4f64.to_le_bytes());
     check(&path, "0:z", "0:4 838859:4 838860:5", true);
+}
+
+#[test]
+fn xwf2_to_fst_preserves_binary_control_bytes_and_wide_ticks() {
+    let f = Fixture::new();
+    let input = "µ samples.xwf2";
+    let output = "µ trace.fst";
+    // CR, LF and DOS EOF are ordinary bytes in the binary sample.
+    let payload = [0x0d, 0x0a, 0x1a, 0, 0, 0, 0xf0, 0x3f];
+    let tick = 0x1_1a0d_0a00_u64;
+    let mut w = f.writer(input, &["v(µ)", "time_s", "d(q)"]);
+    w.row(&[f64::from_le_bytes(payload), tick as f64 * 1e-15, 3.])
+        .unwrap();
+    w.finish().unwrap();
+    let bytes = fs::read(f.0.join(input)).unwrap();
+    assert_eq!(&bytes[16..20], &5u32.to_le_bytes());
+    let mut reader = zams_cli::xwf2::Reader::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(reader.labels()[0], "v(µ)");
+    assert_eq!(reader.samples(0, 0..1).unwrap()[0].to_le_bytes(), payload);
+
+    f.success(&[
+        "export",
+        input,
+        "--format",
+        "fst",
+        "--probe",
+        "d(q),v(µ)",
+        "--out",
+        output,
+    ]);
+    let fst = fs::read(f.0.join(output)).unwrap();
+    assert_eq!((word(&fst, 9), word(&fst, 17)), (tick, tick));
+    assert_eq!(&fst[25..33], &std::f64::consts::E.to_le_bytes());
+    let frame = vc(&fst) + 36;
+    assert_eq!(fst[frame], b'z');
+    assert_eq!(&fst[frame + 1..frame + 9], &payload);
 }
 
 #[test]
@@ -295,11 +347,8 @@ fn fst_preserves_adjacent_femtoseconds_near_the_precision_limit() {
     w.finish().unwrap();
     f.success(&["export", "a", "--format", "fst", "--out", "a.fst"]);
     let bytes = fs::read(f.0.join("a.fst")).unwrap();
-    assert_eq!(u64::from_be_bytes(bytes[9..17].try_into().unwrap()), first);
-    assert_eq!(
-        u64::from_be_bytes(bytes[17..25].try_into().unwrap()),
-        first + 1
-    );
+    assert_eq!(word(&bytes, 9), first);
+    assert_eq!(word(&bytes, 17), first + 1);
 }
 
 #[test]
@@ -378,6 +427,11 @@ fn fst_events_match_vcd_bits_and_only_anchor_before_a_voltage_slope() {
     let bytes = fs::read(&path).unwrap();
     assert_eq!((word(&bytes, 9), word(&bytes, 17)), (5, 45));
     fs::write(&path, b"previous export").unwrap();
+    fs::write(
+        f.0.join("edges"),
+        format!("\u{feff}{}", log.replace('\n', "\r\n")),
+    )
+    .unwrap();
     let replaced = export(&[]);
     assert!(replaced.status.success(), "{replaced:?}");
     assert_eq!(bytes, fs::read(&path).unwrap());
@@ -505,4 +559,55 @@ fn voltage_only_fst_clips_and_anchors_held_samples_without_events() {
             && String::from_utf8_lossy(&bad.stderr).contains("unknown boundary pin")
     );
     assert!(!f.0.join("bad.fst").exists());
+}
+
+#[test]
+fn compressed_xwf2_window_exports_compressed_fst_across_blocks() {
+    let f = Fixture::new();
+    let mut w = f.writer("dense", &["d(q)", "time_s", "v(a)"]);
+    let mut wire = Vec::new();
+    let mut real = Vec::new();
+    let mut expected = Cursor::new(Vec::new());
+    let mut fst = Fst::new(&mut expected, &[("d(q)", Kind::Wire), ("v(a)", Kind::Real)]).unwrap();
+    // Place tick 20 on the first row of the second group.
+    for i in 0..8172 {
+        w.row(&[0., f64::from(i) * 1e-15, 0.]).unwrap();
+    }
+    w.start_run();
+    for tick in 0..8192 {
+        let bit = tick % 2;
+        let voltage = if bit == 0 { 1.25 } else { -3.5 };
+        w.row(&[bit as f64, tick as f64 * 1e-15, voltage]).unwrap();
+        if (5..=35).contains(&tick) {
+            wire.push(format!("{tick}:{bit}"));
+            real.push(format!("{tick}:{voltage}"));
+            fst.row(tick, &[bit as f64, voltage]).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    fst.finish().unwrap();
+    // Even one uncompressed full column would take 65536 bytes.
+    assert!(fs::metadata(f.0.join("dense")).unwrap().len() < 65536);
+    f.success(&[
+        "export",
+        "dense",
+        "--run",
+        "1",
+        "--start",
+        "4.5e-15",
+        "--end",
+        "35.5e-15",
+        "--format",
+        "fst",
+        "--out",
+        "dense.fst",
+    ]);
+    let path = f.0.join("dense.fst");
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes, expected.into_inner());
+    let pack = vc(&bytes) + 33 + 3 + 9 + 1;
+    // LZ4 marker and uncompressed wire length (zero denotes a raw chain).
+    assert_eq!(&bytes[pack..pack + 2], &[b'4', 31]);
+    assert!(bytes.len() - pack < 31 * 9, "real chain was not compressed");
+    check(&path, &wire.join(" "), &real.join(" "), false);
 }

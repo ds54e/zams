@@ -215,3 +215,67 @@ fn pow_parity_domains_and_signed_limits() {
         }
     }
 }
+
+#[test]
+fn pow_odd_exponents_across_the_significand_word_boundary() {
+    // At 2^21 the units bit moves from the high word to the low word.
+    // Either adjacent float is still fractional through the 2^51 binade.
+    for k in 20..=51 {
+        let odd = ((1_u64 << k) + 1) as f64;
+        for y in [odd, -odd] {
+            assert_eq!(pow(-1., y), -1., "y={y}");
+            for neighbor in [y.next_down(), y.next_up()] {
+                assert_eq!(pow(-1., neighbor).to_bits(), NAN, "y={neighbor}");
+            }
+            let limit = if y > 0. { -0.0 } else { f64::NEG_INFINITY };
+            assert_eq!(pow(-0.5, y).to_bits(), limit.to_bits(), "y={y}");
+            assert_eq!(pow(-2., -y).to_bits(), limit.to_bits(), "y={y}");
+        }
+    }
+}
+
+#[test]
+fn edge_results_are_bit_identical_on_one_and_twenty_threads() {
+    let tiny = f64::from_bits(1);
+    let nan = f64::from_bits(0xfff0_0000_0000_0001);
+    let inf = f64::INFINITY;
+    // Both (-1/2)^1075 and (-2)^-1075 tie halfway between -0 and -tiny.
+    let cases = [
+        ((-0.5_f64).next_down(), 1075., -tiny),
+        (-0.5, 1075., -0.),
+        ((-0.5_f64).next_up(), 1075., -0.),
+        ((-2.0_f64).next_down(), -1075., -0.),
+        (-2., -1075., -0.),
+        ((-2.0_f64).next_up(), -1075., -tiny),
+        (-0., 1., -0.),
+        (-0., -1., -inf),
+        (0., -1., inf),
+        (-tiny, 1., -tiny),
+        (tiny, -1., inf),
+        (f64::MIN_POSITIVE, 1., f64::MIN_POSITIVE),
+        (1., nan, 1.),
+        (nan, -0., 1.),
+        (nan, 1., f64::from_bits(NAN)),
+        (-inf, -3., -0.),
+        (inf, -3., 0.),
+        (-1075., 0.5, f64::from_bits(NAN)),
+        (-745., 2., 555025.),
+        (1024., -1., 1. / 1024.),
+    ];
+    let sweep = || {
+        cases.map(|(x, y, expected)| {
+            let p = pow(x, y);
+            assert_eq!(p.to_bits(), expected.to_bits(), "pow({x}, {y})");
+            let f = floor(x);
+            let bits = if x.is_nan() { NAN } else { x.floor().to_bits() };
+            assert_eq!(f.to_bits(), bits, "floor({x})");
+            [exp(x), exp2(x), f, log(x), p].map(f64::to_bits)
+        })
+    };
+    let serial = sweep();
+    std::thread::scope(|scope| {
+        for _ in 0..20 {
+            scope.spawn(|| assert_eq!(sweep(), serial));
+        }
+    });
+}

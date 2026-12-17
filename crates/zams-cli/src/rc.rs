@@ -661,6 +661,9 @@ fn dspf_rc<'a>(r: bool, mut w: impl Iterator<Item = &'a str>, net: &mut Network)
     let n = w.next().ok_or("missing terminal")?;
     let raw = w.next().ok_or("missing RC value")?;
     let x = scalar(raw)?;
+    if underflowed(raw, x) {
+        return Err(format!("invalid parasitic RC value {raw:?}").into());
+    }
     if w.next().is_some() {
         return Err("unexpected RC fields".into());
     }
@@ -1099,7 +1102,7 @@ fn spef_value(token: &str, scale: f64, resistance: bool) -> Result<f64> {
         if !value.is_finite()
             || value < 0.
             || (raw != 0. && value == 0.)
-            || (resistance && underflowed(s, raw))
+            || underflowed(s, raw)
             || (resistance && value != 0. && !value.recip().is_finite())
         {
             return Err(format!("invalid parasitic RC value {s:?}").into());
@@ -1308,7 +1311,7 @@ impl Spef {
                 )?;
                 self.cap_sum = 0.;
                 if let Some(attribute) = w.next() {
-                    if !attribute.eq_ignore_ascii_case("*V") || w.next().is_none() {
+                    if !attribute.eq_ignore_ascii_case("*V") || w.len() != 1 {
                         return Err("unexpected *D_NET fields".into());
                     }
                 }
@@ -2038,6 +2041,48 @@ with /* markers */" /* ignore " and // */
             .iter()
             .map(|x| x.to_bits())
             .eq(parallel.iter().map(|x| x.to_bits())));
+        Ok(())
+    }
+
+    #[test]
+    fn capacitance_underflow_is_distinct_from_explicit_zero() -> Result<()> {
+        for token in [
+            "1e-999",
+            "-1e-999:1:2",
+            "0:1e-999:2",
+            "0:0:1e-999",
+            "1e-310",
+        ] {
+            assert!(spef_value(token, 1e-15, false).is_err(), "{token}");
+        }
+        assert_eq!(spef_value("0:0.00e-999:1", 1e-15, false)?, 0.);
+        let mut net = Network::default();
+        assert!(dspf("C1 a b 1e-999", &mut None, &mut net).is_err());
+        dspf("C2 a b 0e-999", &mut None, &mut net)?;
+        assert_eq!(net.capacitors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn spef_routing_attribute_takes_one_field() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("routing.spef");
+        for suffix in ["", " 1", " 1 extra"] {
+            std::fs::write(
+                &path,
+                format!("*R_UNIT 1 OHM\n*D_NET N 0 *V{suffix}\n*RES 1 N M 5\n*END"),
+            )?;
+            let result = Network::load(&path);
+            if suffix == " 1" {
+                assert_eq!(result?.resistors.len(), 1);
+            } else {
+                let err = result.err().expect("invalid routing attribute");
+                assert!(
+                    err.to_string().contains(":2: unexpected *D_NET fields"),
+                    "{err}"
+                );
+            }
+        }
         Ok(())
     }
 

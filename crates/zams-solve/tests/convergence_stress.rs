@@ -97,6 +97,48 @@ fn gear_recovers_from_cutoff_without_changing_the_mesh() -> Result<()> {
 }
 
 #[test]
+fn restoring_at_a_source_corner_replays_exactly_one_euler_restart() -> Result<()> {
+    for method in [Method::Gear2, Method::SpiceTrap] {
+        let run = |osdi_workers| -> Result<_> {
+            let c = parse_netlist("V1 in 0 PWL(0 0 1 1 2 0)\nR1 in out 1\nC1 out 0 1")?;
+            let config = Config {
+                method,
+                adaptive: false,
+                initial_step: 0.125,
+                max_step: 0.125,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, config, vec![], true)?;
+            // Establish the multistep history before the slope reversal.
+            sim.advance(0.875)?;
+            assert_eq!(sim.step(1.)?.0.method, method);
+            assert_eq!(sim.time, 1.);
+            let corner = sim.snapshot()?;
+            let checkpoint = sim.checkpoint(&[])?;
+            let outgoing = |sim: &mut Simulator| -> Result<_> {
+                let mut trace = Vec::new();
+                for expected in [Method::BackwardEuler, method, method] {
+                    let step = sim.step(2.)?.0;
+                    assert_eq!(step.method, expected);
+                    trace.extend(bits([step.start, step.end]));
+                    trace.extend(bits(step.last.iter().chain(sim.accepted_qdot()).copied()));
+                }
+                Ok((sim.trajectory_hash, trace))
+            };
+            let trace = outgoing(&mut sim)?;
+            sim.restore(&corner)?;
+            assert_eq!(outgoing(&mut sim)?, trace);
+            let mut worker = sim.worker_clone(&checkpoint)?;
+            assert_eq!(outgoing(&mut worker)?, trace);
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(20)?, "{method:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn trbdf2_retries_from_the_stage_when_the_endpoint_guess_crosses_cutoff() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let n = b.node("bias");
@@ -535,6 +577,172 @@ fn shooting_resolves_resonance_on_a_dc_inductor_current() -> Result<()> {
         );
         assert!(orbit.newton_iterations() > 0);
         Ok((orbit.newton_iterations(), bits(trace)))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn issue_399_bare_diode_multiplier_matches_parallel_pair_at_tnom() -> Result<()> {
+    for temp in [27, 125] {
+        let vt = (1.380649e-23 / 1.602176634e-19) * (f64::from(temp) + 273.15);
+        let expected = 2e-14 * (0.5 / vt).exp_m1();
+        let run = |workers| -> Result<_> {
+            let current = |instances: &str| -> Result<f64> {
+                let c = parse_netlist(&format!(
+                    ".options tnom={temp} gmin=1e-18\n.temp {temp}\nV1 p 0 0.5\n{instances}"
+                ))?;
+                Ok(-clean_dc(&c, workers)?[c.branch("v1").unwrap().0])
+            };
+            let pair = current("D1 p 0\nD2 p 0")?;
+            let flat = current("D1 p 0 m=2")?;
+            let nested = current(".subckt cell a\nD1 a 0 m=2\n.ends\nX1 p cell")?;
+            // Each extra GMIN shunt contributes 0.5 aA at this bias.
+            assert!((pair - expected).abs() < 2e-18, "T={temp} I={pair}");
+            for single in [flat, nested] {
+                assert!(
+                    (single - pair).abs() < 2e-18,
+                    "T={temp} I={single} pair={pair}"
+                );
+            }
+            Ok(bits([pair, flat, nested]))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+// Behavioral current into a 50 ohm load, controlled by the DUT voltage.
+struct CubicStage([Node; 3]);
+
+impl DeviceEval for CubicStage {
+    fn behavioral_source(&self) -> Option<&str> {
+        Some("b1")
+    }
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        let v = p.x[2];
+        s.f[0] = -0.02 * v + 0.002 * v.powi(3);
+        s.f[1] = -s.f[0];
+        s.jf[2] = -0.02 + 0.006 * v.powi(2);
+        s.jf[5] = -s.jf[2];
+        EvalFlags::default()
+    }
+}
+
+fn microohm_stage() -> Result<(Circuit, Node, Node)> {
+    let mut b = CircuitBuilder::new();
+    let src = b.node("n1");
+    let drive = AnalyticWaveform::parse("sin", &[0., 0.5, 1e9], 10e-12, 2e-9)?;
+    b.voltage(src, GROUND, Source::Analytic(drive));
+    let [input, dut, out] = ["in", "dut", "out"].map(|name| b.node(name));
+    b.resistor(src, input, 50.);
+    b.resistor(input, dut, 1e-6);
+    b.resistor(dut, GROUND, 50.);
+    b.device(Box::new(CubicStage([out, GROUND, dut])));
+    b.resistor(out, GROUND, 50.);
+    Ok((b.build()?, dut, out))
+}
+
+#[test]
+fn issue_450_microohm_stage_transient_and_shooting_follow_cubic_law() -> Result<()> {
+    let (c, dut, out) = microohm_stage()?;
+    let input = c.node("in").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            ..parse_spice_str("* stage\n.tran 10p 2n", None)?.transient_config()?
+        };
+        let mut trace = vec![];
+        let mut check = |t: f64, x: &[f64]| {
+            let v = x[dut.0];
+            let drive = 0.5 * (TAU * 1e9 * t).sin();
+            assert!(
+                (v - drive * 50. / (100. + 1e-6)).abs() < 1e-8,
+                "t={t} dut={v}"
+            );
+            let drop = x[input.0] - v;
+            assert!((drop - v * 1e-6 / 50.).abs() < 1e-13, "t={t} drop={drop}");
+            let expected = v - 0.1 * v.powi(3);
+            assert!((x[out.0] - expected).abs() < 1e-9, "t={t} out={}", x[out.0]);
+            trace.push(t.to_bits());
+            trace.extend(x.iter().map(|value| value.to_bits()));
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+        while sim.time < 2e-9 {
+            let (step, _) = sim.step(2e-9)?;
+            check(step.end, &step.last);
+        }
+        assert_eq!(sim.time, 2e-9);
+
+        let fixed = Config {
+            method: Method::TrBdf2,
+            adaptive: false,
+            initial_step: config.max_step,
+            ..config
+        };
+        let start = Simulator::new(c.worker_clone()?, fixed, vec![], true)?;
+        let orbit = ForcedOrbit::shoot(
+            &start,
+            Shooting {
+                period: 1e-9,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            },
+        )?;
+        assert!(orbit.closure_error() <= 1.);
+        for (t, x) in orbit.samples() {
+            check(t, x);
+        }
+        assert_eq!(orbit.samples().last().unwrap().0, 1e-9);
+        Ok((trace, sim.trajectory_hash, orbit.closure_error().to_bits()))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn issue_451_microohm_stage_third_harmonic_in_hb_qp_and_envelope() -> Result<()> {
+    let (c, _, out) = microohm_stage()?;
+    let run = |workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(1e9, 3)?;
+        // Only the first tone drives the stage on the two-frequency lattice.
+        let qp = c.harmonic_balance_qp(1e9, 1.1e9, QpLattice::Diamond { order: 3 })?;
+        // Both IQ samples have zero quadrature, so the gains are real.
+        let frames = c.hb_envelope(1e9, 3, 10e-9, &[1., 0.5])?;
+        assert_eq!(frames.len(), 2);
+        // sin^3(x) = (3 sin(x) - sin(3x))/4. HB stores half the peak
+        // in the positive-frequency coefficient, with sine phase -90 degrees.
+        for (h3, gain) in [
+            (hb.harmonics[3][out.0], 1_f64),
+            (qp.coefficient(3, 0, out).unwrap(), 1.),
+            (frames[0].harmonics[3][out.0], 1.),
+            (frames[1].harmonics[3][out.0], 0.5),
+        ] {
+            let peak = 390.625e-6 * gain.powi(3);
+            assert!((h3 * 2. - Complex64::new(0., -peak)).abs() < 1e-9, "{h3:?}");
+        }
+        let spectrum = hb
+            .harmonics
+            .iter()
+            .chain(&qp.harmonics)
+            .chain(frames.iter().flat_map(|frame| &frame.harmonics))
+            .flatten();
+        Ok(bits(spectrum.flat_map(|z| [z.re, z.im])))
     };
     assert_eq!(run(1)?, run(20)?);
     Ok(())

@@ -134,7 +134,7 @@ fn bsim4_ecl_o2_and_null_limiters_zero_ulp() -> Result<()> {
         return Ok(());
     };
     let reference = path.with_file_name("reference.osdi");
-    let build = std::process::Command::new("python3")
+    let build = berkeley::python()
         .args([
             "-B",
             "-c",

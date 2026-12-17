@@ -1,8 +1,8 @@
 //! Recover independent source densities on the transient orbit. Native noise
 //! probes have private arenas so evaluating a density cannot move the orbit.
 use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
-use std::{collections::BTreeMap, sync::Arc};
-use zams_osdi::{abi, OsdiArena, OsdiLibrary};
+use std::collections::BTreeMap;
+use zams_osdi::{abi, OsdiArena};
 use zams_solve::{
     api::AmsError,
     floquet::{NoiseSource, NoiseSpectrum},
@@ -53,12 +53,7 @@ struct Native {
     noise_rows: BTreeMap<u32, Node>,
 }
 
-fn native_arena(
-    deck: &LoadedDeck,
-    e: &SpiceElement,
-    c: &Circuit,
-    libs: &[Arc<OsdiLibrary>],
-) -> Result<OsdiArena> {
+fn native_arena(deck: &LoadedDeck, e: &SpiceElement, c: &Circuit) -> Result<OsdiArena> {
     // Preserve the terminal ties/grounds of the elaborated instance.
     // The private internal IDs need only be disjoint from its terminal IDs.
     let pins = e
@@ -73,7 +68,7 @@ fn native_arena(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::native::configured_arena(deck, e, libs, &pins)
+    crate::native::configured_arena(deck, e, &deck.osdi_libraries, &pins)
 }
 
 // Check the instantiated descriptors before the orbit search. A transient
@@ -84,23 +79,14 @@ pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
 }
 
 pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: bool) -> Result<()> {
-    let mut native = deck
+    let native = deck
         .elements()
         .iter()
-        .filter(|e| matches!(e.kind, 'm' | 'n'))
-        .peekable();
-    if native.peek().is_none() {
-        return Ok(());
-    }
-    let libs = deck
-        .libraries
-        .iter()
-        .map(|p| unsafe { OsdiLibrary::load(p) })
-        .collect::<zams_osdi::Result<Vec<_>>>()?;
+        .filter(|e| matches!(e.kind, 'm' | 'n'));
     let mut checked = std::collections::BTreeSet::new();
     for e in native {
         if transient || checked.insert(e.args.first()) {
-            let mut arena = native_arena(deck, e, circuit, &libs)?;
+            let mut arena = native_arena(deck, e, circuit)?;
             if transient && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly {
                 continue;
             }
@@ -118,14 +104,8 @@ pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: b
 }
 
 impl Native {
-    fn new(
-        deck: &LoadedDeck,
-        e: &SpiceElement,
-        c: &Circuit,
-        instance: usize,
-        libs: &[Arc<OsdiLibrary>],
-    ) -> Result<Self> {
-        let arena = native_arena(deck, e, c, libs)?;
+    fn new(deck: &LoadedDeck, e: &SpiceElement, c: &Circuit, instance: usize) -> Result<Self> {
+        let arena = native_arena(deck, e, c)?;
         let bias_rows = arena
             .active_node_names()
             .iter()
@@ -246,6 +226,20 @@ pub(crate) fn load(
             law: Law::Typed(typed.index),
         });
     }
+    // Mixed SPICE R= expressions with no live probes are stamped separately
+    // from both native deck elements and behavioral resistance laws.
+    for (extra, _) in &deck.extra {
+        if let Extra::Resistor(name, [p, n], resistance) = extra {
+            devices.push(Device {
+                name: deck.display_name(name).to_owned(),
+                law: Law::Resistor(
+                    node(c, p)?,
+                    node(c, n)?,
+                    4. * 1.380649e-23 * kelvin / resistance,
+                ),
+            });
+        }
+    }
     for law in deck.resistances(c)?.into_laws() {
         devices.push(Device {
             name: deck.display_name(&law.name).to_owned(),
@@ -270,12 +264,6 @@ pub(crate) fn load(
             ),
         });
     }
-    // load_deck verified the native paths used to build this circuit.
-    let libs = deck
-        .libraries
-        .iter()
-        .map(|p| unsafe { OsdiLibrary::load(p) })
-        .collect::<zams_osdi::Result<Vec<_>>>()?;
     let mut instance = 0;
     let mut diode_index = 0;
     let mut bjt_index = 0;
@@ -326,7 +314,7 @@ pub(crate) fn load(
                 law
             }
             ('m' | 'n', _) => {
-                let law = Law::Native(Box::new(Native::new(deck, e, c, instance, &libs)?));
+                let law = Law::Native(Box::new(Native::new(deck, e, c, instance)?));
                 instance += 1;
                 law
             }

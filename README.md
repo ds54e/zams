@@ -12,24 +12,26 @@
 
 - **Unmodified open-PDK foundry models**: Runs IHP SG13G2 (`PSP103`) and SkyWater SKY130 (`BSIM4` low-voltage MOS) model files directly via OSDI `0.3 / 0.4 / 0.5`.
 - **Bit-exact parallel determinism**: `1`-thread and `20`-thread runs produce bit-identical (`0 ULP`) outputs with the same binary across the 60-circuit open-PDK corpus.
-- **One CLI for analog, RF, variation, and co-sim**: SPICE/Spectre front ends, periodic/RF (`hb`, `pac`, `pnoise`, `pss`, `floquet`), `417×–1,256×` faster adjoint `*match`, `gm-id`, SPEF/DSPF RC reduction, and closed-loop SystemVerilog co-simulation with external Icarus Verilog or Xezim (`--sv-backend xezim`).
+- **One CLI for analog, RF, variation, and co-sim**: SPICE/Spectre front ends, periodic/RF (`hb`, `pac`, `pnoise`, `pss`, `floquet`), `488×–1,308×` faster adjoint `*match`, `gm-id`, SPEF/DSPF RC reduction, and closed-loop SystemVerilog co-simulation with external Icarus Verilog or Xezim (`--sv-backend xezim`).
 - **Actionable diagnostics**: Named floating-node errors, `zams why` (experimental), and built-in `--verify-ngspice` differential checks.
 - **Open formats, Apache-2.0**: Offline release checksums, SHA-256-sealed benchmarks, `XWF2`/`FST`/`VCD` waveforms, and zero proprietary lock-in.
 
 ## Try it in 30 seconds
 
-Download the prebuilt Linux `x86_64` or `aarch64` binary from [v0.5.1](https://github.com/ds54e/zams/releases/tag/v0.5.1) (or use [`setup-zams@v0.5.1`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
+Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.5.2](https://github.com/ds54e/zams/releases/tag/v0.5.2) (or use [`setup-zams@v0.5.2`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
 
 ```bash
 set -euo pipefail
-tag=v0.5.1
+tag=v0.5.2
 asset="zams-$tag-linux-$(uname -m).tar.gz"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/SHA256SUMS"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/$asset"
 awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
-zams --version  # zams 0.5.1
+zams --version  # zams 0.5.2
 ```
+
+On Windows x64, download `zams-v0.5.2-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
 
 Run a self-contained RF mixer conversion-gain check (zero PDK or external tools required; `hb`/`pac` are experimental):
 
@@ -49,15 +51,17 @@ Expect the two first-order conversion sidebands at `-900 kHz` and `1.1 MHz`, eac
 
 ## Benchmarks
 
-From the SHA-256-sealed `v0.5.1` open-PDK report in [`docs/status.md`](docs/status.md) and full-subsystem report in [`docs/subsystems.md`](docs/subsystems.md) (verify offline with `./scripts/zams-bench.sh --verify` and `sha256sum -c docs/subsystems.sha256`; simulation-to-simulation, no measured silicon data):
+From the SHA-256-sealed `v0.5.2` open-PDK report in [`docs/status.md`](docs/status.md) and full-subsystem report in [`docs/subsystems.md`](docs/subsystems.md) (verify offline with `./scripts/zams-bench.sh --verify` and `sha256sum -c docs/subsystems.sha256`; simulation-to-simulation, no measured silicon data):
 
 | Comparison | Result |
 | --- | --- |
-| **vs `ngspice-47` KLU** | `40/40` foundry DC/transient circuits within `≤ 0.0182 mV`; `1.43×–15.81×` faster at 1 thread on small (`< 0.5 s`) circuits. |
-| **vs `VACASK 0.3.4`** | `41/41` circuits within `≤ 0.0309 mV` (`0` skipped); VACASK faster on `29/41`, Zams faster on `12/41` (`0.51×–3.24×`). |
-| **Full open-PDK subsystems** | `4/4` passed (`0 ULP` `1T == 20T`) vs `ngspice-47` KLU in the verified `v0.5.0` subsystem seals (`docs/subsystems.md`, unchanged under `v0.5.1` defaults): SKY130 11-bit SAR ADC (`0 LSB`, `17.66 ps` edge), SG13G2 8-bit Video DAC (256-code DC `0.112 nV` + carry `0.605 mV`), and SG13G2 SSTL-2 64-UI eye (`47.7 nV`, `7.67 fs`). |
+| **vs `ngspice-47` KLU** | `40/40` foundry DC/transient circuits within `≤ 0.0182 mV`; `1.40×–16.10×` faster at 1 thread on small (`< 0.5 s`) circuits. |
+| **vs `VACASK 0.3.4`** | `41/41` circuits within `≤ 0.0309 mV` (`0` skipped); VACASK faster on `28/41`, Zams faster on `13/41` (`0.51×–2.99×`). |
+| **Full open-PDK subsystems** | `4/4` passed (`0 ULP` `1T == 20T`) vs `ngspice-47` KLU in the verified `v0.5.2` subsystem seals (`docs/subsystems.md`): SKY130 11-bit SAR ADC (`0 LSB`, `19.88 ps` edge), SG13G2 8-bit Video DAC (256-code DC `0.112 nV` + carry `0.605 mV`), and SG13G2 SSTL-2 64-UI eye (`47.7 nV`, `7.67 fs`). |
 | **Parallel determinism** | `60/60` corpus + `4/4` subsystems bit-identical (`0 ULP`) across `1` and `20` threads with the same binary. |
-| **Adjoint mismatch** | `5/5` `*match` projections vs `4,096–65,536`-trial Monte Carlo, `417×–1,256×` faster. |
+| **Adjoint mismatch** | `5/5` `*match` projections vs `4,096–65,536`-trial Monte Carlo, `488×–1,308×` faster. |
+
+In an unsealed quiet-host paired ABAB measurement (`v0.5.1` vs `v0.5.2`, `20` threads, `--tral off`), the 3,700-transistor SKY130 PEX SAR ADC (`b01_sar`) ran `1.257×` faster (`782.29 s → 622.26 s` median; `20.46%` lower wall-clock time / `+25.7%` throughput) with `34.9%` fewer LU refactorizations.
 
 ## Release scope
 
@@ -77,7 +81,7 @@ See [Simulation limits](docs/limits.md) for benchmark scope, OSDI `0.5` fail-clo
 | [Co-simulation guide](crates/zams-cli/examples/cosim.md) | Pin maps, Verilog-AMS `connectrules`, 1 fs VPI sync, and FST export |
 | [Limits & provenance](docs/limits.md) · [Provenance](docs/provenance.md) | Accuracy limits, OSDI `0.5` boundaries, and `ZAMS_OSDI_DIR` bundle layout |
 | [Benchmarks](docs/status.md) · [Subsystems](docs/subsystems.md) | SHA-256-sealed 60-circuit open-PDK corpus and full-subsystem reports |
-| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Shipped `v0.5.1` changes and planned `v0.5.2–v0.7.0` goals |
+| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Shipped `v0.5.2` changes and planned `v0.6.0–v0.7.0` goals |
 | [Discussions](https://github.com/ds54e/zams/discussions) · [Issues](https://github.com/ds54e/zams/issues) · [Contributing](CONTRIBUTING.md) | Design RFCs, bug reports, local checks, and [security reporting](SECURITY.md) |
 
 ## License

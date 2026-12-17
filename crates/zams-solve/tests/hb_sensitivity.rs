@@ -1,3 +1,5 @@
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 #[path = "support/geometry_probe.rs"]
@@ -156,7 +158,6 @@ fn synthetic_geometry_batches_at_five_six_and_seven_against_central_hb() -> Resu
         one, many,
         "native evaluations must be independent of readout count"
     );
-    std::fs::remove_file(lib).unwrap();
     Ok(())
 }
 

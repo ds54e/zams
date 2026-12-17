@@ -22,6 +22,9 @@ use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
 // matchings of the same stamp. Bound retention and keep lookup off the
 // worker threads and the numeric refactor path.
 thread_local! {
+    // Keep the two Schur levels independent of ordinary (possibly
+    // numerically matched) schedules. A rebuilt deck can reuse both.
+    static REDUCED_PLANS: std::cell::RefCell<Vec<Arc<Symbolic>>> = const { std::cell::RefCell::new(Vec::new()) };
     static PLANS: std::cell::RefCell<Vec<Arc<Symbolic>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -209,16 +212,20 @@ impl Symbolic {
             .collect()
     }
 
+    fn matches_pattern(&self, a: &CscPattern) -> bool {
+        self.pattern.n == a.n
+            && self.pattern.col_ptr == a.col_ptr
+            && self.pattern.row_idx == a.row_idx
+    }
+
     fn cached(a: &CscPattern, matched: &[usize]) -> Arc<Self> {
         PLANS.with_borrow_mut(|plans| {
             // Compare the entire ordered CSC representation. Even a row
             // reorder within one column changes the source slot mapping.
-            if let Some(i) = plans.iter().position(|p| {
-                p.pattern.n == a.n
-                    && p.pattern.col_ptr == a.col_ptr
-                    && p.pattern.row_idx == a.row_idx
-                    && p.matches_rows(matched)
-            }) {
+            if let Some(i) = plans
+                .iter()
+                .position(|p| p.matches_pattern(a) && p.matches_rows(matched))
+            {
                 plans.swap(0, i);
                 return Arc::clone(&plans[0]);
             }
@@ -230,6 +237,10 @@ impl Symbolic {
     }
 
     fn build(a: &CscPattern, matched: &[usize]) -> Self {
+        Self::schedule(a, matched, false)
+    }
+
+    fn schedule(a: &CscPattern, matched: &[usize], reduced: bool) -> Self {
         let n = a.n;
         let (perm, block_ends) = ordering::btf_amd(a, matched);
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
@@ -354,9 +365,15 @@ impl Symbolic {
         // Narrow elimination levels rarely amortize a barrier. Flatten
         // these factors when all offsets fit, leaving wide levels and
         // segmented BTF reductions on the panel schedule.
+        // A wide Schur complement often has many small columns feeding
+        // a few rails. Allow up to four factor slots per row on average
+        // at the one-chunk row limit. Keep the product and BTF guards.
+        let small_reduced = reduced
+            && n <= crate::linear::CHUNK_CSC
+            && fill.is_some_and(|size| size <= 4 * crate::linear::CHUNK_CSC);
         let compact = (branches.is_none()
             && fill.is_some_and(|size| size <= u16::MAX as usize + 1)
-            && (n <= 64 || (off_count < 2048 && panels <= 4 * levels.len())))
+            && (n <= 64 || (off_count < 2048 && (small_reduced || panels <= 4 * levels.len()))))
         .then(|| {
             CompactPattern::new(&perm, a.row_idx.len(), |k| {
                 let (l, p) = position[k];
@@ -450,6 +467,22 @@ impl HelixLu {
     // emits each column in ascending row order, as matching requires.
     pub(crate) fn newton_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
         Ok(Symbolic::cached(a, &super::matching(a)?))
+    }
+
+    // Reduced matching is purely structural, so an ordered CSC hit
+    // also skips the matching pass. The circuit OnceLock still shares
+    // the resulting schedule across workers without any lookup here.
+    pub(crate) fn reduced_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
+        REDUCED_PLANS.with_borrow_mut(|plans| {
+            if let Some(i) = plans.iter().position(|p| p.matches_pattern(a)) {
+                plans.swap(0, i);
+                return Ok(Arc::clone(&plans[0]));
+            }
+            let plan = Arc::new(Symbolic::schedule(a, &super::matching(a)?, true));
+            plans.truncate(1);
+            plans.insert(0, Arc::clone(&plan));
+            Ok(plan)
+        })
     }
 
     pub(crate) fn from_newton_plan(plan: Arc<Symbolic>, workers: usize) -> Self {
@@ -635,10 +668,7 @@ impl HelixLu {
         !self.force_factor(iter)
             && self.has_unscaled_input()
             && values.len() + 1 == self.input.len()
-            && values
-                .iter()
-                .zip(&self.input)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && super::same_stamp(values, &self.input[..values.len()])
     }
 
     pub fn set_workers(&mut self, workers: usize) {
@@ -712,7 +742,7 @@ impl HelixLu {
             // At stage entry GP rechecks locked pivots against the fresh
             // choice and repivots only if the cached order no longer agrees.
             let gp_iter = if factor || !self.fallback {
-                4
+                super::REPIVOT_ITER
             } else if stage_entry {
                 0
             } else {
@@ -757,7 +787,28 @@ impl HelixLu {
         let cs = &self.col_scale;
         self.bad_input
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        // Newton and reduced plans use unit scales. Avoid streaming a
+        // second CSC of ones and testing for underflow on every entry.
+        let load_unit = |start: usize, dst: &mut [f64]| {
+            let mut bad = false;
+            let mut changed = false;
+            for (offset, slot) in dst.iter_mut().enumerate() {
+                let x = value(start + offset);
+                bad |= !x.is_finite();
+                changed |= slot.to_bits() != x.to_bits();
+                *slot = x;
+            }
+            (changed, bad)
+        };
         let load = |j: usize, dst: &mut [f64]| {
+            if self.unit_scaling {
+                let (changed, bad) = load_unit(ptr[j], dst);
+                if bad {
+                    self.bad_input
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return changed;
+            }
             let mut changed = false;
             for (offset, slot) in dst.iter_mut().enumerate() {
                 let s = ptr[j] + offset;
@@ -793,12 +844,9 @@ impl HelixLu {
                 let mut changed = false;
                 let range = ptr[j]..ptr[j + 1];
                 if self.unit_scaling {
-                    for s in range {
-                        let x = value(s);
-                        bad |= !x.is_finite();
-                        changed |= self.input[s].to_bits() != x.to_bits();
-                        self.input[s] = x;
-                    }
+                    let (diff, invalid) = load_unit(range.start, &mut self.input[range]);
+                    changed = diff;
+                    bad |= invalid;
                 } else {
                     for s in range {
                         let x = value(s);
@@ -912,6 +960,9 @@ impl HelixLu {
                     self.ratios[at] = m;
                 }
                 updated += 1;
+                if !panel.lower_changed(p % WIDTH) {
+                    continue;
+                }
                 for &s in &self.symbolic.successors[k] {
                     if !self.queued[s] {
                         self.queued[s] = true;
@@ -1021,7 +1072,7 @@ impl HelixLu {
         })
     }
     fn force_factor(&self, iter: usize) -> bool {
-        !self.valid || iter == 4
+        !self.valid || iter == super::REPIVOT_ITER
     }
 
     pub(crate) fn update(
@@ -1613,6 +1664,176 @@ mod tests {
     }
 
     #[test]
+    fn reduced_schedules_share_only_ordered_structure() -> Result<()> {
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 3, 4],
+            row_idx: vec![0, 2, 1, 2],
+        };
+        let mut moved = a.clone();
+        moved.col_ptr[1] = 1;
+        let mut changed = a.clone();
+        changed.row_idx[1] = 1;
+        let first = HelixLu::reduced_plan(&a)?;
+        let second = HelixLu::reduced_plan(&moved)?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &HelixLu::newton_plan(&a)?));
+        let hit = HelixLu::reduced_plan(&a.clone())?;
+        assert!(Arc::ptr_eq(&first, &hit));
+        let mut serial = HelixLu::from_newton_plan(first.clone(), 1);
+        serial.factor(&[2., -0., 3., 4.])?;
+        let mut parallel = HelixLu::from_newton_plan(hit, 20);
+        assert!(!parallel.is_valid());
+        parallel.factor(&[2., 0., 3., 4.])?;
+        assert!(serial.matches_unscaled(&[2., -0., 3., 4.], 0));
+        assert!(!parallel.matches_unscaled(&[2., -0., 3., 4.], 0));
+        assert!(!Arc::ptr_eq(&first, &HelixLu::reduced_plan(&changed)?));
+        assert!(!Arc::ptr_eq(&second, &HelixLu::reduced_plan(&moved)?));
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_wide_factor_matches_panel_bits() -> Result<()> {
+        for n in [644, 3073] {
+            check_reduced_wide_factor(n)?;
+        }
+        Ok(())
+    }
+
+    fn check_reduced_wide_factor(n: usize) -> Result<()> {
+        // A shared rail gives one wide level and one final pivot.
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for i in 0..n - 1 {
+            a.row_idx.extend([i, n - 1]);
+            values.extend([2. + (i % 5) as f64, -0.25]);
+            a.col_ptr.push(values.len());
+        }
+        a.row_idx.extend(0..n);
+        values.extend(vec![-0.125; n - 1]);
+        values.push(n as f64);
+        a.col_ptr.push(values.len());
+        let panel = HelixLu::newton_plan(&a)?;
+        let reduced = HelixLu::reduced_plan(&a)?;
+        assert!(panel.compact.is_none());
+        assert!(reduced.compact.is_some());
+        let run = |plan, workers| -> Result<_> {
+            let mut lu = HelixLu::from_newton_plan(plan, workers);
+            let mut stamp = values.clone();
+            let mut work = vec![0.; n];
+            let mut bits = Vec::new();
+            // Scale a leaf and its coupling together. The large rail
+            // column only needs updating when the multiplier bits change.
+            for (iter, v) in [-0.25, -0., 0., -0.125, -0.125, -0.25]
+                .into_iter()
+                .enumerate()
+            {
+                if iter == 5 {
+                    stamp[126] *= 2.;
+                }
+                stamp[127] = v;
+                let before = lu.stats.updated_columns;
+                lu.update(iter, None, |s| stamp[s])?;
+                assert!(!lu.fallback);
+                if matches!(iter, 1..=3 | 5) {
+                    assert_eq!(
+                        lu.stats.updated_columns - before,
+                        if iter == 5 { 1 } else { 2 }
+                    );
+                }
+                for k in 0..n {
+                    bits.extend(lu.column(k).values.iter().map(|x| x.to_bits()));
+                }
+                let mut rhs = vec![-0.; n];
+                if iter != 0 {
+                    rhs[63] = 0.8;
+                }
+                lu.solve(&mut rhs, &mut work);
+                bits.extend(rhs.into_iter().map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        let reference = run(panel.clone(), 1)?;
+        assert_eq!(reference, run(panel, 20)?);
+        for workers in [1, 20] {
+            assert_eq!(reference, run(reduced.clone(), workers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_rail_refactors_stop_at_identical_multipliers_but_propagate_zero_signs() -> Result<()> {
+        // Three-column blocks exercise both compact flag representations
+        // and wide panel levels. Scaling one column per block exceeds the
+        // sparse queue cutoff. The next two updates use just one column.
+        for n in [63, 66, 3072] {
+            let pattern = CscPattern {
+                n,
+                col_ptr: (0..=n).map(|j| 3 * j).collect(),
+                row_idx: (0..n).flat_map(|j| (j / 3 * 3)..(j / 3 * 3 + 3)).collect(),
+            };
+            let plan = HelixLu::newton_plan(&pattern)?;
+            assert_eq!(plan.compact.is_some(), n < 3072);
+            let mut fresh = HelixLu::from_newton_plan(plan.clone(), 1);
+            let mut stamp = vec![0.; 3 * n];
+            let slot = |i: usize, j: usize| 3 * plan.perm[j] + plan.row_perm[i] % 3;
+            for workers in [1, 20] {
+                let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+                for k in (0..n).step_by(3) {
+                    for (j, col) in [[4., -1., -0.], [1., 4., -0.], [1., 1., 4.]]
+                        .iter()
+                        .enumerate()
+                    {
+                        for (i, &v) in col.iter().enumerate() {
+                            stamp[slot(k + i, k + j)] = v;
+                        }
+                    }
+                }
+                lu.factor(&stamp)?;
+                for j in plan.perm.iter().step_by(3) {
+                    for v in &mut stamp[pattern.column(*j)] {
+                        *v *= 2.;
+                    }
+                }
+                lu.update(0, None, |s| stamp[s])?;
+                assert_eq!(lu.stats.updated_columns, (n / 3) as u64);
+                let k = n - 3;
+                for (step, zero, count) in [(1, -0., 1), (2, 0., 3)] {
+                    let j = plan.perm[k];
+                    stamp[slot(k, k)] *= 2.;
+                    stamp[slot(k + 1, k)] *= 2.;
+                    stamp[slot(k + 2, k)] = zero;
+                    let before = lu.stats.updated_columns;
+                    lu.update(step, Some(&[j]), |s| stamp[s])?;
+                    assert_eq!(lu.stats.updated_columns - before, count);
+                    fresh.factor(&stamp)?;
+                    for i in 0..n {
+                        let bits = |f: &HelixLu| {
+                            f.column(i)
+                                .values
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(bits(&lu), bits(&fresh));
+                    }
+                    let solve = |f: &HelixLu| {
+                        let mut b = [1., -0., 0.25].repeat(n / 3);
+                        f.solve(&mut b, &mut vec![0.; n]);
+                        b.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+                    };
+                    assert_eq!(solve(&lu), solve(&fresh));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compact_refactors_and_solves_match_panels_bit_for_bit() {
         // Two irreducible blocks with cross-block couplings, fill, signed
         // zero RHS entries and a changing column at the mask boundary.
@@ -1788,6 +2009,98 @@ mod tests {
                 assert!(!unscaled.is_valid());
                 a[n - 1] = tiny;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overflowing_combined_scale_keeps_finite_entries_and_zero_signs() -> Result<()> {
+        // The first row needs a scale near 2^474 and both columns near
+        // 2^600. Their product overflows, but scaling in two steps is safe.
+        let tiny = f64::from_bits(1);
+        let s = 2_f64.powi(-600);
+        // Two entries per column give the first level 20 full work grains.
+        let n = 20 * 1024;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|j| 2 * j).collect(),
+            row_idx: (0..n).flat_map(|j| [j & !1, j | 1]).collect(),
+        };
+        let run = |workers| -> Result<_> {
+            let mut a = [tiny, s, -0., s].repeat(n / 2);
+            let mut lu = HelixLu::analyze(&pattern, &a, workers)?;
+            assert!(lu.scale[0].is_infinite());
+            assert_eq!(lu.panel_workers(), workers);
+            let mut work = vec![0.; n];
+            let mut bits = Vec::new();
+            for upper in [-0_f64, 0.] {
+                if upper.is_sign_negative() {
+                    lu.factor(&a)?;
+                } else {
+                    for block in a.as_chunks_mut::<4>().0 {
+                        block[2] = upper;
+                    }
+                    lu.update(0, None, |slot| a[slot])?;
+                    assert_eq!(lu.stats.updated_columns, (n / 2) as u64);
+                }
+                assert!(!lu.fallback);
+                assert!(lu.input[0].is_normal());
+                assert_eq!(lu.input[2].to_bits(), upper.to_bits());
+                let mut x = [tiny, 0.].repeat(n / 2);
+                let mut y = [tiny, -0.].repeat(n / 2);
+                lu.solve(&mut x, &mut work);
+                lu.solve_transpose(&mut y, &mut work);
+                for (x, y) in x.as_chunks::<2>().0.iter().zip(y.as_chunks::<2>().0) {
+                    assert!((x[0] - 1.).abs() <= 4. * f64::EPSILON);
+                    assert!((x[1] + 1.).abs() <= 4. * f64::EPSILON);
+                    assert!((y[0] - 1.).abs() <= 4. * f64::EPSILON);
+                    // Uᵀ subtracts the signed upper entry from -0.
+                    assert_eq!(y[1].to_bits(), (-upper).to_bits());
+                }
+                bits.extend(factors(&lu));
+                bits.extend(x.into_iter().chain(y).map(f64::to_bits));
+            }
+            Ok((bits, lu.stats()))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_off_diagonal_during_scaling_retries_in_original_units() -> Result<()> {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        // Freeze column scales of 1/4 and 2. The diagonal stays healthy
+        // even if scaling erases a coupling or sends it to infinity.
+        let initial = [4., -0., 0., 0.5];
+        let tiny = f64::from_bits(1);
+        let mut lu = HelixLu::analyze(&pattern, &initial, 1)?;
+        assert!(lu.is_compact());
+        for (a, rhs, expected) in [
+            ([1., -tiny, 0., 1.], [1., -0.], [1., tiny]),
+            ([1., -0., f64::MAX, 1.], [-0., 1.], [-f64::MAX, 1.]),
+        ] {
+            lu.factor(&initial)?;
+            assert!(!lu.fallback);
+            assert_eq!(lu.refactor(&a)?, RefactorStatus::Repivoted);
+            let mut x = rhs;
+            let mut y = [rhs[1], rhs[0]];
+            lu.solve(&mut x, &mut [0.; 2]);
+            lu.solve_transpose(&mut y, &mut [0.; 2]);
+            assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+            assert_eq!(
+                y.map(f64::to_bits),
+                [expected[1], expected[0]].map(f64::to_bits)
+            );
+
+            lu.update(0, None, |slot| initial[slot])?;
+            assert!(!lu.fallback);
+            let mut restored = [-0., 0.5];
+            lu.solve(&mut restored, &mut [0.; 2]);
+            assert_eq!(restored.map(f64::to_bits), [-0., 1.].map(f64::to_bits));
         }
         Ok(())
     }
@@ -1992,6 +2305,22 @@ mod tests {
         lu.solve_activity(&mut rhs, &mut vec![0.; n], &mut reach);
         assert_eq!(&rhs[..2], &[1., 4.]);
         assert!(rhs[2..].iter().all(|&v| v == 0.));
+
+        // Row zero cancels during substitution. The remaining untouched
+        // rows include both signs of zero and both signs of pivot.
+        values[3] = -2.;
+        values[4] = -2.;
+        lu.factor(&values).unwrap();
+        rhs.fill(-0.);
+        rhs[..3].copy_from_slice(&[-2., 8., 0.]);
+        assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
+        let mut dense = rhs.clone();
+        lu.solve(&mut dense, &mut vec![0.; n]);
+        lu.solve_activity(&mut rhs, &mut vec![0.; n], &mut reach);
+        for (i, (x, y)) in rhs.iter().zip(dense).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "row {i}");
+        }
+
         values[1] = f64::NAN;
         assert!(lu.refactor(&values).is_err());
         values[1] = -0.5;

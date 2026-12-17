@@ -4,6 +4,8 @@ use zams_solve::{linear::Backend, Complex64 as C, *};
 #[allow(dead_code)]
 #[path = "support/mock_mos.rs"]
 mod mock;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
@@ -386,6 +388,51 @@ fn passive_two_port_current_covariance() -> Result<()> {
         for i in 0..2 {
             for j in 0..2 {
                 close(cy[i][j] * (4. * KT).recip(), ONE * y[i][j].re, 1e-14);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn series_rc_link_scattering_and_noise_at_unequal_references() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [p, q] = ["p", "q"].map(|name| b.node(name));
+    let (left, right) = (25., 100.);
+    b.rf_port(p, GROUND, left, 0.)?;
+    b.rf_port(q, GROUND, right, 0.)?;
+    // A parallel RC forms the series impedance between the two ports.
+    let (r, cap) = (75., 2e-12);
+    b.resistor(p, q, r);
+    b.capacitor(p, q, cap);
+    let c = b.build()?;
+    let pole = 1. / (TAU * r * cap);
+    let grid: Vec<_> = (-20..=20).map(|i| pole * 2f64.powi(i)).collect();
+    let sweep = |workers| c.port_sweep_with_workers(&grid, workers, &Backend::Auto);
+    let serial = sweep(1)?;
+    let parallel = sweep(20)?;
+    assert_eq!(serial.len(), grid.len());
+    assert_eq!(parallel.len(), grid.len());
+    for ((pt, replay), hz) in serial.iter().zip(&parallel).zip(grid) {
+        bit_exact(pt, replay);
+        assert_eq!(pt.frequency_hz.to_bits(), hz.to_bits());
+        let z = ONE / C::new(1. / r, TAU * hz * cap);
+        let denom = z + ONE * (left + right);
+        let transmission = ONE * (2. * (left * right).sqrt()) / denom;
+        let expected = [
+            [(z + ONE * (right - left)) / denom, transmission],
+            [transmission, (z + ONE * (left - right)) / denom],
+        ];
+        // The same series noise voltage drives opposite outgoing currents.
+        let weights = [left.sqrt(), -right.sqrt()];
+        let density = 4. * KT * z.re / denom.abs().powi(2);
+        for i in 0..2 {
+            for j in 0..2 {
+                // The capacitive stamp grows relative to the port conductances.
+                let rounding = f64::EPSILON * TAU * hz * cap * (left + right);
+                close(pt.s[i][j], expected[i][j], 2e-13 + rounding);
+                let covariance = density * weights[i] * weights[j];
+                close(pt.c_b[i][j], ONE * covariance, 2e-12 * covariance.abs());
             }
         }
     }

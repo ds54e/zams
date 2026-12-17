@@ -1,23 +1,34 @@
 //! Schema-directed JSON reader for the pin map. The schema has bounded nesting.
+mod acmi;
 mod vams;
 use super::io::{DriveMode, IoModel, XEnable};
-use crate::Result;
+use crate::{
+    front::views::{self, Config},
+    Result,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use zams_solve::{GuardPolicy, NortonDirection};
-use zams_vams::connect::LogicConnectModule;
+pub(super) use zams_cli::cosim_config::reader::identifier;
+use zams_cli::cosim_config::{
+    reader::{IeOverrides, Json},
+    IeParams, Supply,
+};
+use zams_solve::NortonDirection;
+
+// A qualified port is relative to --top. Each component becomes a literal
+// SV identifier in a hierarchical reference in the generated harness.
+fn port_path(name: &str) -> Result<()> {
+    name.split('.').try_for_each(identifier)
+}
 
 type Domains = BTreeMap<String, [String; 2]>;
 
 #[derive(Clone)]
 pub(super) struct Electrical {
     pub rails: [String; 2],
-    pub model: LogicConnectModule,
-    pub rise: f64,
-    pub fall: f64,
-    pub tx: f64,
-    pub tx_x: f64,
-    pub min_span: f64,
-    pub policy: GuardPolicy,
+    // An explicit "vdd" or "0" must survive auto inference just like any other name.
+    mapped: [bool; 2],
+    pub ie: IeParams,
+    pub supply: Option<Supply>,
     differential: Differential,
 }
 
@@ -25,15 +36,17 @@ impl Default for Electrical {
     fn default() -> Self {
         Self {
             rails: ["vdd".into(), "0".into()],
-            model: LogicConnectModule::default(),
-            rise: 0.,
-            fall: 0.,
-            tx: 0.,
-            tx_x: 0.,
-            min_span: 0.,
-            policy: GuardPolicy::Snap,
+            mapped: [false; 2],
+            ie: IeParams::default(),
+            supply: None,
             differential: Differential::default(),
         }
+    }
+}
+
+impl Electrical {
+    fn declared_rails(&self) -> [Option<String>; 2] {
+        std::array::from_fn(|i| self.mapped[i].then(|| self.rails[i].clone()))
     }
 }
 
@@ -49,18 +62,7 @@ struct Settings {
     domain: Option<String>,
     vdd: Option<String>,
     vss: Option<String>,
-    rhi: Option<f64>,
-    rlo: Option<f64>,
-    rz: Option<f64>,
-    low: Option<f64>,
-    high: Option<f64>,
-    rise: Option<f64>,
-    fall: Option<f64>,
-    tr: Option<f64>,
-    tx: Option<f64>,
-    tx_x: Option<f64>,
-    span: Option<f64>,
-    policy: Option<GuardPolicy>,
+    ie: IeOverrides,
     differential: Differential,
 }
 
@@ -73,25 +75,7 @@ impl Settings {
             "domain" => self.domain = Some(j.string()?),
             "vdd" | "vdd_node" => j.rail(&mut self.vdd)?,
             "vss" | "vss_node" => j.rail(&mut self.vss)?,
-            "rhi" => self.rhi = Some(j.resistance()?),
-            "rlo" => self.rlo = Some(j.resistance()?),
-            "rz" => self.rz = Some(j.resistance()?),
-            "low_ratio" => self.low = Some(j.finite()?),
-            "high_ratio" => self.high = Some(j.finite()?),
-            "tr_ps" => self.tr = Some(j.nonnegative()? * crate::PS),
-            "trise_ps" => self.rise = Some(j.nonnegative()? * crate::PS),
-            "tfall_ps" => self.fall = Some(j.nonnegative()? * crate::PS),
-            "tx_ps" => self.tx = Some(j.nonnegative()? * crate::PS),
-            "tx_x_ps" => self.tx_x = Some(j.nonnegative()? * crate::PS),
-            "min_span_v" => self.span = Some(j.nonnegative()?),
-            "x_policy" => {
-                self.policy = Some(match j.string()?.as_str() {
-                    "snap" => GuardPolicy::Snap,
-                    "x" => GuardPolicy::X,
-                    _ => return Err("x_policy requires snap or x".into()),
-                })
-            }
-            _ => return Err(format!("unknown connect field {key:?}").into()),
+            _ => return self.ie.field(key, j),
         }
         Ok(())
     }
@@ -102,28 +86,17 @@ impl Settings {
                 .get(name)
                 .ok_or_else(|| format!("unknown domain {name:?}"))?
                 .clone();
+            e.mapped = [true; 2];
         }
         if let Some(dd) = &self.vdd {
             e.rails[0].clone_from(dd);
+            e.mapped[0] = true;
         }
         if let Some(ss) = &self.vss {
             e.rails[1].clone_from(ss);
+            e.mapped[1] = true;
         }
-        let m = &mut e.model;
-        m.rhi = self.rhi.unwrap_or(m.rhi);
-        m.rlo = self.rlo.unwrap_or(m.rlo);
-        m.rz = self.rz.unwrap_or(m.rz);
-        m.low_ratio = self.low.unwrap_or(m.low_ratio);
-        m.high_ratio = self.high.unwrap_or(m.high_ratio);
-        if !(0. <= m.low_ratio && m.low_ratio < m.high_ratio && m.high_ratio <= 1.) {
-            return Err("require 0 <= low_ratio < high_ratio <= 1".into());
-        }
-        e.rise = self.rise.or(self.tr).unwrap_or(e.rise);
-        e.fall = self.fall.or(self.tr).unwrap_or(e.fall);
-        e.tx = self.tx.unwrap_or(e.tx);
-        e.tx_x = self.tx_x.unwrap_or(e.tx_x);
-        e.min_span = self.span.unwrap_or(e.min_span);
-        e.policy = self.policy.unwrap_or(e.policy);
+        e.ie = self.ie.apply(e.ie)?;
         if let Some(name) = &self.differential.reference {
             e.differential.reference = Some(name.clone());
         }
@@ -142,6 +115,7 @@ pub(super) struct Load {
 
 #[derive(Default, Clone)]
 struct Binding {
+    instance: Option<String>,
     island: Option<String>,
     rule: Option<String>,
     settings: Settings,
@@ -149,9 +123,17 @@ struct Binding {
 }
 
 impl Binding {
+    fn scope_pin(&mut self, scope: &str, name: &str) {
+        if let Some((parent, _)) = name.rsplit_once('.') {
+            self.instance
+                .get_or_insert_with(|| format!("{scope}.{parent}"));
+        }
+    }
+
     fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
         match key {
             "island" => self.island = Some(j.string()?),
+            "instance" => self.instance = Some(acmi::instance(j)?),
             "rule" => self.rule = Some(j.string()?),
             "c_pad_f" => self.load.cap = Some(j.nonnegative()?),
             "pull_up_ohm" => self.load.up = Some(j.resistance()?),
@@ -162,12 +144,18 @@ impl Binding {
     }
 }
 
+pub(super) struct DeckBinding {
+    pub config: Option<Config>,
+    pub has_node: Option<super::NodeProbe>,
+}
+
 pub(super) struct Port {
     pub name: String,
     pub nodes: Vec<String>,
     binding: Binding,
     pub electrical: Electrical,
     pub differential: Option<(String, f64, f64)>,
+    pub ie_owners: Vec<String>,
 }
 
 impl Port {
@@ -206,6 +194,7 @@ pub(super) struct RealDrive {
     pub source: Source,
     pub dc: Option<(f64, f64)>,
     pub transition: f64,
+    pub ie_owner: Option<String>,
 }
 
 fn check_island(islands: &BTreeMap<String, String>, island: Option<&str>) -> Result<()> {
@@ -300,6 +289,7 @@ impl RealDrive {
             source,
             dc,
             transition,
+            ie_owner: None,
         })
     }
 }
@@ -402,6 +392,10 @@ fn parse_pairs(j: &mut Json<'_>, udn: bool) -> Result<Vec<(RealDrive, RealSense)
 fn expand_pair(j: &mut Json<'_>, udn: bool) -> Result<Vec<(RealDrive, RealSense)>> {
     let mut fields = SenseFields::default();
     let drive = RealDrive::parse(j, Some(&mut fields), udn)?;
+    pair_nodes(drive, fields)
+}
+
+fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDrive, RealSense)>> {
     if fields.reference.is_none() {
         fields.reference.clone_from(&drive.return_node);
     }
@@ -435,6 +429,7 @@ pub(crate) struct Map {
     pub(super) islands: BTreeMap<String, String>,
     // Each scalar UDN occupies one trailing Norton drive and voltage sense.
     pub(super) udn: usize,
+    pub(super) portable_udn: bool,
     // Zero denotes a scalar. A one-element array retains its subscript.
     pub(super) udn_shapes: BTreeMap<String, usize>,
     pub(super) d2a_real: Vec<RealDrive>,
@@ -498,19 +493,19 @@ impl PowerRail {
     }
 }
 
-pub(super) fn identifier(s: &str) -> Result<()> {
-    let mut bytes = s.bytes();
-    if !bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"_$".contains(&b))
-    {
-        return Err(format!("expected a simple SV identifier, got {s:?}").into());
-    }
-    Ok(())
-}
-
 impl Map {
+    pub(super) fn io_ports(&self) -> impl Iterator<Item = (&[Port; 2], &Port, &IoModel)> {
+        let outputs = &self.d2a[self.d2a.len() - 2 * self.io.len()..];
+        let inputs = &self.a2d[self.a2d.len() - self.io.len()..];
+        outputs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(inputs)
+            .zip(&self.io)
+            .map(|((pair, input), model)| (pair, input, model))
+    }
+
     pub(super) fn udn_ports(&self) -> &[RealSense] {
         &self.a2d_real[self.a2d_real.len() - self.udn..]
     }
@@ -562,13 +557,41 @@ impl Map {
         Self::parse_at(src, std::path::Path::new("."))
     }
 
+    #[cfg(test)]
     pub(super) fn parse_at(src: &str, dir: &std::path::Path) -> Result<Self> {
+        Self::elaborate(src, dir, None, &super::Flags::new(), &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn elaborate(
+        src: &str,
+        dir: &std::path::Path,
+        config_src: Option<&str>,
+        flags: &super::Flags,
+        includes: &[std::path::PathBuf],
+    ) -> Result<Self> {
+        Self::elaborate_with(src, dir, config_src, flags, includes, |_, _| {
+            Ok(BTreeMap::new())
+        })
+    }
+
+    pub(super) fn elaborate_with(
+        src: &str,
+        dir: &std::path::Path,
+        config_src: Option<&str>,
+        flags: &super::Flags,
+        includes: &[std::path::PathBuf],
+        load: impl FnOnce(&Map, bool) -> Result<BTreeMap<String, DeckBinding>>,
+    ) -> Result<Self> {
+        let mut instance = None;
+        let mut automatic = Vec::new();
         let mut declarations = Vec::new();
         let mut map = Self {
             source: src.into(),
             vams: vec![],
             islands: BTreeMap::new(),
             udn: 0,
+            portable_udn: false,
             udn_shapes: BTreeMap::new(),
             d2a_real: vec![],
             a2d_real: vec![],
@@ -589,7 +612,7 @@ impl Map {
         let mut split = Vec::new();
         let mut real_pairs = Vec::new();
         let mut udn_pairs = Vec::new();
-        let mut json = Json(src.strip_prefix('\u{feff}').unwrap_or(src));
+        let mut json = Json::new(src, "connect map");
         json.object(|key, j| {
             match key {
                 // v0.2.0 maps omitted this field. Match the integer token
@@ -601,6 +624,8 @@ impl Map {
                         );
                     }
                 }
+                "instance" => instance = Some(acmi::instance(j)?),
+                "acmi" => automatic = j.array(acmi::Pin::parse)?,
                 "vams" => declarations = j.array(vams::Declaration::parse)?,
                 "islands" => {
                     j.object(|name, j| {
@@ -653,8 +678,7 @@ impl Map {
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
                 "io_real" => real_pairs = parse_pairs(j, false)?,
                 "io_udn" => udn_pairs = parse_pairs(j, true)?,
-                "inout" => return Err(INOUT.into()),
-                "io" => split = j.array(Split::parse)?,
+                "io" | "inout" => split.extend(j.array(|j| Split::parse(j, key == "inout"))?),
                 "a2d" => map.a2d = j.array(Port::parse)?,
                 _ => defaults.field(key, j)?,
             }
@@ -667,32 +691,57 @@ impl Map {
             .into_iter()
             .map(|d| d.load(&map, dir))
             .collect::<Result<_>>()?;
-        let base = defaults.apply(Electrical::default(), &domains)?;
+        // The island list determines which decks to load. Wait for their
+        // merged IE cards before resolving any logic or inferred crossing.
+        let needs_ie = !automatic.is_empty()
+            || !split.is_empty()
+            || !map.d2a.is_empty()
+            || !map.a2d.is_empty();
+        let mut decks = load(&map, needs_ie)?;
+        let config = if decks.len() == 1 && needs_ie {
+            decks.pop_first().unwrap().1.config
+        } else {
+            config_src.map(views::parse).transpose()?
+        };
+        if let Some(source) = config_src {
+            map.source.push('\0');
+            map.source.push_str(source);
+        }
+        let scope = instance
+            .as_deref()
+            .or_else(|| flags.get("--top").map(String::as_str))
+            .unwrap_or("*");
+        // --top can select a different inherited card with identical file contents.
+        if config.is_some() || decks.values().any(|deck| deck.config.is_some()) {
+            map.source.push('\0');
+            map.source.push_str(scope);
+        }
+        let cards = acmi::Cards {
+            config: config.as_ref(),
+            decks: &decks,
+            scope,
+            defaults: &defaults,
+            rules: &rules,
+            domains: &domains,
+        };
+        if !automatic.is_empty() {
+            let inferred =
+                super::ports::infer(flags, includes, automatic.iter().flat_map(acmi::Pin::ports))?;
+            for pin in automatic {
+                pin.insert(&inferred, &mut split, &cards, &mut map, &mut udn_pairs)?;
+            }
+        }
+        let base = cards.base(scope)?;
         // An override inherits the other declared rail, including its island
         // qualifier. Implicit vdd/0 defaults only apply to actual pins.
-        let declared = if defaults.domain.is_some() {
-            base.rails.clone().map(Some)
-        } else {
-            [defaults.vdd, defaults.vss]
-        };
-        map.declared_rails.push(declared.clone());
+        map.declared_rails.push(base.declared_rails());
         map.declared_rails
             .extend(domains.values().cloned().map(|pair| pair.map(Some)));
-        let mut resolved = BTreeMap::new();
-        for (name, settings) in rules {
+        for settings in rules.values() {
             let rule = settings.apply(base.clone(), &domains)?;
             if settings.vdd.is_some() || settings.vss.is_some() {
-                let pair = if settings.domain.is_some() {
-                    rule.rails.clone().map(Some)
-                } else {
-                    [
-                        settings.vdd.or_else(|| declared[0].clone()),
-                        settings.vss.or_else(|| declared[1].clone()),
-                    ]
-                };
-                map.declared_rails.push(pair);
+                map.declared_rails.push(rule.declared_rails());
             }
-            resolved.insert(name, rule);
         }
         // Both harnesses and checkpoint replay consume the same directional lists.
         // Append split pins after standalone pins regardless of JSON key order.
@@ -734,6 +783,7 @@ impl Map {
                     binding,
                     electrical: Electrical::default(),
                     differential: None,
+                    ie_owners: Vec::new(),
                 }
             };
             map.d2a.extend([
@@ -750,18 +800,15 @@ impl Map {
             .chain(map.a2d.iter_mut().map(|p| (p, true)))
         {
             check_island(&map.islands, port.island())?;
-            let rule = match &port.binding.rule {
-                Some(name) => resolved
-                    .get(name)
-                    .ok_or_else(|| format!("unknown rule {name:?} on {}", port.name))?,
-                None => &base,
-            };
-            port.electrical = port.binding.settings.apply(rule.clone(), &domains)?;
+            port.binding.scope_pin(scope, &port.name);
+            let (electrical, ie_owners) = cards.resolve_logic(port, &map.islands)?;
+            port.electrical = electrical;
+            port.ie_owners = ie_owners;
             let diff = &port.electrical.differential;
             port.differential = match (&diff.reference, diff.low, diff.high) {
                 (None, None, None) => None,
                 _ if !sense => return Err("differential sensing requires an a2d port".into()),
-                _ if port.electrical.min_span > 0. => {
+                _ if port.electrical.ie.min_span > 0. => {
                     return Err("min_span_v requires a ratiometric receiver".into())
                 }
                 (Some(r), Some(l), Some(h)) if l < h => Some((r.clone(), l, h)),
@@ -798,7 +845,7 @@ impl Map {
             .chain(map.packed_senses().iter().map(|s| &s.port))
             .chain(map.d2a.iter().chain(&map.a2d).map(|p| &p.name))
         {
-            identifier(name)?;
+            port_path(name)?;
             if map.udn_shapes.contains_key(name) {
                 return Err(format!("duplicate SV port {name:?}").into());
             }
@@ -969,7 +1016,7 @@ impl Port {
             Ok(())
         })?;
         let name = name.ok_or("missing port")?;
-        identifier(&name)?;
+        port_path(&name)?;
         let nodes = nodes
             .filter(|v| !v.is_empty())
             .ok_or("port requires node or nonempty nodes")?;
@@ -979,12 +1026,13 @@ impl Port {
             binding,
             electrical: Electrical::default(),
             differential: None,
+            ie_owners: Vec::new(),
         })
     }
 }
 
 pub(super) const INOUT: &str =
-    "COSIM-INOUT: raw inout mapping requires separate out, oe and in ports in io";
+    "COSIM-INOUT: use a scalar inout wire with port and node or separate out, oe and in ports in io";
 
 struct Split {
     out: String,
@@ -996,13 +1044,28 @@ struct Split {
 }
 
 impl Split {
-    fn parse(j: &mut Json<'_>) -> Result<Self> {
+    fn wire(input: String, node: String, binding: Binding, mut model: IoModel) -> Result<Self> {
+        identifier(&input)?;
+        model.raw = true;
+        Ok(Self {
+            out: format!("{input}__out"),
+            oe: format!("{input}__oe"),
+            input,
+            node,
+            model,
+            binding,
+        })
+    }
+
+    fn parse(j: &mut Json<'_>, raw_only: bool) -> Result<Self> {
+        let mut port = None;
+        let mut enable_policy = false;
         let (mut out, mut oe, mut input, mut node) = (None, None, None, None);
         let mut model = IoModel::default();
         let mut binding = Binding::default();
         j.object(|key, j| {
             match key {
-                "port" | "inout" => return Err(INOUT.into()),
+                "port" => port = Some(j.string()?),
                 "out" => out = Some(j.string()?),
                 "oe" => oe = Some(j.string()?),
                 "in" => input = Some(j.string()?),
@@ -1015,6 +1078,7 @@ impl Split {
                     }
                 }
                 "oe_polarity" => {
+                    enable_policy = true;
                     model.active_low = match j.string()?.as_str() {
                         "high" => false,
                         "low" => true,
@@ -1022,6 +1086,7 @@ impl Split {
                     }
                 }
                 "x_enable" => {
+                    enable_policy = true;
                     model.x_enable = match j.string()?.as_str() {
                         "uncertain" => XEnable::Uncertain,
                         "drive" => XEnable::Drive,
@@ -1038,6 +1103,18 @@ impl Split {
             }
             Ok(())
         })?;
+        let node = node
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("io requires node")?;
+        if let Some(name) = port {
+            if out.is_some() || oe.is_some() || input.is_some() || enable_policy {
+                return Err(INOUT.into());
+            }
+            return Self::wire(name, node, binding, model);
+        }
+        if raw_only {
+            return Err(INOUT.into());
+        }
         let (out, oe, input) = (out.ok_or(INOUT)?, oe.ok_or(INOUT)?, input.ok_or(INOUT)?);
         for name in [&out, &oe, &input] {
             identifier(name)?;
@@ -1049,186 +1126,45 @@ impl Split {
             out,
             oe,
             input,
-            node: node
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("io requires node")?,
+            node,
             model,
             binding,
         })
     }
 }
 
-struct Json<'a>(&'a str);
-impl<'a> Json<'a> {
-    fn rest(&mut self) -> &'a str {
-        self.0 = self.0.trim_start_matches([' ', '\t', '\r', '\n']);
-        self.0
-    }
-    fn eat(&mut self, ch: char) -> bool {
-        if let Some(rest) = self.rest().strip_prefix(ch) {
-            self.0 = rest;
-            true
-        } else {
-            false
-        }
-    }
-    fn expect(&mut self, ch: char) -> Result<()> {
-        if !self.eat(ch) {
-            return Err(format!("expected {ch:?} in connect map").into());
-        }
-        Ok(())
-    }
-    fn object(&mut self, mut field: impl FnMut(&str, &mut Self) -> Result<()>) -> Result<()> {
-        self.expect('{')?;
-        let mut keys = BTreeSet::new();
-        if !self.eat('}') {
-            loop {
-                let key = self.string()?;
-                self.expect(':')?;
-                if keys.contains(&key) {
-                    return Err(format!("duplicate connect map field {key:?}").into());
-                }
-                field(&key, self)?;
-                keys.insert(key);
-                if self.eat('}') {
-                    break;
-                }
-                self.expect(',')?;
-            }
-        }
-        Ok(())
-    }
-    fn array<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        self.expect('[')?;
-        let mut values = vec![];
-        if !self.eat(']') {
-            loop {
-                values.push(item(self)?);
-                if self.eat(']') {
-                    break;
-                }
-                self.expect(',')?;
-            }
-        }
-        Ok(values)
-    }
-    fn next(&mut self) -> Result<char> {
-        let c = self.0.chars().next().ok_or("unterminated JSON string")?;
-        self.0 = &self.0[c.len_utf8()..];
-        Ok(c)
-    }
-    fn hex(&mut self) -> Result<u16> {
-        let mut v = 0;
-        for _ in 0..4 {
-            v = (v << 4) | self.next()?.to_digit(16).ok_or("invalid Unicode escape")? as u16;
-        }
-        Ok(v)
-    }
-    fn string(&mut self) -> Result<String> {
-        self.expect('"')?;
-        let mut s = String::new();
-        loop {
-            s.push(match self.next()? {
-                '"' => return Ok(s),
-                '\\' => match self.next()? {
-                    c @ ('"' | '/' | '\\') => c,
-                    'r' => '\r',
-                    'n' => '\n',
-                    't' => '\t',
-                    'b' => '\x08',
-                    'f' => '\x0c',
-                    'u' => {
-                        let a = self.hex()?;
-                        let point = if (0xd800..=0xdbff).contains(&a) {
-                            self.0 = self.0.strip_prefix("\\u").ok_or("missing low surrogate")?;
-                            let b = self.hex()?;
-                            if !(0xdc00..=0xdfff).contains(&b) {
-                                return Err("invalid low surrogate".into());
-                            }
-                            0x10000 + (u32::from(a - 0xd800) << 10) + u32::from(b - 0xdc00)
-                        } else {
-                            u32::from(a)
-                        };
-                        char::from_u32(point).ok_or("invalid Unicode escape")?
-                    }
-                    _ => return Err("invalid JSON string escape".into()),
-                },
-                c if c >= ' ' => c,
-                _ => return Err("control character in JSON string".into()),
-            });
-        }
-    }
-    fn pin_name(&mut self, dest: &mut Option<String>) -> Result<()> {
-        if dest.replace(self.string()?).is_some() {
-            return Err("duplicate real port declaration".into());
-        }
-        Ok(())
-    }
-    fn rail(&mut self, dest: &mut Option<String>) -> Result<()> {
-        if dest.replace(self.string()?).is_some() {
-            return Err("duplicate supply rail declaration".into());
-        }
-        Ok(())
-    }
-    fn finite(&mut self) -> Result<f64> {
-        let value: f64 = self.number()?.parse()?;
-        if !value.is_finite() {
-            return Err("expected finite connect parameter".into());
-        }
-        Ok(value)
-    }
-    fn boolean(&mut self) -> Result<bool> {
-        for (literal, value) in [("true", true), ("false", false)] {
-            if let Some(rest) = self.rest().strip_prefix(literal) {
-                self.0 = rest;
-                return Ok(value);
-            }
-        }
-        Err("expected boolean in connect map".into())
-    }
-    fn nonnegative(&mut self) -> Result<f64> {
-        let v = self.finite()?;
-        if v < 0. {
-            return Err("expected nonnegative connect parameter".into());
-        }
-        Ok(v)
-    }
-    fn resistance(&mut self) -> Result<f64> {
-        let v = self.finite()?;
-        if v <= 0. || !v.recip().is_finite() {
-            return Err("require positive finite resistance".into());
-        }
-        Ok(v)
-    }
-    fn number(&mut self) -> Result<&'a str> {
-        let start = self.rest();
-        let mut rest = start.strip_prefix('-').unwrap_or(start);
-        fn digits(s: &str) -> Result<&str> {
-            let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
-            if rest.len() == s.len() {
-                return Err("expected digits in JSON number".into());
-            }
-            Ok(rest)
-        }
-        rest = if let Some(s) = rest.strip_prefix('0') {
-            s
-        } else {
-            digits(rest)?
-        };
-        if let Some(s) = rest.strip_prefix('.') {
-            rest = digits(s)?;
-        }
-        if let Some(s) = rest.strip_prefix(['e', 'E']) {
-            rest = digits(s.strip_prefix(['-', '+']).unwrap_or(s))?;
-        }
-        self.0 = rest;
-        Ok(&start[..start.len() - rest.len()])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_map_keeps_legacy_defaults_and_rule_priority() -> Result<()> {
+        let map = Map::parse(r#"{"d2a":[{"port":"d","node":"n"}]}"#)?;
+        let pin = &map.d2a[0].electrical;
+        assert_eq!(pin.rails, ["vdd", "0"]);
+        assert_eq!(pin.ie, IeParams::default());
+
+        let map = Map::parse(
+            r#"{
+            "rhi":100, "rlo":80, "tr_ps":10,
+            "rules":{"output":{"rhi":75,"trise_ps":12,"tfall_ps":5}},
+            "d2a":[{"port":"d","node":"n","rule":"output","rhi":60,"tfall_ps":2}]
+        }"#,
+        )?;
+        let p = map.d2a[0].electrical.ie;
+        assert_eq!((p.model.rhi, p.model.rlo), (60., 80.));
+        assert_eq!((p.rise, p.fall), (12. * crate::PS, 2. * crate::PS));
+        Ok(())
+    }
+
+    #[test]
+    fn native_configuration_fields_remain_invalid_in_connect_maps() {
+        for field in [r#""views":{}"#, r#""ie_cards":{}"#, r#""vsup":"auto""#] {
+            let src = format!(r#"{{"d2a":[{{"port":"d","node":"n"}}],{field}}}"#);
+            let error = Map::parse(&src).err().expect("unexpected map extension");
+            assert!(error.to_string().contains("unknown connect field"));
+        }
+    }
 
     #[test]
     fn floating_io_real_senses_against_its_return_unless_overridden() -> Result<()> {

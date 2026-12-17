@@ -190,6 +190,7 @@ fn large_rc_ladders_match_uncached_reductions() {
             }
         }
         input.push(edge(3, 0, 1., 1e-11));
+        let mut first_hash = None;
         for threads in [1, 20] {
             let r = reduce(nodes as usize, &input, &ports, Some(0), 1e6, 1e-6, threads).unwrap();
             let mut hash = zams_solve::FNV_OFFSET;
@@ -203,11 +204,20 @@ fn large_rc_ladders_match_uncached_reductions() {
                     hash = zams_solve::fnv1a(hash, &v.to_le_bytes());
                 }
             }
+            assert_eq!(r.eliminated, eliminated, "{nodes} nodes, {threads} workers");
+            if let Some(prev) = first_hash {
+                assert_eq!(hash, prev, "{nodes} nodes, 1T vs 20T hash mismatch");
+            } else {
+                first_hash = Some(hash);
+            }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
             assert_eq!(
                 (r.eliminated, hash),
                 (eliminated, expected),
                 "{nodes} nodes, {threads} workers"
             );
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            let _: u64 = expected;
         }
     }
 }

@@ -1,4 +1,5 @@
 """Signed complex mismatch against closed form, AC trials, and re-biased ngspice-47."""
+from contextlib import ExitStack
 import csv
 import io
 import json
@@ -128,7 +129,7 @@ V2 b 0 AC {m}
 
 
 def foundry(bundle, bsim):
-    ng = bundle / "local/bin/ngspice"
+    ng = bundle / "local/bin" / ("ngspice.exe" if os.name == "nt" else "ngspice")
     assert "ngspice-47" in run(ng, "--version")
     hz = 2e8
     def ac(body, lib):
@@ -215,7 +216,8 @@ Cload out 0 0.5p
 
 if len(sys.argv) == 3:
     example = Path(sys.argv[2]).resolve()
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
+        cleanup.callback(os.chdir, Path.cwd())
         os.chdir(work)
         analytic(example)
 else:

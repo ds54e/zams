@@ -39,10 +39,13 @@ impl AdjointHeatmap {
             for sample in &self.samples[left..right] {
                 let weight = (1. - (sample.time - center).abs() / half) * sample.area / half;
                 for (node, sum) in &mut sums {
-                    *sum += weight * sample.lambda[node.0];
+                    *sum += weight * sample.sensitivity(*node)?;
                 }
             }
             for (node, sum) in &mut sums {
+                if !sum.is_finite() {
+                    return Err(error("non-finite adjoint pulse sensitivity"));
+                }
                 emit(Candidate {
                     node: *node,
                     t_inj: center,
@@ -178,6 +181,31 @@ mod tests {
                 c.signed_lambda.to_bits(),
             ]);
         }
+    }
+
+    #[test]
+    fn overflowing_pulses_are_errors_even_when_ranking_one_candidate() {
+        let mut heat = heatmap(0);
+        heat.samples[32].lambda[1] = f64::MAX;
+        assert!(heat.triangle_sensitivity(Node(1), 32., 1.).is_err());
+        assert!(heat.top_candidates(&[Node(2), Node(1)], 1., 1).is_err());
+    }
+
+    #[test]
+    fn edited_heatmap_handles_empty_and_truncated_samples() -> Result<()> {
+        let mut heat = heatmap(0);
+        heat.samples[32].lambda.clear();
+        assert!(heat.triangle_sensitivity(Node(1), 32., 2.).is_err());
+        assert!(heat.top_candidates(&NODES, 2., 1).is_err());
+        assert!(heat.top_node_peaks(&NODES, 2., 1).is_err());
+        heat.samples.clear();
+        assert!(heat.top_candidates(&NODES, 2., 1)?.is_empty());
+        assert!(heat.top_node_peaks(&NODES, 2., 1)?.is_empty());
+        assert_eq!(
+            heat.triangle_sensitivity(Node(1), 32., 2.)?.to_bits(),
+            (-0_f64).to_bits()
+        );
+        Ok(())
     }
 
     #[test]

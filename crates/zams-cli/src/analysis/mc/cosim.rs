@@ -227,23 +227,32 @@ fn grid(
 ) -> Result<()> {
     sweep::write_mc_tables(json, mc.is_none(), |emit| {
         let clock = boundary::Clock::from_flags(flags)?;
-        let (connect, map) = boundary::read_map(flags)?;
         let deck_flags = boundary::deck_flags(flags);
-        let paths = boundary::deck_paths(
-            flags.get("--netlist"),
-            connect.parent().unwrap(),
-            &map,
+        let (map, inputs) = boundary::read_project(
+            flags,
+            include_dirs,
             &deck_flags,
+            |island, path, map, _, needs_probe| {
+                let (cards, rc) =
+                    crate::deck::load_cosim_inputs(path, &deck_flags, false, Some("tran"))?;
+                let config = cards.cosim_config.clone();
+                let probe = if needs_probe {
+                    DeckPlan::new(&cards, &deck_flags, rc.clone())
+                        .ok()
+                        .and_then(|plan| plan.point_for_run(0, 0, &plan.models).ok())
+                        .and_then(|deck| {
+                            deck.node_probe(island, |name, builder| {
+                                map.bind_drivers(name, builder, 0)?;
+                                Ok(())
+                            })
+                            .ok()
+                        })
+                } else {
+                    None
+                };
+                Ok(((cards, rc), config, probe))
+            },
         )?;
-        let inputs = paths
-            .into_iter()
-            .map(|(name, path)| {
-                Ok((
-                    name,
-                    crate::deck::load_inputs(&path, &deck_flags, false, Some("tran"))?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let plans = inputs
             .iter()
             .map(|(name, (cards, rc))| {

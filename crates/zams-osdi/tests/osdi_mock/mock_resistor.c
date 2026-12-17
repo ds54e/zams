@@ -10,8 +10,18 @@
 #define PARAMS 3
 #define INST_PARAMS 1
 #define BOUND X
+#ifdef LIMVDS_PROBE
+#define STATES 1
+#else
 #define STATES 0
+#endif
 #include "device.h"
+
+#ifdef LIMVDS_PROBE
+MOCK_EXPORT OsdiLimFunction OSDI_LIM_TABLE[] = {{"limvds", 0, NULL}};
+MOCK_EXPORT uint32_t OSDI_LIM_TABLE_LEN = 1;
+typedef double (*LimVds)(bool, bool *, double, double);
+#endif
 
 static char *node_names[]={"p","n"};
 static OsdiParamOpvar params[]={
@@ -53,7 +63,19 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
         g = 0.;
     }
 #endif
-    i->op=g*(s->prev_solve[i->mapping[0]]-s->prev_solve[i->mapping[1]]);
+    double voltage = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
+    bool limited = false;
+#ifdef LIMVDS_PROBE
+    double raw = voltage;
+    if (s->flags & ENABLE_LIM)
+        voltage = ((LimVds)OSDI_LIM_TABLE[0].func_ptr)(
+            !!(s->flags & INIT_LIM), &limited, raw, s->prev_state[i->state]);
+    // Unlimited noise probes also overwrite the declared state.
+    s->next_state[i->state] = voltage;
+    i->lr[0] = g * (voltage - raw);
+    i->lr[1] = -i->lr[0];
+#endif
+    i->op = g * voltage;
 #ifdef WRONG_RESIDUAL
     if (!(s->flags & CALC_RESIST_JACOBIAN)) i->op *= 2;
 #endif
@@ -123,7 +145,7 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
 #ifdef REPORT_EVAL_FLAGS
     i->op=s->flags;
 #endif
-    return 0;
+    return limited ? EVAL_RET_FLAG_LIM : 0;
 }
 #ifdef VERSION_04
 // The second source is colored. Even a source named igig is an ordinary

@@ -2878,6 +2878,25 @@ fn smooth_warm_sweep_uses_one_unlimited_native_check() -> Result<()> {
 }
 
 #[test]
+fn warm_sweep_uses_only_distinct_representable_interior_biases() {
+    let tiny = f64::from_bits(1);
+    for sign in [1., -1.] {
+        let start = sign * tiny;
+        assert_eq!(interior_biases(start, -0.).count(), 0);
+        assert_eq!(interior_biases(-0., start).count(), 0);
+        assert_eq!(
+            interior_biases(2. * start, -0.).collect::<Vec<_>>(),
+            [start]
+        );
+        let high = sign * f64::MAX;
+        assert_eq!(
+            interior_biases(high, -high).collect::<Vec<_>>(),
+            [high / 2., 0., -high / 2.]
+        );
+    }
+}
+
+#[test]
 fn warm_sweep_bisects_a_step_across_a_resistance_knee_before_cold_init() -> Result<()> {
     // The full step cycles between 1 and 0.25 V. The table's slope
     // changes abruptly at 0.5 V, which the subdivided path reaches exactly.
@@ -3043,5 +3062,291 @@ fn failed_warm_sweep_restores_the_native_entry_image() -> Result<()> {
         bits(after[0].1.state_values()),
         bits(entry[0].1.state_values())
     );
+    Ok(())
+}
+
+#[test]
+fn dc_source_scaling_precedes_float_range_checks() -> Result<()> {
+    for (literal, expected) in [("1e-324T", 1e-312_f64), ("1e310m", 1e307), ("-0.0T", -0.0)] {
+        let c = crate::parse_netlist(&format!("V1 out 0 {literal}"))?;
+        assert_eq!(c.core.sources[0].2.value(0.).to_bits(), expected.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn bjt_multiplier_with_extracted_base_resistance() -> Result<()> {
+    // Use the circuit after the base pin has been split from its driver.
+    let solve = |param: &str, num_workers| -> Result<f64> {
+        let mut c = crate::parse_netlist(&format!(
+            "Vcc col 0 2\nVb base 0 0.7\nRwire base pin 10\nQ1 col pin 0 qmod {param}\n.model qmod npn (is=1e-16 bf=100)"
+        ))?;
+        let branch = c.branch("vcc").unwrap();
+        let backend = Backend::Schur {
+            border: vec![c.node("pin").unwrap().0],
+            num_workers,
+        };
+        Ok(c.operating_point(None, None, &backend)?[branch.0])
+    };
+    let reference = solve("area=2", 1)?;
+    assert!(
+        (reference + 0.00011335620303984007).abs() < 1e-10,
+        "{reference}"
+    );
+    let current = solve("m=2", 1)?;
+    assert!((current - reference).abs() < 1e-14);
+    assert_eq!(current.to_bits(), solve("m=2", 20)?.to_bits());
+    Ok(())
+}
+
+#[test]
+fn gmin_restarts_after_a_singular_anchor() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let c = one_port(|v| (0.25 - v, -1.))?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let mut path = search(&c, &stop);
+        // At 1 S the shunt cancels the entire tangent, leaving a constant
+        // residual. A second anchor must solve from the original seed.
+        assert!(path.gmin(&[-0.], 1.).is_err());
+        let root = path.gmin(&[-0.], 2.)?;
+        assert_eq!(root, [0.25]);
+        assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        Ok(root[0].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn shunted_source_ramp_clips_the_last_negative_bias_step() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| (0.5 * v, 0.5),
+        }));
+        b.current(p, GROUND, Source::Dc(0.25));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let mut path = search(&c, &stop);
+        // The ramp visits 3/8 and 7/8 before clipping the last step to 1/8.
+        let shunted = path.sources(&[-0.], 0.375, 0.5)?;
+        assert_eq!(path.steps.sources, 3);
+        assert_eq!(shunted, [-0.25]);
+        let root = path.reduce_gmin(shunted, 0.5, DcTerms::CLEAN)?;
+        assert_eq!(root, [-0.5]);
+        assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        Ok(root[0].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn pta_retries_a_singular_first_step_with_physical_storage() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.capacitor(p, GROUND, 0.5);
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| (v.powi(3) - 0.5 * v - 0.1, 3. * v * v - 0.5),
+        }));
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let path = search(&c, &stop);
+        // J_F + C/h vanishes at h = 1. Retrying at h/4 must follow
+        // the positive branch, just as if started there directly.
+        assert!(path.rosenbrock_step(&[-0.], &[0.1], 1.).is_err());
+        let root = path.pta(&[-0.], 1.)?;
+        assert!(root[0] > 0.7 && c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        assert_eq!(root[0].to_bits(), path.pta(&[-0.], 0.25)?[0].to_bits());
+        Ok(root[0].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn pta_preserves_balanced_negative_zero_after_a_stall() -> Result<()> {
+    for workers in [1, 20] {
+        // Outside the knee, a flat residual cannot improve at any step size.
+        let c = one_port(|v| if v >= 1. { (1., 0.) } else { (v, 1.) })?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let path = search(&c, &stop);
+        let error = path.pta(&[2.], 1e-15).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("pseudo-time continuation stalled"));
+        let root = path.pta(&[-0.], 1e-15)?;
+        assert_eq!(root[0].to_bits(), (-0.0_f64).to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn scaled_warm_start_matches_explicit_sweep_through_negative_zero() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("out");
+        b.device(Box::new(crate::TabulatedPassive::resistor(
+            [p, GROUND],
+            300.,
+            &[0.5, 0.75],
+            &[300.],
+            &[1., 0.25],
+        )?));
+        b.current(GROUND, p, Source::Dc(1.));
+        b.named_current_scaled("drive", p, GROUND, Source::Dc(0.), Default::default(), 4.)?;
+        let mut c = b.build()?;
+        c.set_osdi_workers(workers);
+        // Net drive rises from -1 to 1 A. The direct probe cycles across
+        // the knee. Quarter steps reach it at 0.5 A before the final solve.
+        let biases = [0.5, -0.0];
+        let points = c.dc_sweep_values("drive", &biases, &Backend::Sparse)?;
+        assert_eq!(points.len(), 2);
+        assert_eq!(c.dc_stats().stage, 2);
+        assert_eq!(c.dc_stats().steps.sources, 4);
+        assert_eq!(points[0].x[p.0], -1.);
+        assert_eq!(points[1].x[p.0], 0.625);
+        assert_eq!(points[1].value.to_bits(), (-0.0_f64).to_bits());
+
+        // The caller supplies both coordinates in declared source units.
+        let x = c.operating_point_at_with_prev_bias(
+            0.,
+            Some(&points[0].x),
+            Some(("drive", biases[1])),
+            Some(biases[0]),
+            &Backend::Sparse,
+        )?;
+        assert_eq!(c.dc_stats().stage, 2);
+        assert_eq!(c.dc_stats().steps.sources, 4);
+        assert_eq!(x[p.0].to_bits(), points[1].x[p.0].to_bits());
+        Ok(points
+            .into_iter()
+            .flat_map(|point| point.x)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn homotopy_releases_shunt_at_negative_swept_current() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("bias");
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| {
+                let u = (-v - 0.45).max(0.);
+                (-1e-3 * u * u, 2e-3 * u)
+            },
+        }));
+        b.named_current("drive", GROUND, p, Source::Dc(-10e-6), Default::default())?;
+        let mut c = b.build()?;
+        c.set_osdi_workers(workers);
+        // The zero-bias tangent is singular. Only the full swept current
+        // gives 0.2 V of overdrive after the temporary shunt is removed.
+        let terms = DcTerms {
+            swept: Some(c.sweep_source("drive")?.swept(-40e-6)?),
+            ..DcTerms::CLEAN
+        };
+        let stop = AtomicBool::new(false);
+        let mut path = DcSearch::new(&c, 0., &Backend::Sparse, terms, &stop);
+        assert!(path.newton(&[-0.], terms).is_err());
+        let root = path.lane(&[-0.], 6, false)?;
+        assert!(path.steps.sources > 0 && path.steps.gmin > 0);
+        assert!(c.dc_balanced(0., &root, terms)?);
+        assert!(!c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        let op = c.operating_point(None, Some(("drive", -40e-6)), &Backend::Sparse)?;
+        for x in [&root, &op] {
+            assert!((x[p.0] + 0.65).abs() < 1e-12);
+        }
+        Ok([root[p.0].to_bits(), op[p.0].to_bits()])
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn operating_point_rejects_switch_cycle_and_recovers_at_stable_bias() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        // At 1 mA the off state gives 1 V and turns the switch on.
+        // The on state gives 0.1 V and immediately turns it off again.
+        let mut c = crate::parse_netlist("I1 0 out 1m\nS1 out 0 out 0 100 1000 0.5 0.1")?;
+        c.set_osdi_workers(workers);
+        let out = c.node("out").unwrap().0;
+        let err = c.operating_point(None, None, &Backend::Sparse).unwrap_err();
+        assert_eq!(err, error("DC operating point switch state did not settle"));
+        let x = c.operating_point(None, Some(("i1", 10e-3)), &Backend::Sparse)?;
+        assert!((x[out] - 1.).abs() < 1e-14);
+        let err = c
+            .operating_point(Some(&x), None, &Backend::Sparse)
+            .unwrap_err();
+        assert_eq!(err, error("DC operating point switch state did not settle"));
+        Ok(x[out].to_bits())
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn cold_start_restores_nodeset_branches_after_opposite_warm_roots() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        // Independent cubics give wide sparse levels and roots at -1, 0 and 1.
+        for i in 0..2048 {
+            let name = format!("q{i}");
+            b.nodeset(&name, -0.8);
+            let q = b.node(&name);
+            if i == 0 {
+                b.spice_ic(q, -0.0);
+            }
+            if i % 2 == 0 {
+                b.nodeset(&name.to_uppercase(), 0.8);
+            }
+            b.device(Box::new(Polynomial {
+                node: [q],
+                law: |v| (v * (v * v - 1.), 3. * v * v - 1.),
+            }));
+        }
+        let mut c = b.build()?;
+        c.set_osdi_workers(workers);
+        let seed = cold_seed(&c);
+        assert_eq!(seed[0].to_bits(), (-0.0_f64).to_bits());
+        let cold = c.operating_point(None, None, &Backend::Sparse)?;
+        for (i, &v) in cold.iter().enumerate() {
+            let expected = if i == 0 {
+                0.
+            } else if i % 2 == 0 {
+                1.
+            } else {
+                -1.
+            };
+            assert!((v - expected).abs() < 1e-9, "row {i}: {v}");
+        }
+        // Only reverse the nonzero branches. The zero root is shared.
+        let mut opposite = cold.clone();
+        for v in &mut opposite[1..] {
+            *v = -*v;
+        }
+        let warm = c.operating_point(Some(&opposite), None, &Backend::Sparse)?;
+        let replay = c.operating_point(None, None, &Backend::Sparse)?;
+        for x in [&cold, &warm, &replay] {
+            assert!(c.dc_balanced(0., x, DcTerms::CLEAN)?);
+        }
+        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&warm), bits(&opposite));
+        assert_eq!(bits(&replay), bits(&cold));
+        Ok((bits(&cold), bits(&warm)))
+    };
+    assert_eq!(run(1)?, run(20)?);
     Ok(())
 }

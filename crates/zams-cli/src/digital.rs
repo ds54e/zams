@@ -1,6 +1,12 @@
 //! Prepare a digital design once and start a fresh simulation for each execution.
 #[cfg(unix)]
 pub(crate) mod vpi;
+#[cfg(any(unix, test))]
+pub(crate) mod vpi_protocol;
+#[cfg(unix)]
+use vpi_protocol::Schema as VpiSchema;
+#[cfg(not(unix))]
+type VpiSchema = ();
 use crate::{env_compat, Result, Scratch};
 use std::{
     collections::BTreeMap,
@@ -70,8 +76,15 @@ pub(super) fn drive_changes(
     Ok(changes)
 }
 
-pub(super) const XEZIM_HARNESS_DEFINES: [&str; 4] =
-    ["-D", "AMS_XEZIM=1", "-D", "AMS_STDIN_FOPEN=1"];
+// AMS_STDIN_FOPEN opens /dev/stdin. Elsewhere use the standard SV stdin handle.
+pub(super) const XEZIM_HARNESS_DEFINES: &[&str] = &[
+    "-D",
+    "AMS_XEZIM=1",
+    #[cfg(unix)]
+    "-D",
+    #[cfg(unix)]
+    "AMS_STDIN_FOPEN=1",
+];
 
 pub(super) enum DigitalBackend {
     Icarus(PathBuf),
@@ -99,7 +112,7 @@ pub(super) enum BoundaryRun {
         /// against the diagnostics from compiling the shared harness image.
         check_timescales: Vec<String>,
         include_args: Vec<OsString>,
-        vpi: Option<PathBuf>,
+        vpi: Option<(PathBuf, VpiSchema)>,
     },
 }
 
@@ -168,7 +181,11 @@ impl DigitalBackend {
 
     /// Share the original source directory and search order across port
     /// validation and compilation, even for a DUT rewritten into scratch.
-    pub(super) fn include_args(&self, source: &Path, dirs: &[PathBuf]) -> Result<Vec<OsString>> {
+    pub(super) fn include_args(
+        &self,
+        sources: &[PathBuf],
+        dirs: &[PathBuf],
+    ) -> Result<Vec<OsString>> {
         let mut args = Vec::new();
         match self {
             // Without relative includes, a header in the caller's working
@@ -178,12 +195,21 @@ impl DigitalBackend {
             Self::Cmd(_) if dirs.is_empty() => return Ok(args),
             Self::Cmd(_) => return Err("--sv-include requires the icarus or xezim backend".into()),
         }
-        for dir in source
-            .parent()
-            .into_iter()
+        let mut seen = std::collections::BTreeSet::new();
+        let is_icarus = matches!(self, Self::Icarus(_));
+        for dir in sources
+            .iter()
+            .filter_map(|source| source.parent())
+            .filter(|dir| seen.insert(*dir))
             .chain(dirs.iter().map(PathBuf::as_path))
         {
-            args.extend(["-I".into(), dir.as_os_str().to_owned()]);
+            let clean = crate::compile::tool_path(dir);
+            let arg = if cfg!(windows) && is_icarus {
+                OsString::from(clean.to_string_lossy().replace('\\', "/"))
+            } else {
+                clean.as_os_str().to_owned()
+            };
+            args.extend(["-I".into(), arg]);
         }
         Ok(args)
     }
@@ -237,7 +263,7 @@ impl DigitalBackend {
                     format!("{max_ns}ns").into(),
                 ];
                 args.splice(0..0, runtime);
-                args.extend(XEZIM_HARNESS_DEFINES.map(Into::into));
+                args.extend(XEZIM_HARNESS_DEFINES.iter().map(OsString::from));
                 if let BoundaryRun::DutDriven { width, .. } = run {
                     args.extend(["-D".into(), format!("AMS_WIDTH={width}").into()]);
                 }
@@ -252,10 +278,18 @@ impl DigitalBackend {
             }
             _ => {}
         }
-        args.extend(sources.iter().map(|path| path.as_os_str().to_owned()));
+        let is_icarus = matches!(self, Self::Icarus(_));
+        args.extend(sources.iter().map(|path| {
+            let clean = crate::compile::tool_path(path);
+            if cfg!(windows) && is_icarus {
+                OsString::from(clean.to_string_lossy().replace('\\', "/"))
+            } else {
+                clean.into_owned().into_os_string()
+            }
+        }));
         let program = match (self, harness_modules) {
             (Self::Icarus(compiler), _) => {
-                let image = dir.0.join("sim.vvp");
+                let image = crate::compile::tool_path(&dir.0.join("sim.vvp")).into_owned();
                 let build = Command::new(compiler)
                     .args(["-g2012", "-o"])
                     .arg(&image)
@@ -270,20 +304,20 @@ impl DigitalBackend {
                     .into());
                 }
                 args = vec!["-n".into(), image.into_os_string()];
-                if let Some(lib) = vpi {
+                if let Some((lib, _)) = vpi {
                     args.splice(1..1, ["-m".into(), lib.as_os_str().to_owned()]);
                 }
                 compiler
                     .parent()
                     .filter(|dir| !dir.as_os_str().is_empty())
-                    .map(|dir| dir.join("vvp"))
+                    .map(|dir| env_compat::executable_path(dir.join("vvp")))
                     .filter(|vvp| vvp.is_file())
                     .unwrap_or_else(|| "vvp".into())
             }
             (Self::Xezim(bin), Some(modules)) => {
                 let image = dir.0.join("cosim.xezbc");
                 let mut libraries = Vec::new();
-                if let Some(lib) = vpi {
+                if let Some((lib, _)) = vpi {
                     libraries.extend([OsString::from("--vpi-lib"), lib.as_os_str().to_owned()]);
                 }
                 let build = Command::new(bin)
@@ -320,7 +354,7 @@ impl DigitalBackend {
             program,
             args,
             xezim: matches!(self, Self::Xezim(_)),
-            vpi: vpi.is_some(),
+            vpi: vpi.map(|(_, schema)| *schema),
             harness_stop_fs,
         })
     }
@@ -332,7 +366,7 @@ pub(super) struct PreparedSv {
     program: PathBuf,
     args: Vec<OsString>,
     xezim: bool,
-    vpi: bool,
+    vpi: Option<VpiSchema>,
     harness_stop_fs: Option<u64>,
 }
 
@@ -413,7 +447,7 @@ impl PreparedSv {
             self.program.clone()
         };
         let mut command = Command::new(program);
-        command.env("TMPDIR", &dir.0);
+        env_compat::set_child_temp_dir(&mut command, &dir.0);
         if let Some(fs) = self.harness_stop_fs {
             if self.xezim {
                 command.args([
@@ -449,13 +483,13 @@ impl PreparedSv {
     pub(super) fn exchange_wire_lines(
         &self,
         isolated: bool,
-        mute: bool,
+        _mute: bool,
         max_line: usize,
         mut handle: impl FnMut(PeerOutput, &mut Reply) -> Result<()>,
     ) -> Result<()> {
-        if self.vpi {
+        if let Some(_schema) = self.vpi {
             #[cfg(unix)]
-            return vpi::exchange(self, isolated, mute, max_line, handle);
+            return vpi::exchange(self, _schema, isolated, _mute, max_line, handle);
             #[cfg(not(unix))]
             return Err("--sync vpi requires Unix".into());
         }
@@ -532,7 +566,7 @@ mod tests {
             args: vec!["-c".into(), r#"pwd > "$XEZIM_COV_DB""#.into()],
             xezim: true,
             harness_stop_fs: None,
-            vpi: false,
+            vpi: None,
         };
         let (first, mut a) = peer.spawn(true)?;
         let (second, mut b) = peer.spawn(true)?;
@@ -560,7 +594,7 @@ mod tests {
             let (_dir, child) = prepared.spawn(true)?;
             let run = child.wait_with_output()?;
             assert!(run.status.success());
-            assert_eq!(run.stdout, b"fresh\n");
+            assert_eq!(line_body(std::str::from_utf8(&run.stdout)?), "fresh");
         }
         Ok(())
     }

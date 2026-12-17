@@ -9,7 +9,7 @@ pub use certification::QualificationCache;
 mod qualification;
 
 use crate::abi::*;
-use crate::library::{Model, Parameter, invalid};
+use crate::library::{Accept, JacobianSource, Model, Parameter, invalid};
 use crate::{OsdiError, OsdiInitErrorReport, OsdiLibrary, PurityReport, Result, ScatterMap};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
@@ -33,6 +33,7 @@ pub struct OsdiStateSnapshot {
 
 #[derive(Default, Debug)]
 struct StateImage {
+    pending: Option<Box<(StepInfo, Vec<f64>)>>,
     epoch: u64,
     inst_bytes: Vec<MaybeUninit<u8>>,
     state_values: Vec<f64>,
@@ -489,6 +490,29 @@ struct InstanceStrings {
     numeric_ranges: Vec<std::ops::Range<usize>>,
 }
 
+// The pinned PSP chord and the 0.5 step protocol are mutually exclusive.
+// Keep the legacy hot path within three cache lines.
+enum Transient {
+    Idle,
+    Chord(f64, f64, f64),
+    Osdi05(Box<Runtime05>),
+}
+
+#[derive(Default)]
+struct Runtime05 {
+    // Solver context spans all Newton retries, independent of snapshot restores.
+    origin: Option<f64>,
+    pending: Option<StepInfo>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StepInfo {
+    time: f64,
+    dt: f64,
+    flags: u32,
+    gmin: f64,
+}
+
 /// Fixed-address storage for one configured instance. Every native pointer target
 /// belongs to its instance storage, shared model, retained strings, or loaded library.
 #[repr(C, align(64))]
@@ -502,7 +526,7 @@ pub struct OsdiArena {
     tnom: f64,
     epoch: u64,
     last_issued_epoch: u64,
-    chord: Option<(f64, f64, f64)>,
+    transient: Transient,
     junctions: Option<Box<bsim4::Junctions>>,
     // Compact rows are bounded by the descriptor's u32 node count.
     active_nodes: u32,
@@ -645,7 +669,11 @@ impl InstanceBuilder {
             combine_psp,
             active_nodes: scatter.local_to_external.len() as u32,
             combined: false,
-            chord: None,
+            transient: if lib.version() == crate::AbiVersion::V0_5 {
+                Transient::Osdi05(Box::default())
+            } else {
+                Transient::Idle
+            },
             junctions: None,
             owner: Default::default(),
             epoch: 0,
@@ -849,7 +877,10 @@ impl InstanceBuilder {
         let mut arena = self.setup_native(temperature, terminals, first_internal, tnom, gmin)?;
         arena.report = Some(Arc::new(if let Some(report) = report {
             let max = arena.qualification_witness()?;
-            let mut report = if arena.settings.is_empty() && !arena.model_uses_abstime() {
+            let mut report = if arena.settings.is_empty()
+                && !arena.model_uses_abstime()
+                && !arena.has_accept()
+            {
                 report.clone()
             } else {
                 arena.full_report()?
@@ -1099,6 +1130,7 @@ impl OsdiArena {
     /// Jacobians and the step bound for all models in the library.
     pub fn stamp_may_depend_on_time(&self) -> bool {
         self.model_uses_abstime()
+            || self.has_accept()
             || !(self.lib.time_independent_stamp || self.lib.is_pinned_psp103(&self.model().name))
     }
 
@@ -1145,15 +1177,29 @@ impl OsdiArena {
             .values(self.model().layout.state[self.current as usize])
     }
     pub(crate) fn restore_state_values(&mut self, values: &[f64]) {
-        let state = self.model().layout.state[self.current as usize];
+        self.restore_state_buffer(self.current, values);
+    }
+
+    fn restore_state_buffer(&mut self, current: bool, values: &[f64]) {
+        let state = self.model().layout.state[current as usize];
         // The state buffer is disjoint from the native instance and owned by this arena.
         unsafe { std::slice::from_raw_parts_mut(self.storage.buffer_ptr(state), state.len) }
             .copy_from_slice(values);
     }
     /// Whether the model descriptor declares a dependence on absolute time.
     pub fn model_uses_abstime(&self) -> bool {
-        self.model().uses_abstime
+        self.module_flags() & MODULEFLAG_ABSTIME != 0
     }
+    /// Validated descriptor flags, or zero for layouts without a flags field.
+    pub fn module_flags(&self) -> u32 {
+        self.model().module_flags
+    }
+
+    /// Whether an accepted transient endpoint must commit native history.
+    pub fn has_accept(&self) -> bool {
+        self.model().accept.is_some()
+    }
+
     pub fn num_states(&self) -> usize {
         self.model().states
     }
@@ -1161,7 +1207,7 @@ impl OsdiArena {
     /// are then scratch, valid until the next evaluation. The Berkeley shim
     /// rejects nonzero trnqsMod and acnqsMod before publishing an instance.
     pub fn stateless_instance(&self) -> bool {
-        self.lib.stateless_instance
+        self.lib.stateless_instance && !self.has_accept()
     }
     /// One name per compact voltage slot. Tied or collapsed nodes use the first
     /// descriptor name for that slot. Ground has no compact slot.
@@ -1528,6 +1574,13 @@ impl OsdiArena {
     }
 
     fn capture(&self, image: &mut StateImage) {
+        image.pending = None;
+        if let Transient::Osdi05(runtime) = &self.transient
+            && let Some(step) = runtime.pending
+        {
+            let prev = self.model().layout.state[!self.current as usize];
+            image.pending = Some(Box::new((step, self.storage.values(prev).to_vec())));
+        }
         image.epoch = self.epoch;
         image.state_values.clear();
         image.state_values.extend_from_slice(self.state_values());
@@ -1575,7 +1628,9 @@ impl OsdiArena {
 
     // Both callers use an image captured from this arena.
     fn restore_image(&mut self, image: &StateImage) {
-        self.chord = None;
+        if matches!(self.transient, Transient::Chord(..)) {
+            self.transient = Transient::Idle;
+        }
         // A state-only restore can leave voltage scratch from another bias
         // at this epoch. A subsequent full restore still has to replace it.
         if self.epoch == image.epoch && (!self.stateless_instance() || image.prev_solve.is_empty())
@@ -1598,6 +1653,12 @@ impl OsdiArena {
                 self.storage.buffer_ptr(self.prev_solve()),
                 image.prev_solve.len(),
             );
+        }
+        if let Transient::Osdi05(runtime) = &mut self.transient {
+            runtime.pending = image.pending.as_deref().map(|(info, _)| *info);
+            if let Some((_, values)) = image.pending.as_deref() {
+                self.restore_state_buffer(!self.current, values);
+            }
         }
         self.restore_state_values(&image.state_values);
         self.epoch = image.epoch;
@@ -1835,6 +1896,74 @@ impl OsdiArena {
         sample
     }
 
+    pub(crate) fn transient_origin(&self) -> Option<f64> {
+        match &self.transient {
+            Transient::Osdi05(runtime) => runtime.origin,
+            _ => None,
+        }
+    }
+
+    /// Set the last accepted time for subsequent transient evaluations.
+    /// All evaluation paths use the same origin until it is changed. Pass
+    /// None outside a time step (the default, dt = 0). Older ABIs ignore it.
+    /// This solver context is independent of device snapshots.
+    pub fn set_transient_origin(&mut self, origin: Option<f64>) -> Result<()> {
+        if let Transient::Osdi05(runtime) = &mut self.transient {
+            if origin.is_some_and(|t| !t.is_finite() || t < 0.) {
+                return Err(invalid("invalid transient origin"));
+            }
+            runtime.origin = origin;
+        }
+        Ok(())
+    }
+
+    /// Commit the successful, unlimited transient evaluation at this endpoint
+    /// once. Restore the endpoint snapshot first if other probes intervened.
+    /// A descriptor without an accept hook requires no action.
+    pub fn accept_step(&mut self, time: f64) -> Result<()> {
+        let Some(accept) = self.model().accept else {
+            return Ok(());
+        };
+        let Transient::Osdi05(runtime) = &mut self.transient else {
+            unreachable!()
+        };
+        let step = runtime
+            .pending
+            .filter(|step| step.time == time)
+            .ok_or_else(|| invalid("no matching transient evaluation to accept"))?;
+        self.last_issued_epoch = self
+            .last_issued_epoch
+            .checked_add(1)
+            .ok_or_else(|| invalid("arena epoch exhausted"))?;
+        self.epoch = self.last_issued_epoch;
+        runtime.pending = None;
+        let (inst, model) = self.data();
+        // SAFETY: the checked descriptor stride selects the callback ABI.
+        // The successful evaluation and its two state buffers are still
+        // live (or restored from the same image), with exclusive access.
+        unsafe {
+            match accept {
+                Accept::Basic(call) => call(inst, model),
+                Accept::WithInfo(call) => with_paras(step.gmin, self.tnom, |paras| {
+                    let states = self.model().layout.state;
+                    let mut info = OsdiSimInfo05 {
+                        base: OsdiSimInfo {
+                            paras: *paras,
+                            abstime: time,
+                            prev_solve: self.storage.buffer_ptr(self.prev_solve()),
+                            prev_state: self.storage.buffer_ptr(states[!self.current as usize]),
+                            next_state: self.storage.buffer_ptr(states[self.current as usize]),
+                            flags: step.flags,
+                        },
+                        dt: step.dt,
+                    };
+                    call(inst, model, (&raw mut info).cast());
+                }),
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate a compact voltage vector, advancing limiter state on success.
     /// Restore the accepted snapshot before retrying a rejected trial or a native
     /// evaluation error. Each Jacobian load has unit weight.
@@ -1958,7 +2087,9 @@ impl OsdiArena {
     ) -> Result<InstanceEvalOutput<'_>> {
         // A local chord is valid only inside this Newton stage. The solver
         // always checks the true unlimited residual before accepting a step.
-        if self.chord == Some((time, gmin, k)) && flags == ANALYSIS_TRAN | ENABLE_LIM {
+        if matches!(self.transient, Transient::Chord(t, g, scale) if (t, g, scale) == (time, gmin, k))
+            && flags == ANALYSIS_TRAN | ENABLE_LIM
+        {
             let l = &self.model().layout;
             let v = &self.storage.values(self.input())[..self.active_nodes()];
             let old = self.storage.values(self.prev_solve());
@@ -2059,7 +2190,18 @@ impl OsdiArena {
         let current = self.current as usize;
         let next = (!self.current) as usize;
         let v = l.solve[next];
-        self.chord = None;
+        let mut dt = 0.;
+        if let Transient::Osdi05(runtime) = &mut self.transient {
+            runtime.pending = None;
+            if flags & ANALYSIS_TRAN != 0
+                && let Some(origin) = runtime.origin
+            {
+                // Historical charge probes at or before the origin are not steps.
+                dt = (abstime - origin).max(0.);
+            }
+        } else {
+            self.transient = Transient::Idle;
+        }
         // A failed callback can still modify a stateful instance. Its entry
         // snapshot must not be skipped when the caller rolls back.
         self.last_issued_epoch = self
@@ -2087,7 +2229,7 @@ impl OsdiArena {
                         next_state: self.storage.buffer_ptr(l.state[next]),
                         flags,
                     },
-                    dt: 0.0,
+                    dt,
                 };
                 (m.eval)(
                     ptr::null_mut(),
@@ -2112,6 +2254,19 @@ impl OsdiArena {
         // Commit both buffers only after a successful callback. The junction
         // loader reads the newly committed voltage.
         self.current = !self.current;
+        if m.accept.is_some()
+            && dt.is_finite()
+            && dt > 0.
+            && ret & EVAL_RET_FLAG_LIM == 0
+            && let Transient::Osdi05(runtime) = &mut self.transient
+        {
+            runtime.pending = Some(StepInfo {
+                time: abstime,
+                dt,
+                flags,
+                gmin,
+            });
+        }
         self.load_stamp(flags, mode);
         let m = &self.lib.models[self.id];
         let l = &m.layout;
@@ -2125,7 +2280,7 @@ impl OsdiArena {
                 .as_ref()
                 .is_some_and(|r| r.purity == crate::Purity::Pure)
         {
-            self.chord = Some((abstime, gmin, k));
+            self.transient = Transient::Chord(abstime, gmin, k);
         }
         let (jr, jq) = if mode.residual_only() {
             (&[][..], &[][..])
@@ -2174,18 +2329,46 @@ impl OsdiArena {
                 }
             }
             if !mode.residual_only() {
-                (m.jr)(inst, model);
-                if let EvalMode::Combined(k) = mode {
-                    (m.jq)(inst, model, k);
-                } else if mode != EvalMode::StaticNewton {
-                    (m.jq)(inst, model, 1.0);
-                    if let Some(junctions) = &self.junctions {
-                        let jq = std::slice::from_raw_parts_mut(
-                            self.storage.buffer_ptr(l.jac[1]),
-                            l.jac[1].len,
-                        );
-                        junctions.stamp(&self.scatter, self.storage.values(self.prev_solve()), jq);
+                match &m.jacobian {
+                    JacobianSource::Loaders(jr, jq) => {
+                        jr(inst, model);
+                        if let EvalMode::Combined(k) = mode {
+                            jq(inst, model, k);
+                        } else if mode != EvalMode::StaticNewton {
+                            jq(inst, model, 1.0);
+                        }
                     }
+                    JacobianSource::Values(values) => {
+                        // The loader validated both allocation bounds, real
+                        // types and alignment. Skip absent values and static Q.
+                        let read = |kind, off| {
+                            let base = if kind == PARA_KIND_MODEL { model } else { inst };
+                            base.byte_add(off as usize).cast::<f64>().read()
+                        };
+                        for (i, v) in values.iter().enumerate() {
+                            if v.resist_off != u32::MAX {
+                                self.storage
+                                    .buffer_ptr(l.jac[0])
+                                    .add(i)
+                                    .write(read(v.resist_flags, v.resist_off));
+                            }
+                            if mode != EvalMode::StaticNewton && v.react_off != u32::MAX {
+                                self.storage
+                                    .buffer_ptr(l.jac[1])
+                                    .add(i)
+                                    .write(read(v.react_flags, v.react_off));
+                            }
+                        }
+                    }
+                }
+                if !matches!(mode, EvalMode::Combined(_) | EvalMode::StaticNewton)
+                    && let Some(junctions) = &self.junctions
+                {
+                    let jq = std::slice::from_raw_parts_mut(
+                        self.storage.buffer_ptr(l.jac[1]),
+                        l.jac[1].len,
+                    );
+                    junctions.stamp(&self.scatter, self.storage.values(self.prev_solve()), jq);
                 }
             }
         }
@@ -2364,7 +2547,7 @@ mod setup_tests {
 
     fn setup_fixture(flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_setup.c", "setup", flags, true);
+        mock::compile(&dir, "mock_setup.c", "setup", flags, true);
         // SAFETY: the resistor fixture only injects malformed metadata,
         // without accessing invalid pointers or reading invalid bools.
         unsafe { OsdiLibrary::load(dir.join("setup.osdi")) }
@@ -2412,6 +2595,37 @@ mod setup_tests {
         );
     }
 
+    #[test]
+    fn collapse_of_an_omitted_terminal_reuses_the_wired_slot() -> Result<()> {
+        for pin in [17, GROUND] {
+            // Keep the uncollapsed scatter map alive while changing only the flag.
+            let separate = resistor().setup(300., &[pin], 18)?;
+            assert_eq!(separate.scatter().external_node(1)?, 18);
+            let mut builder = resistor();
+            builder.set_string_param(ParamScope::Instance, "label", "short")?;
+            let mut short = builder.setup(300., &[pin], 18)?;
+            assert_eq!(short.collapsed_pairs(), [(0, 1)]);
+            assert_eq!(short.scatter().external_node(1)?, pin);
+            if pin == GROUND {
+                assert_eq!(short.active_nodes(), 0);
+                assert!(short.eval(&[], 0., ANALYSIS_DC)?.f.is_empty());
+                assert!(short.scatter().active_jacobian_indices().next().is_none());
+            } else {
+                assert_eq!(short.scatter().local_to_external, [pin]);
+                assert_eq!(short.scatter().jacobian, [(0, 0); 4]);
+                let out = short.eval(&[-0.], 0., ANALYSIS_DC)?;
+                assert_eq!(out.f, [0.]);
+                assert_eq!(out.jr, [0.001, -0.001, -0.001, 0.001]);
+                assert_eq!(
+                    short.snapshot().prev_solve()[0].to_bits(),
+                    (-0.0_f64).to_bits()
+                );
+            }
+            assert!(separate.collapsed_pairs().is_empty());
+        }
+        Ok(())
+    }
+
     fn setup_error(scope: ParamScope, label: &str) -> OsdiError {
         let mut b = resistor();
         b.set_string_param(scope, "label", label).unwrap();
@@ -2425,7 +2639,7 @@ mod setup_tests {
 
     fn mos4() -> Arc<OsdiLibrary> {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
         load_mos4(&dir)
     }
 
@@ -2441,23 +2655,35 @@ mod setup_tests {
     #[test]
     fn unwrapped_library_blocks_atomic_replacement_until_unloaded() {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
         let path = dir.join("mos4.osdi");
         let resident = Arc::into_inner(load_mos4(&dir)).unwrap();
         // A second wrapper can come and go while the first handle is resident.
         drop(load_mos4(&dir));
-        mock::gcc(
+        mock::compile(
             &dir,
             "mock_mos4.c",
             "new",
             &["-DPSP_MISMATCH_FIXTURE"],
             true,
         );
-        std::fs::rename(dir.join("new.osdi"), &path).unwrap();
-        assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
-        assert!(OsdiLibrary::file_sha256(&path).is_err());
         let old = resident.sha256().unwrap().to_owned();
+        let replace = || std::fs::rename(dir.join("new.osdi"), &path);
+        #[cfg(unix)]
+        {
+            replace().unwrap();
+            assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
+            assert!(OsdiLibrary::file_sha256(&path).is_err());
+        }
+        #[cfg(windows)]
+        {
+            // The Windows loader holds the mapped DLL open until FreeLibrary.
+            assert!(replace().is_err());
+            assert_eq!(OsdiLibrary::file_sha256(&path).unwrap(), old);
+        }
         drop(resident);
+        #[cfg(windows)]
+        replace().unwrap();
         let new = load_mos4(&dir);
         assert_ne!(new.sha256(), Some(old.as_str()));
         assert_eq!(new.model_names().next(), Some("psp103va"));
@@ -2467,12 +2693,12 @@ mod setup_tests {
     #[test]
     fn nodelete_image_cannot_acquire_replacement_digests() {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_mos4.c", "mos4", &["-Wl,-z,nodelete"], true);
+        mock::compile(&dir, "mock_mos4.c", "mos4", &["-Wl,-z,nodelete"], true);
         let path = dir.join("mos4.osdi");
         let old = load_mos4(&dir);
         let digest = old.sha256().unwrap().to_owned();
         drop(old); // glibc retains this mapping even after the last dlclose.
-        mock::gcc(&dir, "mock_mos4.c", "new", &[], true);
+        mock::compile(&dir, "mock_mos4.c", "new", &[], true);
         std::fs::rename(dir.join("new.osdi"), &path).unwrap();
         assert_ne!(OsdiLibrary::file_sha256(&path).unwrap(), digest);
         assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
@@ -2755,15 +2981,13 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
     let dir = std::env::temp_dir().join(format!("bsim4-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let path = dir.join("bsim4_ecl.osdi");
-    let mut build = std::process::Command::new("python3");
+    let mut build = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
     build
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .arg("pdk/prepare_bsim4_ecl.py")
         .arg(osdi_dir::osdi_dir());
     assert!(build.arg(&path).status()?.success());
     let library = unsafe { OsdiLibrary::load(&path)? };
-    std::fs::remove_file(path)?;
-    std::fs::remove_dir(dir)?;
     // The full gate, access and body network needs more than the 49 core
     // entries at a single bias, including both junction capacitances.
     let mut expanded = library.instance("bsim4_ecl")?;
@@ -2805,12 +3029,12 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
             assert_eq!(states, replay.state_values().as_ptr());
             let saved = replay.clone();
             // An equal epoch needs no snapshot data but still ends the chord.
-            a.chord = Some((0., 1e-12, 1.));
+            a.transient = Transient::Chord(0., 1e-12, 1.);
             a.restore_image(&StateImage {
                 epoch: scratch.epoch,
                 ..Default::default()
             });
-            assert!(a.chord.is_none());
+            assert!(matches!(a.transient, Transient::Idle));
             assert!(a.supports_bsim4_noise() && a.purity_report().limiter_replays);
             assert!(a.dae_mode(ANALYSIS_TRAN, false) == EvalMode::Residuals);
             assert_eq!(a.active_nodes(), if t == 1 { 6 } else { 4 });
@@ -2836,5 +3060,9 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
             assert!(limited.limited && limited.lim_rhs_resist.iter().any(|v| *v != 0.));
         }
     }
+    drop(expanded);
+    drop(library);
+    std::fs::remove_file(path)?;
+    std::fs::remove_dir(dir)?;
     Ok(())
 }

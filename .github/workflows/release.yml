@@ -1,4 +1,4 @@
-name: Release Linux binaries
+name: Release binaries
 on:
   push:
     tags: ['v*']
@@ -12,47 +12,90 @@ jobs:
     strategy:
       matrix:
         include:
-          - arch: x86_64
+          - os: linux
+            arch: x86_64
             runner: ubuntu-24.04
-          - arch: aarch64
+          - os: linux
+            arch: aarch64
             runner: ubuntu-24.04-arm
+          - os: windows
+            arch: x86_64
+            runner: windows-latest
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
+      TARGET_OS: ${{ matrix.os }}
       ARCH: ${{ matrix.arch }}
     steps:
+      - name: Preserve LF line endings for SHA-256 seals
+        if: matrix.os == 'windows'
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Build native Linux binaries
+      - name: Build native release binaries
+        shell: bash
         run: |
-          test "$(uname -m)" = "$ARCH"
+          set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal
-          cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
-          ./target/release/zams-bench --verify
-          ./scripts/check_docs.sh
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            test "$(uname -m)" = "$ARCH"
+            cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
+            ./target/release/zams-bench --verify
+            ./scripts/check_docs.sh
+          else
+            msvc_link=$(ls "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe 2>/dev/null | sort -V | tail -n 1 || true)
+            if [[ -n "$msvc_link" ]]; then
+              export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$msvc_link")"
+            fi
+            RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
+            ./target/release/zams-bench.exe --verify
+          fi
       - name: Package and test the archived CLI
         shell: bash
         run: |
           set -euo pipefail
           tag=$GITHUB_REF_NAME
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
-          asset="zams-$tag-linux-$ARCH.tar.gz"
-          mkdir dist
-          tar -czf "dist/$asset" LICENSE LICENSES THIRD_PARTY_NOTICES.md \
-            crates/zams-detmath/LICENSE-libm.txt -C target/release zams
-          tar -xzf "dist/$asset" -C "$RUNNER_TEMP" zams
-          test "$("$RUNNER_TEMP/zams" --version)" = "zams ${tag#v}"
-          "$RUNNER_TEMP/zams" floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
+          mkdir -p dist
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            asset="zams-$tag-linux-$ARCH.tar.gz"
+            tar -czf "dist/$asset" LICENSE LICENSES THIRD_PARTY_NOTICES.md \
+              crates/zams-detmath/LICENSE-libm.txt -C target/release zams
+            tar -xzf "dist/$asset" -C "$RUNNER_TEMP" zams
+            bin="$RUNNER_TEMP/zams"
+          else
+            asset="zams-$tag-windows-$ARCH.zip"
+            py=$(ls -d /c/hostedtoolcache/windows/Python/3.*/x64/python.exe 2>/dev/null | sort -V | tail -n 1 || echo python)
+            "$py" - "dist/$asset" <<'PY'
+          import pathlib, sys, zipfile
+          out = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write("target/release/zams.exe", "zams.exe")
+              for item in ("LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt"):
+                  zf.write(item, item)
+              for p in sorted(pathlib.Path("LICENSES").rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.as_posix())
+          PY
+            ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$RUNNER_TEMP/zams.exe") \
+              powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
+            bin="$RUNNER_TEMP/zams.exe"
+          fi
+          test "$("$bin" --version | tr -d '\r')" = "zams ${tag#v}"
+          "$bin" floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
             --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
           awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
                    NF != 6 || $6 + 0 >= 0 { exit 1 }
                    END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
           cd dist
-          sha256sum "$asset" > "$asset.sha256"
+          digest=$(sha256sum "$asset" | awk '{print $1}')
+          printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: linux-${{ matrix.arch }}
+          name: release-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
@@ -64,17 +107,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          pattern: linux-*
+          pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Verify both tarballs and create the release
+      - name: Verify all release archives and create the release
         working-directory: dist
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets=("zams-$GITHUB_REF_NAME-linux-"{x86_64,aarch64}.tar.gz)
+          assets=(
+            "zams-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+            "zams-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
+            "zams-$GITHUB_REF_NAME-windows-x86_64.zip"
+          )
           cat "${assets[@]/%/.sha256}" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           flags=()

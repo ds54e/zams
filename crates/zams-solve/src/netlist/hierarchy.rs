@@ -398,15 +398,23 @@ struct Declarations<'a> {
 }
 // Foundry schematic symbols and the corresponding sm141064 model names.
 // Resolve these aliases only after trying the spelling declared in the deck.
-fn gf180_model(name: &str) -> Option<&'static str> {
-    match name.strip_prefix("gf180mcu_fd_pr__").unwrap_or(name) {
-        "nfet_03v3" | "nmos_3p3" => Some("nmos_3p3"),
-        "pfet_03v3" | "pmos_3p3" => Some("pmos_3p3"),
-        "nfet_06v0" | "nmos_6p0" => Some("nmos_6p0"),
-        "pfet_06v0" | "pmos_6p0" => Some("pmos_6p0"),
-        "nfet_06v0_nvt" | "nmos_6p0_nat" => Some("nmos_6p0_nat"),
-        _ => None,
-    }
+fn gf180_model(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    // Preserve the explicit bin suffix (including leading zeroes). Such a
+    // reference bypasses geometry selection just like its canonical spelling.
+    let base = bins::base_name(name).unwrap_or(name);
+    let canonical = match base.strip_prefix("gf180mcu_fd_pr__").unwrap_or(base) {
+        "nfet_03v3" | "nmos_3p3" => "nmos_3p3",
+        "pfet_03v3" | "pmos_3p3" => "pmos_3p3",
+        "nfet_06v0" | "nmos_6p0" => "nmos_6p0",
+        "pfet_06v0" | "pmos_6p0" => "pmos_6p0",
+        "nfet_06v0_nvt" | "nmos_6p0_nat" => "nmos_6p0_nat",
+        _ => return None,
+    };
+    Some(if base.len() == name.len() {
+        canonical.into()
+    } else {
+        format!("{canonical}{}", &name[base.len()..]).into()
+    })
 }
 
 enum MosModel<'a> {
@@ -494,7 +502,7 @@ impl Scope<'_> {
                     .or_else(|| frame.families.get(key).map(MosModel::Family))
             })
         };
-        find(&key).or_else(|| gf180_model(&key).and_then(find))
+        find(&key).or_else(|| gf180_model(&key).as_deref().and_then(find))
     }
     fn model(&self, name: &str) -> Result<&str> {
         let key = name.to_ascii_lowercase();
@@ -862,7 +870,7 @@ impl<'a> Elaborator<'a> {
                         .rev()
                         .find_map(|(i, frame)| frame.block.children.get(key).map(|b| (i, b)))
                 };
-                let definition = find(&sub).or_else(|| gf180_model(&sub).and_then(find));
+                let definition = find(&sub).or_else(|| gf180_model(&sub).as_deref().and_then(find));
                 if !explicit
                     && definition.is_none()
                     && names.len() == 4
@@ -1963,9 +1971,215 @@ fn primitive(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
+    use super::{Path, SpiceTemplate, MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
     use std::fmt::Write;
+
+    // The nested leaf sees the wrapper's replacement for nch.1 and inherits nch.2.
+    // Equal-width siblings must bind distinct local models even when the compact
+    // expansion reuses a template. Mtop must still see the original nch.1.
+    // Match the two dialects' channel modulation and capacitances for DC and AC.
+    const SPICE_ARRAY: &str = ".param offset=-0.0
+Va a 0 1
+Vb b 0 1
+Vc c 0 1
+Vd d 0 1
+Ve e 0 1
+Xleft a wrapper width=1u
+Xedge b wrapper
+Xright c wrapper width=3u
+Xrepeat e wrapper width=1u
+Mtop d d 0 0 nch l=1u w=1u
+.subckt wrapper p width=2u
+Xinner p leaf size={width}
+.subckt leaf q size=4u
+Mfet q q 0 0 nch l=1u w={size}
+.ends leaf
+.model nch.1 nmos level=1 lmin=0 lmax=1u wmin=0 wmax=2u vto={offset} kp=100u lambda=0 cgso=1u
+.ends wrapper
+.model nch.1 nmos level=1 lmin=0 lmax=1u wmin=0 wmax=2u vto=0.5 kp=100u lambda=0
+.model nch.2 nmos level=1 lmin=0 lmax=1u wmin=2u wmax=3u vto=0.25 kp=100u lambda=0";
+
+    const SPECTRE_ARRAY: &str = "simulator lang=spectre
+parameters offset=-0.0
+Va (a 0) vsource dc=1
+Vb (b 0) vsource dc=1
+Vc (c 0) vsource dc=1
+Vd (d 0) vsource dc=1
+Ve (e 0) vsource dc=1
+Xleft (a) wrapper width=1u
+Xedge (b) wrapper
+Xright (c) wrapper width=3u
+Xrepeat (e) wrapper width=1u
+Mtop (d d 0 0) nch l=1u w=1u
+subckt wrapper (p) width=2u
+Xinner (p) leaf size=width
+subckt leaf (q) size=4u
+Mfet (q q 0 0) nch l=1u w=size
+ends leaf
+model nch.1 mos1 lmin=0 lmax=1u wmin=0 wmax=2u vto=offset kp=100u lambda=0 cox=0 cgso=1u cgdo=0 cgbo=0 cj=0
+ends wrapper
+model nch.1 mos1 lmin=0 lmax=1u wmin=0 wmax=2u vto=0.5 kp=100u lambda=0 cox=0 cgso=0 cgdo=0 cgbo=0 cj=0
+model nch.2 mos1 lmin=0 lmax=1u wmin=2u wmax=3u vto=0.25 kp=100u lambda=0 cox=0 cgso=0 cgdo=0 cgbo=0 cj=0";
+
+    fn hierarchy_templates(spice: &str, spectre: &str) -> Result<[SpiceTemplate; 2]> {
+        let lines = super::logical_lines(spice, Path::new("bins.sp"), false)?;
+        let spectre = SpiceTemplate::spectre(
+            spectre,
+            Path::new("bins.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?
+        .expect("Spectre language header");
+        Ok([SpiceTemplate::from_lines(lines)?, spectre])
+    }
+
+    #[test]
+    fn nested_mos1_bins_resolve_in_the_declaring_scope() -> Result<()> {
+        for t in hierarchy_templates(SPICE_ARRAY, SPECTRE_ARRAY)? {
+            for deck in [t.point(0)?, t.point_flat(0)?] {
+                let devices = &deck.elements()[5..];
+                let expected = [
+                    ("xleft.xinner.mfet", "a", "xleft.nch%2e1"),
+                    ("xedge.xinner.mfet", "b", "nch%2e2"),
+                    ("xright.xinner.mfet", "c", "nch%2e2"),
+                    ("xrepeat.xinner.mfet", "e", "xrepeat.nch%2e1"),
+                    ("mtop", "d", "nch%2e1"),
+                ];
+                assert_eq!(devices.len(), expected.len());
+                for (device, (name, node, model)) in devices.iter().zip(expected) {
+                    assert_eq!(device.name, name);
+                    assert_eq!(device.nodes, [node, node, "0", "0"]);
+                    assert_eq!(device.args[0], model);
+                }
+                let local = &deck.models["xleft.nch%2e1"];
+                let vto = local.value("vto").unwrap();
+                assert_eq!(vto.to_bits(), (-0.0_f64).to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_expansion_error(template: &SpiceTemplate, location: &str, message: &str) {
+        for result in [template.point(0), template.point_flat(0)] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(location) && err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn nested_mos1_gap_cannot_fall_back_to_a_shadowed_member() -> Result<()> {
+        // Narrow only the wrapper's nch.1. The global nch.1 would fit W=1u.
+        let [spice, spectre] = hierarchy_templates(
+            &SPICE_ARRAY.replacen("wmax=2u", "wmax=0.5u", 1),
+            &SPECTRE_ARRAY.replacen("wmax=2u", "wmax=0.5u", 1),
+        )?;
+        assert_expansion_error(&spice, "bins.sp:15:", "bin gap for nch");
+        assert_expansion_error(&spectre, "bins.scs:16:", "bin gap for nch");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_mos1_dc_and_ac_are_bit_identical_across_dialects_and_workers() -> Result<()> {
+        let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e6).collect();
+        let run = |input, workers| -> Result<_> {
+            let circuit = crate::parse_netlist(input)?;
+            circuit.set_osdi_workers(workers);
+            let x = circuit.dc(0., &Backend::Auto)?;
+            let current = |name| x[circuit.branch(name).unwrap().0];
+            assert_eq!(current("va").to_bits(), current("ve").to_bits());
+            assert!(current("vc") < current("vb") && current("vb") < current("va"));
+            assert!(current("va") < current("vd") && current("vd") < 0.);
+            let dc = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+            let drive = circuit.branch("va").unwrap().0;
+            let ac = circuit.map_ac_frequencies_ref(
+                &grid,
+                Some("va"),
+                workers,
+                &Backend::Auto,
+                |p| {
+                    // The local bin adds gate overlap capacitance at the driven node.
+                    assert!(p.x[drive].im < 0.);
+                    p.x.iter()
+                        .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                        .collect::<Vec<_>>()
+                },
+            )?;
+            Ok((dc, ac))
+        };
+        let reference = run(SPICE_ARRAY, 1)?;
+        assert_eq!(run(SPICE_ARRAY, 20)?, reference);
+        for workers in [1, 20] {
+            assert_eq!(run(SPECTRE_ARRAY, workers)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_call_uses_the_local_forward_declaration_even_on_arity_error() -> Result<()> {
+        let [spice, spectre] = hierarchy_templates(
+            "Xtop a wrapper
+             .subckt wrapper p
+             Xbad p leaf
+             .subckt leaf a b
+             .ends leaf
+             .ends wrapper
+             .subckt leaf a
+             .ends leaf",
+            "simulator lang=spectre
+             Xtop (a) wrapper
+             subckt wrapper (p)
+             Xbad (p) leaf
+             subckt leaf (a b)
+             ends leaf
+             ends wrapper
+             subckt leaf (a)
+             ends leaf",
+        )?;
+        let message = "xbad: port count mismatch for leaf: expected 2, got 1";
+        assert_expansion_error(&spice, "bins.sp:3:", message);
+        assert_expansion_error(&spectre, "bins.scs:4:", message);
+        Ok(())
+    }
+
+    #[test]
+    fn gf180mcu_scaled_finger_width_rebinds_aliases_at_bin_edge() -> Result<()> {
+        for (alias, family, kind) in [
+            ("NFET_03V3", "nmos_3p3", "nmos"),
+            ("PFET_03V3", "pmos_3p3", "pmos"),
+            ("NFET_06V0", "nmos_6p0", "nmos"),
+            ("PFET_06V0", "pmos_6p0", "pmos"),
+            ("NFET_06V0_NVT", "nmos_6p0_nat", "nmos"),
+        ] {
+            let cards = format!(
+                ".option scale=1u
+.step param width list 1.5 2
+.model {family}.01 {kind} level=54 lmin=1u lmax=3u wmin=.5u wmax=1u
+.model {family}.02 {kind} level=54 lmin=1u lmax=3u wmin=1u wmax=2u
+Xauto d g GND 0 GF180MCU_FD_PR__{alias} l=2 w={{width}} nf=2
+Mfixed d g GND 0 GF180MCU_FD_PR__{alias}.01 l=2 w={{width}} nf=2"
+            );
+            let template = super::SpiceTemplate::from_lines(
+                cards
+                    .lines()
+                    .map(|text| super::SpiceLine {
+                        text: text.into(),
+                        source: None,
+                    })
+                    .collect(),
+            )?;
+            for (point, bin) in [(0, "01"), (1, "02"), (0, "01")] {
+                for deck in [template.point(point)?, template.point_flat(point)?] {
+                    let elements = deck.elements();
+                    assert_eq!(elements.len(), 2);
+                    assert_eq!(elements[0].nodes, ["d", "g", "0", "0"]);
+                    assert_eq!(elements[0].args[0], format!("{family}%2e{bin}"));
+                    assert_eq!(elements[1].args[0], format!("{family}%2e01"));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn deeply_nested_definitions_report_the_opening_card() {

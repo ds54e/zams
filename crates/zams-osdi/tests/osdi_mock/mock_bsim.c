@@ -4,7 +4,11 @@
 #endif
 #define N 4
 #define T 4
+#ifdef BSIM3_CHARGE
+#define HAS_CHARGE 1
+#else
 #define HAS_CHARGE 0
+#endif
 #define COLLAPSES 0
 #define PARAMS 5
 #define INST_PARAMS 3
@@ -51,6 +55,65 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     (void)m;
     i->op = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[2]];
     branch(i->f, i->g, 0, 2, i->op, 1.);
+#ifdef BSIM3_CHARGE
+    // Analytic probe of BSIM3 qualification at the Vbs = 0 branch change.
+    // Q is continuous, but its slope at equality belongs to the forward side.
+    double vg = s->prev_solve[i->mapping[1]];
+    double vs = s->prev_solve[i->mapping[2]];
+    double vbs = s->prev_solve[i->mapping[3]] - vs;
+    double cbs = (m->scale < 0 ? -vbs : vbs) < 0 ? 2e-12 : 4e-12;
+    branch(i->q, i->c, 1, 0, 1e-12 * (vg - s->prev_solve[i->mapping[0]]), 1e-12);
+    branch(i->q, i->c, 1, 2, 3e-12 * (vg - vs), 3e-12);
+    branch(i->q, i->c, 3, 2, cbs * vbs, cbs);
+#ifdef DROP_BULK_TANGENT
+    // Still conservative, but neither one-sided derivative vanishes.
+    if (vbs == 0.) branch(i->q, i->c, 3, 2, 0., -cbs);
+#endif
+#ifdef EXTRA_BULK_CHARGE
+    if (vbs == 0.) i->q[3] += 1e-14;
+#endif
+#ifdef EXTRA_BULK_CAP
+    if (vbs == 0.) i->c[3*N+3] += 1e-14;
+#endif
+#endif
     return 0;
 }
+#ifdef VERSION_04
+// Analytic probes of the adapter inputs.
+// The unit D-S conductance has Johnson noise. Give its 1/f source an
+// inverse-area law so incorrect geometry or TNOM is visible in the PSD.
+static void setup_noisy(void *h, void *inst, void *model, double temp, uint32_t nt,
+                        OsdiSimParas *p, OsdiInitInfo *out) {
+    setup_instance(h, inst, model, temp, nt, p, out);
+    if (out->flags) return;
+    Instance *i = inst;
+    double area = i->geometry.l * i->geometry.w;
+    double nominal = 0.;
+    for (size_t k = 0; p->names[k]; ++k)
+        if (!strcmp(p->names[k], "tnom")) nominal = p->vals[k] + 273.15;
+    if (!(nominal > 0.)) {
+        out->flags = EVAL_RET_FLAG_FATAL;
+        return;
+    }
+    i->bound = 4. * 1.380649e-23 * temp;
+    // Load-time qualification uses an unsized instance.
+    i->rd = area > 0. ? 1e-30 * (temp / nominal) / area : 0.;
+}
+static void load_noise(void *inst, void *model, double freq, double *dst) {
+    (void)model;
+    Instance *i = inst;
+    dst[0] = i->bound;
+    dst[1] = i->rd / freq;
+}
+static void set_noise(OsdiDescriptor *d) {
+    static OsdiNoiseSource sources[] = {{"thermal", {0, 2}}, {"flicker", {0, 2}}};
+    static uint32_t types[] = {NOISE_TYPE_WHITE, NOISE_TYPE_FLICKER};
+    d->setup_instance = setup_noisy;
+    d->noise_sources = sources;
+    d->num_noise_src = 2;
+    d->noise_source_type = types;
+    d->load_noise = load_noise;
+}
+#define MOCK_NOISE
+#endif
 #include "descriptor.h"

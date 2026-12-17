@@ -45,6 +45,9 @@ pub const ANALYSIS_TRAN: u32 = 8192;
 pub const ANALYSIS_IC: u32 = 16384;
 pub const ANALYSIS_STATIC: u32 = 32768;
 pub const ANALYSIS_NODESET: u32 = 65536;
+pub const INITIAL_STEP: u32 = 1 << 17;
+pub const FINAL_STEP: u32 = 1 << 18;
+pub const INIT_HIDDEN_STATE: u32 = 1;
 pub const EVAL_RET_FLAG_LIM: u32 = 1;
 pub const EVAL_RET_FLAG_FATAL: u32 = 2;
 pub const EVAL_RET_FLAG_FINISH: u32 = 4;
@@ -297,11 +300,39 @@ pub struct OsdiDescriptor05 {
     pub absdelays: *const OsdiAbsDelay,
 }
 
+/// A missing contribution has offset UINT32_MAX. Otherwise the flags
+/// identify a real value in the model or instance allocation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiJacobianValue {
+    pub resist_flags: u32,
+    pub react_flags: u32,
+    pub resist_off: u32,
+    pub react_off: u32,
+}
+
+#[repr(C)]
+pub struct OsdiDescriptor05Values {
+    pub base: OsdiDescriptor05,
+    pub jacobian_values: *const OsdiJacobianValue,
+}
+
+/// OpenVAF-Reloaded 2b5909bc, openvaf/osdi/header/osdi_0_5.h.
+/// The 376-byte descriptor's callback takes only the two data pointers.
+#[repr(C)]
+pub struct OsdiDescriptor05Accept {
+    pub base: OsdiDescriptor05Values,
+    pub accept: Option<Accept05>,
+}
+
+pub type Accept05 = unsafe extern "C" fn(Data, Data);
+pub type Accept05Ext = unsafe extern "C" fn(Data, Data, *mut OsdiSimInfo);
+
 #[repr(C)]
 pub struct OsdiDescriptor05Ext {
     pub base: OsdiDescriptor05,
     pub jacobian_values: Data,
-    pub accept: Option<unsafe extern "C" fn(Data, Data, *mut OsdiSimInfo)>,
+    pub accept: Option<Accept05Ext>,
     pub transition_count: u32,
     pub transitions: Data,
     pub discontinuity_offset: u32,
@@ -353,6 +384,10 @@ mod tests {
             absdelay_count: 0x158, absdelay_info: 0x160);
         layout!(OsdiDescriptor05, 360, prefix: 0, module_flags: 0x158,
             absdelay_count: 0x15c, absdelays: 0x160);
+        layout!(OsdiJacobianValue, 16, resist_flags: 0, react_flags: 4,
+            resist_off: 8, react_off: 12);
+        layout!(OsdiDescriptor05Values, 368, base: 0, jacobian_values: 0x168);
+        layout!(OsdiDescriptor05Accept, 376, base: 0, accept: 0x170);
         layout!(OsdiDescriptor05Ext, 400, base: 0, jacobian_values: 0x168,
             accept: 0x170, transition_count: 0x178, transitions: 0x180,
             discontinuity_offset: 0x188);

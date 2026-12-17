@@ -1,19 +1,38 @@
 mod sha256;
 use crate::{env_compat, osdi_dir, Result, Scratch};
 pub(crate) use sha256::digest;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zams_solve::{fnv1a, FNV_OFFSET};
-use zams_vams::{compile_vams, ElaborateOptions};
+use zams_vams::{compile_vams_for_osdi, ElaborateOptions};
 
 const HELP: &str = "Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODULE]
   --vams FILE   Alternative to the positional input
-  --cache-dir DIR      Overrides ZAMS_CACHE_DIR (default: zams/osdi under XDG_CACHE_HOME or ~/.cache)
+  --cache-dir DIR      Overrides ZAMS_CACHE_DIR (default: zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache)
   --openvaf-bin FILE   Select the compiler (overrides ZAMS_OPENVAF_BIN)
   --osdi-dir DIR       Select the bundle (overrides ZAMS_OSDI_DIR)
 Print the OSDI path. Its directory also contains model.va, ams.toml and model.osdi.sha256.";
+
+// Keep canonical paths for filesystem operations. External programs may
+// reject Windows verbatim paths, including those naming network shares.
+pub(super) fn tool_path(path: &Path) -> Cow<'_, Path> {
+    if cfg!(windows) {
+        if let Some(text) = path.to_str() {
+            return windows_tool_path(text);
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+fn windows_tool_path(path: &str) -> Cow<'_, Path> {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{share}")));
+    }
+    Cow::Borrowed(Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)))
+}
 
 fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
     let path = if let Some(bin) = flags.get("--openvaf-bin") {
@@ -25,6 +44,7 @@ fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
     } else {
         osdi_dir(None)?.join("bin/openvaf-r")
     };
+    let path = env_compat::executable_path(path);
     path.canonicalize()
         .map_err(|e| format!("compiler {}: {e}", path.display()).into())
 }
@@ -36,13 +56,17 @@ pub(super) fn cache_dir(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
     if let Some(path) = env_compat::CACHE_DIR.absolute_path()? {
         return Ok(path);
     }
-    let base = match env_compat::absolute_env_path("XDG_CACHE_HOME")? {
+    let mut base = env_compat::absolute_env_path("XDG_CACHE_HOME")?;
+    if cfg!(windows) && base.is_none() {
+        base = env_compat::absolute_env_path("LOCALAPPDATA")?;
+    }
+    let base = match base {
         Some(path) => path,
         None => env_compat::absolute_env_path("HOME")?
             .ok_or("set --cache-dir or XDG_CACHE_HOME")?
             .join(".cache"),
     };
-    Ok(base.join("zams/osdi"))
+    Ok(base.join("zams").join("osdi"))
 }
 
 pub(super) struct Artifact {
@@ -63,7 +87,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
         top_module: flags.get("--top").cloned(),
         ..Default::default()
     };
-    let out = compile_vams(&text, &opts)
+    let out = compile_vams_for_osdi(&text, &opts)
         .map_err(|ds| crate::deck::vams_diagnostics(Path::new(src), ds))?;
     for diagnostic in &out.diagnostics {
         eprintln!("{src}: {diagnostic}");
@@ -147,8 +171,8 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     let stage = Scratch::in_dir(&cache)?;
     fs::write(stage.0.join("model.va"), &va)?;
     fs::write(stage.0.join("ams.toml"), &out.ams_toml)?;
-    let run = Command::new(&bin)
-        .current_dir(&stage.0)
+    let run = Command::new(tool_path(&bin).as_os_str())
+        .current_dir(tool_path(&stage.0))
         .args(["--target_cpu", "generic", "model.va", "-o", "model.osdi"])
         .output()
         .map_err(|e| format!("running {}: {e}", bin.display()))?;
@@ -233,6 +257,23 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
-    println!("{}", build_cached(&flags, true)?.path.display());
+    println!("{}", tool_path(&build_cached(&flags, true)?.path).display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_tools_get_drive_and_network_paths() {
+        for (input, expected) in [
+            (r"\\?\C:\Model Kits\部品", r"C:\Model Kits\部品"),
+            (r"\\?\UNC\host\Shared Models", r"\\host\Shared Models"),
+            (r"\\host\share", r"\\host\share"),
+            (r".\local", r".\local"),
+        ] {
+            assert_eq!(windows_tool_path(input).as_os_str(), expected);
+        }
+    }
 }

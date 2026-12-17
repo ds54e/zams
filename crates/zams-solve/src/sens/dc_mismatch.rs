@@ -562,7 +562,6 @@ mod tests {
         };
         let mut omitted = circuit("", 0.)?;
         let explicit = circuit("gain=2", 1.)?;
-        std::fs::remove_file(lib).unwrap();
         let output = (omitted.branch("v1").unwrap(), crate::GROUND);
         let axis = [DcMismatchAxis {
             parameter: ScopedParam {

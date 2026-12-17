@@ -1,19 +1,18 @@
 //! Offline command/report checks and a real two-strobe PSP103 replay.
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 #[cfg(unix)]
 #[path = "support/executable.rs"]
 mod executable;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = env::temp_dir().join(format!("x6-cli-{}-{id}", std::process::id()));
+        let root = test_dir::create("zams prove");
         fs::create_dir_all(root.join("local/bin")).unwrap();
         fs::write(
             root.join("rc.inc"),
@@ -30,14 +29,17 @@ impl Fixture {
         cmd
     }
 
+    #[cfg(unix)]
     fn linear(&self) -> Command {
         self.linear_at_resolution("0")
     }
 
+    #[cfg(unix)]
     fn linear_at_resolution(&self, resolution: &str) -> Command {
         self.linear_with_expected(resolution, "1")
     }
 
+    #[cfg(unix)]
     fn linear_with_expected(&self, resolution: &str, expected: &str) -> Command {
         let mut cmd = self.command();
         cmd.args([
@@ -119,17 +121,39 @@ awk '/^V_prove_/ {gsub(/\)/, "", $NF); if ($1 == "V_prove_0") p=$NF; else n=$NF}
         assert!(!deck.contains(".include"));
         assert!(deck.contains("print prove_signed_v"));
     }
-    let output = f
-        .linear()
-        .args(["--input", "0.601", "--white-noise-seed", "42"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let json = String::from_utf8(output.stdout).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn seeded_prove_reproduces_the_report_and_witness_byte_for_byte() {
+    let f = settled_readout();
+    let seeded_run = || {
+        let output = f
+            .linear()
+            .args([
+                "--input",
+                "0.601",
+                "--seed",
+                "917",
+                "--white-noise-seed",
+                "42",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, fs::read(f.0.join("report.json")).unwrap());
+        (output.stdout, fs::read(f.0.join("witness.sp")).unwrap())
+    };
+    let first = seeded_run();
+    fs::write(f.0.join("report.json"), "stale report").unwrap();
+    fs::write(f.0.join("witness.sp"), "stale witness").unwrap();
+    assert_eq!(seeded_run(), first);
+    let json = String::from_utf8(first.0).unwrap();
+    assert!(json.contains(r#""seed":917,"#));
     assert!(
         json.contains(r#""white_noise_seed":42"#) && json.contains("SpiceTrap resistor thermal")
     );
@@ -178,7 +202,7 @@ fn kt5_prove_replays_the_failing_low_bit_after_the_passing_prefix() {
     let deck = fs::read_to_string(f.0.join("witness.sp")).unwrap();
     assert!(deck.contains("meas tran prove_prefix_0") && !deck.contains(".include"));
     let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
-    let replay = Command::new(bundle.join("local/bin/ngspice"))
+    let replay = Command::new(zams_cli::env_compat::bundled_ngspice(&bundle))
         .current_dir(&f.0)
         .args(["-b", "witness.sp"])
         .output()
@@ -430,4 +454,38 @@ fn multi_bit_proposal_shifts_the_late_aperture_of_the_sensitive_bit() {
     let last = &points[points.len() - 4..];
     assert!((last[0] - 6.18e-9).abs() < 1e-22 && (last[2] - 6.19e-9).abs() < 1e-22);
     assert!(last[1] > 0.6 && last[3] < 0.6);
+}
+
+#[test]
+fn prove_rejects_report_aliases_of_includes_and_witnesses_before_replay() {
+    let fixture = Fixture::new();
+    let include = fixture.0.join("rc.inc");
+    let original = fs::read(&include).unwrap();
+    let witness = fixture.0.join("witness.sp");
+    fs::write(&witness, "previous witness").unwrap();
+
+    for report in ["./rc.inc", "local/../witness.sp"] {
+        let output = fixture
+            .command()
+            .args([
+                "--netlist",
+                "input.sp",
+                "--out-witness",
+                "witness.sp",
+                "--json-out",
+                report,
+                "--osdi-dir",
+                ".",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{report}: {log}");
+        assert!(
+            log.contains("invalid or overlapping output path"),
+            "{report}: {log}"
+        );
+        assert_eq!(fs::read(&include).unwrap(), original);
+        assert_eq!(fs::read_to_string(&witness).unwrap(), "previous witness");
+    }
 }

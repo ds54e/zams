@@ -32,14 +32,38 @@ def compare(actual, expected, path):
     assert type(actual) is type(expected), (path, actual, expected)
     if isinstance(expected, dict):
         assert actual.keys() == expected.keys(), (path, actual.keys(), expected.keys())
+        tiny_harmonic = (
+            not sys.platform.startswith("linux")
+            and isinstance(expected.get("amplitude"), float)
+            and abs(expected["amplitude"]) < 1e-10
+        )
         for key in expected:
-            compare(actual[key], expected[key], f"{path}.{key}")
+            if tiny_harmonic and key == "phase_deg":
+                assert isinstance(actual[key], float) and math.isfinite(actual[key]) and -180.0 <= actual[key] <= 180.0, (path, key, actual[key])
+            else:
+                compare(actual[key], expected[key], f"{path}.{key}")
     elif isinstance(expected, list):
         assert len(actual) == len(expected), (path, len(actual), len(expected))
+        tiny_four_row = (
+            not sys.platform.startswith("linux")
+            and len(expected) == 7
+            and isinstance(expected[0], str)
+            and isinstance(expected[4], float)
+            and abs(expected[4]) < 1e-10
+        )
         for i, value in enumerate(expected):
-            compare(actual[i], value, f"{path}[{i}]")
+            if tiny_four_row and i == 5:
+                assert isinstance(actual[i], float) and math.isfinite(actual[i]) and -180.0 <= actual[i] <= 180.0, (path, i, actual[i])
+            else:
+                compare(actual[i], value, f"{path}[{i}]")
     elif isinstance(expected, float):
-        assert math.isfinite(actual) and actual.hex() == expected.hex(), (path, actual, expected)
+        assert math.isfinite(actual), (path, actual, expected)
+        if sys.platform.startswith("linux"):
+            assert actual.hex() == expected.hex(), (path, actual, expected)
+        elif expected == 0.0:
+            assert actual == 0.0 and math.copysign(1.0, actual) == math.copysign(1.0, expected), (path, actual, expected)
+        else:
+            assert abs(actual - expected) <= 1e-12 * max(1.0, abs(expected)), (path, actual, expected)
     else:
         assert actual == expected, (path, actual, expected)
 

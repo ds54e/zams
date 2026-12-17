@@ -107,19 +107,10 @@ impl Tangent {
     /// The readout is already expressed in this metric.
     pub(super) fn solve_adjoint(&self, mut rhs: Spectrum) -> Result<Spectrum> {
         let dim = self.blocks.pattern.n;
-        let mut work = vec![Z::default(); dim];
+        let mut work = Vec::new();
         let mut precondition = |columns: &mut Spectrum| {
-            for (block, column) in self.blocks.factors.iter().zip(columns) {
-                // The sparse factors expose a plain transpose. Conjugating both
-                // sides gives the Hermitian transpose of each complex block.
-                for z in column.iter_mut() {
-                    *z = z.conj();
-                }
-                block.lu.solve_transpose(column, &mut work);
-                for z in column {
-                    *z = z.conj();
-                }
-            }
+            self.blocks
+                .solve_bands(0, columns, &mut work, Operator::Adjoint);
         };
         precondition(&mut rhs);
         let mut x = Spectrum::new();

@@ -2,12 +2,14 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 use zams_solve::{fnv1a, FNV_OFFSET};
 
 #[cfg(unix)]
 #[path = "support/executable.rs"]
 mod executable;
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 const MODEL: &str = "module load(inout electrical a, inout electrical b);
   analog begin I(a,b) <+ 1e-3 * V(a,b); end
@@ -25,12 +27,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("on w1-{}-{stamp}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = test_dir::create("on w1");
         fs::write(dir.join("load.vams"), MODEL).unwrap();
         fs::write(dir.join("bench.sp"), DECK).unwrap();
         Self(dir)
@@ -67,6 +64,50 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_source_warning_precedes_cached_descriptor_rejection() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("load.vams"),
+        "module load(inout electrical a,b);\nanalog I(a,b) <+ absdelay(V(a,b), 1p);\nendmodule",
+    )
+    .unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_compat.c");
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC", "-DABSDELAY"])
+        .arg(source)
+        .args(["-lm", "-o"])
+        .arg(f.0.join("mock.osdi"))
+        .status()
+        .unwrap()
+        .success());
+    executable::write(
+        &f.0.join("compiler"),
+        "#!/bin/sh\ncp \"$(dirname \"$0\")/mock.osdi\" model.osdi\n",
+    )
+    .unwrap();
+    let compiler = ["--openvaf-bin", "compiler"];
+    let compiled = f.run(&[&["compile", "load.vams"][..], &compiler].concat());
+    let warning = String::from_utf8(compiled.stderr).unwrap();
+    assert!(
+        compiled.status.success()
+            && warning.contains("VAMS-OSDI001")
+            && warning.contains("(2:")
+            && warning.contains("absdelay"),
+        "{warning}"
+    );
+    fs::remove_file(f.0.join("mock.osdi")).unwrap();
+    let run = f.run(&[SIM, &["--vams", "load.vams"], &compiler].concat());
+    let err = String::from_utf8(run.stderr).unwrap();
+    assert!(!run.status.success() && run.stdout.is_empty());
+    assert!(
+        err.starts_with(&warning) && err.contains(r#""extension":"absdelay","action":"rejected""#),
+        "{err}"
+    );
 }
 
 #[test]
@@ -700,7 +741,7 @@ fn sim_samples_delayed_print_window_and_final_partial_interval() {
 }
 
 fn ngspice_available() -> bool {
-    if !osdi_dir::osdi_dir().join("local/bin/ngspice").is_file()
+    if !zams_cli::env_compat::bundled_ngspice(&osdi_dir::osdi_dir()).is_file()
         && Command::new("ngspice").arg("--version").output().is_err()
     {
         eprintln!("ngspice unavailable");
@@ -1047,6 +1088,200 @@ fn sim_rejects_invalid_tral_value() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("--tral requires on or off"));
 }
 
+#[test]
+fn solver_options_fail_before_loading_the_deck() {
+    let f = Fixture::new();
+    let reject = |command: &str, options: &[&str], diagnostic: &str| {
+        let run = f.run(&[&[command, "--netlist", "absent.sp"], options].concat());
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && run.stdout.is_empty() && log.contains(diagnostic),
+            "{options:?}: {log}"
+        );
+    };
+    for (command, flag) in [
+        ("dc", "--parallel-dc"),
+        ("sim", "--step-ladder"),
+        ("sim", "--condense"),
+        ("sim", "--tral-certify"),
+    ] {
+        reject(
+            command,
+            &[flag, "yes"],
+            &format!("{flag} requires on or off"),
+        );
+        reject(
+            command,
+            &[flag, flag, "off"],
+            &format!("repeated option {flag}"),
+        );
+    }
+    for depth in ["0", "5", "2.1", "257"] {
+        reject(
+            "sim",
+            &["--chord-depth", depth],
+            "--chord-depth requires an integer",
+        );
+    }
+    reject("sim", &["--chord-depth"], "missing value for --chord-depth");
+    reject(
+        "sim",
+        &["--tral", "off", "--tral-certify"],
+        "--tral-certify requires --tral on",
+    );
+    reject(
+        "dc",
+        &["--parallel-dc", "off", "--threads", "21"],
+        "--threads requires an integer",
+    );
+}
+
+#[test]
+fn parallel_dc_preserves_ordered_bias_history_and_limits_workers() {
+    let f = Fixture::new();
+    let deck = "switch
+Vgate gate 0 0
+Vrail rail 0 1
+S1 rail out gate 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+R1 out 0 1k
+.option savecurrents
+.dc Vgate list 0 0.5 1 0.5 0";
+    for (step, workers) in [
+        ("", "deck_workers=1 solver_workers=20"),
+        (".temp 25 50", "deck_workers=2 solver_workers=1"),
+    ] {
+        fs::write(f.0.join("bench.sp"), format!("{deck}\n{step}\n.end")).unwrap();
+        for probe in [&["--probe", "v(out)"][..], &[]] {
+            let base = [
+                &[
+                    "dc",
+                    "--netlist",
+                    "bench.sp",
+                    "--format",
+                    "json",
+                    "--phase-counters",
+                ],
+                probe,
+            ]
+            .concat();
+            let serial = f.success(&[&base[..], &["--threads", "1"]].concat());
+            let rows = json::parse(&serial);
+            let rows = rows["rows"].array();
+            assert_eq!(rows.len(), if step.is_empty() { 5 } else { 10 });
+            // The same 0.5 V bias must retain different switch states on each leg.
+            assert_ne!(
+                rows[1].array().last().unwrap().number(),
+                rows[3].array().last().unwrap().number()
+            );
+            for (mode, expected) in [
+                (&["--parallel-dc"][..], workers),
+                (&["--parallel-dc", "on"], workers),
+                (&["--parallel-dc", "off"], "deck_workers=1 solver_workers=1"),
+            ] {
+                let run = f.run(&[&base[..], mode, &["--threads", "20"]].concat());
+                let log = String::from_utf8_lossy(&run.stderr);
+                assert!(run.status.success() && log.contains(expected), "{log}");
+                assert_eq!(run.stdout, serial.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
+    let f = restart_fixture();
+    let plain = f.run(&[SIM, &["--profile"]].concat());
+    let log = String::from_utf8_lossy(&plain.stderr);
+    assert!(plain.status.success(), "{log}");
+    assert!(
+        log.contains(
+            "condense=false step_ladder=false chord_depth=1 tral_enabled=true tral_certify=false"
+        ),
+        "{log}"
+    );
+    let defaults = [
+        "--condense",
+        "off",
+        "--step-ladder",
+        "off",
+        "--chord-depth",
+        "1",
+        "--tral",
+        "on",
+        "--tral-certify",
+        "off",
+    ];
+    assert_eq!(
+        plain.stdout,
+        f.success(&[SIM, &defaults].concat()).as_bytes()
+    );
+
+    let flags = [
+        "--condense",
+        "--step-ladder",
+        "--chord-depth",
+        "4",
+        "--tral",
+        "--tral-certify",
+    ];
+    let args = [
+        "pvt",
+        "sim",
+        "--corner",
+        "tt=bench.sp",
+        "--probe",
+        "i(vbias)",
+    ];
+    let run = f.run(&[&args[..], &flags, &["--profile", "--json-out", "-"]].concat());
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(
+        log.contains(
+            "condense=true step_ladder=true chord_depth=4 tral_enabled=true tral_certify=true"
+        ),
+        "{log}"
+    );
+    assert_eq!(
+        json::parse(&String::from_utf8(run.stdout).unwrap())["t_last"].number(),
+        4e-9
+    );
+}
+
+#[test]
+fn rescue_demo_scores_are_identical_across_working_directories() {
+    // With no spare ticks the accurate policies miss the deadline, so the
+    // search completes without invoking the external replay tools.
+    let args = [
+        "rescue",
+        "--demo",
+        "--inputs",
+        "0.190625,0.621875",
+        "--validation-inputs",
+        "0.5",
+        "--window",
+        "2",
+        "--max-extra-ticks",
+        "0",
+        "--out-rtl",
+        "rescue output.sv",
+    ];
+    let first = Fixture::new();
+    let second = Fixture::new();
+    let rtl = first.0.join("rescue output.sv");
+    fs::write(&rtl, "previous RTL").unwrap();
+    let report = first.success(&args);
+    assert_eq!(report, second.success(&args));
+    assert!(report.contains(r#""netlist":"builtin:rescue_rc.sp""#));
+    assert!(report.contains(
+        r#""policy_scores_error_lsb_and_ticks":[[2,4],[0,5],[2,5],[0,6],[2,4],[0,6],[2,5],[0,6]]"#
+    ));
+    assert!(report.contains(r#""status":"no_policy_on_grid","rtl":null"#));
+    assert_eq!(fs::read_to_string(rtl).unwrap(), "previous RTL");
+    assert!(!second.0.join("rescue output.sv").exists());
+}
+
+#[cfg(unix)]
 fn build_mock_resistor(f: &Fixture) {
     let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
@@ -1061,6 +1296,47 @@ fn build_mock_resistor(f: &Fixture) {
         .success());
 }
 
+#[cfg(unix)]
+#[test]
+fn margin_report_and_witness_are_identical_across_worker_counts() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    fs::write(
+        f.0.join("input deck.sp"),
+        "Divider\nV1 rail 0 1\n.model load resistor\nN1 rail out load\nN2 out 0 load\n.tran 10p 1n\n.end\n",
+    )
+    .unwrap();
+    let run = |workers| {
+        let report = f.success(&[
+            "margin",
+            "--netlist",
+            "input deck.sp",
+            "--osdi",
+            "resistor.osdi",
+            "--axis",
+            "r:model=10",
+            "--vdiff",
+            "out,0",
+            "--threshold",
+            "0.49",
+            "--strobe",
+            "1e-10",
+            "--workers",
+            workers,
+            "--out-witness",
+            "margin witness.sp",
+        ]);
+        let witness = fs::read_to_string(f.0.join("margin witness.sp")).unwrap();
+        (report, witness)
+    };
+    let serial = run("1");
+    assert!(serial.0.starts_with("parameters=2 "));
+    assert_eq!(serial.1.matches("r={1000+margin_scale*(").count(), 2);
+    fs::remove_file(f.0.join("margin witness.sp")).unwrap();
+    assert_eq!(run("2"), serial);
+}
+
+#[cfg(unix)]
 fn phase_counter_fixture() -> Fixture {
     let f = Fixture::new();
     build_mock_resistor(&f);
@@ -1093,6 +1369,7 @@ fn without_startup_timings(report: &str, log: &str) -> String {
     report.replacen(&format!(r#","startup_timings":{record}"#), "", 1)
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_timings_and_phase_counters_have_separate_stderr_records() {
     let f = phase_counter_fixture();
@@ -1149,6 +1426,7 @@ fn profile_reports_startup_timings_per_sweep_point_without_counters() {
     assert_eq!(stripped, plain);
 }
 
+#[cfg(unix)]
 #[test]
 fn phase_counters_match_profile_and_preserve_waveform() {
     let f = phase_counter_fixture();
@@ -1197,6 +1475,7 @@ fn phase_counters_match_profile_and_preserve_waveform() {
     assert!(report.contains(&counters.json()));
 }
 
+#[cfg(unix)]
 #[test]
 fn phase_counters_match_between_single_runs_and_mc_tables() {
     let f = phase_counter_fixture();
@@ -1369,6 +1648,7 @@ fn restart_rejects_invalid_checkpoint_without_emitting_samples() {
     assert!(err.contains("invalid analog disk checkpoint"), "{err}");
 }
 
+#[cfg(unix)]
 #[test]
 fn restart_binds_transient_solver_flags() {
     let f = phase_counter_fixture();
@@ -1450,6 +1730,17 @@ fn tral_certification_rejects_delay_history_before_samples() {
         "{log}"
     );
     assert!(!log.contains("private OSDI"));
+    let explicit = f.run(&[&base[..], &["--tral", "on", "--profile"]].concat());
+    let log = String::from_utf8(explicit.stderr).unwrap();
+    assert!(
+        explicit.status.success() && log.contains("delay history disables TRAL"),
+        "{log}"
+    );
+    assert!(
+        log.contains("tral_enabled=false tral_certify=false"),
+        "{log}"
+    );
+    assert_eq!(explicit.stdout, plain.stdout);
     let run = f.run(&[&base[..], &["--tral-certify", "on"]].concat());
     let err = String::from_utf8(run.stderr).unwrap();
     assert!(!run.status.success() && run.stdout.is_empty(), "{err}");
@@ -1459,6 +1750,7 @@ fn tral_certification_rejects_delay_history_before_samples() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn tral_modes_report_solver_work_and_exact_endpoint() {
     let f = Fixture::new();
@@ -2292,9 +2584,15 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(build.contains("on:\n  push:\n    tags: ['v*']\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!build.contains("contents: write"));
-    for (arch, runner) in [("x86_64", "ubuntu-24.04"), ("aarch64", "ubuntu-24.04-arm")] {
-        assert!(build.contains(&format!("arch: {arch}\n            runner: {runner}\n")));
-        assert!(publish.contains(arch));
+    for (os, arch, runner) in [
+        ("linux", "x86_64", "ubuntu-24.04"),
+        ("linux", "aarch64", "ubuntu-24.04-arm"),
+        ("windows", "x86_64", "windows-latest"),
+    ] {
+        assert!(build.contains(&format!(
+            "os: {os}\n            arch: {arch}\n            runner: {runner}\n"
+        )));
+        assert!(publish.contains(&format!("{os}-{arch}")));
     }
     let mut actions = Vec::new();
     for line in release.lines() {
@@ -2319,14 +2617,18 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         ]
     );
     assert!(build.contains("build --release --locked"));
+    assert!(build.contains("+crt-static"));
     assert!(build.contains("zams-bench --verify"));
+    assert!(build.contains("zams-bench.exe --verify"));
     assert!(build.contains("zams-$tag-linux-$ARCH.tar.gz"));
-    let (_, unpacked) = build.split_once("tar -xzf").unwrap();
+    assert!(build.contains("zams-$tag-windows-$ARCH.zip"));
+    let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
     assert!(checks.contains("--version") && checks.contains("floquet"));
     assert!(publish.contains("needs: build") && publish.contains("contents: write"));
     let (verify, upload) = publish.split_once("gh release create").unwrap();
     assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
+    assert!(verify.contains("windows-x86_64.zip"));
     assert!(upload.contains("--verify-tag") && upload.contains("SHA256SUMS"));
 }
 
@@ -2339,19 +2641,26 @@ fn setup_zams_requires_a_release_and_verifies_before_extraction() {
     let (download, verified) = steps.split_once("sha256sum --check").unwrap();
     for marker in [
         "set -euo pipefail",
-        "Linux-X64) arch=x86_64",
-        "Linux-ARM64) arch=aarch64",
-        "zams-$TAG-linux-$arch.tar.gz",
+        "Linux-X64)",
+        "Linux-ARM64)",
+        "Windows-X64)",
+        "zams-$TAG-linux-x86_64.tar.gz",
+        "zams-$TAG-linux-aarch64.tar.gz",
+        "zams-$TAG-windows-x86_64.zip",
         "https://github.com/ds54e/zams/releases/download/$TAG",
         "$url/SHA256SUMS",
         "$url/$asset",
     ] {
         assert!(download.contains(marker), "{marker}");
     }
-    assert!(!download.contains("tar -") && !download.contains("GITHUB_PATH"));
-    let (_, installed) = verified.split_once("tar -xzf").unwrap();
+    assert!(
+        !download.contains("tar -")
+            && !download.contains("ExtractToFile")
+            && !download.contains("GITHUB_PATH")
+    );
+    let (_, installed) = verified.split_once("ExtractToFile").unwrap();
     let (before_path, _) = installed.split_once("$GITHUB_PATH").unwrap();
-    assert!(before_path.contains("zams --version"));
+    assert!(before_path.contains("--version"));
 }
 
 #[cfg(unix)]
@@ -3099,6 +3408,54 @@ timing sweep param=bias values=[3 4] {
             fs::read_to_string(f.0.join(file)).unwrap().trim(),
             report.trim()
         );
+    }
+}
+
+#[test]
+fn pvt_sim_protects_other_corners_checkpoints_for_both_restart_flags() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("corner.sp"),
+        "Checkpoint\nV1 out 0 1\n.tran 1n 5n\n.end",
+    )
+    .unwrap();
+    f.success(&[
+        "sim",
+        "--netlist",
+        "corner.sp",
+        "--probe",
+        "v(out)",
+        "--save-at",
+        "2n",
+        "--save-state",
+        "aa.chk",
+    ]);
+    let original = fs::read(f.0.join("aa.chk")).unwrap();
+    fs::write(f.0.join("ba.chk"), &original).unwrap();
+    for flag in ["--restart", "--restore"] {
+        let run = f.run(&[
+            "pvt",
+            "sim",
+            "--jobs",
+            "1",
+            "--corner",
+            "a=corner.sp",
+            "--corner",
+            "b=corner.sp",
+            "--probe",
+            "v(out)",
+            flag,
+            "{corner}a.chk",
+            "--save-state",
+            "b{corner}.chk",
+        ]);
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("PVT output would overwrite input"),
+            "{run:?}"
+        );
+        assert_eq!(fs::read(f.0.join("ba.chk")).unwrap(), original);
+        assert!(!f.0.join("bb.chk").exists());
     }
 }
 

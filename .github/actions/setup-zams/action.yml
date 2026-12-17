@@ -1,11 +1,11 @@
 name: Set up Zams
-description: Install a specific Linux Zams release and verify its SHA-256 checksum
+description: Install a specific Linux or Windows Zams release and verify its SHA-256 checksum
 inputs:
   version:
-    description: Exact release tag, e.g. v0.5.1
+    description: Exact release tag, e.g. v0.5.2
     required: true
   sha256:
-    description: Optional trusted SHA-256 digest for the runner's tarball
+    description: Optional trusted SHA-256 digest for the runner's archive
     required: false
 runs:
   using: composite
@@ -18,15 +18,24 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-          echo "Expected a release tag such as v0.5.1" >&2
+          echo "Expected a release tag such as v0.5.2" >&2
           exit 1
         fi
         case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64) arch=x86_64 ;;
-          Linux-ARM64) arch=aarch64 ;;
+          Linux-X64)
+            asset="zams-$TAG-linux-x86_64.tar.gz"
+            bin="zams"
+            ;;
+          Linux-ARM64)
+            asset="zams-$TAG-linux-aarch64.tar.gz"
+            bin="zams"
+            ;;
+          Windows-X64)
+            asset="zams-$TAG-windows-x86_64.zip"
+            bin="zams.exe"
+            ;;
           *) echo "Unsupported runner $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
         esac
-        asset="zams-$TAG-linux-$arch.tar.gz"
         url="https://github.com/ds54e/zams/releases/download/$TAG"
         work=$(mktemp -d "$RUNNER_TEMP/zams.XXXXXXXX")
         cd "$work"
@@ -38,6 +47,15 @@ runs:
         fi
         printf '%s  %s\n' "$digest" "$asset" | sha256sum --check --strict -
         mkdir bin
-        tar -xzf "$asset" -C bin zams
-        test "$(bin/zams --version)" = "zams ${TAG#v}"
-        echo "$work/bin" >> "$GITHUB_PATH"
+        if [[ "$asset" == *.tar.gz ]]; then
+          tar -xzf "$asset" -C bin "$bin"
+        else
+          ZAMS_ZIP=$(cygpath -w "$asset") ZAMS_ENTRY="$bin" ZAMS_DEST=$(cygpath -w "bin/$bin") \
+            powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
+        fi
+        test "$("bin/$bin" --version | tr -d '\r')" = "zams ${TAG#v}"
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          cygpath -w "$work/bin" >> "$GITHUB_PATH"
+        else
+          echo "$work/bin" >> "$GITHUB_PATH"
+        fi

@@ -124,18 +124,14 @@ fn balance(a: &mut [Vec<C>]) {
     }
 }
 
-/// Unitary Hessenberg reduction, then implicit single-shift QR with a
-/// trailing 2x2 Wilkinson shift. Used for denominator zeros and small
-/// bounded-real Hamiltonian pencils. Input is scaled before iteration.
-pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
-    let n = a.len();
+pub(crate) fn eigen_blocks(a: &[Vec<C>]) -> Vec<Vec<usize>> {
     let mut pattern = crate::sparse_lu::CscPattern {
-        n,
+        n: a.len(),
         col_ptr: vec![0],
         row_idx: Vec::new(),
     };
     // A graph and its transpose have identical strongly connected components.
-    for row in &a {
+    for row in a {
         pattern.row_idx.extend(
             row.iter()
                 .enumerate()
@@ -143,12 +139,19 @@ pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
         );
         pattern.col_ptr.push(pattern.row_idx.len());
     }
-    let blocks = pattern.diagonal_blocks();
+    pattern.diagonal_blocks()
+}
+
+/// Unitary Hessenberg reduction, then implicit single-shift QR with a
+/// trailing 2x2 Wilkinson shift. Used for denominator zeros and small
+/// bounded-real Hamiltonian pencils. Input is scaled before iteration.
+pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
+    let blocks = eigen_blocks(&a);
     if blocks.len() == 1 {
         return eigen_block(a);
     }
     // Off-block couplings in block triangular form cannot affect the spectrum.
-    let mut roots = Vec::with_capacity(n);
+    let mut roots = Vec::with_capacity(a.len());
     for block in blocks {
         if let [i] = block[..] {
             roots.push(a[i][i]);
@@ -265,7 +268,7 @@ fn decouple(mut a: Vec<Vec<C>>, split: usize, slow_scale: f64) -> Option<[Vec<Ve
     None
 }
 
-fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
+pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
     let n = a.len();
     balance(&mut a);
     if let Some([fast, slow]) = separated_blocks(&a) {

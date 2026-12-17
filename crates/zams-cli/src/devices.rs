@@ -55,7 +55,7 @@ pub enum Extra {
         on: bool,
     },
     Mos1([String; 4], zams_solve::Mos1, String, String),
-    Resistor([String; 2], f64),
+    Resistor(String, [String; 2], f64),
     Nodeset(String, f64),
     Linear {
         name: String,
@@ -596,7 +596,7 @@ pub fn stamp(
         let loc = location.as_ref();
         match e {
             Extra::FileSource { .. } => (),
-            Extra::Resistor(pins, resistance) => {
+            Extra::Resistor(_, pins, resistance) => {
                 let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
                 b.resistor(p, n, *resistance);
             }

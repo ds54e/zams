@@ -364,7 +364,7 @@ fn parallel_rc_branch_currents_follow_analytic_source_derivatives() {
 #[test]
 fn dcmatch_correlated_and_sg13g2() {
     let oracle = zams_cli::env_compat::osdi_dir(None).unwrap();
-    let out = Command::new("python3")
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/analysis/dcmatch.py"
@@ -384,7 +384,7 @@ fn dcmatch_correlated_and_sg13g2() {
 
 #[test]
 fn acmatch_rc_cancellation_and_mc() {
-    let out = Command::new("python3")
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -399,7 +399,7 @@ fn acmatch_rc_cancellation_and_mc() {
 
 #[test]
 fn tranmatch_stbmatch_and_acmatch_ratios_sg13g2() {
-    let out = Command::new("python3")
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -414,7 +414,7 @@ fn tranmatch_stbmatch_and_acmatch_ratios_sg13g2() {
 
 #[test]
 fn hbmatch_correlated_and_sg13g2_mc_ngspice() {
-    let out = Command::new("python3")
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -429,7 +429,7 @@ fn hbmatch_correlated_and_sg13g2_mc_ngspice() {
 
 #[test]
 fn screening_exports_are_bit_exact_at_one_and_twenty_threads() {
-    let out = Command::new("python3")
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-I", "-B"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

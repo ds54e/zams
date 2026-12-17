@@ -264,7 +264,7 @@ fn cold_replays(
     }
     let mut control = String::from(".control\n");
     for lib in &deck.libraries {
-        writeln!(control, "pre_osdi {}", lib.display())?;
+        writeln!(control, "pre_osdi {}", crate::ngspice_path(lib))?;
     }
     let stop = sweep.strobe;
     let (dt, _) = deck.tran.ok_or("missing .tran")?;

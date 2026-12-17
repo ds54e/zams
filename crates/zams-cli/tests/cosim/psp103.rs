@@ -36,12 +36,11 @@ impl<'a> Fixture<'a> {
         let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
         let fixtures = tests.join("cosim/psp103");
         let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
-        for file in [
-            "osdi/psp103.osdi",
-            "decks/ihp_sg13g2_lv_flat.mod",
-            "local/bin/ngspice",
+        for path in [
+            bundle.join("osdi/psp103.osdi"),
+            bundle.join("decks/ihp_sg13g2_lv_flat.mod"),
+            zams_cli::env_compat::bundled_ngspice(&bundle),
         ] {
-            let path = bundle.join(file);
             assert!(
                 path.is_file(),
                 "missing PSP103 {name} fixture {}",
@@ -179,7 +178,7 @@ fn proof(name: &str, stop: usize) {
         compare_grids(&b, &format!("{prefix}.xwf2"), stop);
         assert!(b.bytes(&format!("{prefix}.xwf2")) == b.bytes("adaptive-1.xwf2"));
     }
-    let result = Command::new("python3")
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)
         .arg("-I")
         .arg(fixture.fixtures.join("replay.py"))
@@ -282,7 +281,7 @@ fn psp103_level_shifter_and_ldo_droop() {
         assert!(b.bytes(&format!("cosim.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&["wave", "slice", "cosim.xwf2", "--out", "samples.csv"]));
-    let result = Command::new("python3")
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(fixture.fixtures.join("domains_replay.py"))
         .arg(fixture.bundle)
@@ -305,7 +304,7 @@ fn psp103_rnm_pll_ngspice47() {
         assert!(b.bytes(&format!("1.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
     success(b.run(&["wave", "slice", "1.xwf2", "--out", "samples.csv"]));
-    let result = Command::new("python3")
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(fixture.fixtures.join("pll_rnm_replay.py"))
         .arg(fixture.bundle)
@@ -321,7 +320,7 @@ fn psp103_sar_signed_offset_calibration_mc_yield() {
     let b = Bench::new();
     let fixture = Fixture::new(&b, "sar_yield");
     let xezim = super::xezim::binary().expect("set XEZIM_BIN for SAR yield signoff");
-    let result = Command::new("python3")
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)
         .args(["-B", "-E", "-s"])
         .arg(fixture.fixtures.join("sar_yield.py"))
@@ -342,7 +341,7 @@ fn psp103_adc_spectrum_sar() {
     print!(
         "{}",
         success(
-            Command::new("python3")
+            Command::new(if cfg!(windows) { "python" } else { "python3" })
                 .current_dir(&b.0)
                 .args(["-B", "-E", "-s"])
                 .arg(fixture.fixtures.join("sar_spectrum.py"))
@@ -366,7 +365,7 @@ fn psp103_ctdsm_signoff() {
         .canonicalize()
         .unwrap();
     let xezim = super::xezim::binary().expect("set XEZIM_BIN for CTDSM signoff");
-    let output = Command::new("python3")
+    let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)
         .args(["-B", "-E", "-s"])
         .arg(root.join("tests/cosim/psp103/ctdsm.py"))

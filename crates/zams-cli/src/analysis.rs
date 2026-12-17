@@ -45,6 +45,10 @@ const COMMON_HELP: &str =
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
+  --threads N           Worker budget, 1 through 20 (default 20).
+  --parallel-dc [on|off] Use workers for independent deck points or within one solve
+                       (default on). Off limits the entire analysis to one worker.
+                       Source biases stay in order to preserve continuation and hysteresis.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
   --probe EXPR          Select v(node) or i(branch).
   --instance NAME       Select one flattened device for the operating-point table.
@@ -117,6 +121,7 @@ Cosim requires --sv FILE --top MODULE --connect MAP. Select v(node[,ref]), d(por
 and the committed trajectory and event log hashes.
 Use --sv-backend, --sv-bin, --mode, --tick, --max-step and --errpreset as in cosim.
 Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
+Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
   --source NAME         Independent voltage or current source to vary
   --probe EXPR          v(node) or i(branch), comma-separated in explicit dc, tran or ac
@@ -201,6 +206,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "dc" => (
             DC_HELP,
             &[
+                "--parallel-dc",
                 "--probe",
                 "--instance",
                 "--op-info",
@@ -338,6 +344,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--sv",
                 "--top",
                 "--connect",
+                "--config",
                 "--mode",
                 "--sync",
                 "--tick",
@@ -395,7 +402,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             println!("  --threads N           Workers, 1 through 20. Parallelize sweep points first, then draw sites.");
         } else if command == "pz" {
             println!("  --threads N           Workers for deck points or independent solves, 1 through 20 (default 20).");
-        } else if sweep_analysis {
+        } else if sweep_analysis && command != "dc" {
             println!("  --threads N           Sweep workers, 1 through 20 (default 20). Parallelize deck points first, then frequencies for a single point.");
         }
         if typed_analysis {
@@ -450,6 +457,13 @@ fn json_format(flags: &Flags) -> Result<bool> {
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
+    let dc_workers = if command == "dc" {
+        let parallel = crate::on_off(&flags, "--parallel-dc")?.unwrap_or(true);
+        let budget = threads(&flags)?;
+        Some(if parallel { budget } else { 1 })
+    } else {
+        None
+    };
     if command == "mc" {
         if let Some(seed) = flags.get("--seed").cloned() {
             flags.entry("--param-seed".into()).or_insert(seed);
@@ -517,7 +531,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     // Preserve the default serial shooting sweep. HB can use the thread
     // budget for independent deck points or for harmonic factorizations.
     let serial_rf = shooting && !flags.contains_key("--threads");
-    let budget = if (sweep_analysis && !serial_rf) || command == "mc" {
+    let budget = if let Some(workers) = dc_workers {
+        workers
+    } else if (sweep_analysis && !serial_rf) || command == "mc" {
         threads(&flags)?
     } else {
         1
@@ -611,6 +627,11 @@ fn run_point(
             flags.contains_key("--op-info"),
             sweep,
             table,
+            if command == "dc" {
+                frequency_workers
+            } else {
+                1
+            },
         );
     }
     let probe = Probe::parse(required(flags, "--probe")?)?;
@@ -711,7 +732,7 @@ fn scalar(flags: &Flags, key: &str) -> Result<f64> {
     number(key, required(flags, key)?)
 }
 
-fn count(flags: &Flags, key: &str) -> Result<u64> {
+pub(super) fn count(flags: &Flags, key: &str) -> Result<u64> {
     crate::integer::<u64>(required(flags, key)?)
         .ok()
         .filter(|&n| n > 0 && n <= 1 << 53)
@@ -1181,6 +1202,12 @@ fn nested_dc(
     Ok(())
 }
 
+fn dc_circuit(deck: &LoadedDeck, workers: usize) -> Result<Circuit> {
+    let c = deck.circuit()?;
+    c.set_osdi_workers(workers);
+    Ok(c)
+}
+
 fn dc(
     mut deck: LoadedDeck,
     probe: &Probe,
@@ -1188,13 +1215,8 @@ fn dc(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
-    let circuit = |deck: &LoadedDeck| -> Result<Circuit> {
-        let c = deck.circuit()?;
-        c.set_osdi_workers(workers);
-        Ok(c)
-    };
     let Some(sweep) = dc_sweep(&deck, flags)? else {
-        let mut c = circuit(&deck)?;
+        let mut c = dc_circuit(&deck, workers)?;
         let resistances = deck.resistances(&c)?;
         let x = counted_dc(&mut c, &mut table.counters, |c| {
             resistances.operating_point(c, 0., None, None)
@@ -1204,7 +1226,7 @@ fn dc(
         return table.numeric([probe.to_string()], &[[voltage(&x, node)]]);
     };
     sweep.set_start(&mut deck)?;
-    let mut c = circuit(&deck)?;
+    let mut c = dc_circuit(&deck, workers)?;
     let node = deck.resolve(probe, &c)?;
     let (source, label, values) = match sweep {
         SourceSweep::Single {

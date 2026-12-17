@@ -2,7 +2,7 @@
 use std::process::Command;
 
 fn check(family: &str) {
-    let output = Command::new("python3")
+    let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/schema_v1"))
         .args([
             "-I",

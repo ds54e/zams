@@ -300,26 +300,101 @@ struct SourceNames {
     spice: BTreeSet<String>,
 }
 
+// Replacing just the source bias requires an identity binding and no other
+// reads of dc. A source's type=dc is a literal, not a parameter reference.
+fn forwards_dc(cell: &[Line], primary: usize, args: &[&str]) -> Result<bool> {
+    let reads_dc = |text: &str| {
+        text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|name| name.eq_ignore_ascii_case("dc"))
+    };
+    let mut params = Params::read(args)?.0;
+    params.remove("type");
+    if !params
+        .remove("dc")
+        .is_some_and(|s| s.eq_ignore_ascii_case("dc"))
+        || params.values().any(|value| reads_dc(value))
+    {
+        return Ok(false);
+    }
+
+    // Include defaults, aliases and nested bodies that can capture dc.
+    // Leave ambiguous statements to per-row elaboration.
+    let mut scope = super::sweep::ScopeDepth::default();
+    for (index, line) in cell.iter().enumerate() {
+        scope.top_level(line);
+        if scope.is_top() {
+            break;
+        }
+        if index == primary {
+            continue;
+        }
+        let Ok(words) = tokens(&line.text) else {
+            return Ok(false);
+        };
+        if words
+            .iter()
+            .enumerate()
+            .any(|(i, word)| words.get(i + 1) != Some(&"=") && reads_dc(word))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl SweepSources {
     pub(super) fn collect(lines: &[Line]) -> Result<Self> {
         let declarations = Declarations::collect(lines, true)?;
         let mut names = vec![SourceNames::default(); declarations.scopes.len()];
         let primitives_only = BTreeSet::new();
+        let mut inline = BTreeMap::new();
+        let mut forwarding = BTreeSet::new();
         for (i, line) in lines.iter().enumerate() {
             let (name, tail) = split(&line.text);
-            let scope = &mut names[declarations.scope_at[i]];
+            let id = declarations.scope_at[i];
+            let scope = &mut names[id];
             if line.spice {
                 if name.starts_with(['v', 'V', 'i', 'I']) {
                     scope.spice.insert(name.to_ascii_lowercase());
                 }
+            } else if let Some(master) = &line.inline {
+                if let Some(Master::Cell(child)) = declarations.master(id, master) {
+                    inline.insert(child, (master.as_str(), i));
+                }
             } else if tail.contains("vsource") || tail.contains("isource") {
                 let words =
                     tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
-                if device_header(&words, &primitives_only).is_some_and(|header| {
+                if let Some(header) = device_header(&words, &primitives_only).filter(|header| {
                     matches!(header.master, "vsource" | "isource")
                         && !declarations.declared(i, header.master)
                 }) {
                     scope.spectre.insert(name.to_owned());
+                    if let Some(&(master, start)) = inline.get(&id) {
+                        if master == name && forwards_dc(&lines[start..], i - start, header.args)? {
+                            forwarding.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        // Calls may precede their inline declaration.
+        if !forwarding.is_empty() {
+            for (i, line) in lines.iter().enumerate() {
+                if line.spice || line.text.ends_with('{') || line.text.starts_with('}') {
+                    continue;
+                }
+                let words =
+                    tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
+                let Some((name, tail)) = words.split_first() else {
+                    continue;
+                };
+                let Some((_, master, _)) = instance_parts(tail) else {
+                    continue;
+                };
+                let id = declarations.scope_at[i];
+                if matches!(declarations.master(id, master), Some(Master::Cell(child)) if forwarding.contains(&child))
+                {
+                    names[id].spectre.insert((*name).to_owned());
                 }
             }
         }
@@ -1144,7 +1219,7 @@ impl Declarations {
     ) -> Result<String> {
         let tag = self.grid_name("nport");
         self.grid_card = Some(format!(".model {tag} __cli_nport"));
-        self.device = Some(super::Device::Nport(crate::touchstone::filename(
+        self.device = Some(super::Device::Nport(crate::cards::nport_path(
             file, origin,
         )?));
         // Native model elaboration combines a local m with the enclosing

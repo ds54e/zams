@@ -79,10 +79,9 @@ fn vacask_inverter_dc_and_tran() -> std::io::Result<()> {
         let raw = fs::read_to_string(dir.join(file))?;
         let (header, data) = raw.split_once("Values:").unwrap();
         let vars = header
-            .split_once("Variables:\n")
-            .unwrap()
-            .1
             .lines()
+            .skip_while(|line| *line != "Variables:")
+            .skip(1)
             .collect::<Vec<_>>();
         let out = vars
             .iter()

@@ -2,6 +2,8 @@
 //! irregular via loops, ground and lateral capacitance, protected MOS pins.
 #[path = "support/mock_mos.rs"]
 mod mock_mos;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 use zams_solve::{linear::Backend, ticer::*, *};
 
 const N: u32 = 120_000;

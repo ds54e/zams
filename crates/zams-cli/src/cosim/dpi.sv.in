@@ -1,0 +1,26 @@
+`timescale 1fs/1fs
+package zams_dpi;
+    localparam time QUANTUM_FS = 64'd@QUANTUM@;
+    localparam time STOP_TICK = 64'd@STOP@;
+
+    // Pass $time from a 1fs timeunit. On a fractional drive wakeup,
+    // wait the nonzero alignment delay before converting to a tick.
+    // The deadline delay uses the last DRIVE/RENEW grant of either sign.
+    import "DPI-C" function longint unsigned zams_align_delay_fs(input longint unsigned now_fs);
+    import "DPI-C" function longint unsigned zams_tick(input longint unsigned now_fs);
+    import "DPI-C" function longint unsigned zams_deadline_delay_fs(input longint unsigned now_fs);
+
+    // Call OPEN at tick zero and each public arrival. Apply the returned
+    // senses, settle the design, then DRIVE at that same absolute tick.
+    // Strings carry MSB-first 01xz (0 for no pins), followed on DRIVE by
+    // optional split before/after vectors, then 16-hex-digit binary64 words
+    // in map order, then optional ADC strobe and code. Use single spaces.
+    import "DPI-C" function string zams_open(input longint unsigned tick);
+    import "DPI-C" function longint zams_drive(input longint unsigned tick,
+                                               input string payload);
+    // A negative ACK grants a private deadline at -ack. If quiet until
+    // then, RENEW there. A drive change can preempt with a public OPEN.
+    import "DPI-C" function longint zams_renew(input longint unsigned tick);
+    // Terminal frame on failure to settle. Stop the top after this call.
+    import "DPI-C" function void zams_unsettled(input longint unsigned tick);
+endpackage

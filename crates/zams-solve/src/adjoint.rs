@@ -18,12 +18,16 @@ pub use zams_osdi::ParamScope;
 mod cell;
 mod crossing;
 mod heatmap;
+mod screening;
 pub use cell::Monodromy;
 pub use cell::{
     CellError, CellPath, CellTape, DefectEvaluator, ErrorLedger, Event, GuardId, LedgerWindow,
     Uncertified,
 };
 pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
+pub use screening::{
+    RareEventBoundary, RareEventGradient, RareEventScreen, YieldEstimate, YieldLimit,
+};
 
 struct Bias {
     t: f64,
@@ -34,6 +38,9 @@ struct Bias {
 
 impl Bias {
     fn sample(c: &Circuit, t: f64, x: Arc<[f64]>) -> Result<Self> {
+        if !t.is_finite() || x.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite adjoint bias"));
+        }
         let (f, q) = c.transient_jacobians(t, &x)?;
         Ok(Self { t, x, f, q })
     }
@@ -530,12 +537,15 @@ impl AdjointTape {
         &self,
         mut rhs: Vec<Vec<f64>>,
         mut visit: impl FnMut(usize, &Stage, &[f64]),
-    ) -> Vec<f64> {
+    ) -> Result<Vec<f64>> {
         let mut work = vec![0.; self.injectable.len()];
         for (k, stage) in self.stages.iter().enumerate().rev() {
             let (parents, tail) = rhs.split_at_mut(k + 1);
             let lambda = &mut tail[0];
             stage.lu.solve_transpose(lambda, &mut work);
+            if lambda.iter().any(|v| !v.is_finite()) {
+                return Err(error(format!("non-finite adjoint at stage {}", k + 1)));
+            }
             visit(k + 1, stage, lambda);
             for hist in &stage.history {
                 let parent = &self.biases[hist.parent];
@@ -551,7 +561,7 @@ impl AdjointTape {
                 }
             }
         }
-        rhs.swap_remove(0)
+        Ok(rhs.swap_remove(0))
     }
 
     /// Derivatives of a linear terminal objective on the accepted mesh, in
@@ -593,7 +603,7 @@ impl AdjointTape {
 
     /// Physical derivatives of J = sum_k w_kᵀ x_k in request order. Supply one
     /// row of state weights per entry of [Self::samples], including the initial
-    /// state. Primitive axes use flattened names R, C, L, V.dc, I.dc or D.is,
+    /// state. Primitive axes include R, C, L, K, controlled gains, V.dc, I.dc, D.is,
     /// D.vt, D.rs and active depletion parameters D.cjo, D.vj, D.m.
     pub fn stage_gradient(
         &self,
@@ -611,6 +621,13 @@ impl AdjointTape {
         self.derivatives(objective.to_vec(), params, workers)
     }
 
+    fn stage_output(&self, objective: &[Vec<f64>]) -> f64 {
+        self.samples()
+            .zip(objective)
+            .flat_map(|((_, x), w)| x.iter().zip(w).map(|(x, w)| x * w))
+            .sum()
+    }
+
     /// Project stage-objective derivatives onto sparse draw columns (parameter
     /// index, signed loading in card units), optionally with correlated draws.
     pub fn mismatch_projected(
@@ -623,12 +640,7 @@ impl AdjointTape {
     ) -> Result<TransientMismatch> {
         TransientMismatch::project(params.len(), draws, correlation, || {
             let parameters = self.stage_gradient(objective, params, workers)?;
-            let output = self
-                .samples()
-                .zip(objective)
-                .flat_map(|((_, x), w)| x.iter().zip(w).map(|(x, w)| x * w))
-                .sum();
-            Ok((output, parameters))
+            Ok((self.stage_output(objective), parameters))
         })
     }
 
@@ -722,7 +734,7 @@ impl AdjointTape {
                     weights[h.parent][i].1 += h.charge * l;
                 }
             }
-        });
+        })?;
         let inductive = |p: &TransientParameter| matches!(p, TransientParameter::Primitive(name) if self.circuit.inductive_parameter(name));
         let startup = self
             .initial_dc
@@ -787,7 +799,7 @@ impl AdjointTape {
                     }
                 }
             }
-        });
+        })?;
         let samples = self
             .biases
             .iter()
@@ -797,17 +809,23 @@ impl AdjointTape {
                 let left = self.biases[i.saturating_sub(1)].t;
                 let right = self.biases[(i + 1).min(self.biases.len() - 1)].t;
                 let area = (right - left) * 0.5;
+                if !area.is_finite() || area <= 0. {
+                    return Err(error("invalid adjoint sample area"));
+                }
                 for value in &mut values {
                     *value /= area;
+                    if !value.is_finite() {
+                        return Err(error("non-finite adjoint sensitivity"));
+                    }
                 }
-                AdjointSample {
+                Ok(AdjointSample {
                     time: b.t,
                     state: b.x.clone(),
                     lambda: values,
                     area,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(AdjointHeatmap {
             samples,
             steps: self.steps.clone(),
@@ -824,6 +842,15 @@ pub struct AdjointSample {
     pub state: Arc<[f64]>,
     pub lambda: Vec<f64>,
     area: f64,
+}
+
+impl AdjointSample {
+    fn sensitivity(&self, node: Node) -> Result<f64> {
+        self.lambda
+            .get(node.0)
+            .copied()
+            .ok_or_else(|| error("missing adjoint sensitivity"))
+    }
 }
 
 /// Time-ordered KCL sensitivities, including the initial sample and all stages.
@@ -844,10 +871,10 @@ pub struct Candidate {
 
 impl AdjointHeatmap {
     fn pulse_centers(&self, width: f64) -> impl Iterator<Item = (&AdjointSample, f64)> {
-        let first = self.samples[0].time + width * 0.5;
-        let last = self.samples.last().unwrap().time - width * 0.5;
+        let first = self.samples.first().map_or(0., |s| s.time) + width * 0.5;
+        let last = self.samples.last().map_or(0., |s| s.time) - width * 0.5;
         self.samples.iter().filter_map(move |sample| {
-            if first > last {
+            if first > last || !first.is_finite() || !last.is_finite() {
                 return None;
             }
             // Repeated step additions drift from the exact strobe. Use the
@@ -882,7 +909,7 @@ impl AdjointHeatmap {
             let mut peak = 0.0_f64;
             let mut t_inj = 0.;
             for (sample, center) in self.pulse_centers(width) {
-                let value = sample.lambda[node.0];
+                let value = sample.sensitivity(node)?;
                 if !value.is_finite() {
                     return Err(error("non-finite adjoint sensitivity"));
                 }
@@ -914,11 +941,17 @@ impl AdjointHeatmap {
         }
         let half = width * 0.5;
         let begin = self.samples.partition_point(|s| s.time <= center - half);
-        Ok(self.samples[begin..]
+        let sum = self.samples[begin..]
             .iter()
             .take_while(|s| s.time < center + half)
-            .map(|s| (1. - (s.time - center).abs() / half) * s.area / half * s.lambda[node.0])
-            .sum())
+            .map(|s| {
+                Ok((1. - (s.time - center).abs() / half) * s.area / half * s.sensitivity(node)?)
+            })
+            .sum::<Result<f64>>()?;
+        if !sum.is_finite() {
+            return Err(error("non-finite adjoint pulse sensitivity"));
+        }
+        Ok(sum)
     }
 }
 
@@ -1075,6 +1108,35 @@ mod tests {
     }
 
     #[test]
+    fn backward_rejects_overflow_without_poisoning_the_tape() -> Result<()> {
+        let run = |osdi_workers| -> Result<_> {
+            let circuit = parse_netlist("* single resistor\nR1 out 0 2")?;
+            let config = Config {
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 1.,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit, config, vec![], true)?;
+            let tape = AdjointTape::record(&mut sim, 1.)?;
+            for weight in [f64::MAX, f64::MAX / 2.] {
+                assert!(tape.backward(&[weight]).is_err());
+            }
+            let heat = tape.backward(&[1.])?;
+            assert_eq!(heat.samples[1].lambda[0], 4.);
+            Ok(heat
+                .samples
+                .iter()
+                .map(|s| s.lambda[0].to_bits())
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn adjoint_tape_four_way_zero_ulp() -> Result<()> {
         four_way(|case, osdi_workers| {
             let circuit = parse_netlist(
@@ -1127,6 +1189,81 @@ C2 out 0 2p
             }
             Ok(bits)
         })
+    }
+
+    #[test]
+    fn transient_mismatch_gain_and_mutual_axes() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let [input, out, p, s] = ["in", "out", "p", "s"].map(|n| b.node(n));
+        b.voltage(input, GROUND, Source::Dc(0.5));
+        b.vccs(GROUND, out, input, GROUND, 0.002);
+        b.record_sens_gain("G1", (GROUND, out), (input, GROUND), 0.002, false)?;
+        b.resistor(out, GROUND, 1000.);
+        // At k=0 no nominal flux stamp is needed. The open secondary
+        // still has dV/dk = sqrt(L1 L2) dIprimary/dt = 2 V.
+        b.named_current(
+            "ip",
+            GROUND,
+            p,
+            Source::Pwl(vec![(0., 0.), (1e-6, 1.)]),
+            crate::Complex64::new(1., 0.),
+        )?;
+        let a = b.inductor(p, GROUND, 1e-6);
+        b.record_sens_primitive("l1", 'l', None);
+        let d = b.inductor(s, GROUND, 4e-6);
+        b.record_sens_primitive("l2", 'l', None);
+        b.record_sens_mutual("K1", (a, d), (1e-6, 4e-6), 0.);
+        let c = b.build()?;
+        let params = ["g1", "k1"].map(|name| TransientParameter::Primitive(name.into()));
+        let draws = [[(0, 1e-4)], [(1, 0.05)]];
+        let run = |osdi_workers| -> Result<_> {
+            c.set_osdi_workers(osdi_workers);
+            // At omega = 1 Mrad/s a unit AC current gives dV/dk = 2j.
+            let ac = c.ac_mismatch(
+                &[1e6 / std::f64::consts::TAU],
+                (s, GROUND),
+                &[crate::AcMismatchParameter::Primitive("k1".into())],
+                &[[(0, 0.05)]],
+                None,
+                &crate::linear::Backend::Auto,
+            )?;
+            assert!((ac.points[0].rms - 0.1).abs() < 1e-12);
+            let dc = c.dc_mismatch_projected(
+                (out, GROUND),
+                &params[..1],
+                &draws[..1],
+                None,
+                &crate::linear::Backend::Auto,
+            )?;
+            assert!((dc.variance.sqrt() - 0.05).abs() < 1e-12);
+            let config = Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: 1e-8,
+                max_step: 1e-8,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+            let tape = AdjointTape::record(&mut sim, 2e-8)?;
+            let mut objective: Vec<_> = tape.samples().map(|(_, x)| vec![0.; x.len()]).collect();
+            let last = objective.last_mut().unwrap();
+            last[out.0] = 1.;
+            last[s.0] = 1.;
+            let result =
+                tape.mismatch_projected(&objective, &params, &draws, None, osdi_workers)?;
+            let g = result.parameters[0].derivative;
+            let k = result.parameters[1].derivative;
+            assert!(
+                (g - 500.).abs() < 1e-10 && (k - 2.).abs() < 1e-10,
+                "{g} {k}"
+            );
+            assert!((result.variance - 0.0125).abs() < 1e-12);
+            Ok([ac.points[0].rms, dc.variance, g, k, result.variance].map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
     }
 
     #[test]

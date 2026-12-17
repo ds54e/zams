@@ -8,7 +8,7 @@ const T: f64 = 1. / (1u64 << 36) as f64;
 
 fn circuit(bundle: &Path, tiles: usize, regenerative: bool) -> String {
     let models = bundle.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod");
-    let mut deck = format!("Four-phase PSP103 ring\n.include \"{}\"\n.option temp=27 reltol=1e-7 abstol=1e-15 vntol=1e-9\nVdd rail 0 0.3\n", models.display());
+    let mut deck = format!("Four-phase PSP103 ring\n.include \"{}\"\n.option temp=27 reltol=1e-7 abstol=1e-15 vntol=1e-9\nVdd rail 0 0.3\n", crate::ngspice_path(&models));
     for phase in 0..4 {
         writeln!(
             deck,
@@ -88,7 +88,7 @@ pub(super) fn verify(dir: Option<&Path>) -> Result<()> {
         writeln!(
             deck,
             ".control\npre_osdi \"{}\"\ntran {:.17e} {T:.17e}\n.endc\n.end",
-            bundle.join("osdi/psp103.osdi").display(),
+            crate::ngspice_path(&bundle.join("osdi/psp103.osdi")),
             T / 32.
         )?;
         fs::write(&path, deck)?;

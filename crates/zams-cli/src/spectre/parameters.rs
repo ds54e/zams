@@ -269,6 +269,112 @@ a (out) unit";
     }
 
     #[test]
+    fn instance_overrides_rebind_local_expressions_without_leaking() -> Result<()> {
+        let mut cards = Cards::default();
+        Template::read(
+            "simulator lang=spectre
+parameters gain=7 bias=2
+subckt stage (out) gain=3
+parameters level=gain+bias
+drive (out 0) vsource dc=level
+ends stage
+first (a) stage gain=gain+1
+second (b) stage
+third (c) stage gain=5
+top (d 0) vsource dc=gain",
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut cards,
+        )?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        let deck = template.elaborate(0, &mut Default::default())?.0;
+        let values = deck
+            .elements()
+            .iter()
+            .map(|e| crate::deck::dc_source_value(&e.args))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [Some(10.), Some(5.), Some(7.), Some(7.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_parameters_keep_nested_calls_and_guards_per_instance() -> Result<()> {
+        let mut cards = Cards::default();
+        Template::read(
+            "simulator lang=spectre
+parameters (base = 4 ceiling = 10)
+subckt stage (out) select=0
+if (select) { parameters (level = max(base, min(12, ceiling)) offset = 2) }
+else { parameters (level = base + 2 * 3 - 1 offset = 2) }
+drive (out 0) vsource dc=level+offset
+ends stage
+first (a) stage select=1
+second (b) stage",
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut cards,
+        )?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        let deck = template.elaborate(0, &mut Default::default())?.0;
+        let values = deck
+            .elements()
+            .iter()
+            .map(|e| crate::deck::dc_source_value(&e.args))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [Some(12.), Some(11.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_parameter_overrides_preserve_scale_case_and_units() -> Result<()> {
+        let mut cards = Cards::default();
+        Template::read(
+            "simulator lang=spectre
+parameters (large=1mV small=2mV)
+parameters large=3MV
+drive (out 0) vsource dc=large*small",
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut cards,
+        )?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        let deck = template.elaborate(0, &mut Default::default())?.0;
+        assert_eq!(deck.parameters["large"], 3e6);
+        assert_eq!(deck.parameters["small"], 2e-3);
+        assert_eq!(
+            crate::deck::dc_source_value(&deck.elements()[0].args),
+            Some(6000.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scale_factors_combine_with_exponents_before_rounding() -> Result<()> {
+        use crate::spectre::number;
+        for (literal, expected) in [
+            ("1m", 1e-3),
+            ("2mm", 2e-3),
+            ("3um", 3e-6),
+            ("4MHz", 4e6),
+            ("5mHz", 5e-3),
+            ("6E-3kOhm", 6.),
+            ("1e310mV", 1e307),
+            ("1e-325TV", 1e-313),
+        ] {
+            assert_eq!(number(literal)?, expected, "{literal}");
+        }
+        for suffix in ["meg", "MHzV", "mv", "kkOhm"] {
+            let err = number(&format!("1{suffix}")).unwrap_err().to_string();
+            assert_eq!(err, format!("unsupported Spectre scale factor {suffix}"));
+        }
+        assert_eq!(
+            number("1e303MV").unwrap_err().to_string(),
+            "non-finite Spectre number"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn malformed_declarations_are_located_before_lowering() {
         for body in [
             "parameters",

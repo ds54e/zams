@@ -14,8 +14,8 @@
 
 // This resistor has no storage, even though the common mock descriptor
 // supplies reactive residual slots for all models.
-uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
-uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
+MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
+MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
 
 static char *node_names[] = {"p", "n"};
 static OsdiParamOpvar params[] = {

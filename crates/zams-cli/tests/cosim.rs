@@ -112,23 +112,27 @@ fn edges(log: &[u8], port: &str) -> Vec<(f64, u8)> {
         .collect()
 }
 
-#[cfg(unix)]
 #[test]
 fn xezim_lookup_prefers_configuration_then_path_then_workspace_release() {
-    use std::{os::unix::fs::PermissionsExt, path::Path};
+    use std::path::Path;
+    use zams_cli::env_compat::executable_path;
 
     let b = Bench::new();
     let manifest = b.0.join("crates/zams-cli");
-    let release = b.0.join("xezim/target/release/xezim");
+    let release = executable_path(b.0.join("xezim/target/release/xezim"));
     fs::create_dir_all(&manifest).unwrap();
     fs::create_dir_all(release.parent().unwrap()).unwrap();
     fs::write(&release, []).unwrap();
     let bin = b.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let resolve = |configured| xezim::locate(configured, bin.as_os_str(), &manifest);
-    fs::set_permissions(&release, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(resolve(None), None);
-    fs::set_permissions(&release, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve(None), None);
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     assert_eq!(resolve(None), Some(release.clone()));
     let worktree = b.0.join("worktrees/wt-test/crates/zams-cli");
     assert_eq!(
@@ -139,9 +143,10 @@ fn xezim_lookup_prefers_configuration_then_path_then_workspace_release() {
         xezim::locate(None, bin.as_os_str(), &worktree.join("deeper")),
         None
     );
-    let on_path = bin.join("xezim");
+    let on_path = executable_path(bin.join("xezim"));
     fs::copy(&release, &on_path).unwrap();
-    assert_eq!(resolve(None), Some(on_path));
+    assert_eq!(resolve(None), Some(on_path.clone()));
+    assert_eq!(resolve(Some(Path::new("xezim"))), Some(on_path));
     assert_eq!(resolve(Some(&release)), Some(release.clone()));
     assert_eq!(resolve(Some(Path::new("missing"))), None);
 }
@@ -397,6 +402,64 @@ fn closed_reply_pipe_reports_the_unfinished_exchange() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn vpi_v1_loopback_fst_matches_repeated_wave_exports() {
+    let b = Bench::new();
+    inverter(&b);
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input cmp,rail,zero, output drv);
+    assign drv = cmp;
+endmodule",
+    );
+    for id in ["first", "second"] {
+        let live = format!("{id}.fst");
+        b.recording(
+            "inverter.cir",
+            "sar",
+            id,
+            &[
+                "--sv-backend",
+                "icarus",
+                "--sync",
+                "vpi",
+                "--mode",
+                "sampled",
+                "--wave-grid",
+                "uniform",
+                "--fst-out",
+                &live,
+            ],
+        );
+        let wave = format!("{id}.xwf2");
+        let events = format!("{id}.events");
+        let mut recording = b.wave(&wave);
+        assert_eq!(column(&mut recording, "d(cmp)"), [0., 0., 1., 1.]);
+        assert_eq!(column(&mut recording, "d(drv)"), [0., 0., 1., 1.]);
+        let pad = column(&mut recording, "v(pad)");
+        assert!(pad[0] < 0.1 && pad[3] > 0.9);
+        assert!(!b.bytes(&events).is_empty());
+        let offline = format!("{id}-export.fst");
+        success(b.run(&[
+            "wave", "export", &wave, "--format", "fst", "--events", &events, "--out", &offline,
+        ]));
+        let bytes = b.bytes(&live);
+        // The FST header stores the first and last ticks in femtoseconds.
+        assert_eq!(&bytes[9..17], &0u64.to_be_bytes());
+        assert_eq!(&bytes[17..25], &3000u64.to_be_bytes());
+        assert_eq!(bytes[73] as i8, -15);
+        assert_eq!(bytes, b.bytes(&offline));
+    }
+    for ext in ["xwf2", "events", "fst"] {
+        assert_eq!(
+            b.bytes(&format!("first.{ext}")),
+            b.bytes(&format!("second.{ext}"))
+        );
+    }
+}
+
 #[test]
 fn combinational_drive_uses_this_ticks_senses_including_at_startup() {
     let b = Bench::new();
@@ -631,7 +694,7 @@ fn deck_options_reach_loader_and_supply_aliases_cannot_be_driven() {
         ("--variation", "all", "requires a Spectre statistics block"),
         ("--param-seed", "bad", "invalid digit"),
         ("--osdi", "absent.osdi", "absent.osdi"),
-        ("--parasitics", "absent.dspf", "No such file"),
+        ("--parasitics", "absent.dspf", "absent.dspf"),
     ] {
         let out = b.cosim("inverter.cir", &[key, value]);
         assert!(!out.status.success());
@@ -1244,11 +1307,68 @@ mod split;
 #[path = "cosim/domains.rs"]
 mod domains;
 
+#[test]
+fn icarus_native_real_acmi_closed_loop() {
+    let b = Bench::new();
+    b.put("dut.sv", include_str!("cosim/real_feedback.sv"));
+    b.put(
+        "loop.sp",
+        "Real feedback\nRload pad 0 10\n.tran 1p 11p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"acmi":[{"port":"drive","node":"pad","r_ohm":10},{"port":"sense","node":"pad"}]}"#,
+    );
+
+    for mode in ["event", "sampled"] {
+        b.recording(
+            "loop.sp",
+            "controller",
+            mode,
+            &[
+                "--sv-backend",
+                "icarus",
+                "--sv-bin",
+                "iverilog",
+                "--mode",
+                mode,
+                "--wave-grid",
+                "uniform",
+            ],
+        );
+        let mut wave = b.wave(&format!("{mode}.xwf2"));
+        let drive = column(&mut wave, "r(drive)");
+        let pad = column(&mut wave, "v(pad)");
+        let sense = column(&mut wave, "r(sense)");
+
+        // Equal source and load resistances halve the drive. Each new drive
+        // subtracts the previous pad voltage from 1.5 V.
+        let mut expected = 1.5;
+        for tick in [0, 3, 6, 9] {
+            assert!((drive[tick] - expected).abs() < 1e-9, "{mode}: {drive:?}");
+            let settled = tick + 2;
+            let voltage = expected / 2.0;
+            assert!((pad[settled] - voltage).abs() < 1e-9, "{mode}: {pad:?}");
+            assert!((sense[settled] - voltage).abs() < 1e-9, "{mode}: {sense:?}");
+            expected = 1.5 - voltage;
+        }
+    }
+}
+
+#[path = "cosim/sv_top.rs"]
+mod sv_top;
+
+#[path = "cosim/real_ports.rs"]
+mod real_ports;
+
 #[path = "cosim/rnm.rs"]
 mod rnm;
 
 #[path = "cosim/udn.rs"]
 mod udn;
+
+#[path = "cosim/portable.rs"]
+mod portable;
 
 #[path = "cosim/floating.rs"]
 mod floating;

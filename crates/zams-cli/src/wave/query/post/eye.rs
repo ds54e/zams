@@ -422,7 +422,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         .unwrap_or(0.);
     let label = flags.get("--probe").ok_or("missing --probe")?;
     let (p, n) = split_probe(label)?;
-    let p = Probe::new(canonical_label(p.into()));
+    let mut p = Probe::new(canonical_label(p.into()));
     let n = n.map(|s| canonical_label(s.into()));
     let mut wanted = vec!["time_s".into(), p.label.clone()];
     if let Some(n) = &n {
@@ -430,7 +430,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     } else if let Some(pair) = &p.terminals {
         wanted.extend_from_slice(pair);
     }
-    let mut r = Recording::open_projected_by(File::open(path)?, &wanted, canonical_label)?;
+    let mut r = super::open_probes(File::open(path)?, &wanted)?;
     let signal = match &n {
         Some(n) => Input(terminal(&r, &p.label)?, terminal(&r, n)?),
         None => p.resolve(&r)?,

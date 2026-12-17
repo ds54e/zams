@@ -462,6 +462,172 @@ impl Simulator {
 }
 
 #[test]
+fn gear_disk_restart_preserves_signed_zero_in_the_full_charge_stencil() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    let h = 2f64.powi(-20);
+    let build = || {
+        let mut b = CircuitBuilder::new();
+        let idle = b.node("idle");
+        let ramp = b.node("ramp");
+        b.resistor(idle, GROUND, 1.);
+        b.capacitor(idle, GROUND, h);
+        b.capacitor(ramp, GROUND, h);
+        b.current(GROUND, ramp, Source::Dc(1.));
+        b.build()
+    };
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            method: Method::Gear2,
+            initial_step: h,
+            max_step: h,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(build()?, config.clone(), vec![], false)?;
+        for _ in 0..3 {
+            sim.step(8. * h)?;
+        }
+        // Seed the idle row explicitly so the fixture does not depend on
+        // which sign a particular factorization produces for a zero RHS.
+        let mut cp = sim.checkpoint(&[])?;
+        let idle = sim.circuit.node("idle").unwrap().0;
+        let c = &mut cp.controller;
+        assert_eq!(c.charge_history.len(), 2);
+        let previous = c.previous.as_mut().unwrap();
+        let recent = &mut c.charge_history[1];
+        for values in [
+            &mut cp.x,
+            &mut cp.q,
+            &mut cp.qdot,
+            cp.truncation.as_mut().unwrap(),
+            &mut c.delta,
+            &mut previous.x,
+            &mut previous.q,
+            &mut recent.x,
+            &mut recent.q,
+        ] {
+            assert_eq!(values[idle], 0.);
+            Arc::make_mut(values)[idle] = -0.;
+        }
+        Arc::make_mut(&mut c.charge_history[0].q)[idle] = 0.;
+        let mut branch = sim.worker_clone(&cp)?;
+        sim.resume(&cp)?;
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        let (mut loaded, _) =
+            Simulator::from_analog_checkpoint(build()?, config, false, &bytes[..])?;
+        let c = &loaded.controller;
+        let previous = c.previous.as_ref().unwrap();
+        assert_eq!(c.charge_history[0].q[idle].to_bits(), 0.0_f64.to_bits());
+        for values in [
+            &loaded.x,
+            &loaded.accepted.q,
+            &loaded.accepted.qdot,
+            loaded.accepted.truncation.as_ref().unwrap(),
+            &c.delta,
+            &previous.x,
+            &previous.q,
+            &c.charge_history[1].x,
+            &c.charge_history[1].q,
+        ] {
+            assert_eq!(values[idle].to_bits(), (-0.0_f64).to_bits());
+        }
+        // Only the worker word after the two fingerprints and the trailing
+        // checksum may differ between the two budgets.
+        let mut images = Vec::new();
+        for step in 0..=4 {
+            if step > 0 {
+                sim.step(8. * h)?;
+                loaded.step(8. * h)?;
+                branch.step(8. * h)?;
+                bytes.clear();
+                sim.save_analog(&mut bytes)?;
+            }
+            let mut round_trip = Vec::new();
+            loaded.save_analog(&mut round_trip)?;
+            assert_eq!(round_trip, bytes);
+            round_trip.clear();
+            branch.save_analog(&mut round_trip)?;
+            assert_eq!(round_trip, bytes);
+            let (body, _) = bytes.split_last_chunk::<8>().unwrap();
+            assert_eq!(&body[24..32], &(osdi_workers as u64).to_le_bytes());
+            images.push([&body[..24], &body[32..]].concat());
+        }
+        Ok(images)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn invalid_certified_tral_images_leave_the_live_restart_state_intact() -> Result<()> {
+    let h = 1e-11;
+    let config = Config {
+        method: Method::BackwardEuler,
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        tral: Some(crate::TralConfig {
+            certify: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(
+        crate::CircuitBuilder::mock_rc_ramp(2, false)?,
+        config,
+        vec![],
+        true,
+    )?;
+    sim.step(8. * h)?;
+    sim.step(8. * h)?;
+    let (cp, tral) = sim.disk_template()?;
+    let image = tral.unwrap();
+    assert!(image.anchors.iter().all(Option::is_some));
+    assert!(sim.tral_stats().certify_evals > 0);
+    let mut valid = Vec::new();
+    sim.save_analog(&mut valid)?;
+
+    // Use the writer so each invalid image passes checksum verification.
+    // Exercise an anchor from the future, step overflow and a missing device.
+    let mut future = image.clone();
+    future.step = 0;
+    let mut overflow = image.clone();
+    overflow.step = u64::MAX;
+    let mut missing = image;
+    missing.anchors = missing.anchors[..1].into();
+    let mut invalid_images = Vec::new();
+    for bad in [future, overflow, missing] {
+        let mut bytes = Vec::new();
+        sim.write_disk(&mut bytes, &[], &cp, Some(&bad))?;
+        invalid_images.push(bytes);
+    }
+    // Fail after reading the anchors and counters too. The extra byte is
+    // outside the declared caller context, but covered by the checksum.
+    let mut trailing = Encoder(valid[..valid.len() - 8].to_vec());
+    trailing.flag(false);
+    trailing.word(fnv1a(FNV_OFFSET, &trailing.0));
+    invalid_images.push(trailing.0);
+
+    sim.step(8. * h)?;
+    let mut before = Vec::new();
+    sim.save_analog(&mut before)?;
+    for bytes in invalid_images {
+        assert!(sim.restart_analog(&bytes[..]).is_err());
+        let mut after = Vec::new();
+        sim.save_analog(&mut after)?;
+        assert_eq!(after, before);
+    }
+    sim.restart_analog(&valid[..])?;
+    sim.step(8. * h)?;
+    let mut replay = Vec::new();
+    sim.save_analog(&mut replay)?;
+    assert_eq!(replay, before);
+    Ok(())
+}
+
+#[test]
 fn delayed_modulation_rejects_legacy_pre_delay_checkpoint() -> Result<()> {
     // Parameter hashes from the same decks before the zero-before-TD tag.
     for (name, legacy) in [
@@ -598,6 +764,109 @@ fn optional_promotion_tag_precedes_caller_context() -> Result<()> {
             DENSE_PROMOTION
         );
         assert_eq!(sim.circuit.dense_promoted(), flags);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_disk_controller_and_counters_do_not_rewind_live_state() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("V1 in 0 1\nR1 in x 1000\nC1 x 0 1u")?,
+        Config::default(),
+        vec![],
+        false,
+    )?;
+    let save = |sim: &Simulator| -> Result<_> {
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        Ok(bytes)
+    };
+    sim.step(1e-3)?;
+    let (cp, tral) = sim.disk_template()?;
+    let valid = save(&sim)?;
+    sim.step(1e-3)?;
+    let before = save(&sim)?;
+    assert_ne!(before, valid);
+
+    // Recompute the checksum through the writer to reach semantic validation.
+    let reject = |sim: &mut Simulator, bad: &PortableCheckpoint| -> Result<()> {
+        let mut bytes = Vec::new();
+        sim.write_disk(&mut bytes, &[], bad, tral.as_ref())?;
+        assert!(sim.restart_analog(&bytes[..]).is_err());
+        assert_eq!(save(sim)?, before);
+        Ok(())
+    };
+    for h in [-0.0, -1., f64::NAN, f64::INFINITY] {
+        let mut bad = cp.clone();
+        bad.controller.next_h = h;
+        reject(&mut sim, &bad)?;
+    }
+    // Each reason fits separately, but their sum exceeds the rejection count.
+    let mut bad = cp.clone();
+    bad.stats.rejected = 1;
+    bad.stats.lte_rejected = 1;
+    bad.stats.rejection_reasons.ringing = 1;
+    reject(&mut sim, &bad)?;
+
+    sim.step(1e-3)?;
+    let expected = save(&sim)?;
+    sim.restart_analog(&valid[..])?;
+    sim.step(1e-3)?;
+    assert_eq!(save(&sim)?, before);
+    sim.step(1e-3)?;
+    assert_eq!(save(&sim)?, expected);
+    Ok(())
+}
+
+#[test]
+fn portable_restart_across_worker_counts_matches_uninterrupted_stages() -> Result<()> {
+    let h = 1e-11;
+    let build = |osdi_workers| {
+        Simulator::new(
+            crate::CircuitBuilder::mock_rc_ramp(129, false)?,
+            Config {
+                osdi_workers,
+                initial_step: h,
+                max_step: h,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let mut reference = build(1)?;
+    let mut destination = build(20)?;
+    reference.advance(3.5 * h)?;
+    destination.advance(5. * h)?;
+
+    // Disk images bind the worker count. A portable branch can change it.
+    let mut disk = Vec::new();
+    reference.save_analog(&mut disk)?;
+    let mut before = Vec::new();
+    destination.save_analog(&mut before)?;
+    assert!(destination.restart_analog(&disk[..]).is_err());
+    let mut after = Vec::new();
+    destination.save_analog(&mut after)?;
+    assert_eq!(after, before);
+
+    let cp = reference.checkpoint(b"\0\xff")?;
+    destination.resume(&cp)?;
+    assert_eq!(destination.config.osdi_workers, 20);
+    let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for stop in [6.25 * h, 9. * h] {
+        while reference.time < stop {
+            let a = reference.step(stop)?.0;
+            let b = destination.step(stop)?.0;
+            assert_eq!(a.end.to_bits(), b.end.to_bits());
+            assert_eq!(bits(&a.first), bits(&b.first));
+            assert_eq!(bits(&a.stage), bits(&b.stage));
+            assert_eq!(bits(&a.last), bits(&b.last));
+            assert_eq!(reference.trajectory_hash, destination.trajectory_hash);
+            assert_eq!(
+                reference.stats.rejection_reasons,
+                destination.stats.rejection_reasons
+            );
+        }
     }
     Ok(())
 }

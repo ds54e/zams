@@ -91,7 +91,7 @@ fn malformed_files_are_rejected() {
         ("1 0 0", "1 NaN 0"),
         ("1 0 0", "0 0 0"),
         ("1 0 0", "1 0 0 0"),
-        ("1 0 0", "# GHz S RI\n1 0 0"),
+        ("1 0 0", "1 # 0"),
         ("Hz S", "Hz H"),
         ("[End]", ""),
     ] {
@@ -138,5 +138,22 @@ fn cache_shares_aliases_and_refits_changed_contents() -> Result<()> {
     assert_eq!(first.network.model.scattering(0.)[0].re, 0.25);
     assert_eq!(second.network.model.scattering(0.)[0].re, 0.75);
     assert_eq!(inputs.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn noise_frequencies_restart_then_increase_in_both_versions() -> Result<()> {
+    let legacy = "# GHz S RI\n10 0 0 .5 0 .1 0 0 0";
+    let v2 = "[Version] 2.0\n# GHz S RI\n[Number of Ports] 2\n[Two-Port Data Order] 21_12\n[Number of Frequencies] 1\n[Number of Noise Frequencies] 2\n[Network Data]\n10 0 0 .5 0 .1 0 0 0\n[Noise Data]";
+    for (prefix, end) in [(legacy, ""), (v2, "\n[End]")] {
+        let sample = |a: &str, b: &str| {
+            parse::read(&format!("{prefix}\n{a} 3 .2 90 50\n{b} 3 .2 90 50{end}"), 2)
+        };
+        assert_eq!(sample("0", "1")?.hz, [1e10]);
+        for (a, b) in [("-1", "1"), ("1", "1"), ("2", "1"), ("1", "1e308")] {
+            let err = sample(a, b).err().expect("invalid noise sweep");
+            assert!(err.to_string().contains("noise frequencies"), "{err}");
+        }
+    }
     Ok(())
 }

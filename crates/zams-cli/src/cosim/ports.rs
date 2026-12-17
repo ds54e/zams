@@ -1,9 +1,12 @@
-//! Inspect the external port declarations of the selected DUT before connecting it.
+//! Inspect the selected DUT and analog sub-instance ports before connecting them.
+mod hierarchy;
+mod lower;
 use super::{DigitalBackend, Map, Result};
+use hierarchy::check_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::PathBuf,
     process::Command,
 };
 
@@ -348,29 +351,44 @@ fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> 
     delayed
 }
 
-// Only accept statically verifiable dimensions. The harness instantiates
-// the top without parameter overrides, so a literal N default is fixed.
+// The harness instantiates the selected top without parameter overrides.
+// Fold only decimal literals and simple integer defaults from its parameter list.
+fn last_index(expr: &[&str], header: &[&str]) -> Option<usize> {
+    let [n, "-", "1"] = expr else {
+        return match expr {
+            [last] => last.parse().ok(),
+            _ => None,
+        };
+    };
+    if let Ok(n) = n.parse::<usize>() {
+        return n.checked_sub(1);
+    }
+    let mut params = header.strip_suffix(&[")"])?;
+    let open = params.windows(2).position(|w| w == ["#", "("])?;
+    params = &params[open + 2..];
+    while !params.is_empty() {
+        let comma = boundary(params, &[","]);
+        let decl = &params[..comma];
+        let decl = decl.strip_prefix(&["parameter"]).unwrap_or(decl);
+        match decl {
+            [name, "=", value]
+            | ["int" | "integer", name, "=", value]
+            | ["int" | "integer", "unsigned" | "signed", name, "=", value]
+                if name == n =>
+            {
+                return value.parse::<usize>().ok()?.checked_sub(1);
+            }
+            _ => (),
+        }
+        params = params.get(comma + 1..).unwrap_or_default();
+    }
+    None
+}
+
 fn matches_shape(dim: &[&str], size: usize, header: &[&str]) -> bool {
     match dim {
         [] => size == 0,
-        ["[", "0", ":", last, "]"] => size > 0 && last.parse::<usize>() == Ok(size - 1),
-        ["[", "0", ":", n, "-", "1", "]"] if size > 0 => {
-            let matches = |s: &str| s.parse::<usize>() == Ok(size);
-            matches(n)
-                || header
-                    .split(|w| matches!(*w, "(" | "," | ")"))
-                    .any(|param| {
-                        let decl = param.strip_prefix(&["parameter"]).unwrap_or(param);
-                        match decl {
-                            [name, "=", value]
-                            | ["int" | "integer", name, "=", value]
-                            | ["int" | "integer", "unsigned", name, "=", value] => {
-                                name == n && matches(value)
-                            }
-                            _ => false,
-                        }
-                    })
-        }
+        ["[", "0", ":", last @ .., "]"] if size > 0 => last_index(last, header) == Some(size - 1),
         _ => false,
     }
 }
@@ -428,42 +446,133 @@ fn record_port_refs<'a>(
     found
 }
 
-// Catch explicit vector-to-scalar connections even when a command peer
-// skips elaboration. Leave parameter expressions to the harness's $bits.
-fn has_vector_range(kind: &[&str]) -> bool {
-    let [.., "[", left, ":", right, "]"] = kind else {
-        return false;
+fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
+    let ["[", range @ .., "]"] = dim else {
+        return None;
     };
-    matches!((left.parse::<u64>(), right.parse::<u64>()), (Ok(a), Ok(b)) if a != b)
+    let colon = range.iter().position(|w| *w == ":")?;
+    let left = last_index(&range[..colon], header)?;
+    let right = last_index(&range[colon + 1..], header)?;
+    left.abs_diff(right).checked_add(1)
 }
 
-fn check<'a>(
+fn logic_kind(kind: &[&str]) -> bool {
+    kind.iter().all(|w| {
+        matches!(
+            *w,
+            "wire" | "reg" | "logic" | "bit" | "signed" | "unsigned" | "tri" | "var"
+        )
+    })
+}
+
+// Even when the element type or other dimensions are unknown, a
+// multi-bit final dimension alone rules out a scalar connection.
+fn packed_width(kind: &[&str], header: &[&str], scalar: bool) -> Option<usize> {
+    let open = kind.iter().rposition(|w| *w == "[")?;
+    if !scalar && !logic_kind(&kind[..open]) {
+        return None;
+    }
+    range_width(&kind[open..], header)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Crossing {
+    L2E,
+    E2L,
+    Bidir,
+    R2E,
+    E2R,
+    EE2E,
+}
+
+#[derive(Default, Debug)]
+struct Checked<'a> {
+    inferred: BTreeMap<String, Crossing>,
+    lower: Vec<(&'a str, String)>,
+    real: BTreeSet<String>,
+}
+
+type Mappings<'a> = BTreeMap<&'a str, (&'a str, &'a str, usize)>;
+
+fn check_module<'a>(
     words: &[&'a str],
     top: &str,
-    mapped: &BTreeMap<&str, (&str, &str, usize)>,
+    mapped: &Mappings<'_>,
     udn: &BTreeMap<String, usize>,
-) -> Result<Vec<(&'a str, String)>> {
-    let mut lower = Vec::new();
+    portable: bool,
+    leaf: Option<&hierarchy::Leaf<'_>>,
+) -> Result<Checked<'a>> {
+    let mut checked = Checked::default();
+    let lower = &mut checked.lower;
     let mut found = BTreeSet::new();
     let mut rest = words;
-    let validate_direction = |name: &str, actual: &str, vector: bool| -> Result<()> {
-        let Some(&(mapping, expected, width)) = mapped.get(name) else {
-            return Ok(());
+    let mut validate_direction =
+        |name: &str, actual: &str, kind: &[&str], params: &[&str]| -> Result<()> {
+            let Some(&(mapping, expected, width)) = mapped.get(name) else {
+                return Ok(());
+            };
+            let (actual, expected) = match leaf {
+                Some(leaf) => leaf.directions(name, actual, expected)?,
+                None => (actual, expected),
+            };
+            if mapping == "acmi" {
+                let crossing = match (actual, kind.last().copied()) {
+                    ("inout", Some("wire")) if kind == ["wire"] => Crossing::Bidir,
+                    ("inout", Some("EEnet")) | ("interconnect", _) => Crossing::EE2E,
+                    ("input" | "output", Some("EEnet")) => {
+                        return Err(format!("EEnet requires inout on {top}.{name}").into())
+                    }
+                    ("input", Some("real")) => Crossing::E2R,
+                    ("output", Some("real")) => Crossing::R2E,
+                    ("input", _) => Crossing::E2L,
+                    ("output", _) => Crossing::L2E,
+                    _ => return Err(format!("{}: {top}.{name}", super::map::INOUT).into()),
+                };
+                if matches!(crossing, Crossing::L2E | Crossing::E2L)
+                    && packed_width(kind, params, width == 1).is_some_and(|bits| bits != width)
+                {
+                    return Err(format!(
+                        "COSIM-WIDTH: {top}.{name} does not match {width} ACMI nodes"
+                    )
+                    .into());
+                }
+                if checked.inferred.insert(name.into(), crossing).is_some() {
+                    return Err(format!("ambiguous ACMI port {top}.{name}").into());
+                }
+                return Ok(());
+            }
+            if matches!(actual, "inout" | "interconnect") {
+                return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
+            }
+            if actual != expected {
+                return Err(format!(
+                    "COSIM-DIRECTION: {top}.{name} is {actual}, expected {expected} for {mapping}"
+                )
+                .into());
+            }
+            if kind.ends_with(&["real"]) {
+                if !matches!(mapping, "d2a_real" | "a2d_real") {
+                    return Err(format!(
+                        "COSIM-WIDTH: {top}.{name} is real, incompatible with {mapping}"
+                    )
+                    .into());
+                }
+                checked.real.insert(name.to_owned());
+            } else if let Some(bits) =
+                packed_width(kind, params, width == 1).filter(|&bits| bits != width)
+            {
+                if width == 1 {
+                    return Err(
+                        format!("COSIM-WIDTH: {top}.{name} must be scalar for {mapping}").into(),
+                    );
+                }
+                return Err(format!(
+                    "COSIM-WIDTH: {top}.{name} is {bits} bits, expected {width} for {mapping}"
+                )
+                .into());
+            }
+            Ok(())
         };
-        if matches!(actual, "inout" | "interconnect") {
-            return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
-        }
-        if actual != expected {
-            return Err(format!(
-                "COSIM-DIRECTION: {top}.{name} is {actual}, expected {expected} for {mapping}"
-            )
-            .into());
-        }
-        if vector && width == 1 {
-            return Err(format!("COSIM-WIDTH: {top}.{name} must be scalar for {mapping}").into());
-        }
-        Ok(())
-    };
     while let Some(i) = rest
         .iter()
         .position(|&w| w == "module" || w == "macromodule")
@@ -477,7 +586,13 @@ fn check<'a>(
         }
         let header = &rest[1..];
         rest = after_header_imports_and_parameters(header);
-        let parameters = &header[..header.len() - rest.len()];
+        // Instance overrides may change parameterized widths. The harness
+        // checks $bits on the actual instance after simulator elaboration.
+        let parameters = if leaf.is_some_and(|l| l.overridden) {
+            &[][..]
+        } else {
+            &header[..header.len() - rest.len()]
+        };
 
         let mut internal = BTreeMap::new();
         let mut declared = BTreeSet::new();
@@ -502,6 +617,14 @@ fn check<'a>(
                                 .is_some_and(|w| w.trim_start_matches('\\') != name)
                         })
                 };
+            let body = &rest[..rest
+                .iter()
+                .position(|w| *w == "endmodule")
+                .unwrap_or(rest.len())];
+            if leaf.is_some() && (!ansi || body != [";"] || ports.contains(&"=")) {
+                return Err(format!("expected an empty ANSI analog stub for {top}").into());
+            }
+            let mut position = 0;
             let mut direction = "inout"; // Default direction of the first ANSI port.
             let mut kind = &[][..];
             let mut lowered = false;
@@ -515,7 +638,10 @@ fn check<'a>(
                         return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
                     }
                     if !ansi {
-                        if port.len() == 1 {
+                        // A whole-signal alias .external(internal) preserves the
+                        // declared type, including real. Selects and concatenations
+                        // must not inherit the underlying signal's full width.
+                        if matches!(port, [_] | [".", _, "(", _, ")"]) {
                             direct.insert(name);
                         }
                         if mapped.contains_key(name) && !record_port_refs(&mut internal, name, port)
@@ -545,8 +671,39 @@ fn check<'a>(
                         lowered = false;
                     }
                     let ic = kind.first() == Some(&"interconnect");
-                    if let Some(&size) = udn.get(name) {
-                        let dimension = tail.get(pos + 1..).unwrap_or_default();
+                    let dimension = tail.get(pos + 1..).unwrap_or_default();
+                    let mapping = mapped.get(name).map(|m| m.0);
+                    if let Some(leaf) = leaf.filter(|_| mapping.is_some()) {
+                        if !dimension.is_empty() || tail.get(pos) != Some(&name) {
+                            return Err(format!(
+                                "unsupported analog port declaration {top}.{name}"
+                            )
+                            .into());
+                        }
+                        if mapped[name].2 != 1 && logic_kind(kind) {
+                            return Err(format!("COSIM-WIDTH: {top}.{name} is scalar").into());
+                        }
+                        leaf.check_connection(name, position)?;
+                    }
+                    position += 1;
+                    if mapping == Some("inout")
+                        || (mapping == Some("acmi") && direction == "inout" && kind == ["wire"])
+                    {
+                        if direction != "inout"
+                            || kind != ["wire"]
+                            || !dimension.is_empty()
+                            || tail.get(pos) != Some(&name)
+                        {
+                            return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
+                        }
+                        if mapping == Some("acmi") {
+                            validate_direction(name, direction, kind, parameters)?;
+                        } else {
+                            let decl = lower::wire(name, body, words, lower, &mut locals)?;
+                            lower::replace(lower, port, decl);
+                            lowered = true;
+                        }
+                    } else if let Some(&size) = udn.get(name) {
                         if direction != "inout"
                             || !matches_shape(dimension, size, parameters)
                             || tail.get(pos) != Some(&name)
@@ -558,10 +715,13 @@ fn check<'a>(
                         {
                             return Err(format!("COSIM-UDN-PORT: {top}.{name} requires matching inout EEnet or interconnect (scalar or [0:N-1])").into());
                         }
-                        if size > 0 {
-                            let inputs = array_inputs(name, size, words, &mut locals)?;
-                            lower.push((port[0], inputs));
-                            lower.extend(port[1..].iter().map(|&token| (token, String::new())));
+                        if portable || size > 0 {
+                            let inputs = if portable {
+                                lower::eenet(name, size, body, words, lower, &mut locals)?
+                            } else {
+                                array_inputs(name, size, words, &mut locals)?
+                            };
+                            lower::replace(lower, port, inputs);
                             lowered = true;
                         } else if inherited && (ic || lowered) {
                             lower.push((port[0], format!("inout zams_ee_pkg::EEnet {name}")));
@@ -575,7 +735,8 @@ fn check<'a>(
                         validate_direction(
                             name,
                             if ic { "interconnect" } else { direction },
-                            has_vector_range(kind),
+                            kind,
+                            parameters,
                         )?;
                         if lowered {
                             lower.push((port[0], format!("inout {} {}", kind.join(""), port[0])));
@@ -601,18 +762,32 @@ fn check<'a>(
             return Err(format!("COSIM-UDN-PORT: missing ANSI port {top}.{name}").into());
         }
         if let Some(name) = mapped.keys().find(|name| !declared.contains(**name)) {
-            return Err(format!("COSIM-DIRECTION: missing mapped port {top}.{name}").into());
+            let code = if mapped[name].0 == "inout" {
+                "COSIM-INOUT"
+            } else {
+                "COSIM-DIRECTION"
+            };
+            return Err(format!("{code}: missing mapped port {top}.{name}").into());
         }
         if internal.is_empty() {
-            return Ok(lower);
+            return Ok(checked);
         }
         // Only module-scope port declarations count. Task/function formals
         // may reuse a DUT port's name with a different direction.
-        let mut directions = BTreeSet::new();
+        // Non-ANSI ports can split the direction and data declarations
+        // (output y; real y;). Resolve both before choosing the adapter.
+        let mut directions = BTreeMap::new();
+        let mut real_data = BTreeSet::new();
+        let mut block_depth = 0usize;
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
             match word {
                 "endmodule" => break,
+                "disable" | "wait" if rest.first() == Some(&"fork") => rest = &rest[1..],
+                "begin" | "fork" | "generate" => block_depth += 1,
+                "end" | "join" | "join_any" | "join_none" | "endgenerate" => {
+                    block_depth = block_depth.saturating_sub(1);
+                }
                 "extern" | "import" | "export" | "typedef" => {
                     rest = rest.get(boundary(rest, &[";"]) + 1..).unwrap_or_default();
                 }
@@ -632,29 +807,35 @@ fn check<'a>(
                         .position(|&w| w == end)
                         .map_or(&[][..], |i| &rest[i + 1..]);
                 }
-                "input" | "output" | "inout" | "interconnect" | "ref" => {
-                    let mut vector = false;
+                // Ignore block locals, casts and parameter types.
+                "real"
+                    if block_depth != 0
+                        || !matches!(
+                            words.get(words.len() - rest.len() - 2),
+                            Some(&";" | &"wire" | &"var" | &"end" | &"endfunction" | &"endtask")
+                        ) =>
+                {
+                    continue;
+                }
+                "input" | "output" | "inout" | "interconnect" | "ref" | "real" => {
+                    let mut kind = &[][..];
                     loop {
                         let i = boundary(rest, &[",", ";"]);
-                        if let Some((_, kind)) = rest[..i].split_last() {
-                            vector |= has_vector_range(kind);
+                        if let [prefix @ .., _] = &rest[..i] {
+                            if !prefix.is_empty() {
+                                kind = prefix;
+                            }
                         }
                         if let Some(name) = declared_name(&rest[..i]) {
-                            if let Some(externals) = internal.get(name) {
-                                for &external in externals {
-                                    // An alias may be a bit select from a wider net.
-                                    validate_direction(
-                                        external,
-                                        word,
-                                        vector && direct.contains(external),
-                                    )?;
-                                }
-                                if !directions.insert(name) {
-                                    return Err(format!(
-                                        "COSIM-DIRECTION: duplicate direction for {top}.{name}"
-                                    )
-                                    .into());
-                                }
+                            if word == "real" {
+                                real_data.insert(name);
+                            } else if internal.contains_key(name)
+                                && directions.insert(name, (word, kind)).is_some()
+                            {
+                                return Err(format!(
+                                    "COSIM-DIRECTION: duplicate direction for {top}.{name}"
+                                )
+                                .into());
                             }
                         }
                         let more = rest.get(i) == Some(&",");
@@ -667,15 +848,36 @@ fn check<'a>(
                 _ => (),
             }
         }
-        for (name, external) in internal {
-            if let Some(port) = external.first().filter(|_| !directions.contains(name)) {
+        for (name, externals) in internal {
+            let Some(&(direction, kind)) = directions.get(name) else {
                 return Err(format!(
-                    "COSIM-DIRECTION: missing direction for {top}.{port} ({name})"
+                    "COSIM-DIRECTION: missing direction for {top}.{} ({name})",
+                    externals[0]
                 )
                 .into());
+            };
+            for external in externals {
+                let kind = if !direct.contains(external) {
+                    &[][..] // A select does not inherit the width of the whole net.
+                } else if kind.is_empty() && real_data.contains(name) {
+                    &["real"][..]
+                } else {
+                    kind
+                };
+                let mapping = mapped[external].0;
+                if mapping == "inout"
+                    || (mapping == "acmi" && direction == "inout" && kind == ["wire"])
+                {
+                    return Err(format!(
+                        "{}: {top}.{external} requires an ANSI declaration",
+                        super::map::INOUT
+                    )
+                    .into());
+                }
+                validate_direction(external, direction, kind, parameters)?;
             }
         }
-        return Ok(lower);
+        return Ok(checked);
     }
     Err(format!("could not find SV port declarations for top module {top}").into())
 }
@@ -802,15 +1004,23 @@ fn reject_struct_conditionals(words: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(
-    source: &Path,
-    top: &str,
-    map: &Map,
+pub(super) struct Validated {
+    pub check_timescales: Vec<String>,
+    pub lowered: Option<(usize, String)>,
+    pub real: BTreeSet<String>,
+}
+
+fn inspect_sources<T>(
+    sources: &[PathBuf],
     backend: &DigitalBackend,
     include_args: &[std::ffi::OsString],
-) -> Result<(Vec<String>, Option<String>)> {
-    let src = fs::read_to_string(source)?;
-    let mut words = tokens(&src);
+    inspect: impl FnOnce(&[String], &[&str], bool) -> Result<T>,
+) -> Result<T> {
+    let inputs = sources
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
     let expanded;
     let mut confirm_scales = false;
     // Includes and macros can supply the module itself or change port directions.
@@ -827,10 +1037,13 @@ pub(super) fn validate(
                     | "line"
             )
     }) {
+        let scratch = crate::Scratch::new()?;
+        let preprocessed = scratch.0.join("preprocessed.sv");
         let mut cpp = match backend {
             DigitalBackend::Icarus(bin) => {
                 let mut cmd = Command::new(bin);
-                cmd.args(["-g2012", "-E", "-o", "-"]);
+                cmd.args(["-g2012", "-E", "-o"])
+                    .arg(crate::compile::tool_path(&preprocessed).as_os_str());
                 cmd
             }
             DigitalBackend::Xezim(bin) => {
@@ -851,9 +1064,21 @@ pub(super) fn validate(
                 return Err("SV port validation under --sv-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
             }
         };
+        let is_icarus = matches!(backend, DigitalBackend::Icarus(_));
+        zams_cli::env_compat::set_child_temp_dir(
+            &mut cpp,
+            crate::compile::tool_path(&scratch.0).as_ref(),
+        );
         let output = cpp
             .args(include_args)
-            .arg(source)
+            .args(sources.iter().map(|s| {
+                let clean = crate::compile::tool_path(s);
+                if cfg!(windows) && is_icarus {
+                    std::ffi::OsString::from(clean.to_string_lossy().replace('\\', "/"))
+                } else {
+                    clean.into_owned().into_os_string()
+                }
+            }))
             .output()
             .map_err(|e| format!("preprocessing SV port declarations: {e}"))?;
         if !output.status.success() {
@@ -863,9 +1088,54 @@ pub(super) fn validate(
             )
             .into());
         }
-        expanded = String::from_utf8(output.stdout)?;
+        expanded = if is_icarus {
+            fs::read_to_string(&preprocessed)?
+        } else {
+            String::from_utf8(output.stdout)?
+        };
         words = tokens(&expanded);
     }
+    inspect(&inputs, &words, confirm_scales)
+}
+
+pub(super) fn infer<'a>(
+    flags: &super::Flags,
+    includes: &[PathBuf],
+    names: impl Iterator<Item = (&'a str, usize)>,
+) -> Result<BTreeMap<String, Crossing>> {
+    let top = flags.get("--top").ok_or("ACMI requires --top")?;
+    let backend = DigitalBackend::from_flags(flags, None)?;
+    let (project, args) = super::sv_project(flags, includes, &backend)?;
+    let mapped = names
+        .map(|(name, width)| (name, ("acmi", "", width)))
+        .collect();
+    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+        Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
+    })
+}
+
+pub(super) fn validate(
+    sources: &[PathBuf],
+    top: &str,
+    map: &Map,
+    backend: &DigitalBackend,
+    include_args: &[std::ffi::OsString],
+) -> Result<Validated> {
+    inspect_sources(
+        sources,
+        backend,
+        include_args,
+        |inputs, words, confirm_scales| validate_ports(inputs, words, confirm_scales, top, map),
+    )
+}
+
+fn validate_ports(
+    inputs: &[String],
+    words: &[&str],
+    confirm_scales: bool,
+    top: &str,
+    map: &Map,
+) -> Result<Validated> {
     // Split io ports have already been expanded into the digital lists.
     let mut mapped = BTreeMap::new();
     for pin in &map.d2a {
@@ -874,6 +1144,13 @@ pub(super) fn validate(
     for pin in &map.a2d {
         mapped.insert(pin.name.as_str(), ("a2d", "input", pin.nodes.len()));
     }
+    for ([out, oe], input, model) in map.io_ports() {
+        if model.raw {
+            mapped.remove(out.name.as_str());
+            mapped.remove(oe.name.as_str());
+            mapped.insert(input.name.as_str(), ("inout", "inout", 1));
+        }
+    }
     for name in map.packed_drives() {
         mapped.insert(name.as_str(), ("d2a_real", "output", 64));
     }
@@ -881,40 +1158,184 @@ pub(super) fn validate(
         mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
     let udn = &map.udn_shapes;
-    let lower = check(&words, top, &mapped, udn)?;
     if !udn.is_empty() {
-        reject_struct_conditionals(&words)?;
+        reject_struct_conditionals(words)?;
     }
-    // Xezim 0.11.7 loses struct drivers through an untyped interconnect.
-    // Rewrite only the selected top's mapped declarations in a scratch copy.
+    let Checked { lower, real, .. } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
+    // Rewrite only the selected top's mapped pads in a scratch copy.
     // Keep original directives (preprocessing consumes timescales).
     let lowered = if lower.is_empty() {
         None
     } else {
         // Only locate edits here. Directions were checked after preprocessing.
-        let original = check(&tokens(&src), top, &BTreeMap::new(), udn)?;
-        if original != lower {
-            return Err("io_udn requires literal array and interconnect declarations".into());
-        }
+        mapped.retain(|_, entry| entry.0 == "inout");
+        let (index, mut original) = inputs
+            .iter()
+            .enumerate()
+            .find_map(|(index, src)| {
+                let original = check_ports(&tokens(src), top, &mapped, udn, map.portable_udn).ok()?.lower;
+                (original == lower).then_some((index, original))
+            })
+            .ok_or_else(|| {
+                let code = if mapped.is_empty() { "COSIM-UDN-PORT" } else { "COSIM-INOUT" };
+                format!("{code}: lowering requires literal pad declarations and drivers in the top source")
+            })?;
+        // Body edits and declarations may be interleaved across several pads.
+        original.sort_unstable_by_key(|(token, _)| token.as_ptr());
+        let src = &inputs[index];
         let mut text = src.clone();
         for (token, replacement) in original.into_iter().rev() {
             let offset = token.as_ptr() as usize - src.as_ptr() as usize;
             text.replace_range(offset..offset + token.len(), &replacement);
         }
-        Some(text)
+        Some((index, text))
     };
-    let delayed = untimed_delays(&words, top);
+    let delayed = untimed_delays(words, top);
     if !confirm_scales {
         if let Some(name) = delayed.first() {
             return Err(crate::digital::untimed_delay(name).into());
         }
     }
-    Ok((delayed.into_iter().map(str::to_owned).collect(), lowered))
+    Ok(Validated {
+        check_timescales: delayed.into_iter().map(str::to_owned).collect(),
+        lowered,
+        real,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check<'a>(
+        words: &[&'a str],
+        top: &str,
+        mapped: &BTreeMap<&str, (&str, &str, usize)>,
+        udn: &BTreeMap<String, usize>,
+    ) -> Result<Checked<'a>> {
+        check_ports(words, top, mapped, udn, false)
+    }
+
+    #[test]
+    fn packed_ranges_fold_only_known_integer_defaults() {
+        let params = tokens("#(parameter int unsigned N=8, M=1, parameter P=other(2,3))");
+        assert_eq!(
+            packed_width(&tokens("word_t [1:0]"), &params, true),
+            Some(2)
+        );
+        for (kind, expected) in [
+            ("logic signed [N-1:0]", Some(8)),
+            ("wire [0:N-1]", Some(8)),
+            ("[M-1:0]", Some(1)),
+            ("[64 - 1 : 0]", Some(64)),
+            ("[7:4]", Some(4)),
+            ("[P-1:0]", None),
+            ("[0-1:0]", None),
+            ("[N-1:0][1:0]", None),
+            ("[18446744073709551615:0]", None),
+        ] {
+            assert_eq!(
+                packed_width(&tokens(kind), &params, false),
+                expected,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_bus_width_is_checked_before_launch() {
+        let mapped = BTreeMap::from([("b", ("d2a", "output", 3))]);
+        for ports in [
+            "(output logic [N-1:0] a, b);",
+            "(a,b); output [N-1:0] a, b;",
+        ] {
+            let src = format!("module dut #(parameter N=4) {ports} endmodule");
+            let err = check(&tokens(&src), "dut", &mapped, &BTreeMap::new()).unwrap_err();
+            assert!(err.to_string().contains("dut.b is 4 bits, expected 3"));
+        }
+    }
+
+    #[test]
+    fn native_real_ports_are_selected_by_type_and_mapping() -> Result<()> {
+        let mapped = BTreeMap::from([
+            ("x", ("a2d_real", "input", 64)),
+            ("y", ("d2a_real", "output", 64)),
+            ("bits", ("d2a_real", "output", 64)),
+        ]);
+        for ports in [
+            "(input real other, x, output wire real y, output [63:0] bits);",
+            "(x,y,bits); input real x; output real y; output [63:0] bits;",
+            "(.x(a),.y(b),.bits(c[63:0])); input real a; output real b; output [95:0] c;",
+            "(.x(a),.y(b),bits); input real a; output b; real unused, b; output [63:0] bits; initial begin real bits; end",
+        ] {
+            let src = format!("module dut {ports} endmodule");
+            let checked = check(&tokens(&src), "dut", &mapped, &BTreeMap::new())?;
+            assert_eq!(checked.real, BTreeSet::from(["x".into(), "y".into()]));
+        }
+        let logic = BTreeMap::from([("x", ("a2d", "input", 1))]);
+        let src = tokens("module dut(input real x); endmodule");
+        assert!(check(&src, "dut", &logic, &BTreeMap::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn real_wrapper_keeps_mixed_norton_words_in_map_order() -> Result<()> {
+        use super::super::{harness, Mode, SvTick, Tick};
+
+        let map = Map::parse(
+            r#"{
+                "a2d_real":[{"port":"raw","node":"a"},{"port":"feedback","node":"b"}],
+                "d2a_real":[{"g_port":"g","j_port":"j","node":"c"}]
+            }"#,
+        )?;
+        let src = "module model(output real j, input real feedback,
+                                output [63:0] g, input [63:0] raw); endmodule";
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
+        for mode in [Mode::Event, Mode::Sampled] {
+            let sv = harness(&map, "model", &ports.real, SvTick(10), mode, Tick::Ps, 1);
+            assert!(sv.contains(".raw(real_sense_0), .feedback(native_sense_1)"));
+            assert!(sv.contains(".g(real_drive_0), .j(native_drive_1)"));
+            assert!(sv.contains("real native_sense_1;"));
+            assert!(sv.contains("real native_drive_1;"));
+            assert!(sv.contains("assign native_sense_1 = $bitstoreal(real_sense_1);"));
+            assert!(sv.contains("assign real_drive_1 = $realtobits(native_drive_1);"));
+            assert!(sv.contains("watched = {real_drive_0, real_drive_1, drives}"));
+            assert!(sv.contains("reply, real_reply_0, real_reply_1"));
+            assert!(sv.contains("1'b0, real_drive_0, real_drive_1"));
+            assert!(sv.contains("$bits(dut.raw) != 64"));
+            assert!(sv.contains("$bits(dut.g) != 64"));
+            assert!(!sv.contains("$bits(dut.feedback)"));
+            assert!(!sv.contains("$bits(dut.j)"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_real_wrapper_needs_no_conversion() -> Result<()> {
+        use super::super::{harness, Mode, SvTick, Tick};
+
+        let map = Map::parse(
+            r#"{
+                "a2d_real":[{"port":"x","node":"a"}],
+                "d2a_real":[{"port":"y","r_ohm":10,"node":"b"}]
+            }"#,
+        )?;
+        let src = "module model(input [63:0] x, output [63:0] y); endmodule";
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
+        let sv = harness(
+            &map,
+            "model",
+            &ports.real,
+            SvTick(10),
+            Mode::Event,
+            Tick::Ps,
+            1,
+        );
+        assert!(sv.contains(".y(real_drive_0), .x(real_sense_0)"));
+        assert!(!sv.contains("$bitstoreal"));
+        assert!(!sv.contains("$realtobits"));
+        Ok(())
+    }
 
     #[test]
     fn struct_conditionals_are_checked_in_each_expression() {
@@ -947,7 +1368,9 @@ mod tests {
         let udn = BTreeMap::from([("p".to_owned(), 0), ("q".to_owned(), 0)]);
         for dir in ["input", "output"] {
             let src = format!("module dut({dir} x, interconnect p, q); endmodule");
-            let edits = check(&tokens(&src), "dut", &BTreeMap::new(), &udn).unwrap();
+            let edits = check(&tokens(&src), "dut", &BTreeMap::new(), &udn)
+                .unwrap()
+                .lower;
             assert_eq!(
                 edits,
                 [
@@ -972,7 +1395,7 @@ mod tests {
         let scalar = tokens("module dut(inout EEnet p); endmodule");
         assert!(check(&scalar, "dut", &mapped, &map.udn_shapes).is_err());
         let array = tokens("module dut(inout EEnet p[0:0]); timeunit 1ps; endmodule");
-        let edits = check(&array, "dut", &mapped, &map.udn_shapes)?;
+        let edits = check(&array, "dut", &mapped, &map.udn_shapes)?.lower;
         let (semi, body) = edits.last().unwrap();
         assert!(std::ptr::eq(*semi, array[array.len() - 2]));
         assert!(body.contains("assign p[0] = zams_ee_pkg::ee_host"));

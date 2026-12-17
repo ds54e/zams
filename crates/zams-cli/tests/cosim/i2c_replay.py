@@ -14,7 +14,8 @@ from psp103.replay import cross, transitions
 def main():
     bundle = os.environ.get("ZAMS_OSDI_DIR")
     if bundle:
-        binary = (Path(bundle) / "local/bin/ngspice").resolve()
+        name = "ngspice.exe" if os.name == "nt" else "ngspice"
+        binary = (Path(bundle) / "local/bin" / name).resolve()
         if not binary.is_file():
             sys.exit(f"Missing ngspice in ZAMS_OSDI_DIR at {binary}")
     else:

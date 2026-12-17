@@ -84,6 +84,7 @@ impl Circuit {
             }
             core.stateful = arenas.iter().any(osdi::needs_snapshot);
             core.pure_osdi_transient = osdi::pure_osdi_transient(arenas, core.stateful);
+            core.replayable_limiters = circuit_probe::replayable_limiters(arenas);
         }
         if edited || changed {
             Arc::make_mut(core).checkpoint_key.take();
@@ -102,6 +103,7 @@ impl Circuit {
         let mut arenas = std::mem::take(&mut native.pool.lock().unwrap().devices);
         Self::worker_arenas(&mut self.core, edited, &mut arenas)?;
         native.replace_dc_arenas(&self.core, arenas);
+        w.probe_cache = None;
         w.condense = None;
         w.full_direct_solved = false;
         w.constant_devices = None;

@@ -1,7 +1,13 @@
 //! Floquet test on the supplied Fourier orbit. Propagate charge perturbations
 //! so algebraic voltages and branch currents do not introduce unit multipliers.
 use super::{parallel, Circuit, HarmonicBalance, Jacobian, Z};
-use crate::{error, linear::Matrix, passive::eigen, sparse_lu::CscPattern, Node, Result, GROUND};
+use crate::{
+    error,
+    linear::Matrix,
+    passive::{eigen, eigen_block, eigen_blocks},
+    sparse_lu::CscPattern,
+    Node, Result, GROUND,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
@@ -143,13 +149,47 @@ fn driven_rows(
     Ok(rows)
 }
 
+// A voltage constraint between charge rows gives the step map an exact
+// nullspace. QR can return those algebraic modes on either side of zero.
+// Only the diagonal block passed to QR contributes to its backward error.
+// An isolated scalar is already an eigenvalue, however small it is.
+fn any_step_mode(step: &[Vec<Z>], reject: impl Fn(Z) -> bool) -> Result<bool> {
+    for block in eigen_blocks(step) {
+        if let [i] = block[..] {
+            let z = step[i][i];
+            if !z.is_finite() || z != Z::default() && reject(z) {
+                return Ok(true);
+            }
+            continue;
+        }
+        let map = if block.len() == step.len() {
+            step.to_vec()
+        } else {
+            block
+                .iter()
+                .map(|&i| block.iter().map(|&j| step[i][j]).collect())
+                .collect()
+        };
+        let norm = map
+            .iter()
+            .map(|row| row.iter().map(|z| z.abs()).sum::<f64>())
+            .fold(0., f64::max);
+        let zero = 64. * f64::EPSILON * norm.min(1.);
+        if eigen_block(map)?
+            .into_iter()
+            .any(|z| !z.is_finite() || z.abs() > zero && reject(z))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
-    if eigen(step.to_vec())?.into_iter().any(|z| {
-        z != Z::default()
-            && (!z.is_finite()
-                || ((z - Z::new(1., 0.)).norm2() * count as f64 > 0.25
-                    && z.norm2() >= z.re - 32. * f64::EPSILON * z.abs()))
-    }) {
+    if any_step_mode(step, |z| {
+        (z - Z::new(1., 0.)).norm2() * count as f64 > 0.25
+            && z.norm2() >= z.re - 32. * f64::EPSILON * z.abs()
+    })? {
         return Err(error(
             "HB PNoise Floquet stability undecidable for an unresolved non-decaying mode",
         ));
@@ -213,14 +253,11 @@ impl ChargeBlocks {
             }
             // For a constant pencil b = alpha/(alpha-s). A finite pole
             // decays exactly when |b|² < Re(b), independent of mesh damping.
-            let map = block
+            let map: Vec<_> = block
                 .iter()
                 .map(|&i| block.iter().map(|&j| self.first[i][j]).collect())
                 .collect();
-            if eigen(map)?.iter().any(|b| {
-                !b.is_finite()
-                    || *b != Z::default() && b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
-            }) {
+            if any_step_mode(&map, |b| b.norm2() >= b.re - 64. * f64::EPSILON * b.abs())? {
                 return Err(error("HB PNoise requires a stable orbit with all Floquet multipliers inside the unit circle"));
             }
         }
@@ -485,6 +522,19 @@ pub(in crate::circuit) struct Certificate {
     result: Result<()>,
 }
 
+// A device can distinguish the sign of zero in a synthesized bias. Match
+// every coefficient bit, including the imaginary parts of zero harmonics.
+fn same_orbit(a: &HarmonicBalance, b: &HarmonicBalance) -> bool {
+    a.frequency_hz.to_bits() == b.frequency_hz.to_bits()
+        && a.harmonics.len() == b.harmonics.len()
+        && a.harmonics.iter().zip(&b.harmonics).all(|(x, y)| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(u, v)| {
+                    u.re.to_bits() == v.re.to_bits() && u.im.to_bits() == v.im.to_bits()
+                })
+        })
+}
+
 pub(super) fn check(
     c: &Circuit,
     orbit: &HarmonicBalance,
@@ -500,8 +550,7 @@ pub(super) fn check(
     if let Some(saved) = &workspace.hb_stability {
         if saved.core.ptr_eq(&core)
             && saved.channels.ptr_eq(&channels)
-            && saved.orbit.frequency_hz == orbit.frequency_hz
-            && saved.orbit.harmonics == orbit.harmonics
+            && same_orbit(&saved.orbit, orbit)
         {
             return saved.result.clone();
         }
@@ -836,6 +885,15 @@ mod tests {
         check(&circuit, &orbit, &fine, &coarse, |_| {
             panic!("recomputed cached Floquet spectrum")
         })?;
+        for z in [Z::new(-0., 0.), Z::new(-0., -0.)] {
+            orbit.harmonics[1][0] = z;
+            let before = count.get();
+            check(&circuit, &orbit, &fine, &coarse, refine)?;
+            assert!(
+                count.get() > before,
+                "reused certificate across a zero sign change"
+            );
+        }
         orbit.harmonics[1][0].re = 1.;
         let growth = 0.005;
         let err = check(
@@ -888,6 +946,67 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("undecidable"), "{err}");
         }
+    }
+
+    #[test]
+    fn stable_rc_cannot_mask_a_stiff_growing_scalar() {
+        let mesh = |count| {
+            (0..count)
+                .map(|i| {
+                    let theta = std::f64::consts::TAU * i as f64 / count as f64;
+                    let mut g = Matrix::new(2);
+                    let mut c = Matrix::new(2);
+                    g.add(0, 0, 1.);
+                    g.add(1, 1, -1. - 0.25 * theta.cos());
+                    c.add(0, 0, 1.);
+                    c.add(1, 1, 1e-17);
+                    (g, c)
+                })
+                .collect::<Vec<_>>()
+        };
+        // The second pole grows throughout the period, but backward Euler
+        // maps it to a tiny negative value on both meshes.
+        for workers in [1, 20] {
+            let err = certify(&mesh(64), &mesh(32), None, 1., &[], workers, |n| {
+                Ok(mesh(n))
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unresolved non-decaying mode"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn algebraic_step_roundoff_is_relative_to_the_map() -> Result<()> {
+        for scale in [0.5, 1e-12] {
+            // A coupled block with eigenvalues scale and z. Only a root
+            // computed within this block can incur QR error at its scale.
+            let step = |z| {
+                let a = Z::new(0.5 * (scale + z), 0.);
+                let b = Z::new(0.5 * (scale - z), 0.);
+                let zero = Z::default();
+                vec![
+                    vec![a, b, zero],
+                    vec![b, a, zero],
+                    vec![zero, zero, Z::new(0.5, 0.)],
+                ]
+            };
+            check_resolved_step(&step(-scale * f64::EPSILON), 64)?;
+            assert!(check_resolved_step(&step(-scale * 1e-10), 64).is_err());
+        }
+        // A large off-diagonal gain must not hide a resolved growing pole.
+        let mut feedforward = vec![
+            vec![Z::new(0.5, 0.), Z::new(1e6, 0.)],
+            vec![Z::default(), Z::new(-1e-18, 0.)],
+        ];
+        assert!(check_resolved_step(&feedforward, 64).is_err());
+        for z in [-0., 1e-18] {
+            feedforward[1][1].re = z;
+            check_resolved_step(&feedforward, 64)?;
+        }
+        Ok(())
     }
 
     fn identity_pencil(n: usize) -> Jacobian {

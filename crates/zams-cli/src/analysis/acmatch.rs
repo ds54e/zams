@@ -71,15 +71,14 @@ pub(super) type Ratio = [Vec<Drive>; 2];
 pub(super) fn ratio(deck: &LoadedDeck, flags: &Flags) -> Result<Option<Ratio>> {
     let drive = |name: &str, weight| -> Result<Drive> {
         let name = deck.element_name(name.trim())?;
-        let e = deck
-            .elements()
-            .iter()
-            .find(|e| matches!(e.kind, 'i' | 'v') && e.name.eq_ignore_ascii_case(name))
+        let (source, voltage, _) = deck
+            .independent_sources()
+            .find(|(source, _, _)| source.eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("unknown independent source {name}"))?;
-        let source = if e.kind == 'i' {
-            XfSource::Current(e.name.clone())
+        let source = if voltage {
+            XfSource::Voltage(source.to_owned())
         } else {
-            XfSource::Voltage(e.name.clone())
+            XfSource::Current(source.to_owned())
         };
         Ok((source, Complex64::new(weight, 0.)))
     };

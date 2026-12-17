@@ -54,7 +54,7 @@ With .option savecurrents, omitting --probe selects all available named branch c
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --threads N          Analog solver worker budget, 1..20 (default 1)
-  --profile            Report initialization and transient stage times and trajectory hash on stderr
+  --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
                        plus a startup_timings= JSON record in nanoseconds per run.
   --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
                        --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
@@ -71,7 +71,16 @@ Transient solver options (omit on|off to enable a switch)
   --step-ladder [on|off]   Round adaptive steps to eight levels per octave (default off)
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1)
   --tral [on|off]          Enable transient device latency (default on where supported)
-  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)";
+  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
+Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
+Use the same solver options when restarting a checkpoint.";
+
+pub(super) fn is_switch(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--condense" | "--step-ladder" | "--tral" | "--tral-certify"
+    )
+}
 
 /// Per-run wall times are separate from deterministic solver counters.
 #[derive(Default)]
@@ -189,6 +198,25 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         1
     };
+    // Validate explicit options before loading any deck or native model.
+    let condense = crate::on_off(&flags, "--condense")?;
+    let step_ladder = crate::on_off(&flags, "--step-ladder")?;
+    let chord_depth = flags
+        .get("--chord-depth")
+        .map(|s| {
+            crate::integer::<u8>(s)
+                .ok()
+                .filter(|n| (1..=4).contains(n))
+                .ok_or_else(|| {
+                    format!("--chord-depth requires an integer from 1 through 4, got {s:?}")
+                })
+        })
+        .transpose()?;
+    let requested_tral = crate::on_off(&flags, "--tral")?;
+    let certify = crate::on_off(&flags, "--tral-certify")?.unwrap_or(false);
+    if certify && requested_tral == Some(false) {
+        return Err("--tral-certify requires --tral on".into());
+    }
     let mut probes = flags
         .get("--probe")
         .into_iter()
@@ -222,41 +250,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let mut shared_parse = load_start.map(|start| start.elapsed());
-    let mode = |flag: &str, default: bool| -> Result<bool> {
-        match flags.get(flag).map(String::as_str) {
-            None => Ok(default),
-            Some("" | "on") => Ok(true),
-            Some("off") => Ok(false),
-            Some(value) => Err(format!("{flag} requires on or off, got {value:?}").into()),
-        }
-    };
-    let condense = mode("--condense", false)?;
-    let step_ladder = mode("--step-ladder", false)?;
-    let chord_depth = flags
-        .get("--chord-depth")
-        .map(|s| {
-            crate::integer::<usize>(s)
-                .ok()
-                .filter(|n| (1..=4).contains(n))
-                .map(|n| n as u8)
-                .ok_or("--chord-depth requires an integer from 1 through 4")
-        })
-        .transpose()?;
     let supports_tral = plan
         .typed_ir()
         .is_none_or(|ir| ir.capabilities().contains(Capabilities::TRAL));
-    let tral_enabled = mode("--tral", supports_tral)?;
-    let certify = mode("--tral-certify", false)?;
-    if tral_enabled && !supports_tral {
+    if certify && !supports_tral {
+        return Err("--tral-certify requires typed device TRAL support".into());
+    }
+    if requested_tral == Some(true) && !supports_tral {
         return Err("--tral on requires typed device TRAL support".into());
     }
-    if certify && !tral_enabled {
-        return Err("--tral-certify requires --tral on".into());
-    }
-    let tral = tral_enabled.then_some(TralConfig {
-        certify,
-        ..TralConfig::default()
-    });
+    let tral = requested_tral
+        .unwrap_or(supports_tral)
+        .then_some(TralConfig {
+            certify,
+            ..TralConfig::default()
+        });
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
@@ -331,11 +339,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         (json != Some("-") && destination.is_none()).then(|| TransientCsv::new(&mut result));
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
+    let mut osdi_warnings = std::collections::BTreeSet::new();
     let mut condense_notice_emitted = false;
+    let mut delay_notice_emitted = false;
     for point in 0..plan.template.point_count() {
         let mut timings = StartupTimings::default();
         let point_start = profile.then(Instant::now);
         let deck = plan.point(point, &plan.models)?;
+        for warning in deck.osdi_warnings(true) {
+            if osdi_warnings.insert(warning.clone()) {
+                eprintln!("{warning}");
+            }
+        }
         if let Some(start) = point_start {
             // Charge shared input and plan work only to the first sweep point.
             timings.osdi_load = deck.osdi_load;
@@ -451,11 +466,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(preset) = flags.get("--errpreset") {
             config.errpreset = preset.parse()?;
         }
-        config.condense = condense;
-        config.step_ladder = step_ladder;
-        if let Some(depth) = chord_depth {
-            config.chord_depth = depth;
-        }
+        config.condense = condense.unwrap_or(config.condense);
+        config.step_ladder = step_ladder.unwrap_or(config.step_ladder);
+        config.chord_depth = chord_depth.unwrap_or(config.chord_depth);
         config.tral = tral;
         config.osdi_workers = workers;
         let resistances = deck.resistances(&circuit)?;
@@ -477,7 +490,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if certify && !tral_enabled {
             return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
         }
-        if condense && tral_enabled && !condense_notice_emitted {
+        if requested_tral == Some(true) && !tral_enabled && !delay_notice_emitted {
+            eprintln!("--tral on requested, but delay history disables TRAL for this circuit");
+            delay_notice_emitted = true;
+        }
+        if sim.config.condense && tral_enabled && !condense_notice_emitted {
             eprintln!("With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)");
             condense_notice_emitted = true;
         }
@@ -747,6 +764,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     write!(diagnostics, r#","startup_timings":{record}"#)?;
                 }
                 let stats = sim.circuit.newton_timing();
+                let latency = sim.tral_stats();
+                eprintln!(
+                    "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}",
+                    sim.config.condense,
+                    sim.config.step_ladder,
+                    sim.config.chord_depth,
+                    sim.config.tral.is_some_and(|t| t.certify),
+                    stats.condensed_rows,
+                    stats.condense_fallbacks,
+                    latency.certify_evals,
+                    latency.defect_wakes,
+                );
                 eprintln!(
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
                     sim.stats.accepted - accepted,

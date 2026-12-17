@@ -334,8 +334,24 @@ impl<'a> TrialBindings<'a> {
         })
     }
 
-    pub(super) fn value(&mut self, name: &str) -> Result<f64> {
-        Ok(self.devices.get(name)?.value)
+    // Guards and LIST operands may themselves select a correlation coefficient.
+    // Wait for a varied dependency before binding the statistical model.
+    pub(super) fn varied(
+        samples: &mut Option<Self>,
+        name: &str,
+        scope: &'a Scope,
+        defs: &'a Defs,
+        seed: DrawKey<'a>,
+        trial: &'a Trial<'a>,
+    ) -> Result<Option<f64>> {
+        if trial.stats.laws(name).is_none() {
+            return Ok(None);
+        }
+        let bindings = match samples {
+            Some(bindings) => bindings,
+            None => samples.insert(Self::new(scope, defs, seed, trial)?),
+        };
+        Ok(Some(bindings.devices.get(name)?.value))
     }
 }
 
@@ -474,7 +490,8 @@ pub(crate) fn sample_hierarchy(
     key: DrawKey,
     trial: Option<&Trial>,
 ) -> Result<Vec<SpiceLine>> {
-    let root = Block::read(&mut layout.lines.iter(), None)?;
+    let mut root = Block::read(&mut layout.lines.iter(), None)?;
+    root.swaps.clone_from(&layout.swaps);
     let mut expansion = Expansion {
         seed: key,
         statistics: trial,

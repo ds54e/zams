@@ -450,6 +450,28 @@ pub(crate) struct DiodeCharge {
     pub(crate) cap: DiodeCapacitance,
 }
 
+impl DiodeCharge {
+    /// Charge only. MOS1 owns the diffusion current and its voltage limiting.
+    pub(crate) fn mos_junction(
+        nodes: [Node; 2],
+        cj: f64,
+        pb: f64,
+        grading: f64,
+        fc: f64,
+        (kelvin, nominal): (f64, f64),
+    ) -> crate::Result<Self> {
+        let (cj, pb) = DiodeCapacitance::mos_junction(cj, pb, grading, kelvin, nominal)?;
+        Ok(Self {
+            nodes,
+            cap: DiodeCapacitance::new(cj, pb, grading, fc, 0.)?,
+            level_one: false,
+            isat: 0.,
+            vt: K_OVER_Q * kelvin,
+            breakdown: None,
+        })
+    }
+}
+
 impl DeviceEval for DiodeCharge {
     fn ac_charge_curvature(&self, v: f64) -> Option<f64> {
         let DiodeCapacitance { cjo, vj, m, fc, tt } = self.cap;
@@ -647,6 +669,7 @@ impl FoundryDiodeModel {
         builder: &mut crate::CircuitBuilder,
         nodes: [Node; 2],
         model: DiodeModel,
+        temp: f64,
     ) -> crate::Result<()> {
         if !self.pj.is_finite() || self.pj < 0. {
             return Err(crate::error(format!(
@@ -656,7 +679,6 @@ impl FoundryDiodeModel {
         }
         let has_sidewall = self.pj > 0. && (self.jsw > 0. || self.cjp > 0.);
         let area = diode_area(self.area, self.multiplier, has_sidewall)?;
-        let temp = builder.temp_c.unwrap_or(27.) + 273.15;
         let nominal = self.tnom + 273.15;
         let n = model.vt / (K_OVER_Q * nominal);
         let ns = self.ns.unwrap_or(n);
@@ -775,7 +797,7 @@ impl FoundryDiodeModel {
                 p
             } else {
                 let j = builder.private_node();
-                builder.diode_series_resistor(p, j, r);
+                builder.diode_series_resistor(p, j, r, temp);
                 j
             }
         };

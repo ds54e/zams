@@ -32,6 +32,10 @@ Greverse n 0 p 0 0.8m
 ";
 const GRID: &str = "dec 4 1 1meg";
 
+fn ngspice() -> PathBuf {
+    zams_cli::env_compat::executable_path(osdi_dir::osdi_dir().join("bin").join("ngspice"))
+}
+
 struct Bench(PathBuf);
 impl Bench {
     fn new(name: &str) -> Self {
@@ -66,10 +70,7 @@ impl Bench {
             .collect()
     }
     fn oracle(&self, body: &str, setup: &str, analysis: &str, vectors: &str) -> Vec<Vec<f64>> {
-        let ng = osdi_dir::osdi_dir()
-            .join("bin/ngspice")
-            .canonicalize()
-            .unwrap();
+        let ng = ngspice().canonicalize().unwrap();
         assert!(
             success(Command::new(&ng).arg("--version").output().unwrap()).contains("ngspice-47")
         );
@@ -172,7 +173,7 @@ fn poly_sources_match_dc_polynomials_and_ac_derivatives() {
 #[test]
 fn ngspice47_poly_sources_match_across_dc_sweep() {
     let bench = Bench::new("poly-oracle");
-    let reference = if osdi_dir::osdi_dir().join("bin/ngspice").is_file() {
+    let reference = if ngspice().is_file() {
         bench.oracle(POLY, "", "dc Vdrive -1 3 1", "v(out) v(g)")
     } else {
         // Same ngspice-47 wrdata sweep, for checkouts without the oracle bundle.
@@ -538,7 +539,7 @@ fn table_sources_stamp_scoped_values_and_ac_gains() {
 #[test]
 fn ngspice47_table_dc_ac_and_transient() {
     let bench = Bench::new("table-oracle");
-    let live = osdi_dir::osdi_dir().join("bin/ngspice").is_file();
+    let live = ngspice().is_file();
     let oracle = |case: &str, deck: &str, analysis: &str, vectors: &str| -> Vec<Vec<f64>> {
         if live {
             return bench.oracle(deck, "", analysis, vectors);
@@ -679,7 +680,7 @@ fn laplace_orders_zero_through_eight_match_analytic_ac() {
 
 #[test]
 fn laplace_ngspice47_s_xfer() {
-    if !osdi_dir::osdi_dir().join("bin/ngspice").is_file() {
+    if !ngspice().is_file() {
         return;
     }
     let bench = Bench::new("laplace-xspice");

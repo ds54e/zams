@@ -174,3 +174,68 @@ fn zero_coupling_preserves_ramp_current() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sinusoidal_current_starts_secondary_at_mutual_voltage() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [p, s] = ["p", "s"].map(|name| b.node(name));
+    b.current(
+        GROUND,
+        p,
+        Source::Analytic(AnalyticWaveform::parse(
+            "sin",
+            &[0., 0.01, 1e3],
+            1e-6,
+            1e-3,
+        )?),
+    );
+    let ip = b.inductor(p, GROUND, 0.01);
+    let is = b.inductor(s, GROUND, 0.04);
+    couple(&mut b, ip, is, 0.01, 0.99);
+    let c = b.build()?;
+    let omega = std::f64::consts::TAU * 1000.;
+    let peak = 0.99 * 0.02 * 0.01 * omega;
+    for method in [
+        Method::SpiceTrap,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+        Method::Gear2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.clone(),
+                Config {
+                    method,
+                    osdi_workers,
+                    initial_step: 1e-8,
+                    max_step: 1e-6,
+                    rtol: 1e-4,
+                    atol: 1e-6,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            assert_eq!(sim.voltage(s), 0.);
+            let mut step = sim.step(1e-3)?.0;
+            let first = step.node_at(s, 0.);
+            assert!((first - peak).abs() < 1e-12, "{method:?} {first}");
+            // Sample the default method on the FFT grid, including t = 0+.
+            if method == Method::SpiceTrap {
+                for i in 0..512 {
+                    let t = i as f64 * 1e-3 / 512.;
+                    while t >= step.end {
+                        step = sim.step(1e-3)?.0;
+                    }
+                    let v = step.node_at(s, (t - step.start) / (step.end - step.start));
+                    assert!((v - peak * (omega * t).cos()).abs() < 1e-4, "{i}: {v}");
+                }
+            }
+            sim.advance(1e-3)?;
+            assert!((sim.voltage(s) - peak).abs() < 1e-3);
+            Ok((first.to_bits(), sim.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}

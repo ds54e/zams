@@ -1,0 +1,1836 @@
+//! Instance bindings override cell bindings, which override the default liblist.
+//! A liblist searches sibling views in order. Explicit spice ends the search.
+//! IE fields cascade down case-sensitive instance paths.
+//! In an IEEE `use [library.]view` rule only the cell selects the view.
+//! An alternate implementation is a sibling subcircuit with the same ordered
+//! pins and a __osdi, __svrnm, __rtl or __veryl suffix. The adapter supplies the device
+//! or bridge. Missing adapters are errors unless a binding explicitly permits
+//! SPICE fallback, e.g. `config inst=X1 view=rtl fallback=spice` in amsd or
+//! `{"views":{"X1":{"view":"rtl","fallback":"spice"}}}` in native JSON.
+use crate::Result;
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use zams_cli::cosim_config::{
+    reader::{identifier, IeOverrides, Json},
+    IeCard, Supply,
+};
+use zams_vams::{
+    tokenize, Diagnostic, TokenKind, VerylCompilationPlan, VerylProject, VerylRunnerContract,
+};
+
+/// Front-end adapter choices include Veryl independently of the standalone
+/// co-simulation JSON schema.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum View {
+    #[default]
+    Spice,
+    Osdi,
+    SvRnm,
+    Rtl,
+    Veryl,
+}
+
+/// Keep the IEEE design name for hierarchy matching. Plain netlists have
+/// an anonymous root, conventionally qualified as `top`.
+#[derive(Clone, Default)]
+pub(crate) struct Config {
+    design: Option<String>,
+    pub views: BTreeMap<String, View>,
+    instance_lists: BTreeMap<String, Vec<View>>,
+    cells: BTreeMap<String, Vec<View>>,
+    default_list: Vec<View>,
+    pub(crate) fallback: BTreeSet<String>,
+    pub default_ie: IeCard,
+    pub ie_cards: BTreeMap<String, IeCard>,
+    // A deck can add a parent or a child of a standalone card. Keep
+    // explicit fields so either direction can be resolved after merging.
+    overrides: BTreeMap<String, Overrides>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("design", &self.design)
+            .field("views", &self.views)
+            .field("default_ie", &self.default_ie)
+            .field("ie_cards", &self.ie_cards)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    fn searches_cells(&self) -> bool {
+        !self.cells.is_empty() || !self.default_list.is_empty()
+    }
+
+    pub(crate) fn needs_hierarchy(&self) -> bool {
+        self.searches_cells()
+            || !self.instance_lists.is_empty()
+            || !self.views.is_empty()
+            || !self.ie_cards.is_empty()
+    }
+
+    pub(crate) fn has_binding_at_or_under(&self, path: &str) -> bool {
+        let matches_path = |key: &str| {
+            let normalized = self.relative(key).unwrap_or(key);
+            normalized == path
+                || normalized
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        };
+        self.views
+            .iter()
+            .any(|(key, view)| *view != View::Spice && matches_path(key))
+            || self.instance_lists.iter().any(|(key, list)| {
+                list.iter().any(|view| *view != View::Spice) && matches_path(key)
+            })
+    }
+
+    fn root(&self) -> &str {
+        self.design.as_deref().unwrap_or("top")
+    }
+
+    // Keep the source spelling for diagnostics, but treat a path starting
+    // at a top-level call the same as one qualified by the design name.
+    fn relative<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix(self.root())?.strip_prefix('.')
+    }
+
+    fn lookup<'a, T>(&self, map: &'a BTreeMap<String, T>, path: &str) -> Option<&'a T> {
+        if let Some(value) = map.get(path) {
+            return Some(value);
+        }
+        if let Some(relative) = self.relative(path) {
+            // A child named like the root must be explicitly qualified.
+            if relative == self.root() || self.relative(relative).is_some() {
+                return None;
+            }
+            map.get(relative)
+        } else if path != self.root() {
+            map.get(&format!("{}.{path}", self.root()))
+        } else {
+            None
+        }
+    }
+
+    pub fn view_for(&self, path: &str) -> View {
+        self.lookup(&self.views, path).copied().unwrap_or_default()
+    }
+
+    pub fn ie_for(&self, mut path: &str) -> IeCard {
+        loop {
+            if let Some(card) = self.lookup(&self.ie_cards, path) {
+                return *card;
+            }
+            let Some((parent, _)) = path.rsplit_once('.') else {
+                return self
+                    .ie_cards
+                    .get(self.root())
+                    .copied()
+                    .unwrap_or(self.default_ie);
+            };
+            path = parent;
+        }
+    }
+
+    pub fn with_embedded(self, src: &str) -> Result<Self> {
+        let tokens = tokenize(src).map_err(diagnostics)?;
+        crate::spectre::amsd::parse(self, src, &tokens)
+    }
+
+    pub(crate) fn set_fallback(&mut self, path: &str, name: &str) -> Result<()> {
+        if name != "spice" {
+            return Err(format!("{path}: expected fallback=spice, got {name:?}").into());
+        }
+        self.fallback.insert(path.into());
+        Ok(())
+    }
+
+    fn insert_view(&mut self, path: String, view: View) -> Result<()> {
+        if self.lookup(&self.views, &path).is_some()
+            || self.lookup(&self.instance_lists, &path).is_some()
+        {
+            return Err(format!("duplicate view for {path:?}").into());
+        }
+        self.views.insert(path, view);
+        Ok(())
+    }
+}
+
+fn diagnostics(errors: Vec<Diagnostic>) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn parse(src: &str) -> Result<Config> {
+    let start = src.strip_prefix('\u{feff}').unwrap_or(src).trim_start();
+    if start.starts_with('{') {
+        return native(src);
+    }
+    let tokens = tokenize(src).map_err(diagnostics)?;
+    match &tokens[0].kind {
+        TokenKind::Ident(s) if s == "amsd" => {
+            crate::spectre::amsd::parse(Config::default(), src, &tokens)
+        }
+        TokenKind::Ident(s) if s == "config" => {
+            let decl = zams_vams::parse_config(src).map_err(diagnostics)?;
+            let mut config = Config {
+                design: decl.design.rsplit('.').next().map(str::to_owned),
+                ..Default::default()
+            };
+            // The netlist has a single logical library, named by design.
+            let library = decl.design.split_once('.').map_or("work", |(lib, _)| lib);
+            for rule in decl.rules {
+                use zams_vams::{ConfigAction, ConfigSelector};
+                let selector = match &rule.selector {
+                    ConfigSelector::Default => "default",
+                    ConfigSelector::Instance(path) | ConfigSelector::Cell(path) => path,
+                };
+                let parse = |name: &str| {
+                    parse_view(selector, name).map_err(|e| format!("{}: {e}", rule.span))
+                };
+                let views = match rule.action {
+                    ConfigAction::Use(target) => {
+                        let view = parse(target.rsplit('.').next().unwrap())?;
+                        if let ConfigSelector::Instance(path) = rule.selector {
+                            instance_path(&path)?;
+                            config.insert_view(path, view)?;
+                            continue;
+                        }
+                        vec![view]
+                    }
+                    ConfigAction::Liblist(names) => names
+                        .iter()
+                        .map(|name| parse(name))
+                        .collect::<std::result::Result<_, _>>()?,
+                };
+                match rule.selector {
+                    ConfigSelector::Default => config.default_list = views,
+                    ConfigSelector::Instance(path) => {
+                        instance_path(&path)?;
+                        config.instance_lists.insert(path, views);
+                    }
+                    ConfigSelector::Cell(cell) => {
+                        let (lib, master) = cell.split_once('.').unwrap_or((library, &cell));
+                        if lib != library {
+                            return Err(format!(
+                                "{}: unknown library {lib:?} for cell {cell}",
+                                rule.span
+                            )
+                            .into());
+                        }
+                        if config
+                            .cells
+                            .insert(master.to_ascii_lowercase(), views)
+                            .is_some()
+                        {
+                            return Err(format!("{}: duplicate cell {cell}", rule.span).into());
+                        }
+                    }
+                }
+            }
+            Ok(config)
+        }
+        _ => Err("expected a native JSON object, amsd block or IEEE config".into()),
+    }
+}
+
+pub(crate) fn instance_path(path: &str) -> Result<()> {
+    for part in path.split('.') {
+        identifier(part).map_err(|e| format!("invalid instance path {path:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn bind(config: &mut Config, path: String, name: &str) -> Result<()> {
+    instance_path(&path)?;
+    let view = parse_view(&path, name)?;
+    config.insert_view(path, view)
+}
+
+fn parse_view(path: &str, name: &str) -> Result<View> {
+    Ok(match name {
+        "spice" => View::Spice,
+        "osdi" => View::Osdi,
+        "svrnm" => View::SvRnm,
+        "rtl" => View::Rtl,
+        "veryl" => View::Veryl,
+        _ => {
+            return Err(format!(
+                "unknown view {name:?} for {path:?}, expected spice, osdi, svrnm, rtl or veryl"
+            )
+            .into())
+        }
+    })
+}
+
+// Keep explicit fields until all ancestors are known. A flattened native
+// IeCard cannot distinguish an omitted field from an explicit reset to a
+// default value (including vsup=auto).
+#[derive(Clone, Default)]
+pub(crate) struct Overrides {
+    pub vsup: Option<Supply>,
+    pub params: IeOverrides,
+}
+
+fn native(src: &str) -> Result<Config> {
+    let mut json = Json::new(src, "co-simulation config");
+    let mut config = Config::default();
+    let mut cards = BTreeMap::new();
+    json.object(|key, j| match key {
+        "views" => j.object(|path, j| {
+            if !j.rest().starts_with('{') {
+                return bind(&mut config, path.into(), &j.string()?);
+            }
+            let mut view = None;
+            j.object(|field, j| match field {
+                "view" => {
+                    view = Some(j.string()?);
+                    Ok(())
+                }
+                "fallback" => config.set_fallback(path, &j.string()?),
+                _ => Err(format!("unknown view field {field} for {path}").into()),
+            })?;
+            bind(
+                &mut config,
+                path.into(),
+                &view.ok_or_else(|| format!("{path}: missing view"))?,
+            )
+        }),
+        "ie_cards" => j.object(|scope, j| {
+            if scope != "*" {
+                instance_path(scope)?;
+            }
+            let mut card = Overrides::default();
+            j.object(|field, j| {
+                if field != "vsup" {
+                    return card.params.field(field, j);
+                }
+                card.vsup = Some(if j.rest().starts_with('"') {
+                    if j.string()? != "auto" {
+                        return Err("vsup requires auto or a positive voltage".into());
+                    }
+                    Supply::Auto
+                } else {
+                    let volts = j.finite()?;
+                    if volts <= 0. {
+                        return Err("vsup requires auto or a positive voltage".into());
+                    }
+                    Supply::Volts(volts)
+                });
+                Ok(())
+            })
+            .map_err(|e| format!("IE card {scope:?}: {e}"))?;
+            cards.insert(scope.to_owned(), card);
+            Ok(())
+        }),
+        _ => Err(format!("unknown co-simulation config field {key:?}").into()),
+    })?;
+    if !json.rest().is_empty() {
+        return Err("trailing data after co-simulation config".into());
+    }
+    resolve(config, cards)
+}
+
+pub(crate) fn same_ie_settings(a: Option<&Config>, b: Option<&Config>) -> bool {
+    a.map(|c| (c.default_ie, &c.ie_cards)) == b.map(|c| (c.default_ie, &c.ie_cards))
+}
+
+pub(crate) fn resolve(mut config: Config, cards: BTreeMap<String, Overrides>) -> Result<Config> {
+    // Resolve the global and root cards first, then parents before children
+    // even when only one of them includes the root qualifier.
+    for (scope, fields) in cards {
+        if config.overrides.insert(scope.clone(), fields).is_some() {
+            return Err(format!("duplicate IE card {scope}").into());
+        }
+    }
+    config.default_ie = IeCard::default();
+    config.ie_cards.clear();
+    let mut cards: Vec<_> = config.overrides.iter().collect();
+    cards.sort_by_key(|(scope, _)| match scope.as_str() {
+        "*" => 0,
+        s if s == config.root() => 1,
+        s => 2 + config.relative(s).unwrap_or(s).matches('.').count(),
+    });
+    for (scope, fields) in cards {
+        if config.lookup(&config.ie_cards, scope).is_some() {
+            return Err(format!("duplicate IE card {scope}").into());
+        }
+        let base = config.ie_for(scope);
+        let card = IeCard {
+            vsup: fields.vsup.unwrap_or(base.vsup),
+            params: fields
+                .params
+                .apply(base.params)
+                .map_err(|e| format!("IE card {scope}: {e}"))?,
+        };
+        if scope == "*" {
+            config.default_ie = card;
+        } else {
+            config.ie_cards.insert(scope.clone(), card);
+        }
+    }
+    Ok(config)
+}
+
+/// Keep project inputs with the selected adapters across hierarchy expansion.
+pub(crate) type Swaps = Arc<Plan>;
+
+// Selectors use dots only between components. Keep the original case while
+// escaping literal dots and percent signs in netlist instance names.
+pub(super) fn child_path(parent: &str, instance: &str) -> String {
+    let part = zams_solve::escape_spice_name(instance);
+    if parent.is_empty() {
+        part.into_owned()
+    } else {
+        format!("{parent}.{part}")
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Plan {
+    swaps: BTreeMap<String, String>,
+    // Same relative instance keys as swaps. Adapter-only calls have no project.
+    veryl: BTreeMap<String, VerylRunnerContract>,
+    pub(crate) unavailable: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl Plan {
+    pub(super) fn adapter(&self, path: &str) -> Option<&String> {
+        self.swaps.get(path)
+    }
+
+    pub(super) fn has_path_or_descendant(&self, path: &str) -> bool {
+        self.swaps.keys().any(|key| {
+            key == path
+                || key
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    pub(super) fn warn(&mut self) {
+        for warning in self.warnings.drain(..) {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    pub(crate) fn into_swaps(mut self) -> Option<Swaps> {
+        self.warn();
+        (!self.swaps.is_empty()).then(|| Swaps::new(self))
+    }
+
+    pub(super) fn require_available(&self) -> Result<()> {
+        if self.unavailable.is_empty() {
+            Ok(())
+        } else {
+            Err(self.unavailable.join("\n").into())
+        }
+    }
+}
+
+fn suffix(view: View) -> Option<&'static str> {
+    match view {
+        View::Spice => None,
+        View::Osdi => Some("osdi"),
+        View::SvRnm => Some("svrnm"),
+        View::Rtl => Some("rtl"),
+        View::Veryl => Some("veryl"),
+    }
+}
+
+pub(super) fn check_spice(config: &Config, lines: &[zams_solve::SpiceLine]) -> Result<Plan> {
+    check_paths(config, &super::Block::read(&mut lines.iter(), None)?, false)
+}
+
+pub(crate) fn check_spectre(
+    config: &Config,
+    layout: &crate::spectre::sampling::Hierarchy,
+) -> Result<Plan> {
+    let root = super::Block::read(&mut layout.lines.iter(), None)?;
+    check_paths(config, &root, true)
+}
+
+// Cache negative lookups as well. Different include directories may share
+// a manifest, so inventory sources once per project per hierarchy walk.
+#[derive(Default)]
+struct VerylProjects {
+    dirs: BTreeMap<PathBuf, Option<Arc<VerylCompilationPlan>>>,
+    projects: BTreeMap<PathBuf, Arc<VerylCompilationPlan>>,
+}
+
+impl VerylProjects {
+    fn elaborate(
+        &mut self,
+        line: &zams_solve::SpiceLine,
+        master: &str,
+        pins: &[String],
+    ) -> Result<Option<VerylRunnerContract>> {
+        let Some(inputs) = self.resolve(line)? else {
+            return Ok(None);
+        };
+        Ok(Some(inputs.elaborate(master, pins)?))
+    }
+
+    fn resolve(
+        &mut self,
+        line: &zams_solve::SpiceLine,
+    ) -> Result<Option<Arc<VerylCompilationPlan>>> {
+        let Some(dir) = line.source.as_ref().and_then(|s| s.file.parent()) else {
+            return Ok(None);
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Some(found) = self.dirs.get(dir) {
+            return Ok(found.clone());
+        }
+        let found = match VerylProject::discover(dir)? {
+            None => None,
+            Some(project) => {
+                let entry = self.projects.entry(project.manifest_path.clone());
+                Some(match entry {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(Arc::new(project.compilation_plan()?)).clone()
+                    }
+                })
+            }
+        };
+        self.dirs.insert(dir.to_owned(), found.clone());
+        Ok(found)
+    }
+}
+
+// A static hierarchy can be checked once. Guarded SPICE calls instead feed
+// the same resolver as each selected block is expanded at a point.
+#[derive(Default)]
+pub(super) struct Resolver {
+    missing: BTreeMap<String, String>,
+    parents: BTreeSet<String>,
+    projects: VerylProjects,
+    plan: Plan,
+}
+
+struct Request<'a> {
+    config: &'a Config,
+    prefix: &'a str,
+    path: String,
+}
+
+impl Resolver {
+    pub(super) fn new(config: &Config) -> Result<Self> {
+        // Keep the sparse walk for exact paths. Broad rules require visiting all
+        // reachable calls, including descendants of a selected implementation.
+        let mut missing = BTreeMap::new();
+        let mut parents = BTreeSet::new();
+        for path in config
+            .ie_cards
+            .keys()
+            .chain(config.views.keys())
+            .chain(config.instance_lists.keys())
+        {
+            if path == config.root() {
+                let view = config
+                    .instance_lists
+                    .get(path)
+                    .map_or_else(|| config.view_for(path), |list| list[0]);
+                if let Some(view) = suffix(view) {
+                    return Err(format!(
+                        "{path}: {view} requires a subcircuit instance, not the design root"
+                    )
+                    .into());
+                }
+                continue;
+            }
+            let relative = config.relative(path).unwrap_or(path);
+            missing.insert(relative.to_owned(), path.clone());
+            for (i, _) in relative.match_indices('.') {
+                parents.insert(relative[..i].to_owned());
+                missing
+                    .entry(relative[..i].to_owned())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        Ok(Self {
+            missing,
+            parents,
+            ..Default::default()
+        })
+    }
+
+    fn request<'a>(&mut self, config: &'a Config, prefix: &'a str) -> Option<Request<'a>> {
+        let request = self.missing.remove(prefix);
+        if request.is_none() && !config.searches_cells() {
+            return None;
+        }
+        let path = request
+            .filter(|path| config.relative(path).unwrap_or(path) == prefix)
+            .unwrap_or_else(|| format!("{}.{prefix}", config.root()));
+        Some(Request {
+            config,
+            prefix,
+            path,
+        })
+    }
+
+    pub(super) fn active_adapter(
+        &mut self,
+        config: &Config,
+        prefix: &str,
+        line: &zams_solve::SpiceLine,
+        master: &str,
+        pins: usize,
+        owner: &super::Block<'_>,
+    ) -> Result<Option<&String>> {
+        let Some(request) = self.request(config, prefix) else {
+            return Ok(None);
+        };
+        self.select(request, line, master, pins, owner)
+    }
+
+    fn select(
+        &mut self,
+        request: Request<'_>,
+        line: &zams_solve::SpiceLine,
+        master: &str,
+        pins: usize,
+        owner: &super::Block<'_>,
+    ) -> Result<Option<&String>> {
+        let Request {
+            config,
+            prefix,
+            path,
+        } = request;
+        let path = path.as_str();
+        let child = &owner.children[master];
+        let choices = config
+            .views
+            .get(path)
+            .map(std::slice::from_ref)
+            .or_else(|| config.instance_lists.get(path).map(Vec::as_slice))
+            .or_else(|| config.cells.get(master).map(Vec::as_slice))
+            .unwrap_or(&config.default_list);
+        for (i, &choice) in choices.iter().enumerate() {
+            let Some(view) = suffix(choice) else { break };
+            child
+                .check_port_count(path, master, pins)
+                .map_err(|e| super::located(line, e))?;
+            let target = format!("{master}__{view}");
+            if let Some(adapter) = owner.children.get(&target) {
+                if adapter.ports != child.ports {
+                    let message = format!(
+                        "{path}: {view} view {target} pin mismatch: expected {:?}, got {:?}",
+                        child.ports, adapter.ports
+                    );
+                    return Err(super::located(line, message).into());
+                }
+                if choice == View::Veryl {
+                    if let Some(contract) = self
+                        .projects
+                        .elaborate(line, master, &child.ports)
+                        .map_err(|e| {
+                            super::located(line, format!("{path}: veryl view {target}: {e}"))
+                        })?
+                    {
+                        self.plan.veryl.insert(prefix.to_owned(), contract);
+                    }
+                }
+                self.plan.swaps.insert(prefix.to_owned(), target);
+                break;
+            }
+            if i + 1 == choices.len() {
+                let reason = if choices.len() == 1 {
+                    format!("{path}: {view} view unavailable for {master}: missing sibling subcircuit {target}")
+                } else {
+                    let targets = choices
+                        .iter()
+                        .filter_map(|&v| suffix(v))
+                        .map(|v| format!("{master}__{v}"))
+                        .collect::<Vec<_>>();
+                    format!(
+                        "{path}: liblist exhausted for {master}: missing sibling subcircuits {}",
+                        targets.join(", ")
+                    )
+                };
+                if config.fallback.contains(path) {
+                    self.plan.warnings.push(super::located(
+                        line,
+                        format!("{reason}; falling back to spice"),
+                    ));
+                } else {
+                    self.plan.unavailable.push(super::located(
+                        line,
+                        format!("{reason}; no implicit spice fallback"),
+                    ));
+                }
+            }
+        }
+        Ok(self.plan.adapter(prefix))
+    }
+
+    pub(super) fn finish(self) -> Result<Plan> {
+        if let Some((prefix, path)) = self.missing.first_key_value() {
+            let part = prefix.rsplit('.').next().unwrap();
+            return Err(format!(
+                "unmatched instance path {path:?} at {part:?}, instance names are case-sensitive"
+            )
+            .into());
+        }
+        Ok(self.plan)
+    }
+}
+
+pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: bool) -> Result<Plan> {
+    use super::{parse_header, split, Block};
+
+    let mut resolver = Resolver::new(config)?;
+    let mut pending = vec![(String::new(), vec![root], 0)];
+    while let Some((parent, frames, depth)) = pending.pop() {
+        let mut seen = BTreeMap::new();
+        let block = frames.last().unwrap();
+        let merged;
+        let lines = if block.changes.is_empty() {
+            &block.lines
+        } else {
+            merged = Block::merge(block.lines.clone(), block.changes.clone());
+            &merged
+        };
+        for &line in lines {
+            let (cmd, args) = split(&line.text);
+            // Spectre adds one synthetic x, including on mixed SPICE calls.
+            let part = if spectre {
+                let Some(name) = cmd.strip_prefix('x') else {
+                    continue;
+                };
+                name
+            } else if cmd.starts_with(['x', 'X']) {
+                cmd
+            } else {
+                continue;
+            };
+            let prefix = child_path(&parent, part);
+            if let Some(first) = seen.get(part) {
+                let mut message = format!("ambiguous instance path {prefix:?} at {part:?}");
+                if let Some(origin) = first {
+                    message.push_str(&format!(", first call at {origin}"));
+                }
+                return Err(super::located(line, message).into());
+            }
+            let Some(request) = resolver.request(config, &prefix) else {
+                continue;
+            };
+            seen.insert(part, line.source.as_ref());
+            let path = &request.path;
+            if depth >= super::MAX_INSTANCE_DEPTH {
+                return Err(super::located(
+                    line,
+                    format!("{path}: {}", super::instance_depth_error()),
+                )
+                .into());
+            }
+            let args = if spectre {
+                args.strip_prefix(".spectre_call ")
+                    .map_or(args, |a| split(a).1)
+            } else {
+                args
+            };
+            let (mut pins, _) = parse_header(args, str::to_ascii_lowercase, false)
+                .map_err(|e| super::located(line, format!("{path}: {e}")))?;
+            let master = pins
+                .pop()
+                .ok_or_else(|| super::located(line, format!("{path}: missing subcircuit name")))?;
+            let (index, child) = frames
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, frame)| frame.children.get(&master).map(|b| (i, b.as_ref())))
+                .ok_or_else(|| {
+                    super::located(line, format!("{path}: unknown subcircuit {master:?}"))
+                })?;
+            let target = resolver.select(request, line, &master, pins.len(), frames[index])?;
+            let selected = target.map_or(child, |name| frames[index].children[name].as_ref());
+            if config.searches_cells() || resolver.parents.contains(&prefix) {
+                // Siblings see their declaring scope, not the caller's private definitions.
+                let mut next = frames[..=index].to_vec();
+                next.push(selected);
+                pending.push((prefix, next, depth + 1));
+            }
+        }
+    }
+    resolver.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zams_solve::SpiceLine;
+
+    fn spice(src: &str) -> Vec<SpiceLine> {
+        src.lines()
+            .map(|text| SpiceLine {
+                text: text.into(),
+                source: None,
+            })
+            .collect()
+    }
+
+    fn resistances(cards: &crate::cards::Cards) -> Result<BTreeMap<String, f64>> {
+        let deck = crate::front::Template::new(cards, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        deck.elements()
+            .iter()
+            .filter(|e| e.kind == 'r')
+            .map(|e| Ok((e.nodes[0].clone(), crate::expr::scalar(&e.args[0])?)))
+            .collect()
+    }
+
+    #[test]
+    fn ieee_liblist_search_stays_in_the_masters_declaring_scope() -> Result<()> {
+        let cards = crate::cards::Cards {
+            lines: spice(
+                ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt leaf__rtl p
+R1 p 0 20
+.ends
+.subckt stage p
+.subckt leaf p
+R1 p 0 30
+.ends
+.subckt leaf__osdi p
+R1 p 0 40
+.ends
+Xu p leaf
+.ends
+Xa a stage
+Xb b leaf
+Xc c leaf",
+            ),
+            cosim_config: Some(parse(
+                "config c; design chip;
+                cell leaf liblist rtl osdi spice;
+                instance chip.Xc liblist osdi spice rtl;
+                endconfig",
+            )?),
+            ..Default::default()
+        };
+        // The local leaf has no local RTL adapter. Xc stops at spice before RTL.
+        assert_eq!(
+            resistances(&cards)?,
+            BTreeMap::from([("a".into(), 40.), ("b".into(), 20.), ("c".into(), 10.)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn amsd_fallback_is_local_to_one_call_of_a_shared_master() -> Result<()> {
+        let lines = spice(".subckt leaf p\n.ends\nXa a leaf\nXb b leaf");
+        let cfg = parse(
+            "amsd { config inst=Xa view=rtl fallback=spice;
+                     config inst=Xb view=rtl }",
+        )?;
+        let plan = check_spice(&cfg, &lines)?;
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].contains("Xa: rtl view unavailable"));
+        assert_eq!(plan.unavailable.len(), 1);
+        let err = plan.require_available().unwrap_err().to_string();
+        assert!(err.contains("Xb: rtl view unavailable"), "{err}");
+        assert!(!err.contains("Xa"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn ieee_instance_over_cell_over_default_in_either_order() -> Result<()> {
+        let lines = spice(
+            ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt leaf__rtl p
+R1 p 0 20
+.ends
+.subckt leaf__osdi p
+R1 p 0 30
+.ends
+.subckt other p
+R1 p 0 40
+.ends
+.subckt other__rtl p
+R1 p 0 50
+.ends
+.subckt stage p
+Xu p leaf
+.ends
+Xa a stage
+Xb b stage
+Xc c LEAF
+Xd d other",
+        );
+        let mut rules = [
+            "default liblist svrnm rtl spice;",
+            "cell work.leaf liblist osdi rtl;",
+            "instance chip.Xa.Xu use spice;",
+            "instance chip.Xc liblist svrnm rtl osdi;",
+        ];
+        for _ in 0..2 {
+            let cards = crate::cards::Cards {
+                lines: lines.clone(),
+                cosim_config: Some(parse(&format!(
+                    "config c; design work.chip; {} endconfig",
+                    rules.join(" ")
+                ))?),
+                ..Default::default()
+            };
+            assert_eq!(
+                resistances(&cards)?,
+                BTreeMap::from([
+                    ("a".into(), 10.),
+                    ("b".into(), 30.),
+                    ("c".into(), 20.),
+                    ("d".into(), 50.)
+                ])
+            );
+            rules.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ieee_spectre_cell_rules_follow_replaced_parent() -> Result<()> {
+        let src = "simulator lang=spectre
+subckt leaf (p)
+R1 (p 0) resistor r=1
+ends leaf
+subckt leaf__rtl (p)
+R1 (p 0) resistor r=42
+ends leaf__rtl
+subckt stage (p)
+R2 (p 0) resistor r=2
+ends stage
+subckt stage__osdi (p)
+u (p) leaf
+ends stage__osdi
+inst (a) stage
+";
+        let mut cards = crate::cards::Cards {
+            cosim_config: Some(parse(
+                "config c; design chip;
+                cell stage use work.osdi; default liblist rtl spice; endconfig",
+            )?),
+            ..Default::default()
+        };
+        crate::spectre::Template::read(src, Path::new("views.scs"), Path::new("."), &mut cards)?;
+        assert_eq!(resistances(&cards)?, BTreeMap::from([("a".into(), 42.)]));
+        Ok(())
+    }
+
+    #[test]
+    fn ieee_binding_diagnostics_keep_selector_and_location() -> Result<()> {
+        for (rule, expected) in [
+            (
+                "cell leaf use bad;",
+                "unknown view \"bad\" for \"leaf\", expected spice, osdi, svrnm, rtl or veryl",
+            ),
+            ("default liblist rtl bad;", "unknown view"),
+            ("cell other.leaf use rtl;", "unknown library"),
+            (
+                "cell leaf use rtl; cell work.LEAF use spice;",
+                "duplicate cell",
+            ),
+        ] {
+            let err = parse(&format!("config c; design work.t;\n{rule} endconfig"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("2:") && err.contains(expected), "{err}");
+        }
+        let lines = spice(".subckt leaf p q\n.ends\nX1 a b leaf");
+        let cfg = parse(
+            "config c; design t; default liblist spice;
+            cell leaf use spice; instance t.X1 liblist osdi rtl; endconfig",
+        )?;
+        let err = check_spice(&cfg, &lines)?
+            .require_available()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("t.X1")
+                && err.contains("leaf__osdi, leaf__rtl")
+                && err.contains("no implicit spice fallback"),
+            "{err}"
+        );
+        let mut invalid = lines;
+        invalid.extend(spice(".subckt leaf__rtl q p\n.ends"));
+        let cfg = parse("config c; design t; cell leaf liblist rtl spice; endconfig")?;
+        let err = check_spice(&cfg, &invalid).unwrap_err().to_string();
+        assert!(
+            err.contains("t.X1") && err.contains("pin mismatch"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_errors_identify_the_call_site_and_instance() -> Result<()> {
+        let cfg = parse("amsd { config inst=top.X1 view=rtl }")?;
+        for (call, reason) in [
+            ("X1", "top.X1: missing subcircuit name"),
+            ("X1 a absent", "top.X1: unknown subcircuit \"absent\""),
+            (
+                "X1 a leaf\nX1 b leaf",
+                "ambiguous instance path \"X1\" at \"X1\", first call at calls.sp:16",
+            ),
+        ] {
+            let mut lines = spice(&format!(".subckt leaf p\n.ends\n{call}"));
+            for (i, line) in lines.iter_mut().rev().enumerate() {
+                line.source = Some(zams_solve::SourceLine {
+                    file: Path::new("calls.sp").to_owned().into(),
+                    line: 17 - i,
+                });
+            }
+            let err = check_spice(&cfg, &lines).unwrap_err().to_string();
+            assert!(err.contains("calls.sp:17") && err.contains(reason), "{err}");
+        }
+        let err = check_spice(&cfg, &spice("x1 a leaf"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("top.X1") && err.contains("case-sensitive"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alter_views_follow_each_replacement_master() -> Result<()> {
+        let src = format!(
+            "{VIEW_MASTERS}X1 a first
+.alter
+X1 a second
+.alter"
+        );
+        let mut cards = crate::cards::Cards {
+            lines: spice(&src),
+            cosim_config: Some(parse(r#"{"views":{"X1":"rtl"}}"#)?),
+            ..Default::default()
+        };
+        let template = crate::front::Template::new(&cards, 0)?;
+        for (epoch, expected) in [10., 20., 10.].into_iter().enumerate() {
+            let deck = template.elaborate(epoch, &mut BTreeSet::new())?.0;
+            assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, expected);
+        }
+        cards.lines = spice(&src.replace("second__rtl", "other"));
+        let err = resistances(&cards).unwrap_err().to_string();
+        assert!(
+            err.contains("missing sibling subcircuit second__rtl"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    const VIEW_MASTERS: &str = ".subckt first p
+R1 p 0 1
+.ends
+.subckt first__rtl p
+R1 p 0 10
+.ends
+.subckt second p
+R1 p 0 2
+.ends
+.subckt second__rtl p
+R1 p 0 20
+.ends
+";
+
+    #[test]
+    fn inactive_alter_replacement_keeps_active_master_view() -> Result<()> {
+        let mut cards = crate::cards::Cards {
+            lines: spice(&format!(
+                "{VIEW_MASTERS}X1 a first
+.alter
+.if 0
+X1 a second
+.endif"
+            )),
+            cosim_config: Some(parse(r#"{"views":{"X1":"rtl"}}"#)?),
+            ..Default::default()
+        };
+        let template = crate::front::Template::new(&cards, 0)?;
+        for epoch in 0..2 {
+            let deck = template.elaborate(epoch, &mut BTreeSet::new())?.0;
+            assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 10.);
+        }
+        cards.lines = spice(&format!(
+            "{VIEW_MASTERS}.step param pick list 0 1
+X1 a first
+.alter
+.if pick
+X1 a second
+.endif"
+        ));
+        let template = crate::front::Template::new(&cards, 0)?;
+        for (point, expected) in [10., 10., 10., 20.].into_iter().enumerate() {
+            let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
+            assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_nested_views_follow_each_instances_parameters() -> Result<()> {
+        let src = format!(
+            "{VIEW_MASTERS}.subckt stage p pick=0
+.if pick
+X1 p second
+.else
+X1 p first
+.endif
+.ends
+Xa a stage pick=0
+Xb b stage pick=1"
+        );
+        let mut cards = crate::cards::Cards {
+            lines: spice(&src),
+            cosim_config: Some(parse(r#"{"views":{"Xa.X1":"rtl","top.Xb.X1":"rtl"}}"#)?),
+            ..Default::default()
+        };
+        assert_eq!(
+            resistances(&cards)?,
+            BTreeMap::from([("a".into(), 10.), ("b".into(), 20.)])
+        );
+        let missing = src.replace("second__rtl", "other");
+        cards.lines = spice(&missing.replace("pick=1", "pick=0"));
+        assert_eq!(resistances(&cards)?["b"], 10.);
+        cards.lines = spice(&missing);
+        let err = resistances(&cards).unwrap_err().to_string();
+        assert!(
+            err.contains("top.Xb.X1") && err.contains("second__rtl"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_instance_does_not_consume_or_inherit_nested_view() -> Result<()> {
+        let src = ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt leaf__rtl p
+R1 p 0 20
+.ends
+.subckt stage p
+X2 p leaf
+.ends
+X1.X2 literal leaf
+X1 nested stage";
+        let mut cards = crate::cards::Cards {
+            lines: spice(src),
+            cosim_config: Some(parse(r#"{"views":{"X1.X2":"rtl"}}"#)?),
+            ..Default::default()
+        };
+        assert_eq!(
+            resistances(&cards)?,
+            BTreeMap::from([("literal".into(), 10.), ("nested".into(), 20.)])
+        );
+        cards.lines = spice(&src.replace("X2 p leaf", "X3 p leaf"));
+        let err = resistances(&cards).unwrap_err().to_string();
+        assert!(err.contains("unmatched instance path \"X1.X2\""), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_swaps_are_per_call_even_when_parent_is_shared() -> Result<()> {
+        let lines = spice(
+            ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt leaf__osdi p
+R1 p 0 20
+.ends
+.subckt leaf__svrnm p
+R1 p 0 30
+.ends
+.subckt leaf__rtl p
+R1 p 0 40
+.ends
+.subckt stage q
+Xinner q leaf
+.ends
+Xa a stage
+Xb b stage
+Xc c stage
+Xd d stage
+Xe e stage",
+        );
+        let cards = crate::cards::Cards {
+            lines,
+            cosim_config: Some(parse(
+                r#"{"views":{"top.Xa.Xinner":"spice","Xb.Xinner":"osdi",
+                "Xc.Xinner":"svrnm","top.Xd.Xinner":"rtl"}}"#,
+            )?),
+            ..Default::default()
+        };
+        assert_eq!(
+            resistances(&cards)?,
+            BTreeMap::from([
+                ("a".into(), 10.),
+                ("b".into(), 20.),
+                ("c".into(), 30.),
+                ("d".into(), 40.),
+                ("e".into(), 10.)
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_swaps_follow_the_selected_parent_and_keep_call_parameters() -> Result<()> {
+        let src = "simulator lang=spectre
+subckt leaf (p)
+parameters val=10
+R1 (p 0) resistor r=10
+ends leaf
+subckt leaf__rtl (p)
+parameters val=20
+R1 (p 0) resistor r=val
+ends leaf__rtl
+subckt stage (q)
+R2 (q 0) resistor r=1
+ends stage
+subckt stage__svrnm (q)
+u (q) leaf val=42
+ends stage__svrnm
+inst (a) stage
+other (b) stage
+amsd { config inst=inst.u view=rtl; config inst=top.inst view=svrnm }
+";
+        let mut cards = crate::cards::Cards::default();
+        crate::spectre::Template::read(src, Path::new("swap.scs"), Path::new("."), &mut cards)?;
+        assert_eq!(
+            resistances(&cards)?,
+            BTreeMap::from([("a".into(), 42.), ("b".into(), 1.)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_cell_skips_its_unavailable_spice_dependencies() -> Result<()> {
+        let cards = crate::cards::Cards {
+            lines: spice(
+                ".subckt cell p
+Xmissing p unavailable
+.ends
+.subckt cell__rtl p
+R1 p 0 15
+.ends
+X1 a cell",
+            ),
+            cosim_config: Some(parse(
+                "config c; design chip; instance chip.X1 use work.rtl; endconfig",
+            )?),
+            ..Default::default()
+        };
+        assert_eq!(resistances(&cards)?, BTreeMap::from([("a".into(), 15.)]));
+        Ok(())
+    }
+
+    #[test]
+    fn veryl_compilation_inputs_follow_selected_instances() -> Result<()> {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("zams-veryl-bindings-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        fs::create_dir(root.join("decks"))?;
+        fs::write(
+            root.join("Veryl.toml"),
+            "[project]\nname='ctrl'\nversion='0.6.1'",
+        )?;
+        fs::write(
+            root.join("ctrl.veryl"),
+            "pub module Cell (P: input logic,) {}",
+        )?;
+        let mut lines = spice(
+            "Xb p cell\nXa p cell\nXc p cell\n.subckt cell p\n.ends\n.subckt cell__veryl p\n.ends",
+        );
+        for (index, file) in ["one.sp", "decks/two.sp", "one.sp"].iter().enumerate() {
+            lines[index].source = Some(zams_solve::SourceLine {
+                file: root.join(file).into(),
+                line: index + 1,
+            });
+        }
+        let config = parse("config c; design top; instance top.Xc use work.spice; default liblist veryl; endconfig")?;
+        let plan = check_spice(&config, &lines)?.into_swaps().unwrap();
+        assert_eq!(plan.veryl.len(), 2);
+        assert!(Arc::ptr_eq(
+            &plan.veryl["Xa"].inputs,
+            &plan.veryl["Xb"].inputs
+        ));
+        assert_eq!(plan.veryl["Xa"].inputs.project.manifest.name, "ctrl");
+        assert_eq!(plan.veryl["Xa"].inputs.sources, [root.join("ctrl.veryl")]);
+        let top = plan.veryl["Xa"].top.as_ref().unwrap();
+        assert_eq!(top.name, "Cell");
+        assert_eq!(top.ports[0].name, "P");
+        assert!(Arc::ptr_eq(top, plan.veryl["Xb"].top.as_ref().unwrap()));
+        assert!(!plan.swaps.contains_key("Xc"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn veryl_project_validation_follows_selected_view_in_both_frontends() -> Result<()> {
+        use crate::cards::Cards;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("zams-veryl-views-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let root = fs::canonicalize(&root)?;
+        let dir = root.join("decks");
+        fs::create_dir(&dir)?;
+        let manifest = root.join("Veryl.toml");
+        let spice = dir.join("controller.sp");
+        let spectre = dir.join("controller.scs");
+        fs::write(
+            &spice,
+            "controller
+.subckt cell p
+R1 p 0 1
+.ends
+.subckt cell__veryl p
+R1 p 0 42
+.ends
+X1 a cell
+.end",
+        )?;
+        fs::write(
+            &spectre,
+            r#"simulator lang=spectre
+subckt cell (p)
+R1 (p 0) resistor r=1
+ends cell
+subckt cell__veryl (p)
+R1 (p 0) resistor r=42
+ends cell__veryl
+X1 (a) cell
+amsd { config inst=X1 view = "veryl" }"#,
+        )?;
+        let run = |file: &Path| -> Result<f64> {
+            let mut cards = Cards::load(file)?;
+            if file == spice {
+                cards.cosim_config = Some(parse(r#"{"views":{"X1":"veryl"}}"#)?);
+            }
+            Ok(resistances(&cards)?["a"])
+        };
+        fs::write(&manifest, "[project]\nname='ctrl'\nversion='0.6.1'")?;
+        for file in [&spice, &spectre] {
+            assert_eq!(run(file)?, 42.);
+        }
+        let source = root.join("broken.veryl");
+        fs::write(&source, "module cell (p: input bit) {}")?;
+        for file in [&spice, &spectre] {
+            assert_eq!(run(file)?, 42.);
+        }
+        fs::write(&source, "module cell (wrong: input bit) {}")?;
+        for file in [&spice, &spectre] {
+            let err = run(file).unwrap_err().to_string();
+            for expected in [
+                "X1",
+                "cell__veryl",
+                "broken.veryl:1",
+                "pin mismatch",
+                "wrong",
+            ] {
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        fs::write(&source, [0xff])?;
+        for file in [&spice, &spectre] {
+            let err = run(file).unwrap_err().to_string();
+            for expected in [
+                "X1",
+                "cell__veryl",
+                "broken.veryl",
+                &file.display().to_string(),
+            ] {
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        fs::remove_file(source)?;
+        fs::write(&manifest, "[project]\nname='ctrl'\nversion='bad'")?;
+        for file in [&spice, &spectre] {
+            let err = run(file).unwrap_err().to_string();
+            for expected in ["X1", "Veryl.toml", "line 3", "project.version"] {
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        let mut cards = Cards::load(&spice)?;
+        cards.cosim_config = Some(parse(
+            "config c; design top; default liblist spice veryl; endconfig",
+        )?);
+        assert_eq!(resistances(&cards)?["a"], 1.);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn veryl_selects_its_own_adapter_across_formats() -> Result<()> {
+        let lines = spice(".subckt cell p\n.ends\n.subckt cell__rtl p\n.ends\nX1 a cell");
+        for src in [
+            r#"amsd { config inst=X1 view = "veryl" }"#,
+            r#"{"views":{"X1":"veryl"}}"#,
+            r#"{"views":{"X1":{"view":"veryl"}}}"#,
+            "config c; design top; instance top.X1 use work.veryl; endconfig",
+        ] {
+            let config = parse(src)?;
+            assert_eq!(config.view_for("top.X1"), View::Veryl);
+            let plan = check_spice(&config, &lines)?;
+            let error = plan.require_available().unwrap_err().to_string();
+            assert!(error.contains("cell__veryl"), "{error}");
+            let mut available = lines.clone();
+            available.extend(spice(".subckt cell__veryl p\n.ends"));
+            let plan = check_spice(&config, &available)?;
+            plan.require_available()?;
+            assert_eq!(plan.swaps["X1"], "cell__veryl");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn veryl_validates_bindings_and_adapter_pins() -> Result<()> {
+        for src in [
+            r#"amsd { config inst=X1 view="Veryl" }"#,
+            r#"{"views":{"X1":"veryl","top.X1":"rtl"}}"#,
+            r#"{"views":{"X1":{"view":"veryl","fallback":"rtl"}}}"#,
+        ] {
+            assert!(parse(src).is_err(), "{src}");
+        }
+        let config = parse("amsd { config inst=X1 view=veryl fallback=spice }")?;
+        let mut lines = spice(".subckt cell p n\n.ends\nX1 a 0 cell");
+        let plan = check_spice(&config, &lines)?;
+        plan.require_available()?;
+        assert_eq!(plan.warnings.len(), 1);
+        lines.extend(spice(".subckt cell__veryl n p\n.ends"));
+        let error = check_spice(&config, &lines).unwrap_err().to_string();
+        assert!(error.contains("pin mismatch") && error.contains("cell__veryl"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_fallback_accepts_an_unavailable_view() -> Result<()> {
+        let lines = spice(".subckt cell a b\nR1 a b 10\n.ends\nX1 p 0 cell");
+        let strict = parse("config c; design chip; instance chip.X1 use work.rtl; endconfig")?;
+        let plan = check_spice(&strict, &lines)?;
+        let err = plan.require_available().unwrap_err().to_string();
+        assert!(
+            err.contains("chip.X1")
+                && err.contains("cell__rtl")
+                && err.contains("no implicit spice fallback"),
+            "{err}"
+        );
+        for src in [
+            "amsd { config inst=X1 view=rtl fallback=spice }",
+            r#"{"views":{"X1":{"fallback":"spice","view":"rtl"}}}"#,
+        ] {
+            let config = parse(src)?;
+            let plan = check_spice(&config, &lines)?;
+            plan.require_available()?;
+            assert!(plan.swaps.is_empty());
+            assert_eq!(plan.warnings.len(), 1);
+            assert!(
+                plan.warnings[0].contains("X1")
+                    && plan.warnings[0].contains("falling back to spice")
+            );
+            let mut invalid = lines.clone();
+            invalid.extend(spice(".subckt cell__rtl b a\n.ends"));
+            let err = check_spice(&config, &invalid).unwrap_err().to_string();
+            assert!(err.contains("pin mismatch") && err.contains("X1"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_cards_inherit_fields_before_validation() -> Result<()> {
+        let native = parse(
+            r#"{
+            "views":{"t.a.b.c.u":"rtl","t.ab":"osdi","t.A":"spice"},
+            "ie_cards":{"t.a.b.c":{"low_ratio":0.8,"vsup":"auto","trise_ps":2},
+                        "t.a":{"high_ratio":0.9,"vsup":1.8,"rhi":80},
+                        "*":{"tr_ps":5,"rhi":100}}
+        }"#,
+        )?;
+        let spectre = parse(
+            "amsd {
+            ie tr_ps=5 rhi=100
+            ie inst=t.a high_ratio=.9 vsup=1.8 rhi=80
+            ie scope=t.a.b.c low_ratio=.8 vsup=auto trise_ps=2
+            config inst=t.a.b.c.u view=rtl
+            config inst=t.ab view=osdi
+            config inst=t.A view=spice
+        }",
+        )?;
+        assert_eq!(native.ie_cards, spectre.ie_cards);
+        let card = native.ie_for("t.a.b.c.u");
+        assert_eq!(card.vsup, Supply::Auto);
+        assert_eq!(native.ie_for("t.a.b.c.other"), card);
+        assert_eq!(native.ie_for("t.a.b").vsup, Supply::Volts(1.8));
+        assert_eq!(card.params.model.rhi, 80.);
+        assert_eq!(card.params.model.high_ratio, 0.9);
+        assert_eq!(card.params.rise, 2e-12);
+        assert_eq!(card.params.fall, 5e-12);
+        assert_eq!(native.ie_for("t.A"), native.default_ie);
+        assert_eq!(native.ie_for("t.ab"), native.default_ie);
+        assert_eq!(native.view_for("t.a.b.c.u.child"), View::Spice);
+        Ok(())
+    }
+
+    #[test]
+    fn relative_and_qualified_scopes_share_one_hierarchy() -> Result<()> {
+        for src in [
+            r#"{"views":{"X1.u":"rtl"},"ie_cards":{"X1.u":{"low_ratio":0.8},
+                "top.X1":{"high_ratio":0.9},"top":{"rhi":81},"*":{"rhi":70}}}"#,
+            "amsd { config inst=top.X1.u view=rtl; ie scope=top.X1.u low_ratio=.8;
+                ie scope=X1 high_ratio=.9; ie scope=top rhi=81; ie rhi=70 }",
+        ] {
+            let cfg = parse(src)?;
+            assert_eq!(cfg.view_for("top.X1.u"), View::Rtl);
+            assert_eq!(cfg.view_for("X1.u"), View::Rtl);
+            assert_eq!(cfg.ie_for("top.X1.u.child"), cfg.ie_for("X1.u"));
+            let model = cfg.ie_for("X1.u").params.model;
+            assert_eq!(
+                (model.low_ratio, model.high_ratio, model.rhi),
+                (0.8, 0.9, 81.)
+            );
+            assert_eq!(cfg.ie_for("X2").params.model.rhi, 81.);
+            assert_eq!(cfg.default_ie.params.model.rhi, 70.);
+        }
+        for src in [
+            r#"{"views":{"top.X1":"rtl","X1":"spice"}}"#,
+            "amsd { ie scope=X1 rhi=100; ie scope=top.X1 rhi=90 }",
+        ] {
+            let err = parse(src).unwrap_err().to_string();
+            assert!(err.contains("duplicate") && err.contains("X1"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_cards_resolve_with_standalone_ancestors_and_descendants() -> Result<()> {
+        let src = r#"{"ie_cards":{"*":{"high_ratio":0.9,"vsup":1.8},
+            "top.X1.u":{"vsup":"auto","trise_ps":3}}}"#;
+        let cfg = parse(src)?.with_embedded("amsd { ie scope=X1 low_ratio=.8 tr_ps=5 }")?;
+        let card = cfg.ie_for("X1.u");
+        assert_eq!(card.params.model.low_ratio, 0.8);
+        assert_eq!((card.params.rise, card.params.fall), (3e-12, 5e-12));
+        assert_eq!(card.vsup, Supply::Auto);
+        assert_eq!(cfg.ie_for("X1.v").vsup, Supply::Volts(1.8));
+        for block in ["amsd { ie vsup=1 }", "amsd { ie scope=X1.u rhi=90 }"] {
+            let err = parse(src)?.with_embedded(block).unwrap_err().to_string();
+            assert!(err.contains("duplicate IE card"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_threshold_conflict_names_child() {
+        for src in [
+            r#"{"ie_cards":{"t.a":{"low_ratio":0.55},"t.a.b":{"high_ratio":0.5}}}"#,
+            "amsd { ie scope=t.a.b high_ratio=.5; ie scope=t.a low_ratio=.55 }",
+        ] {
+            let err = parse(src).unwrap_err().to_string();
+            assert!(err.contains("t.a.b") && err.contains("low_ratio"), "{err}");
+        }
+    }
+
+    #[test]
+    fn spice_paths_follow_calls_and_lexical_declarations() -> Result<()> {
+        let lines: Vec<_> = [
+            ".subckt leaf p",
+            ".ends",
+            ".subckt parent p",
+            ".subckt inner q",
+            "Xdeep q leaf",
+            ".ends",
+            "Xsub p inner",
+            ".ends",
+            "Xone a PARENT",
+            "Xtwo b leaf",
+        ]
+        .into_iter()
+        .map(|text| SpiceLine {
+            text: text.into(),
+            source: None,
+        })
+        .collect();
+        for src in [
+            "config c; design lib.chip; instance chip.Xone.Xsub.Xdeep use lib.rtl; endconfig",
+            "amsd { ie scope=top.Xone.Xsub rhi=90 }",
+            r#"{"views":{"top.Xone.Xsub":"svrnm"}}"#,
+        ] {
+            check_spice(&parse(src)?, &lines)?;
+        }
+        for path in [
+            "top.Xtwo.Xsub",
+            "top.Xone.xsub",
+            "top.Xone.Xsu",
+            "top.parent",
+        ] {
+            let cfg = parse(&format!("amsd {{ ie scope={path} rhi=10 }}"))?;
+            let err = check_spice(&cfg, &lines).unwrap_err().to_string();
+            assert!(err.contains(path), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ieee_view_uses_embedded_ie_on_spectre_parent() -> Result<()> {
+        let src = "simulator lang=spectre
+subckt leaf (p)
+R (p 0) resistor r=1k
+ends leaf
+subckt stage (p)
+u (p) leaf
+ends stage
+X1 (a) stage
+amsd { ie scope=top.X1 vsup=1.2 }
+";
+        let mut cards = crate::cards::Cards {
+            cosim_config: Some(parse(
+                "config c; design top; instance top.X1.u use rtl; endconfig",
+            )?),
+            ..Default::default()
+        };
+        crate::spectre::Template::read(src, Path::new("deck.scs"), Path::new("."), &mut cards)?;
+        let cfg = cards.cosim_config.unwrap();
+        assert_eq!(cfg.view_for("top.X1.u"), View::Rtl);
+        assert_eq!(cfg.ie_for("top.X1.u").vsup, Supply::Volts(1.2));
+        let err = crate::spectre::Template::read(
+            &src.replace("top.X1", "top.x1"),
+            Path::new("deck.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("top.x1"), "{err}");
+        Ok(())
+    }
+
+    mod swap_matrix {
+        use super::*;
+        use crate::{cards::Cards, front::Template};
+
+        // Only the replacement stage exposes Xmid. Both selected stages share
+        // the same wrapper, but only one of their leaves should change.
+        const SPICE: &str = ".param scale=1
+.subckt wrapper p
+Xinner p leaf
+.ends
+.subckt stage p
+Rbase p 0 99
+.ends
+.subckt stage__rtl p
+Xmid p wrapper
+.ends
+Xa a stage
+Xb b stage
+Xc c stage
+.alter doubled
+.param scale=2
+.ALTER restored";
+
+        const SPECTRE: &str = "subckt wrapper (p)
+Xinner (p) leaf
+ends wrapper
+subckt stage (p)
+Rbase (p 0) resistor r=99
+ends stage
+subckt stage__rtl (p)
+Xmid (p) wrapper
+ends stage__rtl
+Xa (a) stage
+Xb (b) stage
+Xc (c) stage
+base dc
+doubleScale alter param=scale value=2
+doubled dc
+resetScale alter param=scale value=1
+restored dc
+";
+
+        #[test]
+        fn nested_views_across_decks_bindings_and_alters() -> Result<()> {
+            let mut spice = String::new();
+            let mut spectre = String::from("simulator lang=spectre\nparameters scale=1\n");
+            let implementations = [
+                ("spice", 10),
+                ("osdi", 20),
+                ("svrnm", 30),
+                ("rtl", 40),
+                ("veryl", 50),
+            ];
+            for (view, value) in implementations {
+                let master = if view == "spice" {
+                    "leaf".to_owned()
+                } else {
+                    format!("leaf__{view}")
+                };
+                spice.push_str(&format!(
+                    ".subckt {master} p\nR1 p 0 {{{value}*scale}}\n.ends\n"
+                ));
+                spectre.push_str(&format!(
+                    "subckt {master} (p)\nR1 (p 0) resistor r={value}*scale\nends {master}\n"
+                ));
+            }
+            spice.push_str(SPICE);
+            spectre.push_str(SPECTRE);
+            for (view, value) in implementations {
+                let amsd = format!(
+                    r#"amsd {{
+                    config scope="Xa.Xmid.Xinner" use={view}
+                    config inst=top.Xa view=rtl; config instance=Xb view=rtl
+                }}"#
+                );
+                let ieee = format!(
+                    "config c; design work.chip;
+                instance chip.Xa.Xmid.Xinner use models.{view};
+                cell work.stage liblist osdi rtl;
+                instance chip.Xc use spice;
+                default liblist spice veryl;
+                endconfig : c"
+                );
+                for config in [&amsd, &ieee] {
+                    let spice_cards = Cards {
+                        lines: super::spice(&spice),
+                        cosim_config: Some(parse(config)?),
+                        ..Default::default()
+                    };
+                    check_epochs(&spice_cards, value, "SPICE", config)?;
+
+                    let mut cards = Cards::default();
+                    let mut src = spectre.clone();
+                    if config == &amsd {
+                        src.push_str(config);
+                    } else {
+                        cards.cosim_config = Some(parse(config)?);
+                    }
+                    assert!(crate::spectre::Template::read(
+                        &src,
+                        Path::new("matrix.scs"),
+                        Path::new("."),
+                        &mut cards
+                    )?);
+                    check_epochs(&cards, value, "Spectre", config)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn check_epochs(cards: &Cards, value: i32, format: &str, config: &str) -> Result<()> {
+            let template = Template::new(cards, 0)?;
+            assert_eq!(template.axes(), ["alter"], "{format} {config}");
+            assert_eq!(template.point_count(), 3, "{format} {config}");
+            for (index, scale) in [(0, 1), (1, 2), (2, 1)] {
+                let (deck, point) = template.elaborate_sample(
+                    index,
+                    template.draw_key(0),
+                    &mut BTreeSet::new(),
+                    None,
+                    None,
+                )?;
+                assert_eq!(point["alter"], index as f64, "{format} {config}");
+                let mut actual = BTreeMap::new();
+                for e in deck.0.elements().iter().filter(|e| e.kind == 'r') {
+                    let resistance = crate::expr::scalar(&e.args[0])?;
+                    assert!(actual.insert(e.nodes[0].clone(), resistance).is_none());
+                }
+                assert_eq!(
+                    actual,
+                    BTreeMap::from([
+                        ("a".into(), f64::from(value * scale)),
+                        ("b".into(), f64::from(10 * scale)),
+                        ("c".into(), 99.),
+                    ]),
+                    "{format} epoch {index} {config}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn nested_failures_do_not_silently_select_spice() -> Result<()> {
+            let lines = spice(
+                ".subckt leaf p n
+R1 p n 10
+.ends
+.subckt stage p
+Xinner p 0 leaf
+.ends
+Xa a stage",
+            );
+            for view in ["osdi", "svrnm", "rtl", "veryl"] {
+                let mut reversed = lines.clone();
+                reversed.extend(spice(&format!(".subckt leaf__{view} n p\n.ends")));
+                let amsd = format!("amsd {{ config inst=top.Xa.Xinner view={view} }}");
+                let ieee = format!(
+                    "config c; design top; instance top.Xa.Xinner use lib.{view}; endconfig"
+                );
+                let fallback =
+                    format!("amsd {{ config inst=top.Xa.Xinner view={view} fallback=spice }}");
+                for src in [&amsd, &ieee, &fallback] {
+                    let config = parse(src)?;
+                    let plan = check_spice(&config, &lines)?;
+                    let message = if src == &fallback {
+                        plan.require_available()?;
+                        assert!(plan.swaps.is_empty());
+                        assert_eq!(plan.warnings.len(), 1);
+                        assert!(plan.warnings[0].contains("falling back to spice"));
+                        plan.warnings[0].clone()
+                    } else {
+                        plan.require_available().unwrap_err().to_string()
+                    };
+                    let mismatch = check_spice(&config, &reversed).unwrap_err().to_string();
+                    assert!(mismatch.contains("pin mismatch"), "{src}: {mismatch}");
+                    for diagnostic in [message, mismatch] {
+                        assert!(
+                            diagnostic.contains("top.Xa.Xinner")
+                                && diagnostic.contains(&format!("leaf__{view}")),
+                            "{src}: {diagnostic}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn replaced_parent_hides_original_children() -> Result<()> {
+            let lines = spice(
+                ".subckt leaf p
+R1 p 0 10
+.ends
+.subckt stage p
+Xold p leaf
+.ends
+.subckt stage__rtl p
+Xnew p leaf
+.ends
+Xa a stage",
+            );
+            for child in ["Xold", "xnew"] {
+                for src in [
+                format!("amsd {{ config inst=Xa view=rtl; config inst=top.Xa.{child} view=spice }}"),
+                format!("config c; design top; cell stage use rtl; instance top.Xa.{child} liblist spice; endconfig"),
+            ] {
+                let err = check_spice(&parse(&src)?, &lines).unwrap_err().to_string();
+                assert!(err.contains("unmatched instance path") && err.contains(&format!("top.Xa.{child}")), "{src}: {err}");
+            }
+            }
+            Ok(())
+        }
+    }
+}

@@ -143,6 +143,9 @@ impl PurityReport {
             ));
         }
         let start = arena.snapshot();
+        // Exercise 0.5 timestep dependence even without an ABSTIME flag.
+        let origin = arena.transient_origin();
+        arena.set_transient_origin(Some(0.))?;
         let result = (|| {
             let num_states = arena.num_states();
             let mut repeatable = true;
@@ -179,7 +182,9 @@ impl PurityReport {
                 let mut repeats = true;
                 let mut independent_of_bias_history = true;
                 // Declared abstime use may only affect outputs outside the probe window.
-                let mut independent_of_time = !arena.model_uses_abstime();
+                // An accept callback can change history even when every
+                // speculative evaluation is perfectly repeatable.
+                let mut independent_of_time = !arena.model_uses_abstime() && !arena.has_accept();
                 let mut first_tran_time = None;
                 for (mode, time) in [
                     (ANALYSIS_DC, 0.0),
@@ -300,6 +305,7 @@ impl PurityReport {
                 max_col_sum,
             })
         })();
+        arena.set_transient_origin(origin)?;
         arena.restore(&start)?;
         result
     }
@@ -312,7 +318,7 @@ mod tests {
 
     fn fixture(source: &str, flags: &[&str], model: &str) -> InstanceBuilder {
         let dir = mock::build_dir();
-        mock::gcc(&dir, source, "purity", flags, true);
+        mock::compile(&dir, source, "purity", flags, true);
         // SAFETY: these audited fixtures use scalar state and descriptor-declared pointers.
         let lib = unsafe { OsdiLibrary::load(dir.join("purity.osdi")) }.unwrap();
         lib.instance(model).unwrap()

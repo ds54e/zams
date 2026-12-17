@@ -342,7 +342,7 @@ fn qphb_rejects_unresolved_products_and_conflicting_drives() {
 }
 
 fn load_pull_oracle(script: &str, bundle: Option<&Path>) {
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
     cmd.arg("-B")
         .arg(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -438,7 +438,7 @@ fn hot_s_oracle(device: &str) {
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !bundle.exists() {
         return;
     }
-    let status = Command::new("python3")
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/large_signal/hot_s_ngspice.py"

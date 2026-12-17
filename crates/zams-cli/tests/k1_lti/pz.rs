@@ -43,7 +43,7 @@ fn check(bench: &Bench, deck: &str, flags: &[&str], poles: &[Z], zeros: &[Z], ga
 fn standard(bench: &Bench, body: &str, poles: &[Z], zeros: &[Z], gain: f64) {
     let deck = format!("Voltage drive\nRbias in 0 1meg\n{body}\n.pz in 0 out 0 vol pz");
     check(bench, &deck, &[], poles, zeros, gain);
-    if osdi_dir::osdi_dir().join("bin/ngspice").is_file() {
+    if ngspice().is_file() {
         let vectors = (1..=poles.len())
             .map(|i| format!("pole({i})"))
             .chain((1..=zeros.len()).map(|i| format!("zero({i})")))

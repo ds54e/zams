@@ -461,7 +461,6 @@ impl SolvePlan {
                 scratch.schedule(self.forward[k]);
             }
         }
-        rhs.fill(0.);
         while let Some(std::cmp::Reverse(event)) = scratch.pending.pop() {
             scratch.queued[event] = false;
             let k = self.events[event];
@@ -495,6 +494,15 @@ impl SolvePlan {
                         }
                     }
                 }
+            }
+        }
+        // Unreached pivots have no backward event. Match the dense
+        // diagonal solve even for signed zero and a negative pivot.
+        // Use the final work value since updates can cancel to zero.
+        for (k, &j) in lu.symbolic.perm.iter().enumerate() {
+            if work[k] == 0. {
+                let c = column(k);
+                rhs[j] = (work[k] / c.values[c.diagonal]) * lu.col_scale[j];
             }
         }
     }

@@ -15,6 +15,57 @@ fn check_dc(deck: &Deck, probe: &str, expected: f64) {
 }
 
 #[test]
+fn zero_base_uses_the_grounded_exponent_without_a_nodeset() {
+    // #497: evaluating the initial stamp with both controls at zero fails.
+    for law in ["v(a)^v(b)", "v(a)**v(b)", "pow(v(a),v(b))"] {
+        let deck = Deck::new(&format!(
+            "power\nVa a 0 0\nVb b 0 2\nB1 out 0 V={{{law}}}\n.op"
+        ));
+        check_dc(&deck, "v(out)", 0.);
+    }
+}
+
+#[test]
+fn log_domain_error_survives_complementary_comparisons_in_dc_and_ac() {
+    // #475: both comparisons used to consume NaN and select the false arm.
+    for op in [">", "<="] {
+        let monitor = |source| {
+            Deck::new(&format!(
+                "log monitor
+{source}
+B1 out 0 V={{ln(v(x)){op}0 ? v(x) : 0}}
+.op
+.ac lin 1 1k 1k"
+            ))
+        };
+        // Also drive x directly so it is negative even at the initial stamp.
+        for source in [
+            "Vin in 0 DC -1 AC 1\nR1 in x 1k\nR2 x 0 1k",
+            "Vin x 0 DC -0.5 AC 1",
+        ] {
+            let deck = monitor(source);
+            for analysis in ["dc", "ac"] {
+                let run = deck.run(analysis, &["--probe", "v(out)"]);
+                assert!(
+                    !run.status.success() && run.stdout.is_empty(),
+                    "{op} {analysis}: {run:?}"
+                );
+                let err = String::from_utf8_lossy(&run.stderr);
+                assert!(
+                    err.contains("b1: invalid initial device stamp"),
+                    "{op} {analysis}: {err}"
+                );
+            }
+        }
+        check_dc(
+            &monitor("Vin x 0 DC 2 AC 1"),
+            "v(out)",
+            if op == ">" { 2. } else { 0. },
+        );
+    }
+}
+
+#[test]
 fn grounded_sources_seed_voltage_and_current_values_and_slopes() {
     // Vb is grounded at its positive terminal. A unit AC stimulus there
     // decreases v(b), reversing the sign of the derivative with respect to b.

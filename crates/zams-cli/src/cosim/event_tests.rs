@@ -18,7 +18,15 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
     let wrapper = dir.0.join("harness.sv");
     fs::write(
         &wrapper,
-        harness(&map, "dut", stop, Mode::Event, Tick::Ps, map.sample_ps),
+        harness(
+            &map,
+            "dut",
+            &BTreeSet::new(),
+            stop,
+            Mode::Event,
+            Tick::Ps,
+            map.sample_ps,
+        ),
     )?;
     let runner = backend.prepare(
         dir,
@@ -432,5 +440,241 @@ fn delayed_sffm_a2d_crosses_at_the_carrier_start() -> Result<()> {
     let events = c.open(SvTick(100))?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].at, PhysTime::at(SvTick(100)));
+    Ok(())
+}
+
+// Drive the real VPI socket and session without compiling a simulator shim.
+fn vpi_peer(script: &str) -> Result<TrialResult> {
+    run_socket_peer(script, r#"{"d2a":[{"port":"d","nodes":["p"]}]}"#, "event")
+}
+
+fn run_socket_peer(script: &str, map: &str, mode: &str) -> Result<TrialResult> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("pad.sp");
+    fs::write(&path, "pad\nVdd vdd 0 1\nR1 p 0 1k\n.tran 1p 128p\n.end\n")?;
+    let flags = Flags::from([
+        ("--sync".into(), "vpi".into()),
+        ("--mode".into(), mode.into()),
+        ("--sv-backend".into(), "xezim".into()),
+        ("--max-step".into(), "1p".into()),
+    ]);
+    let decks = [(String::new(), load_deck(&path, &flags)?)];
+    let map = Map::parse(map)?;
+    let session = Session::new(&flags, map, 128. * PS, Clock::from_flags(&flags)?)?;
+    let peer = dir.0.join("peer");
+    executable::write(
+        &peer,
+        &format!(
+            r#"#!/usr/bin/env python3
+import os, socket
+path = os.environ["ZAMS_VPI_SOCK"]
+if path == "inherited":
+    fd = 0
+else:
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    fd = s.fileno()
+reader = os.fdopen(fd, "rb", closefd=False)
+def check(ok):
+    if not ok:
+        raise AssertionError("unexpected VPI exchange")
+def send(data):
+    check(os.write(fd, data) == len(data))
+def request(body):
+    send(b"ZAMS_COSIM " + body.encode() + b"\n")
+    return int(reader.readline())
+{script}
+"#
+        ),
+    )?;
+    let schema = session.vpi_schema();
+    let runner = DigitalBackend::Cmd(peer).prepare(
+        dir,
+        "dut",
+        &[],
+        Some(BoundaryRun::Harness {
+            stop_fs: session.stop_fs(),
+            check_timescales: vec![],
+            include_args: vec![],
+            vpi: Some((PathBuf::new(), schema)),
+        }),
+    )?;
+    session.run(&runner, session.bind(&decks, &flags, false, 0)?, None)
+}
+
+const PRIVATE_GRANT: &str = r#"
+send(b"ZAMS_COSIM_VPI_")
+send(b"V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\n")
+check(reader.readline() == b"0\n")
+# Preempt the initial lookahead to trigger shorter private grants.
+check(request("0 0") > 2)
+check(request("2") == 0)
+grant = request("2 1")
+check(grant < -2)
+tick = -grant
+"#;
+
+#[test]
+fn vpi_v1_rejects_renew_before_private_deadline() {
+    let err = vpi_peer(&format!("{PRIVATE_GRANT}request(f'{{tick - 1}} RENEW')")).unwrap_err();
+    assert!(
+        err.to_string().contains("unexpected private renewal"),
+        "{err}"
+    );
+}
+
+#[test]
+fn vpi_v1_renew_then_open_in_same_slot() -> Result<()> {
+    let renew = r#"
+check(abs(request(f"{tick} RENEW")) > tick)
+# A later delta can still make this a public slot.
+while True:
+    check(request(str(tick)) == 0)
+    grant = request(f"{tick} 1")
+    if tick == 128:
+        check(grant == 128)
+        break
+    while grant < 0:
+        grant = request(f"{-grant} RENEW")
+    check(tick < grant <= 128)
+    tick = grant
+"#;
+    vpi_peer(&format!("{PRIVATE_GRANT}{renew}"))?;
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_rejects_bad_framing_and_out_of_phase_renewals() {
+    // Wait for the OPEN reply so EOF cannot race the banner handshake.
+    let err = vpi_peer(
+        r#"
+send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+check(request("0") == 0)
+send(b"ZAMS_COSIM 0 1")
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing LF"), "{err}");
+
+    for (bytes, why) in [
+        (r"ZAMS_COSIM_VPI_V2\n", "invalid ZAMS_COSIM_VPI_V1 banner"),
+        (
+            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0 RENEW\r\n",
+            "invalid VPI frame",
+        ),
+        (
+            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM_RENEW_V1\n",
+            "unexpected cosim renewal advertisement",
+        ),
+        (
+            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0 RENEW\n",
+            "unexpected private renewal",
+        ),
+        (
+            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\nZAMS_COSIM 0 RENEW\n",
+            "unexpected private renewal",
+        ),
+    ] {
+        let err = vpi_peer(&format!("send(b'{bytes}')\nreader.read()")).unwrap_err();
+        assert!(err.to_string().contains(why), "{bytes}: {err}");
+    }
+}
+
+const PAD_MAP: &str = r#"{"sample_ps":64,"io_udn":[{"port":"pad","node":"p"}]}"#;
+
+#[test]
+fn vpi_v1_sampled_pad_round_trips_fragmented_norton_words() -> Result<()> {
+    use zams_solve::{EEDriver, EEnet};
+    let pad = EEnet::resolve(&[EEDriver::Host(0.), EEDriver::thv(Logic::High, 2., 1000.)?])?;
+    let script = format!(
+        r#"
+import struct
+def voltage():
+    line = reader.readline()
+    check(len(line) == 19 and line.startswith(b"0 ") and line.endswith(b"\n"))
+    return struct.unpack(">d", bytes.fromhex(line[2:-1].decode()))[0]
+send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+check(voltage() == 0.)
+drive = b"ZAMS_COSIM 0 0 {:016x} {:016x}\n"
+for byte in drive:
+    send(bytes([byte]))
+check(reader.readline() == b"0\n")
+send(b"ZAMS_COSIM 64\n")
+check(abs(voltage() - 1.) < 1e-8)
+# Release the DUT and pipeline the next OPEN behind the DRIVE.
+send(b"ZAMS_COSIM 64 0 0000000000000000 0000000000000000\nZAMS_COSIM 128\n")
+check(reader.readline() == b"0\n")
+check(abs(voltage()) < 1e-8)
+send(b"ZAMS_COSIM 128 0 0000000000000000 0000000000000000\n")
+check(reader.readline() == b"0\n")
+"#,
+        pad.g.to_bits(),
+        pad.j.to_bits()
+    );
+    run_socket_peer(&script, PAD_MAP, "sampled")?;
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_sampled_socket_rejects_malformed_pad_frames() {
+    for (payload, why) in [
+        ("RENEW", "expected empty drive placeholder"),
+        (
+            "1 0000000000000000 0000000000000000",
+            "expected empty drive placeholder",
+        ),
+        ("0 0000000000000000", "missing real word"),
+        (
+            "0 0000000000000000 000000000000000g",
+            "expected 16 hexadecimal digits",
+        ),
+        ("0 0000000000000000 0000000000000000 0", "unexpected field"),
+    ] {
+        let script = format!(
+            r#"
+send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+check(reader.readline().startswith(b"0 "))
+send(b"ZAMS_COSIM 0 {payload}\n")
+reader.read()
+"#
+        );
+        let err = run_socket_peer(&script, PAD_MAP, "sampled").unwrap_err();
+        assert!(err.to_string().contains(why), "{payload}: {err}");
+    }
+}
+
+#[test]
+fn vpi_v1_loopback_preserves_sampled_feedback_across_write_boundaries() -> Result<()> {
+    let map = r#"{"sample_ps":32,"d2a":[{"port":"drive","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}"#;
+    let run = |fragmented: bool| {
+        let script = format!(
+            r#"
+def transmit(data):
+    if {fragmented}:
+        for byte in data:
+            send(bytes([byte]))
+    else:
+        send(data)
+
+transmit(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+for tick in range(0, 129, 32):
+    # The loaded pad reflects the preceding DRIVE. Invert its sense each slot.
+    sense = reader.readline()
+    check(sense == (b"1\n" if tick % 64 else b"0\n"))
+    drive = 1 - int(sense)
+    frames = f"ZAMS_COSIM {{tick}} {{drive}}\n"
+    if tick < 128:
+        frames += f"ZAMS_COSIM {{tick + 32}}\n"
+    transmit(frames.encode())
+    check(reader.readline() == b"0\n")
+"#,
+            fragmented = u8::from(fragmented)
+        );
+        run_socket_peer(&script, map, "sampled")
+    };
+    let combined = run(false)?;
+    let fragmented = run(true)?;
+    assert_eq!(combined.event_hash, fragmented.event_hash);
+    assert_eq!(combined.trajectory_hash, fragmented.trajectory_hash);
     Ok(())
 }

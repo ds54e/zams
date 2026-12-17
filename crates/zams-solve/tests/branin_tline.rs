@@ -597,16 +597,29 @@ fn static_dc_diagnosis_includes_redundant_line_short() -> Result<()> {
 
 #[test]
 fn open_line_periodic_reflections_cancel_at_ten_ns() -> Result<()> {
+    check_open_line("10p", 10, "3n", 10e-9)
+}
+
+#[test]
+fn open_line_late_reflections_cancel_at_fifty_eight_ns() -> Result<()> {
+    check_open_line("100p", 60, "3n", 580. * 100e-12)?;
+    // One ulp below 3 ns separates a returning reflection from the
+    // source corner by five ulps after fourteen cycles.
+    check_open_line("100p", 60, "2.9999999999999996e-9", 580. * 100e-12)
+}
+
+fn check_open_line(step: &str, stop_ns: i32, period: &str, sample: f64) -> Result<()> {
     for line in ["TD=1n", "F=350meg NL=0.35"] {
         let deck = parse_spice_str(
             &format!(
                 "open line
-V1 src 0 PULSE(0 1.5 0 300p 300p 700p 3n)
+V1 src 0 PULSE(0 1.5 0 300p 300p 700p {period})
 T1 src 0 far 0 Z0=50 {line}
-.tran 10p 10n"
+.tran {step} {stop_ns}n"
             ),
             None,
         )?;
+        let stop = deck.tran.unwrap().1;
         let run = |osdi_workers| -> Result<_> {
             let mut sim = Simulator::new(
                 unsafe { deck.build_circuit()? },
@@ -619,14 +632,19 @@ T1 src 0 far 0 Z0=50 {line}
             )?;
             let far = sim.circuit.node("far").unwrap();
             let mut worst = 0f64;
-            while sim.time < 10e-9 {
-                let (step, _) = sim.step(10e-9)?;
+            let mut cancellation = None;
+            while sim.time < stop {
+                let (step, _) = sim.step(stop)?;
+                if step.start < sample && sample <= step.end {
+                    cancellation =
+                        Some(step.node_at(far, (sample - step.start) / (step.end - step.start)));
+                }
                 // The open end doubles the launch, and every round trip
                 // reverses its sign at the ideal voltage source.
                 for u in [0.5, 1.] {
                     let ns = step.time_at(u) * 1e9;
                     let mut expected = 0.;
-                    for k in 0..5 {
+                    for k in 0..stop_ns / 2 {
                         let phase = (ns - (2 * k + 1) as f64).max(0.) % 3.;
                         let pulse = (phase.min(1.3 - phase) / 0.3).clamp(0., 1.);
                         expected += 3. * (-1f64).powi(k) * pulse;
@@ -634,12 +652,12 @@ T1 src 0 far 0 Z0=50 {line}
                     worst = worst.max((step.node_at(far, u) - expected).abs());
                 }
             }
-            let end = sim.voltage(far);
+            let value = cancellation.unwrap();
             assert!(
-                end.abs() < 1e-11 && worst < 1e-11,
-                "{line}: end={end}, worst={worst}"
+                value.abs() < 1e-11 && worst < 1e-11,
+                "{line}: v({sample})={value}, worst={worst}"
             );
-            Ok((sim.trajectory_hash, end.to_bits()))
+            Ok((sim.trajectory_hash, value.to_bits()))
         };
         assert_eq!(run(1)?, run(20)?);
     }

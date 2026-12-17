@@ -1356,3 +1356,127 @@ fn gain_between_nested_laplace_calls_is_applied_once() {
     assert_eq!(sites[0].output, sites[1].input);
     assert_eq!(sites[0].numerator[0] * sites[1].numerator[0], 6.);
 }
+
+#[test]
+fn tied_child_ports_accumulate_and_cancel_jacobian_terms() {
+    let src = "module leaf(inout electrical p,s,n);
+        analog I(p,n) <+ V(p,n)*V(s,n) + ddt(V(p,s)*V(p,n) + V(s,n)**3);
+        endmodule
+        module top(inout electrical a,b);
+            leaf u(.p(a), .s(a), .n(b));
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["a", "b"]);
+    for bias in [[2., 0.5], [-1., 1.], [1., 1.]] {
+        let x = bias[0] - bias[1];
+        let row = &ir.evaluate(&bias).unwrap().branches[0];
+        // Both factors of the current depend on a, while V(p,s) cancels identically.
+        assert_eq!((row.f, row.q), (x * x, x * x * x));
+        assert_eq!(row.df_dv, [2. * x, -2. * x]);
+        assert_eq!(row.dq_dv, [3. * x * x, -3. * x * x]);
+        check_fd(&ir, &bias);
+    }
+}
+
+#[test]
+fn inherited_named_branch_is_checked_once_per_instance_even_when_unused() {
+    for body in ["", "analog I(path) <+ V(path);"] {
+        let src = format!(
+            "discipline sense; potential Voltage; enddiscipline
+             module leaf(p,n); branch (p,n) path; {body} endmodule
+             module top(inout electrical a,b, inout sense c);
+               leaf good(a,b); leaf bad(a,c);
+             endmodule"
+        );
+        let start = src.find("n) path").unwrap();
+        for compile in [
+            compile_typed_vams,
+            zams_vams::compile_typed_vams_for_circuit,
+        ] {
+            let errors = compile(&src, &Default::default()).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let d = &errors[0];
+            assert_eq!(d.code, "VAMS-L002");
+            assert_eq!((d.span.start, d.span.end), (start, start + 1));
+            for detail in ["top.bad", "electrical", "sense"] {
+                assert!(d.message.contains(detail), "{d}");
+            }
+            compile(&src.replace("bad(a,c)", "bad(a,0)"), &Default::default()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ground_preserves_the_declared_access_roles() {
+    let src = "discipline sense; potential Voltage; enddiscipline
+        module m(inout electrical p); sense refpin; ground refpin;
+        analog I(p,refpin) <+ 1; endmodule";
+    let errors = compile_typed_vams(src, &Default::default()).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let d = &errors[0];
+    assert_eq!(d.code, "VAMS-L002");
+    assert_eq!(&src[d.span.start..d.span.end], "I");
+    assert!(d.message.contains("no flow nature"), "{d}");
+    assert!(d.message.contains("sense"), "{d}");
+    let valid = src.replace("I(p,refpin) <+ 1", "I(p) <+ V(p,refpin)");
+    let ir = compile_typed_vams(&valid, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), &["p"]);
+}
+
+#[test]
+fn misspelled_discipline_clauses_point_to_the_keyword_and_recover() {
+    let src = "discipline pad; potential Voltage; floow Current; enddiscipline
+        discipline sample; doman discrete; enddiscipline
+        module m(inout pad p); endmodule";
+    for compile in [
+        compile_typed_vams,
+        zams_vams::compile_typed_vams_for_circuit,
+    ] {
+        let errors = compile(src, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for (d, (keyword, name)) in errors.iter().zip([("floow", "pad"), ("doman", "sample")]) {
+            assert_eq!(d.code, "VAMS-L002");
+            assert_eq!(&src[d.span.start..d.span.end], keyword);
+            assert!(
+                d.message.contains(keyword) && d.message.contains(name),
+                "{d}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unused_named_branch_requires_connected_terminals() {
+    for endpoints in ["spare", "p,spare"] {
+        let src = format!(
+            "module leaf(p,spare); branch ({endpoints}) path; endmodule
+             module top(inout electrical a); leaf u(a); endmodule"
+        );
+        let errors = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let d = &errors[0];
+        assert_eq!(d.code, "VAMS-TYPE001");
+        assert_eq!(d.span.start, src.rfind("spare").unwrap());
+        assert!(d.message.contains("unconnected terminal 'spare'"), "{d}");
+    }
+}
+
+#[test]
+fn unsupported_current_read_identifies_the_rhs_probe() {
+    for probe in ["I(path)", "I(p)", "I(n,p)"] {
+        let src = format!(
+            "module m(inout electrical p,n); branch (p,n) path;
+             analog I(p,n) <+ 2 * {probe}; endmodule"
+        );
+        let errors = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let d = &errors[0];
+        assert_eq!(d.code, "VAMS-TYPE001");
+        assert_eq!(d.span.start, src.rfind(probe).unwrap());
+        assert_eq!(&src[d.span.start..d.span.end], "I");
+        assert!(
+            d.message.contains(probe) && d.message.contains("current unknown"),
+            "{d}"
+        );
+    }
+}

@@ -159,7 +159,7 @@ fn compare(family: &Family, case: &str) {
     let bundle = osdi_dir::osdi_dir()
         .canonicalize()
         .expect("missing third_party/osdi or ZAMS_OSDI_DIR");
-    let version = Command::new(bundle.join("local/bin/ngspice"))
+    let version = Command::new(zams_cli::env_compat::bundled_ngspice(&bundle))
         .arg("--version")
         .output()
         .unwrap();

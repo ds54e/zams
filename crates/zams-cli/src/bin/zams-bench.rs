@@ -52,7 +52,8 @@ impl Drop for Work {
 
 impl Work {
     fn new(phase_counters: bool) -> Result<Self> {
-        let zams = env::current_exe()?.with_file_name("zams");
+        let zams =
+            zams_cli::env_compat::executable_path(env::current_exe()?.with_file_name("zams"));
         if !zams.is_file() {
             return Err("missing sibling zams executable, build with scripts/zams-bench.sh".into());
         }
@@ -69,10 +70,10 @@ impl Work {
 
     fn command(&self, exe: &Path) -> Command {
         let mut command = Command::new(exe);
+        zams_cli::env_compat::set_child_temp_dir(&mut command, &self.dir);
         command
             .current_dir(&self.dir)
             .env("ZAMS_CACHE_DIR", self.dir.join("cache"))
-            .env("TMPDIR", &self.dir)
             .env("LC_ALL", "C")
             .env("OMP_NUM_THREADS", "1");
         command

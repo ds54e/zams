@@ -8,7 +8,7 @@ fn devices() -> &'static [Arc<OsdiLibrary>; 2] {
     LIBS.get_or_init(|| {
         let dir = mock::build_dir();
         ["diode", "mos4"].map(|name| {
-            mock::gcc(&dir, &format!("mock_{name}.c"), name, &[], true);
+            mock::compile(&dir, &format!("mock_{name}.c"), name, &[], true);
             // SAFETY: these audited fixtures have only scalar state and
             // descriptor-declared Jacobian pointer slots.
             unsafe { OsdiLibrary::load(dir.join(format!("{name}.osdi"))) }.unwrap()

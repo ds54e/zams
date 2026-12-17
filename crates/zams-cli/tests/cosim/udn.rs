@@ -385,17 +385,19 @@ fn dual_ldo(cmos: bool) {
     let Some(bin) = xezim::binary() else { return };
     let b = Bench::new();
     let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
-    let Some(ng) = [bundle.join("local/bin/ngspice"), "ngspice".into()]
-        .into_iter()
-        .find(|ng| {
-            Command::new(ng).arg("--version").output().is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout)
-                        .split_whitespace()
-                        .any(|s| s == "ngspice-47")
-            })
+    let Some(ng) = [
+        zams_cli::env_compat::bundled_ngspice(&bundle),
+        "ngspice".into(),
+    ]
+    .into_iter()
+    .find(|ng| {
+        Command::new(ng).arg("--version").output().is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .any(|s| s == "ngspice-47")
         })
-    else {
+    }) else {
         eprintln!("Skipping dual LDO oracle because ngspice-47 is unavailable");
         return;
     };

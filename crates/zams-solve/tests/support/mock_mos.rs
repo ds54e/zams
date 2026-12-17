@@ -1,10 +1,7 @@
+use crate::native;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        OnceLock,
-    },
+    sync::OnceLock,
 };
 
 pub fn mock_mos() -> &'static Path {
@@ -13,31 +10,30 @@ pub fn mock_mos() -> &'static Path {
 }
 
 pub fn compile_mock(model: &str) -> PathBuf {
-    // Parallel tests may load the same model while another linker is running.
-    static BUILD_ID: AtomicUsize = AtomicUsize::new(0);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let target = root.join("target");
-    std::fs::create_dir_all(&target).unwrap();
-    let build = BUILD_ID.fetch_add(1, Ordering::Relaxed);
-    let output = target.join(format!("mock_{model}-{}-{build}.osdi", std::process::id()));
-    let mut cc = Command::new("cc");
+    let output = native::build_dir().join(format!("mock_{model}.osdi"));
+    let mut flags = Vec::new();
+    let interior;
     let source = match model {
+        "step376" | "step400" => {
+            flags.extend(["-DSTEP_PROBE", "-DACCEPT_PROBE", "-DDIRECT_VALUES"]);
+            flags.push(if model == "step376" {
+                "-DSTRIDE=376"
+            } else {
+                "-DSTRIDE=400"
+            });
+            root.join("../zams-osdi/tests/osdi_mock/mock_compat.c")
+        }
         "tnom" => root.join("tests/support/mock_tnom.c"),
         "quadratic" => root.join("tests/support/mock_quadratic.c"),
+        "limiter" => root.join("tests/support/mock_limiter.c"),
         "series2" | "series7" | "series9" => {
-            cc.arg(format!("-DINTERIOR={}", &model["series".len()..]));
+            interior = format!("-DINTERIOR={}", &model["series".len()..]);
+            flags.push(interior.as_str());
             root.join("tests/support/mock_series.c")
         }
         _ => root.join(format!("../zams-osdi/tests/osdi_mock/mock_{model}.c")),
     };
-    assert!(cc
-        .args(["-O2", "-fPIC", "-shared"])
-        .arg(source)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&output)
-        .status()
-        .unwrap()
-        .success());
+    native::compile(&source, &output, &flags);
     output
 }

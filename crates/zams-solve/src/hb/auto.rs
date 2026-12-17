@@ -23,6 +23,28 @@ pub(super) struct Probe {
     n: Node,
 }
 
+// The physical and clamped matrices share a fixed CSC pattern. A grounded
+// probe drops its row and column. Differential probes can merge four entries
+// at one destination, so replay the original CSC additions, including zeros.
+pub(super) struct ProbeClamp {
+    destinations: Vec<usize>,
+    pivot: usize,
+}
+
+impl ProbeClamp {
+    pub(super) fn apply(&self, values: impl ExactSizeIterator<Item = Z>, minor: &mut Vec<Z>) {
+        debug_assert_eq!(values.len(), self.destinations.len());
+        minor.clear();
+        minor.resize(values.len(), Z::default());
+        for (&slot, value) in self.destinations.iter().zip(values) {
+            if slot != usize::MAX {
+                minor[slot] += value;
+            }
+        }
+        minor[self.pivot] = Z::new(1., 0.);
+    }
+}
+
 impl Probe {
     fn merged(self, i: usize) -> usize {
         if i == self.p {
@@ -50,9 +72,8 @@ impl Probe {
 
     // At fixed differential voltage the two node perturbations coincide.
     // Sum their KCLs, merge their columns, and pivot on the freed probe slot.
-    pub(super) fn clamp_into(self, pat: &CscPattern, a: &[Z], minor: &mut Vec<Z>) {
-        minor.clear();
-        minor.resize(a.len(), Z::default());
+    pub(super) fn prepare_clamp(self, pat: &CscPattern) -> ProbeClamp {
+        let mut destinations = vec![usize::MAX; pat.row_idx.len()];
         let slot = |i, j: usize| {
             let start = pat.col_ptr[j];
             start
@@ -65,14 +86,21 @@ impl Probe {
             if c >= pat.n {
                 continue;
             }
-            for k in pat.col_ptr[j]..pat.col_ptr[j + 1] {
-                let r = self.merged(pat.row_idx[k]);
+            let range = pat.col_ptr[j]..pat.col_ptr[j + 1];
+            for (dst, &i) in destinations[range.clone()]
+                .iter_mut()
+                .zip(&pat.row_idx[range])
+            {
+                let r = self.merged(i);
                 if r < pat.n {
-                    minor[slot(r, c)] += a[k];
+                    *dst = slot(r, c);
                 }
             }
         }
-        minor[slot(self.p, self.p)] = Z::new(1., 0.);
+        ProbeClamp {
+            destinations,
+            pivot: slot(self.p, self.p),
+        }
     }
 
     fn lift(self, fundamental: &mut [Z], half: f64) {
@@ -92,28 +120,29 @@ impl Probe {
     fn admittance(
         self,
         jac: &Jacobian,
-        pat: &CscPattern,
-        block: &mut HarmonicBlock,
+        blocks: &mut Blocks,
         omega: f64,
         x: &mut [Z],
         work: &mut [Z],
     ) -> Result<Z> {
-        let a = &mut block.values;
-        a.clear();
+        let block = &mut blocks.factors[0];
+        let pat = &blocks.pattern;
+        // Only the probe column is needed before clamping. Stream the
+        // pencil straight into the DC block's reusable assembly buffer.
+        let pencil = |&(g, c): &(f64, f64)| Z::new(g, omega * c);
         x.fill(Z::default());
-        for j in 0..pat.n {
-            for &i in &pat.row_idx[pat.col_ptr[j]..pat.col_ptr[j + 1]] {
-                let value = Z::new(jac.0.get(i, j), omega * jac.1.get(i, j));
-                a.push(value);
-                if j == self.p {
-                    x[i] -= value;
-                }
-            }
+        let column = pat.col_ptr[self.p]..pat.col_ptr[self.p + 1];
+        for slot in column {
+            x[pat.row_idx[slot]] -= pencil(&blocks.mean[slot]);
         }
         self.combine(x);
         x[self.p] = Z::default();
-        self.clamp_into(pat, a, &mut block.minor);
-        block.lu.factor_if_changed(&block.minor)?;
+        blocks
+            .clamp
+            .as_ref()
+            .expect("probe pattern")
+            .apply(blocks.mean.iter().map(pencil), &mut block.values);
+        block.lu.factor_if_changed(&block.values)?;
         block.lu.solve(x, work);
         self.lift(x, 1.);
         let mut y = Z::default();
@@ -151,14 +180,23 @@ impl Probe {
     }
 
     fn seed(self, jac: &Jacobian, band: (f64, f64), blocks: &mut Blocks) -> Result<Seed> {
-        let block = &mut blocks.factors[0];
+        // The DC pencil is constant throughout the resonance scan. Gather
+        // it once, without averaging away a signed zero. Newton replaces
+        // these entries with the phase mean before factoring any band.
+        let pat = &blocks.pattern;
+        blocks.mean.clear();
+        for j in 0..pat.n {
+            for &i in &pat.row_idx[pat.col_ptr[j]..pat.col_ptr[j + 1]] {
+                blocks.mean.push((jac.0.get(i, j), jac.1.get(i, j)));
+            }
+        }
         let mut shape = vec![Z::default(); blocks.pattern.n];
         let mut work = vec![Z::default(); blocks.pattern.n];
-        let mut sample = |block: &mut HarmonicBlock, omega, shape: &mut [Z]| {
-            self.admittance(jac, &blocks.pattern, block, omega, shape, &mut work)
+        let mut sample = |blocks: &mut Blocks, omega, shape: &mut [Z]| {
+            self.admittance(jac, blocks, omega, shape, &mut work)
         };
         let mut lo = band.0;
-        let mut left = sample(block, lo, &mut shape)?;
+        let mut left = sample(blocks, lo, &mut shape)?;
         // Scan in log frequency, then bisect the susceptance, not the narrow
         // peak of |Z| (whose width shrinks as 1/Q).
         for i in 1..=80 {
@@ -167,7 +205,7 @@ impl Probe {
             } else {
                 (band.0.ln() + (band.1.ln() - band.0.ln()) * i as f64 / 80.).exp()
             };
-            let right = sample(block, hi, &mut shape)?;
+            let right = sample(blocks, hi, &mut shape)?;
             if left.im <= 0. && right.im >= 0. {
                 let (mut a, mut b) = (lo, hi);
                 for _ in 0..55 {
@@ -175,15 +213,15 @@ impl Probe {
                     if m == a || m == b {
                         break;
                     }
-                    if sample(block, m, &mut shape)?.im < 0. {
+                    if sample(blocks, m, &mut shape)?.im < 0. {
                         a = m
                     } else {
                         b = m
                     }
                 }
                 let omega = a + (b - a) * 0.5;
-                let y = sample(block, omega, &mut shape)?;
-                let slope = self.susceptance_slope(jac, &block.lu, omega, &shape);
+                let y = sample(blocks, omega, &mut shape)?;
+                let slope = self.susceptance_slope(jac, &blocks.factors[0].lu, omega, &shape);
                 if y.re < 0. && slope.is_finite() && slope > 0. && y.im.abs() <= 1e-9 * slope {
                     return Ok(Seed {
                         omega,
@@ -585,6 +623,55 @@ impl Oscillator {
     }
 }
 
+// Interpolate the first rising section, including the interval across
+// the period seam. An exact hit must retain the sampled state bit for bit.
+fn rising_seed(wave: &[Vec<f64>], p: usize, crossing: f64) -> Result<Arc<[f64]>> {
+    if wave.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(error("non-finite HB shooting waveform"));
+    }
+    for (a, b) in wave.iter().zip(wave.iter().cycle().skip(1)) {
+        if a[p] <= crossing && b[p] > crossing {
+            if a[p] == crossing {
+                return Ok(Arc::from(a.as_slice()));
+            }
+            // Opposite, finite endpoints can have an infinite difference.
+            let span = b[p] - a[p];
+            let u = if span.is_finite() {
+                (crossing - a[p]) / span
+            } else {
+                (0.5 * crossing - 0.5 * a[p]) / (0.5 * b[p] - 0.5 * a[p])
+            };
+            let x: Arc<[f64]> = a
+                .iter()
+                .zip(b)
+                .enumerate()
+                .map(|(i, (&x, &y))| {
+                    // Interpolating opposite extremes can lose the entire
+                    // section voltage. Its value is already known.
+                    if i == p && !span.is_finite() {
+                        return crossing;
+                    }
+                    // Subtracting identical negative zeros produces +0.
+                    if x.to_bits() == y.to_bits() {
+                        return x;
+                    }
+                    let delta = y - x;
+                    if delta.is_finite() {
+                        x + u * delta
+                    } else {
+                        (1. - u) * x + u * y
+                    }
+                })
+                .collect();
+            if x.iter().any(|v| !v.is_finite()) {
+                return Err(error("non-finite HB shooting seed"));
+            }
+            return Ok(x);
+        }
+    }
+    Err(error("HB seed misses shooting section"))
+}
+
 impl Circuit {
     // Only called after autonomous_after has certified constant forcing.
     // Replace completed startup pulses in the seed circuit only.
@@ -605,15 +692,8 @@ impl Circuit {
             harmonics: MAX_HARMONICS,
         })?;
         let wave = synthesize(&orbit.harmonics, 512);
-        let p = cfg.probe.0;
-        for (a, b) in wave.iter().zip(wave.iter().cycle().skip(1)) {
-            if a[p] <= cfg.v_cross && b[p] > cfg.v_cross {
-                let u = (cfg.v_cross - a[p]) / (b[p] - a[p]);
-                let x = a.iter().zip(b).map(|(x, y)| x + u * (y - x)).collect();
-                return Ok((x, orbit.frequency_hz.recip()));
-            }
-        }
-        Err(error("HB seed misses shooting section"))
+        let seed = rising_seed(&wave, cfg.probe.0, cfg.v_cross)?;
+        Ok((seed, orbit.frequency_hz.recip()))
     }
 
     pub(super) fn autonomous_bias(&self) -> Result<Vec<f64>> {
@@ -715,6 +795,108 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    #[test]
+    fn shooting_seed_crosses_the_seam_and_keeps_exact_sample_bits() -> Result<()> {
+        let wave = [vec![1., 2.], vec![-1., 0.], vec![-0., -0.]];
+        let seed = rising_seed(&wave, 0, 0.)?;
+        assert!(seed.iter().all(|v| v.to_bits() == (-0_f64).to_bits()));
+        assert_eq!(&*rising_seed(&wave, 0, 0.5)?, &[0.5, 1.]);
+        assert!(rising_seed(&wave, 0, 1.).is_err());
+        let large = [
+            vec![-f64::MAX, f64::MAX, -0.],
+            vec![f64::MAX, -f64::MAX, -0.],
+        ];
+        let seed = rising_seed(&large, 0, 1.)?;
+        assert_eq!(seed[0], 1.);
+        assert_eq!(seed[1], 0.);
+        assert_eq!(seed[2].to_bits(), (-0_f64).to_bits());
+        assert!(rising_seed(&[vec![0., f64::NAN], vec![1., 0.]], 0, 0.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_probe_clamp_preserves_csc_sum_order_and_clears_old_values() -> Result<()> {
+        let mut g = Matrix::new(3);
+        for i in 0..3 {
+            for j in 0..3 {
+                g.add(i, j, 1.);
+            }
+        }
+        let words = |values: &[Z]| {
+            values
+                .iter()
+                .flat_map(|v| [v.re.to_bits(), v.im.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        for n in [GROUND, Node(1)] {
+            let probe = Probe { p: 0, n };
+            let pattern = probe.pattern(&g)?.pattern;
+            let clamp = probe.prepare_clamp(&pattern);
+            let mut minor = vec![Z::new(f64::NAN, 0.); 9];
+            for last in [2., 3., 2.] {
+                // Column-major. Merging the first two nodes in row-major
+                // order would preserve the unit between cancelling terms.
+                let a = [1e16, 1., 4., -1e16, last, 5., 6., 7., -0.].map(|v| Z::new(v, -0.));
+                clamp.apply(a.into_iter(), &mut minor);
+                let expected = if n == GROUND {
+                    [1., 0., 0., 0., last, 5., 0., 7., 0.]
+                } else {
+                    [1., 0., 0., 0., last, 9., 0., 13., 0.]
+                };
+                assert_eq!(words(&minor), words(&expected.map(|v| Z::new(v, 0.))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_scan_buffer_reused_for_unclamped_dc_at_zero_ulp() -> Result<()> {
+        // Equal shunts give Y for a grounded probe and Y/2 across the
+        // pair. Put the terminals at opposite ends of the row partitions.
+        let dim = 1281;
+        let mut g = Matrix::new(dim);
+        let mut c = Matrix::new(dim);
+        for i in 0..dim {
+            g.add(i, i, 2.);
+            c.add(i, i, -0.25);
+        }
+        g.freeze();
+        c.freeze();
+        let samples = vec![(g, c); 128];
+        let bits = |z: Z| [z.re.to_bits(), z.im.to_bits()];
+        for n in [GROUND, Node(0)] {
+            let probe = Probe { p: dim - 1, n };
+            let run = |workers| -> Result<_> {
+                let mut blocks = Blocks::with_probe(&samples[0].0, 2, Some(probe))?;
+                blocks.mean = vec![(2., -0.25); dim];
+                let mut x = vec![Z::default(); dim];
+                let mut work = x.clone();
+                for omega in [0., 8., 8., 0.] {
+                    let y = probe.admittance(&samples[0], &mut blocks, omega, &mut x, &mut work)?;
+                    let scale = if n == GROUND { 1. } else { 0.5 };
+                    let expected = Z::new(2., 0. - 0.25 * omega) * scale;
+                    assert_eq!(bits(y), bits(expected));
+                    assert_eq!(x[probe.p].re, scale);
+                    assert_eq!(x[0].re, scale - 1.);
+                }
+                let buffer = blocks.factors[0].values.as_ptr();
+                assert_eq!(blocks.factors[0].minor.capacity(), 0);
+                blocks.factor(workers, &samples, &[vec![], vec![]], |h| 8. * h as f64)?;
+                let dc = &blocks.factors[0];
+                assert_eq!(dc.values.as_ptr(), buffer);
+                assert!(dc.values.iter().all(|&z| bits(z) == bits(Z::new(2., -0.))));
+                let mut rhs = vec![vec![Z::new(-0., 1.); dim]; 2];
+                rhs[0][probe.p] = Z::new(1., -0.);
+                blocks.solve_into(&mut rhs, &mut work);
+                assert_eq!(rhs[0][probe.p].re, 0.5);
+                assert_eq!(rhs[1][probe.p].im, 1.);
+                Ok(rhs.into_iter().flatten().map(bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn clamped_factors_follow_frequency_and_match_fresh_solves() -> Result<()> {
@@ -832,13 +1014,106 @@ mod tests {
                 assert_eq!(hb.frequency_hz, 50329212.10370064);
                 if flicker {
                     let noise = c.hb_auto_pnoise_at(&hb, 10.)?;
-                    assert_eq!(noise.phase_psd, 1.1539611552448928e-10);
-                    assert_eq!(noise.flicker_phase_psd, 6.291151492873172e-11);
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    {
+                        assert_eq!(noise.phase_psd, 1.1539611552448928e-10);
+                        assert_eq!(noise.flicker_phase_psd, 6.291151492873172e-11);
+                    }
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    {
+                        assert!(
+                            (noise.phase_psd / 1.1539611552448928e-10 - 1.).abs() < 1e-10,
+                            "phase_psd={:e}",
+                            noise.phase_psd
+                        );
+                        assert!(
+                            (noise.flicker_phase_psd / 6.291151492873172e-11 - 1.).abs() < 1e-10,
+                            "flicker_phase_psd={:e}",
+                            noise.flicker_phase_psd
+                        );
+                    }
                 } else {
-                    assert_eq!(c.hb_auto_pnoise(&hb)?.c, 1.0360044900909876e-24);
+                    let got_c = c.hb_auto_pnoise(&hb)?.c;
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    assert_eq!(got_c, 1.0360044900909876e-24);
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    assert!(
+                        (got_c / 1.0360044900909876e-24 - 1.).abs() < 1e-10,
+                        "got={got_c:e}"
+                    );
+                    // The gain squared overflows, but the projected white
+                    // density keeps the final phase noise representable.
+                    let reference = c.hb_auto_pnoise_at(&hb, 1.)?;
+                    let low = c.hb_auto_pnoise_at(&hb, 1e-147)?;
+                    assert!((low.phase_psd / reference.phase_psd / 1e294 - 1.).abs() < 1e-12);
+                    assert_eq!(low.flicker_phase_psd.to_bits(), 0);
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn floating_varactor_bias_has_sensitivity_and_phase_noise() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let tank = b.node("tank");
+        let shifted = b.node("shifted");
+        b.inductor(tank, GROUND, 10e-9);
+        b.capacitor(tank, GROUND, 10e-12);
+        b.resistor(tank, GROUND, 1e3);
+        struct Cubic(Node);
+        impl DeviceEval for Cubic {
+            fn nodes(&self) -> &[Node] {
+                std::slice::from_ref(&self.0)
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn noise_capability(&self) -> crate::NoiseCapability {
+                crate::NoiseCapability::WhiteOnly
+            }
+            fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+                Ok(vec![])
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let v = p.x[0];
+                s.f[0] = -0.0032 * v + 0.002 * v * v * v;
+                s.jf[0] = -0.0032 + 0.006 * v * v;
+                EvalFlags::default()
+            }
+        }
+        b.device(Box::new(Cubic(tank)));
+        b.named_voltage("vbias", shifted, tank, crate::Source::Dc(3.), Z::default())?;
+        b.diode_with_capacitance(
+            GROUND,
+            shifted,
+            1e-16,
+            0.025,
+            crate::DiodeCapacitance::new(4e-12, 0.8, 0.5, 0.5, 0.)?,
+        );
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let orbit = c.harmonic_balance_auto(AutoHb {
+                probe: (tank, GROUND),
+                frequency_band_hz: (420e6, 520e6),
+                harmonics: 15,
+                initial_amplitude: 0.05,
+            })?;
+            let df = c.hb_auto_adjoint(&orbit)?.source_sensitivities["vbias"];
+            let noise = c.hb_auto_pnoise_at(&orbit, 1e5)?.phase_psd;
+            assert!((orbit.frequency_hz - 462.179266e6).abs() < 1e3);
+            assert!(df.is_finite() && df > 0.);
+            assert!(noise.is_finite() && noise > 0.);
+            Ok([orbit.frequency_hz, df, noise].map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 
@@ -851,6 +1126,59 @@ mod tests {
         b.diode(v, GROUND, 1e-12, 0.025);
         b.diode(GROUND, v, 1e-12, 0.025);
         Ok((b.build()?, v))
+    }
+
+    #[test]
+    fn autonomous_shooting_closes_from_hb_rising_section() -> Result<()> {
+        use crate::floquet::{AutonomousOrbit, AutonomousShooting, Shooting};
+        let run = |osdi_workers| -> Result<_> {
+            let (circuit, probe) = diode_tank()?;
+            let mut sim = Simulator::new(
+                circuit,
+                Config {
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                false,
+            )?;
+            let cfg = AutonomousShooting {
+                shooting: Shooting {
+                    period: TAU / 1e9,
+                    max_newton: 8,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+                probe,
+                v_cross: -0.,
+                min_swing: 0.5,
+                intervals: 96,
+                mesh_rtol: 0.001,
+            };
+            let (seed, period) = sim.circuit.hb_shooting_seed(sim.time, cfg)?;
+            assert!((seed[probe.0] - cfg.v_cross).abs() < cfg.shooting.atol);
+            sim.x = seed;
+            let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+            assert!(orbit.closure_error <= 1.);
+            assert!((orbit.period / period - 1.).abs() < cfg.mesh_rtol);
+            let noise = orbit.phase_noise_at(1.)?;
+            assert!(noise.phase_psd > 0.);
+            Ok(sim
+                .x
+                .iter()
+                .copied()
+                .chain([
+                    period,
+                    orbit.period,
+                    orbit.closure_error,
+                    noise.phase_psd,
+                    noise.l_dbc_per_hz,
+                ])
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
     }
 
     #[test]

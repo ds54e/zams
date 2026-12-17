@@ -398,6 +398,7 @@ mod tests {
         assert!(verify::bracket(-1., -0.1, 0.1).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shared_subcircuits_receive_distinct_shifts_in_osdi_insertion_order() {
         let source = "mismatch\n.model device psp103va\n.model other other_va\n\

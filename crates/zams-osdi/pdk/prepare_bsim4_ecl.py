@@ -5,7 +5,7 @@
     python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py "$ZAMS_OSDI_DIR" target/bsim4_ecl.osdi
 
 Requires the pinned osdi.h and tarballs/ngspice-47.tar.gz, Python 3.9+
-and a C99 compiler with an ELF linker. Load bsim4_ecl for quasi-static
+and either a C99 compiler with an ELF linker or an x64 MSVC developer prompt. Load bsim4_ecl for quasi-static
 level 54/14 MOS cards. VERSION=4.5 enables legacy access noise for SKY130.
 TNOIMOD=2 exports the coherent pair as noise opvars. NQS is unsupported. See bsim4_ecl.sha256 for
 the individual ECL-2.0 inputs. Generated objects contain Berkeley code.
@@ -136,10 +136,24 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
                              src["b4temp.c"])
     for name, text in src.items():
         (tmp / name).write_text(text)
-    (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; local: *; };")
-    subprocess.run([os.getenv("CC", "cc"), "-std=c99", *optimize, "-ffp-contract=off",
-                    "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp, HERE / "bsim4_ecl_osdi.c",
-                    "-lm", "-o", tmp / "model.osdi"], cwd=tmp, check=True)
+    source = HERE / "bsim4_ecl_osdi.c"
+    if os.name == "nt":
+        # Export the ABI globals as data, keeping all Berkeley internals private.
+        symbols = ("OSDI_VERSION_MAJOR", "OSDI_VERSION_MINOR", "OSDI_NUM_DESCRIPTORS",
+                   "OSDI_DESCRIPTOR_SIZE", "OSDI_DESCRIPTORS", "OSDI_LIM_TABLE",
+                   "OSDI_LIM_TABLE_LEN", "ZAMS_OSDI_EXPLICIT_RESIDUALS",
+                   "ZAMS_OSDI_STATELESS_INSTANCE", "ZAMS_OSDI_TIME_INDEPENDENT_CHARGE",
+                   "ZAMS_OSDI_TIME_INDEPENDENT_STAMP")
+        (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols))
+        command = [os.getenv("CC", "cl.exe"), "/nologo", "/std:c11", "/MD", "/O2",
+                   "/fp:precise", "/LD", "/I", tmp, source, "/link", "/DEF:model.def",
+                   "/OUT:model.osdi"]
+    else:
+        (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; local: *; };")
+        command = [os.getenv("CC", "cc"), "-std=c99", *optimize, "-ffp-contract=off",
+                   "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp,
+                   source, "-lm", "-o", tmp / "model.osdi"]
+    subprocess.run(command, cwd=tmp, check=True)
     (tmp / "model.osdi").replace(output)
 
 

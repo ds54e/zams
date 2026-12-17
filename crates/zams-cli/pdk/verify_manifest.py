@@ -7,7 +7,10 @@ import sys
 
 bundle = Path(sys.argv[1])
 manifest = bundle / "pdk_manifest.json"
-entries = json.loads(manifest.read_text())["osdi_libraries"]
+try:
+    entries = json.loads(manifest.read_text())["osdi_libraries"]
+except FileNotFoundError:
+    sys.exit(f"{manifest}: missing PDK manifest")
 # Older bundles have a retired slot. Never load or require that binary.
 files = [entry["file"] for entry in entries]
 expected = list(sys.argv[2:])

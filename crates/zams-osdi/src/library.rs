@@ -183,7 +183,9 @@ fn registry_entry(path: &Path) -> Arc<Mutex<RegistryEntry>> {
 impl RegistryEntry {
     fn verify(&mut self, path: &Path) -> io::Result<&Digests> {
         let stamp = FileStamp::read(fs::metadata(path)?)?;
-        if !self.verified.as_ref().is_some_and(|(old, _)| old == &stamp) {
+        // Without a Unix file identity, length and mtime alone cannot
+        // distinguish a replacement copied with preserved timestamps.
+        if !cfg!(unix) || !self.verified.as_ref().is_some_and(|(old, _)| old == &stamp) {
             let file = File::open(path)?;
             stamp.check(file.metadata()?)?;
             let hashes = Digests::read(&file)?;
@@ -251,7 +253,7 @@ pub struct ModelInfo<'a> {
     pub descriptor_size: usize,
     pub uses_abstime: bool,
     pub opvars: &'a [OpvarInfo],
-    /// Optional hooks present but unused by the simulator, in ABI order.
+    /// Optional extensions unused by operating-point analysis, in ABI order.
     pub unsupported_extensions: &'a [&'static str],
 }
 
@@ -260,6 +262,17 @@ pub(crate) struct Parameter {
     pub id: u32,
     pub flags: u32,
     pub len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Accept {
+    Basic(Accept05),
+    WithInfo(Accept05Ext),
+}
+
+pub(crate) enum JacobianSource {
+    Loaders(Jacobian, JacobianScaled),
+    Values(Vec<OsdiJacobianValue>),
 }
 
 pub(crate) struct Model {
@@ -275,7 +288,6 @@ pub(crate) struct Model {
     pub electrical: Vec<bool>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
-    pub uses_abstime: bool,
     pub name: String,
     pub nodes: Vec<String>,
     pub node_class: Vec<SlotClass>,
@@ -303,8 +315,9 @@ pub(crate) struct Model {
     pub eval: Eval,
     pub residual: [Load; 2],
     pub limit: [Option<Load>; 2],
-    pub jr: Jacobian,
-    pub jq: JacobianScaled,
+    pub jacobian: JacobianSource,
+    pub module_flags: u32,
+    pub accept: Option<Accept>,
 }
 
 // Keep the shared descriptor reads off the Arc refcount's cache line.
@@ -369,7 +382,8 @@ unsafe fn descriptor_stride(lib: &Library, version: AbiVersion) -> Result<usize>
         ],
         AbiVersion::V0_5 => &[
             size_of::<OsdiDescriptor05>(),
-            368,
+            size_of::<OsdiDescriptor05Values>(),
+            size_of::<OsdiDescriptor05Accept>(),
             size_of::<OsdiDescriptor05Ext>(),
         ],
     };
@@ -429,13 +443,13 @@ unsafe fn read_models(
     let mut models = Vec::new();
     for i in 0..count {
         // The DSO guarantees the array extent. Only borrow fields covered by
-        // this version and stride, skipping the opaque final word at 368 bytes.
+        // this version and stride. The accept signatures differ by stride.
         unsafe {
             let ptr = base_ptr.add(i * stride);
             let (prefix, flags, absdelay_count) = match version {
                 AbiVersion::V0_3 => {
                     let d = &*ptr.cast::<OsdiDescriptor>();
-                    let mut model = Model::read(d)?;
+                    let mut model = Model::read(d, std::ptr::null())?;
                     model.load_noise03 = d.load_noise;
                     models.push(model);
                     continue;
@@ -458,25 +472,36 @@ unsafe fn read_models(
             if absdelay_count != 0 {
                 return Err(OsdiError::UnsupportedFeature("absdelay".into()));
             }
-            let mut unsupported_extensions = Vec::new();
-            if version == AbiVersion::V0_5 && stride == size_of::<OsdiDescriptor05Ext>() {
-                let ext = &*ptr.cast::<OsdiDescriptor05Ext>();
-                if ext.transition_count != 0 {
-                    return Err(OsdiError::UnsupportedFeature("transition".into()));
+            let mut values = std::ptr::null();
+            let mut accept = None;
+            if version == AbiVersion::V0_5 {
+                if stride >= size_of::<OsdiDescriptor05Values>() {
+                    values = (*ptr.cast::<OsdiDescriptor05Values>()).jacobian_values;
                 }
-                if ext.discontinuity_offset != u32::MAX {
-                    return Err(OsdiError::UnsupportedFeature("discontinuity".into()));
-                }
-                if !ext.jacobian_values.is_null() {
-                    unsupported_extensions.push("jacobian_values");
-                }
-                if ext.accept.is_some() {
-                    unsupported_extensions.push("accept");
+                if stride == size_of::<OsdiDescriptor05Accept>() {
+                    accept = (*ptr.cast::<OsdiDescriptor05Accept>())
+                        .accept
+                        .map(Accept::Basic);
+                } else if stride == size_of::<OsdiDescriptor05Ext>() {
+                    let ext = &*ptr.cast::<OsdiDescriptor05Ext>();
+                    if ext.transition_count != 0 {
+                        return Err(OsdiError::UnsupportedFeature("transition".into()));
+                    }
+                    if ext.discontinuity_offset != u32::MAX {
+                        return Err(OsdiError::UnsupportedFeature("discontinuity".into()));
+                    }
+                    accept = ext.accept.map(Accept::WithInfo);
                 }
             }
-            let mut model = Model::read(&prefix.base)?;
-            model.unsupported_extensions = unsupported_extensions;
-            model.uses_abstime = flags & MODULEFLAG_ABSTIME != 0;
+            let mut model = Model::read(&prefix.base, values)?;
+            if !values.is_null() && matches!(model.jacobian, JacobianSource::Loaders(..)) {
+                model.unsupported_extensions.push("jacobian_values");
+            }
+            if accept.is_some() {
+                model.unsupported_extensions.push("accept");
+            }
+            model.accept = accept;
+            model.module_flags = flags;
             model.read_noise(prefix)?;
             models.push(model);
         }
@@ -518,7 +543,10 @@ impl OsdiLibrary {
     ///
     /// # Safety
     /// The caller trusts the DSO, including its constructors, native pointer extents,
-    /// strings, callbacks and allocator ABI. Independent instances must be thread-safe
+    /// strings, callbacks and allocator ABI. When Jacobian loaders are absent,
+    /// the value table must cover every entry and identify initialized real
+    /// fields after evaluation. An accept hook may update only instance-local
+    /// history and the supplied next state. Independent instances must be thread-safe
     /// and movable between threads. After `setup_model`, instance setup, reads and
     /// evaluation must support concurrent access to the same immutable model.
     /// Instance setters must only change instance data. Instance padding may be
@@ -558,8 +586,23 @@ impl OsdiLibrary {
         #[cfg(unix)]
         let lib =
             unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(Library::from);
-        #[cfg(not(unix))]
-        let lib = unsafe { Library::new(path) };
+        #[cfg(windows)]
+        let lib = {
+            use libloading::os::windows::{
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+                Library as WindowsLibrary,
+            };
+            // LoadLibraryExW accepts native paths, including .osdi files. Search
+            // beside an absolute model for dependencies without changing PATH.
+            // Bare names retain the platform's usual loader search semantics.
+            let flags = if path.is_absolute() {
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+            } else {
+                0
+            };
+            // SAFETY: the caller of load trusts this image and its dependencies.
+            unsafe { WindowsLibrary::load_with_flags(path, flags) }.map(Library::from)
+        };
         let lib = lib.map_err(|e| OsdiError::LoadFailed(e.to_string()))?;
         unsafe {
             let major = *symbol::<u32>(&lib, "OSDI_VERSION_MAJOR")?;
@@ -663,7 +706,7 @@ impl OsdiLibrary {
             name: &m.name,
             version: self.version,
             descriptor_size: self.descriptor_stride,
-            uses_abstime: m.uses_abstime,
+            uses_abstime: m.module_flags & MODULEFLAG_ABSTIME != 0,
             opvars: &m.opvars,
             unsupported_extensions: &m.unsupported_extensions,
         })
@@ -731,7 +774,7 @@ impl OsdiNodePair {
 }
 
 impl Model {
-    unsafe fn read<N>(d: &DescriptorFields<N>) -> Result<Self> {
+    unsafe fn read<N>(d: &DescriptorFields<N>, values: *const OsdiJacobianValue) -> Result<Self> {
         macro_rules! required {
             ($f:ident) => {
                 d.$f.ok_or_else(|| invalid(concat!("null ", stringify!($f))))?
@@ -864,6 +907,37 @@ impl Model {
                     return Err(invalid("missing reactive pointer slot"));
                 }
             }
+            // Prefer the established loaders when both exist. In that case
+            // even an opaque extension pointer is never dereferenced.
+            let jacobian = match (d.load_jacobian_resist, d.load_jacobian_react) {
+                (Some(jr), Some(jq)) => JacobianSource::Loaders(jr, jq),
+                _ if !values.is_null() => {
+                    let table = array(values, d.num_jacobian_entries, "jacobian_values")?;
+                    for (value, entry) in table.iter().zip(&jac) {
+                        for (flags, off, bit) in [
+                            (value.resist_flags, value.resist_off, JACOBIAN_ENTRY_RESIST),
+                            (value.react_flags, value.react_off, JACOBIAN_ENTRY_REACT),
+                        ] {
+                            if (off != u32::MAX) != (entry.flags & bit != 0) {
+                                return Err(invalid("inconsistent jacobian_values contribution"));
+                            }
+                            if off == u32::MAX {
+                                continue;
+                            }
+                            match flags {
+                                PARA_KIND_INST => value_slots.push(region::<f64>(off, 1, size)?),
+                                PARA_KIND_MODEL => {
+                                    region::<f64>(off, 1, d.model_size as usize)?;
+                                }
+                                _ => return Err(invalid("invalid jacobian_values flags")),
+                            }
+                        }
+                    }
+                    JacobianSource::Values(table.to_vec())
+                }
+                (None, _) => return Err(invalid("null load_jacobian_resist")),
+                _ => return Err(invalid("null load_jacobian_react")),
+            };
             slots.retain(|r| !r.is_empty());
             slots.sort_by_key(|r| r.start);
             if slots.windows(2).any(|p| p[0].end > p[1].start)
@@ -1001,7 +1075,6 @@ impl Model {
                 electrical,
                 charge_offsets,
                 typed_noise: false,
-                uses_abstime: false,
                 nodes,
                 node_class,
                 terminals: d.num_terminals as usize,
@@ -1031,8 +1104,9 @@ impl Model {
                     required!(load_residual_react),
                 ],
                 limit: [d.load_limit_rhs_resist, d.load_limit_rhs_react],
-                jr: required!(load_jacobian_resist),
-                jq: required!(load_jacobian_react),
+                jacobian,
+                module_flags: 0,
+                accept: None,
             })
         }
     }

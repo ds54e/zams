@@ -68,20 +68,22 @@ const STEP_RUNGS: [f64; 8] = [
 ];
 
 fn ladder_floor(raw: f64, slack: f64) -> f64 {
+    ladder_floor_at(0., raw, slack)
+}
+
+fn ladder_floor_at(time: f64, raw: f64, slack: f64) -> f64 {
     if !raw.is_finite() || raw < f64::MIN_POSITIVE {
         return raw;
     }
-    let slack = if slack.is_finite() && slack > 0. {
-        slack.min(raw * (1. / 4096.))
-    } else {
-        0.
-    };
     const FRACTION: u64 = (1 << 52) - 1;
     let e = raw.to_bits() >> 52;
     let m = f64::from_bits(1_f64.to_bits() | (raw.to_bits() & FRACTION));
     let i = STEP_RUNGS.partition_point(|&r| r <= m) - 1;
     let rung = |r: f64| f64::from_bits((e << 52) | (r.to_bits() & FRACTION));
     let below = rung(STEP_RUNGS[i]);
+    if !slack.is_finite() || slack <= 0. {
+        return below;
+    }
     let above = if let Some(&next) = STEP_RUNGS.get(i + 1) {
         rung(next)
     } else if e < 2046 {
@@ -89,8 +91,14 @@ fn ladder_floor(raw: f64, slack: f64) -> f64 {
     } else {
         return below;
     };
-    if above - raw <= slack {
+    let gap = above - raw;
+    if gap <= slack.min(raw * (1. / 4096.)) {
         above
+    } else if gap <= slack && time + raw == time + above {
+        // A coarse clock can round a rung down by more than the slack
+        // cap. Keep its realized duration at unit growth without rounding
+        // the proposal up or changing the endpoint.
+        raw
     } else {
         below
     }
@@ -127,7 +135,8 @@ pub struct Config {
     /// also start its second stage with the first stage's tangent.
     pub chord_depth: u8,
     /// Eliminate short passive RC chains and private OSDI rows in direct sparse
-    /// transient Newton solves. TRAL keeps all OSDI rows.
+    /// transient Newton solves. Large complements also eliminate sparse
+    /// voltage blocks before the final LU. TRAL keeps all OSDI rows.
     pub condense: bool,
     /// Maximum workers for transient device evaluation, native scatter and sparse LU.
     pub osdi_workers: usize,
@@ -1871,8 +1880,14 @@ impl Simulator {
             // Reuse the first half's RHS for the second. Sample charge
             // before flow, retaining the original k*Q + (-F) rounding.
             let k = 2. / (step.end - tm);
-            c.stage_history(tm, &mid, report, history, |_, q| k * q)?;
-            c.flow_into(tm, &mid, &mut scratch.residual)?;
+            c.stage_history(
+                tm,
+                &mid,
+                report,
+                history,
+                Some(&mut scratch.residual),
+                |_, q| k * q,
+            )?;
             for (b, &f) in history.iter_mut().zip(&scratch.residual.r) {
                 *b += -f;
             }
@@ -1976,13 +1991,13 @@ impl Simulator {
             )
         }))
     }
-    // Include temporary Gear damping on a Trap trajectory. Purely
-    // algebraic loads have no state that integrates the junction current.
+    // Include temporary Gear damping on a Trap trajectory. Even without
+    // storage, dense source currents and power integrals need this bound.
     fn control_diode_current(&self) -> bool {
         self.config.adaptive
             && self.config.method == Method::SpiceTrap
             && self.config.noise_seed().is_none()
-            && self.circuit.has_diodes_and_storage()
+            && self.circuit.has_diodes()
     }
 
     fn charge_truncation(&self, method: Method) -> bool {
@@ -2084,21 +2099,27 @@ impl Simulator {
         let prev_h = self.time - old.time;
         let damping = self.config.method == Method::SpiceTrap && method == Method::Gear2;
         let steady = std::cell::OnceCell::new();
+        let resistive = std::cell::OnceCell::new();
         for (i, v) in mid.iter_mut().enumerate() {
             // An algebraic branch current can jump across the
             // corner that caused an Euler restart. Its incoming
-            // sample is not a slope for the outgoing segment.
-            if self.config.adaptive
+            // sample is not a slope for the outgoing segment. A resistive
+            // load, however, must track the interpolated voltage by KCL.
+            let restart_current = self.config.adaptive
                 && self.controller.charge_history.len() == 1
                 && c.source_branch(i)
-                && !c.differential(i)
-            {
+                && !c.differential(i);
+            if restart_current && !resistive.get_or_init(|| c.resistively_loaded_branches())[i] {
                 continue;
             }
             let delta = last[i] - self.x[i];
             let prior = self.x[i] - old.x[i];
             let change = delta / h - prior / prev_h;
             let correction = 0.25 * h * (h / (h + prev_h)) * change;
+            if restart_current && correction == 0. {
+                // Keep the chord's original signed zero.
+                continue;
+            }
             // A quadratic with a midpoint correction larger than |Δx|/4
             // invents a turning point. Preserve real extrema when the
             // endpoint rates reverse or another plate drives the row.
@@ -2334,6 +2355,7 @@ impl Simulator {
             (up + down != 0.).then_some(i)
         });
         let mut ramp_mid = None;
+        let mut refined_charge = None;
         let mut sampled_midpoint = false;
         let mut dense_rate = None;
         let (m, mut mid, mut last, report) = match method {
@@ -2353,13 +2375,15 @@ impl Simulator {
                     factors = None;
                 }
                 let weight = 1. / (GAMMA * (2. - GAMMA));
-                c.stage_history(tm, &mid, report, history, |i, m| {
-                    k * (q[i] + weight * (m - q[i]))
-                })?;
-                if c.traits().osdi && self.config.adaptive && !with_history {
-                    c.flow_into(tm, &mid, &mut scratch.residual)?;
-                    sampled_midpoint = true;
-                }
+                sampled_midpoint = c.traits().osdi && self.config.adaptive && !with_history;
+                c.stage_history(
+                    tm,
+                    &mid,
+                    report,
+                    history,
+                    sampled_midpoint.then_some(&mut scratch.residual),
+                    |i, m| k * (q[i] + weight * (m - q[i])),
+                )?;
                 // Use the converged TR stage as the newest sample. The
                 // outgoing segment needs just one prior accepted interval.
                 let quadratic = previous
@@ -2378,7 +2402,15 @@ impl Simulator {
                 }
                 let guess =
                     (quadratic || (predict && charge_control)).then_some(scratch.bias.as_slice());
-                c.arm_stage_tangent();
+                // Entry has no contraction evidence yet. Use the same
+                // excursion limit as an in-stage chord seed, and start
+                // fresh on the bias retry after a failed prediction.
+                if c.chord_depth > 1
+                    && predict
+                    && guess.is_none_or(|x| x.iter().zip(&mid).all(|(a, b)| (a - b).abs() <= 0.01))
+                {
+                    c.arm_stage_tangent();
+                }
                 let (last, report) = stage(end, &mid, guess, k, history, 1., &mut factors)?;
                 (GAMMA, mid, last, report)
             }
@@ -2491,11 +2523,12 @@ impl Simulator {
                 (0.5, mid, last, report)
             }
             Method::BackwardEuler => {
+                let tm = t + 0.5 * h;
                 let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
                     let history = refill(&mut scratch.history, q.iter().map(|q| 2. * q / h));
-                    let half = stage(t + 0.5 * h, &first, None, 2. / h, history, 1., &mut None)?;
+                    let half = stage(tm, &first, None, 2. / h, history, 1., &mut None)?;
                     let mid = c.midpoint_state(half);
-                    c.flow_into(t + 0.5 * h, &mid, &mut scratch.residual)?;
+                    c.flow_into(tm, &mid, &mut scratch.residual)?;
                     sampled_midpoint = true;
                     c.native_restore(&sample.native)?;
                     Some(mid)
@@ -2503,13 +2536,33 @@ impl Simulator {
                     None
                 };
                 let hist = refill(&mut scratch.history, q.iter().map(|v| v / h));
+                let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
                 let (last, report) = stage(end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
                     mid
                 } else if self.config.adaptive {
                     let history = refill(&mut scratch.history, q.iter().map(|q| 2. * q / h));
-                    let half = stage(t + 0.5 * h, &first, None, 2. / h, history, 1., &mut None)?;
-                    c.midpoint_state(half)
+                    if corrected {
+                        c.euler_ramp_history(t, tm, history);
+                    }
+                    let mut factors = None;
+                    let half = stage(tm, &first, None, 2. / h, history, 1., &mut factors)?;
+                    if corrected {
+                        // Only passive RLC steps get a ramp correction. Both halves
+                        // share a matrix, but the second starts with Q(mid) and
+                        // integrates only the remaining segment of the ramp.
+                        let (mid, mid_report) = half;
+                        c.stage_history(tm, &mid, mid_report, history, None, |_, q| 2. * q / h)?;
+                        c.euler_ramp_history(tm, end, history);
+                        let (fine, fine_report) =
+                            stage(end, &mid, None, 2. / h, history, 1., &mut factors)?;
+                        c.stage_history(end, &fine, fine_report, history, None, |_, q| q)?;
+                        c.recycle_solution(fine);
+                        refined_charge = Some(&*history);
+                        mid
+                    } else {
+                        c.midpoint_state(half)
+                    }
                 } else {
                     first
                         .iter()
@@ -2885,7 +2938,17 @@ impl Simulator {
                 let charge_defect = |i: usize| {
                     let flow = w0 * -qdot[i] + wm * fm[i] + we * fe[i];
                     let flow = cell.map_or(flow, |c| flow - c.current[i]);
-                    (qe[i] - q[i] + h * flow).abs()
+                    let defect = (qe[i] - q[i] + h * flow).abs();
+                    // The ramp correction can cancel the embedded defect.
+                    // Two half steps halve BE's leading local error, so double
+                    // their discrepancy to estimate the full step's error.
+                    if let Some(fine) = refined_charge {
+                        let doubled = 2. * (qe[i] - fine[i]).abs();
+                        if doubled > defect {
+                            return doubled;
+                        }
+                    }
+                    defect
                 };
                 let embedded = |rows: Range<usize>| {
                     rows.filter_map(|i| {
@@ -3051,10 +3114,12 @@ impl Simulator {
         self.circuit.sparse_lu_mode = self.config.sparse_lu_mode;
         self.circuit.chord_depth = self.config.chord_depth;
         self.circuit.condense = self.config.condense;
+        self.circuit.native_step_origin(Some(self.time))?;
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
         self.scratch = scratch;
+        self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
             self.circuit.clear_stage_tangent();
             self.circuit.native_restore(&self.accepted.native)?;
@@ -3228,7 +3293,7 @@ impl Simulator {
         let proposal = self.controller.next_h;
         let proposal =
             if self.config.step_ladder && self.config.adaptive && proposal < self.config.max_step {
-                ladder_floor(proposal, 2. * (self.time.next_up() - self.time))
+                ladder_floor_at(self.time, proposal, 2. * (self.time.next_up() - self.time))
                     .max(self.config.min_step)
                     .min(self.config.max_step)
             } else {
@@ -3284,6 +3349,16 @@ impl Simulator {
         let switching_control = charge_control && self.adaptive_switching();
         if charge_control && end < cap && self.time + 1.9 * next_h > cap {
             end = self.time + 0.5 * (cap - self.time);
+        }
+        if self.config.adaptive {
+            // Up to 16 subintervals per maximum step. Even a split just
+            // above the resolution must leave room for a minimum step.
+            end = self.circuit.behavioral_step_end(
+                self.time,
+                end,
+                &self.x,
+                (self.config.max_step / 16.).max(2. * floor),
+            );
         }
         // Both endpoint currents can be negligible on opposite sides
         // of a narrow peak. Sample the drive extremum without restarting
@@ -3829,6 +3904,10 @@ impl Simulator {
                     )?);
                 }
             }
+            // Every retry, cut and event projection is now resolved. Use the
+            // right limit for a jump and publish the post-accept snapshot.
+            let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
+            endpoint.circuit.native_accept(end, &mut endpoint.native)?;
             self.guards = guards;
             self.stats.max_c_igid_squared = self.stats.max_c_igid_squared.max(max_c_igid_squared);
             self.stats.failures = Default::default();
@@ -4084,6 +4163,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simultaneous_crossings_use_part_slot_then_registration_order() -> Result<()> {
+        use crate::api::{AmsDriverHandle, AmsSignalId};
+        use crate::{CircuitBuilder, Logic, Source, Threshold, GROUND};
+
+        let mut b = CircuitBuilder::new();
+        let pad = b.node("pad");
+        b.voltage(pad, GROUND, Source::Pwl(vec![(0., 0.), (2., 2.)]));
+        let circuit = b.build()?;
+        let guard = |high, part, slot, ordinal| {
+            SsE2l::new(
+                pad,
+                Threshold::Absolute { low: high, high },
+                part,
+                slot,
+                AmsDriverHandle {
+                    net: AmsSignalId(0),
+                    ordinal,
+                },
+            )
+        };
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 1.,
+                osdi_workers,
+                ..Default::default()
+            };
+            let guards = vec![
+                guard(0.5, 2, 0, 0),
+                guard(0.5, 1, 3, 4),
+                guard(0.25, 3, 0, 2),
+                guard(0.5, 1, 3, 1),
+                guard(0.5, 1, 2, 3),
+            ];
+            let mut sim = Simulator::new(circuit.clone(), config, guards, true)?;
+            let (step, events) = sim.step(1.)?;
+            assert_eq!(step.end.to_bits(), 1_f64.to_bits());
+            let trace = events
+                .iter()
+                .map(|e| {
+                    assert_eq!(e.value, Logic::High);
+                    (e.time.to_bits(), e.part, e.slot, e.driver.ordinal)
+                })
+                .collect::<Vec<_>>();
+            Ok((trace, sim.trajectory_hash))
+        };
+        let serial = run(1)?;
+        let half = 0.5_f64.to_bits();
+        assert_eq!(
+            serial.0,
+            [
+                (0.25_f64.to_bits(), 3, 0, 2),
+                (half, 1, 2, 3),
+                (half, 1, 3, 4),
+                (half, 1, 3, 1),
+                (half, 2, 0, 0),
+            ]
+        );
+        assert_eq!(serial, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn step_lands_on_adjacent_binary64_stops_without_a_tail() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+
+        let mut b = CircuitBuilder::new();
+        let pad = b.node("pad");
+        b.voltage(pad, GROUND, Source::Dc(1.));
+        let circuit = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 2.,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut trace = vec![];
+            for stop in [1_f64.next_down(), 1., 1_f64.next_up()] {
+                let mut sim = Simulator::new(circuit.clone(), config.clone(), vec![], true)?;
+                for limit in [stop, stop.next_up()] {
+                    let start = sim.time;
+                    let (step, _) = sim.step(limit)?;
+                    assert_eq!(step.start.to_bits(), start.to_bits());
+                    assert_eq!(step.end.to_bits(), limit.to_bits());
+                    assert_eq!(sim.time.to_bits(), limit.to_bits());
+                    trace.push((
+                        step.end.to_bits(),
+                        sim.voltage(pad).to_bits(),
+                        sim.trajectory_hash,
+                    ));
+                }
+            }
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn small_pivot_recovery_replays_from_snapshot_and_checkpoint() -> Result<()> {
         use crate::{CircuitBuilder, Source, GROUND};
         let mut b = CircuitBuilder::new();
@@ -4193,6 +4376,74 @@ mod tests {
             assert_eq!(ramp.next_break(start), Some(start + 1.));
             assert_eq!(ramp.value(start + 1.).to_bits(), (-0.0_f64).to_bits());
             assert_eq!(ramp, &direct.transitions[id.0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uic_bypasses_missing_dc_path_and_integrates_from_declared_charge() -> Result<()> {
+        let c = crate::parse_netlist(
+            ".nodeset V(free)=3 V(held)=4 V(zero)=5
+I1 0 free 1m
+C1 free 0 2p
+I2 held 0 1m
+C2 held 0 1p
+R1 zero 0 1k
+.ic V(held)=0.25 V(zero)=-0.0",
+        )?;
+        let [free, held, zero] = ["free", "held", "zero"].map(|name| c.node(name).unwrap());
+        assert_eq!(c.initial()[zero.0].to_bits(), (-0.0_f64).to_bits());
+
+        let start = |osdi_workers, uic, dc| {
+            let config = Config {
+                uic,
+                osdi_workers,
+                backend: Backend::Sparse,
+                adaptive: false,
+                initial_step: 1e-10,
+                max_step: 1e-10,
+                ..Default::default()
+            };
+            Simulator::new(c.clone(), config, vec![], dc)
+        };
+        let mut reference = None;
+        for workers in [1, 20] {
+            // Only .ic supplies a DC clamp. The hint on free cannot balance I1.
+            let msg = start(workers, false, true).unwrap_err().to_string();
+            assert!(msg.contains("no DC path to ground at free"), "{msg}");
+
+            // UIC must override a requested DC solve just like skipping it explicitly.
+            for (uic, dc) in [(true, true), (false, false)] {
+                let mut sim = start(workers, uic, dc)?;
+                assert!(!sim.at_initial_dc());
+                let mut trace = Vec::new();
+                loop {
+                    let t = sim.time;
+                    // Each capacitor follows V(t) = V(0) + I*t/C, even across zero.
+                    for (node, cap, initial, current) in
+                        [(free, 2e-12, 0., 1e-3), (held, 1e-12, 0.25, -1e-3)]
+                    {
+                        let expected = initial + current * t / cap;
+                        assert!((sim.voltage(node) - expected).abs() < 1e-10);
+                        assert!((sim.accepted_charge()[node.0] / cap - expected).abs() < 1e-10);
+                        assert!((sim.accepted_qdot()[node.0] - current).abs() < 1e-14);
+                    }
+                    assert_eq!(sim.voltage(zero), 0.);
+                    trace.push(t.to_bits());
+                    trace.extend(
+                        sim.x
+                            .iter()
+                            .chain(sim.accepted_charge())
+                            .chain(sim.accepted_qdot())
+                            .map(|v| v.to_bits()),
+                    );
+                    if t >= 5e-10 {
+                        break;
+                    }
+                    sim.step(5e-10)?;
+                }
+                assert_eq!(reference.get_or_insert_with(|| trace.clone()), &trace);
+            }
         }
         Ok(())
     }
@@ -4504,12 +4755,28 @@ mod tests {
 
     impl crate::CircuitBuilder {
         pub(crate) fn with_mock_resistor() -> Result<Self> {
-            use crate::CircuitBuilder;
-            static LIB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-            let lib = LIB
-                .get_or_init(|| crate::mock_fixture::compile_mock("tnom"))
+            Self::with_mock_resistor_model(false)
+        }
+
+        pub(crate) fn with_mock_resistor_model(limiter: bool) -> Result<Self> {
+            Self::with_mock_model(if limiter { "limiter" } else { "tnom" })
+        }
+
+        pub(crate) fn with_mock_model(name: &str) -> Result<Self> {
+            use std::{path::PathBuf, sync::OnceLock};
+            static RESISTOR: OnceLock<PathBuf> = OnceLock::new();
+            static LIMITER: OnceLock<PathBuf> = OnceLock::new();
+            static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
+            let path = match name {
+                "tnom" => &RESISTOR,
+                "limiter" => &LIMITER,
+                "quadratic" => &QUADRATIC,
+                _ => panic!("unknown mock model {name}"),
+            };
+            let lib = path
+                .get_or_init(|| crate::mock_fixture::compile_mock(name))
                 .clone();
-            let mut b = CircuitBuilder::new();
+            let mut b = crate::CircuitBuilder::new();
             unsafe { b.load_osdi_library(&lib)? };
             Ok(b)
         }
@@ -4666,6 +4933,107 @@ mod tests {
             Ok(first)
         };
         assert!(run(1)? == run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_euler_rejects_cancelling_ramp_defect() -> Result<()> {
+        let c = crate::parse_netlist(
+            "I1 0 out PWL(0 11 1 -3)
+             R1 out 0 1
+             C1 out 0 1
+             .ic v(out)=0",
+        )?;
+        let out = c.node("out").unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method: Method::BackwardEuler,
+                initial_step: 1.,
+                max_step: 1.,
+                rtol: 1e-7,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            assert_eq!(sim.voltage(out), 0.);
+            // The corrected midpoint and endpoint are 2.5 and 2 V. Simpson's
+            // rule gives (11 + 4 * 1.5 - 5) / 6 = 2, hiding the entire error.
+            let trial = sim
+                .trial(1., Method::BackwardEuler, false, false, &[])
+                .map_err(|e| e.diagnose(&sim.circuit))?;
+            assert_eq!(trial.stage[out.0], 2.5);
+            assert_eq!(trial.last[out.0], 2.);
+            // The second half uses mean drive 0.5 A, reaching 11/6 V.
+            let tol = sim.config.atol + 2. * sim.config.rtol;
+            assert!((trial.error * tol - 2. * (2. - 11. / 6.)).abs() < 1e-14);
+            let first = sim.step(1.)?.0;
+            assert!(sim.stats.lte_rejected > 0 && first.end < 1., "{first:?}");
+            sim.advance(1.)?;
+            // V(t) = 25 (1 - exp(-t)) - 14 t, so V(1) = 1.803014 V.
+            let exact = 11. - 25. * (-1_f64).exp();
+            let v = sim.voltage(out);
+            assert!((v - exact).abs() < 1e-3, "{v}");
+            Ok((first.end.to_bits(), v.to_bits(), sim.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_euler_preserves_charge_on_asymmetric_current_ramps() -> Result<()> {
+        let c = crate::parse_netlist(
+            "I1 0 o PULSE(-999.7u 1000.3u 0 10n 890n 50n 1u)
+             R1 o 0 1meg
+             C1 o 0 5n
+             .ic v(o)=0",
+        )?;
+        let p = c.node("o").unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method: Method::BackwardEuler,
+                osdi_workers,
+                max_step: 500e-12,
+                rtol: 1e-8,
+                atol: 1e-7,
+                trtol: Some(1.),
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            sim.advance(10e-6)?;
+            let v = sim.x[p.0];
+            // Exact piecewise RC response after ten cycles.
+            assert!((v - 527.8719e-6).abs() < 0.1e-6, "{v:e}");
+            Ok((v.to_bits(), sim.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn euler_ramp_preserves_fixed_steps_and_clamp_currents() -> Result<()> {
+        let c = crate::parse_netlist(
+            "I1 0 a PWL(0 0 1 1)
+             C1 a 0 1
+             I2 0 b PWL(0 0 1 1)
+             C2 b 0 1
+             V2 b 0 0",
+        )?;
+        let a = c.node("a").unwrap();
+        let clamp = c.branch("v2").unwrap();
+        for adaptive in [false, true] {
+            let cfg = Config {
+                method: Method::BackwardEuler,
+                initial_step: 0.5,
+                max_step: 0.5,
+                adaptive,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], false)?;
+            let step = sim.step(0.5)?.0;
+            assert_eq!(step.end, 0.5);
+            assert_eq!(step.last[a.0], if adaptive { 0.125 } else { 0.25 });
+            assert_eq!(step.last[clamp.0], 0.5);
+        }
         Ok(())
     }
 
@@ -5510,6 +5878,34 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
     }
 
     #[test]
+    fn coarse_print_grid_samples_short_exp_pulse() -> Result<()> {
+        let c = crate::parse_netlist("V1 a 0 EXP(0 1 980n 1n 1020n 1n)\nR1 a 0 1k")?;
+        let a = c.node("a").unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::SpiceTrap,
+                initial_step: 2.5e-9,
+                max_step: 250e-9,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+            // Evaluate the dense output without forcing a step at the print time.
+            loop {
+                let step = sim.step(2e-6)?.0;
+                if step.end >= 1e-6 {
+                    let u = (1e-6 - step.start) / (step.end - step.start);
+                    let sample = step.node_at(a, u);
+                    assert!((sample - (1. - (-20_f64).exp())).abs() < 1e-6, "{sample}");
+                    return Ok((sample.to_bits(), sim.trajectory_hash));
+                }
+            }
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn exp_limits_follow_active_edges_across_quiet_intervals() -> Result<()> {
         let deck = crate::parse_spice_str(
             "edges\nV1 a 0 EXP(0 1 1 1m 5 10u)\nI2 0 b EXP(0 1 1 100u 9 1m)\nR2 b 0 1\nV3 c 0 EXP(0 1 1 1p 1 1p)\n.tran 1 10", None)?;
@@ -5788,6 +6184,115 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
             let expected = v * (-(step.end - step.start) / 2e-6).exp();
             assert!((step.last[out.0] - expected).abs() < 1e-6);
             Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn source_current_long_trap_sine() -> Result<()> {
+        let mut c = crate::parse_netlist("V1 p 0 SIN(0 1 1meg)\nC1 p 0 10f\nR1 spare 0 1k")?;
+        let branch = c.branch("v1").unwrap();
+        let run = |c: &Circuit, osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method: Method::SpiceTrap,
+                initial_step: 1e-9,
+                max_step: 48e-9,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            let omega = 1e6 * std::f64::consts::TAU;
+            let mut peak = 0_f64;
+            while sim.time < 200e-6 {
+                let step = sim.step(200e-6)?.0;
+                let current = step.last[branch.0];
+                peak = peak.max(current.abs());
+                assert!((current + 10e-15 * omega * (omega * step.end).cos()).abs() < 1e-15);
+            }
+            assert!((peak - 10e-15 * omega).abs() < 1e-10);
+            assert_eq!(sim.stats.rejection_reasons.ringing, 0);
+            Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(&c, 1)?, run(&c, 20)?);
+        // Closing an unrelated contact must not disable plate recovery.
+        let x = c.dc(0., &Backend::Sparse)?;
+        c.close_contact_at_jump(
+            0.,
+            c.node("spare").unwrap(),
+            crate::GROUND,
+            &x,
+            &Backend::Sparse,
+        )?;
+        assert_eq!(run(&c, 1)?, run(&c, 20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn source_current_restart_requires_a_resistive_kcl_row() -> Result<()> {
+        let c = crate::parse_netlist(
+            "V1 p 0 1\nR1 p q 1k\nVsense 0 q 0\nV2 a 0 1\nC1 a 0 1p\nV3 b 0 0\nI1 b 0 PWL(0 0 1u 1)",
+        )?;
+        let mask = c.resistively_loaded_branches();
+        for (name, expected) in [("v1", true), ("vsense", true), ("v2", false), ("v3", false)] {
+            assert_eq!(mask[c.branch(name).unwrap().0], expected, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_current_quadratic_after_corner() -> Result<()> {
+        use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Source, GROUND};
+        struct Square([Node; 2]);
+        impl DeviceEval for Square {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                s.f[0] = -p.x[1] * p.x[1];
+                s.jf[1] = -2. * p.x[1];
+                EvalFlags::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let out = b.node("out");
+        b.voltage(
+            input,
+            GROUND,
+            Source::Pwl(vec![(0., -0.), (91e-9, 0.), (391e-9, 1.)]),
+        );
+        let branch = b.dependent_voltage("B1", out, GROUND)?;
+        b.device(Box::new(Square([branch, input])));
+        b.resistor(out, GROUND, 1e3);
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method: Method::SpiceTrap,
+                initial_step: 5e-9,
+                max_step: 50e-9,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            sim.advance(91e-9)?;
+            sim.controller.next_h = 5e-9;
+            sim.step(96e-9)?;
+            assert_eq!(sim.controller.charge_history.len(), 1);
+            let step = sim.step(106e-9)?.0;
+            let u = (100e-9 - step.start) / (step.end - step.start);
+            assert!(u > 0. && u < 1., "{step:?}");
+            let v = step.node_at(out, u);
+            let i = step.node_at(branch, u);
+            assert!((v - 0.0009).abs() < 1e-14, "{step:?}");
+            assert!((i + v / 1e3).abs() < 1e-16, "{step:?}");
+            Ok((sim.trajectory_hash, i.to_bits()))
         };
         assert_eq!(run(1)?, run(20)?);
         Ok(())

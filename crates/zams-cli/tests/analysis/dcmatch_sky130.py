@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 cli, bundle, library = (Path(s).resolve() for s in sys.argv[1:])
-ng = bundle / "local/bin/ngspice"
+ng = bundle / "local/bin" / ("ngspice.exe" if os.name == "nt" else "ngspice")
 pdk = bundle / "pdk_models/sky130-models"
 cell = "sky130_fd_pr__nfet_01v8"
 model_dir = pdk / "cells/nfet_01v8"
@@ -22,7 +22,7 @@ params = [f"{cell}__{field}_slope_spectre" for field in ("vth0", "toxe", "voff")
 width = .1
 
 def run(*args, cwd=None):
-    env = dict(os.environ, TMPDIR=str(cwd)) if cwd else None
+    env = dict(os.environ, TMPDIR=str(cwd), TMP=str(cwd), TEMP=str(cwd)) if cwd else None
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True)
     assert result.returncode == 0, (args, result.stderr[-4000:])
     return result.stdout
@@ -139,7 +139,7 @@ assert abs(next(iter(rows.values()))["nominal"] - nominal) < 1e-9
 worst = 0.
 steps = (.02, .01)
 for half_step in steps:
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         pairs = {site: (pool.submit(oracle, site, half_step),
                         pool.submit(oracle, site, -half_step)) for site in rows}
         slopes = {site: (plus.result() - minus.result()) / (2*half_step)
@@ -181,7 +181,7 @@ def shared_current(z):
     model = original.replace(binding, f".param {params[1]} = {z}")
     return ng_op(spice("."), "i(vdd)", model)
 
-with ThreadPoolExecutor(max_workers=4) as pool:
+with ThreadPoolExecutor(max_workers=12) as pool:
     nominal_current = pool.submit(shared_current, 0)
     pairs = {step: (pool.submit(shared_current, width*step),
                     pool.submit(shared_current, -width*step)) for step in steps}
@@ -194,14 +194,28 @@ print(f"Shared toxe and load: supply current slope {row['sensitivity']:.9g} A")
 
 write_deck(.5)
 n = 8192
-csv_text = both("mc", "--variation", "mismatch", "--analysis", "dc",
-                "--probe", "v(out)", "--seed", "8732", "--runs", str(n))
-trials = list(csv.DictReader(io.StringIO(csv_text)))
+fast = os.environ.get("ZAMS_DCMATCH_FAST") == "1"
+serial_runs = 512 if fast else n
+
+def mc(threads, runs):
+    return run(cli, "mc", "--netlist", "dut.scs", "--osdi", library,
+               "--variation", "mismatch", "--analysis", "dc", "--probe", "v(out)",
+               "--seed", "8732", "--runs", str(runs), "--threads", str(threads))
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    serial, parallel = pool.map(mc, (1, 20), (serial_runs, n))
+if fast:
+    # Include the CSV header and preserve line endings for byte equality.
+    assert serial == b"".join(parallel.splitlines(keepends=True)[:serial_runs + 1]), "mc"
+else:
+    assert serial == parallel, "mc"
+trials = list(csv.DictReader(io.StringIO(parallel.decode())))
 assert len(trials) == n and all(t["status"] == "ok" for t in trials)
 samples = [float(t["v(out)"]) for t in trials]
 sample_sigma = statistics.stdev(samples)
 assert abs(sample_sigma/sigma - 1) < 4/math.sqrt(2*(n-1)), (sample_sigma, sigma)
 assert abs(statistics.mean(samples) - nominal) < 4*sigma/math.sqrt(n)
 print(f"SKY130: max ngspice-47 slope error {worst:.3g}, sigma={sigma:.9g} V, "
-      f"{n}-trial MC={sample_sigma:.9g} V, 1/20 threads byte-identical")
+      f"{n}-trial MC={sample_sigma:.9g} V, 1/20 threads byte-identical"
+      + (f" over the first {serial_runs} trials" if fast else ""))
 

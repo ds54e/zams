@@ -220,6 +220,42 @@ endmodule"#;
 }
 
 #[test]
+fn driver_cross_direction_preserves_integer_parameter_division() -> zams_solve::Result<()> {
+    use zams_solve::{CircuitBuilder, Config, Simulator, Source, GROUND};
+
+    // #550: DIR / 2 must select only the rising edge, just like literal 3 / 2.
+    let module = "module drive(input electrical clk, output electrical pad);
+        parameter integer DIR = 3;
+        real target;
+        analog begin
+            @(cross(V(clk) - 0.5, DIR / 2)) target = 1.0;
+            V(pad) <+ transition(target, 0, 1p, 1p);
+        end
+    endmodule";
+    let mut builder = CircuitBuilder::new();
+    let clk = builder.node("clk");
+    let pad = builder.node("pad");
+    builder.voltage(
+        clk,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (1e-9, 1.), (2e-9, 0.)]),
+    );
+    let (builder, guards) = zams_cli::vams::bind_module(builder, module, "drive", 0)?;
+    let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+    let events = sim.advance(2e-9)?;
+    assert_eq!(events.len(), 1);
+    assert!((events[0].time - 0.5e-9).abs() < 1e-15);
+    assert_eq!(sim.voltage(pad), 1.);
+
+    let real = module.replace("integer DIR", "real DIR");
+    let error = zams_cli::vams::bind_module(CircuitBuilder::new(), &real, "drive", 0)
+        .err()
+        .expect("real direction 1.5 must be rejected");
+    assert!(error.to_string().contains("cross direction"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn parameterized_cross_on_a_falling_input() -> zams_solve::Result<()> {
     use zams_solve::{parse_spice_str, Config, Simulator};
     let deck = parse_spice_str("falling clock\nVclock clk 0 PWL(0 1 1 0)\n", None)?;

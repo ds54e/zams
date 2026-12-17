@@ -1,5 +1,6 @@
 //! In-process bindings between elaborated Verilog-AMS connectmodules and the solver.
 pub mod connect;
+pub mod cosim_config;
 pub mod env_compat;
 pub mod fst;
 pub mod numeric;

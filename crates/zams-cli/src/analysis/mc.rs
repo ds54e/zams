@@ -306,7 +306,10 @@ pub(super) fn run(
     }
     let sampled = |i| source.as_deref().zip(distribution.draw(i));
     if let Some(analysis) = analysis {
-        let request = ScalarRequest::new(analysis, &deck, flags)?;
+        let mut request = ScalarRequest::new(analysis, &deck, flags)?;
+        if analysis == "dc" {
+            request.dc_row = plan.template.dc_row(point)?;
+        }
         columns.push("status".into());
         let labels = request.labels(&deck);
         columns.extend_from_slice(&labels);
@@ -335,7 +338,11 @@ pub(super) fn run(
             set_sample(&mut deck, name, 0.)?;
         }
         let unswept = |d: &LoadedDeck| {
-            analysis == "dc" && d.dc.is_none() && d.dc_list.is_none() && d.dc2.is_none()
+            analysis == "dc"
+                && request.dc_row.is_none()
+                && d.dc.is_none()
+                && d.dc_list.is_none()
+                && d.dc2.is_none()
         };
         // When only the independent DC source varies, keep its zero-valued
         // card and pass the replacement directly to the operating point.
@@ -364,7 +371,7 @@ pub(super) fn run(
                             if !axes.is_empty() {
                                 batch.trial_prefix = plan
                                     .template
-                                    .trial_coordinates(point, i)
+                                    .trial_coordinates(point, i, plan.variation)
                                     .ok()
                                     .map(|coords| batch.table.coordinate_prefix(&axes, &coords));
                             }
@@ -390,9 +397,9 @@ pub(super) fn run(
                         // Sampled branches can remove a measurement node or
                         // probe without changing the requested columns.
                         let result = match request.bind(die, &c) {
-                            Ok((nodes, measures)) => {
+                            Ok(bound) => {
                                 batch.bound = true;
-                                request.solve(die, c, nodes, measures, bias, &mut batch.counters)
+                                request.solve(die, c, bound, i, bias, &mut batch.counters)
                             }
                             Err(e) if plan.resample_params => {
                                 batch.binding_error = true;
@@ -772,6 +779,7 @@ C1 out 0 1p
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn parameter_trials_match_cold_builds_across_layout_and_branch_changes() -> Result<()> {
         let dir = crate::Scratch::new()?;

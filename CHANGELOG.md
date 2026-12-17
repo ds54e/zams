@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.2] - 2026-12-17
+
+### Added
+- **Native Windows x64 (`x86_64-pc-windows-msvc`) Release & CI (`#568`)**: Added static-CRT (`+crt-static`) native Windows `x86_64` release archive packaging (`zams-v0.5.2-windows-x86_64.zip` with `SHA256SUMS`), `windows-latest` CI verification in Public CI (`test-windows`), `Windows-X64` support in `.github/actions/setup-zams/action.yml`, MSVC `/STACK:8388608` target-env detection in `crates/zams-cli/build.rs`, and Windows platform notes in `docs/limits.md` (pipe-mode Icarus `--sync sv`, Unix-only `--sync vpi`/`--tick 1fs`).
+- **OSDI 0.5 & Multi-PDK Qualification Coverage**: Hardened OSDI `0.5` `accept`, descriptor strides (`360/368/400 B`), terminal collapse, correlated noise, and multithreaded evaluation (`0 ULP` `{1, 20}`-thread parity); expanded GF180MCU / BSIM3v3.3 binning, temperature, noise, and TR-1um regression coverage.
+- **Co-Simulation Preview (Uncertified)**: Added early CLI preview support for `--config`, `--ie-report`, `-f` filelists, and automatic connect-module diagnostics ahead of the `v0.6.0` SPICE-top co-simulation milestone.
+
+### Performance
+- **Large-OSDI Transient Acceleration (`b01_sar`)**: Accelerated the 3,700-transistor SkyWater SKY130 PEX 11-bit SAR ADC (`b01_sar`, `20` threads, `--tral off`) by `1.257×` (`20.46%` lower wall-clock time / `+25.7%` throughput, `782.29 s → 622.26 s` unsealed paired ABAB quiet-host median; min `759.71 s → 620.30 s`, `1.225×`) via Modified Newton LU reuse and BSIM4 evaluation tuning, cutting LU refactorizations by `34.9%` (`149,112 → 97,019`) and full LU factorizations by `42.1%` (`2,081 → 1,204`) while preserving `0.0 LSB` code parity vs `ngspice-47` KLU (`19.88 ps` max edge delta) and `0 ULP` `{1, 20}`-thread determinism. Separately re-sealed the parity reports `docs/status.{md,json,sha256}`, `docs/timings.json`, and `docs/subsystems.{md,json,sha256}` on `v0.5.2`.
+
+### Fixed
+- **Solver, Front-End & Windows Portability**: Fixed transient Backward-Euler ramp LTE error estimation, `.if 0` view-swap evaluation ordering, ACMI `vsup=auto` rail canonicalization, solver homotopy/UIC/signed-zero edge cases, Spectre `.alter`/`.param`/statistics diagnostics, Windows Icarus `-grelative-include` forward-slash path handling and `-E -o` output handling, and cross-platform canonical/UNC path stripping for external tools.
+
 ## [0.5.1] - 2026-12-17
 
 ### Performance

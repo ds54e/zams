@@ -140,6 +140,15 @@ fn parse_flags(
     parse_flags_with(args, allowed, |_, _| false)
 }
 
+fn on_off(flags: &BTreeMap<String, String>, flag: &str) -> Result<Option<bool>> {
+    match flags.get(flag).map(String::as_str) {
+        None => Ok(None),
+        Some("" | "on") => Ok(Some(true)),
+        Some("off") => Ok(Some(false)),
+        Some(value) => Err(format!("{flag} requires on or off, got {value:?}").into()),
+    }
+}
+
 fn parse_flags_with(
     args: impl IntoIterator<Item = String>,
     allowed: &[&str],
@@ -158,21 +167,20 @@ fn parse_flags_with(
             args.next_if(|next| next == "report");
         }
         // These analysis modes accept an optional operand.
-        let bare_mode = matches!(
-            flag.as_str(),
-            "--pac"
-                | "--pxf"
-                | "--pnoise"
-                | "--nf"
-                | "--blocker"
-                | "--load-pull"
-                | "--condense"
-                | "--step-ladder"
-                | "--tral"
-                | "--tral-certify"
-        ) && args
-            .peek()
-            .is_none_or(|next| next.starts_with("--") || next == "-h");
+        let bare_mode = (sim::is_switch(&flag)
+            || matches!(
+                flag.as_str(),
+                "--pac"
+                    | "--pxf"
+                    | "--pnoise"
+                    | "--nf"
+                    | "--blocker"
+                    | "--load-pull"
+                    | "--parallel-dc"
+            ))
+            && args
+                .peek()
+                .is_none_or(|next| next.starts_with("--") || next == "-h");
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
@@ -558,7 +566,7 @@ impl Deck {
                 .canonicalize()
                 .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
             // ngspice pre_osdi treats quotes as part of the library name.
-            writeln!(control, "pre_osdi {}", lib.display())?;
+            writeln!(control, "pre_osdi {}", ngspice_path(&lib))?;
             inputs.insert(lib);
         }
         for path in [&opts.witness, &opts.json].into_iter().flatten() {
@@ -853,7 +861,7 @@ impl Scratch {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
         fs::create_dir(&path)?;
-        Ok(Self(path))
+        Ok(Self(path.canonicalize()?))
     }
 }
 impl Drop for Scratch {
@@ -922,8 +930,28 @@ fn ng_readouts<const N: usize>(
     Ok(values)
 }
 
+// ngspice control lines use backslashes as escapes. Windows canonicalization
+// also adds a verbatim prefix that belongs to the filesystem API.
+fn ngspice_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        ngspice_windows_path(&path)
+    } else {
+        path.into_owned()
+    }
+}
+
+fn ngspice_windows_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!("//{}", unc.replace('\\', "/"));
+    }
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/")
+}
+
 fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
-    let bundled = osdi_dir(explicit)?.join("local/bin/ngspice");
+    let bundled = env_compat::bundled_ngspice(&osdi_dir(explicit)?);
     if bundled.is_file() || explicit.is_some() || env_compat::OSDI_DIR.get().is_some() {
         return bundled
             .canonicalize()
@@ -931,7 +959,7 @@ fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("ngspice"))
+        .map(|dir| env_compat::executable_path(dir.join("ngspice")))
         .find(|path| path.is_file())
         .ok_or_else(|| "cannot find ngspice in bundle or on PATH".into())
 }
@@ -1181,12 +1209,59 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngspice_library_paths_preserve_native_filenames() {
+        for (input, windows) in [
+            (r"model kit\subdir/dev.osdi", "model kit/subdir/dev.osdi"),
+            (r"C:\models\dev.osdi", "C:/models/dev.osdi"),
+            (r"\\?\C:\models\dev.osdi", "C:/models/dev.osdi"),
+            (r"\\host\share\dev.osdi", "//host/share/dev.osdi"),
+            (r"\\?\UNC\host\share\dev.osdi", "//host/share/dev.osdi"),
+        ] {
+            assert_eq!(ngspice_windows_path(input), windows);
+            let expected = if cfg!(windows) { windows } else { input };
+            assert_eq!(ngspice_path(Path::new(input)), expected);
+        }
+    }
+
+    #[test]
+    fn cli_preserves_windows_paths_as_single_arguments() -> Result<()> {
+        let netlist = r"C:\Design Files\回路.sp";
+        let bundle = r"\\server\model kits\osdi";
+        let report = r"\\?\D:\Run 1\result.json";
+        let opts = parse(
+            [
+                "--netlist",
+                netlist,
+                "--vdiff",
+                "out,gnd",
+                "--strobe",
+                "1e-9",
+                "--osdi-dir",
+                bundle,
+                "--json-out",
+                report,
+            ]
+            .map(String::from),
+        )?
+        .unwrap();
+        assert_eq!(opts.netlist.as_os_str(), netlist);
+        assert_eq!(opts.osdi_dir.unwrap().as_os_str(), bundle);
+        assert_eq!(opts.json.unwrap().as_os_str(), report);
+        Ok(())
+    }
+
     #[test]
     fn multi_osdi_flags_preserve_order_and_reject_empty_paths() -> Result<()> {
         let parse =
             |args: &[&str]| parse_flags(args.iter().map(|s| s.to_string()), &["--osdi", "--probe"]);
         let flags = parse(&["--osdi", "z, a b", "--probe", "v(out)", "--osdi", "c,d"])?.unwrap();
         assert_eq!(flags["--osdi"], "z,a b,c,d");
+        let drive = r"C:\Model Kit\a.osdi";
+        let unc = r"\\host\share\b.osdi";
+        let flags = parse(&["--osdi", drive, "--osdi", unc])?.unwrap();
+        assert_eq!(flags["--osdi"], format!("{drive},{unc}"));
         for bad in [",a", "b,", "a, ,c", "a,,b"] {
             assert!(parse(&["--osdi", "first", "--osdi", bad]).is_err());
         }

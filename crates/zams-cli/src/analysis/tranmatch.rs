@@ -1,11 +1,11 @@
-//! Crossing times and delays on a fixed TR-BDF2 mesh.
+//! Crossing times and delays on the nominal TR-BDF2 mesh.
 use super::{
     dcmatch::{pair, Readout},
     *,
 };
 use zams_solve::adjoint::{AdjointTape, CrossingDirection, CrossingSpec, TimingSensitivity};
 
-pub(super) const HELP: &str = "Project mismatch on the fixed TR-BDF2 mesh of a .tran deck.
+pub(super) const HELP: &str = "Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
   --probe EXPR --threshold V     Target v(node) or v(p,n) and threshold
   --direction rising|falling|either   Target edge (default either)
   --occurrence N                 Count matching edges from time zero (default 1)
@@ -86,41 +86,18 @@ pub(super) fn measure(
     if deck.elements().iter().any(|e| e.kind == 'l') {
         // A forced inductor current can have a nonzero slope at t=0+. Starting
         // TR from the DC voltage instead doubles L di/dt at the first stage.
-        // Project at fixed charge/flux to get the outgoing voltage and flow.
-        let dc = sim.snapshot()?;
+        // Project the whole circuit, including the drive seen by continuous
+        // downstream probes. The tape retains the DC bias for sensitivities.
         let bias = sim.x.clone();
         sim.jump()?;
-        // A jump makes the tape treat its entire initial state as fixed.
-        let changed = |spec: &CrossingSpec| {
-            let delta: f64 = spec
-                .terms
-                .iter()
-                .map(|&(n, w)| w * (sim.voltage(n) - voltage(&bias, n)))
-                .sum();
-            delta.abs() > sim.config.atol
-        };
-        let target_jumps = changed(&target);
-        if let Some(t) = trigger.as_ref().filter(|t| changed(t) != target_jumps) {
-            // Only the discontinuous probe needs the outgoing voltage. Record
-            // the other crossing from DC so its bias derivative survives.
-            let outgoing = sim.snapshot()?;
-            let mut crossing = |spec, jumps| -> Result<TimingSensitivity> {
-                sim.restore(if jumps { &outgoing } else { &dc })?;
-                Ok(AdjointTape::record(&mut sim, stop)?
-                    .crossing_gradient(spec, parameters, workers)?)
-            };
-            let mut delay = crossing(&target, target_jumps)?;
-            let start = crossing(t, !target_jumps)?;
-            // Subtract signed derivatives before projecting onto shared draws.
-            delay.time -= start.time;
-            for (end, start) in delay.parameters.iter_mut().zip(start.parameters) {
-                end.derivative -= start.derivative;
-            }
-            return Ok(delay);
-        }
-        if !target_jumps {
-            sim.restore(&dc)?;
-        }
+        // A voltage jump can excite a fast RC whose first trapezoidal
+        // stage overshoots on the full deck step. Resolve that transient
+        // with error control, then differentiate on the recorded mesh.
+        sim.config.adaptive = sim
+            .x
+            .iter()
+            .zip(bias.iter())
+            .any(|(right, dc)| (right - dc).abs() > sim.config.atol);
     }
     let tape = AdjointTape::record(&mut sim, stop)?;
     Ok(match trigger {

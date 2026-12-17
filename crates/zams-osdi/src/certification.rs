@@ -181,6 +181,10 @@ impl DiskRecord {
             crate::AbiVersion::V0_5 => 5,
         });
         key.count(lib.descriptor_stride);
+        if lib.version() == crate::AbiVersion::V0_5 {
+            // Earlier certificates could classify accept callbacks as pure.
+            key.0.push(1);
+        }
         let mut header = key.0.clone();
         let model = arena.model();
         key.bytes(model.name.as_bytes());
@@ -287,7 +291,9 @@ impl DiskRecord {
         let checksum = sha256::digest(&self.header[..])?;
         self.header.extend(checksum.as_bytes());
         temp.file.write_all(&self.header)?;
-        fs::rename(&temp.path, self.path)
+        // Close the writer before replacing the destination on Windows.
+        drop(temp.file);
+        fs::rename(&temp.path.0, self.path)
     }
 }
 
@@ -295,8 +301,11 @@ impl DiskRecord {
 // (including on read-only mounts and with ACLs). Never use a read-only hit.
 struct TempFile {
     file: File,
-    path: PathBuf,
+    path: TempPath,
 }
+
+// The path guard runs after the file is closed, including on write errors.
+struct TempPath(PathBuf);
 
 impl TempFile {
     fn create(dir: &Path) -> Option<Self> {
@@ -308,13 +317,16 @@ impl TempFile {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(".{}-{id}.tmp", std::process::id()));
         let file = File::create_new(&path).ok()?;
-        Some(Self { file, path })
+        Some(Self {
+            file,
+            path: TempPath(path),
+        })
     }
 }
 
-impl Drop for TempFile {
+impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -562,7 +574,7 @@ mod tests {
 
     fn fixture() -> PathBuf {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_mos4.c", "mos4", &[], true);
+        mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
         dir
     }
 
@@ -640,10 +652,11 @@ mod tests {
     #[test]
     fn loader_seeds_and_reuses_default_model_certificate() {
         // Configure the environment before process start, isolated from all
-        // other unit tests. Rebuild the same fixture in each fresh process.
+        // other unit tests. Both children must see the same bytes, including
+        // any timestamps the linker embeds in the image.
         const CHILD: &str = "ZAMS_TEST_DEFAULT_QUALIFICATION";
-        if std::env::var_os(CHILD).is_some() {
-            let lib = load_mos4(&fixture());
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let lib = load_mos4(Path::new(&dir));
             let arena = lib
                 .instance("mos4")
                 .unwrap()
@@ -659,11 +672,12 @@ mod tests {
             assert_eq!(arena.last_issued_epoch, 1);
             return;
         }
+        let dir = fixture();
         let cache = mock::build_dir();
         let run = || {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
+                .env(CHILD, &dir)
                 .env("ZAMS_OSDI_CACHE_DIR", &cache)
                 .output()
                 .unwrap();
@@ -676,6 +690,21 @@ mod tests {
             paths[0].metadata().unwrap().modified().unwrap()
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn native_paths_preserve_spaces_and_unicode() {
+        let dir = fixture();
+        let nested = dir.join("model Δ 01");
+        fs::create_dir(&nested).unwrap();
+        let image = nested.join("mos4.osdi");
+        fs::rename(dir.join("mos4.osdi"), &image).unwrap();
+        let digest = OsdiLibrary::file_sha256(&image).unwrap();
+        let lib = load_mos4(&nested);
+        assert_eq!(lib.sha256(), Some(digest.as_str()));
+        assert!(Arc::ptr_eq(&lib, &load_mos4(&nested.join("."))));
+        drop(lib);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -695,10 +724,13 @@ mod tests {
         assert!(Arc::ptr_eq(lib, &load_mos4(&dir.join("."))));
         assert_eq!(lib.sha256(), Some(before.as_str()));
         assert!(build(lib, &cache, 1e-6, false).last_issued_epoch > 1);
-        // An atomic rebuild can change the inode without changing any bytes.
-        let rebuilt = dir.join("rebuilt.osdi");
-        fs::copy(&path, &rebuilt).unwrap();
-        fs::rename(&rebuilt, &path).unwrap();
+        // Unix permits replacing a mapped image with a new inode.
+        #[cfg(unix)]
+        {
+            let rebuilt = dir.join("rebuilt.osdi");
+            fs::copy(&path, &rebuilt).unwrap();
+            fs::rename(&rebuilt, &path).unwrap();
+        }
         assert!(Arc::ptr_eq(lib, &load_mos4(&dir)));
         let weak = Arc::downgrade(lib);
         drop(libs);
@@ -737,14 +769,29 @@ mod tests {
         let mut corrupt = valid.clone();
         let payload = corrupt.len() - 65;
         corrupt[payload] ^= 1;
-        let mut stale = valid.clone();
-        stale[CERTIFICATION_SCHEMA.len() - 1] ^= 1;
-        let end = stale.len() - 64;
-        let checksum = sha256::digest(&stale[..end]).unwrap();
-        stale[end..].copy_from_slice(checksum.as_bytes());
+        // Recompute checksums so these exercise header and report validation.
+        let end = valid.len() - 64;
+        let replace = |offset: usize, value: &[u8]| {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + value.len()].copy_from_slice(value);
+            let checksum = sha256::digest(&bytes[..end]).unwrap();
+            bytes[end..].copy_from_slice(checksum.as_bytes());
+            bytes
+        };
+        let schema = CERTIFICATION_SCHEMA.len() - 1;
+        let abi = CERTIFICATION_SCHEMA.len() + 64 + 8; // SHA-256 hex and FNV-1a
+        let flags = end - 8 - 7;
         for bad in [
             corrupt,
-            stale,
+            replace(schema, &[valid[schema] ^ 1]),
+            replace(abi, &[5]),
+            replace(abi + 1, &0_u64.to_le_bytes()),
+            replace(flags, &[2]),
+            replace(flags + 4, &[0]), // snapshot replay failed
+            replace(flags + 6, &[0]), // charge conservation failed
+            replace(end - 8, &f64::NAN.to_le_bytes()),
+            replace(end - 8, &f64::INFINITY.to_le_bytes()),
+            replace(end - 8, &(-1.0_f64).to_le_bytes()),
             valid[..10].to_vec(),
             [valid.as_slice(), b"!"].concat(),
         ] {

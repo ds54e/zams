@@ -229,6 +229,14 @@ impl LineHistory {
     // Treat rounded times within this distance as a single smooth corner.
     const CORNER_ULPS: u64 = 4;
 
+    // Repeated addition of TD and a periodic source's cycle multiplication
+    // can drift farther apart than the arrival coalescing threshold. Keep
+    // both landings, but use the integrator's source-break rounding window
+    // when deciding whether a secant is long enough to establish a slope.
+    fn short_secant(start: f64, end: f64) -> bool {
+        end - start <= 8. * f64::EPSILON * end
+    }
+
     fn bracket(&self, before: impl Fn(&Endpoint) -> bool) -> (Option<Endpoint>, Option<Endpoint>) {
         if self.last.as_ref().is_some_and(&before) {
             return (self.last, None);
@@ -311,10 +319,8 @@ impl LineHistory {
                 let mut short_tail = false;
                 let mut prev = it.next();
                 while last.left == last.right
-                    && prev.is_some_and(|p| {
-                        p.left == p.right
-                            && last.time.to_bits().abs_diff(p.time.to_bits()) <= Self::CORNER_ULPS
-                    })
+                    && prev
+                        .is_some_and(|p| p.left == p.right && Self::short_secant(p.time, last.time))
                 {
                     short_tail = true;
                     prev = it.next();
@@ -326,14 +332,12 @@ impl LineHistory {
             // A TD-limited step may land a few ulps before a corner.
             // The tiny tail alone cannot establish motion or a reliable
             // slope. Include the preceding secant for that endpoint.
-            let motion_start = if corners.current
-                && t.to_bits().abs_diff(last.time.to_bits()) <= Self::CORNER_ULPS
-                && last.left == last.right
-            {
-                prev.unwrap_or(last).right
-            } else {
-                last.right
-            };
+            let motion_start =
+                if corners.current && Self::short_secant(last.time, t) && last.left == last.right {
+                    prev.unwrap_or(last).right
+                } else {
+                    last.right
+                };
             for (k, w) in wave.into_iter().enumerate() {
                 let delta = w - last.right[k];
                 let slope = delta / h;
@@ -741,6 +745,57 @@ mod tests {
             }
             assert_eq!(arrivals, 12);
             Ok(bits)
+        })
+    }
+
+    #[test]
+    fn opposing_cold_launches_cancel_at_both_ports_four_way_zero_ulp() -> Result<()> {
+        four_way(|i| {
+            let mut b = CircuitBuilder::new();
+            let [a, p, q, z] = ["a", "p", "q", "z"].map(|name| b.node(name));
+            b.voltage(a, GROUND, Source::Dc(2.));
+            b.voltage(z, GROUND, Source::Dc(-2.));
+            b.resistor(a, p, 64.);
+            b.resistor(z, q, 64.);
+            let [ip, iq] = b.tline(Tline {
+                p1: p,
+                n1: GROUND,
+                p2: q,
+                n2: GROUND,
+                z0: 64.,
+                td: 1.,
+            })?;
+            let step = (i + 3) as f64 / 32.;
+            let mut sim = crate::Simulator::new(
+                b.build()?,
+                crate::Config {
+                    initial_step: step,
+                    max_step: step,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                false,
+            )?;
+            // The matched sources launch +1 V and -1 V. On arrival the
+            // voltages cancel, but the currents double and remain steady.
+            let mut trace = Vec::new();
+            let mut arrivals = 0;
+            while sim.time < 2.5 {
+                let end = sim.step(2.5)?.0.end;
+                arrivals += usize::from(end == 1.);
+                let (v, current) = if end < 1. {
+                    (1., 1. / 64.)
+                } else {
+                    (0., 2. / 64.)
+                };
+                assert_eq!([sim.x[p.0], sim.x[q.0]], [v, -v], "t={end}");
+                assert_eq!([sim.x[ip.0], sim.x[iq.0]], [current, -current], "t={end}");
+                trace.push(end.to_bits());
+                trace.extend(sim.x.iter().map(|x| x.to_bits()));
+            }
+            assert_eq!(arrivals, 1);
+            Ok(trace)
         })
     }
 

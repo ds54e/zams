@@ -9,6 +9,7 @@ pub(super) struct ScalarRequest<'a> {
     probes: Vec<Probe>,
     stb_field: usize,
     hb: Option<hbmatch::Grid>,
+    pub(super) dc_row: Option<crate::front::DcRow<'a>>,
 }
 
 impl<'a> ScalarRequest<'a> {
@@ -53,6 +54,7 @@ impl<'a> ScalarRequest<'a> {
             probes,
             stb_field,
             hb,
+            dc_row: None,
         })
     }
 
@@ -106,8 +108,8 @@ impl<'a> ScalarRequest<'a> {
         &self,
         deck: &LoadedDeck,
         mut c: Circuit,
-        nodes: Vec<Node>,
-        mut measures: Vec<Reading>,
+        (nodes, mut measures): (Vec<Node>, Vec<Reading>),
+        run: u64,
         bias: Option<(&str, f64)>,
         counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
@@ -129,7 +131,10 @@ impl<'a> ScalarRequest<'a> {
         match self.analysis {
             "tran" => {
                 let (_, stop) = deck.tran.ok_or("missing .tran")?;
-                let (config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)?;
+                let (mut config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)?;
+                config.white_noise_seed = config
+                    .white_noise_seed
+                    .map(|base| crate::sim::noise::trial_seed(base, run));
                 let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
                 for m in &mut measures {
                     m.sample(sim.time, |n| sim.voltage(n));
@@ -155,9 +160,19 @@ impl<'a> ScalarRequest<'a> {
                 }
             }
             "dc" => {
+                // Linear networks without switches have no DC history. Avoid
+                // replaying a growing prefix for those source lists.
+                let dc_row = self.dc_row.as_ref().filter(|_| {
+                    c.traits().nl_static
+                        || deck.elements().iter().any(|e| e.kind == 's')
+                        || deck
+                            .extra
+                            .iter()
+                            .any(|(e, _)| matches!(e, crate::devices::Extra::CurrentSwitch { .. }))
+                });
                 let mut previous = None;
                 let mut prev_bias = None;
-                let mut observe = |value, source| -> Result<()> {
+                let mut advance = |coordinate, source| -> Result<()> {
                     let x = counted_dc(&mut c, counters, |c| {
                         resistances.operating_point_with_prev_bias(
                             c,
@@ -168,26 +183,35 @@ impl<'a> ScalarRequest<'a> {
                         )
                     })?;
                     deck.check_swept_bias(&c, &x)?;
-                    for m in &mut measures {
-                        m.sample(value, |n| voltage(&x, n));
-                    }
-                    for (v, &n) in probes.iter_mut().zip(&nodes) {
-                        *v = Some(voltage(&x, n));
+                    prev_bias = source.map(|(_, bias)| bias);
+                    if let Some(value) = coordinate {
+                        for m in &mut measures {
+                            m.sample(value, |n| voltage(&x, n));
+                        }
+                        for (v, &n) in probes.iter_mut().zip(&nodes) {
+                            *v = Some(voltage(&x, n));
+                        }
                     }
                     previous = Some(x);
-                    prev_bias = source.map(|(_, bias)| bias);
                     Ok(())
                 };
-                if let Some(list) = &deck.dc_list {
+                if let Some(point) = dc_row {
+                    let name = deck.element_name(point.source)?;
+                    for row in point.preceding {
+                        advance(None, Some(deck.source_bias(name, row[0])))?;
+                    }
+                    // Each outer row still observes a single operating point.
+                    advance(Some(0.), Some(deck.source_bias(name, point.value)))?;
+                } else if let Some(list) = &deck.dc_list {
                     for &v in &list.values {
-                        observe(v, Some(deck.source_bias(&list.source, v)))?;
+                        advance(Some(v), Some(deck.source_bias(&list.source, v)))?;
                     }
                 } else if let Some(sweep) = &deck.dc {
                     for v in sweep.values()? {
-                        observe(v, Some(deck.source_bias(&sweep.source, v)))?;
+                        advance(Some(v), Some(deck.source_bias(&sweep.source, v)))?;
                     }
                 } else {
-                    observe(0., bias)?;
+                    advance(Some(0.), bias)?;
                 }
             }
             "ac" => {
@@ -360,8 +384,8 @@ R2 out 0 1k
         let request = ScalarRequest::new(analysis, deck, flags)?;
         let solve = |counts: &mut Option<PhaseCounters>| {
             let c = deck.circuit()?;
-            let (nodes, measures) = request.bind(deck, &c)?;
-            request.solve(deck, c, nodes, measures, None, counts)
+            let bound = request.bind(deck, &c)?;
+            request.solve(deck, c, bound, 0, None, counts)
         };
         let plain = solve(&mut None)?;
         let mut counts = Some(PhaseCounters::default());

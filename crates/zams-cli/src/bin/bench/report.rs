@@ -131,19 +131,27 @@ impl Provenance {
             let line = banner.lines().next()?.trim();
             (!line.is_empty()).then(|| line.to_owned())
         };
+        #[cfg(target_os = "linux")]
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        #[cfg(target_os = "linux")]
         let host_cpu = cpuinfo.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
             let value = value.trim();
-            (key.trim() == "model name" && !value.is_empty()).then_some(value)
+            (key.trim() == "model name" && !value.is_empty()).then(|| value.to_owned())
         });
+        #[cfg(not(target_os = "linux"))]
+        let host_cpu = env::var("PROCESSOR_IDENTIFIER").ok();
+        #[cfg(unix)]
+        let os = probe("uname", "-sr").unwrap_or_else(|| env::consts::OS.into());
+        #[cfg(not(unix))]
+        let os = env::consts::OS.into();
         Self {
             captured_date: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| utc_date(elapsed.as_secs() / 86_400))
                 .unwrap_or_else(|_| "unknown".into()),
-            host_cpu: host_cpu.unwrap_or(env::consts::ARCH).into(),
-            os: probe("uname", "-sr").unwrap_or_else(|| env::consts::OS.into()),
+            host_cpu: host_cpu.unwrap_or_else(|| env::consts::ARCH.into()),
+            os,
             rustc: probe("rustc", "--version").unwrap_or_else(|| "unknown".into()),
         }
     }

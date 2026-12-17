@@ -253,6 +253,19 @@ impl QpOptions {
         // Jacobian. Conversion uses bare sideband factors instead.
         common.charge::<Vec<Z>>(&[2, bands])?;
         common.charge::<Z>(&[bands + 1, slots])?;
+        // Row offsets, scatter slots and one pair of phase sums per entry.
+        common.charge::<usize>(&[dim + 1])?;
+        common.charge::<(usize, f64, f64)>(&[slots])?;
+        // At most one substitution buffer per worker and retained band.
+        common.charge::<Z>(&[workers.min(bands), dim])?;
+        // One shared CSC destination per wave term, including repeated slots.
+        circuit
+            .core
+            .for_each_delay_stamp(|_, terms| common.charge::<usize>(&[terms.len()]))?;
+        for channel in circuit.channels.iter() {
+            let ports = channel.waves.len();
+            common.charge::<usize>(&[ports, ports])?;
+        }
         // hb_bias replaces the sources in a private copy before running DC.
         common.private_core(&circuit.core, 1)?;
         let mut verify = common;
@@ -310,6 +323,7 @@ pub(super) fn check_conversion(
     sampling.charge::<f64>(&[fine, dim])?; // synthesized states on the larger grid
     sampling.charge::<Vec<f64>>(&[fine])?;
     sampling.charge::<Z>(&[3, fine + coarse])?; // conductance, charge and transform scratch
+    budget.charge::<Z>(&[signed, dim])?; // sideband substitution buffers
     budget.charge::<Z>(&[40, signed, dim])?; // restarted GMRES and response
     budget.charge::<Z>(&[signed, xf_sources])?; // one QPXF gain per source and sideband
     if xf_sources > 0 {

@@ -807,6 +807,60 @@ mod tests {
     }
 
     #[test]
+    fn substrate_diode_charge_and_tangent_at_zero_and_beyond_vjs() -> Result<()> {
+        let pins = [Node(0), Node(1), Node(2), Node(3)];
+        for (kind, subs, terminal, polarity) in [
+            (BjtType::Npn, 1., 0, 1.),
+            (BjtType::Npn, -1., 1, -1.),
+            (BjtType::Pnp, 1., 0, -1.),
+            (BjtType::Pnp, -1., 1, 1.),
+        ] {
+            let mut model = BjtModel::default();
+            model.set("subs", subs)?;
+            model.set("cjs", 1e-12)?;
+            model.set("vjs", 0.75)?;
+            model.set("mjs", 1.)?;
+            model.set("fc", 0.5)?;
+            let device = Bjt::with_prime_nodes(kind, pins, model, 300.15, 2., || unreachable!())?
+                .parallel(3.)?;
+            let c0 = 6e-12; // CJS * AREA * M
+            let mut direction = [0., 0., 0., 1.];
+            direction[terminal] = -1.;
+            // With u = Vsub/VJS, MJS=1 integrates to -ln(1-u) in reverse bias.
+            // The substrate uses the tangent from zero even when FC is nonzero.
+            for (u, integral, slope) in [
+                (-1., -std::f64::consts::LN_2, 0.5),
+                (-0., -0., 1.),
+                (0., 0., 1.),
+                (0.25, 0.28125, 1.25),
+                (2., 4., 3.),
+            ] {
+                let vs = polarity * u * 0.75;
+                let stamp = conserving_stamp(&device, &[0., 0., 0., vs])?;
+                let q = stamp.q[3];
+                let cap = stamp.jq[15];
+                let expected_q = polarity * c0 * 0.75 * integral;
+                assert!(
+                    (q - expected_q).abs() <= 4. * f64::EPSILON * q.abs(),
+                    "{kind:?} SUBS={subs} u={u}: Q={q:e}, expected {expected_q:e}"
+                );
+                if u == 0. {
+                    assert_eq!(q.to_bits(), vs.to_bits());
+                }
+                assert!((cap - c0 * slope).abs() <= 4. * f64::EPSILON * cap);
+                for (row, r) in direction.into_iter().enumerate() {
+                    assert_eq!(stamp.q[row], r * q);
+                    for (col, c) in direction.into_iter().enumerate() {
+                        assert_eq!(device.charge_entry(row, col), r * c != 0.);
+                        assert_eq!(stamp.jq[4 * row + col], r * c * cap);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_charge_balances_under_large_forward_injection() -> Result<()> {
         let mut model = BjtModel::default();
         model.set("tf", 3e-9)?;

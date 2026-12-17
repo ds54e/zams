@@ -1,25 +1,40 @@
-//! Bind a SPICE M card to a level-one model lowered by the Spectre reader.
+//! Bind explicit SPICE level-one cards and models lowered by the Spectre reader.
 use super::{error, instance_values, ModelCard, Result};
 use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
 impl ModelCard {
-    pub(super) fn mos1(
+    pub(super) fn stamp_mos1(
         &self,
+        builder: &mut crate::CircuitBuilder,
+        name: &str,
         terminals: &[Node],
         args: &[&str],
-        gmin: f64,
         scale: f64,
-    ) -> Result<Mos1> {
+    ) -> Result<()> {
         let &[d, g, s, b] = terminals else {
             return Err(error("MOS1 requires four terminals (D G S B)"));
         };
-        let kind = if self.model_type == "__cli_pmos1" {
+        let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
+        let kind = if matches!(self.model_type.as_str(), "__cli_pmos1" | "pmos") {
             MosType::Pmos
         } else {
             MosType::Nmos
         };
         let mut m = Mos1::new(kind, d, g, s, b);
-        m.gmin = gmin;
+        m.gmin = builder.gmin.unwrap_or(1e-12);
+        if spice {
+            // SPICE level 1 defaults differ from the built-in Mos1 constructor.
+            m.w = 100e-6;
+            m.l = 100e-6;
+            m.vth = 0.;
+            m.kp = 2e-5;
+            m.lambda = 0.;
+            m.cox = 0.;
+            m.cgso = 0.;
+            m.cgdo = 0.;
+            m.cgbo = 0.;
+            m.cj = 0.;
+        }
         if let Some((key, _)) = self.strings.first() {
             return Err(error(format!("invalid MOS1 parameter {key}")));
         }
@@ -55,6 +70,13 @@ impl ModelCard {
                 "cgso" => m.cgso = v,
                 "cgdo" => m.cgdo = v,
                 "cgbo" => m.cgbo = v,
+                "level" if spice && v == 1. => (),
+                "fc" if spice && (0. ..1.).contains(&v) => (),
+                "cj" | "cjsw" | "cbd" | "cbs" | "mjsw" | "ld" | "uo" | "u0" if spice => {
+                    if !v.is_finite() || v < 0. {
+                        return Err(error(format!("invalid MOS1 {key}")));
+                    }
+                }
                 "cj" => m.cj = v,
                 "mj" => m.mj = v,
                 "pb" => m.pb = v,
@@ -62,7 +84,14 @@ impl ModelCard {
                 _ => return Err(error(format!("unsupported MOS1 model parameter {key}"))),
             }
         }
-        let params = instance_values(args, &["w", "l", "ad", "as", "m", "$mfactor"])?;
+        let params = instance_values(
+            args,
+            &[
+                "w", "l", "ad", "as", "pd", "ps", "m", "$mfactor", "temp", "dtemp",
+            ],
+        )?;
+        let temp = super::instance_temperature(&params, builder.temp_c.unwrap_or(27.))?;
+        m.tnom = m.tnom.or(builder.tnom);
         if params.contains_key("m") && params.contains_key("$mfactor") {
             return Err(error("duplicate MOS1 instance multiplier"));
         }
@@ -78,6 +107,14 @@ impl ModelCard {
         }
         if let Some(l) = params.get("l") {
             m.l = l * scale;
+        }
+        if spice {
+            // Selection uses drawn L. The channel and gate use effective L.
+            m.l -= 2. * self.get("ld", 0.);
+            if self.value("kp").is_none() && m.cox != 0. {
+                let mobility = self.get("uo", self.get("u0", 600.));
+                m.kp = mobility * 1e-4 * m.cox;
+            }
         }
         m.validate_parameters()?;
         m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
@@ -97,7 +134,7 @@ impl ModelCard {
             *value *= copies;
         }
         if [m.pb, m.phi].iter().any(|v| !v.is_finite() || *v <= 0.)
-            || m.tnom.is_some_and(|t| t <= -273.15)
+            || m.tnom.is_some_and(|t| !t.is_finite() || t <= -273.15)
             || [
                 m.gamma, m.isat, m.js, m.ad, m.asrc, m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj,
                 m.gmin,
@@ -107,13 +144,101 @@ impl ModelCard {
         {
             return Err(error("invalid MOS1 parameters"));
         }
-        Ok(m)
+        if spice {
+            // SPICE CJ and CJSW are densities. Stamp separate physical
+            // junctions so asymmetric geometry survives channel reversal.
+            let temperatures = (temp + 273.15, m.tnom.unwrap_or(27.) + 273.15);
+            let fc = self.get("fc", 0.5);
+            for (pin, area, perimeter, fixed) in [(d, m.ad, "pd", "cbd"), (s, m.asrc, "ps", "cbs")]
+            {
+                let length = params.get(perimeter).copied().unwrap_or(0.) * scale;
+                if !length.is_finite() || length < 0. {
+                    return Err(error(format!("invalid MOS1 {perimeter}")));
+                }
+                for (cap, grading) in [
+                    (self.get(fixed, self.get("cj", 0.) * area), m.mj),
+                    (self.get("cjsw", 0.) * length, self.get("mjsw", 0.5)),
+                ] {
+                    if cap == 0. {
+                        continue;
+                    }
+                    let nodes = if kind == MosType::Nmos {
+                        [b, pin]
+                    } else {
+                        [pin, b]
+                    };
+                    builder.device(Box::new(crate::device::DiodeCharge::mos_junction(
+                        nodes,
+                        cap * copies,
+                        m.pb,
+                        grading,
+                        fc,
+                        temperatures,
+                    )?));
+                }
+            }
+        } else if params.contains_key("pd") || params.contains_key("ps") {
+            return Err(error("unsupported MOS1 perimeter parameter"));
+        }
+        builder.named_mos1_at(name, m, temp);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{linear::Backend, parse_netlist, Result};
+
+    #[test]
+    fn tr1um_scaled_geometry_matches_si_for_both_polarities_zero_ulp() -> Result<()> {
+        for (kind, sign) in [("nmos", 1.), ("pmos", -1.)] {
+            let run = |workers, geometry: &str, scale: &str| -> Result<_> {
+                let c = parse_netlist(&format!(
+                    "* TR-1um synthetic level-one transistor
+.options temp=27 scale={scale}
+.model tr {kind} level=1 tnom=27 vto={} kp=100u cj=.001 cjsw=1e-10 mj=0 mjsw=0
+Vd d 0 {sign}
+Vg g 0 {sign} AC 1
+Vs s 0 0
+Vb b 0 0
+M1 d g s b tr {geometry} m=2",
+                    0.5 * sign
+                ))?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &Backend::Auto)?;
+                let id = -sign * x[c.branch("vd").unwrap().0];
+                assert!((id - 100e-6).abs() < 1e-10, "{kind} {id:e}");
+                let cap = c.ac_jacobians(0., &x)?.1;
+                let bulk = c.node("b").unwrap().0;
+                // Constant junction capacitance is m * (CJ * area + CJSW * perimeter).
+                for (pin, expected) in [("d", 4.8e-15), ("s", 9.6e-15)] {
+                    let value = -cap.get(c.node(pin).unwrap().0, bulk);
+                    assert!((value - expected).abs() < 1e-28, "{kind} {pin} {value:e}");
+                }
+                let grid: Vec<_> = (1..=41).map(|n| f64::from(n) * 1e6).collect();
+                let ac = c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |point| {
+                    point
+                        .x
+                        .iter()
+                        .flat_map(|v| [v.re, v.im])
+                        .collect::<Vec<_>>()
+                })?;
+                let q = c.charges(&x)?;
+                Ok(x.into_iter()
+                    .chain(q)
+                    .chain(ac.into_iter().flatten())
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>())
+            };
+            let si = "l=1u w=4u ad=2p as=4p pd=4u ps=8u";
+            let scaled = "l=1 w=4 ad=2 as=4 pd=4 ps=8";
+            let reference = run(1, si, "1")?;
+            for workers in [1, 20] {
+                assert_eq!(run(workers, scaled, "1u")?, reference);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn mos1_rejects_negative_cold_junction_capacitance() -> Result<()> {

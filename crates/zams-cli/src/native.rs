@@ -1,7 +1,7 @@
 //! Rebuild a private OSDI instance with the deck's configured values and native defaults.
 use crate::{expr::scalar, Result};
 use std::sync::Arc;
-use zams_osdi::{abi, InstanceBuilder, OsdiArena, OsdiError, OsdiLibrary, ParamScope};
+use zams_osdi::{abi, InstanceBuilder, ModelInfo, OsdiArena, OsdiError, OsdiLibrary, ParamScope};
 use zams_solve::{SpiceDeck, SpiceElement};
 
 // A rejected descriptor has no library handle. In particular, absdelay and
@@ -27,7 +27,60 @@ pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
             return format!("{library}: unsupported OSDI extension {feature}\n{warning}");
         }
     }
-    format!("{}: {error}", path.display())
+    let (code, reason) = match error {
+        OsdiError::LoadFailed(detail) => (
+            "osdi_load_failed",
+            format!("cannot load OSDI library: {detail}"),
+        ),
+        OsdiError::UnsupportedVersion { major, minor } => (
+            "osdi_unsupported_version",
+            format!("unsupported OSDI version {major}.{minor}, expected 0.3, 0.4 or 0.5"),
+        ),
+        OsdiError::MissingSymbol(name) => {
+            ("osdi_missing_symbol", format!("missing OSDI symbol {name}"))
+        }
+        OsdiError::LayoutMismatch(detail) => (
+            "osdi_layout_mismatch",
+            format!("OSDI layout mismatch: {detail}"),
+        ),
+        OsdiError::NullDescriptor => (
+            "osdi_invalid_descriptor",
+            "empty OSDI descriptor table".into(),
+        ),
+        OsdiError::InvalidDescriptor(detail) => (
+            "osdi_invalid_descriptor",
+            format!("invalid OSDI descriptor: {detail}"),
+        ),
+        _ => return format!("{}: {error}", path.display()),
+    };
+    let library = crate::quoted(&path.to_string_lossy());
+    let diagnostic = format!(
+        r#"{{{}"severity":"error","code":"{code}","library":{library},"message":{},"action":"rejected"}}"#,
+        crate::JSON_V1_PREFIX,
+        crate::quoted(&reason)
+    );
+    format!("{library}: {reason}\n{diagnostic}")
+}
+
+pub(super) fn extension_warnings(
+    info: ModelInfo<'_>,
+    transient: bool,
+) -> impl Iterator<Item = String> + '_ {
+    // Simulator::step invokes accept on successful transient steps.
+    let ignored = info
+        .unsupported_extensions
+        .iter()
+        .copied()
+        .filter(move |&extension| !transient || extension != "accept");
+    ignored.map(move |extension| {
+        format!(
+            r#"{{{}"severity":"warning","code":"osdi_unsupported_extension","osdi_version":"{}","descriptor":{},"extension":{},"action":"ignored"}}"#,
+            crate::JSON_V1_PREFIX,
+            info.version,
+            crate::quoted(info.name),
+            crate::quoted(extension)
+        )
+    })
 }
 
 pub(super) fn instance(libs: &[Arc<OsdiLibrary>], descriptor: &str) -> Result<InstanceBuilder> {

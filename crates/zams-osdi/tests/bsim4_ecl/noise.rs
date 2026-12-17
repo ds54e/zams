@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use super::{berkeley, osdi_dir};
-use std::{env, io::ErrorKind, process::Command};
 use zams_osdi::{OsdiArena, Result};
 
 pub(super) fn record(device: &mut OsdiArena, bias: &[f64], values: &mut Vec<f64>) -> Result<()> {
@@ -18,8 +16,12 @@ pub(super) fn record(device: &mut OsdiArena, bias: &[f64], values: &mut Vec<f64>
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn bsim4_ecl_valgrind_memcheck() {
+    use super::{berkeley, osdi_dir};
+    use std::{env, io::ErrorKind, process::Command};
+
     let required = env::var("ZAMS_REQUIRE_VALGRIND").as_deref() == Ok("1");
     let Some(lib) = berkeley::library() else {
         assert!(!required, "Memcheck requires the offline OSDI bundle");

@@ -20,7 +20,7 @@
 mod fit;
 mod linalg;
 mod modal_bound;
-pub(crate) use linalg::eigen;
+pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
 mod noise;
 mod passivity;
 pub(crate) use passivity::sigma;

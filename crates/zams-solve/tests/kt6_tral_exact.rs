@@ -1,3 +1,8 @@
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+#[path = "support/temp_library.rs"]
+mod temp_library;
+use temp_library::TempLibrary;
 #[path = "support/archived_deck.rs"]
 mod archived_deck;
 #[path = "support/json.rs"]
@@ -152,6 +157,30 @@ fn median(mut a: [f64; 3]) -> f64 {
 }
 
 #[test]
+fn archived_paths_follow_the_bundle_across_hosts() {
+    let dir = native::build_dir();
+    let deck = dir.join("example.sp");
+    std::fs::write(
+        &deck,
+        r#".include "/source/third_party/osdi/one model.inc"
+pre_osdi "C:\checkout\third_party\osdi\model.osdi"
+.include relative/third_party/osdi/local.inc
+"#,
+    )
+    .unwrap();
+    let root = std::path::absolute(osdi_dir::osdi_dir()).unwrap();
+    assert_eq!(
+        archived_deck::read_deck(&deck),
+        format!(
+            ".include \"{}\"\npre_osdi \"{}\"\n.include relative/third_party/osdi/local.inc\n",
+            root.join("one model.inc").display(),
+            root.join("model.osdi").display()
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tier2_rejects_missing_bundle() {
     tier2::assert_missing_bundle_fails("tier2_gate1_chain");
 }
@@ -232,27 +261,17 @@ fn gate1_chain() {
     );
 }
 
-fn compile_capacitor(case: &str, source: &[u8]) -> std::path::PathBuf {
-    use std::io::Write;
-    use std::process::Stdio;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let so = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("kt6_charge_{case}_{}.osdi", std::process::id()));
-    let mut cc = Command::new("cc")
-        .args(["-O2", "-fPIC", "-shared", "-xc", "-"])
-        .arg("-I")
-        .arg(root.join("../zams-osdi/tests/osdi_mock"))
-        .arg("-o")
-        .arg(&so)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    cc.stdin.take().unwrap().write_all(source).unwrap();
-    assert!(cc.wait().unwrap().success());
+fn compile_capacitor(case: &str, source: &[u8]) -> TempLibrary {
+    // cl.exe requires a source file rather than C piped through stdin.
+    let so = TempLibrary::new(case);
+    let input = so.with_extension("c");
+    std::fs::write(&input, source).unwrap();
+    native::compile(&input, &so, &[]);
+    std::fs::remove_file(input).unwrap();
     so
 }
 
-fn capacitor(case: &str, law: &str) -> std::path::PathBuf {
+fn capacitor(case: &str, law: &str) -> TempLibrary {
     let source = r#"
 #define MODEL_NAME "capacitor"
 #define N 2
@@ -278,7 +297,7 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
     compile_capacitor(case, source.replace("CHARGE_LAW", law).as_bytes())
 }
 
-fn quadratic_capacitor(case: &str) -> std::path::PathBuf {
+fn quadratic_capacitor(case: &str) -> TempLibrary {
     capacitor(
         case,
         r#"
@@ -333,7 +352,6 @@ fn delayed_charge_with_a_voltage_derivative_wakes_tral() -> Result<()> {
     for workers in [1, 20] {
         assert_eq!(run(workers, Some(TralConfig::default()))?, reference);
     }
-    std::fs::remove_file(so).unwrap();
     Ok(())
 }
 
@@ -380,7 +398,6 @@ fn delayed_capacitance_changes_the_slope_at_zero_bias() -> Result<()> {
         Ok(sim.trajectory_hash)
     };
     assert_eq!(run(1)?, run(20)?);
-    std::fs::remove_file(so).unwrap();
     Ok(())
 }
 
@@ -429,7 +446,6 @@ fn opposite_terminal_motion_wakes_at_the_branch_voltage_radius() {
             assert_eq!(sim.accepted_charge()[n.0], -q);
         }
     }
-    std::fs::remove_file(so).unwrap();
 }
 
 #[test]
@@ -477,7 +493,6 @@ fn gear_lte_retry_refreshes_affine_charge() -> Result<()> {
         Ok((sim.trajectory_hash, sim.stats.lte_rejected))
     };
     assert_eq!(run(1)?, run(20)?);
-    std::fs::remove_file(so).unwrap();
     Ok(())
 }
 
@@ -556,7 +571,6 @@ fn affine_charge_wakes_at_age_radius_and_final_sync() {
     assert_eq!(sim.stats.accepted, 4);
     assert_eq!(sim.stats.rejected, 0);
     assert_eq!(sim.accepted_charge()[p.0], 9. * c * dv * dv);
-    std::fs::remove_file(so).unwrap();
 }
 
 fn check_charge() {
@@ -728,7 +742,9 @@ fn gate3_ring11() {
 }
 
 struct ScalingRun {
+    #[cfg(target_os = "linux")]
     build_dc_s: f64,
+    #[cfg(target_os = "linux")]
     peak_kib: u64,
     trajectory: u64,
     wall_s: f64,
@@ -851,12 +867,16 @@ fn scaling_run(
             ..Default::default()
         }
     };
+    #[cfg(target_os = "linux")]
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    #[cfg(target_os = "linux")]
     let hwm = status
         .lines()
         .find_map(|s| s.strip_prefix("VmHWM:"))
         .unwrap()
         .trim();
+    #[cfg(not(target_os = "linux"))]
+    let hwm = "unavailable";
     println!("{} MOS {workers}T {sparse_lu_mode:?} TRAL={tral} transient={wall_s:.9}s n10_cross={crossing_s:.12e}s delay={delay_s:.12e}s n{stages}={:.12e}V process_VmHWM={hwm}", 2*stages, sim.voltage(nodes[stages]));
     assert_eq!(
         stats.total_device_evals,
@@ -871,7 +891,9 @@ fn scaling_run(
         100. * stats.latent_hits as f64 / stats.total_device_evals as f64
     );
     ScalingRun {
+        #[cfg(target_os = "linux")]
         build_dc_s,
+        #[cfg(target_os = "linux")]
         peak_kib: hwm.strip_suffix(" kB").unwrap().parse().unwrap(),
         trajectory: sim.trajectory_hash,
         wall_s,
@@ -941,6 +963,7 @@ fn gate_10k_mos_scaling() {
     assert!(speedup >= 2.5);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires third_party/osdi toolchain"]
 fn gate_10k_mos_dc_workers() {
@@ -1226,7 +1249,6 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s){
     ] {
         assert_eq!(run(1, tral)?, run(20, tral)?);
     }
-    std::fs::remove_file(so).unwrap();
     Ok(())
 }
 

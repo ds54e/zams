@@ -58,7 +58,7 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
                 .collect();
             b.put("samples", &samples);
             let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim/i2c_replay.py");
-            let result = Command::new("python3")
+            let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
                 .arg("-B")
                 .arg(script)
                 .arg(&log)

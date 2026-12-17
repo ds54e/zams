@@ -84,7 +84,7 @@ fn selected_rows_and_balance_preserve_zero_signs() {
         vec![Z::new(2., 0.), Z::new(-0., -0.), Z::new(1., 0.)],
         vec![Z::new(-0.4, 1.), Z::new(-0., 0.), Z::new(1e-22, -0.)],
     ];
-    for n in [16, verification_size(16)] {
+    for n in [16, verification_size(16, false)] {
         let states = synthesize(&x, n);
         let mut bins = vec![Z::default(); n];
         for row in [2, 0, 1] {
@@ -183,11 +183,10 @@ fn changing_csr_slots_and_shared_factors_match_fresh_gathers_bitwise() -> Result
                 expected.push(Z::new(g / samples.len() as f64, c / samples.len() as f64));
             }
         }
-        blocks.mean_jacobian(&samples);
+        blocks.factor(2, &samples, &waves, omega)?;
         for (&(g, c), &z) in blocks.mean.iter().zip(&expected) {
             assert_eq!(bits(Z::new(g, c)), bits(z));
         }
-        blocks.factor(2, &samples, &waves, omega)?;
         for (h, block) in blocks.factors.iter().enumerate() {
             let mut a: Vec<_> = expected
                 .iter()

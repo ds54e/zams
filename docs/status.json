@@ -2,8 +2,8 @@
   "schema_version":1,
   "schema":1,
   "provenance":{
-    "zams_version":"0.5.1",
-    "captured_date":"2026-12-16",
+    "zams_version":"0.5.2",
+    "captured_date":"2026-12-17",
     "host_cpu":"12th Gen Intel(R) Core(TM) i7-12700",
     "os":"Linux 6.18.58.1-microsoft-standard-WSL2",
     "rustc":"rustc 1.100.0 (0ef1bc386 2026-11-09)",

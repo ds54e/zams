@@ -166,19 +166,21 @@ fn substrate_capacitance_follows_bjt_geometry_and_polarity() -> Result<()> {
         let deck = format!("* substrate\nVc c 0 0\nVb b 0 0\nVs s 0 -.75 AC 1\nQ1 c b 0 s q\n.model q {kind}(cjs=1p vjs=.75 mjs=.5 {subs})");
         let c = spice(&deck)?;
         let branches = ["vc", "vb", "vs"].map(|name| c.branch(name).unwrap().0);
+        let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e6).collect();
         let run = |workers| {
-            c.map_ac_frequencies(&[1e6], None, workers, &Backend::Auto, |p| {
-                branches.map(|i| p.x[i].im)
+            c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| {
+                let actual = branches.map(|i| p.x[i].im);
+                let scale = p.frequency_hz / 1e6;
+                assert!(
+                    (actual[terminal] / scale - current).abs() < 1e-12,
+                    "{kind} {subs} {actual:?}"
+                );
+                assert_eq!(actual[1 - terminal], 0.);
+                assert!((actual[2] / scale + current).abs() < 1e-12);
+                branches.map(|i| [p.x[i].re.to_bits(), p.x[i].im.to_bits()])
             })
         };
-        let actual = run(1)?[0];
-        assert_eq!(actual.map(f64::to_bits), run(20)?[0].map(f64::to_bits));
-        assert!(
-            (actual[terminal] - current).abs() < 1e-12,
-            "{kind} {subs} {actual:?}"
-        );
-        assert_eq!(actual[1 - terminal], 0.);
-        assert!((actual[2] + current).abs() < 1e-12);
+        assert_eq!(run(1)?, run(20)?);
     }
     Ok(())
 }

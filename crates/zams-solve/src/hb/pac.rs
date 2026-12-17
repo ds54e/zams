@@ -1,7 +1,7 @@
 //! Linear conversion about a forced HB orbit. Only the orbit and its real
 //! device Jacobians have conjugate symmetry. The probe envelope is complex.
 use super::super::lti::XfDrive;
-use super::{fft, Circuit, HarmonicBalance, Jacobian, GROUND, Z};
+use super::{fft, BandSolves, Circuit, HarmonicBalance, Jacobian, Operator, GROUND, Z};
 use crate::floquet::gmres;
 use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
@@ -25,12 +25,6 @@ struct Coupling {
     col: usize,
     g: Z,
     c: Z,
-}
-
-#[derive(Clone, Copy)]
-enum Operator {
-    Forward,
-    Adjoint,
 }
 
 // In both one and two dimensions, real time-domain Jacobians supply the
@@ -80,6 +74,7 @@ struct ConversionTerms {
 }
 
 pub(super) struct Conversion {
+    solves: BandSolves,
     dim: usize,
     bands: Vec<Sideband>,
     terms: Arc<ConversionTerms>,
@@ -138,13 +133,31 @@ impl Circuit {
     /// Signed source gains for attribution of time-averaged HB noise. Unlike
     /// [Self::hb_pxf], these act on a single covariance grid, so conjugate
     /// overlap at DC and multiples of half the pump frequency is valid.
+    /// Gains within roundoff of zero relative to that source's strongest
+    /// sideband are returned as zero so they cannot serve as noise references.
     pub fn hb_noise_transfers(
         &self,
         orbit: &HarmonicBalance,
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise)
+        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise)?;
+        // A balanced mixer can leave roundoff in a cancelled band. Noise
+        // referral divides by |gain|². Scale each source separately so a
+        // weak source remains usable alongside a much stronger one.
+        for i in 0..table.sources.len() {
+            let peak = table
+                .points
+                .iter()
+                .map(|p| p.gains[i].re.abs().max(p.gains[i].im.abs()))
+                .fold(0., f64::max);
+            for p in &mut table.points {
+                if p.gains[i].abs() <= 8. * f64::EPSILON * peak {
+                    p.gains[i] = Z::default();
+                }
+            }
+        }
+        Ok(table)
     }
 
     fn hb_transfers(
@@ -217,6 +230,7 @@ impl Circuit {
             return Err(error(format!("HB conversion does not support {control}")));
         }
         if !(1..=super::MAX_HARMONICS).contains(&k)
+            || orbit.harmonics[0].iter().any(|z| z.im != 0.)
             || orbit
                 .harmonics
                 .iter()
@@ -489,6 +503,7 @@ impl PreparedConversion {
             })
         })?;
         Ok(Conversion {
+            solves: BandSolves::new(workers, pattern, bands.len()),
             terms: Arc::clone(&self.terms),
             dim: pattern.n,
             bands,
@@ -659,32 +674,20 @@ impl Conversion {
 
     #[cfg(test)]
     fn precondition(&self, v: &mut [Z], op: Operator) {
-        self.precondition_into(v, op, &mut vec![Z::default(); self.dim]);
+        self.precondition_into(v, op, &mut Vec::new());
     }
 
-    fn precondition_into(&self, v: &mut [Z], op: Operator, work: &mut [Z]) {
-        for (band, block) in self.bands.iter().zip(v.chunks_exact_mut(self.dim)) {
-            match op {
-                Operator::Forward => band.lu.solve(block, work),
-                Operator::Adjoint => {
-                    // D⁻ᴴ v = conj(D⁻ᵀ conj(v)), including all wave stamps.
-                    for z in block.iter_mut() {
-                        *z = z.conj();
-                    }
-                    band.lu.solve_transpose(block, work);
-                    for z in block {
-                        *z = z.conj();
-                    }
-                }
-            }
-        }
+    fn precondition_into(&self, v: &mut [Z], op: Operator, work: &mut Vec<Z>) {
+        self.solves.apply(v, self.dim, work, |i, block, scratch| {
+            op.solve(&self.bands[i].lu, block, scratch);
+        });
     }
 
     fn solve(&self, mut x: Vec<Z>, op: Operator) -> Result<Vec<Z>> {
         // Write J = D + E. The diagonal solution x0 = D^-1 b leaves only
         // -E x0 as the residual. This resolves even weak conversion relative
         // to the sidebands themselves rather than the much larger carrier.
-        let mut work = vec![Z::default(); self.dim];
+        let mut work = Vec::new();
         let mut mixed = vec![Z::default(); x.len()];
         self.precondition_into(&mut x, op, &mut work);
         self.mixing_into(&x, op, &mut mixed);

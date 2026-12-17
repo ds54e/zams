@@ -236,6 +236,9 @@ pub(super) fn run(
     let writer = crate::result_output()?;
     let count = plan.template.point_count();
     let (outer, inner) = worker_counts(count, budget);
+    if flags.contains_key("--parallel-dc") {
+        eprintln!("dc deck_workers={outer} solver_workers={inner} source_biases=ordered");
+    }
     let spool = (command == "mc")
         .then(|| super::mc::Spool::new(inner, flags))
         .transpose()?;
@@ -260,6 +263,15 @@ pub(super) fn run(
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
+            // Device tables report the selected instances in binding order.
+            // Other analyses report the loaded descriptors in library order.
+            if !matches!(command, "op" | "gm-id")
+                && (command != "dc" || flags.contains_key("--probe"))
+            {
+                let transient =
+                    command == "mc" && flags.get("--analysis").is_some_and(|a| a == "tran");
+                table.osdi_warnings.extend(deck.osdi_warnings(transient));
+            }
             if screening && !axes.is_empty() {
                 table.prefix =
                     table.screening_fields(axes.iter().map(|k| deck.coordinates.get(k).copied()));

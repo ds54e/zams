@@ -677,6 +677,7 @@ pub(super) fn transient_step(
         .filter(|&&td| td <= sim.time + 2. * sim.config.max_step)
         .map(|&td| sim.snapshot().map(|snapshot| (td, snapshot)))
         .transpose()?;
+    let mut settled = sim.x.clone();
     let (mut step, _) = sim.step(stop)?;
     let landing = before.filter(|(td, _)| *td <= step.end);
     let jump = landing.is_some();
@@ -691,6 +692,7 @@ pub(super) fn transient_step(
             let after = sim.snapshot()?;
             sim.restore(&before)?;
             loop {
+                settled = sim.x.clone();
                 let (mut part, _) = sim.step(left)?;
                 if part.end == left {
                     part.end = step.end;
@@ -698,7 +700,7 @@ pub(super) fn transient_step(
                     break;
                 }
                 for reading in &mut *readings {
-                    reading.sample_step(&part, sim);
+                    reading.sample_step(&part, sim, &settled);
                 }
                 observe_part(sim, &part, readings)?;
             }
@@ -706,7 +708,7 @@ pub(super) fn transient_step(
         }
     }
     for reading in readings {
-        reading.sample_step(&step, sim);
+        reading.sample_step(&step, sim, &settled);
     }
     Ok((step, jump))
 }
@@ -950,7 +952,7 @@ impl Reading<'_> {
         Ok(())
     }
 
-    pub fn sample_step(&mut self, step: &zams_solve::DenseStep, sim: &zams_solve::Simulator) {
+    fn sample_step(&mut self, step: &DenseStep, sim: &zams_solve::Simulator, settled: &[f64]) {
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
             self.sample_dense(step, [0., 1.], [step.start, step.end]);
             return;
@@ -959,22 +961,19 @@ impl Reading<'_> {
             && matches!(&self.accumulator.spec.kind, Kind::Window(op, signal, ..)
                 if matches!(op.as_str(), "integ" | "avg") && matches!(signal.probe, Probe::Current(_)))
         {
-            // Keep the incoming endpoint until the next step so we can
-            // distinguish a switch jump from a continuous source corner.
-            // The trap restart advances charge by h * I_end (backward Euler).
-            // A chord from the instantaneous turn-on spike adds fictitious
-            // charge when the switch RC time is much shorter than h.
+            // A switch spike is already present in the settled state before
+            // stepping. Integrate that restart as h * I_end (backward Euler).
+            // A PWL slope change projects a new current only in step.first,
+            // which starts the outgoing chord even for a clipped window.
             let first = self.values(|n| zams_solve::voltage(&step.first, n));
             let last = self.values(|n| zams_solve::voltage(&step.last, n));
-            let jumped = self
-                .accumulator
-                .prev
-                .is_some_and(|(t, v)| t == step.start && v != first);
-            let left = if jumped && step.method == zams_solve::Method::BackwardEuler {
-                last
-            } else {
-                first
-            };
+            let jumped = step.method == zams_solve::Method::BackwardEuler
+                && self.accumulator.prev.is_some_and(|(t, v)| {
+                    t == step.start
+                        && v != first
+                        && v != self.values(|n| zams_solve::voltage(settled, n))
+                });
+            let left = if jumped { last } else { first };
             self.record(step.start, left);
             self.record(step.end, last);
             return;

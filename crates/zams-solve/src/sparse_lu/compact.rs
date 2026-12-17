@@ -62,8 +62,8 @@ impl CompactPattern {
                 if products.len() + lower.len() > 8 * nnz {
                     return None;
                 }
-                if !lower.is_empty() {
-                    dependencies |= pred.dependencies;
+                if perm.len() <= 64 && !lower.is_empty() {
+                    dependencies |= 1u64 << perm[p];
                 }
                 for m in lower {
                     let dst = slots[rows[m]];
@@ -111,30 +111,30 @@ impl Compact {
     pub fn numeric(
         &mut self,
         input: &[f64],
-        dirty: u64,
+        mut dirty: u64,
         perm: &[usize],
         changed: &mut [bool],
     ) -> (f64, u64) {
         let x = &mut self.values;
         let mut ratio = 1_f64;
         let mut updated = 0;
+        let mut any_lower_changed = false;
         for ((c, state), &j) in self.pattern.cols.iter().zip(&mut self.state).zip(perm) {
-            // Small systems can precompute transitive dependencies in a
-            // word. Otherwise replace each input flag in pivot order by
-            // whether its lower column can affect later updates.
+            // Each column reads its input flag and its direct predecessors'
+            // L-change flags. Replace the input flag in pivot order.
             let update = if perm.len() <= 64 {
                 c.dependencies & dirty != 0
             } else {
-                let update = changed[j]
-                    || self.pattern.rows[c.start..c.diag]
-                        .iter()
-                        .any(|&k| changed[perm[k]]);
-                changed[j] = update && c.diag + 1 < c.end;
-                update
+                changed[j]
+                    || (any_lower_changed
+                        && self.pattern.rows[c.start..c.diag]
+                            .iter()
+                            .any(|&k| changed[perm[k]]))
             };
             if update {
                 updated += 1;
                 if c.end == c.start + 1 {
+                    changed[j] = false;
                     state.ratio = super::factor_singleton(
                         &mut x[c.start],
                         input[self.pattern.sources[c.start]],
@@ -144,6 +144,7 @@ impl Compact {
                     }
                     continue; // Ratio one, upper_max stays zero.
                 }
+                let old = super::short_lower(&x[c.diag + 1..c.end]);
                 for (v, &s) in x[c.start..c.end]
                     .iter_mut()
                     .zip(&self.pattern.sources[c.start..c.end])
@@ -157,6 +158,17 @@ impl Compact {
                 state.ratio = super::normalize_lower(x[c.diag], &mut x[c.diag + 1..c.end]);
                 if !state.upper_max.is_finite() || state.ratio == 0. {
                     return (0., updated);
+                }
+                let propagate = old.is_none() || old != super::short_lower(&x[c.diag + 1..c.end]);
+                if perm.len() <= 64 {
+                    if propagate {
+                        dirty |= 1 << j;
+                    } else {
+                        dirty &= !(1 << j);
+                    }
+                } else {
+                    changed[j] = propagate;
+                    any_lower_changed |= propagate;
                 }
             }
             ratio = ratio.min(state.ratio);

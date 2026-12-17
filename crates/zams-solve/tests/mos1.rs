@@ -3,6 +3,33 @@
 //! LAMBDA=.02 TOX=10n), GMIN=1e-30. Mirror voltages and VTO for PMOS.
 use zams_solve::*;
 
+#[test]
+fn model_card_identifies_builtin_mos1_stamps() -> Result<()> {
+    let deck = parse_spice_str(
+        "* MOS1 classification
+         .model mn NMOS(LEVEL=1)
+         .model mp PMOS(level=1)
+         .model native nmos(level=14)
+         .model unspecified pmos
+         .model diode d(level=1)
+         .model sn __cli_nmos1
+         .model sp __cli_pmos1",
+        None,
+    )?;
+    for name in ["mn", "mp", "sn", "sp"] {
+        assert!(deck.models[name].is_mos1(), "{name}");
+    }
+    for name in ["native", "unspecified", "diode"] {
+        assert!(!deck.models[name].is_mos1(), "{name}");
+    }
+    let mut card = deck.models["mn"].clone();
+    card.numeric.push(("level".into(), 14.));
+    assert!(!card.is_mos1());
+    card.numeric.push(("level".into(), 1.));
+    assert!(card.is_mos1());
+    Ok(())
+}
+
 fn model(kind: MosType) -> Mos1 {
     let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
     m.gmin = 1e-30;
@@ -413,5 +440,89 @@ M1 d g 0 0 sw W=1u L=1u
         Ok((third.to_bits(), sim.trajectory_hash))
     };
     assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn tr1um_level_one_scaled_diffusions_and_local_temperature() -> Result<()> {
+    // Synthetic 1 um channel. ngspice-47 references use explicit SI geometry
+    // and probe @m1[cbd] and @m1[cbs] separately from the gate capacitances.
+    for (temp, id, cbd, cbs) in [
+        (27, 5.737500000200003e-4, 3.2939088120131594e-15, 7e-15),
+        (
+            125,
+            4.808130537572473e-4,
+            3.4444144558442077e-15,
+            7.793_210_408_543_42e-15,
+        ),
+    ] {
+        let run = |workers, local: &str| -> Result<_> {
+            let c = parse_netlist(&format!(
+                "* 1um
+                .options gmin=1e-30 scale=1u temp=27
+                .model trn.1 nmos (level=1 tnom=27 vto=.45 kp=100u lambda=.02 tox=10n ld=.1u
+                + cj=.001 cjsw=1e-10 mj=.5 mjsw=.3 pb=.8 lmin=1.2u lmax=2u wmin=1u wmax=10u)
+                Vd d 0 1
+                Vg g 0 1.2 AC 1
+                Vs s 0 0
+                Vb b 0 0
+                M1 d g s b trn w=10 l=1.2 ad=2 as=3 pd=4 ps=5 m=2 {local}"
+            ))?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &linear::Backend::Auto)?;
+            close(-x[c.branch("vd").unwrap().0], id);
+            let q = c.charges(&x)?;
+            let cap = c.ac_jacobians(0., &x)?.1;
+            let node = |name| c.node(name).unwrap().0;
+            let bulk = node("b");
+            for (pin, expected) in [("d", cbd), ("s", cbs)] {
+                let got = -cap.get(node(pin), bulk);
+                assert!(
+                    (got / expected - 1.).abs() < 1e-6,
+                    "{pin} {temp} {got:e} vs {expected:e}"
+                );
+            }
+            assert!(q[bulk] < 0. && q.iter().sum::<f64>().abs() < 1e-28);
+            let grid: Vec<_> = (1..=41).map(|n| f64::from(n) * 1e6).collect();
+            let ac =
+                c.map_ac_frequencies(&grid, None, workers, &linear::Backend::Auto, |point| {
+                    point
+                        .x
+                        .iter()
+                        .flat_map(|v| [v.re, v.im])
+                        .collect::<Vec<_>>()
+                })?;
+            Ok(x.into_iter()
+                .chain(q)
+                .chain(ac.into_iter().flatten())
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        let reference = run(1, &format!("temp={temp} dtemp=5"))?;
+        assert_eq!(run(20, &format!("dtemp={}", temp - 27))?, reference);
+    }
+    Ok(())
+}
+
+#[test]
+fn level_one_charge_stays_on_physical_pins_in_reverse_mode() -> Result<()> {
+    for (kind, sign) in [("nmos", 1.), ("pmos", -1.)] {
+        let c = parse_netlist(&format!(
+            "* reverse bias
+            .options scale=1u
+            .model dut {kind}(level=1 cj=.001 cjsw=1e-10 mj=0 mjsw=0 cbd=2f)
+            M1 d g s b dut l=1 w=2 ad=10 as=3 pd=4 ps=5 m=2"
+        ))?;
+        let mut x = c.initial();
+        let d = c.node("d").unwrap().0;
+        let s = c.node("s").unwrap().0;
+        let b = c.node("b").unwrap().0;
+        x[d] = sign * 0.25;
+        x[s] = sign * 0.75;
+        let q = c.charges(&x)?;
+        close(q[d], sign * 0.25 * 4.8e-15);
+        close(q[s], sign * 0.75 * 7e-15);
+        close(q[b], -q[d] - q[s]);
+    }
     Ok(())
 }

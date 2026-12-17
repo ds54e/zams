@@ -339,7 +339,7 @@ pub(crate) fn schur_warning_threshold(n: usize) -> f64 {
     (2. * rank_threshold(n)).max(f64::EPSILON.sqrt())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RankPolicy {
     Strict,
     // The nonlinear solver independently checks KCL at the accepted state.
@@ -1303,6 +1303,7 @@ thread_local! {
     pub(crate) static SPARSE_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Debug)]
 struct SparseSlots {
     pattern: CscPattern,
     csr_to_csc: Vec<usize>,
@@ -1364,6 +1365,42 @@ impl NewtonPlan {
         let slots = SparseSlots::analyze(a)?;
         let symbolic = HelixLu::newton_plan(&slots.pattern)?;
         Ok(Self { slots, symbolic })
+    }
+}
+
+// Both Schur levels need CSC indices, but a successful second reduction
+// never needs the first level's LU schedule. Share even a failed analysis
+// across workers while keeping pivot decisions and numeric storage private.
+#[derive(Debug)]
+pub(crate) struct ReducedPlan {
+    slots: Arc<SparseSlots>,
+    schedule: OnceLock<Result<NewtonPlan>>,
+}
+
+impl ReducedPlan {
+    pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
+        Ok(Self {
+            slots: SparseSlots::analyze(a)?,
+            schedule: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn slots(&self) -> (&CscPattern, &[usize]) {
+        (&self.slots.pattern, &self.slots.csr_to_csc)
+    }
+
+    pub(crate) fn factorization(&self, a: &Matrix, workers: usize) -> Result<Factorization> {
+        let plan = self
+            .schedule
+            .get_or_init(|| {
+                Ok(NewtonPlan {
+                    slots: self.slots.clone(),
+                    symbolic: HelixLu::reduced_plan(&self.slots.pattern)?,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Factorization::from_newton_plan(a, workers, plan))
     }
 }
 
@@ -1483,6 +1520,29 @@ impl SparseFactor {
 
     pub(crate) fn csr_to_csc(&self) -> &[usize] {
         &self.slots.csr_to_csc
+    }
+
+    // If |delta S| has row sums bounded by eps * D, the relative
+    // perturbation is bounded by eps * ||S^-1 D||_inf. Estimate this
+    // as ||D S^-T||_1, independently of the Newton right-hand side.
+    pub(crate) fn schur_rank_warning(&mut self, scales: &[f64], full_dim: usize) -> bool {
+        if self.backend.rank_warning(full_dim) {
+            return true;
+        }
+        let probe = &mut self.refinement.residual;
+        probe.resize(scales.len(), 0.);
+        let estimate = crate::sparse_lu::inverse_norm_1(probe, |x, transpose| {
+            if !transpose {
+                self.backend.solve_transpose(x, &mut self.work);
+            }
+            for (v, d) in x.iter_mut().zip(scales) {
+                *v *= d;
+            }
+            if transpose {
+                self.backend.solve(x, &mut self.work);
+            }
+        });
+        estimate.recip() <= schur_warning_threshold(full_dim)
     }
 
     // Only for a numeric factor of this workspace's frozen pattern.
@@ -2389,16 +2449,20 @@ impl Factorization {
             .get_or_init(|| NewtonPlan::analyze(a))
             .as_ref()
             .map_err(Clone::clone)?;
+        Ok(Self::from_newton_plan(a, workers, plan))
+    }
+
+    fn from_newton_plan(a: &Matrix, workers: usize, plan: &NewtonPlan) -> Self {
         let backend = HelixLu::from_newton_plan(plan.symbolic.clone(), workers);
         let factor = SparseFactor::new(a, plan.slots.clone(), backend, vec![0.; a.nnz()], false);
-        Ok(Self {
+        Self {
             factors: Factors::Direct(Lu::Sparse(Box::new(factor))),
             metrics: Metrics {
                 structural_nnz: a.nnz(),
                 ..Default::default()
             },
             workers,
-        })
+        }
     }
 
     // Consume the old factor so a failed partial update can never be solved.
@@ -6207,6 +6271,60 @@ mod worker_tests {
     }
 
     #[test]
+    fn dense_signed_zero_and_binary64_boundaries_are_bit_exact() -> Result<()> {
+        let min = f64::MIN_POSITIVE;
+        let tiny = f64::from_bits(1);
+        let mut cases = Vec::new();
+        let mut expected = Vec::new();
+        for diagonal in [1., -1.] {
+            let mut a = Matrix::new(1);
+            a.add(0, 0, diagonal);
+            for magnitude in [
+                0.,
+                tiny,
+                tiny.next_up(),
+                min.next_down(),
+                min,
+                min.next_up(),
+            ] {
+                for rhs in [magnitude, -magnitude] {
+                    cases.push((a.clone(), vec![rhs]));
+                    expected.push(vec![(rhs * diagonal).to_bits()]);
+                }
+            }
+        }
+        assert_eq!(dense_four_way_parity(&cases)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_overflow_rejection_and_factor_reuse_are_bit_exact() -> Result<()> {
+        let mut a = Matrix::new(1);
+        a.add(0, 0, 0.5);
+        // One RHS ULP separates a solution of MAX from 2^1024.
+        let limit = f64::MAX / 2.;
+        for workers in [1, 20] {
+            let mut results = [0; 20];
+            parallel(&mut results, workers, 1, |i, bits| {
+                let sign = if i % 2 == 0 { 1. } else { -1. };
+                let mut f = Factorization::with_workers(&a, &Backend::Auto, workers)?;
+                let (x, _) = f.solve_checked(&a, &[sign * limit])?;
+                assert_eq!(x[0].to_bits(), (sign * f64::MAX).to_bits());
+                let err = f.solve_checked(&a, &[sign * limit.next_up()]).unwrap_err();
+                assert!(
+                    err.to_string().contains("non-finite linear solution"),
+                    "{err}"
+                );
+                let (x, _) = f.solve_checked(&a, &[-0.])?;
+                *bits = x[0].to_bits();
+                Ok(())
+            })?;
+            assert_eq!(results, [(-0.0_f64).to_bits(); 20]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refine_only_when_the_unscaled_backward_error_requires_it() {
         // Wilkinson growth in the last U column spoils the first dense solve.
         let n = 31;
@@ -6312,6 +6430,53 @@ mod worker_tests {
         assert_eq!(merged.row(2), &[(2, -1.)]);
         assert_eq!(cap.row(0), &[(0, 2.), (2, -1.)]);
         assert_eq!(cap.row(2), &[(2, 1.)]);
+    }
+
+    #[test]
+    fn chunked_product_rounds_subnormal_ties_and_overflow_bit_exactly() -> Result<()> {
+        let tiny = f64::from_bits(1);
+        let half_max = f64::MAX / 2.;
+        // Halfway products round to the even significand, including signed zero.
+        let cases = [
+            (0.5, -tiny, -0.),
+            (0.5, tiny, 0.),
+            (0.5, 3. * tiny, f64::from_bits(2)),
+            (0.5, -3. * tiny, -f64::from_bits(2)),
+            (2., half_max, f64::MAX),
+            (2., half_max.next_up(), f64::INFINITY),
+            (2., -half_max.next_up(), f64::NEG_INFINITY),
+            (1., -0., -0.),
+        ];
+        // Exercise every worker and a short tail in both row layouts.
+        let chunk = 4 * CHUNK_ROWS;
+        let n = 20 * chunk + cases.len();
+        let mut a = Matrix::new(n);
+        let mut x = vec![0.; n];
+        for (j, &(coefficient, input, _)) in cases.iter().enumerate() {
+            x[j] = input;
+            for start in (0..n).step_by(chunk) {
+                a.add(start + j, j, coefficient);
+            }
+        }
+        let mut out = vec![0.; n];
+        for frozen in [false, true] {
+            if frozen {
+                a.freeze();
+            }
+            for workers in [1, 20] {
+                out.fill(f64::NAN);
+                a.product_into(&x, &mut out, workers)?;
+                for (i, &value) in out.iter().enumerate() {
+                    let expected = cases.get(i % chunk).map_or(-0., |case| case.2);
+                    assert_eq!(
+                        value.to_bits(),
+                        expected.to_bits(),
+                        "row {i}, {workers} workers, frozen={frozen}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -2326,6 +2326,83 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_section_distinguishes_tangency_from_a_hidden_crossing() -> Result<()> {
+        let (mut sim, mut cfg) = oscillator(-0.9, false, 1.)?;
+        cfg.intervals = 4;
+        let seed = sim.x.clone();
+        let mut shot = Shot::record(&mut sim, seed, 0.25, cfg)?;
+        // Prescribe just the probe's dense output. The seam is rising and
+        // the third interval falls through zero, leaving one rising crossing.
+        let p = cfg.probe.0;
+        let mut left = 0.;
+        for (step, right) in shot.steps.iter_mut().zip([1., 1., -1., 0.]) {
+            step.bias[p] = left + GAMMA * (right - left);
+            Arc::make_mut(&mut step.state)[p] = right;
+            left = right;
+        }
+        // (2u - 1)^2 touches zero at u=1/2 between the left and TR nodes.
+        let contact = 1. - 4. * GAMMA * (1. - GAMMA);
+        shot.steps[1].bias[p] = contact;
+        cfg.min_swing = 2.;
+        assert_eq!(shot.verify_section(cfg)?, 2.);
+        cfg.min_swing = 2_f64.next_up();
+        let err = shot.verify_section(cfg).unwrap_err();
+        assert!(err.to_string().contains("probe swing"), "{err}");
+
+        // Lower the vertex below zero while all three samples stay positive.
+        cfg.min_swing = 2.;
+        shot.steps[1].bias[p] = contact / 2.;
+        assert!(shot.steps[1].bias[p] > 0.);
+        let err = shot.verify_section(cfg).unwrap_err();
+        assert!(err.to_string().contains("found 2"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_signed_zero_section_and_refined_replay_are_bit_exact() -> Result<()> {
+        let run = |workers| -> Result<_> {
+            let (mut sim, mut cfg) = oscillator(-0.9, false, 1.)?;
+            sim.config.osdi_workers = workers;
+            sim.circuit.set_osdi_workers(workers);
+            sim.time = 3.25;
+            cfg.intervals = 49;
+            cfg.v_cross = -0.;
+            let seed = sim.x.clone();
+            // No corrections means an open seed must fail without HB reseeding.
+            let mut disabled = cfg;
+            disabled.shooting.max_newton = 0;
+            let err = AutonomousOrbit::shoot(&sim, disabled).err().unwrap();
+            assert!(err.to_string().contains("did not close"), "{err}");
+            assert!(Arc::ptr_eq(&sim.x, &seed));
+            assert_eq!(sim.time, 3.25);
+
+            let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+            assert!(orbit.newton_iterations > 0 && orbit.closure_error <= 1.);
+            assert!((orbit.period / TAU - 1.).abs() < 0.001);
+            let initial = orbit.samples().next().unwrap().1;
+            assert_eq!(initial[cfg.probe.0].to_bits(), (-0_f64).to_bits());
+            assert_eq!(orbit.samples().count(), 2 * cfg.intervals + 1);
+            let mut words = vec![
+                orbit.newton_iterations as u64,
+                orbit.coarse_period.to_bits(),
+                orbit.period.to_bits(),
+                orbit.closure_error.to_bits(),
+            ];
+            for (i, (time, state)) in orbit.samples().enumerate() {
+                let expected = 3.25 + orbit.period * (i as f64 / (2 * cfg.intervals) as f64);
+                assert_eq!(time.to_bits(), expected.to_bits());
+                words.push(time.to_bits());
+                words.extend(state.iter().map(|v| v.to_bits()));
+            }
+            assert!(Arc::ptr_eq(&sim.x, &seed));
+            assert_eq!(sim.time, 3.25);
+            Ok(words)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
     fn autonomous_period_bounds_stay_anchored_to_the_estimate() -> Result<()> {
         let (sim, cfg) = oscillator(-0.9, false, 1.)?;
         let lower = cfg.shooting.period * 0.5;

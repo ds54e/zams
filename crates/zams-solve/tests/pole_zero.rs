@@ -378,3 +378,115 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
         1.,
     )
 }
+
+#[test]
+fn first_order_transfers_preserve_schema_v1_rounding() -> Result<()> {
+    for (deck, expected) in [
+        (
+            "Vin in 0 1\nR1 in out 1k\nC1 out 0 1u",
+            vec![
+                -1000.0000000000002,
+                0.,
+                999.9999999999998,
+                4.386171382934437e-16,
+            ],
+        ),
+        (
+            "Vin in 0 1\nR1 in a 1k\nC1 a 0 1n\nE1 out in a in 2",
+            vec![-1e6, 0., 999999.9999999999, 0., -1., 1.8310267194088946e-15],
+        ),
+    ] {
+        let c = parse_netlist(deck)?;
+        let pz = checked(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(
+            bits(&pz),
+            expected.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            "{pz:?}"
+        );
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            let got = bits(&pz);
+            let want: Vec<_> = expected.into_iter().map(f64::to_bits).collect();
+            assert_eq!(got.len(), want.len(), "{pz:?}");
+            // Exact bits for all poles, zeros, and gain; bound max_relative_error (last element).
+            assert_eq!(&got[..got.len() - 1], &want[..want.len() - 1], "{pz:?}");
+            assert!(pz.max_relative_error.unwrap() <= 1e-14, "{pz:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lossy_bandpass_retains_both_low_frequency_zeros() -> Result<()> {
+    let c = parse_netlist(
+        "Vin in 0 0
+Rs in x 50
+L1 x y 1u
+C1 y out 10p
+R1 y out 1G
+L2 out m 1m
+R2 m 0 50m
+C2 out 0 10p
+RL out 0 50",
+    )?;
+    let pz = checked(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+    compare(&pz.zeros, &[Z::new(-100., 0.), Z::new(-50., 0.)]);
+    assert_eq!(pz.poles.len(), 4);
+    let product = |roots: &[Z]| roots.iter().map(|z| z.abs()).product::<f64>();
+    let dc = pz.gain.unwrap() * product(&pz.zeros) / product(&pz.poles);
+    let load = 1. / (1. / 50. + 1. / 0.05);
+    assert!((dc / (load / (50. + 1e9 + load)) - 1.).abs() < 1e-9, "{dc}");
+    Ok(())
+}
+
+#[test]
+fn clustered_allpass_stages_keep_real_poles_and_zeros() -> Result<()> {
+    let mut deck = String::from("Vin b0 0 0\n");
+    let mut poles = vec![];
+    for i in 0..8 {
+        let j = i + 1;
+        deck.push_str(&format!(
+            "R{j} b{i} a{j} 1k\nC{j} a{j} 0 {}p\nE{j} b{j} b{i} a{j} b{i} 2\n",
+            1000 + 10 * i
+        ));
+        poles.push(Z::new(-1e6 / (1. + 0.01 * i as f64), 0.));
+    }
+    let c = parse_netlist(&deck)?;
+    let pz = checked(&c, vin(), (c.node("b8").unwrap(), GROUND))?;
+    compare(&pz.poles, &poles);
+    compare(
+        &pz.zeros,
+        &poles.iter().map(|p| Z::new(-p.re, 0.)).collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+#[test]
+fn staggered_notches_keep_each_imaginary_zero_pair() -> Result<()> {
+    let c = parse_netlist(
+        "Vin in 0 0
+Rs in a0 50
+L1 a0 a1 100u
+C1 a0 a1 100p
+L2 a1 m2 1u
+C2 m2 0 10100p
+L3 a1 a3 100u
+C3 a1 a3 102p
+L4 a3 m4 1u
+C4 m4 0 10300p
+L5 a3 a5 100u
+C5 a3 a5 104p
+L6 a5 m6 1u
+C6 m6 0 10500p
+RL a5 0 50",
+    )?;
+    let pz = checked(&c, vin(), (c.node("a5").unwrap(), GROUND))?;
+    let mut zeros = vec![];
+    for i in 0..6 {
+        let z = Z::new(0., 1e7 / (1. + 0.01 * i as f64).sqrt());
+        zeros.extend([z, z.conj()]);
+    }
+    compare(&pz.zeros, &zeros);
+    Ok(())
+}

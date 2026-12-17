@@ -101,13 +101,15 @@ impl<W: Write> Writer<W> {
 
 pub(super) enum Recording {
     V1(Writer<std::fs::File>),
-    V2(zams_cli::xwf2::Writer<std::fs::File>),
+    V2(Box<zams_cli::xwf2::Writer<std::fs::File>>),
 }
 impl Recording {
     pub(super) fn new(file: std::fs::File, labels: &[String], format: &str) -> crate::Result<Self> {
         match format {
             "xwf1" => Ok(Self::V1(Writer::new(file, labels)?)),
-            "xwf2" => Ok(Self::V2(zams_cli::xwf2::Writer::new(file, labels)?)),
+            "xwf2" => Ok(Self::V2(Box::new(zams_cli::xwf2::Writer::new(
+                file, labels,
+            )?))),
             _ => Err("--wave-format requires xwf1 or xwf2".into()),
         }
     }

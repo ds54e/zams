@@ -49,6 +49,97 @@ fn result(s: &str, label: &str) -> f64 {
         .unwrap()
 }
 
+// Synthetic SKY130 B01 output bus. Exercise the same unsigned d10..d0 and
+// rising DV interface as the collector without requiring a PDK installation.
+fn sky130_sar(codes: &[u16]) -> Bench {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "SKY130 SAR monitor\nVdd vdd 0 1.8\nRdd vdd 0 1k\n.tran 1p 1024p\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"adc_spectrum":{"code":"d","strobe":"dv","samples":256,"bin":31}}"#,
+    );
+    let mut sv = String::from(
+        "`timescale 1ps/1fs\nmodule dut(output reg dv, output reg [10:0] d);\ninitial begin dv=0;\n",
+    );
+    for code in codes {
+        assert!(*code < 2048);
+        writeln!(sv, "d=11'd{code}; #2 dv=1; #2 dv=0;").unwrap();
+    }
+    sv.push_str("end\nendmodule");
+    b.put("dut.sv", &sv);
+    b
+}
+
+#[test]
+fn sky130_sar_fft_256_matches_independent_dft() {
+    // HD5 folds to 101. Include an unrelated spur and make Nyquist the
+    // largest spur so both its weight and the harmonic selection matter.
+    let codes: Vec<_> = (0..256)
+        .map(|i| {
+            let t = TAU * i as f64 / 256.;
+            (1024.
+                + 920. * (31. * t).sin()
+                + 5. * (155. * t).cos()
+                + 4. * (7. * t).sin()
+                + if i % 2 == 0 { 6. } else { -6. })
+            .round() as u16
+        })
+        .collect();
+    // Direct projections of the quantized codes, independent of the CLI FFT.
+    let mut power = [0.; 129];
+    for (k, p) in power.iter_mut().enumerate().skip(1) {
+        let (mut a, mut b) = (0., 0.);
+        for (i, &code) in codes.iter().enumerate() {
+            let (sin, cos) = (TAU * ((k * i) % 256) as f64 / 256.).sin_cos();
+            a += f64::from(code) * cos;
+            b += f64::from(code) * sin;
+        }
+        *p = (a * a + b * b) * if k == 128 { 1. } else { 2. };
+    }
+    let signal = std::mem::take(&mut power[31]);
+    let sndr = 10. * (signal / power.iter().sum::<f64>()).log10();
+    let harmonics = power[62] + power[93] + power[124] + power[101];
+    let b = sky130_sar(&codes);
+    let run = |threads| {
+        let out = b.recording(
+            "dut.sp",
+            "dut",
+            threads,
+            &["--mode", "event", "--threads", threads],
+        );
+        [
+            ("adc_sinad_db", sndr),
+            ("adc_enob", (sndr - 1.76) / 6.02),
+            ("adc_sfdr_dbc", 10. * (signal / power[128]).log10()),
+            ("adc_thd_dbc", 10. * (harmonics / signal).log10()),
+        ]
+        .map(|(name, expected)| {
+            let actual = result(&out, name);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{name}: {actual} vs {expected}"
+            );
+            actual.to_bits()
+        })
+    };
+    assert_eq!(run("1"), run("20"));
+}
+
+#[test]
+fn sky130_sar_fft_rejects_missing_last_conversion() {
+    let b = sky130_sar(&[1024; 255]);
+    let out = b.cosim_top("dut.sp", "dut", &["--mode", "event"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("collected 255 of 256"),
+        "{error}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("adc_sinad_db"));
+}
+
 #[cfg(unix)]
 #[test]
 fn vpi_postponed_adc_with_no_electrical_ports() {
@@ -360,7 +451,7 @@ initial begin
   for (i=0; i<{}; i=i+1) begin code=rom[i]; #2 ready=1; #2 ready=0; end
 end endmodule",
             N - 1,
-            b.0.join("codes.hex").display(),
+            b.0.join("codes.hex").to_string_lossy().replace('\\', "/"),
             N
         ),
     );

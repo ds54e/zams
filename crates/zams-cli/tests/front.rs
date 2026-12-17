@@ -1,6 +1,8 @@
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
 };
 
@@ -753,6 +755,26 @@ bottom (out,0) resistor r=1k",
 }
 
 #[test]
+fn plus_suffix_resolves_voltage_and_branch_current_probes() {
+    // #434: these signs are part of the names, including on the inductor.
+    let deck = Deck::new(
+        "split supply
+Vrail+ in+ 0 5
+Vrail- in- 0 -5
+Lfeed+ in+ out+ 1m
+Lfeed- in- out- 1m
+Rload out+ out- 1k
+.op",
+    );
+    for (probe, expected) in [("v(out+)", 5.), ("i(vrail+)", -0.01), ("i(lfeed+)", 0.01)] {
+        let csv = output(deck.run("dc", &["--probe", probe]));
+        let (name, value) = csv.trim().split_once('\n').unwrap();
+        assert_eq!(name, probe);
+        close(value.parse().unwrap(), expected, 1e-12);
+    }
+}
+
+#[test]
 fn spectre_comma_terminals_connect_devices_and_probes() {
     let deck = Deck::new(
         "simulator lang=spectre
@@ -1380,6 +1402,33 @@ fn dc_grid_applies_temperature_to_diode_and_preserves_descending_range() {
 }
 
 #[test]
+fn step_list_and_divider_use_the_same_conditional_parameter_alias() {
+    // #431: unit depends on the selected base through a separate declaration.
+    let deck = Deck::new(
+        "divider
+.param fast=1 base=1k
+.if (fast)
+.param base=4k
+.endif
+.param unit={1k*sqrt(base/1k)}
+.step param rtop list {unit} {2*unit}
+V1 in 0 1
+R1 in out {rtop}
+R2 out 0 {unit}
+.op",
+    );
+    let csv = output(deck.run("dc", &["--probe", "v(out)"]));
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("rtop,v(out)"));
+    for (rtop, volts) in [(2000., 0.5), (4000., 1. / 3.)] {
+        let (r, v) = lines.next().unwrap().split_once(',').unwrap();
+        close(r.parse().unwrap(), rtop, 1e-10);
+        close(v.parse().unwrap(), volts, 1e-12);
+    }
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
 fn scope_and_conditionals_are_reelaborated_per_step() {
     let d=Deck::new("sweep conditionals\n.step param k list 1 2 1\n.param gain={2*k}\n.subckt cell out\n.if (gain>2)\nB1 out 0 V={gain}\n.else\nV1 out 0 0\n.endif\n.ends\nX1 out cell\n.end");
     assert_eq!(
@@ -1458,6 +1507,7 @@ R1 out 0 1k
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn savecurrents_respects_instance_selection_in_op_and_dc() {
     let src = "device operating points
@@ -1511,6 +1561,7 @@ M2 out 0 0 0 bin rd=0
     assert_eq!(lines.next(), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn op_skips_spice_mos1_cards_in_osdi_instance_order() {
     let d = Deck::new("");
@@ -2094,6 +2145,7 @@ fn resistance_and_charge_tables_reach_dc_and_ac_stamps() {
     );
 }
 
+#[cfg(unix)]
 fn compile_mock_mos(lib: &Path) {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
@@ -2107,6 +2159,7 @@ fn compile_mock_mos(lib: &Path) {
         .success());
 }
 
+#[cfg(unix)]
 #[test]
 fn op_info_skips_builtin_mos1_before_selecting_native_slots() {
     let deck = Deck::new(
@@ -2133,6 +2186,76 @@ model native mos4",
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn osdi_v5_loads_supported_strides_and_reports_rejected_abis() {
+    let deck = Deck::new("native resistor\nV1 p 0 1\nN1 p 0 rm\n.model rm resistor\n.op");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_compat.c");
+    let build = |flag: &str| {
+        assert!(Command::new("cc")
+            .current_dir(&deck.0)
+            .args(["-shared", "-fPIC", flag])
+            .arg(&source)
+            .args(["-lm", "-o", "model.osdi"])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let inspect = || {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args(["pdk", "inspect", "--osdi", "model.osdi", "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    let op = || deck.run("op", &["--osdi", "model.osdi", "--op-info"]);
+    for stride in [360, 368, 400] {
+        build(&format!("-DSTRIDE={stride}"));
+        let rows = output(inspect());
+        let count = if stride == 360 { 1 } else { 2 };
+        assert_eq!(
+            rows.matches(&format!(r#""0.5",{stride},1,false,"current""#))
+                .count(),
+            count,
+            "{rows}"
+        );
+        assert_eq!(rows.contains("resistor_2"), count == 2);
+        let row = output(op());
+        assert!(
+            row.contains(&format!(r#""rm","resistor","0.5",{stride},1,"#)),
+            "{row}"
+        );
+    }
+    for (flag, code, detail) in [
+        ("-DMINOR=6", "osdi_unsupported_version", "0.6"),
+        (
+            "-DMISSING_SIZE",
+            "osdi_missing_symbol",
+            "OSDI_DESCRIPTOR_SIZE",
+        ),
+        ("-DBAD_SIZE=384", "osdi_layout_mismatch", "384"),
+        ("-DFLAGS=2", "osdi_unsupported_extension", "hidden_state"),
+        ("-DABSDELAY", "osdi_unsupported_extension", "absdelay"),
+    ] {
+        build(flag);
+        for run in [inspect(), op()] {
+            assert!(!run.status.success() && run.stdout.is_empty(), "{flag}");
+            let err = String::from_utf8(run.stderr).unwrap();
+            let diagnostic = err.lines().last().unwrap();
+            assert!(
+                diagnostic.starts_with(r#"{"schema_version":1,"#)
+                    && diagnostic.contains(&format!(r#""code":"{code}""#))
+                    && diagnostic.contains("model.osdi")
+                    && diagnostic.contains(detail)
+                    && diagnostic.ends_with(r#""action":"rejected"}"#),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn op_info_inspects_v5_outputs_and_orders_warnings_across_workers() {
     let deck = Deck::new(
@@ -2146,13 +2269,13 @@ N2 in 0 rm
 .dc V1 list -0.0 0.25 -1",
     );
     let mocks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
-    // Only the second descriptor advertises optional hooks. Neither may run.
+    // Only the second descriptor advertises hooks. Transient steps may call accept.
     deck.write(
         "hooks.c",
         r#"
 #define STRIDE 400
 #include "mock_compat.c"
-static void unused(void *i, void *m, OsdiSimInfo *s) { abort(); }
+static void on_accept(void *i, void *m, OsdiSimInfo *s) {}
 __attribute__((constructor)) static void outputs(void) {
     static char *names[] = {"id", "drain_current"};
     params[PARAMS].name = names;
@@ -2160,7 +2283,7 @@ __attribute__((constructor)) static void outputs(void) {
     params[PARAMS].units = "A";
     params[PARAMS].description = "Current, \"signed\"";
     OSDI_DESCRIPTORS[1].jacobian_values = params;
-    OSDI_DESCRIPTORS[1].accept = unused;
+    OSDI_DESCRIPTORS[1].accept = on_accept;
 }
 "#,
     );
@@ -2234,6 +2357,39 @@ __attribute__((constructor)) static void outputs(void) {
         assert!(rows.contains(r#",-0,"n1""#), "{rows}");
         assert!(rows.contains(",-0.001,"), "{rows}");
     }
+    let dc = |threads| deck.run("dc", &["--probe", "v(in)", "--threads", threads]);
+    let serial = dc("1");
+    let parallel = dc("20");
+    assert_eq!(serial.stderr, parallel.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&serial.stderr)
+            .matches(&warnings)
+            .count(),
+        1
+    );
+    assert_eq!(output(serial), output(parallel));
+
+    deck.write("tran.sp", "transient\npre_osdi hooks.osdi\n.step param r0 list 1000 2000\n.model rm resistor_2 r={r0}\nV1 p 0 1\nN1 p 0 rm\n.tran 1n 2n");
+    let op = deck.run_netlist("tran.sp", "op", &["--op-info"]);
+    assert!(String::from_utf8_lossy(&op.stderr).starts_with(&warnings));
+    output(op);
+    for tran in [
+        deck.run_netlist("tran.sp", "sim", &["--probe", "v(p)"]),
+        deck.run_netlist(
+            "tran.sp",
+            "mc",
+            &["--analysis", "tran", "--runs", "2", "--probe", "v(p)"],
+        ),
+    ] {
+        let err = String::from_utf8_lossy(&tran.stderr);
+        let ignored: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("osdi_unsupported_extension"))
+            .collect();
+        assert_eq!(ignored, [warnings.lines().next().unwrap()], "{err}");
+        output(tran);
+    }
+
     let bad = inspect("hooks.osdi,bad.osdi");
     assert!(!bad.status.success() && bad.stdout.is_empty());
     let err = String::from_utf8(bad.stderr).unwrap();
@@ -2244,6 +2400,7 @@ __attribute__((constructor)) static void outputs(void) {
     assert_eq!(err.matches("osdi_unsupported_extension").count(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn check_bin_elaborates_both_cards_and_noiseless_osdi_contributes_zero() {
     let d = Deck::new("");
@@ -2347,6 +2504,7 @@ ends transistor";
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn spectre_level_one_and_osdi_resolve_local_forward_models() {
     let d = Deck::new(
@@ -2609,6 +2767,27 @@ Rparallel out 0 2k",
 }
 
 #[test]
+fn acmatch_psrr_accepts_file_backed_supply() {
+    let src = "Supply rejection
+Vdd dd 0 PWL FILE=rail.dat
+Vin in 0 0
+R1 in out {agauss(1000,1,1)}
+R2 out dd 2k
+.ac lin 1 1k 1k
+.end";
+    let deck = Deck::new(src);
+    deck.write("rail.dat", "0 1\n1e-6 1.2\n");
+    let args = ["--probe", "v(out)", "--psrr", "Vdd,Vin"];
+    let file = output(deck.run("acmatch", &args));
+    deck.write(
+        "test.sp",
+        &src.replace("PWL FILE=rail.dat", "PWL(0 1 1u 1.2)"),
+    );
+    assert_eq!(file, output(deck.run("acmatch", &args)));
+    assert!(file.contains(",0.5,0,"), "{file}");
+}
+
+#[test]
 fn file_waveforms_keep_independent_dc_ac_and_transient_values() {
     for (volts, amps) in [
         ("DC {bias} PWL FILE=\"v.txt\" AC 3", "4 PWL FILE=\"i.txt\""),
@@ -2654,6 +2833,25 @@ fn repeating_pwl_matches_explicit_transient_and_reports_invalid_repeat_at_origin
     for field in ["drive.inc:1", "v1", "PWL", "before the last point"] {
         assert!(err.contains(field), "{err}");
     }
+}
+
+#[test]
+fn stepped_pwl_file_current_sets_bias_for_each_nested_dc_sweep() {
+    // #471: the first file sample (0.5 mA) is deliberately absent from the grid.
+    let deck = Deck::new(
+        "DC sweep
+Vin in 0 2
+Iload out 0 PWL FILE=\"bias.txt\"
+R1 in out 1k
+R2 out 0 1k
+.step Iload list 0 1m 2m
+.dc Vin 1 2 1",
+    );
+    deck.write("bias.txt", "0 0.0005\n1e-6 0.001\n");
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "iload,source_value,v(out)\n0,1,0.5\n0,2,1\n0.001,1,0\n0.001,2,0.5\n0.002,1,-0.5\n0.002,2,0\n"
+    );
 }
 
 #[test]
@@ -2765,6 +2963,7 @@ fn large_file_current_source_matches_inline_and_is_rebuilt_for_alter() {
     assert_eq!(csv, output(reference.run("sim", &["--probe", "v(out)"])));
 }
 
+#[cfg(unix)]
 fn compile_resistor(d: &Deck) {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
@@ -2778,6 +2977,7 @@ fn compile_resistor(d: &Deck) {
         .success());
 }
 
+#[cfg(unix)]
 #[test]
 fn osdi_integer_model_expression_preserves_near_integer_ratio() {
     let d = Deck::new(
@@ -2794,6 +2994,7 @@ Vin out 0 0.1",
     close(csv.lines().nth(1).unwrap().parse().unwrap(), -300e-6, 1e-15);
 }
 
+#[cfg(unix)]
 #[test]
 fn spectre_alter_applies_osdi_aliases_in_epoch_order() {
     let deck = Deck::new(
@@ -2816,6 +3017,7 @@ again alter mod=load param=r value=1k",
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn alter_model_cards_reconfigure_only_the_selected_case() {
     let d = Deck::new(
@@ -4300,6 +4502,7 @@ fn mixed_inactive_files_and_conditional_parasitic_pins() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn parallel_op_sweeps_native_instances() {
     let deck = Deck::new(
@@ -4431,10 +4634,14 @@ fn sky130_tt_reports_the_unbundled_cell_at_its_include_line() {
     let err = String::from_utf8_lossy(&run.stderr);
     assert_eq!(run.status.code(), Some(1), "{err}");
     assert!(run.stdout.is_empty());
+    let missing =
+        d.0.join("cells/nfet_01v8_lvt/sky130_fd_pr__nfet_01v8_lvt__tt.corner.spice");
+    let cause = missing.canonicalize().unwrap_err();
+    assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
     assert!(
         err.contains("sky130.lib.spice:21: cannot open include")
             && err.contains("nfet_01v8_lvt__tt.corner.spice")
-            && err.contains("No such file"),
+            && err.contains(&cause.to_string()),
         "{err}"
     );
 }
@@ -4622,6 +4829,7 @@ D1 a 0 scaled
     );
 }
 
+#[cfg(unix)]
 fn compile_router_model(deck: &Deck, descriptor: &str) -> String {
     let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
     let library = format!("{descriptor}.osdi");
@@ -4638,6 +4846,7 @@ fn compile_router_model(deck: &Deck, descriptor: &str) -> String {
     library
 }
 
+#[cfg(unix)]
 #[test]
 fn direct_osdi_bin_passes_supported_bounds_to_descriptor() {
     let deck = Deck::new("");
@@ -4660,6 +4869,7 @@ M1 d 0 0 0 mod.1
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn router_binds_loaded_descriptor_parameters_and_aliases() {
     let deck = Deck::new("");
@@ -6160,6 +6370,37 @@ fn exact_spef_reduction_resolves_a_late_lumped_pin_on_both_branch_types() {
 }
 
 #[test]
+fn rc_summary_counts_lumped_spef_pin_aliases_once_before_and_after_reduction() {
+    // #500: the owner and both pins share one node, plus ground.
+    let deck = Deck::new("");
+    deck.write(
+        "loads.spef",
+        "*SPEF \"IEEE 1481-1998\"
+*C_UNIT 1 PF
+*D_NET in 1
+*CONN
+*P in I
+*I R2:1 I
+*I R3:1 I
+*CAP
+1 R2:1 1
+*END",
+    );
+    let summary = output(deck.run_netlist("loads.spef", "rc", &[]));
+    assert_eq!(summary, "nodes=2 resistors=0 capacitors=1\n");
+    let reduced = output(deck.run_netlist(
+        "loads.spef",
+        "rc",
+        &["--reduce", "loads.dspf", "--rtol", "0"],
+    ));
+    assert!(
+        reduced.contains("eliminated=0 resistors=0 capacitors=1"),
+        "{reduced}"
+    );
+    assert_eq!(output(deck.run_netlist("loads.dspf", "rc", &[])), summary);
+}
+
+#[test]
 fn lumped_spef_pins_share_the_owners_dc_and_ac_node() {
     let d = Deck::new("lumped\nV1 in 0 1\nRload in 0 1k");
     let check = |file: &str, capacitance: f64| {
@@ -6408,9 +6649,7 @@ R1 b 0 1k
 .tran .125 1 0 .0001",
     );
     let mut args = vec!["--probe", "v(a),v(b)"];
-    if zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .join("local/bin/ngspice")
+    if zams_cli::env_compat::bundled_ngspice(&zams_cli::env_compat::osdi_dir(None).unwrap())
         .is_file()
     {
         args.push("--verify-ngspice");
@@ -6823,6 +7062,7 @@ R1 in 0 1k
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn gm_id_accepts_only_dc_tables_as_unswept_operating_points() {
     let deck = Deck::new("");
@@ -6892,6 +7132,7 @@ R1 in 0 1k
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn dc_device_table_reports_the_same_measurements_and_failures_as_probe_mode() {
     let deck = Deck::new("");
@@ -7193,6 +7434,7 @@ fn dc_secant_keeps_the_continuous_behavioral_branch() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn dc_secant_propagates_native_fatal_evaluation() {
     let d = Deck::new("fatal prediction\npre_osdi fixture.osdi\n.model load resistor\nNload in 0 load\nVin in 0 0\n.dc Vin 0 2 1");
@@ -7562,9 +7804,7 @@ fn delayed_carrier_print_samples_never_interpolate_across_td() {
                 }
             }
         }
-        if zams_cli::env_compat::osdi_dir(None)
-            .unwrap()
-            .join("local/bin/ngspice")
+        if zams_cli::env_compat::bundled_ngspice(&zams_cli::env_compat::osdi_dir(None).unwrap())
             .is_file()
         {
             assert_eq!(
@@ -7582,9 +7822,7 @@ fn delayed_carriers_gate_the_offset_until_each_source_starts() {
          R1 a 0 1\nR2 b 0 1\n.tran .0625 .375",
     );
     let mut args = vec!["--probe", "v(a),v(b)"];
-    if zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .join("local/bin/ngspice")
+    if zams_cli::env_compat::bundled_ngspice(&zams_cli::env_compat::osdi_dir(None).unwrap())
         .is_file()
     {
         args.push("--verify-ngspice");
@@ -8088,6 +8326,7 @@ fn hierarchical_pin_accepts_a_later_global_declaration() {
     close(csv.lines().nth(1).unwrap().parse().unwrap(), -0.0005, 1e-12);
 }
 
+#[cfg(unix)]
 #[test]
 fn check_bin_rejects_unresolved_steps_and_fixed_geometry_within_tolerance() {
     let d = Deck::new("");
@@ -8131,6 +8370,7 @@ fn check_bin_rejects_unresolved_steps_and_fixed_geometry_within_tolerance() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn check_bin_converts_metre_probes_to_drawn_geometry_before_bin_selection() {
     let d = Deck::new("");
@@ -8175,6 +8415,7 @@ M1 d g 0 0 bin l={{l}} w={{w}}"
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn check_bin_checks_elaborated_instance_geometry_on_both_axes() {
     let d = Deck::new("");
@@ -8208,6 +8449,7 @@ fn check_bin_checks_elaborated_instance_geometry_on_both_axes() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn floquet_deck_loads_native_library_and_extracted_capacitance() {
     let d = Deck::new(include_str!("../examples/floquet_rc.sp"));
@@ -8923,6 +9165,7 @@ fn hierarchical_spef_rejects_broken_names_before_export() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn margin_library_witness_round_trips_dotted_cards_across_workers() {
     let mut source =
@@ -9298,6 +9541,7 @@ Rsecond t1 t2 2k",
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn hierarchical_parasitics_mos_pairs_do_not_extend_the_terminal_list() {
     let d = Deck::new("");
@@ -9558,6 +9802,7 @@ C1 a b 1p
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn bsim4_wnflag_selects_sky130_bins_by_finger_and_preserves_device_geometry() {
     let d = Deck::new("");
@@ -9705,6 +9950,7 @@ D1 a 0 well area=2 pj=3
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn scaled_mos_bins_include_the_last_edge_in_each_geometry_slice() {
     let d = Deck::new("");
@@ -9831,6 +10077,53 @@ run ac lin=2 start=7.5M stop=7.5M";
     let actual = gain(src);
     close(actual, 9.91, 1e-5);
     close(actual, gain(&reference), 1e-12);
+}
+
+#[test]
+fn tranmatch_buffered_inductor_has_no_startup_crossing() {
+    for step in ["1n", "100p"] {
+        let deck = Deck::new(&format!(
+            "Buffered current-driven inductor
+Ibias 0 feed SIN(10m 1m 1meg)
+L1 feed ret {{agauss(100u,1u,1)}}
+R1 ret 0 2
+Ebuf buf 0 feed 0 1
+Rsense buf out 10
+Csense out 0 1p
+.tran {step} 1u
+.end"
+        ));
+        // The driving voltage stays below 0.648 V even at peak L di/dt.
+        let rising = |level| {
+            deck.run(
+                "tranmatch",
+                &[
+                    "--probe",
+                    "v(out)",
+                    "--threshold",
+                    level,
+                    "--direction",
+                    "rising",
+                ],
+            )
+        };
+        let run = rising("1");
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("crossing not found"),
+            "{run:?}"
+        );
+        // Over the first few ps the drive is nearly a step of 0.2*pi V
+        // above 20 mV. Half-height occurs at RC ln(2), with dt/draw = -RC/100.
+        let row = output(rising("0.3341592653589793"));
+        let fields: Vec<_> = row.lines().nth(1).unwrap().split(',').collect();
+        close(
+            fields[1].parse().unwrap(),
+            10e-12 * std::f64::consts::LN_2,
+            1e-15,
+        );
+        close(fields[4].parse().unwrap(), -1e-13, 1e-16);
+    }
 }
 
 #[test]
@@ -10351,6 +10644,7 @@ x1 (in) cell testfreq=1k";
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn cold_warm_binned_osdi_outputs_match_at_one_and_twenty_threads() {
     let d = Deck::new(

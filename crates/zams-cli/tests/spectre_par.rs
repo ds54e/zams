@@ -229,13 +229,14 @@ fn included_diode_accepts_rs_alone_and_locates_unknown_parameters() {
     let valid = run("dc", &deck, &args);
     write_model("rs99");
     let invalid = run("dc", &deck, &args);
+    let model_canon = model.canonicalize().unwrap();
     fs::remove_file(&model).unwrap();
 
     assert_eq!(success(valid), success(run("dc", reference, &args)));
     let err = String::from_utf8(invalid.stderr).unwrap();
     assert!(!invalid.status.success());
     assert!(
-        err.contains(&format!("{}:4:", model.display())) && err.contains("rs99"),
+        err.contains(&format!("{}:4:", model_canon.display())) && err.contains("rs99"),
         "{err}"
     );
 }
@@ -1882,7 +1883,10 @@ fn selected_sections_replace_exact_flattened_spans() {
     let dir = std::env::temp_dir().join(format!("spectre-alter-spans-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let lib = dir.join("lib.scs");
+    #[cfg(unix)]
     let alias = dir.join("alias.scs");
+    #[cfg(not(unix))]
+    let alias = dir.join(".").join("lib.scs");
     fs::write(dir.join("shared.scs"), "parameters shared=7").unwrap();
     fs::write(
         dir.join("tt.scs"),
@@ -1890,6 +1894,7 @@ fn selected_sections_replace_exact_flattened_spans() {
     )
     .unwrap();
     fs::write(&lib, "section tt\ninclude \"tt.scs\"\nendsection\nsection ff\nparameters k=51 section_value=9\nendsection\nsection empty\nendsection\nsection bad\nsubckt swap (p)\nends swap\nendsection").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&lib, &alias).unwrap();
     let include = |file: &std::path::Path, section| {
         format!("include \"{}\" section={section}", file.display())
@@ -1933,13 +1938,14 @@ three altergroup {{
         &deck.replace("dc=shared+k+section_value", "dc=tt_only"),
         "tt_only",
     );
+    let lib_canon = lib.canonicalize().unwrap();
     err(
         &deck.replace("section=ff", "section=bad"),
-        &format!("{}:10:", lib.display()),
+        &format!("{}:10:", lib_canon.display()),
     );
     err(
         &deck.replacen("section=tt", "section=bad", 1),
-        &format!("{}:10:", lib.display()),
+        &format!("{}:10:", lib_canon.display()),
     );
     err(
         &deck.replace("section=ff", "section=absent"),
@@ -2797,6 +2803,41 @@ drive (out 0) vsource dc=bias";
         })
         .collect::<Vec<_>>();
     assert_eq!(draws(&swept).lines().skip(1).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn expanded_temperature_sweep_overrides_spice_options_in_dc_and_ac() {
+    // #432: min() forces hierarchy expansion. A later SPICE temp assignment
+    // used to reset the 77 degree row while leaving its label unchanged.
+    let deck = "simulator lang=spectre
+parameters bias=0.5
+simulator lang=spice
+.options temp=27 tnom=27 gmin=1p reltol=1e-8 abstol=1e-16
+simulator lang=spectre
+V1 (p 0) vsource dc=min(bias,0.55) mag=1
+D1 (p 0) dj
+model dj diode is=1e-14 n=1
+sw sweep param=temp values=[27 77] {
+  op1 dc
+  gain ac freq=1k
+}";
+    let plain = deck.replace("min(bias,0.55)", "bias");
+    for (cmd, column, currents) in [
+        ("dc", 1, [-2.48561e-6, -114.49e-6]),
+        ("ac", 2, [-9.60996e-5, -3.7943e-3]),
+    ] {
+        let report = |text| success(run(cmd, text, &["--probe", "i(v1)"]));
+        let csv = report(deck);
+        assert_eq!(csv, report(&plain), "{cmd}");
+        let mut rows = csv.lines().skip(1);
+        for (temp, expected) in ["27", "77"].into_iter().zip(currents) {
+            let row = rows.next().unwrap();
+            assert_eq!(row.split(',').next(), Some(temp));
+            let actual: f64 = row.split(',').nth(column).unwrap().parse().unwrap();
+            assert!((actual / expected - 1.).abs() < 1e-4, "{csv}");
+        }
+        assert_eq!(rows.next(), None);
+    }
 }
 
 #[test]
@@ -4318,5 +4359,243 @@ simulator lang=spectre";
     assert_eq!(
         deterministic("dc", &format!("{temperatures}\nop1 dc"), &probe),
         "pick,temp,v(out)\n-0,25,22\n-0,100,22\n1,25,22\n1,100,11\n"
+    );
+}
+
+#[test]
+fn inline_dc_sweep_rebuilds_a_shunt_that_reads_the_source_parameter() {
+    let deck = "simulator lang=spectre
+inline subckt driver (p n) dc=1
+driver (p n) vsource dc=dc
+shunt (p n) resistor r=1000*dc
+ends driver
+drive (out 0) driver
+sw sweep dev=drive param=dc values=[1 2 4] {
+op1 dc
+}";
+    // Doubling the bias also doubles the resistance, keeping the current fixed.
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "i(drive)"]),
+        "drive_dc,i(drive)\n1,-0.001\n2,-0.001\n4,-0.001\n"
+    );
+}
+
+#[test]
+fn dc_values_continue_inline_and_monte_carlo_switch_state() {
+    let deck = "simulator lang=spectre
+gate (ctrl 0) vsource dc=0
+simulator lang=spice
+Vrail rail 0 1
+S1 rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+R1 out 0 1k
+simulator lang=spectre
+sw sweep dev=gate param=dc values=[1 0.75 0.5 0 0.5] {
+op1 dc
+}";
+    let inline = deck.replace(
+        "gate (ctrl 0) vsource",
+        "inline subckt driver (p n) dc=0
+driver (p n) vsource dc=dc
+ends driver
+gate (ctrl 0) driver",
+    );
+    let args = ["--probe", "v(out)"];
+    let reference = success(run("dc", deck, &args));
+    assert_eq!(success(run("dc", &inline, &args)), reference);
+    let explicit = inline.replace("dc=dc", "type=dc dc=dc");
+    assert_eq!(success(run("dc", &explicit, &args)), reference);
+    for text in [deck, &inline] {
+        let csv = deterministic(
+            "mc",
+            text,
+            &["--analysis", "dc", "--runs", "2", "--probe", "v(out)"],
+        );
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("gate_dc,run,status,v(out)"));
+        for row in reference.lines().skip(1) {
+            let (axis, value) = row.split_once(',').unwrap();
+            for trial in 0..2 {
+                assert_eq!(rows.next().unwrap(), format!("{axis},{trial},ok,{value}"));
+            }
+        }
+        assert!(rows.next().is_none());
+    }
+}
+
+#[test]
+fn mixed_step_list_uses_the_same_process_draw_as_the_sources() {
+    let deck = "simulator lang=spectre
+parameters base=1 supply=1
+statistics { process { vary base dist=gauss std=0.1 } }
+v1 (out 0) vsource dc=supply
+v2 (ref 0) vsource dc=base
+simulator lang=spice
+.step param supply list {base} {base+0.15}
+.end";
+    let args = [
+        "--analysis",
+        "dc",
+        "--runs",
+        "2",
+        "--probe",
+        "v(out),v(ref)",
+    ];
+    let csv = deterministic("mc", deck, &args);
+    let failing = deck.replace(".end", "R1 out 0 R={sqrt(1.05-base)}\n.end");
+    let failed = deterministic("mc", &failing, &args);
+    assert!(failed.contains(",failed,"));
+    for (actual, expected) in failed.lines().zip(csv.lines()) {
+        assert_eq!(actual.split(',').next(), expected.split(',').next());
+    }
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("supply,run,status,v(out),v(ref)"));
+    for delta in [0., 0.15] {
+        for trial in 0..2 {
+            let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+            let base: f64 = fields[4].parse().unwrap();
+            assert_ne!(base, 1.);
+            assert_eq!(fields[1], trial.to_string());
+            assert_eq!(fields[2], "ok");
+            assert_eq!(fields[0].parse::<f64>().unwrap(), base + delta);
+            assert_eq!(fields[3], fields[0]);
+        }
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn mixed_spice_soa_binds_the_point_limit() {
+    let deck = "simulator lang=spectre
+parameters vmax=0.5
+V1 (out 0) vsource dc=1.0
+R1 (out 0) resistor r=1k
+t1 tran stop=2n step=1n
+simulator lang=spice
+.soa v(out) {vmax}";
+    let reference = success(run(
+        "soa",
+        "control\nV1 out 0 1\nR1 out 0 1k\n.tran 1n 2n\n.soa v(out) 0.5\n.end",
+        &[],
+    ));
+    assert!(reference.contains("\"violated\":true"));
+    assert_eq!(success(run("soa", deck, &[])), reference);
+}
+
+#[test]
+fn mixed_spice_resistor_assignment_contributes_periodic_thermal_noise() {
+    let deck = "simulator lang=spectre
+parameters rval=1k
+V1 (in 0) vsource type=sine ampl=0.1 freq=1M
+C1 (out 0) capacitor c=1p
+simulator lang=spice
+R1 in out R={rval}
+.tran 10n 1u
+.end";
+    for engine in [&[][..], &["--engine", "hb", "--harmonics", "5"]] {
+        let args = [
+            engine,
+            &["--period", "1u", "--probe", "v(out)", "--frequency", "10k"],
+        ]
+        .concat();
+        let density = |text: &str| {
+            let csv = success(run("pnoise", text, &args));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let reference = density(&deck.replace("R={rval}", "{rval}"));
+        assert!((reference / 1.6576e-17 - 1.).abs() < 1e-4);
+        assert!((density(deck) / reference - 1.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn mixed_spice_resistor_assignment_is_ranked_in_autonomous_pnoise() {
+    let deck = "simulator lang=spectre
+parameters rload=5k
+L1 (tank 0) inductor l=10n
+C1 (tank 0) capacitor c=10p
+D1 (tank 0) dlim
+D2 (0 tank) dlim
+model dlim diode is=1e-12
+simulator lang=spice
+Istart 0 tank PWL(0 0 10p 20m 500p 20m 510p 0)
+Gneg 0 tank tank 0 1m
+Rtank tank 0 R={rload}
+.tran 20p 60n
+.end";
+    let args = [
+        "--autonomous",
+        "--probe",
+        "v(tank)",
+        "--frequency",
+        "10k",
+        "--top-k",
+        "3",
+    ];
+    let csv = success(run("pnoise", deck, &args));
+    assert!(csv.contains("\"rtank\""), "{csv}");
+    assert_eq!(
+        csv,
+        success(run("pnoise", &deck.replace("R={rload}", "{rload}"), &args))
+    );
+}
+
+#[test]
+fn explicit_spectre_view_fails_when_guarded_local_model_shadows_subcircuit() {
+    let deck = "simulator lang=spectre
+subckt load (a b)
+r (a b) resistor r=1k
+ends
+subckt load__rtl (a b)
+r (a b) resistor r=2k
+ends
+subckt stage (p) flag=1
+d1 (p 0) load
+if (flag) { model load diode is=1p }
+ends
+bias (out 0) vsource dc=0.45
+dut (out) stage flag=0
+other (aux 0) vsource dc=0.45
+active (aux) stage
+amsd { config inst=active.d1 view=rtl }";
+    let out = run("dc", deck, &["--probe", "i(other)"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("active.d1") && stderr.contains("local model"),
+        "expected explicit view shadowing failure, got {out:?}"
+    );
+    // An explicit descendant binding under active.d1 must also fail when active.d1
+    // resolves to the guarded local diode model.
+    let nested = "simulator lang=spectre
+subckt leaf (a b)
+r (a b) resistor r=1k
+ends
+subckt leaf__rtl (a b)
+r (a b) resistor r=2k
+ends
+subckt load (a b)
+inner (a b) leaf
+ends
+subckt stage (p) flag=1
+d1 (p 0) load
+if (flag) { model load diode is=1p }
+ends
+bias (out 0) vsource dc=0.45
+dut (out) stage flag=0
+other (aux 0) vsource dc=0.45
+active (aux) stage
+amsd { config inst=active.d1.inner view=rtl }";
+    let out = run("dc", nested, &["--probe", "i(other)"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("active.d1") && stderr.contains("local model"),
+        "expected descendant explicit view shadowing failure, got {out:?}"
     );
 }

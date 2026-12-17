@@ -128,14 +128,19 @@ impl Circuit {
                     // Include both windings in dM/dL for coupled inductors.
                     let devices = self.core.sens_devices.iter().filter(|(n, d)| match d {
                         Device::Inductor(_) | Device::Mutual { .. } => true,
-                        Device::Resistor(_) | Device::Capacitor(_) | Device::DiodeSeries(..) => {
-                            *n == key
-                        }
+                        Device::Resistor(_)
+                        | Device::Capacitor(_)
+                        | Device::DiodeSeries(..)
+                        | Device::Gain { .. } => n.eq_ignore_ascii_case(&key),
                         _ => false,
                     });
                     let parts =
                         self.collect_partials(&vec![0.; self.core.init.len()], false, devices)?;
-                    let indices = parts.labels.iter().enumerate().filter(|(_, p)| p.0 == key);
+                    let indices = parts
+                        .labels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.0.eq_ignore_ascii_case(&key));
                     let (index, (_, value)) = unique(indices, name)?.ok_or_else(unknown)?;
                     let stamps: Vec<_> = parts.stamps.iter().filter(|s| s.param == index).collect();
                     for (_, x, _, w) in samples {

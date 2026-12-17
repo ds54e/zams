@@ -318,13 +318,14 @@ pub fn elaborate(
     file: &SourceFile,
     opts: &ElaborateOptions,
 ) -> Result<ElaborationOutput, Vec<Diagnostic>> {
-    elaborate_inner(file, opts, None)
+    elaborate_inner(file, opts, None, None)
 }
 
 pub(crate) fn elaborate_inner(
     file: &SourceFile,
     opts: &ElaborateOptions,
     typed: Option<&mut TypedAnalogIr>,
+    osdi: Option<&mut BTreeMap<&'static str, Span>>,
 ) -> Result<ElaborationOutput, Vec<Diagnostic>> {
     // Typed lowering checks current continuity at the switch after parameter and
     // port resolution. The syntax-only lint cannot distinguish jumps from kinks.
@@ -457,6 +458,7 @@ pub(crate) fn elaborate_inner(
     }
     let integers = IntegerHelpers::new(&prefix);
     let mut ctx = ElabContext {
+        osdi,
         typed,
         typed_nodes: NodeIndex::default(),
         remaining_generated: MAX_GENERATED_ITEMS,
@@ -768,6 +770,7 @@ enum ElabStep<'a> {
 }
 
 struct ElabContext<'a> {
+    osdi: Option<&'a mut BTreeMap<&'static str, Span>>,
     typed: Option<&'a mut TypedAnalogIr>,
     typed_nodes: NodeIndex,
     remaining_generated: i64,
@@ -943,8 +946,12 @@ impl<'a> ElabContext<'a> {
             let domain = self.disciplines.domain(&n.discipline);
             for name in &n.names {
                 let net = nets.entry(name.clone()).or_default();
-                net.discipline = Some((&n.discipline, n.span));
-                net.domain = domain;
+                // Ground fixes the node reference, not the nature bindings of
+                // an already declared electrical terminal.
+                if !n.ground || net.discipline.is_none() {
+                    net.discipline = Some((&n.discipline, n.span));
+                    net.domain = domain;
+                }
                 net.bit_range = n.bit_range.or(net.bit_range);
             }
         }
@@ -1008,6 +1015,40 @@ impl<'a> ElabContext<'a> {
                 node
             })
         };
+        let check_pair = |p: &str, n: &str, span: Span| -> Result<(), Diagnostic> {
+            let discipline = |name: &str| nets.get(name)?.discipline;
+            if let (Some((a, from)), Some((b, to))) = (discipline(p), discipline(n)) {
+                self.disciplines
+                    .check_branch_pair((p, a, from), (n, b, to), span)
+                    .map_err(|mut d| {
+                        d.message.push_str(&format!(" in instance '{hier_prefix}'"));
+                        d
+                    })?;
+            }
+            Ok(())
+        };
+        // Bare formals acquire their disciplines per instance. Check each
+        // declaration once, even when none of its branch names are probed.
+        let check_decl = |decl: &BranchDecl| {
+            let positive = resolve(&decl.p, decl.spans.p)?;
+            if let Some(n) = &decl.n {
+                let span = decl.spans.n.unwrap_or(decl.spans.p);
+                let negative = resolve(n, span)?;
+                if positive != "0" && negative != "0" {
+                    check_pair(&decl.p, n, span)?;
+                }
+            }
+            Ok(())
+        };
+        let before_branches = self.diagnostics.len();
+        for decl in &m.branches {
+            if let Err(d) = check_decl(decl) {
+                self.diagnostics.push(d);
+            }
+        }
+        if self.diagnostics.len() != before_branches {
+            return;
+        }
         let analog_branch = |branch: &BranchAccess| {
             let binding = branch.binding(&module.branches);
             let decl = binding.map(|(decl, _)| decl);
@@ -1027,14 +1068,8 @@ impl<'a> ElabContext<'a> {
             let negative = if let Some(n) = n {
                 let span = spans.n.unwrap_or(branch.span);
                 let negative = node(n, span)?;
-                // Untyped formals only acquire their disciplines at binding.
-                // Check implicit pairs as well as named branches here.
-                if positive != "0" && negative != "0" {
-                    let discipline = |name: &str| nets.get(name)?.discipline;
-                    if let (Some((a, from)), Some((b, to))) = (discipline(p), discipline(n)) {
-                        self.disciplines
-                            .check_branch_pair((p, a, from), (n, b, to), span)?;
-                    }
+                if decl.is_none() && positive != "0" && negative != "0" {
+                    check_pair(p, n, span)?;
                 }
                 negative
             } else {
@@ -1076,6 +1111,7 @@ impl<'a> ElabContext<'a> {
                 &module.variables,
                 Some(scope.params),
                 &mut self.remaining_generated,
+                self.osdi.as_deref_mut(),
             ) {
                 self.diagnostics.push(d);
                 continue;

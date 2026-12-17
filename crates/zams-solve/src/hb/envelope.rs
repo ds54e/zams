@@ -366,7 +366,7 @@ impl Circuit {
             Some(ChargeHistory::stationary(
                 system,
                 &initial,
-                verification_size(system.n),
+                verification_size(system.n, self.core.has_behavioral_sources),
             )?)
         } else {
             None

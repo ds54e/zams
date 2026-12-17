@@ -1171,6 +1171,72 @@ mod tests {
     }
 
     #[test]
+    fn matched_even_and_odd_modes_exchange_conductors_at_half_wave() -> Result<()> {
+        use crate::{linear::Backend, GROUND};
+
+        // Both modes see 50 ohms. The even mode (100 nH, 40 pF) takes 2 ns
+        // and the odd mode (50 nH, 20 pF) takes 1 ns. At 500 MHz their sum
+        // cancels on the driven conductor and all power crosses to the other.
+        let line = RlgcLine {
+            length: 1.,
+            r: vec![0.; 4],
+            l: vec![75e-9, 25e-9, 25e-9, 75e-9],
+            g: vec![0.; 4],
+            c: vec![30e-12, 10e-12, 10e-12, 30e-12],
+            rs: None,
+            gd: None,
+        };
+        let model = PassiveModel::from_rlgc_frequency(&line, 50., None)?;
+        let mut builder = CircuitBuilder::new();
+        let ports = ["a", "b", "x", "y"].map(|name| (builder.node(name), GROUND, 50.));
+        builder.passive_nport(&ports, model.into())?;
+        for (p, n, z) in ports {
+            builder.rf_port(p, n, z, 0.)?;
+        }
+        let circuit = builder.build()?;
+        let hz: Vec<_> = (1..=40).map(|k| f64::from(k) * 250e6).collect();
+        let sweep = |workers| circuit.port_sweep_with_workers(&hz, workers, &Backend::Auto);
+        let serial = sweep(1)?;
+        let parallel = sweep(20)?;
+        assert_eq!(serial.len(), hz.len());
+        assert_eq!(parallel.len(), hz.len());
+        let bits = |z: C| [z.re.to_bits(), z.im.to_bits()];
+        for (k, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+            assert_eq!(a.frequency_hz, hz[k]);
+            assert_eq!(b.frequency_hz, hz[k]);
+            let (re, im) = [(0., -1.), (-1., 0.), (0., 1.), (1., 0.)][k % 4];
+            let odd = C::new(re, im);
+            let even = odd * odd;
+            for i in 0..4 {
+                for j in 0..4 {
+                    let expected = if i / 2 == j / 2 {
+                        C::default()
+                    } else if i % 2 == j % 2 {
+                        (even + odd) * 0.5
+                    } else {
+                        (even - odd) * 0.5
+                    };
+                    let value = a.s[i][j];
+                    assert!(
+                        (value - expected).abs() < 1e-12,
+                        "S[{i},{j}] at {} Hz: {value:?}",
+                        hz[k]
+                    );
+                    assert_eq!(bits(value), bits(b.s[i][j]));
+                    assert_eq!(bits(a.c_b[i][j]), bits(b.c_b[i][j]));
+                    for (left, right) in [(&a.y, &b.y), (&a.z, &b.z), (&a.c_y, &b.c_y)] {
+                        assert_eq!(
+                            left.as_ref().map(|m| bits(m[i][j])),
+                            right.as_ref().map(|m| bits(m[i][j]))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn independent_blocks_preserve_weak_attenuation_and_bosma_noise() -> Result<()> {
         let mut line = three_conductors();
         // Put the isolated, strongly attenuated conductor between the weak

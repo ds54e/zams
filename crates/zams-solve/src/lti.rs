@@ -852,8 +852,8 @@ impl Circuit {
                             .iter()
                             .map(|src| Ok(contribute(src.p, src.n, src.density(hz)?)))
                             .sum::<Result<f64>>()?;
-                        power += if scalar {
-                            circuit.native_noise_power(bias, hz, |r| {
+                        power = if scalar {
+                            circuit.native_noise_power(power, bias, hz, |r| {
                                 noise_weight(h, circuit.noise_tape_row(r))
                             })?
                         } else {
@@ -863,7 +863,7 @@ impl Circuit {
                             let psds = native
                                 .iter()
                                 .flat_map(|tape| tape.densities(tape_index).unwrap());
-                            rows.iter()
+                            power + rows.iter()
                                 .zip(psds)
                                 .map(|(&(p, n), &psd)| contribute(p, n, psd))
                                 .fold(0., |sum, power| sum + power)
@@ -2050,21 +2050,13 @@ mod tests {
 
     #[test]
     fn noise_tape_parallel_psd_and_ranking() -> Result<()> {
-        use std::{path::Path, process::Command};
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        use crate::native;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
-        let lib = std::env::temp_dir().join(format!("noise-tape-{}.osdi", std::process::id()));
-        assert!(Command::new("cc")
-            .args(["-O2", "-fPIC", "-shared", "-DVERSION_04"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&lib)
-            .status()
-            .unwrap()
-            .success());
+        let lib = native::build_dir().join("noise-tape.osdi");
+        native::compile(&fixture, &lib, &["-DVERSION_04"]);
         let mut builder = CircuitBuilder::new();
         unsafe { builder.load_osdi_library(&lib)? };
-        std::fs::remove_file(lib).unwrap();
         let out = builder.node("out");
         builder.named_current("itest", GROUND, out, Source::Dc(0.006), ONE)?;
         builder.resistor(out, GROUND, 1000.);

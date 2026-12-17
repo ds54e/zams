@@ -15,6 +15,24 @@ headers during port validation and compilation. Add more directories with
 Relative paths use the caller's working directory. The source directory comes
 before these additional directories, which follow command-line order.
 
+For multiple SV sources, use `-f project.f` in place of `--sv`. If you supply
+both, the `--sv` source follows the list. For example, a project file can contain
+
+```text
+# Paths are relative to the file that lists them.
++incdir+include+vendor/headers
++define+BITS=3
+rtl/pkg.sv
+-f rtl/blocks.f
+"rtl/top level.sv" // controller
+```
+
+Nested lists expand in place. Use double quotes for spaces and start comments
+with `#` or `//` at a word boundary. Icarus and Xezim accept `-I` and `-D`
+as well as the plus forms above. Source directories come first in list order,
+then filelist include paths and command-line include paths. Defines apply to
+all sources. The `cmd` backend accepts source paths only.
+
 Connect maps accept an optional top-level `"schema_version": 1`. Omitting it
 preserves the v0.2.0 format. Any other version or type is an error.
 
@@ -76,7 +94,8 @@ selected probes, transient measurements, and 16-digit hexadecimal
 `--param-seed` selects the parameter draws and defaults to `--seed` when
 supplied. Transient noise uses the independent `--noise-seed` or deck noise
 seed. Run zero preserves the full base noise seed. For base seed `b`, run `i` uses
-`b ^ mix(b) ^ mix(b ^ i)`, where `mix` is the SplitMix64 finalizer. Named
+`b ^ mix(b) ^ mix(b + i * 0x9e3779b97f4a7c15)` with wrapping 64-bit arithmetic,
+where `mix` is the SplitMix64 finalizer. Transient MC uses the same rule. Named
 islands then derive their own streams.
 Standalone cosim uses trial zero's SPICE and Spectre parameter draws.
 
@@ -168,6 +187,16 @@ Harmonic bins fold around Nyquist. Each distinct folded bin contributes once,
 excluding DC and the fundamental. Interior bins include their negative-frequency
 partners and Nyquist contributes once. A ratio with zero power in its numerator
 or denominator is reported as unresolved.
+
+For the SKY130 SAR bus, pack `d10` through `d0` into an unsigned 11-bit
+SV signal `d`, with `d0` as the least significant bit. For a coherent
+256-conversion record at bin 31, use the following map and drive the input
+at 31/256 of the conversion rate. The resulting `adc_sinad_db` is the SNDR
+used by the SAR collector. Harmonics 2 through 5 occupy bins 62, 93, 124 and 101.
+
+```json
+{"adc_spectrum":{"code":"d","strobe":"dv","samples":256,"bin":31}}
+```
 
 ### ADC energy and figures of merit
 
@@ -410,6 +439,9 @@ An unnamed `--netlist` uses the base seed directly.
 Each `d2a` entry connects an SV output to analog nodes. Each `a2d` entry
 connects analog nodes to an SV input. Use `node` for a scalar or `nodes` for a
 packed port, ordered from the least significant bit. Port widths must match.
+The CLI checks simple packed ranges such as `[N-1:0]` before launch when
+`N` has a decimal integer default in the module header. The generated harness
+checks elaborated widths with `$bits`.
 Use simple SV identifiers and existing electrical nodes. A map can have many
 ports in each direction or use a single direction.
 
@@ -521,8 +553,10 @@ Declare a given physical load once in either the deck or the map.
 
 ## Real-number ports
 
-Bind each real-valued SV signal as a packed `[63:0]` port. The DUT packs a
-`real` with `$realtobits` and recovers it with `$bitstoreal`.
+Use `input real` and `output real` on the DUT for scalar real-valued signals.
+The generated harness converts each mapped input with `$bitstoreal` and each
+mapped output with `$realtobits`. You can mix these with packed `[63:0]` ports
+that already carry IEEE-754 bits. The same map works for both forms.
 
 ```json
 {
@@ -536,18 +570,18 @@ Bind each real-valued SV signal as a packed `[63:0]` port. The DUT packs a
 ```
 
 ```systemverilog
-module control(input [63:0] feedback, output [63:0] dac_v, pad_v, pad_r, pump_g, pump_j);
-    wire enable = $bitstoreal(feedback) < 0.6;
-    assign dac_v = $realtobits(enable ? 1.2 : 0.0);
+module control(input real feedback, output real dac_v, pad_v, pad_r, output [63:0] pump_g, pump_j);
+    wire enable = feedback < 0.6;
+    assign dac_v = enable ? 1.2 : 0.0;
     assign pad_v = dac_v;
-    assign pad_r = $realtobits(enable ? 50.0 : 0.0);
+    assign pad_r = enable ? 50.0 : 0.0;
     assign pump_g = $realtobits(0.0);
     assign pump_j = $realtobits(enable ? 1.0e-6 : 0.0);
 endmodule
 ```
 
 A voltage source can use a fixed resistance in ohms (`r_ohm`) or a second
-packed output (`r_port`). A dynamic pair of zero volts and zero ohms releases
+output (`r_port`). A dynamic pair of zero volts and zero ohms releases
 the driver. Otherwise resistance must be positive. A Norton pair specifies
 conductance in siemens and injected current in amperes. The optional `return`
 on a `d2a_real` or `io_real` drive names its second electrical terminal and
@@ -559,7 +593,7 @@ nonnegative, and `(0, 0)` releases the driver. All words and derived stamps
 must be finite. The driven node must be a non-ground signal node.
 
 Use `io_real` when the DUT both drives and reads a pad. Give the drive
-the same fields as a `d2a_real` entry and name a separate packed input
+the same fields as a `d2a_real` entry and name a separate real or packed input
 with `sense_port`. This map reads the pad relative to `vss`.
 
 ```json
@@ -573,9 +607,9 @@ the sense reference defaults to the drive’s `return`. The split pin
 names `v_out`, `r_out`, `g_out`, `j_out` and `v_in` are also accepted for
 `port`, `r_port`, `g_port`, `j_port` and `sense_port`, respectively.
 
-For a scalar SystemVerilog electrical net, select `--sv-backend xezim`
-and map the top-level port once. The CLI compiles its embedded
-`zams_ee_pkg.sv` before the DUT when the map contains UDN pins.
+For a scalar SystemVerilog electrical net, map the top-level port once.
+The CLI compiles the backend's `zams_ee_pkg` package before the DUT when
+the map contains UDN pins.
 
 ```json
 {"io_udn":[{"port":"pad","node":"out","delta_abs":0.001}]}
@@ -608,10 +642,11 @@ After the packed real words, each UDN adds a sense word and a pair of
 drive words in map order. For this example, probe `r(pad)`, `r(pad__g)`
 and `r(pad__j)` for voltage, conductance and current.
 
-Icarus rejects `io_udn` with `COSIM-UDN-BACKEND`. The harness checks a
-known multidriver result at startup. Use SV synchronization on Xezim
-0.11.7, where VPI can leave resolved nets at zero. For UDN, `--sync auto`
-chooses SV except at 1 fs, which requires VPI.
+For `io_udn` on Icarus, the CLI lowers direct `assign` statements using
+`ee_thv` or `ee_isrc` and reads of `.V`, `.G` and `.J` in a temporary copy
+of the top module. Use Xezim for native nettype resolution across module
+boundaries. On Xezim 0.11.7, VPI can leave resolved nets at zero, so
+`--sync auto` selects SV for UDN pins except at 1 fs, which requires VPI.
 
 ### Fixed EEnet arrays and a dual-LDO power mux
 
@@ -712,7 +747,7 @@ boundary values as `r(port)` and physical node voltages as `v(node)`.
 
 ## Bidirectional pads
 
-Use three scalar SV ports for each participant. The two outputs carry its
+For a split pad, use three scalar SV ports per participant. The two outputs carry its
 data and output enable. The input reads the settled voltage of the physical
 pad through the same live-rail Schmitt receiver as an `a2d` input. For
 example, these two open-drain drivers share one SDA pull-up and capacitance
@@ -746,9 +781,16 @@ Each released participant contributes its own finite `rz` to VSS.
 with the default `x_enable` policy of `"uncertain"`. Set `x_enable` to `"drive"`
 to treat unknown OE as active, `"release"` to release, or `"fatal"` to stop at
 the first unknown enable. The wave and event log preserve the raw four-state
-values of all three ports. A raw single-port bidirectional mapping fails with
-`COSIM-INOUT`. Expose separate intent and readback ports at the DUT boundary. The CLI scans the
-selected top module before launch. For sources with includes, macros, or
+values of all three ports.
+
+For a scalar ANSI `inout wire pad`, use `{"port":"pad","node":"sda"}` in
+`acmi`, `io` or `inout`. Drive it with `assign pad = en ? data : 1'bz;`.
+The CLI separates the drive from the receiver in a temporary copy of the
+top module. A Z drive releases the pad. Reads of `pad` see the analog
+receiver. Keep the declaration and continuous assignments literal in the
+top source.
+
+The CLI scans the selected top module before launch. For sources with includes, macros, or
 conditional compilation, the Icarus and Xezim backends preprocess with the selected
 compiler and its harness defines. With `--sv-backend cmd`, pass the source expanded
 by your wrapper's compiler and defines to `--sv`.
@@ -876,6 +918,16 @@ The shim requires
 1 fs simulator precision. In both modes it samples drives in a read-only
 VPI callback after same-time NBAs, reads the ACK there and retains the
 harness's 1 fs exit delay.
+
+The socket starts with `ZAMS_COSIM_VPI_V1` followed by LF. Event peers then
+send `ZAMS_COSIM_RENEW_V1` on its own line. The host accepts fragmented or
+combined writes. Every frame ends in LF and uses a single space between fields.
+An OPEN carries `ZAMS_COSIM <tick>` with an unsigned decimal tick. A DRIVE
+repeats that header and adds the MSB-first logic vector (`0` for no drives),
+two same-width captures for split pads, one 16-digit hexadecimal word per
+packed real output, and the ADC strobe and code if configured. Logic digits
+are `0`, `1`, `x` and `z`. Control frames use `RENEW` or `UNSETTLED` in place
+of the DRIVE fields. A malformed or truncated frame stops the exchange.
 
 In event mode, a change to a digital drive, packed real output or ADC strobe
 preempts the current deadline. Changes between ticks share one exchange at

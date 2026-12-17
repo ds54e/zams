@@ -1,5 +1,7 @@
 #[path = "support/geometry_probe.rs"]
 mod geometry_probe;
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 
@@ -237,7 +239,6 @@ fn omitted_charge_and_converted_model_centers_are_checked() -> Result<()> {
         );
     }
     assert!((run("vth0=2", "delvto=1", ParamScope::Model, "vth0")? + 400.).abs() < 1e-6);
-    std::fs::remove_file(lib).unwrap();
     Ok(())
 }
 

@@ -39,11 +39,10 @@ impl Files {
         inputs: &mut BTreeSet<PathBuf>,
         spectre: bool,
     ) -> Result<Points> {
-        let path = origin
-            .file
-            .parent()
-            .unwrap()
-            .join(file.trim_matches(['"', '\'']));
+        let path = crate::cards::deck_path(
+            origin.file.parent().unwrap(),
+            file.trim_matches(['"', '\'']),
+        );
         let path = path
             .canonicalize()
             .map_err(|e| format!("{origin}: {}: {e}", path.display()))?;
@@ -219,11 +218,8 @@ impl Files {
             remaining
         };
         let loc = line.source.as_ref().ok_or("missing PWL origin")?;
-        let path = loc
-            .file
-            .parent()
-            .unwrap()
-            .join(file.trim_matches(['"', '\'']));
+        let path =
+            crate::cards::deck_path(loc.file.parent().unwrap(), file.trim_matches(['"', '\'']));
         Ok(Some((
             path,
             format!("{name} {} {}", fields[..i].join(" "), suffix.join(" ")),
@@ -243,5 +239,36 @@ impl Files {
         }
         s.push(')');
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_dialects_read_crlf_samples_relative_to_the_source() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let data = dir.0.join("wave data");
+        std::fs::create_dir(&data)?;
+        let path = data.join("ramp.csv");
+        std::fs::write(&path, "# ramp\r\n0,0\r\n1,2\r\n")?;
+        let origin = SourceLine {
+            file: dir.0.join("source.inc").into(),
+            line: 1,
+        };
+        let mut files = Files::default();
+        let mut inputs = BTreeSet::new();
+        let file = r#""wave data\ramp.csv""#;
+        let spectre = files.load(file, &origin, &mut inputs, true)?;
+        let line = SpiceLine {
+            text: format!("V1 p 0 PWL(FILE={file})"),
+            source: Some(origin),
+        };
+        let (_, spice) = files.source(&line, &mut inputs)?.unwrap();
+        assert_eq!(&*spectre, &[(0., 0.), (1., 2.)]);
+        assert_eq!(spice, spectre);
+        assert_eq!(inputs, BTreeSet::from([path.canonicalize()?]));
+        Ok(())
     }
 }

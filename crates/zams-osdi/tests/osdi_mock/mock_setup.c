@@ -33,11 +33,11 @@ static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
     report_errors(inst->label, out);
 }
 
-uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;
-uint32_t OSDI_DESCRIPTOR_SIZE = sizeof(OsdiDescriptor), OSDI_NUM_DESCRIPTORS = 1;
-OsdiDescriptor OSDI_DESCRIPTORS[1];
+MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;
+MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE = sizeof(OsdiDescriptor), OSDI_NUM_DESCRIPTORS = 1;
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[1];
 
-__attribute__((constructor)) static void descriptor_init(void) {
+MOCK_INIT(descriptor_init) {
     OSDI_DESCRIPTORS[0] = make_descriptor();
     OSDI_DESCRIPTORS[0].num_collapsible = 1;
 #ifdef BAD_IS_FLOW

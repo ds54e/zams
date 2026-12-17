@@ -13,6 +13,7 @@ pub(super) enum Drive {
 
 fn pairs(input: &str, limit: usize, kind: &str) -> Result<Vec<(f64, f64)>> {
     const MAX_ROW_BYTES: usize = 64 * 1024;
+    let path = input.strip_prefix('@');
     let mut pairs = Vec::new();
     let mut append = |row: &str| -> Result<()> {
         if row.len() > MAX_ROW_BYTES {
@@ -21,13 +22,18 @@ fn pairs(input: &str, limit: usize, kind: &str) -> Result<Vec<(f64, f64)>> {
         if pairs.len() >= limit {
             return Err(format!("{kind} input exceeds envelope size limit").into());
         }
+        let row = if path.is_some() && pairs.is_empty() {
+            row.strip_prefix('\u{feff}').unwrap_or(row)
+        } else {
+            row
+        };
         let (a, b) = row
             .split_once(',')
             .ok_or_else(|| format!("expected two {kind} columns"))?;
         pairs.push((scalar(a.trim())?, scalar(b.trim())?));
         Ok(())
     };
-    if let Some(path) = input.strip_prefix('@') {
+    if let Some(path) = path {
         // Limit the read itself, including for a file with no newline.
         let mut reader = BufReader::new(File::open(path)?);
         let mut row = String::new();
@@ -149,5 +155,27 @@ impl Drive {
                 .map(|i| Z::new(wave.value(i as f64 * dt), 0.))
                 .collect()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iq_file_with_spaces_bom_and_crlf() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("IQ samples.csv");
+        std::fs::write(&path, "\u{feff}1,-2\r\n3,4\r\n")?;
+        let input = format!("@{}", path.display());
+        assert_eq!(pairs(&input, 2, "IQ")?, [(1., -2.), (3., 4.)]);
+        assert!(pairs(&input, 1, "IQ").is_err());
+        // Count the BOM against the same byte limit as the line ending.
+        std::fs::write(&path, format!("\u{feff}1,2{}", " ".repeat(65536 - 5)))?;
+        assert!(pairs(&input, 1, "IQ")
+            .unwrap_err()
+            .to_string()
+            .contains("64 KiB"));
+        Ok(())
     }
 }

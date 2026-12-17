@@ -97,7 +97,7 @@ impl Map {
         }
     }
 
-    pub(in crate::cosim) fn bind_drivers(
+    pub(crate) fn bind_drivers(
         &self,
         name: &str,
         builder: &mut CircuitBuilder,

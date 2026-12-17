@@ -51,25 +51,52 @@ requires a power of two samples (2 to 2^24) per nonempty run. Unavailable metric
 blank in CSV and null in JSON. Query JSON contains columns and rows, with null for
 nonfinite samples.";
 
+// XWF2 does not distinguish a SPICE subcircuit prefix from a cosim island.
+// Keep all possible spellings through projection so an exact island wins
+// and an ambiguous case-insensitive lookup never selects the first column.
+fn hierarchy_match(probe: &str, label: &str) -> bool {
+    (probe.starts_with("v(") || probe.starts_with("i("))
+        && probe.contains('.')
+        && probe.eq_ignore_ascii_case(label)
+}
+
 pub(super) fn column(r: &Recording, name: &str) -> Result<usize> {
+    find_column(r, name)?.ok_or_else(|| format!("unknown waveform column {name:?}").into())
+}
+
+fn find_column(r: &Recording, name: &str) -> Result<Option<usize>> {
     if name == "time_s" {
-        return Ok(r.time_column()?);
+        return Ok(Some(r.time_column()?));
     }
     // Preserve exact names for arbitrary recording columns and sweep axes.
     let labels = r.labels();
     if let Some(index) = labels.iter().position(|s| s == name) {
-        return Ok(index);
+        return Ok(Some(index));
     }
-    let probe = post::canonical_label(name.trim().to_owned());
-    if probe.starts_with("v(") || probe.starts_with("i(") {
-        if let Some(index) = labels
-            .iter()
-            .position(|s| post::canonical_label(s.clone()) == probe)
-        {
-            return Ok(index);
+    let Some(probe) = post::probe_label(name.trim()) else {
+        return Ok(None);
+    };
+    let mut fallback = None;
+    let mut ambiguous = false;
+    for (index, label) in labels.iter().enumerate() {
+        let Some(label) = post::probe_label(label) else {
+            continue;
+        };
+        if label == probe {
+            return Ok(Some(index));
+        }
+        if hierarchy_match(&probe, &label) {
+            ambiguous |= fallback.is_some();
+            fallback = Some((index, label));
         }
     }
-    Err(format!("unknown waveform column {name:?}").into())
+    if ambiguous {
+        return Err(format!("ambiguous waveform column {name:?}").into());
+    }
+    // Single-deck SPICE writes lowercase paths. Preserve mixed-case islands.
+    Ok(fallback
+        .filter(|(_, label)| !label.bytes().any(|b| b.is_ascii_uppercase()))
+        .map(|(index, _)| index))
 }
 
 fn columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
@@ -417,6 +444,7 @@ fn export(
             }
         } else {
             write(&mut file)?;
+            drop(file);
         }
         fs::rename(temp, dest)?;
     } else {
@@ -928,6 +956,42 @@ mod tests {
         assert!(diff_output(&a, &b, &flags)?
             .0
             .ends_with("v(out),4,4,inf,inf,3,2,1,,\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn headerless_events_accept_only_an_initial_bom_and_keep_failed_exports_intact() -> Result<()> {
+        let dir = Scratch::new()?;
+        let input = dir.0.join("input wave.xwf2");
+        let log = dir.0.join("pin events");
+        let dest = dir.0.join("output wave.vcd");
+        let mut w =
+            zams_cli::xwf2::Writer::new(File::create(&input)?, &["time_s".into(), "d(q)".into()])?;
+        w.row(&[0., 0.])?;
+        w.row(&[1e-12, 1.])?;
+        w.finish()?;
+        let export = || {
+            run(vec![
+                "export".into(),
+                input.display().to_string(),
+                "--events".into(),
+                log.display().to_string(),
+                "--format".into(),
+                "vcd".into(),
+                "--out".into(),
+                dest.display().to_string(),
+            ])
+        };
+        let first = "0.0000000000000000\ta2d\tq\t0\r\n";
+        let last = "1.0000000000000000\ta2d\tq\t1\r\n";
+        fs::write(&log, format!("\u{feff}{first}{last}"))?;
+        export()?;
+        let expected = fs::read_to_string(&dest)?;
+        assert!(expected.contains("#1000\n1s1\n"));
+        fs::write(&log, format!("{first}\u{feff}{last}"))?;
+        assert!(export().unwrap_err().to_string().contains("line 2"));
+        assert_eq!(fs::read_to_string(dest)?, expected);
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 3);
         Ok(())
     }
 

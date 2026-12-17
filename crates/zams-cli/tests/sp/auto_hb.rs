@@ -1,4 +1,4 @@
-use super::{success, Bench};
+use super::{cell, success, Bench};
 use std::{f64::consts::TAU, path::PathBuf, process::Command};
 
 #[test]
@@ -111,7 +111,7 @@ fn psp103_ngspice47_shooting_and_floquet() {
     }
     let bench = Bench::new();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/sp/auto_hb.py");
-    let output = Command::new("python3")
+    let output = Command::new(crate::PYTHON)
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
@@ -141,6 +141,38 @@ B1 x 0 I=-0.1*v(x)+0.03333333333333333*v(x)*v(x)*v(x)
         );
         assert_eq!(success(out).lines().skip(1).count(), k + 1);
     }
+}
+
+#[test]
+fn varactor_cross_check_keeps_harmonics_below_shooting_resolution() {
+    // #480: H12 was resolved by HB but failed a 0.5 dB comparison against
+    // a shooting estimate that differed by only a few picovolts.
+    let deck = "Varactor LC oscillator
+L1 tank 0 10n
+C1 tank 0 10p
+R1 tank 0 1k
+B1 tank 0 I={-0.0032*v(tank) + 0.002*v(tank)*v(tank)*v(tank)}
+Cc tank var 100p
+Vtune tune 0 3
+Rbias tune var 10k
+Dvar 0 var dvar
+.model dvar D(IS=1e-16 CJO=4p VJ=0.8 M=0.5)
+.hb auto 463meg 7 v(tank)";
+    let out = Bench::new().analysis(
+        "hb",
+        "vco.sp",
+        deck,
+        &["--autonomous", "--cross-check", "--harmonics", "15"],
+    );
+    let diagnostics = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        diagnostics.contains("max_harmonic_error_db="),
+        "{diagnostics}"
+    );
+    let spectrum = success(out);
+    assert_eq!(cell(&spectrum, 15, "harmonic"), 15.);
+    assert!((cell(&spectrum, 1, "amplitude") - 1.18).abs() < 0.01);
+    assert!((1e-12..1e-9).contains(&cell(&spectrum, 12, "amplitude")));
 }
 
 #[test]

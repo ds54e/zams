@@ -2,10 +2,13 @@
 use super::*;
 use std::{fs, path::Path, process::Command};
 
-struct Bench(PathBuf);
+struct Bench {
+    scratch: PathBuf,
+    bundle: PathBuf,
+}
 impl Drop for Bench {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.scratch);
     }
 }
 
@@ -35,12 +38,27 @@ quit
 .endc
 .end"
         );
-        fs::write(self.0.join("ref.sp"), deck).unwrap();
+        // Resolve the same bundle-relative paths as parse_spice_str while
+        // keeping the simulator and all of its output in the scratch directory.
+        let mut resolved = String::new();
+        for line in deck.lines() {
+            if let Some(file) = line.strip_prefix(".include ") {
+                writeln!(
+                    resolved,
+                    ".include \"{}\"",
+                    self.bundle.join(file).display()
+                )
+                .unwrap();
+            } else {
+                writeln!(resolved, "{line}").unwrap();
+            }
+        }
+        fs::write(self.scratch.join("ref.sp"), resolved).unwrap();
         // Never reuse an earlier corner's results after a failed analysis.
-        let data = self.0.join("noise.dat");
+        let data = self.scratch.join("noise.dat");
         fs::write(&data, "").unwrap();
-        let output = Command::new(self.0.join("bundle/local/bin/ngspice"))
-            .current_dir(&self.0)
+        let output = Command::new(self.bundle.join("local/bin/ngspice"))
+            .current_dir(&self.scratch)
             .args(["-n", "-b", "ref.sp"])
             .output()
             .unwrap();
@@ -60,7 +78,7 @@ quit
 
     fn verify(&self, body: &str, devices: [&str; 2], lib: &Path, tolerance: f64) -> Result<()> {
         let oracle = self.reference(body, devices);
-        let mut deck = parse_spice_str(&format!("{body}\n.{ANALYSIS}"), Some(&self.0))?;
+        let mut deck = parse_spice_str(&format!("{body}\n.{ANALYSIS}"), Some(&self.bundle))?;
         deck.libraries.push(lib.into());
         let spec = deck.noise.as_ref().unwrap();
         let grid = spec.sweep.frequencies()?;
@@ -142,10 +160,12 @@ Ma left in tail 0 dut w=2u l=0.5u
 Mb right ref tail 0 dut w=2u l=0.5u";
 
 fn scratch_bench(root: &Path, tag: &str) -> std::io::Result<Bench> {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-{}", std::process::id()));
-    fs::create_dir(&path)?;
-    let bench = Bench(path);
-    std::os::unix::fs::symlink(root, bench.0.join("bundle"))?;
+    let scratch = std::env::temp_dir().join(format!("zams-{tag}-{}", std::process::id()));
+    fs::create_dir(&scratch)?;
+    let bench = Bench {
+        scratch,
+        bundle: root.to_owned(),
+    };
     let version = Command::new(root.join("local/bin/ngspice"))
         .arg("--version")
         .output()?;
@@ -184,12 +204,12 @@ fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
         ("pfet_01v8", -1.8, -1.12, -1.1, -60),
     ] {
         let model = format!("sky130_fd_pr__{cell}");
-        let base = format!("bundle/pdk_models/sky130-models/cells/{cell}/{model}");
+        let base = format!("pdk_models/sky130-models/cells/{cell}/{model}");
         for corner in ["tt", "ff", "ss", "sf", "fs"] {
             let body = format!(
                 "SKY130 {cell} {corner} ECL
 .options temp=27 tnom=27 reltol=1e-8
-.include bundle/pdk_models/sky130-models/models/parameters/lod.spice
+.include pdk_models/sky130-models/models/parameters/lod.spice
 .include {base}__mismatch.corner.spice
 .include {base}__{corner}.corner.spice
 Vdd dd 0 {rail}
@@ -335,7 +355,7 @@ fn qualify_berkeley() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-const SKY: &str = "bundle/pdk_models/sky130-models";
+const SKY: &str = "pdk_models/sky130-models";
 fn sky(cell: &str, corner: &str) -> String {
     let base = format!("{SKY}/cells/{cell}/sky130_fd_pr__{cell}");
     format!(
@@ -355,7 +375,7 @@ impl Bench {
             let name = format!("sky130_fd_pr__{cell}");
             for corner in ["tt", "ff", "ss"] {
                 let source = format!("{SKY}/cells/{cell}/{name}__{corner}.pm3.spice");
-                let cards = fs::read_to_string(self.0.join(source)).unwrap();
+                let cards = fs::read_to_string(self.bundle.join(source)).unwrap();
                 let mut body = format!(
                     "{}\n.options temp=27 tnom=27 reltol=1e-5\nVdd dd 0 {}\nVin in 0 0\n",
                     sky(cell, corner),
@@ -382,7 +402,7 @@ impl Bench {
                     &probes,
                 );
                 assert_eq!(rows.len(), 2);
-                let mut deck = parse_spice_str(&body, Some(&self.0))?;
+                let mut deck = parse_spice_str(&body, Some(&self.bundle))?;
                 deck.libraries.push(lib.into());
                 let mut c = unsafe { deck.build_circuit()? };
                 for (row, gate) in rows.into_iter().zip([0.9, 1.4]) {
@@ -433,7 +453,7 @@ Xamp drain in 0 0 sky130_fd_pr__nfet_01v8 l=0.15u w=80u",
             &format!("{analysis}\nsetplot noise1"),
             "inoise_spectrum",
         );
-        let mut deck = parse_spice_str(&format!("{body}\n.{analysis}"), Some(&self.0))?;
+        let mut deck = parse_spice_str(&format!("{body}\n.{analysis}"), Some(&self.bundle))?;
         deck.libraries.push(lib.into());
         let grid = deck.noise.as_ref().unwrap().sweep.frequencies()?;
         let c = unsafe { deck.build_circuit()? };
@@ -475,8 +495,8 @@ fn tnoimod2_berkeley_descriptor_names_match_ngspice47(
     let bench = scratch_bench(&root, "mode-two")?;
     // The CLI compatibility entry point builds the same pinned Berkeley
     // sources with only the descriptor's public name changed.
-    let compat = bench.0.join("bsim4_ecl.osdi");
-    let build = Command::new("python3")
+    let compat = bench.scratch.join("bsim4_ecl.osdi");
+    let build = berkeley::python()
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-cli/pdk/prepare_bsim4.py"))
         .arg(root)
         .arg(&compat)
@@ -539,7 +559,7 @@ fn coherent_berkeley(bench: &Bench, lib: &Path, lna: &str) -> Result<f64> {
     assert_eq!(reference.len(), 21);
     let grid: Vec<_> = reference.iter().map(|r| r[0]).collect();
     let builder = |text: &str| {
-        let mut d = parse_spice_str(text, Some(&bench.0))?;
+        let mut d = parse_spice_str(text, Some(&bench.bundle))?;
         d.libraries.push(lib.into());
         unsafe { d.circuit_builder() }
     };
@@ -669,7 +689,7 @@ Vin in 0 0",
     );
     let reference = bench.oracle(&body, "dc Vin 0 1.8 0.225", "v(out)");
     assert_eq!(reference.len(), 9);
-    let mut deck = parse_spice_str(&body, Some(&bench.0))?;
+    let mut deck = parse_spice_str(&body, Some(&bench.bundle))?;
     deck.libraries.push(lib);
     let run = |workers| -> Result<_> {
         let mut c = unsafe { deck.build_circuit()? };
@@ -729,7 +749,7 @@ Vin in 0 0",
         "v(out) v(top) v(lower) v(middle)",
     );
     assert_eq!(reference.len(), 9);
-    let mut deck = parse_spice_str(&body, Some(&bench.0))?;
+    let mut deck = parse_spice_str(&body, Some(&bench.bundle))?;
     deck.libraries.push(lib);
     let sweep = zams_solve::DcSweep {
         source: "vin".into(),
@@ -829,7 +849,7 @@ R10 dd d10 400"
         let probes = nodes.map(|n| format!("v({n})")).join(" ");
         let reference = bench.oracle(&body, "op", &probes);
         assert_eq!(reference[0].len(), nodes.len() + 1);
-        let mut deck = parse_spice_str(body.split("\nEamp").next().unwrap(), Some(&bench.0))?;
+        let mut deck = parse_spice_str(body.split("\nEamp").next().unwrap(), Some(&bench.bundle))?;
         deck.libraries.push(lib.into());
         let run = |workers| -> Result<_> {
             let mut builder = unsafe { deck.circuit_builder()? };
@@ -902,7 +922,7 @@ C{i} out{i} 0 20f",
         probes,
     );
     assert_eq!((dc.len(), wave.len()), (11, 101));
-    let mut deck = parse_spice_str(&format!("{body}\n.tran 10p 1n 0 1p"), Some(&bench.0))?;
+    let mut deck = parse_spice_str(&format!("{body}\n.tran 10p 1n 0 1p"), Some(&bench.bundle))?;
     deck.libraries.push(lib.into());
     let run = |workers, tral: bool| -> Result<_> {
         let c = unsafe { deck.build_circuit()? };
@@ -985,6 +1005,9 @@ fn open_pdk_tran_matches_ngspice_and_thread_bits(
     // PSP103 descriptor as the solver for the flattened SG13G2 TT cards.
     let sky = sky_cmos();
     let psp = root.join("osdi/psp103.osdi");
+    // ngspice 47 treats quotes in pre_osdi as filename bytes. Use a
+    // scratch-relative name even when the bundle path contains spaces.
+    fs::copy(&psp, bench.scratch.join("psp103.osdi"))?;
     for (models, lib, rail, prefix, n, p, preload) in [
         (
             sky.as_str(),
@@ -996,13 +1019,13 @@ fn open_pdk_tran_matches_ngspice_and_thread_bits(
             "",
         ),
         (
-            "SG13G2 TT\n.include bundle/oracle/models/ihp_sg13g2_lv_flat_tt.mod",
+            "SG13G2 TT\n.include oracle/models/ihp_sg13g2_lv_flat_tt.mod",
             &psp,
             1.2,
             "N",
             "sg13g2_lv_nmos_psp l=130n w=1u",
             "sg13g2_lv_pmos_psp l=130n w=2u",
-            "pre_osdi ./bundle/osdi/psp103.osdi\n",
+            "pre_osdi ./psp103.osdi\n",
         ),
     ] {
         let inverter = |out| {
@@ -1061,7 +1084,7 @@ Vdd dd 0 {rail}
                 assert!((row[0] - i as f64 * 5e-12).abs() < 1e-21);
             }
             assert!(wave.iter().any(|r| (r[1] - wave[0][1]).abs() > 0.2));
-            let mut deck = parse_spice_str(&format!("{body}\n.{tran}"), Some(&bench.0))?;
+            let mut deck = parse_spice_str(&format!("{body}\n.{tran}"), Some(&bench.bundle))?;
             deck.libraries.push(lib.clone());
             let run = |workers, wide_steps: bool| -> Result<_> {
                 let mut config = deck.transient_config()?;

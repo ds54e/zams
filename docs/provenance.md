@@ -4,8 +4,9 @@ Record the source revision, `zams --version`, `rustc --version`, host,
 command line and thread count with each run. The [workspace lockfile](../Cargo.lock)
 and [standalone bridge lockfile](../tests_icarus_vpi/solver_bridge/Cargo.lock)
 pin Rust dependencies. [Public CI](../.github/workflows/public-ci.yml) uses
-Rust 1.100.0 on Ubuntu 24.04. Record the versions of Icarus and
-Verilator installed by Ubuntu when comparing timings or waveforms.
+Rust 1.100.0 on Ubuntu 24.04 and Windows x64 (`windows-latest` with MSVC and
+MSYS2 Icarus Verilog). Record the versions of Icarus and
+Verilator installed by the runner when comparing timings or waveforms.
 
 ## Base toolchain
 
@@ -53,7 +54,7 @@ Choose the inputs for the check you want to run.
   See the [corpus](../crates/zams-cli/tests/silicon_corpus/README.md) for
   the selected cells, grids and tolerances.
 
-## v0.5.1 open-PDK qualification
+## v0.5.2 open-PDK qualification
 
 Use an absolute `ZAMS_OSDI_DIR` pointing to a trusted certification bundle.
 Keep the pinned `osdi.h` and `tarballs/ngspice-47.tar.gz` for the independent

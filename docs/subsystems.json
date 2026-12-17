@@ -17,7 +17,7 @@
         "code_atol_lsb": 0,
         "kind": "b01",
         "max_code_error_lsb": 0.0,
-        "max_edge_error_s": 1.765821442204697e-11,
+        "max_edge_error_s": 1.9878276794171298e-11,
         "ngspice": {
           "conversions": 4,
           "max_code": 1487,
@@ -41,7 +41,7 @@
       "matched_tolerances": true,
       "measurement": "b01",
       "ngspice_sha256": "cb344d2af74fdab73dcfb1a186a67c7e8b24ae10ec5c6d209bf6c2d483ef6b2c",
-      "output_sha256": "50dc627dc2736edf5af72003c42d0a7557e7e5ea893a8022ae7b10b12bc04ca1",
+      "output_sha256": "fa878cc0712c0a8a54623e0875ddfc31aa01333758ba9f01d3281f82db93a091",
       "tral": "off",
       "zero_ulp_hash_match": true
     },
@@ -59,7 +59,7 @@
       "electrical_parity": {
         "atol": 0.001,
         "kind": "dac_carry",
-        "max_metric_error_v": 0.000605450968807042,
+        "max_metric_error_v": 0.0006054509688070558,
         "ngspice": {
           "after_v": 0.06201287716859821,
           "before_v": 0.0615284964881534,
@@ -74,14 +74,14 @@
         "passed": true,
         "rtol": 0.001,
         "zams": {
-          "after_v": 0.06201287550875934,
-          "before_v": 0.06152849648816431,
+          "after_v": 0.062012875508760196,
+          "before_v": 0.061528496488164525,
           "from_code": 127,
-          "overshoot_v": 0.025091840666762004,
-          "step_v": 0.0004843790205950327,
+          "overshoot_v": 0.025091840666762816,
+          "step_v": 0.00048437902059567106,
           "to_code": 128,
           "tstop_s": 4e-08,
-          "undershoot_v": 0.06511738649121217
+          "undershoot_v": 0.06511738649121215
         },
         "zams_samples": 1000
       },
@@ -89,7 +89,7 @@
       "matched_tolerances": true,
       "measurement": "dac_carry",
       "ngspice_sha256": "3a8a711892a73175479a26477ccb0b68258b48b35bb1da6a4d46665551f6b053",
-      "output_sha256": "579cca4074fa405518429c1ef5e8bfa0f4ff9fc9a547b7799f2e44a466494bb1",
+      "output_sha256": "3a648f23292b5314776d2ec39529d23488cacacd18f6f66f68b2762db8023392",
       "zero_ulp_hash_match": true
     },
     {
@@ -106,12 +106,12 @@
       "electrical_parity": {
         "atol": 0.001,
         "kind": "dac_dc",
-        "max_code_error_v": 1.1245336606346967e-10,
+        "max_code_error_v": 1.1245347708577214e-10,
         "max_dnl_error_code": 165,
-        "max_dnl_error_lsb": 3.6146991533314576e-07,
+        "max_dnl_error_lsb": 3.6147008586340235e-07,
         "max_inl_error_code": 164,
-        "max_inl_error_lsb": 2.3217273792397464e-07,
-        "max_metric_error_v": 4.14419748517858e-11,
+        "max_inl_error_lsb": 2.3217285161081236e-07,
+        "max_metric_error_v": 4.144180831833211e-11,
         "ngspice": {
           "code_count": 256,
           "full_scale_v": 0.12351572666584813,
@@ -127,13 +127,13 @@
         "rtol": 0.001,
         "zams": {
           "code_count": 256,
-          "full_scale_v": 0.12351572666585241,
-          "lsb_v": 0.0004843640084646436,
-          "major_carry_v": 0.00048437893364403767,
-          "max_abs_dnl_lsb": 0.00044496705486340993,
-          "max_abs_inl_lsb": 0.023638358517132474,
+          "full_scale_v": 0.12351572666585232,
+          "lsb_v": 0.00048436400846464325,
+          "major_carry_v": 0.0004843789336442042,
+          "max_abs_dnl_lsb": 0.00044496705534990966,
+          "max_abs_inl_lsb": 0.023638358517359848,
           "monotonic": true,
-          "zero_v": 2.904507368300841e-06
+          "zero_v": 2.904507368300837e-06
         },
         "zams_samples": 256
       },
@@ -141,7 +141,7 @@
       "matched_tolerances": true,
       "measurement": "dac_dc",
       "ngspice_sha256": "150d08dfb4ff984b2707a3961799b1cb4c1db81076e316673c515ea07862dd21",
-      "output_sha256": "cf17814b534b6539a36f54650a86c03bf738cbe3c018ce088b1896798c3ab984",
+      "output_sha256": "a2f3c96b820bbcd74405bc5118dbe3267c539f60af4223ed820d742856e95b1c",
       "zero_ulp_hash_match": true
     },
     {
@@ -162,9 +162,9 @@
         "atol": 0.002,
         "eye_width_error_s": 7.669572595410055e-15,
         "kind": "sstl2_eye",
-        "max_center_error_v": 4.772314565748559e-08,
+        "max_center_error_v": 4.7723145435440983e-08,
         "max_crossing_error_s": 5.210403301013074e-14,
-        "max_metric_error_v": 1.3267101639513612e-08,
+        "max_metric_error_v": 1.3267101417469007e-08,
         "ngspice": {
           "eye_height_v": 1.1562441239325696,
           "eye_width_s": 4.972109092970677e-09,
@@ -178,10 +178,10 @@
         "rtol": 0.001,
         "time_atol_s": 1e-10,
         "zams": {
-          "eye_height_v": 1.1562441371996712,
+          "eye_height_v": 1.156244137199671,
           "eye_width_s": 4.972116762543272e-09,
-          "high_min_v": 1.8138006170946674,
-          "low_max_v": 0.6575564798949961,
+          "high_min_v": 1.8138006170946672,
+          "low_max_v": 0.6575564798949962,
           "tstop_s": 3.4e-07,
           "ui_count": 64
         },
@@ -191,7 +191,7 @@
       "matched_tolerances": true,
       "measurement": "sstl2_eye",
       "ngspice_sha256": "9e941bf11163875410a094707546677e7374ae630366dda1f89ccad6df6ff855",
-      "output_sha256": "ee89186d2399fa4edeb099d167d078ddc42253dcedb516d8a89c249fa38b31cd",
+      "output_sha256": "e48d97fd43b751414a9569cc46bd7a55a3560728e31b204cd3f83fe06808f867",
       "zero_ulp_hash_match": true
     }
   ],

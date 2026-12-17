@@ -322,7 +322,7 @@ mod tests {
 
     fn v5_resistor(flags: &[&str]) -> (Arc<OsdiLibrary>, OsdiArena) {
         let dir = mock::build_dir();
-        mock::gcc(&dir, "mock_compat.c", "noise", flags, true);
+        mock::compile(&dir, "mock_compat.c", "noise", flags, true);
         // SAFETY: the audited resistor fixture uses only scalar state and
         // descriptor-declared pointers, with the 0.5 callback layout.
         let lib = unsafe { OsdiLibrary::load(dir.join("noise.osdi")) }.unwrap();

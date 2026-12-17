@@ -10,8 +10,8 @@
 #define STATES 0
 #include "../../../zams-osdi/tests/osdi_mock/device.h"
 
-uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
-uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
+MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
+MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
 static char *node_names[] = {"p", "n", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9"};
 static OsdiParamOpvar params[] = {PARAM("amps", PARA_KIND_OPVAR, PARA_TY_REAL)};
 static void *access_param(void *inst, void *model, uint32_t id, uint32_t flags) {

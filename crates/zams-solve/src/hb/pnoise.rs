@@ -40,6 +40,39 @@ pub struct HbPhaseNoisePoint {
     pub l_dbc_per_hz: f64,
 }
 
+impl HbPhaseNoisePoint {
+    // Preserve the ordinary multiplication order. At extreme offsets the
+    // squared amplitude gain can overflow or underflow before multiplication
+    // by a compensating density. Apply the gain one factor at a time there.
+    fn scale_power(power: f64, gain: f64) -> f64 {
+        let scale = gain.powi(2);
+        if scale.is_normal() {
+            power * scale
+        } else if power == 0. {
+            power
+        } else {
+            (power * gain) * gain
+        }
+    }
+
+    fn from_psd(phase_psd: f64, flicker_phase_psd: f64) -> Result<Self> {
+        if !phase_psd.is_finite() || !(0. ..=phase_psd).contains(&flicker_phase_psd) {
+            return Err(error("invalid phase noise spectrum"));
+        }
+        let ssb = phase_psd * 0.5;
+        let l_dbc_per_hz = if ssb.is_normal() || phase_psd == 0. {
+            10. * ssb.log10()
+        } else {
+            10. * (phase_psd.log10() - std::f64::consts::LOG10_2)
+        };
+        Ok(Self {
+            phase_psd,
+            flicker_phase_psd,
+            l_dbc_per_hz,
+        })
+    }
+}
+
 impl From<Node> for (Node, Node) {
     fn from(node: Node) -> Self {
         (node, GROUND)
@@ -238,16 +271,11 @@ impl Circuit {
             self.project_noise(orbit, offset_hz, &[Adjoint::Sidebands(lambda)], |t, x| {
                 self.periodic_device_noise(t, x)
             })?;
-        let scale = (orbit.frequency_hz / offset_hz).powi(2);
-        let phase_psd = full.total()[0][0].re * scale;
-        if !phase_psd.is_finite() {
-            return Err(error("non-finite HB phase noise"));
-        }
-        Ok(HbPhaseNoisePoint {
-            phase_psd,
-            flicker_phase_psd: full.colored.diagonal[0] * scale,
-            l_dbc_per_hz: 10. * (phase_psd * 0.5).log10(),
-        })
+        let gain = orbit.frequency_hz / offset_hz;
+        HbPhaseNoisePoint::from_psd(
+            HbPhaseNoisePoint::scale_power(full.total()[0][0].re, gain),
+            HbPhaseNoisePoint::scale_power(full.colored.diagonal[0], gain),
+        )
     }
 
     fn project_noise(

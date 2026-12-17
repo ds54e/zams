@@ -313,6 +313,79 @@ mod tests {
     }
 
     #[test]
+    fn control_continuations_report_the_offending_physical_line() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("continuation.sp");
+        for (body, line, expected) in [
+            ("+ rise=1", 3, "unexpected .control continuation"),
+            (
+                "tran 1n \\",
+                4,
+                "dangling .control continuation before .endc",
+            ),
+            ("run\n.control", 4, "nested .control"),
+            (
+                "run\noption numdgt=6\n+ reltol=1e-4",
+                4,
+                "place options before run",
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!("continuations\n.CoNtRoL\n{body}\n.EnDc\n.end"),
+            )?;
+            let err = Cards::load(&path)
+                .and_then(|cards| elaborate(&cards, 0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("continuation.sp:{line}: ")) && err.contains(expected),
+                "{body}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn measurement_errors_keep_the_first_line_across_continuations() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("measure.sp");
+        for (args, expected) in [
+            ("avg v(n) from=3n\n+ to=2n", "invalid measurement interval"),
+            (
+                "when v(n)=0.5 rise=LAST\n+ fall=1",
+                "only one RISE, FALL or CROSS",
+            ),
+            (
+                "when v(n)=0.5\n+ cross=0",
+                "positive crossing count or LAST",
+            ),
+            (
+                "when v(n)=0.5 td=1n\n+ TD=2n",
+                "duplicate crossing option td",
+            ),
+        ] {
+            for (prefix, suffix) in [
+                (".tran 1n 4n\n.meas", ""),
+                (".control\ntran 1n 4n\nmeasure", "\n.endc"),
+            ] {
+                let line = 2 + prefix.lines().count();
+                std::fs::write(
+                    &path,
+                    format!("measurements\nV1 n 0 1\n{prefix} tran sample {args}{suffix}\n.end"),
+                )?;
+                let cards = Cards::load(&path)?;
+                let err = elaborate(&cards, 0).unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("measure.sp:{line}: ")) && err.contains(expected),
+                    "{prefix} {args}: {err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_selected_cards_and_bound_values_are_diagnosed() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let path = dir.0.join("selected.sp");

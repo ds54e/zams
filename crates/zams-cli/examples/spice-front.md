@@ -90,6 +90,23 @@ With `--phase-counters`, JSON reports from `sim`, `dc`, `mc` and transient bench
 | `build_ns` | Final circuit construction and any DC feedback validation. |
 | `solve_ns` | Initialization or restart plus transient advancement, including sample callbacks. |
 
+The `profile solver` line on stderr shows the effective settings for each run.
+`sim` and `pvt sim` accept the same transient switches. A switch without a
+value means `on`. Repeat the settings when restarting a checkpoint.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--condense` | off | Reduce eligible passive RC rows. Private OSDI rows also qualify with `--tral off`. |
+| `--step-ladder` | off | Round adaptive step proposals to eight levels per octave. |
+| `--chord-depth N` | 1 | Allow 1 through 4 Newton chord updates per tangent. |
+| `--tral` | on where supported | Reuse eligible device evaluations. Delay history disables reuse. |
+| `--tral-certify` | off | Require TRAL and check residuals and charge defects. |
+
+`condensed_rows` counts rows in the latest successful reduction.
+`condense_fallbacks` counts retries with the full matrix. `certify_evals` counts
+native residual evaluations for latent devices and `defect_wakes` counts
+failed checks that woke at least one device.
+
 Transient noise defaults to white noise. A diode with nonzero model `KF` requires `.trannoise flicker=yes` with a noise bandwidth or the corresponding CLI options. With `flicker=no`, such a diode stops the run before simulation.
 
 With `.option switch=branch`, the on-state equation uses a minimum resistance of 1e-12 Ω so the branch current remains determined during capacitor charge jumps.
@@ -518,11 +535,12 @@ A zero denominator fails the sweep. For a nonzero ratio, `iq_gain_db` and
 
 Run `zams tranmatch --netlist chain.sp --probe 'v(out)' --threshold .6 --direction rising`
 for the first rising crossing. Append `--trigger 'v(mid)' --trigger-direction falling`
-for the signed propagation delay. Both crossings use a fixed TR-BDF2 mesh
+for the signed propagation delay. Both crossings share one TR-BDF2 recording
 from zero through the `.tran` stop time, with the maximum step from the deck.
-If only one probe voltage jumps at inductive startup, the CLI records that
-crossing from the outgoing state and the other from the DC operating point
-to preserve its bias sensitivity. Otherwise the crossings share one recording.
+At inductive startup the solver projects the circuit to its outgoing state
+and retains the DC bias for sensitivities. If the projection changes the state
+beyond the absolute tolerance, error control refines the nominal mesh to resolve
+fast responses. The sensitivity calculation holds the recorded mesh fixed.
 Each occurrence count starts at one. The DC mismatch table
 layout applies with time in seconds and variance in squared seconds.
 
@@ -876,8 +894,13 @@ For `op`, `dc`, `ac`, `noise`, `stb` and `tf`, `--threads N` sets a budget of
 1 through 20 deck or frequency workers (default 20). Each worker elaborates
 and solves one deck point at a time. A single-point AC, noise or STB run can
 use the budget for frequencies. Sweep rows and measurement reports follow deck order at every
-worker count. If direct nonlinear DC convergence fails, the solver starts its
-own 20 recovery lanes independently of this CLI budget.
+worker count.
+
+`zams dc --parallel-dc on` (the default) uses workers for independent deck
+points first. With a single deck point, the solver can use the budget within
+each bias solve. The source values always run in order so a reversing sweep
+retains switch hysteresis. Use `--parallel-dc off` for a serial reference.
+Specifying either mode prints the deck and solver worker budgets on stderr.
 
 ### Piecewise-linear voltage and current sources
 
@@ -941,11 +964,26 @@ output names, units and descriptions in library and descriptor order. A descript
 with no outputs has one row with empty output fields. Missing text appears as
 an empty CSV field or JSON `null`. Repeat `--osdi` to inspect several libraries.
 
-Inspection and device tables report unsupported extensions as individual JSON
-warnings on stderr with code `osdi_unsupported_extension`. An `ignored` warning
-identifies an unused `jacobian_values` or `accept` hook in a 400-byte OSDI 0.5
-descriptor. A `rejected` warning identifies a feature that prevents loading,
-such as `transition`. The command then exits with an error and no partial table.
+The loader accepts OSDI 0.5 descriptors of 360, 368 or 400 bytes.
+Loaders with `accept` support also recognize the 376-byte layout.
+`pdk inspect` reports the byte size and `uses_abstime` for each descriptor.
+Library loading errors on stderr include a JSON diagnostic with the path and
+a code identifying the failure. Codes include `osdi_load_failed`,
+`osdi_unsupported_version`, `osdi_missing_symbol`, `osdi_layout_mismatch` or
+`osdi_invalid_descriptor`.
+
+The CLI reports unsupported extensions as individual JSON warnings on stderr
+with code `osdi_unsupported_extension`. An `ignored` warning identifies an unused
+hook such as `jacobian_values`. For OSDI 0.5, `sim` and `mc --analysis tran` omit
+the warning for `accept`, which runs after each accepted step on solvers
+that support the hook. `pdk inspect`, `gm-id`, `dc` and `op` report `accept` as
+ignored. A `rejected` warning identifies a feature that prevents loading, such
+as `transition`. The command then exits with an error and no partial table.
+
+For Verilog-AMS input, `zams compile` and `--vams` emit a source location
+(`VAMS-OSDI001`) for the first reachable use of each of `absdelay`,
+`transition` and `$discontinuity` in the selected hierarchy. The compiler can
+optimize calls away. The loader checks the final descriptor.
 
 For a single SPICE source sweep, `gm-id` uses the following CSV header and the same ordered JSON `columns` array. A nested sweep replaces `source_value` with `outer_value,inner_value`.
 

@@ -196,6 +196,8 @@ pub(super) struct LoadedDeck {
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
     pub osdi_load: Duration,
+    /// Verified handles in the same order as the deck's native library paths.
+    pub osdi_libraries: Vec<Arc<zams_osdi::OsdiLibrary>>,
     pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
     pub rf: crate::rf::Deck,
@@ -243,8 +245,7 @@ pub(super) fn dc_source_value(args: &[String]) -> Option<f64> {
     crate::expr::scalar(value).ok()
 }
 
-// The solver stamps SPICE M cards bound to Spectre MOS1 models directly.
-// They consume no OSDI slot, even in a mixed-language deck.
+// Match the solver's built-in MOS1 stamps when numbering OP and trial slots.
 pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
     match e.kind {
         'n' => true,
@@ -252,7 +253,16 @@ pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> 
             .args
             .first()
             .and_then(|name| deck.models.get(name))
-            .is_some_and(|card| matches!(card.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")),
+            .is_some_and(|card| match card.model_type.as_str() {
+                "__cli_nmos1" | "__cli_pmos1" => true,
+                "nmos" | "pmos" => card
+                    .numeric
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("level"))
+                    .is_some_and(|(_, level)| *level == 1.),
+                _ => false,
+            }),
         _ => false,
     }
 }
@@ -305,7 +315,7 @@ impl ProbeIndex {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProbePaths {
     canonical: BTreeSet<String>,
     escaped: BTreeMap<String, Vec<String>>,
@@ -357,6 +367,13 @@ impl ProbePaths {
 }
 
 impl LoadedDeck {
+    pub fn osdi_warnings(&self, transient: bool) -> impl Iterator<Item = String> + '_ {
+        self.osdi_libraries
+            .iter()
+            .flat_map(|lib| lib.model_info())
+            .flat_map(move |info| crate::native::extension_warnings(info, transient))
+    }
+
     pub fn name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases
             .get(crate::cards::lowercase(name).as_ref())
@@ -708,12 +725,31 @@ impl LoadedDeck {
 
     // Drivers can introduce shared electrical nodes. Bind them after the deck
     // devices and before resolving the typed laws' external ports.
-    pub(super) fn base_builder(
+    pub(crate) fn base_builder(
         &self,
         base: &SpiceDeck,
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
     ) -> Result<zams_solve::CircuitBuilder> {
         self.base_builder_with_drives(base, channels, None)
+    }
+
+    pub(crate) fn node_probe(
+        &self,
+        island: &str,
+        bind: impl FnOnce(&str, &mut zams_solve::CircuitBuilder) -> Result<()>,
+    ) -> Result<crate::cosim::NodeProbe> {
+        let mut builder = self.base_builder(&self.base, None)?;
+        bind(island, &mut builder)?;
+        self.stamp_typed(&mut builder, false, false)?;
+        let paths = self.probe_index().nodes.clone();
+        Ok(Box::new(move |name: &str| {
+            let resolved = if !name.contains(['.', '%']) {
+                name
+            } else {
+                paths.lookup(name)?
+            };
+            Ok(builder.probe_node(resolved).is_some())
+        }))
     }
 
     pub(super) fn builder_with_drives(
@@ -839,7 +875,7 @@ pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result
 
 /// A standalone cosimulation uses the same die as trial zero of a batch.
 pub(super) fn load_cosim_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
-    let (cards, parasitics) = load_inputs(path, flags, false, Some("tran"))?;
+    let (cards, parasitics) = load_cosim_inputs(path, flags, false, Some("tran"))?;
     let plan = DeckPlan::new(&cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err(
@@ -889,7 +925,7 @@ pub(super) struct DeckPlan<'a> {
     transient: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
-    variation: crate::spectre::statistics::Variation,
+    pub(super) variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
     parasitics: Option<Arc<crate::rc::Network>>,
@@ -904,13 +940,51 @@ pub(super) fn load_inputs(
     meters: bool,
     analysis: Option<&str>,
 ) -> Result<Inputs> {
+    load_inputs_with(path, flags, meters, analysis, false)
+}
+
+pub(crate) fn load_cosim_inputs(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    meters: bool,
+    analysis: Option<&str>,
+) -> Result<Inputs> {
+    load_inputs_with(path, flags, meters, analysis, true)
+}
+
+fn load_inputs_with(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    meters: bool,
+    analysis: Option<&str>,
+    check_ie_invariance: bool,
+) -> Result<Inputs> {
     let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
     let sampled = match flags.get("--analysis").map(String::as_str) {
         Some("tran" | "hb") => flags.get("--source").map(String::as_str),
         _ => None,
     };
-    let mut cards =
-        crate::cards::Cards::load_for_analysis(path, meters, analysis, periodic_stb, sampled)?;
+    let load = || {
+        if check_ie_invariance {
+            crate::cards::Cards::load_for_cosim(path, meters, analysis, periodic_stb, sampled)
+        } else {
+            crate::cards::Cards::load_for_analysis(path, meters, analysis, periodic_stb, sampled)
+        }
+    };
+    let mut cards = if let Some(file) = flags.get("--config") {
+        let config_path = Path::new(file)
+            .canonicalize()
+            .map_err(|e| format!("--config {file}: {e}"))?;
+        let src =
+            std::fs::read_to_string(&config_path).map_err(|e| format!("--config {file}: {e}"))?;
+        let config =
+            crate::front::views::parse(&src).map_err(|e| format!("--config {file}: {e}"))?;
+        let mut cards = crate::spectre::load_with_config(config, load)?;
+        cards.inputs.insert(config_path);
+        cards
+    } else {
+        load()?
+    };
     cards.hb_spectrum = analysis == Some("hb")
         && ![
             "--sens",
@@ -977,12 +1051,31 @@ impl<'a> DeckPlan<'a> {
             .transpose()?
             .unwrap_or(0);
         let key = crate::front::DrawKey::new(seed, 0);
-        let template = crate::front::Template::with_pins(
-            cards,
-            seed,
-            parasitics.clone().filter(|rc| rc.has_pins()),
-            grid.map_or(key, |ledger| key.frozen(ledger)),
-        )?;
+        let build = |grid_key| {
+            crate::front::Template::with_pins(
+                cards,
+                seed,
+                parasitics.clone().filter(|rc| rc.has_pins()),
+                grid_key,
+            )
+        };
+        let template = match build(grid.map_or(key, |ledger| key.frozen(ledger))) {
+            Err(first) if grid.is_none() && spice_draws && flags.contains_key("--analysis") => {
+                // Trial zero may have an invalid sweep operand. Only borrow the
+                // schedule from the mean or a later draw. Workers still evaluate
+                // every trial, including zero, with its original key.
+                let nominal = crate::front::DrawLedger::default();
+                build(key.frozen(&nominal)).or_else(|_| {
+                    if nominal.is_empty() {
+                        return Err(first);
+                    }
+                    (1..crate::analysis::count(flags, "--runs")?)
+                        .find_map(|run| build(crate::front::DrawKey::new(seed, run)).ok())
+                        .ok_or(first)
+                })?
+            }
+            result => result?,
+        };
         if grid.is_some_and(|g| !g.is_empty()) {
             return Err(
                 "mismatch analysis requires sweep coordinates independent of statistical draws"
@@ -1123,23 +1216,22 @@ impl<'a> DeckPlan<'a> {
             .map(|(v, s)| crate::spectre::statistics::Trial::new(s, v));
         let elaborate = || {
             let mut inputs = self.inputs.clone();
-            let sampled = match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
-                (Some(layout), trial) if trial.is_some() || layout.conditional => {
-                    Some(layout.sample(
-                        self.template.point_parameters(index)?,
-                        key,
-                        trial,
-                        &mut inputs,
-                    )?)
-                }
-                _ => None,
-            };
+            let (sampled, coordinates) =
+                match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
+                    (Some(layout), trial) if trial.is_some() || layout.conditional => {
+                        let coordinates = self.template.spectre_parameters(index, key, trial)?;
+                        let sampled =
+                            layout.sample(coordinates.clone(), key, trial, &mut inputs)?;
+                        (Some(sampled), Some(coordinates))
+                    }
+                    _ => (None, None),
+                };
             let deck = self.template.elaborate_sample(
                 index,
                 key,
                 &mut inputs,
                 stats.as_ref(),
-                sampled.as_ref(),
+                sampled.as_ref().zip(coordinates),
             )?;
             Ok((sampled, deck, inputs))
         };
@@ -1281,6 +1373,7 @@ impl<'a> DeckPlan<'a> {
         }
         deck.capacitor_ic = startup.capacitors;
         let mut loaded = LoadedDeck {
+            osdi_libraries: loaded_libraries,
             osdi_load,
             uic,
             dc_list: None,
@@ -1367,6 +1460,81 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cosim_config_selects_spice_view_and_tracks_input() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("deck.sp");
+        let config = dir.0.join("views.cfg");
+        std::fs::write(
+            &file,
+            "view selection
+.subckt cell p
+R1 p 0 1
+.ends
+.subckt cell__rtl p
+R1 p 0 42
+.ends
+X1 out cell
+.tran 1n 2n
+.end",
+        )?;
+        let flags = BTreeMap::from([("--config".into(), config.display().to_string())]);
+        std::fs::write(
+            &config,
+            "config c; design top; instance top.X1 use rtl; endconfig",
+        )?;
+        let deck = load_cosim_deck(&file, &flags)?;
+        assert!(deck.inputs.contains(&config.canonicalize()?));
+        assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 42.);
+        std::fs::write(&config, "invalid")?;
+        let err = load_cosim_deck(&file, &flags).err().unwrap().to_string();
+        assert!(
+            err.contains("--config") && err.contains("views.cfg"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cosim_config_merges_before_spectre_view_selection() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("deck.scs");
+        let config = dir.0.join("views.json");
+        let src = "simulator lang=spectre
+subckt cell (p)
+R1 (p 0) resistor r=1
+ends cell
+subckt cell__rtl (p)
+R1 (p 0) resistor r=42
+ends cell__rtl
+U (out) cell
+amsd { ie scope=U low_ratio=.8 }
+run tran stop=2n";
+        std::fs::write(&file, src)?;
+        std::fs::write(
+            &config,
+            r#"{"views":{"U":"rtl"},"ie_cards":{"*":{"high_ratio":0.9}}}"#,
+        )?;
+        let flags = BTreeMap::from([("--config".into(), config.display().to_string())]);
+        let (cards, _) = load_inputs(&file, &flags, false, Some("tran"))?;
+        let cfg = cards.cosim_config.unwrap();
+        let ie = cfg.ie_for("top.U").params.model;
+        assert_eq!((ie.low_ratio, ie.high_ratio), (0.8, 0.9));
+        let deck = load_cosim_deck(&file, &flags)?;
+        assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 42.);
+
+        std::fs::write(
+            &file,
+            src.replace("ie scope=U low_ratio=.8", "config inst=top.U view=spice"),
+        )?;
+        let err = load_cosim_deck(&file, &flags).err().unwrap().to_string();
+        assert!(
+            err.contains("duplicate view") && err.contains("deck.scs:"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn indexed_paths_match_spice_name_for_collisions_and_literal_escapes() {
@@ -1747,6 +1915,7 @@ X1 out cell";
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn routing_and_worker_builders_use_the_same_loaded_library() -> Result<()> {
         let dir = crate::Scratch::new()?;
@@ -1791,6 +1960,7 @@ X1 out cell";
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn multi_osdi_loads_both_models_in_cli_order_before_deck_duplicates() -> Result<()> {
         let dir = crate::Scratch::new()?;
@@ -1949,6 +2119,73 @@ if (x > 0) {
 }
 simulator lang=spice
 V1 out 0 {x}";
+
+    const BRANCH_VIEWS: &str = "simulator lang=spectre
+parameters x=0
+amsd { config inst=U view=rtl }
+subckt low (p)
+V1 (p 0) vsource dc=1
+ends low
+subckt low__rtl (p)
+V1 (p 0) vsource dc=10
+ends low__rtl
+subckt high (p)
+V1 (p 0) vsource dc=2
+ends high
+subckt high__rtl (p)
+V1 (p 0) vsource dc=20
+ends high__rtl
+if (x > 0) { U (out) high } else { U (out) low }";
+
+    #[test]
+    fn structural_sweep_checks_views_in_each_arm() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("views.scs");
+        let config = dir.0.join("views.cfg");
+        std::fs::write(&config, r#"{"views":{"U":"rtl"}}"#)?;
+        let flags = BTreeMap::from([("--config".into(), config.display().to_string())]);
+        let circuit = BRANCH_VIEWS.replace("amsd { config inst=U view=rtl }", "");
+        let src = format!("{circuit}\nsimulator lang=spice\n.step param x list 0 1");
+        std::fs::write(&file, &src)?;
+        let (cards, _) = load_inputs(&file, &flags, false, Some("dc"))?;
+        let template = crate::front::Template::new(&cards, 0)?;
+        for (point, expected) in [10., 20.].into_iter().enumerate() {
+            let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
+            assert_eq!(dc_source_value(&deck.elements()[0].args), Some(expected));
+        }
+        std::fs::write(&file, src.replace("high__rtl", "other"))?;
+        let (cards, _) = load_inputs(&file, &flags, false, Some("dc"))?;
+        let err = crate::front::Template::new(&cards, 0)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("missing sibling subcircuit high__rtl"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structural_replay_checks_views_in_selected_arm() -> Result<()> {
+        let src = format!("{BRANCH_VIEWS}\nstatistics {{ process {{ vary x dist=gauss std=1 }} }}");
+        check_process_draws(&src, &[(-0.5, 10.), (0.5, 20.)])?;
+        let conditional = src.replace(
+            "amsd { config inst=U view=rtl }",
+            "if (x > 0) { amsd { config inst=U view=rtl } }",
+        );
+        check_process_draws(&conditional, &[(-0.5, 1.), (0.5, 20.)])?;
+        let missing = src.replace("high__rtl", "other");
+        check_process_draws(&missing, &[(-0.5, 10.)])?;
+        let err = check_process_draws(&missing, &[(0.5, 20.)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing sibling subcircuit high__rtl"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn mixed_structural_if_uses_selected_process_width() -> Result<()> {

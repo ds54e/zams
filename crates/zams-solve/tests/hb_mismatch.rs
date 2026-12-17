@@ -1,3 +1,5 @@
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/geometry_probe.rs"]
 mod probe;
 use zams_solve::{
@@ -91,7 +93,6 @@ D1 d 0 dm
         (solve(eps, 0.)?, solve(-eps, 0.)?),
         (solve(0., eps)?, solve(0., -eps)?),
     ];
-    std::fs::remove_file(lib).unwrap();
     for ((p, q), h) in a.points.iter().zip(&b.points).zip(hs) {
         assert_eq!(bits(p), bits(q));
         assert_eq!(p.harmonic, h);
@@ -141,7 +142,6 @@ fn selected_scoped_cards_and_budget_before_tangent() -> Result<()> {
     let lib = probe::geometry_probe(Some("-DCONVERTED_DEFAULT"));
     let net = format!("scoped\npre_osdi {}\n.model geom geometry_probe gain=2\nV1 d 0 SIN(1 2 1 0 0 90)\nN1 d 0 geom w=3", lib.display());
     let c = unsafe { parse_spice_str(&net, None)?.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let mut orbit = c.harmonic_balance(1., 3)?;
     let axes = [
         scoped(ParamScope::Model, "gain"),
@@ -236,7 +236,6 @@ fn verifies_only_selected_flow_and_charge_on_both_grids() -> Result<()> {
     let lib = probe::geometry_probe(Some("-DGEOMETRY_ALIAS"));
     let deck = format!("alias\npre_osdi {}\n.model geom geometry_probe\nV1 d 0 SIN(0 1 1 0 0 90)\nN1 d 0 geom w=1 l=1", lib.display());
     let c = unsafe { parse_spice_str(&deck, None)?.build_circuit()? };
-    std::fs::remove_file(lib).unwrap();
     let hb = c.harmonic_balance(1., 1)?;
     let out = (c.branch("v1").unwrap(), GROUND);
     let run = |h, name| {

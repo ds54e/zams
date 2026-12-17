@@ -1,4 +1,8 @@
 //! Public CLI gates against independent ngspice long transients of PSP103 VCOs.
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -47,8 +51,11 @@ fn reference(dir: &Path, deck: &str, v: f64, mesh: (f64, f64)) -> (f64, f64) {
             .replace("@VCTRL@", &v.to_string()),
     )
     .unwrap();
-    let out = Command::new(dir.join("bundle/bin/ngspice"))
-        .env("TMPDIR", dir)
+    let mut command = Command::new(zams_cli::env_compat::executable_path(
+        dir.join("bundle/bin/ngspice"),
+    ));
+    zams_cli::env_compat::set_child_temp_dir(&mut command, dir);
+    let out = command
         .current_dir(dir)
         .args(["-b", "ref.sp"])
         .output()
@@ -114,7 +121,7 @@ fn references(
                 };
                 let dir = root.join(format!("ref-{id}"));
                 fs::create_dir(&dir).unwrap();
-                std::os::unix::fs::symlink("../bundle", dir.join("bundle")).unwrap();
+                symlink_dir("../bundle", dir.join("bundle")).unwrap();
                 *slot = reference(&dir, deck, bias, mesh);
             });
         }
@@ -136,7 +143,7 @@ fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pss-{name}-{}", std::process::id())),
     );
     fs::create_dir(&dir.0).unwrap();
-    std::os::unix::fs::symlink(bundle.canonicalize().unwrap(), dir.0.join("bundle")).unwrap();
+    symlink_dir(bundle.canonicalize().unwrap(), dir.0.join("bundle")).unwrap();
     fs::write(dir.0.join("x.spef"), "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*D_NET x 1e-12\n*CAP\n1 x 1e-12\n*END\n").unwrap();
     let mut cmd = cli(&dir.0);
     cmd.args([

@@ -182,6 +182,7 @@ pub(super) struct Section {
 
 #[derive(Default)]
 pub(super) struct Flat {
+    pub amsd: Option<(String, SourceLine)>,
     pub lines: Vec<Line>,
     pub control: crate::cards::ControlState,
     pub control_blocks: Vec<std::ops::Range<usize>>,
@@ -289,21 +290,21 @@ impl IncludeCache {
         let (name, section) = match self.arguments.entry(args.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let words = fields(args)?;
-                let (file, section) = match words.as_slice() {
-                    [file] => (file, None),
-                    [file, "section", "=", name] => (file, Some((*name).to_owned())),
+                // Delimit the path before scanning assignment syntax. A file
+                // name can itself contain commas, brackets or equals signs.
+                let (name, tail) = crate::cards::file_arg(args)?;
+                if name.is_empty() {
+                    return Err(error("empty include path"));
+                }
+                let section = match fields(tail)?.as_slice() {
+                    [] if tail.is_empty() => None,
+                    ["section", "=", name] => Some((*name).to_owned()),
                     _ => return Err(error("expected include \"file\" [section=name]")),
                 };
-                let name = file
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(file)
-                    .trim_matches('\'');
                 entry.insert((name.to_owned(), section))
             }
         };
-        let path = dir.join(name);
+        let path = crate::cards::deck_path(dir, name);
         let path = path
             .canonicalize()
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
@@ -435,6 +436,20 @@ impl Reader<'_> {
                     _ => (),
                 }
             }
+            if !spice && super::amsd::starts_block(&text) {
+                if self.cells != 0 {
+                    return Err(at(error("amsd requires top level")));
+                }
+                if self.flat.amsd.is_some() {
+                    return Err(at(error("duplicate amsd block")));
+                }
+                let mut body = lines.by_ref().map(|(_, (raw, _))| raw);
+                let config = super::amsd::read_block(&text, &mut body).map_err(at)?;
+                self.flat.amsd = Some((config, origin));
+                self.flat.translated = true;
+                previous = None;
+                continue;
+            }
             if let Some(rest) = text.strip_prefix('+') {
                 self.flat.translated |= !spice;
                 if self.cells == 0 {
@@ -507,8 +522,19 @@ impl Reader<'_> {
                             || cmd.eq_ignore_ascii_case(".inc")
                             || crate::cards::is_bare_include(cmd, args))) =>
                 {
-                    // The solver's original-source reader needs dotted SPICE directives.
-                    self.flat.translated |= spice && cmd.eq_ignore_ascii_case("include");
+                    // The original-source reader requires dotted SPICE directives
+                    // and tokenizes unquoted paths as expressions.
+                    let path_needs_translation = if args.starts_with(['\'', '"']) {
+                        // The original reader strips additional apostrophes.
+                        args.starts_with('"') && args.contains('\'')
+                    } else {
+                        super::split(args)
+                            .0
+                            .contains([',', '=', '[', ']', '(', ')', '{', '}', '\'', '"'])
+                    };
+                    self.flat.translated |= spice && cmd.eq_ignore_ascii_case("include")
+                        || path_needs_translation
+                        || args.contains('\\');
                     self.include(args, dir, spice, &line.origin).map_err(at)?;
                     previous = None;
                 }
@@ -699,6 +725,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_directives_keep_language_and_origins_across_amsd() -> Result<()> {
+        let src = r#"simulator lang=spice
+.PaRaMs gain=2 ; amsd {}
++ load=1k
+simulator lang=spectre
+amsd{
+  /* }
+     simulator lang=spice
+     .end */
+  config instance="top.Xa" use=rtl; ie vsup=.8V // }
+};
+parameters bias=1 // .end
+simulator lang=spice
+.TeMp 27 $ simulator lang=spectre
+.EnD
+simulator lang=spectre
+amsd {}"#;
+        let path = Path::new("mixed.scs");
+        let flat = read(src, path, Path::new("."), &mut BTreeSet::new())?;
+        let cards: Vec<_> = flat
+            .lines
+            .iter()
+            .map(|line| (line.origin.line, line.spice, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            cards,
+            [
+                (2, true, ".param gain=2 load=1k"),
+                (11, false, "parameters bias=1"),
+                (13, true, ".TeMp 27"),
+            ]
+        );
+        let (block, origin) = flat.amsd.unwrap();
+        assert_eq!(origin.file.as_ref(), path);
+        assert_eq!(origin.line, 5);
+        let config = crate::front::views::parse(&block)?;
+        assert_eq!(config.view_for("top.Xa"), crate::front::views::View::Rtl);
+        assert_eq!(
+            config.default_ie.vsup,
+            zams_cli::cosim_config::Supply::Volts(0.8)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_cannot_cross_language_or_amsd_boundaries() {
+        for boundary in ["simulator lang=spice", "amsd {}"] {
+            let src = format!("simulator lang=spectre\nparameters a=1\n{boundary}\n+ b=2");
+            let err = read(
+                &src,
+                Path::new("mixed.scs"),
+                Path::new("."),
+                &mut BTreeSet::new(),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("mixed.scs:4: unexpected netlist continuation"),
+                "{boundary}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn include_lines_are_shared_by_canonical_path_for_one_pass() -> Result<()> {
         let scratch = crate::Scratch::new()?;
         let dir = &scratch.0;
@@ -719,6 +810,71 @@ mod tests {
         )?;
         assert_eq!(flat.lines[0].text, "parameters x=2");
         Ok(())
+    }
+
+    #[test]
+    fn mixed_separators_resolve_from_including_file_with_crlf() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        let kit = dir.join("model kit");
+        std::fs::create_dir_all(kit.join("tt"))?;
+        let part = kit.join("part.scs");
+        std::fs::write(&part, "// comment\r\nparameters x=1\r\n")?;
+        std::fs::write(
+            kit.join("tt").join("lib.scs"),
+            "include \"..\\part.scs\"\r\n",
+        )?;
+        let flat = read(
+            "include \"model kit\\tt/lib.scs\"\r\n",
+            &dir.join("deck.scs"),
+            dir,
+            &mut BTreeSet::new(),
+        )?;
+        assert!(flat.translated);
+        assert_eq!(flat.lines[0].text, "parameters x=1");
+        assert_eq!(flat.lines[0].origin.file.as_ref(), part.canonicalize()?);
+        assert_eq!(flat.lines[0].origin.line, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn include_paths_are_not_expressions_in_either_language() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        std::fs::write(
+            dir.join("corner=1,2.scs"),
+            "section tt\nparameters x=1\nendsection tt",
+        )?;
+        std::fs::write(dir.join("part[1.inc"), "R1 p 0 1k")?;
+        let src = "include corner=1,2.scs section = tt\nsimulator lang=spice\n.inc part[1.inc";
+        let flat = read(src, &dir.join("deck.scs"), dir, &mut BTreeSet::new())?;
+        assert!(flat.translated);
+        assert_eq!(flat.lines.len(), 2);
+        assert_eq!(flat.lines[0].text, "parameters x=1");
+        assert_eq!(flat.lines[1].text, "R1 p 0 1k");
+        assert!(flat.lines[1].spice);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_include_paths_report_the_directive_location() {
+        for (args, message) in [
+            ("\"\"", "empty include path"),
+            ("'part.inc", "unterminated quoted file path"),
+            ("\"part.inc\"suffix", "expected whitespace"),
+        ] {
+            let src = format!("simulator lang=spice\n.inc {args}");
+            let err = read(
+                &src,
+                Path::new("deck.scs"),
+                Path::new("."),
+                &mut BTreeSet::new(),
+            )
+            .err()
+            .expect("invalid include")
+            .to_string();
+            assert!(err.contains(&format!("deck.scs:2: {message}")), "{err}");
+        }
     }
 
     #[test]

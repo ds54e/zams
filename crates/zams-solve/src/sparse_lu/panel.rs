@@ -215,6 +215,10 @@ impl Panel {
         }
     }
 
+    pub fn lower_changed(&self, p: usize) -> bool {
+        self.state[p].changed
+    }
+
     /// Recompute one column in fixed ascending pivot order.
     pub fn numeric(
         &mut self,
@@ -248,10 +252,10 @@ impl Panel {
             return false;
         }
         let x = &mut self.values[c.start..c.end];
+        let old = super::short_lower(&x[c.diagonal + 1..]);
         for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
             *v = input[s];
         }
-        state.changed = c.diagonal + 1 < x.len();
         let mut offset = c.scatter;
         let mut upper_max = 0_f64;
         for d in 0..c.diagonal {
@@ -311,6 +315,7 @@ impl Panel {
         state.upper_max = upper_max;
         state.pivot_abs = x[c.diagonal].abs();
         state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
+        state.changed = old.is_none() || old != super::short_lower(&x[c.diagonal + 1..]);
         true
     }
 

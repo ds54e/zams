@@ -1,7 +1,7 @@
 # Deterministic math for PSP103
 
-This Linux cdylib supplies the five unversioned binary64 C functions imported by
-OpenVAF's PSP103 model. From the workspace root, build it and opt in when launching
+This cdylib supplies the five unversioned binary64 C functions imported by
+OpenVAF's PSP103 model. On Linux, build it from the workspace root and opt in when launching
 the OSDI host. This example uses the default Cargo target directory and the
 StrongARM deck from a local OSDI bundle.
 
@@ -17,6 +17,10 @@ in its release directory. For an embedding application, call
 `dlopen(path, RTLD_NOW | RTLD_GLOBAL)` before making `libm.so.6` global, keep
 the handle alive, then load the model. If the host links libm at startup, use
 `LD_PRELOAD` to establish the symbol order before the host starts.
+
+On Windows x64 MSVC, the same Cargo build produces `zams_detmath.dll`.
+Callers can resolve `exp`, `exp2`, `floor`, `log` and `pow` by name from its
+handle. Loading the DLL does not redirect existing Windows CRT imports.
 
 The kernels assume IEEE 754 round-to-nearest, ties-to-even with gradual underflow.
 They return canonical quiet NaNs and preserve signed zeros where required. The
@@ -40,6 +44,11 @@ bit for bit. On Linux with glibc the suite also compiles a small C consumer with
 the same unresolved imports as PSP103. The test loads the cdylib and system libm
 in order, checks the consumer's calls against system libm, and compares output
 hashes from fresh processes with 1 and 20 threads. A C compiler is required.
+
+On Windows x64 MSVC, `cargo test --offline -p zams-detmath --test exports`
+builds both DLL variants and uses 64-bit Python 3 (`python` on PATH) to call
+the exports directly. It checks signed zeros and subnormal results bit for
+bit on 1 and 20 threads, including the call totals when counters are enabled.
 
 The optional `call-counts` feature exports
 `uint64_t zams_detmath_calls(uint32_t index)`. Indices 0 through 4 correspond to

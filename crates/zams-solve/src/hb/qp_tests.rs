@@ -90,6 +90,10 @@ fn close(actual: Z, expected: Z, tol: f64) {
     );
 }
 
+fn bits(z: &Z) -> [u64; 2] {
+    [z.re.to_bits(), z.im.to_bits()]
+}
+
 #[test]
 fn cubic_im3_peak_amplitudes_and_thread_reproducibility() -> Result<()> {
     let b = 0.375;
@@ -138,7 +142,16 @@ fn signed_charge_and_delay_at_negative_physical_frequency() -> Result<()> {
     let b = 0.375;
     let charge = 0.3 / (TAU * F1);
     let (c, _, out) = mixer(b, charge, true)?;
+    c.set_osdi_workers(1);
     let orbit = c.harmonic_balance_qp(F1, F2, DIAMOND)?;
+    c.set_osdi_workers(20);
+    let parallel = c.harmonic_balance_qp(F1, F2, DIAMOND)?;
+    let words = |orbit: &QpHarmonicBalance| {
+        std::iter::once(orbit.truncation_defect.to_bits())
+            .chain(orbit.harmonics.iter().flatten().flat_map(bits))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&orbit), words(&parallel));
     let hz = F1 - 2. * F2; // (1,-2) belongs to the stored half.
     let response = Z::new(1., TAU * hz * charge) * super::super::phase(-TAU * hz * DELAY);
     let expected = response * (0.375 * A3 * A * b * b);
@@ -148,6 +161,297 @@ fn signed_charge_and_delay_at_negative_physical_frequency() -> Result<()> {
         expected.conj(),
         1e-12,
     );
+    Ok(())
+}
+
+#[test]
+fn qp_preconditioner_matches_fresh_stamps_at_zero_ulp() -> Result<()> {
+    use super::super::Matrix;
+
+    let mut g = Matrix::new(2);
+    g.add(0, 0, 2.);
+    g.add(1, 0, 1.);
+    g.add(1, 1, 4.);
+    let mut c = Matrix::new(2);
+    c.add(1, 1, -1e-7);
+    let samples = [(g.clone(), c), (g.clone(), Matrix::new(2))];
+    for lattice in [BOX, QpLattice::Diamond { order: 4 }] {
+        let grid = Torus::new(F1, F2, lattice)?;
+        let count = grid.indices.len();
+        let waves: Vec<_> = grid
+            .omega
+            .iter()
+            .map(|&w| {
+                // Combining these gains before adding them to G would retain
+                // the unit off-diagonal entry instead of rounding it away.
+                vec![
+                    (1, 0, Z::new(1e16, 0.)),
+                    (1, 0, Z::new(-1e16, 0.)),
+                    (1, 0, Z::new(0.25, w * 1e-8)),
+                ]
+            })
+            .collect();
+        let run = |workers, prepared: bool| -> Result<Vec<u64>> {
+            let mut blocks = Blocks::new(&g, count)?;
+            let plan = prepared
+                .then(|| QpPreconditioner::prepare(&blocks, waves.clone()))
+                .transpose()?;
+            let mut words = Vec::new();
+            // Repeat an identical refresh, then change the charge mean.
+            for (step, jacobians) in [&samples[..], &samples[..], &samples[..1]]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(plan) = &plan {
+                    plan.factor(&mut blocks, workers, &grid, jacobians)?;
+                } else {
+                    blocks.factor(workers, jacobians, &waves, |i| grid.omega[i])?;
+                }
+                for (i, block) in blocks.factors.iter().enumerate() {
+                    let (a, b) = grid.indices[i];
+                    let w = TAU * f64::from(a).mul_add(F1, f64::from(b) * F2);
+                    let mean_c = -1e-7 / jacobians.len() as f64;
+                    let expected = [
+                        Z::new(2., w * 0.),
+                        Z::new(0.25, w * 1e-8),
+                        Z::new(4., w * mean_c),
+                    ];
+                    assert!(
+                        block.values.iter().map(bits).eq(expected.iter().map(bits)),
+                        "band ({a},{b})"
+                    );
+                    assert_eq!(
+                        block.lu.stats().factor_calls,
+                        1 + u64::from(step == 2 && i != 0)
+                    );
+                    words.extend(block.values.iter().flat_map(bits));
+                }
+                let rhs = vec![vec![Z::new(-0., 1.), Z::new(2., -0.)]; count];
+                words.extend(blocks.solve(rhs).into_iter().map(f64::to_bits));
+            }
+            assert!(words.contains(&(-0.0_f64).to_bits()));
+            Ok(words)
+        };
+        let reference = run(1, false)?;
+        for (workers, prepared) in [(20, false), (1, true), (20, true)] {
+            assert_eq!(
+                run(workers, prepared)?,
+                reference,
+                "{lattice:?} {workers} {prepared}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qp_parallel_block_means_match_ordered_gathers_and_fresh_lu() -> Result<()> {
+    use super::super::{ComplexGpLu, Matrix};
+
+    let grid = Torus::new(F1, F2, BOX)?;
+    let phases = grid.size.iter().product::<usize>();
+    // Enough entries for twenty row partitions, with a short final range.
+    let dim = 259;
+    let mut pattern = Matrix::new(dim);
+    for i in 0..dim {
+        for j in [i, (i + 1) % dim, (i + 2) % dim] {
+            pattern.add(i, j, 1.);
+        }
+    }
+    let mut samples = Vec::new();
+    for t in 0..phases {
+        let mut g = Matrix::new(dim);
+        let mut c = Matrix::new(dim);
+        for i in 0..dim {
+            g.add(i, i, 4. + i as f64 / 17.);
+            // Cancellation across phases and an equally sized stamp that
+            // moves outside the target row on alternate phases.
+            if t < 3 {
+                g.add(i, (i + 1) % dim, [1e16, 1., -1e16][t]);
+            }
+            g.add(i, (i + 2 + t % 2) % dim, -0.25);
+            c.add(i, (i + t % 3) % dim, -1e-9);
+        }
+        g.freeze();
+        samples.push((g, c));
+    }
+    let count = grid.indices.len();
+    let rhs = vec![vec![Z::new(-0., 1.); dim]; count];
+    let mut blocks = Blocks::new(&pattern, count)?;
+    let plan = QpPreconditioner::prepare(&blocks, vec![vec![]; count])?;
+    // Shrink to one sample, then reuse the same buffers for the full grid.
+    for samples in [&samples[..], &samples[3..4], &samples[..]] {
+        let mut mean = Vec::new();
+        for j in 0..dim {
+            let pat = &blocks.pattern;
+            for &i in &pat.row_idx[pat.col_ptr[j]..pat.col_ptr[j + 1]] {
+                let mut sum = Z::default();
+                for (g, c) in samples {
+                    sum += Z::new(g.get(i, j), c.get(i, j));
+                }
+                mean.push(Z::new(
+                    sum.re / samples.len() as f64,
+                    sum.im / samples.len() as f64,
+                ));
+            }
+        }
+        let mut expected = rhs.clone();
+        for (&omega, column) in grid.omega.iter().zip(&mut expected) {
+            let values: Vec<_> = mean.iter().map(|v| Z::new(v.re, omega * v.im)).collect();
+            let mut lu = ComplexGpLu::analyze(&blocks.pattern)?;
+            lu.factor(&values)?;
+            lu.solve(column, &mut vec![Z::default(); dim]);
+        }
+        for workers in [1, 20] {
+            plan.factor(&mut blocks, workers, &grid, samples)?;
+            for (block, &omega) in blocks.factors.iter().zip(&grid.omega) {
+                for (a, v) in block.values.iter().zip(&mean) {
+                    assert_eq!(bits(a), bits(&Z::new(v.re, omega * v.im)));
+                }
+            }
+            let mut actual = rhs.clone();
+            blocks.solve_into(&mut actual, &mut Vec::new());
+            assert!(actual
+                .iter()
+                .flatten()
+                .map(bits)
+                .eq(expected.iter().flatten().map(bits)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qp_preconditioner_refreshes_signed_dc_and_resolves_close_beats() -> Result<()> {
+    use super::super::Matrix;
+
+    // Just outside the alias guard. The (1,-1) bin has negative frequency
+    // even though its first index is positive.
+    let delta = 128. * f64::EPSILON;
+    let grid = Torus::new(
+        1.,
+        1. + delta,
+        QpLattice::Box {
+            k1_max: 4,
+            k2_max: 2,
+        },
+    )?;
+    let count = grid.indices.len();
+    let beat = grid.indices.binary_search(&(1, -1)).unwrap();
+    let mut g = Matrix::new(1);
+    g.add(0, 0, 2.);
+    let mut c = Matrix::new(1);
+    c.add(0, 0, -0.25);
+    let resistive = [(g.clone(), Matrix::new(1))];
+    let reactive = [(g.clone(), c)];
+    let run = |workers| -> Result<_> {
+        let mut blocks = Blocks::new(&g, count)?;
+        let plan = QpPreconditioner::prepare(&blocks, vec![vec![]; count])?;
+        let mut words = Vec::new();
+        // At DC the only change in either direction is the zero sign.
+        for (samples, calls, dc_im, beat_im) in [
+            (&resistive, 1, 0., -0.),
+            (&reactive, 2, -0., TAU * delta * 0.25),
+            (&reactive, 2, -0., TAU * delta * 0.25),
+            (&resistive, 3, 0., -0.),
+        ] {
+            plan.factor(&mut blocks, workers, &grid, samples)?;
+            for (i, block) in blocks.factors.iter().enumerate() {
+                assert_eq!(block.lu.stats().factor_calls, calls, "band {i}");
+                words.extend(bits(&block.values[0]));
+            }
+            for (i, im) in [(0, dc_im), (beat, beat_im)] {
+                assert_eq!(bits(&blocks.factors[i].values[0]), bits(&Z::new(2., im)));
+            }
+            let rhs = vec![vec![Z::new(1., -0.)]; count];
+            words.extend(blocks.solve(rhs).into_iter().map(f64::to_bits));
+        }
+        Ok(words)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn qp_preconditioner_reports_first_singular_band_and_recovers() -> Result<()> {
+    use super::super::Matrix;
+
+    let grid = Torus::new(F1, F2, BOX)?;
+    let count = grid.indices.len();
+    let first = grid.indices.binary_search(&(1, -1)).unwrap();
+    let second = grid.indices.binary_search(&(3, 2)).unwrap();
+    // Off-diagonal wave stamps in reverse CSC order. At unit conductance
+    // two separate worker partitions encounter a zero determinant.
+    let waves: Vec<_> = (0..count)
+        .map(|i| {
+            let gain = if i == first || i == second { 1. } else { 0.5 };
+            vec![(0, 1, Z::new(0., gain)), (1, 0, Z::new(0., -gain))]
+        })
+        .collect();
+    let mut pattern = Matrix::new(2);
+    for i in 0..2 {
+        pattern.add(i, i, 1.);
+        pattern.add(i, 1 - i, 1.);
+    }
+    let samples = |conductance| {
+        let mut g = Matrix::new(2);
+        g.add(0, 0, conductance);
+        g.add(1, 1, conductance);
+        [(g, Matrix::new(2))]
+    };
+    let good = samples(2.);
+    let singular = samples(1.);
+    let rhs = vec![vec![Z::new(1., -0.), Z::new(-0., 2.)]; count];
+    let mut fresh = Blocks::new(&pattern, count)?;
+    fresh.factor(1, &good, &waves, |i| grid.omega[i])?;
+    let reference = fresh
+        .solve(rhs.clone())
+        .into_iter()
+        .map(f64::to_bits)
+        .collect::<Vec<_>>();
+    let plan = QpPreconditioner::prepare(&fresh, waves)?;
+    for workers in [1, 20] {
+        let mut blocks = Blocks::new(&pattern, count)?;
+        plan.factor(&mut blocks, workers, &grid, &good)?;
+        for _ in 0..2 {
+            let err = plan
+                .factor(&mut blocks, workers, &grid, &singular)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("harmonic {first} preconditioner")),
+                "{err}"
+            );
+        }
+        // A failed pass can leave a mixture of old, invalid and updated LUs.
+        plan.factor(&mut blocks, workers, &grid, &good)?;
+        let restored = blocks
+            .solve(rhs.clone())
+            .into_iter()
+            .map(f64::to_bits)
+            .collect::<Vec<_>>();
+        assert_eq!(restored, reference);
+    }
+    Ok(())
+}
+
+#[test]
+fn qp_preconditioner_rejects_missing_or_inconsistent_wave_slots() -> Result<()> {
+    let mut g = super::super::Matrix::new(2);
+    g.add(0, 0, 2.);
+    g.add(1, 1, 4.);
+    let blocks = Blocks::new(&g, 2)?;
+    let a = (0, 0, Z::new(1., 0.));
+    let b = (1, 1, Z::new(1., 0.));
+    let missing = (1, 0, Z::new(1., 0.));
+    for waves in [
+        vec![vec![a]],
+        vec![vec![missing], vec![missing]],
+        vec![vec![a, b], vec![b, a]],
+        vec![vec![a], vec![]],
+    ] {
+        assert!(QpPreconditioner::prepare(&blocks, waves).is_err());
+    }
     Ok(())
 }
 
@@ -1040,14 +1344,16 @@ fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()
         let dim = c.core.init.len();
         let (bias, _) = c.hb_drives([F1, F2])?;
         let (local, dc, _) = c.hb_bias(bias)?;
+        let dc_jacobian = local.transient_jacobians(0., &dc)?;
+        let mut blocks = Blocks::new(&dc_jacobian.0, count)?;
         let system = QpSystem {
-            dc_jacobian: local.transient_jacobians(0., &dc)?,
+            dc_jacobian,
             offset: vec![0.; dim],
             devices: HbDevices::new(&local),
             workers: local.into_phase_workers(grid.size.iter().product())?,
             grid,
             drive: vec![vec![Z::default(); dim]; count],
-            waves: vec![vec![]; count],
+            preconditioner: QpPreconditioner::prepare(&blocks, vec![vec![]; count])?,
         };
         let x = orbit.harmonics;
         let samples = system.sample(
@@ -1056,7 +1362,6 @@ fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()
             SampleMode::Newton,
             None,
         )?;
-        let mut blocks = Blocks::new(&system.dc_jacobian.0, count)?;
         system.factor(&mut blocks, &samples.jacobians)?;
         let mut scratch = HbMatvec::default();
         let mut out = vec![f64::NAN; (2 * count - 1) * dim];
@@ -1093,5 +1398,76 @@ fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()
         Ok(words)
     };
     assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn qp_preconditioner_parallel_substitution_matches_serial_lu_bits() -> Result<()> {
+    use super::super::{Matrix, Operator};
+    let grid = Torus::new(F1, F2, BOX)?;
+    let count = grid.indices.len();
+    // Uneven partitions, enough sparse entries to dispatch all 20 workers.
+    let dim = 432;
+    let mut g = Matrix::new(dim);
+    let mut c = Matrix::new(dim);
+    for i in 0..dim {
+        g.add(i, i, 2.);
+        if i > 1 {
+            g.add(i, i - 1, -0.25);
+            c.add(i, i, -1e-8);
+        }
+    }
+    let mut blocks = Blocks::new(&g, count)?;
+    let plan = QpPreconditioner::prepare(&blocks, vec![vec![]; count])?;
+    let samples = [(g, c)];
+    let mut rhs = vec![vec![Z::new(-0., -0.); dim]; count];
+    for (i, band) in rhs.iter_mut().enumerate() {
+        band[1] = Z::new(i as f64, -1.);
+        band[dim - 1] = Z::new(0.75, 0.25);
+    }
+    let mut work = Vec::new();
+    let mut serial = Vec::new();
+    for workers in [1, 20] {
+        plan.factor(&mut blocks, workers, &grid, &samples)?;
+        let mut words = Vec::new();
+        for (first, op) in [(1, Operator::Forward), (0, Operator::Adjoint)] {
+            let mut expected = rhs.clone();
+            let mut scratch = vec![Z::default(); dim];
+            for (factor, column) in blocks.factors.iter().zip(&mut expected).skip(first) {
+                match op {
+                    Operator::Forward => factor.lu.solve(column, &mut scratch),
+                    Operator::Adjoint => {
+                        column.iter_mut().for_each(|z| *z = z.conj());
+                        factor.lu.solve_transpose(column, &mut scratch);
+                        column.iter_mut().for_each(|z| *z = z.conj());
+                    }
+                }
+            }
+            let mut actual = rhs.clone();
+            blocks.solve_bands(first, &mut actual[first..], &mut work, op);
+            assert_eq!(work.len(), workers * dim);
+            let expected: Vec<_> = expected.iter().flatten().flat_map(bits).collect();
+            assert!(actual
+                .iter()
+                .flatten()
+                .flat_map(bits)
+                .eq(expected.iter().copied()));
+            // Conversion stores the same bands contiguously.
+            let mut flat = rhs.concat();
+            blocks
+                .solves
+                .apply(&mut flat[first * dim..], dim, &mut work, |i, column, w| {
+                    op.solve(&blocks.factors[first + i].lu, column, w);
+                });
+            assert!(flat.iter().flat_map(bits).eq(expected.iter().copied()));
+            words.extend(expected);
+        }
+        assert!(words.contains(&(-0_f64).to_bits()));
+        if workers == 1 {
+            serial = words;
+        } else {
+            assert_eq!(words, serial);
+        }
+    }
     Ok(())
 }

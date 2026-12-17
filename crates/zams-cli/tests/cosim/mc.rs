@@ -73,6 +73,107 @@ fn backends() -> Vec<(&'static str, String)> {
 }
 
 #[test]
+fn embedded_ie_inherits_external_defaults_in_standalone_sweep_and_mc() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "simulator lang=spectre
+Rpad (pad 0) resistor r=1k
+amsd { ie scope=top vsup=1.2 }
+run tran stop=10p",
+    );
+    b.put("config.json", r#"{"ie_cards":{"*":{"rhi":200}}}"#);
+    b.put(
+        "map.json",
+        r#"{"instance":"top","d2a":[{"port":"drive","node":"pad"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(output wire drive); assign drive = 1'b1; endmodule",
+    );
+    let flags = &["--config", "config.json", "--probe", "v(pad)"][..];
+    let cold = success(b.run(&[&["cosim"][..], INPUT, flags].concat()));
+    let pad = cold
+        .lines()
+        .find_map(|line| line.strip_prefix("v(pad) = "))
+        .unwrap();
+    // No vdd node exists. The embedded 1.2 V supply drives 1 kOhm through 200 Ohm.
+    assert!((pad.parse::<f64>().unwrap() - 1.).abs() < 1e-6, "{cold}");
+    for csv in [
+        success(b.run(&[&["cosim", "--sweep"][..], INPUT, flags].concat())),
+        success(mc(&b, "1", "1", flags)),
+    ] {
+        let mut lines = csv.lines();
+        let index = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|s| s == "v(pad)")
+            .unwrap();
+        let value = lines.next().unwrap().split(',').nth(index).unwrap();
+        assert_eq!(
+            value.parse::<f64>().unwrap(),
+            pad.parse::<f64>().unwrap(),
+            "{csv}"
+        );
+    }
+}
+
+#[test]
+fn conditional_embedded_ie_sweep_is_rejected_instead_of_reusing_nominal_supply() {
+    let b = Bench::new();
+    b.put("ie12.scs", "amsd { ie scope=top vsup=1.2 }\n");
+    b.put("ie18.scs", "amsd { ie scope=top vsup=1.8 }\n");
+    b.put(
+        "dut.sp",
+        "simulator lang=spectre
+parameters mode=0
+Rpad (pad 0) resistor r=1k
+if (mode == 0) { include \"ie12.scs\" }
+else { include \"ie18.scs\" }
+simulator lang=spice
+.step param mode list 0 1
+simulator lang=spectre
+run tran stop=10p",
+    );
+    b.put(
+        "map.json",
+        r#"{"instance":"top","d2a":[{"port":"drive","node":"pad"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(output wire drive); assign drive = 1'b1; endmodule",
+    );
+    let out = b.run(&[&["cosim", "--sweep"][..], INPUT, &["--probe", "v(pad)"]].concat());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("embedded amsd IE settings"),
+        "expected conditional amsd IE sweep rejection, got {out:?}"
+    );
+    // Absent amsd (None) vs explicit global vsup=auto also differ in auto-domain behavior.
+    b.put("ie_none.scs", "\n");
+    b.put("ie_auto.scs", "amsd { ie vsup=auto }\n");
+    b.put(
+        "dut.sp",
+        "simulator lang=spectre
+parameters mode=0
+Rpad (pad 0) resistor r=1k
+if (mode == 0) { include \"ie_none.scs\" }
+else { include \"ie_auto.scs\" }
+simulator lang=spice
+.step param mode list 0 1
+simulator lang=spectre
+run tran stop=10p",
+    );
+    let out = b.run(&[&["cosim", "--sweep"][..], INPUT, &["--probe", "v(pad)"]].concat());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("embedded amsd IE settings"),
+        "expected absent vs vsup=auto amsd sweep rejection, got {out:?}"
+    );
+}
+
+#[test]
 fn run_zero_matches_standalone_and_batch_bytes_match_across_backends() {
     let b = bench();
     let mut baseline = None;

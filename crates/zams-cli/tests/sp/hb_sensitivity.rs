@@ -203,7 +203,7 @@ fn sg13g2_pa_with_varactor_gain_hd2_hd3_against_central_fd() {
         return;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sp/hb_sensitivity.py");
-    assert!(Command::new("python3")
+    assert!(Command::new(crate::PYTHON)
         .args(["-B", "-E", "-s"])
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))

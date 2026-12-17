@@ -541,7 +541,7 @@ fn model_card_parentheses_preserve_expressions_and_continuations() -> Result<()>
 .MODEL fet NMOS (
 + LEVEL = {base + (2 * 2)}
 + VTH0 = max(0.4, 0.5) )
-.model native mos4 ( label=\"a)b\" )
+.model native mos4 ( label=\"a,b)c\" )
 .end",
     )?;
     let input = Cards::load(&path)?;
@@ -556,7 +556,7 @@ fn model_card_parentheses_preserve_expressions_and_continuations() -> Result<()>
     );
     assert_eq!(
         deck.models["native"].strings,
-        [("label".into(), "a)b".into())]
+        [("label".into(), "a,b)c".into())]
     );
     Ok(())
 }
@@ -601,6 +601,10 @@ fn model_card_rejects_malformed_headers_and_parameter_lists() {
         (".model m nmos(level=54 vth0=(1+2)", "unclosed"),
         (".model m nmos(level=54))", "unmatched"),
         (".model m D(is=)", "value"),
+        (".model m D(is=,1p)", "value"),
+        (".model m D(,is=1p)", "value"),
+        (".model m nmos(level=54,,vth0=.4)", "value"),
+        (".model m mos4(vth0=.4,)", "value"),
     ] {
         for result in [elaborate(card), parse_spice_cards(&cards(card))] {
             let err = result.expect_err(card).to_string();
@@ -923,6 +927,30 @@ XB a pair";
             assert_eq!(v["mismatch"], 0.);
             assert_eq!(v["process"], first[&name]["process"]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn swept_bin_edge_reselects_models_and_rebinds_their_parameters() -> Result<()> {
+    let input = cards(
+        ".param edge=1
+.step param edge list 2 3 1 2
+.model core.1 mos4 lmin=0 lmax=2 wmin=0 wmax={edge} marker={10+edge}
+.model core.2 mos4 lmin=0 lmax=2 wmin={edge} wmax=4 marker={20+edge}
+M1 d g 0 0 core l=1 w=2",
+    );
+    let template = Template::new(&input, 0)?;
+    for (point, (bin, marker)) in [(2, 22.), (1, 13.), (2, 21.), (2, 22.)]
+        .into_iter()
+        .enumerate()
+    {
+        let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
+        let name = &deck.elements()[0].args[0];
+        assert_eq!(name, &format!("core%2e{bin}"));
+        assert!(deck.models[name]
+            .numeric
+            .contains(&("marker".into(), marker)));
     }
     Ok(())
 }

@@ -228,7 +228,7 @@ pub(super) fn assignments(
 ) -> Result<()> {
     let expected = format!("expected {cmd} V(node)=value");
     // Split V(node) into V and (node) just as the solver reader does.
-    let fields = scan_fields(args, Fields::Initial).map_err(|e| format!("{expected}: {e}"))?;
+    let fields = scan_fields(args, Fields::Assignments).map_err(|e| format!("{expected}: {e}"))?;
     let mut rest = fields.as_slice();
     loop {
         let [kind, pin, tail @ ..] = rest else {

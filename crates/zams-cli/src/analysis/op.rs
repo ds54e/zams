@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
+use super::{dc_circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
 use crate::deck::{osdi_instance, ModelCache};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -53,14 +53,7 @@ fn descriptor_fields(json: bool, source: &str, info: ModelInfo<'_>) -> String {
 }
 
 fn warn_extensions(table: &mut Table, info: ModelInfo<'_>) {
-    for extension in info.unsupported_extensions {
-        let warning = format!(
-            r#"{{{}"severity":"warning","code":"osdi_unsupported_extension","osdi_version":"{}","descriptor":{},"extension":{},"action":"ignored"}}"#,
-            crate::JSON_V1_PREFIX,
-            info.version,
-            crate::quoted(info.name),
-            crate::quoted(extension)
-        );
+    for warning in crate::native::extension_warnings(info, false) {
         if !table.osdi_warnings.contains(&warning) {
             table.osdi_warnings.push(warning);
         }
@@ -128,6 +121,7 @@ pub(super) fn table(
     op_info: bool,
     sweep: Option<SourceSweep>,
     table: &mut Table,
+    workers: usize,
 ) -> Result<()> {
     let specs = if command == "dc" {
         &deck.measures[..]
@@ -141,7 +135,8 @@ pub(super) fn table(
     };
     let axes = axes.iter().copied().map(str::to_owned);
     if !op_info && selected.is_none() && matches!(command, "dc" | "op") && deck.save_currents() {
-        let c = circuit(deck)?;
+        let c = dc_circuit(deck, workers)?;
+        table.osdi_warnings.extend(deck.osdi_warnings(false));
         let currents = deck.saved_currents(&c);
         if currents.is_empty() {
             return Err(".option savecurrents: no named branch currents available".into());
@@ -184,7 +179,7 @@ pub(super) fn table(
         .chain(metadata)
         .chain(&MOS_COLUMNS[1..]);
     table.columns(axes.chain(columns.copied().map(str::to_owned)))?;
-    let c = circuit(deck)?;
+    let c = dc_circuit(deck, workers)?;
     let mut devices = Vec::new();
     for (index, element) in instances {
         let name = deck.display_name(&element.name);

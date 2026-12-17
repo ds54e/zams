@@ -136,7 +136,7 @@ fn jitter_psp103_cp_pll_ngspice47() {
         .unwrap()
         .canonicalize()
         .unwrap();
-    let output = std::process::Command::new("python3")
+    let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .current_dir(&b.0)
         .arg(fixtures.join("pll_jitter.py"))

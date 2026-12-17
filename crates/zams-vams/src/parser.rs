@@ -1,5 +1,8 @@
 //! Recursive-descent parser for the Verilog-AMS subset.
 
+mod config;
+pub use config::{parse_config, ConfigAction, ConfigDecl, ConfigRule, ConfigSelector, InstanceUse};
+
 use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
@@ -448,9 +451,32 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&TokenKind::Semi, "';'");
                 }
-                TokenKind::Contribute => self.reject_outside_contribution(),
-                _ => {
+                _ if self.looks_like_contribution() => self.reject_outside_contribution(),
+                TokenKind::Semi => {
                     self.bump();
+                }
+                _ => {
+                    let token = self.bump();
+                    if !self.errors.last().is_some_and(|d| d.span == token.span) {
+                        self.errors.push(Diagnostic::error(
+                            "VAMS-L002",
+                            token.span,
+                            format!(
+                                "unexpected '{}' in discipline '{}', expected domain, potential or flow",
+                                &self.src[token.span.start..token.span.end], decl.name
+                            ),
+                        ));
+                    }
+                    // Recover at the next clause without consuming a new declaration.
+                    while !self.at_discipline_boundary()
+                        && !matches!(
+                            self.peek_kind(),
+                            TokenKind::Potential | TokenKind::Flow | TokenKind::Domain
+                        )
+                        && !self.eat(&TokenKind::Semi)
+                    {
+                        self.bump();
+                    }
                 }
             }
         }
@@ -549,6 +575,7 @@ impl<'a> Parser<'a> {
 
         let mut nets = Vec::new();
         let mut branches = Vec::new();
+        let mut assignments = Vec::new();
         let mut analog_blocks = Vec::new();
 
         while !matches!(
@@ -567,6 +594,14 @@ impl<'a> Parser<'a> {
                     if let Some(decl) = self.parse_branch_decl() {
                         branches.push(decl);
                     }
+                }
+                TokenKind::Ident(keyword) if keyword == "assign" => {
+                    self.bump();
+                    let (lhs, lhs_span) = self.expect_ident("continuous assignment target")?;
+                    self.expect(&TokenKind::Eq, "'=' in continuous assignment")?;
+                    let rhs = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, "';' after continuous assignment");
+                    assignments.push(ContinuousAssign { lhs, lhs_span, rhs });
                 }
                 TokenKind::Analog => {
                     if let Some(ab) = self.parse_analog_block() {
@@ -596,6 +631,7 @@ impl<'a> Parser<'a> {
             params,
             nets,
             branches,
+            assignments,
             analog_blocks,
             span: start,
         })
@@ -2223,6 +2259,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parameter_defaults_preserve_precedence_and_nested_conditionals() {
+        for (expression, expected) in [
+            ("16 / 4 / 2 + 3 * 2", 8.),
+            ("1 + 2 << 2", 12.),
+            ("1 || 0 && 0 ? 7 : 8", 7.),
+            ("1 ? 0 : 1 ? 2 : 3", 0.),
+            ("0 ? 1 : 1 ? 4 : 5", 4.),
+        ] {
+            let source = format!("module m(); parameter real p = {expression}; endmodule");
+            for parse in [parse_vams, parse_typed_source] {
+                let file = parse(&source).unwrap();
+                let TopItem::Module(module) = &file.items[0] else {
+                    panic!("expected module");
+                };
+                assert_eq!(
+                    eval_const_expr(&module.params[0].default),
+                    Some(expected),
+                    "{expression}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compact_model_system_functions_parse_in_expressions() {
         let source = r#"module model(inout electrical p);
             parameter real width = 1;
@@ -2337,6 +2397,7 @@ mod tests {
             ("V(|3|) <+ 4;", "positive branch terminal"),
             ("I(p) <+ V(p,|)|;", "negative branch terminal"),
             ("V(p) |=| 3;", "expected '<+'"),
+            ("I(p) <+ 1 ? 2 |;|", "expected ':'"),
             ("I(p) <+ |;|", "right-hand side"),
             ("I(p) <+ V(p) |<+| 2;", "chained"),
         ] {
@@ -2575,6 +2636,28 @@ mod tests {
             assert_eq!(err.code, "VAMS-PAR016");
             assert_eq!((err.span.line, err.span.col), (2, 3));
             assert!(err.message.contains(directive), "{err}");
+        }
+    }
+
+    #[test]
+    fn windows_include_diagnostics_preserve_paths_and_crlf_locations() {
+        for path in [
+            r"C:\Model Kit\部品.vams",
+            r"\\server\share\custom.vams",
+            r"\\?\C:\Model Kit\disciplines.vams",
+            r"\\?\UNC\server\共有 モデル\constants.vams",
+        ] {
+            let directive = format!("`include \"{path}\"");
+            let src = format!(
+                "\u{feff}`include \"disciplines.vams\"\r\n  {directive} // external\r\nmodule m; endmodule\r\n"
+            );
+            for (typed, code) in [(false, "VAMS-PAR016"), (true, "VAMS-TYPE001")] {
+                let err = &parse_source(&src, typed).unwrap_err()[0];
+                assert_eq!(err.code, code);
+                assert_eq!((err.span.line, err.span.col), (2, 3));
+                assert_eq!(err.span.start, src.find(&directive).unwrap());
+                assert!(err.message.ends_with(&directive), "{err}");
+            }
         }
     }
 

@@ -609,7 +609,11 @@ V1 x 0 2"
             {
                 let (deck, _, measures, four, ..) =
                     plan.elaborate(point, &mut Default::default())?;
-                assert_eq!(plan.trial_coordinates(point, 0)?["alter"], epoch);
+                assert_eq!(
+                    plan.trial_coordinates(point, 0, crate::spectre::statistics::Variation::All)?
+                        ["alter"],
+                    epoch
+                );
                 assert_eq!(deck.tran, Some((1e-9, stop)));
                 assert_eq!(
                     measures

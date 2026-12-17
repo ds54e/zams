@@ -92,6 +92,74 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo test --offline --locked --workspace
 
+  test-windows:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    timeout-minutes: 75
+    runs-on: windows-latest
+    steps:
+      - name: Preserve LF line endings for SHA-256 seals
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust 1.100.0
+        shell: bash
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - name: Configure MSVC Build Tools (cl.exe)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "MSVC Build Tools not found" }
+          $origPath = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $env:PATH.Split(';')) { if ($p) { [void]$origPath.Add($p.TrimEnd('\')) } }
+          $msvcLink = (Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe') | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $msvcLink) { throw "MSVC link.exe not found" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              $name, $value = $matches[1], $matches[2]
+              if ($name -ieq 'PATH') {
+                $value.Split(';') | Where-Object { $_ -and -not $origPath.Contains($_.TrimEnd('\')) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($name -in @('INCLUDE','LIB','LIBPATH','VCINSTALLDIR','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir')) {
+                "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
+      - name: Install MSYS2 Icarus Verilog
+        shell: pwsh
+        run: |
+          & 'C:\msys64\usr\bin\pacman.exe' -S --noconfirm mingw-w64-ucrt-x86_64-iverilog
+          'C:\msys64\ucrt64\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $pyDir = Get-ChildItem 'C:\hostedtoolcache\windows\Python\3.*\x64' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+          if ($pyDir) { $pyDir.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+      - name: Fetch and test workspace on Windows x64
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --offline --locked --workspace -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build static-CRT Windows release CLI and run smoke checks
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.5.2"
+          ./target/release/zams-bench.exe --verify
+          ./target/release/zams.exe floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
+            --period 1n --seam x3,x0 --cells 4 > floquet.csv
+          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
+                   NF != 6 || $6 + 0 >= 0 { exit 1 }
+                   END { if (NR != 17) exit 1 }' floquet.csv
+          ./target/release/zams.exe cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
+            --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
+            --connect crates/zams-cli/tests/cosim/map.json \
+            --wave-out sar.xwf2 --event-log sar.events | grep -F "SAR code 101"
+
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
     needs: [docs]
@@ -113,7 +181,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.5.1"
+        run: test "$(./target/release/zams --version)" = "zams 0.5.2"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench
@@ -142,7 +210,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, test, release]
+    needs: [docs, lint, test, test-windows, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -152,6 +220,7 @@ jobs:
           RUN_CODE: ${{ needs.docs.outputs.run_code }}
           LINT_RES: ${{ needs.lint.result }}
           TEST_RES: ${{ needs.test.result }}
+          WIN_RES: ${{ needs.test-windows.result }}
           REL_RES: ${{ needs.release.result }}
         run: |
           set -euo pipefail
@@ -159,9 +228,11 @@ jobs:
           if [[ "$RUN_CODE" == "false" ]]; then
             test "$LINT_RES" = "skipped"
             test "$TEST_RES" = "skipped"
+            test "$WIN_RES" = "skipped"
             test "$REL_RES" = "skipped"
           else
             test "$LINT_RES" = "success"
             test "$TEST_RES" = "success"
+            test "$WIN_RES" = "success"
             test "$REL_RES" = "success"
           fi

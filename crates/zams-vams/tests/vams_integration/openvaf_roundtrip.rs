@@ -330,3 +330,52 @@ fn incompatible_discipline_aliases_fail_before_flattening() {
         }
     }
 }
+
+#[test]
+fn noise_labels_preserve_utf8_and_verilog_escapes() {
+    let src = r#"module noise_labels(inout electrical p);
+        analog I(p) <+ white_noise(1e-12, "µΩ é \"sense\" \\");
+        endmodule"#;
+    let opts = ElaborateOptions::default();
+    let (ir, typed) = lower(src, &opts);
+    let va = ir.emit_openvaf_va();
+    let imported = compile_typed_vams(&va, &opts).unwrap();
+    for model in [&typed, &imported] {
+        assert_eq!(
+            model.noise_rows()[0].label.as_deref(),
+            Some("µΩ e\u{301} \"sense\" \\")
+        );
+    }
+    compile_osdi_if_available(&ir.module_name, &va);
+}
+
+#[test]
+fn integer_assignment_rounds_before_signed_word_wrap() {
+    let src = "module quantizer(inout electrical p);
+        integer sample;
+        analog begin
+            sample = V(p);
+            I(p) <+ sample;
+            I(p) <+ sample / 2.0;
+        end endmodule";
+    let mut opts = ElaborateOptions::default();
+    opts.lint.strict_discontinuity = false;
+    let (ir, typed) = lower(src, &opts);
+    // Adding 0.5 before truncation would round this neighbor up to one.
+    let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
+    for (bias, sample) in [
+        (below_half, 0.),
+        (-below_half, 0.),
+        (0.5, 1.),
+        (-0.5, -1.),
+        (2147483647.5, -2147483648.),
+        (-2147483648.5, 2147483647.),
+    ] {
+        check_currents(&typed, bias, &[sample, sample / 2.]);
+    }
+    let va = ir.emit_openvaf_va();
+    assert!(va.contains("sample = quantizer_$iint(V(p));"), "{va}");
+    assert!(va.contains("magnitude - whole >= 0.5"), "{va}");
+    assert!(va.contains("I(p) <+ (sample / 2e0);"), "{va}");
+    compile_osdi_if_available(&ir.module_name, &va);
+}

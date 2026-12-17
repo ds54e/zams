@@ -221,7 +221,7 @@ impl<'a> Lexer<'a> {
         let mut quoted = false;
         while let Some(c) = self.peek() {
             match (quoted, c, self.peek2()) {
-                (_, b'\n', _) | (false, b'/', Some(b'/')) => break,
+                (_, b'\r', Some(b'\n')) | (_, b'\n', _) | (false, b'/', Some(b'/')) => break,
                 (false, b'/', Some(b'*')) => {
                     rest.push_str(&self.src[start..self.pos]);
                     rest.push(' ');
@@ -232,7 +232,7 @@ impl<'a> Lexer<'a> {
                     }
                     continue;
                 }
-                (true, b'\\', Some(next)) if next != b'\n' => {
+                (true, b'\\', Some(next)) if !matches!(next, b'\r' | b'\n') => {
                     self.bump();
                 }
                 (_, b'"', _) => quoted = !quoted,
@@ -281,25 +281,31 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     let mut val = String::new();
                     let mut closed = false;
+                    // Copy UTF-8 runs between ASCII delimiters without
+                    // interpreting individual bytes as Unicode scalars.
+                    let mut start = self.pos;
                     while let Some(c) = self.bump() {
+                        if !matches!(c, b'"' | b'\\') {
+                            continue;
+                        }
+                        val.push_str(&self.src[start..self.pos - 1]);
                         if c == b'"' {
                             closed = true;
                             break;
                         }
-                        if c == b'\\' {
-                            if let Some(esc) = self.bump() {
-                                match esc {
-                                    b'n' => val.push('\n'),
-                                    b't' => val.push('\t'),
-                                    b'r' => val.push('\r'),
-                                    b'"' => val.push('"'),
-                                    b'\\' => val.push('\\'),
-                                    other => val.push(other as char),
-                                }
+                        match self.peek() {
+                            Some(b'n') => val.push('\n'),
+                            Some(b't') => val.push('\t'),
+                            Some(b'r') => val.push('\r'),
+                            Some(b'"') => val.push('"'),
+                            Some(b'\\') => val.push('\\'),
+                            _ => {
+                                start = self.pos;
+                                continue;
                             }
-                        } else {
-                            val.push(c as char);
                         }
+                        self.bump();
+                        start = self.pos;
                     }
                     if !closed {
                         self.errors.push(Diagnostic::error(
@@ -601,6 +607,55 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_include_paths_stay_literal_inside_directive_quotes() {
+        for path in [
+            r"C:\new kit\tt\ref.va",
+            r"\\server\共有\models//tt.va",
+            r"\\?\UNC\server\share\部品.vams",
+        ] {
+            let quoted = format!("\"{path}\"");
+            let src = format!("`include /* vendor */ {quoted} // comment\r\nmodule m; endmodule");
+            let tokens = tokenize(&src).unwrap();
+            assert_eq!(
+                tokens[0].kind,
+                TokenKind::Directive {
+                    name: "include".into(),
+                    rest: quoted,
+                }
+            );
+            assert_eq!((tokens[1].span.line, tokens[1].span.col), (2, 1));
+        }
+    }
+
+    #[test]
+    fn directive_spans_exclude_line_endings_but_keep_physical_offsets() {
+        for ending in ["\n", "\r\n"] {
+            for directive in [r#"`include "C:\kit\温度.va""#, r#"`include "unfinished\"#] {
+                let src = format!("{directive}{ending}  module m; endmodule");
+                let tokens = tokenize(&src).unwrap();
+                assert_eq!(tokens[0].span.end, directive.len());
+                let next = tokens[1].span;
+                assert_eq!((next.line, next.col), (2, 3));
+                assert_eq!(next.start, src.find("module").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn string_escapes_keep_utf8_boundaries_and_byte_offsets() {
+        let src = r#""温度\nµ\tΩ\r\"λ\\π" next"#;
+        let tokens = tokenize(src).unwrap();
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::StringLit("温度\nµ\tΩ\r\"λ\\π".into())
+        );
+        assert_eq!(tokens[0].span.end, src.find(" next").unwrap());
+        let errors = tokenize("\"温度\\").unwrap_err();
+        assert_eq!(errors[0].code, "VAMS-LEX002");
+        assert_eq!(errors[0].span.end, "\"温度\\".len());
+    }
 
     #[test]
     fn scale_suffix_cannot_overflow_a_finite_literal() {

@@ -1141,6 +1141,45 @@ mod tests {
     }
 
     #[test]
+    fn snap_guard_requires_rearming_before_each_return_crossing() {
+        let mut guard = ratio_receiver();
+        guard.epsilon_g = 0.125;
+        guard.epsilon_arm = 0.6875;
+        guard.initialize(&[0., 1., 0.]);
+        // Trip at 1/8 and 7/8. Rearming the opposite edge requires
+        // a wider excursion to 1/16 or 15/16 respectively.
+        let mut sample = |time: f64, pad, expected: Option<Logic>| {
+            let edge = guard.jump(time, &[pad, 1., 0.]);
+            assert_eq!(
+                edge.map(|e| (e.time.to_bits(), e.value)),
+                expected.map(|level| (time.to_bits(), level)),
+                "pad={pad} at {time}"
+            );
+        };
+        sample(0., 0.875_f64.next_down(), None);
+        sample(1., 0.875, Some(Logic::High));
+        sample(2., 0.9375_f64.next_down(), None);
+        sample(3., 0.125, None);
+        sample(4., 0.9375, None);
+        sample(5., 0.125_f64.next_up(), None);
+        sample(6., 0.125, Some(Logic::Low));
+        sample(7., 0.0625 + f64::EPSILON, None);
+        sample(8., 0.875, None);
+        sample(9., 0.0625, None);
+        sample(10., 0.875, Some(Logic::High));
+    }
+
+    #[test]
+    fn zero_delay_jump_preserves_signed_zero_timestamp() {
+        let mut guard = ratio_receiver();
+        guard.initialize(&[0., 1., 0.]);
+        guard.tx = -0.;
+        let edge = guard.jump(-0., &[1., 1., 0.]).unwrap();
+        assert_eq!(edge.time.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(edge.value, Logic::High);
+    }
+
+    #[test]
     fn dwell_completes_at_a_rounded_interval_endpoint() {
         for target in [Logic::High, Logic::X] {
             let mut g = ratio_receiver();

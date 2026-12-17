@@ -1,3 +1,5 @@
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 use zams_solve::*;
 
 #[path = "support/osdi_dir.rs"]
@@ -240,29 +242,15 @@ fn colored_resistor() -> Result<CircuitBuilder> {
 }
 
 fn native_fixture(source: &str, flags: &[&str]) -> Result<CircuitBuilder> {
-    use std::{path::Path, process::Command};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let library = std::env::temp_dir().join(format!(
-        "x4-native-{}-{}.osdi",
-        std::process::id(),
-        std::thread::current().name().unwrap()
-    ));
-    let mut cc = Command::new("cc");
-    assert!(cc
-        .args(flags)
-        .args(["-O2", "-fPIC", "-shared", "-DVERSION_04", "-I"])
-        .arg(root.join("../zams-osdi/tests/osdi_mock"))
-        .arg(root.join(source))
-        .arg("-o")
-        .arg(&library)
-        .status()
-        .unwrap()
-        .success());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let library = native::build_dir().join("x4-native.osdi");
+    let mut flags = flags.to_vec();
+    flags.push("-DVERSION_04");
+    native::compile(&root.join(source), &library, &flags);
     let mut b = CircuitBuilder::new();
     unsafe {
         b.load_osdi_library(&library)?;
     }
-    std::fs::remove_file(library).unwrap();
     Ok(b)
 }
 

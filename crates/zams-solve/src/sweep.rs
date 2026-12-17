@@ -3,7 +3,7 @@ use super::dc::DcScratch;
 use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode, Node};
 use crate::linear::Backend;
 use crate::sparse_lu::SparseLuBackend;
-use crate::{error, Complex64, DcSweep, Result, SensOutput};
+use crate::{error, Complex64, DcSweep, Result, SensOutput, SpiceDeck, SpiceLine};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug)]
@@ -67,8 +67,7 @@ pub struct AcPoint {
     pub x: Vec<Complex64>,
 }
 
-// Indexed grids avoid accumulated roundoff. Snap only an on-grid endpoint
-// whose interval count rounded slightly away from an integer.
+// Indexed grids avoid accumulated roundoff. Keep every index exactly representable.
 fn validate_span(span: f64) -> Result<()> {
     if !(0.0..((1_u64 << 53) as f64).min(usize::MAX as f64)).contains(&span) {
         return Err(error("unrepresentable sweep size"));
@@ -84,6 +83,61 @@ fn log_intervals(span: f64) -> Result<(usize, bool)> {
         if aligned { nearest } else { span.floor() } as usize,
         aligned,
     ))
+}
+
+impl SpiceDeck {
+    /// Bind a deferred `.dc` or control-block `dc` command at this deck point.
+    /// Call once per selected command, before attaching measurements. A second
+    /// sweep cannot replace the grid of an earlier measurement. A nested sweep
+    /// declared in one command is still a single analysis.
+    pub fn bind_dc_sweep(&mut self, card: &SpiceLine) -> Result<()> {
+        let diagnostic = |message: &str| match &card.source {
+            Some(origin) => error(format!("{origin}: {message}")),
+            None => error(message),
+        };
+        if self.dc.is_some() || self.dc2.is_some() || self.dc_list.is_some() {
+            return Err(diagnostic("only one DC sweep is supported per deck"));
+        }
+        let mut text = card.text.trim().to_ascii_lowercase();
+        let command = text.split_whitespace().next().unwrap_or_default();
+        if !matches!(command, ".dc" | "dc") {
+            return Err(diagnostic("expected a DC sweep command"));
+        }
+
+        // A deferred control command has already been identified as an
+        // analysis. Make it explicit when replaying outside .control, where
+        // a bare Dc is also a valid diode name.
+        if command == "dc" {
+            text.insert(0, '.');
+        }
+
+        // Reuse the ordinary card parser for expressions, comma separators,
+        // and the bitwise check before converting a LIST to a regular grid.
+        // Round-trip resolved values (including -0) without engineering units.
+        let mut lines = Vec::with_capacity(self.parameters.len() + 2);
+        for (key, value) in &self.parameters {
+            lines.push(SpiceLine {
+                text: format!(".param {key}={value}"),
+                source: None,
+            });
+        }
+        if !self.parameters.contains_key("temper") {
+            let temp = self.options.get("temp").map_or("27", String::as_str);
+            lines.push(SpiceLine {
+                text: format!(".param temper={temp}"),
+                source: None,
+            });
+        }
+        lines.push(SpiceLine {
+            text,
+            source: card.source.clone(),
+        });
+        let bound = crate::parse_spice_lines(lines)?;
+        self.dc = bound.dc;
+        self.dc2 = bound.dc2;
+        self.dc_list = bound.dc_list;
+        Ok(())
+    }
 }
 
 impl DcSweep {
@@ -128,18 +182,22 @@ impl DcSweep {
             stop / step - start / step
         };
         validate_span(span)?;
-        // Subtraction can lose most of the significant bits at a large DC
-        // offset. Budget roundoff in source units, scaling before addition
-        // to avoid overflow, and never snap a substantial fraction of a step.
         let nearest = span.round();
-        let eps = f64::EPSILON;
-        let tolerance = (eps * start.abs() + eps * stop.abs() + (eps * nearest) * step.abs())
-            .min(step.abs() / 8.);
-        let aligned = nearest > 0. && (step.mul_add(nearest, start) - stop).abs() <= tolerance;
+        let aligned = self.aligned(nearest, stop);
         Ok((
             if aligned { nearest } else { span.floor() } as usize,
             aligned,
         ))
+    }
+
+    fn aligned(&self, index: f64, target: f64) -> bool {
+        // Budget roundoff in source units, scaling before addition to
+        // avoid overflow. Never snap a substantial fraction of a step.
+        let eps = f64::EPSILON;
+        let tolerance =
+            (eps * self.start.abs() + eps * target.abs() + (eps * index) * self.step.abs())
+                .min(self.step.abs() / 8.);
+        index > 0. && (self.step.mul_add(index, self.start) - target).abs() <= tolerance
     }
 
     /// Applied source values in continuation order, including an on-grid stop.
@@ -148,11 +206,22 @@ impl DcSweep {
         let Self {
             start, stop, step, ..
         } = *self;
+        // Decimal inputs can leave a small FMA residual at a nominal
+        // zero crossing. Use the same alignment budget as an explicit
+        // zero stop, without disturbing either signed endpoint.
+        let zero = if start.is_sign_negative() != stop.is_sign_negative() {
+            let index = (-start / step).round();
+            self.aligned(index, 0.).then_some(index as usize)
+        } else {
+            None
+        };
         grid(n + 1, step > 0., |k| {
             if k == 0 {
                 start
             } else if k == n && aligned {
                 stop
+            } else if Some(k) == zero {
+                0.
             } else {
                 step.mul_add(k as f64, start)
             }
@@ -600,8 +669,10 @@ impl Circuit {
             let mut scratch = DcScratch::new();
             for (row, &y) in rows.iter().enumerate() {
                 let row_start = points.len();
+                let outer_bias = outer_source.swept(y)?;
                 let mut previous = None;
-                if let Some((index, image)) = anchor.take() {
+                let mut prev_bias = None;
+                if let Some((index, bias, image)) = anchor.take() {
                     if !switch_states.is_empty() {
                         let switches = std::sync::Arc::make_mut(&mut c.switches);
                         for (s, on) in switches.iter_mut().zip(switch_states.drain(..)) {
@@ -610,13 +681,22 @@ impl Circuit {
                     }
                     c.native_restore(&image)?;
                     previous = Some(index);
+                    prev_bias = Some(bias);
                 }
                 for (column, &x) in columns.iter().enumerate() {
                     let guess = previous
                         .map_or(self.core.init.as_slice(), |i: usize| points[i].x.as_slice());
+                    let inner_bias = inner_source.swept(x)?;
+                    // Warm subdivision varies only the primary source. At a
+                    // row boundary the anchor has the same inner coordinate.
+                    let (moving, fixed) = if column == 0 {
+                        (outer_bias, inner_bias)
+                    } else {
+                        (inner_bias, outer_bias)
+                    };
                     let terms = DcTerms {
-                        swept: Some(inner_source.swept(x)?),
-                        swept2: Some(outer_source.swept(y)?),
+                        swept: Some(moving),
+                        swept2: Some(fixed),
                         cold_init: previous.is_none(),
                         ..DcTerms::CLEAN
                     };
@@ -635,7 +715,7 @@ impl Circuit {
                         predictor.predict(c, x, history)
                     };
                     let solution = c
-                        .sweep_bias(guess, seed, backend, terms, None, &mut scratch)
+                        .sweep_bias(guess, seed, backend, terms, prev_bias, &mut scratch)
                         .map_err(|e| {
                             error(format!(
                                 "DC sweep {}={x}, {}={y}: {e}",
@@ -650,9 +730,10 @@ impl Circuit {
                     });
                     if column == 0 && row + 1 < rows.len() {
                         switch_states.extend(c.switches.iter().map(|s| s.on));
-                        anchor = Some((index, c.native_snapshot()));
+                        anchor = Some((index, outer_bias.1, c.sweep_snapshot()));
                     }
                     previous = Some(index);
+                    prev_bias = Some(inner_bias.1);
                 }
             }
             Ok(points)
@@ -792,6 +873,89 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::{api::AmsError, parse_netlist};
+
+    fn command(text: &str) -> SpiceLine {
+        SpiceLine {
+            text: text.into(),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn deferred_list_uses_the_active_mixed_deck_temperature() -> Result<()> {
+        use std::path::Path;
+        let template = crate::SpiceTemplate::spectre(
+            "simulator lang=spectre
+vin (a 0) vsource dc=0
+simulator lang=spice
+.temp -0 27 77",
+            Path::new("corner.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?
+        .unwrap();
+        let card = command(".dc vin LIST {0.4+temper*1m} 0.5");
+        for (i, temp) in [-0.0_f64, 27., 77.].into_iter().enumerate() {
+            let mut deck = template.point(i)?;
+            let mut direct = deck.clone();
+            direct.bind_dc_sweep(&command(".dc vin LIST {temper}"))?;
+            assert_eq!(direct.dc.unwrap().start.to_bits(), temp.to_bits());
+            deck.bind_dc_sweep(&card)?;
+            assert_eq!(
+                deck.dc.unwrap().start.to_bits(),
+                (0.4 + temp * 1e-3).to_bits()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_dc_cannot_replace_a_measurement_grid() -> Result<()> {
+        for first in ["dc V1 0 1 0.5", ".dc V1 LIST 0 1 0"] {
+            let mut deck = SpiceDeck::default();
+            deck.bind_dc_sweep(&command(first))?;
+            for second in ["dc V2 0 1 0.5", ".dc V2 list 0 1 0"] {
+                let err = deck.bind_dc_sweep(&command(second)).unwrap_err();
+                assert!(err.to_string().contains("only one DC sweep"), "{err}");
+            }
+            assert_eq!(
+                deck.dc
+                    .map(|s| s.source)
+                    .or_else(|| deck.dc_list.map(|s| s.0))
+                    .unwrap(),
+                "v1"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_comma_list_runs_all_loaded_divider_biases() -> Result<()> {
+        let c = parse_netlist("Vin in 0 2\nR1 in out 1k\nR2 out 0 1k\nIload out 0 0.5m")?;
+        let out = c.node("out").unwrap();
+        let run = |card, workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let mut deck = SpiceDeck::default();
+            deck.bind_dc_sweep(&command(card))?;
+            let (name, values) = deck.dc_list.unwrap();
+            let points = c.dc_sweep_values(&name, &values, &Backend::Auto)?;
+            assert_eq!(points.len(), 3);
+            for (point, v) in points.iter().zip([1., 0.5, 1.5]) {
+                assert!((point.x[out.0] - v).abs() < 1e-14);
+            }
+            assert_eq!(points[0].value.to_bits(), (-0.0_f64).to_bits());
+            Ok(points
+                .into_iter()
+                .flat_map(|p| std::iter::once(p.value).chain(p.x))
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        let reference = run(".dc Iload list -0 1m -1m", 1)?;
+        for workers in [1, 20] {
+            assert_eq!(run(".dc Iload LIST, -0, 1m, -1m", workers)?, reference);
+        }
+        Ok(())
+    }
 
     fn voltage_transfer(c: &Circuit, output: &str, input: &str) -> Result<TransferFunction> {
         let probe = SensOutput::Voltage(output.into(), "0".into());
@@ -1061,6 +1225,45 @@ mod tests {
             ..inner.clone()
         };
         assert_eq!(count(&longer)?, count(&inner)? + 4 * rows.len());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_warm_sweep_subdivides_only_the_moving_scaled_source() -> Result<()> {
+        use crate::{CircuitBuilder, Source, TabulatedPassive, GROUND};
+        let mut b = CircuitBuilder::new();
+        let p = b.node("out");
+        b.device(Box::new(TabulatedPassive::resistor(
+            [p, GROUND],
+            300.,
+            &[0.5, 0.75],
+            &[300.],
+            &[1., 0.25],
+        )?));
+        b.named_current_scaled("drive", GROUND, p, Source::Dc(0.), Default::default(), 2.)?;
+        b.named_current("offset", GROUND, p, Source::Dc(0.), Default::default())?;
+        let c = b.build()?;
+        // Net current goes from -1 to +1 A. Only the scaled quarter
+        // steps hit the knee at 0.5 V before Newton starts cycling.
+        let drive = axis("drive", -1., -0., 1.);
+        let offset = axis("offset", 1., 1., 1.);
+        for workers in [1, 20] {
+            c.set_osdi_workers(workers);
+            for (inner, outer, moving_inner) in [(&drive, &offset, true), (&offset, &drive, false)]
+            {
+                let points = c.dc_sweep_nested(inner, outer, &Backend::Sparse)?;
+                assert_eq!(points.len(), 2);
+                assert_eq!(c.dc_stats().stage, 2);
+                assert_eq!(c.dc_stats().steps.sources, 4);
+                for (point, (bias, voltage)) in points.iter().zip([(-1_f64, -1_f64), (-0., 0.625)])
+                {
+                    let (x, y) = if moving_inner { (bias, 1.) } else { (1., bias) };
+                    assert_eq!(point.inner.to_bits(), x.to_bits());
+                    assert_eq!(point.outer.to_bits(), y.to_bits());
+                    assert_eq!(point.x[p.0].to_bits(), voltage.to_bits());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1601,6 +1804,64 @@ point dc
                 "{err}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_dc_and_linear_steps_share_zero_but_list_keeps_its_sign() -> Result<()> {
+        let mut deck = SpiceDeck::default();
+        deck.bind_dc_sweep(&command("dc V1 -0.009 0.009 0.001"))?;
+        let values = deck.dc.unwrap().values()?;
+        assert_eq!(values.len(), 19);
+        assert_eq!(values[9].to_bits(), 0);
+        let mut grid = crate::SweepGrid::default();
+        grid.take_card(".step", "param p -0.009 0.009 0.001", |s| {
+            Ok(s.parse::<f64>().unwrap())
+        })?;
+        assert_eq!(grid.coordinates(9)?["p"].to_bits(), 0);
+
+        let mut list = SpiceDeck::default();
+        list.bind_dc_sweep(&command(".dc V1 LIST -1 -0 1"))?;
+        assert_eq!(list.dc_list.unwrap().1[1].to_bits(), (-0_f64).to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn dc_zero_crossing_is_exact_only_for_aligned_grids() -> Result<()> {
+        let c = parse_netlist("V1 x 0 0\nR1 x 0 1k")?;
+        let x = c.node("x").unwrap().0;
+        for step in [0.001_f64, -0.001] {
+            let start = 0.009_f64.copysign(-step);
+            let sweep = axis("v1", start, 12. * step, step);
+            let grid = sweep.values()?;
+            assert_eq!(grid[9].to_bits(), 0);
+            for k in [8, 10] {
+                assert_eq!(grid[k], step.mul_add(k as f64, start));
+            }
+            let off = start + step * 1e-10;
+            assert_eq!(
+                axis("v1", off, -start, step).values()?[9],
+                step.mul_add(9., off)
+            );
+            let run = |workers| -> Result<_> {
+                c.set_osdi_workers(workers);
+                let points = c.dc_sweep(&sweep, &Backend::Auto)?;
+                assert_eq!(points[9].x[x], 0.);
+                Ok(points
+                    .iter()
+                    .flat_map(|p| p.x.iter().map(|v| v.to_bits()))
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        assert_eq!(
+            axis("v1", -0., 1., 1.).values()?[0].to_bits(),
+            (-0_f64).to_bits()
+        );
+        assert_eq!(
+            axis("v1", -1., -0., 1.).values()?[1].to_bits(),
+            (-0_f64).to_bits()
+        );
         Ok(())
     }
 

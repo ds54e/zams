@@ -61,7 +61,7 @@ impl Plant {
         let mut control = String::from(".control\n");
         for lib in &deck.libraries {
             let lib = lib.canonicalize()?;
-            writeln!(control, "pre_osdi {}", lib.display())?;
+            writeln!(control, "pre_osdi {}", crate::ngspice_path(&lib))?;
             files.insert(lib);
         }
         Ok(Self {

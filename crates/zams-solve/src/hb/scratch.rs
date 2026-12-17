@@ -29,7 +29,6 @@ impl HbMatvec {
         let dim = blocks.pattern.n;
         unpack_into(v, dim, &mut self.input);
         multiply(&mut self.input, &mut self.grid, &mut self.product);
-        self.work.resize(dim, Z::default());
         blocks.solve_into(&mut self.product, &mut self.work);
         pack_into(&self.product, out);
     }
@@ -38,7 +37,6 @@ impl HbMatvec {
 impl HbGmresScratch {
     pub(super) fn precondition(&mut self, blocks: &Blocks, mut residual: Spectrum) {
         let dim = blocks.pattern.n;
-        self.matvec.work.resize(dim, Z::default());
         blocks.solve_into(&mut residual, &mut self.matvec.work);
         self.rhs.resize((2 * residual.len() - 1) * dim, 0.);
         pack_into(&residual, &mut self.rhs);

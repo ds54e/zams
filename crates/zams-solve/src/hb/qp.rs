@@ -5,6 +5,7 @@ use super::{
     Simulator, Spectrum, TransformBuffers, WaveTerm, Z,
 };
 use crate::circuit::{finite_sample, EvalMode, FlowRequest};
+#[cfg(test)]
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Node, Result};
 use std::f64::consts::TAU;
@@ -310,6 +311,56 @@ impl Torus {
     }
 }
 
+// All retained bins share the MNA pattern and ordered wave coordinates.
+// Only the gains depend on frequency. Resolve the CSC positions once per
+// solve, keeping duplicate stamps separate to preserve addition order.
+struct QpPreconditioner {
+    waves: Vec<Vec<WaveTerm>>,
+    wave_slots: Vec<usize>,
+}
+
+impl QpPreconditioner {
+    fn prepare(blocks: &Blocks, waves: Vec<Vec<WaveTerm>>) -> Result<Self> {
+        if waves.is_empty() || waves.len() != blocks.factors.len() {
+            return Err(error("QP HB preconditioner band count mismatch"));
+        }
+        let dc = &waves[0];
+        let mut wave_slots = Vec::with_capacity(dc.len());
+        for &(row, col, _) in dc {
+            wave_slots.push(super::wave_slot(&blocks.pattern, row, col)?);
+        }
+        for band in &waves[1..] {
+            let coordinates = |&(row, col, _): &WaveTerm| (row, col);
+            if band.iter().map(coordinates).ne(dc.iter().map(coordinates)) {
+                return Err(error("QP HB preconditioner wave pattern mismatch"));
+            }
+        }
+        Ok(Self { waves, wave_slots })
+    }
+
+    fn factor(
+        &self,
+        blocks: &mut Blocks,
+        workers: usize,
+        grid: &Torus,
+        jacobians: &[Jacobian],
+    ) -> Result<()> {
+        // Use the signed mixing frequency, including for negative-frequency
+        // representatives of conjugate pairs and zero charge entries.
+        blocks.factor_with(
+            workers,
+            jacobians,
+            |i| grid.omega[i],
+            |_, i, values| {
+                for (&slot, &(_, _, gain)) in self.wave_slots.iter().zip(&self.waves[i]) {
+                    values[slot] += gain;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
 struct QpSystem {
     dc_jacobian: Jacobian,
     offset: Vec<f64>,
@@ -317,7 +368,7 @@ struct QpSystem {
     workers: Vec<Circuit>,
     grid: Torus,
     drive: Spectrum,
-    waves: Vec<Vec<WaveTerm>>,
+    preconditioner: QpPreconditioner,
 }
 
 // A worker owns its native arenas and evaluates a contiguous range of phase
@@ -458,7 +509,7 @@ impl QpSystem {
     }
 
     fn forcing(&self, i: usize, x: &[Z], gain: f64) -> Vec<(Z, f64)> {
-        let mut rhs = super::harmonic_rhs(&self.drive[i], &self.waves[i], x, gain);
+        let mut rhs = super::harmonic_rhs(&self.drive[i], &self.preconditioner.waves[i], x, gain);
         if i == 0 {
             for (row, (value, scale)) in rhs.iter_mut().enumerate() {
                 // Retain the DC roundoff scale even when large terms cancel.
@@ -708,9 +759,8 @@ impl HbNewton for QpSystem {
     }
 
     fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
-        blocks.factor(self.workers.len(), jacobians, &self.waves, |i| {
-            self.grid.omega[i]
-        })
+        self.preconditioner
+            .factor(blocks, self.workers.len(), &self.grid, jacobians)
     }
 
     fn product_into(
@@ -739,7 +789,7 @@ impl HbNewton for QpSystem {
                 }
             }
         }
-        add_waves(&self.waves, r, x);
+        add_waves(&self.preconditioner.waves, r, x);
     }
 }
 
@@ -807,6 +857,7 @@ impl Circuit {
             .collect::<Result<_>>()?;
         let jacobian = circuit.transient_jacobians(0., &dc)?;
         let mut blocks = Blocks::new(&jacobian.0, grid.indices.len())?;
+        let preconditioner = QpPreconditioner::prepare(&blocks, waves)?;
         let nonlinear = circuit.traits().nonlinear();
         let devices = HbDevices::new(&circuit);
         // Device samples retain the full bias at every nonlinear terminal.
@@ -825,17 +876,15 @@ impl Circuit {
             workers: circuit.into_phase_workers(worker_limit)?,
             grid,
             drive,
-            waves,
+            preconditioner,
         };
         if nonlinear {
             x = system.solve_nonlinear(x, &mut blocks)?;
         } else {
             system.factor(&mut blocks, std::slice::from_ref(&system.dc_jacobian))?;
-            let mut work = vec![Z::default(); x[0].len()];
-            for (i, block) in x.iter_mut().enumerate().skip(1) {
-                block.copy_from_slice(&system.drive[i]);
-                blocks.factors[i].lu.solve(block, &mut work);
-            }
+            // DC is already solved at bias. Leave its signed coordinates intact.
+            x[1..].clone_from_slice(&system.drive[1..]);
+            blocks.solve_bands(1, &mut x[1..], &mut Vec::new(), super::Operator::Forward);
         }
         let truncation_defect = system.verify(&x, [f1, f2])?;
         Ok(QpHarmonicBalance {

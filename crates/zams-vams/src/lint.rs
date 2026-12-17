@@ -459,7 +459,13 @@ fn lint_connectmodule<'a>(
         known_natures,
         terminal_code,
     );
-    scope.check_declarations(&cm.branches, &index_ports(&cm.ports), &cm.nets, diags);
+    let ports = index_ports(&cm.ports);
+    scope.check_declarations(&cm.branches, &ports, &cm.nets, diags);
+    scope.connect_ports = Some(ports);
+    for assignment in &cm.assignments {
+        scope.check_drive(&assignment.lhs, assignment.lhs_span, diags);
+        scope.check_operand(&assignment.rhs, Some("continuous assignment"), diags);
+    }
     scope.check_blocks(&cm.analog_blocks, cfg, diags);
     symbols
 }
@@ -487,7 +493,11 @@ fn lint_connectmodule_parameters(
         .copied();
     let vss = param_map.get("vss").copied().unwrap_or(0.0);
     match vsup {
-        None if has_logic && has_electrical => {
+        None if has_logic
+            && has_electrical
+            && cm.analog_blocks.is_empty()
+            && cm.assignments.is_empty() =>
+        {
             diags.push(Diagnostic::error(
                 "VAMS-L004",
                 cm.span,
@@ -773,6 +783,7 @@ fn check_instances(declarations: &[InstanceDecl], diags: &mut Vec<Diagnostic>) {
 
 struct AnalogScope<'a, 'ctx> {
     terminals: Terminals<'a>,
+    connect_ports: Option<PortMap<'a>>,
     natures: &'ctx BTreeSet<&'ctx str>,
     branches: BranchMap<'a>,
     params: &'ctx ParamMap<'a>,
@@ -797,6 +808,7 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
     ) -> Self {
         Self {
             terminals,
+            connect_ports: None,
             branches: BranchMap::new(),
             params,
             genvar: None,
@@ -928,6 +940,7 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
                     &self.variables,
                     None,
                     &mut budget,
+                    None,
                 ) {
                     if d.code == "VAMS-L006" {
                         diags.push(d);
@@ -1082,7 +1095,9 @@ fn lint_analog_stmt(
                 ));
             } else if !scope.variables.contains_key(lhs) {
                 // Event arguments must be resolved before checking their body.
-                if !scope.in_event {
+                if scope.connect_ports.is_some() {
+                    scope.check_drive(lhs, *span, diags);
+                } else if !scope.in_event {
                     diags.push(Diagnostic::error("VAMS-ELAB005", *span, format!(
                         "invalid analog assignment to '{lhs}': expected a declared real or integer variable")));
                 }
@@ -1104,11 +1119,35 @@ fn lint_analog_stmt(
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 enum Dependency {
     Constant,
+    Discrete,
     Continuous,
     Invalid,
 }
 
 impl AnalogScope<'_, '_> {
+    fn discrete_signal(&self, discipline: &str) -> bool {
+        self.disciplines.is_logic(discipline)
+            || crate::connect::canonical_discipline(discipline) == "wreal"
+    }
+
+    fn check_drive(&self, name: &str, span: Span, diags: &mut Vec<Diagnostic>) {
+        let writable = self
+            .connect_ports
+            .as_ref()
+            .and_then(|ports| ports.get(name))
+            .is_some_and(|port| port.endpoint_dir() != Some(PortDir::Input));
+        match self.terminals.get(name) {
+            Some(Terminal::Invalid) => return,
+            Some(Terminal::Declared(d, _)) if writable && self.discrete_signal(d) => return,
+            _ => {}
+        }
+        diags.push(Diagnostic::error(
+            "VAMS-L002",
+            span,
+            format!("invalid connectmodule drive '{name}': expected a logic or wreal output or inout port"),
+        ));
+    }
+
     fn is_terminal(&self, name: &str) -> bool {
         name == "0" || name.eq_ignore_ascii_case("gnd") || self.terminals.contains_key(name)
     }
@@ -1199,6 +1238,11 @@ impl AnalogScope<'_, '_> {
                 }
                 match self.terminals.get(name.as_str()) {
                     Some(Terminal::Invalid) => Invalid,
+                    Some(Terminal::Declared(d, _))
+                        if self.connect_ports.is_some() && self.discrete_signal(d) =>
+                    {
+                        Discrete
+                    }
                     Some(_) => Continuous,
                     None if name.starts_with('$') || name.eq_ignore_ascii_case("gnd") => Continuous,
                     None => {
@@ -2141,6 +2185,33 @@ module top; thermal junction; child u(junction); endmodule";
                 "I",
                 "expected an electrical discipline, actual discipline 'thermal' declared at 2:13",
             );
+        }
+    }
+
+    #[test]
+    fn behavioral_connectmodule_distinguishes_discrete_and_continuous_guards() {
+        let src = "connectmodule drive(input bits d, output electrical a);
+            analog if (d) V(a) <+ 1; else V(a) <+ 0;
+            endconnectmodule
+            discipline bits; domain discrete; enddiscipline";
+        let errors = lint_source(&parse_vams(src).unwrap(), Default::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        let continuous = src.replace("if (d)", "if (V(a))");
+        let errors = lint_source(&parse_vams(&continuous).unwrap(), Default::default());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_error(&continuous, &errors[0], "VAMS-L001", "if", "unguarded");
+    }
+
+    #[test]
+    fn behavioral_connectmodule_requires_writable_discrete_targets() {
+        for decl in ["input logic", "output electrical", "inout thermal"] {
+            let src = format!("connectmodule sense({decl} q); assign q = 0; endconnectmodule");
+            assert_lint_error(&src, "VAMS-L002", "q", "invalid connectmodule drive");
+        }
+        for decl in ["output reg", "inout wire", "output wreal", "output real"] {
+            let src = format!("connectmodule sense({decl} q); assign q = 0; endconnectmodule");
+            let errors = lint_source(&parse_vams(&src).unwrap(), Default::default());
+            assert!(errors.is_empty(), "{src}: {errors:?}");
         }
     }
 

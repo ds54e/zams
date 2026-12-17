@@ -127,8 +127,11 @@ def build():
         src = next((p for p in sources if (p / "psp103.va").is_file()), None)
         if not src:
             sys.exit(f"{root}: need {model} or psp103.va and its includes")
-        tool = os.getenv("ZAMS_OPENVAF_BIN") or root / "bin/openvaf-r"
-        if not Path(tool).is_file() and not os.getenv("ZAMS_OPENVAF_BIN"):
+        override = os.getenv("ZAMS_OPENVAF_BIN")
+        tool = Path(override) if override else root / "bin/openvaf-r"
+        if os.name == "nt" and not tool.suffix:
+            tool = tool.with_suffix(".exe")
+        if not tool.is_file() and not override:
             tool = shutil.which("openvaf-r") or "openvaf-r"
         tool = Path(tool).resolve(strict=True)
         inputs, key = psp103_inputs(src, tool)

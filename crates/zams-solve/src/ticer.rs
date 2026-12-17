@@ -814,6 +814,42 @@ mod differential {
     }
 
     #[test]
+    fn exact_series_reduction_preserves_the_last_subnormal() {
+        // Two identical arms in series halve both G and C. If either
+        // nonzero component would round to zero, keep the original edges,
+        // including their orientation and the sign of a zero capacitance.
+        let tiny = f64::from_bits(1);
+        for (g, c, expected) in [
+            (tiny, -0., None),
+            (2. * tiny, 0., Some((20. * tiny, 0.))),
+            (1., tiny, None),
+            (1., 2. * tiny, Some((10., 20. * tiny))),
+        ] {
+            let arm = Branch { g, c };
+            let mut input = Vec::new();
+            for block in 0..20 {
+                let center = (block * BLOCK + 2) as u32;
+                input.extend([(center, 1, arm), (0, center, arm)]);
+            }
+            let run = |threads| reduce(NODES, &input, &[1], Some(0), FMAX, 0., threads).unwrap();
+            let r = run(1);
+            assert_same(&r, &run(20));
+            if let Some((g, c)) = expected {
+                assert_eq!((r.block_eliminated, r.eliminated), (20, 20));
+                assert_eq!(r.edges.len(), 1);
+                assert_eq!(edge_bits(&r.edges[0]), edge_bits(&(0, 1, Branch { g, c })));
+            } else {
+                assert_eq!((r.block_eliminated, r.eliminated), (0, 0));
+                assert!(r
+                    .edges
+                    .iter()
+                    .map(edge_bits)
+                    .eq(input.iter().map(edge_bits)));
+            }
+        }
+    }
+
+    #[test]
     fn exact_products_distinguish_underflow_and_overflow() {
         let tiny = f64::from_bits(1);
         let large = f64::MAX;
@@ -859,6 +895,23 @@ mod differential {
             assert_same(&expected, &actual);
         }
         expected
+    }
+
+    #[test]
+    fn four_way_time_constant_cutoff_includes_equality() {
+        // Identical arms make C/G exact, so only the cutoff decides which
+        // series pairs collapse. The other 19 blocks connect ports 0 and 1.
+        let cutoff = 0.1 / (std::f64::consts::TAU * FMAX);
+        let mut input = Vec::new();
+        for (port, c) in [(2, cutoff.next_down()), (3, cutoff), (4, cutoff.next_up())] {
+            let center = port + 10;
+            let arm = Branch { g: 1., c };
+            input.extend([(port, center, arm), (center, 0, arm)]);
+        }
+        let r = four_way(input, 5, Some(0));
+        assert_eq!((r.block_eliminated, r.eliminated), (21, 21));
+        let pairs: Vec<_> = r.edges.iter().map(|&(i, j, _)| (i, j)).collect();
+        assert_eq!(pairs, [(0, 1), (0, 2), (0, 3), (0, 14), (4, 14)]);
     }
 
     #[test]

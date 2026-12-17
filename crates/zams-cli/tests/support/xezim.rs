@@ -50,7 +50,7 @@ pub(super) fn locate(
     path: &OsStr,
     manifest_dir: &Path,
 ) -> Option<PathBuf> {
-    let name = configured.unwrap_or(Path::new("xezim"));
+    let name = zams_cli::env_compat::executable_path(configured.unwrap_or(Path::new("xezim")));
     let executable = |path: &PathBuf| {
         let Ok(metadata) = path.metadata() else {
             return false;
@@ -66,10 +66,10 @@ pub(super) fn locate(
     };
     let found = if name.components().count() == 1 {
         env::split_paths(path)
-            .map(|dir| dir.join(name))
+            .map(|dir| dir.join(&name))
             .find(executable)
     } else {
-        Some(name.to_owned()).filter(executable)
+        Some(name).filter(executable)
     };
     if configured.is_some() {
         return found;
@@ -82,7 +82,9 @@ pub(super) fn locate(
             .ancestors()
             .take(MAX_PARENTS)
             .take_while(|dir| dir.parent().is_some())
-            .map(|dir| dir.join("xezim/target/release/xezim"))
+            .map(|dir| {
+                zams_cli::env_compat::executable_path(dir.join("xezim/target/release/xezim"))
+            })
             .find(executable)
     })
 }

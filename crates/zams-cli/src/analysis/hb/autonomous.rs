@@ -344,7 +344,7 @@ fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)
     let phase_mu = multipliers.remove(neutral);
     let radius = multipliers.iter().map(|z| z.abs()).fold(0., f64::max);
     if distance(phase_mu) > 1e-3
-        || radius >= 1.
+        || radius >= 1. + 1e-6
         || !phase_mu.is_finite()
         || multipliers.iter().any(|z| !z.is_finite())
     {

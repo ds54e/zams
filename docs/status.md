@@ -11,20 +11,20 @@ Run `./scripts/zams-bench.sh --verify` from the workspace root to check the SHA-
 | Check | Required | Measured | Result |
 | --- | --- | --- | --- |
 | Tier-A convergence | 60/60 | 60/60 | Pass |
-| SG13G2 vs ngspice-47 KLU | 20/20 above 1.00× | 20/20, minimum 1.483331× on `ring_vco` | Pass |
-| SKY130 vs ngspice-47 KLU | 20/20 at least 1.20× | 20/20, minimum 1.431984× on `ring_vco` | Pass |
+| SG13G2 vs ngspice-47 KLU | 20/20 above 1.00× | 20/20, minimum 1.524486× on `ring_vco` | Pass |
+| SKY130 vs ngspice-47 KLU | 20/20 at least 1.20× | 20/20, minimum 1.398033× on `ring_vco` | Pass |
 | Peak error vs ngspice-47 KLU | ≤ 2.0 mV | 0.01811706917199951 mV on `SKY130/buffer` | Pass |
 | 1 vs 20 threads | 0 ULP | 60/60 byte-identical successful outputs | Pass |
 | VACASK 0.3.4 | No skips | 41/41 passed, 0 skipped | Pass |
-| `*match` vs naive Monte Carlo | 5/5 at least 100× | 5/5, minimum 416.938288× | Pass |
+| `*match` vs naive Monte Carlo | 5/5 at least 100× | 5/5, minimum 487.909659× | Pass |
 | Deliberate faults | 6/6 detected | 6/6 detected | Pass |
 
 ## Provenance
 
 | Field | Value |
 | --- | --- |
-| `zams_version` | 0.5.1 |
-| `captured_date` (UTC) | 2026-12-16 |
+| `zams_version` | 0.5.2 |
+| `captured_date` (UTC) | 2026-12-17 |
 | `host_cpu` | 12th Gen Intel(R) Core(TM) i7-12700 |
 | `os` | Linux 6.18.58.1-microsoft-standard-WSL2 |
 | `rustc` | rustc 1.100.0 (0ef1bc386 2026-11-09) |
@@ -107,11 +107,11 @@ Each `*match` command must reach at least 100× speedup over naive Monte Carlo (
 
 | Command | Trials | Projected σ | MC σ | Speedup | Gate |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `dcmatch` | 65536 | 2.500000e-3 | 2.488944e-3 | 416.938288× | pass |
-| `acmatch` | 65536 | 3.535534e-3 | 3.519354e-3 | 687.266380× | pass |
-| `tranmatch` | 16384 | 3.000000e-3 | 2.992620e-3 | 480.797049× | pass |
-| `stbmatch` | 8192 | 1.837763e-3 | 1.875774e-3 | 1256.167664× | pass |
-| `hbmatch` | 4096 | 2.500000e-3 | 2.518184e-3 | 582.975341× | pass |
+| `dcmatch` | 65536 | 2.500000e-3 | 2.488944e-3 | 487.909659× | pass |
+| `acmatch` | 65536 | 3.535534e-3 | 3.519354e-3 | 735.290626× | pass |
+| `tranmatch` | 16384 | 3.000000e-3 | 2.992620e-3 | 503.217255× | pass |
+| `stbmatch` | 8192 | 1.837763e-3 | 1.875774e-3 | 1307.637634× | pass |
+| `hbmatch` | 4096 | 2.500000e-3 | 2.518184e-3 | 615.119425× | pass |
 
 ## Tier-A foundry results
 
@@ -125,6 +125,6 @@ Both kits use TT at 27 °C. At least 57 of 60 circuits must converge. Only solve
 60/60 passed. 40/40 DC and transient circuits passed against ngspice-47 KLU across 4180 samples (2 mV absolute limit). Peak absolute error was 1.811707e-5 V.
 AC and noise use five-point gain and power spectral density checks.
 
-SHA-256 of `status.json` is `e86103fd2853f929a5a5e3a4427ca5d7170beb475f330bc0467bb756cba90242`.
+SHA-256 of `status.json` is `f3d95f3c9b5f672de2c464b5146ac7ff55401b15c3343a14eba4b47ccaef34c8`.
 
-<!-- sha256: 7e1462b68c59f2a399268afaa76a965206b8854c051d0f32fd67aa0f80e9543e -->
+<!-- sha256: 82a432b4b52d41137e37c08fb59550351bb4368142cfe0a4b13f7097eb87fa47 -->

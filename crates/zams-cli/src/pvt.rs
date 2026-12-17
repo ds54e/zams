@@ -74,6 +74,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
             "--autonomous" if analysis == "pss" => common.push(arg),
+            flag if analysis == "sim"
+                && crate::sim::is_switch(flag)
+                && args
+                    .as_slice()
+                    .first()
+                    .is_none_or(|s| s.starts_with("--") || s == "-h") =>
+            {
+                common.push(arg)
+            }
             "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" if analysis == "sim" => {
                 common.push(arg)
             }
@@ -219,7 +228,7 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
         for pair in args.windows(2).filter(|p| {
             matches!(
                 p[0].as_str(),
-                "--parasitics" | "--vams" | "--typed-vams" | "--osdi" | "--restart"
+                "--parasitics" | "--vams" | "--typed-vams" | "--osdi" | "--restart" | "--restore"
             )
         }) {
             let value = pair[1].replace("{corner}", name);

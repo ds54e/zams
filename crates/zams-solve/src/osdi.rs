@@ -225,6 +225,39 @@ impl ArenaRecipe {
 }
 
 impl Circuit {
+    // A trial may use multiple workspaces for the same arena pool. Invalidate
+    // all cached samples when the time origin changes, even at identical bias.
+    pub(crate) fn native_step_origin(&self, origin: Option<f64>) -> Result<()> {
+        if self.core.osdi05 {
+            let w = self.workspace.lock().unwrap();
+            let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            pool.invalidate()?;
+            for arena in &mut pool.devices {
+                arena.set_transient_origin(origin).map_err(native_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn native_accept(&self, time: f64, image: &mut Option<NativeImage>) -> Result<()> {
+        if self.core.osdi_accept {
+            let w = self.workspace.lock().unwrap();
+            let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            // Root isolation and error estimates may have evaluated other
+            // biases since the endpoint. Commit only the winning image.
+            pool.restore(
+                image
+                    .as_deref()
+                    .ok_or_else(|| error("missing OSDI endpoint"))?,
+            )?;
+            for arena in &mut pool.devices {
+                arena.accept_step(time).map_err(native_error)?;
+            }
+            *image = Some(pool.native_snapshot());
+        }
+        Ok(())
+    }
+
     // Frequent anchor rebuilds can cost more than evaluating a small deck.
     // Keep large pure networks and diode circuits on per-device TRAL wakeup.
     pub(crate) fn tral_motion_eligible(&self) -> bool {
@@ -466,8 +499,24 @@ impl CircuitBuilder {
         let mut strings = strings.to_vec();
         let mut instance = instance.to_vec();
         let mut temperature = temp_c;
+        let mut tnom_c = tnom_c;
         let mapped;
         let terminals = if let Some(family) = family {
+            if let Some(&(_, nominal)) = params
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("tnom"))
+            {
+                if !nominal.is_finite() || nominal <= -273.15 {
+                    return Err(error("MOS model tnom must exceed absolute zero"));
+                }
+                // Some descriptors read only the simulator TNOM. Include the
+                // card override in the setup_model cache key in that case.
+                if lib.parameter_scope(model, "tnom").is_none() {
+                    numeric.retain(|(k, _)| !k.eq_ignore_ascii_case("tnom"));
+                    tnom_c = Some(nominal);
+                }
+            }
             if family == Bsim::Bsim3 {
                 // Some native descriptors omit SPICE routing metadata. Leave
                 // all size coefficients on the model for native setup_instance.
@@ -496,6 +545,11 @@ impl CircuitBuilder {
                     {
                         numeric.push((k.clone(), v.to_bits()));
                     }
+                    // A single finger is implicit on plain BSIM3 descriptors.
+                    // Keep non-unit counts strict to avoid changing geometry.
+                    "nf" if family == Bsim::Bsim3
+                        && *v == 1.
+                        && lib.parameter_scope(model, "nf").is_none() => {}
                     key @ ("nf" | "delvto" | "delvt0" | "nqsmod" | "acnqsmod")
                         if family == Bsim::Bsim3
                             && lib.parameter_scope(model, key) == Some(ParamScope::Model) =>
@@ -594,47 +648,64 @@ pub struct MosOperatingPoint {
     pub gm_over_id: Option<f64>,
 }
 
-fn accumulate_noise_power(
-    mut power: f64,
-    sources: &[(String, u32, u32)],
-    densities: &[f64],
-    pair: Option<zams_osdi::DrainGate>,
-    hz: f64,
-    weight: &impl Fn(u32) -> crate::complex::ComplexSum,
-) -> f64 {
-    debug_assert_eq!(sources.len(), densities.len());
-    // Adjacent descriptors often share a branch. Its squared gain is
-    // independent of polarity, but each PSD must still round separately.
-    let mut previous = None;
-    let mut transfer = |&(_, p, n): &(String, u32, u32)| {
-        if let Some((a, b, gain)) = previous {
-            if (p, n) == (a, b) || (p, n) == (b, a) {
-                return gain;
+// Match the recorded sweep's addition order, including the rounding at
+// the boundary between built-in sources and native descriptors. Delay the
+// correlated terms until every independent descriptor has contributed.
+#[derive(Default)]
+struct NativeNoisePower {
+    descriptors: f64,
+    pairs: Vec<f64>,
+}
+
+impl NativeNoisePower {
+    fn finish(self, builtin: f64) -> f64 {
+        self.pairs
+            .into_iter()
+            .fold(builtin + self.descriptors, |sum, p| sum + p)
+    }
+
+    fn accumulate(
+        &mut self,
+        sources: &[(String, u32, u32)],
+        densities: &[f64],
+        pair: Option<zams_osdi::DrainGate>,
+        hz: f64,
+        weight: &impl Fn(u32) -> crate::complex::ComplexSum,
+    ) {
+        debug_assert_eq!(sources.len(), densities.len());
+        // Adjacent descriptors often share a branch. Its squared gain is
+        // independent of polarity, but each PSD must still round separately.
+        let mut previous = None;
+        let mut transfer = |&(_, p, n): &(String, u32, u32)| {
+            if let Some((a, b, gain)) = previous {
+                if (p, n) == (a, b) || (p, n) == (b, a) {
+                    return gain;
+                }
+            }
+            let gain = weight(p).difference(weight(n)).norm2();
+            previous = Some((p, n, gain));
+            gain
+        };
+
+        // Batch independent products only. Carry the running sum across both
+        // block and device boundaries in the original descriptor order.
+        let (blocks, tail) = sources.as_chunks::<4>();
+        let (psds, rest) = densities.as_chunks::<4>();
+        for (block, psd) in blocks.iter().zip(psds) {
+            let gains = block.each_ref().map(&mut transfer);
+            let terms: [f64; 4] = std::array::from_fn(|i| psd[i] * gains[i]);
+            for term in terms {
+                self.descriptors += term;
             }
         }
-        let gain = weight(p).difference(weight(n)).norm2();
-        previous = Some((p, n, gain));
-        gain
-    };
-
-    // Batch independent products only. Carry the running sum across both
-    // block and device boundaries in the original descriptor order.
-    let (blocks, tail) = sources.as_chunks::<4>();
-    let (psds, rest) = densities.as_chunks::<4>();
-    for (block, psd) in blocks.iter().zip(psds) {
-        let gains = block.each_ref().map(&mut transfer);
-        let terms: [f64; 4] = std::array::from_fn(|i| psd[i] * gains[i]);
-        for term in terms {
-            power += term;
+        for (source, density) in tail.iter().zip(rest) {
+            self.descriptors += density * transfer(source);
+        }
+        if let Some(pair) = pair {
+            self.pairs
+                .push(crate::noise::PairGain::new(pair, weight).at(hz).norm2());
         }
     }
-    for (source, density) in tail.iter().zip(rest) {
-        power += density * transfer(source);
-    }
-    if let Some(pair) = pair {
-        power += crate::noise::PairGain::new(pair, weight).at(hz).norm2();
-    }
-    power
 }
 
 impl Circuit {
@@ -654,6 +725,13 @@ impl Circuit {
     pub(crate) fn hash_noise_sources(&self, hash: &mut crate::fingerprint::Digest) {
         hash.numbers(&[self.core.temperature]);
         hash.word(self.core.resistors.len() as u64);
+        if !self.core.resistor_temperatures.is_empty() {
+            hash.bytes(b"local resistor temperatures");
+            hash.word(self.core.resistor_temperatures.len() as u64);
+            for (&index, &kelvin) in &self.core.resistor_temperatures {
+                hash.words(&[index as u64, kelvin.to_bits()]);
+            }
+        }
         for &(p, n, r) in &self.core.resistors {
             hash.nodes(&[p, n]);
             hash.numbers(&[r]);
@@ -670,16 +748,17 @@ impl Circuit {
 
     pub(super) fn native_noise_power(
         &self,
+        builtin: f64,
         bias: &[f64],
         hz: f64,
         weight: impl Fn(u32) -> crate::complex::ComplexSum,
     ) -> Result<f64> {
         let workspace = self.workspace.lock().unwrap();
         let Some(native) = &workspace.native else {
-            return Ok(0.);
+            return Ok(builtin);
         };
         let mut pool = native.pool.lock().unwrap();
-        let mut power = 0.;
+        let mut power = NativeNoisePower::default();
         let mut local = Vec::new();
         let grid = [hz];
         for arena in &mut pool.devices {
@@ -692,8 +771,7 @@ impl Circuit {
                     .map(|&row| bias[row as usize]),
             );
             let t = arena.noise_tape(&local, &grid).map_err(native_error)?;
-            power = accumulate_noise_power(
-                power,
+            power.accumulate(
                 t.sources(),
                 t.densities(0).unwrap(),
                 t.drain_gate,
@@ -701,7 +779,7 @@ impl Circuit {
                 &weight,
             );
         }
-        Ok(power)
+        Ok(power.finish(builtin))
     }
 
     pub(crate) fn require_clocked_declarations(&self) -> Result<()> {
@@ -1479,6 +1557,7 @@ pub(super) struct Arenas {
     generation: u64,
     history_dependent: Vec<usize>,
     snapshot_devices: Vec<usize>,
+    replayable_limiters: bool,
     // Alternate the accepted and trial images. A saved simulator snapshot
     // can pin either buffer, in which case its next writer allocates afresh.
     images: [Option<NativeImage>; 2],
@@ -1486,6 +1565,7 @@ pub(super) struct Arenas {
 impl Arenas {
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
+            replayable_limiters: devices.iter().all(|a| a.purity_report().limiter_replays),
             snapshot_devices: devices
                 .iter()
                 .enumerate()
@@ -1519,6 +1599,30 @@ impl Arenas {
         for (i, image) in images {
             self.devices[*i].snapshot_states_into(image);
         }
+    }
+    // In a bank of BSIM4 instances every device has a limiter image. Give
+    // workers disjoint slices in the same order as the subsequent callbacks.
+    fn save_history(
+        &mut self,
+        images: &mut Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
+        workers: usize,
+    ) -> Result<()> {
+        const CHUNK: usize = 256;
+        let workers = workers_for(workers, images.len(), CHUNK);
+        if images.len() != self.snapshot_devices.len() {
+            *images = self.snapshots();
+        } else if workers == 1 || images.len() != self.devices.len() {
+            self.refresh(images);
+        } else {
+            let jobs = self.devices.chunks_mut(CHUNK).zip(images.chunks_mut(CHUNK));
+            parallel_jobs(jobs, workers, |(devices, slots)| {
+                for (arena, (_, image)) in devices.iter().zip(slots) {
+                    arena.snapshot_states_into(image);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
     pub(super) fn native_snapshot(&mut self) -> NativeImage {
         self.images.swap(0, 1);
@@ -1939,6 +2043,9 @@ pub(super) struct Native {
     has_jacobian: bool,
     sample_affine: bool,
     residual_history: Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
+    // The unlimited balance check can replace residual_history while a
+    // speculative correction still needs its own rollback point.
+    chord_history: Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
     workers: usize,
     newton_evals: u64,
     residual_evals: u64,
@@ -2120,6 +2227,7 @@ impl Native {
             has_jacobian: false,
             sample_affine: false,
             residual_history: vec![],
+            chord_history: vec![],
             workers: 1,
             newton_evals: 0,
             residual_evals: 0,
@@ -2135,6 +2243,7 @@ impl Native {
     pub(super) fn replace_dc_arenas(&mut self, core: &Core, arenas: Vec<OsdiArena>) {
         self.discard_trial();
         self.residual_history.clear();
+        self.chord_history.clear();
         for (i, (device, layout)) in self.devices.iter_mut().zip(&*core.layouts).enumerate() {
             let mut local = std::mem::take(&mut device.local);
             local.fill(0.);
@@ -2371,10 +2480,22 @@ impl Native {
         self.trial.is_none() && !self.combined_jacobian && arenas.snapshot_devices.is_empty()
     }
 
-    pub(super) fn can_modify_newton(&self, arenas: &Arenas) -> bool {
+    pub(super) fn can_modify_newton(&self, arenas: &Arenas, pure_transient: bool) -> bool {
         self.trial.is_none()
-            && arenas.snapshot_devices.is_empty()
             && arenas.history_dependent.is_empty()
+            // For large networks the saved Jacobian loads and refactor
+            // justify a limiter checkpoint. A pure transient with state
+            // requires explicit stateless-instance and time declarations.
+            && (arenas.snapshot_devices.is_empty()
+                || (pure_transient && arenas.replayable_limiters && self.devices.len() >= 512))
+    }
+
+    pub(super) fn save_chord_history(&mut self, arenas: &mut Arenas) -> Result<()> {
+        arenas.save_history(&mut self.chord_history, self.workers)
+    }
+
+    pub(super) fn restore_chord_history(&self, arenas: &mut Arenas) -> Result<()> {
+        arenas.restore(&self.chord_history)
     }
 
     pub(super) fn has_limit_correction(&self) -> bool {
@@ -2668,11 +2789,7 @@ impl Native {
         arenas.invalidate()?;
         // Replay these inputs for a Jacobian upgrade or endpoint recheck.
         if !need_jacobian && !mode.limit {
-            if self.residual_history.len() != arenas.snapshot_devices.len() {
-                self.residual_history = arenas.snapshots();
-            } else {
-                arenas.refresh(&mut self.residual_history);
-            }
+            arenas.save_history(&mut self.residual_history, self.workers)?;
         }
         let fresh = self.colors.is_some() && self.trial.is_none();
         let combined = match form {
@@ -3084,8 +3201,14 @@ mod tests {
     fn bsim3_string_descriptor_accepts_unquoted_numeric_version() -> Result<()> {
         let mut deck = crate::parse_spice_str(
             "BSIM3 version
+             .options temp=35 tnom=20
+             Vd d 0 1 AC 1
+             Vg g 0 1
              .model nch nmos level=49 version=3.3
-             M1 d g 0 0 nch l=1u w=2u",
+             .model hot nmos level=49 version=3.3 tnom=60
+             M1 d g 0 0 nch l=1u w=2u
+             M2 d g 0 0 hot l=1u w=2u nf=1 dtemp=15
+             M3 d g 0 0 hot l=1u w=2u temp=50",
             None,
         )?;
         deck.libraries.push(mock_fixture::compile_mock("bsim"));
@@ -3096,6 +3219,40 @@ mod tests {
                 .unwrap(),
             "3.3"
         );
+        let setup: Vec<_> = builder
+            .libraries
+            .recipes
+            .iter()
+            .map(|(r, _)| (r.temp_c, r.tnom_c))
+            .collect();
+        assert_eq!(
+            setup,
+            [(35., Some(20.)), (50., Some(60.)), (50., Some(60.))]
+        );
+        assert_eq!(builder.libraries.models.lock().unwrap().len(), 2);
+        for (key, val) in [("nf", 2.), ("temp", -273.15), ("dtemp", -400.)] {
+            assert!(
+                builder
+                    .add_osdi_instance("bsim3v3", &[], &[], &[(key.into(), val)], &[GROUND; 4], 27.)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        // This fixture stamps a unit D-S conductance per device. Exercise
+        // setup replay from the distinct nominal-temperature cache entries.
+        let circuit = builder.build()?;
+        let run = |c: Circuit, workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            assert_eq!(x[c.branch("vd").unwrap().0], -3.);
+            let grid: Vec<_> = (1..=41).map(|i| f64::from(i) * 1e3).collect();
+            c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| {
+                p.x.iter()
+                    .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(run(circuit.worker_clone()?, 1)?, run(circuit, 20)?);
         Ok(())
     }
 
@@ -3137,12 +3294,15 @@ mod tests {
                     expected += density * weight(*p).difference(weight(*n)).norm2();
                 }
                 let lookups = std::cell::Cell::new(0);
-                let actual =
-                    accumulate_noise_power(initial, sources, densities, None, 1., &|row| {
-                        lookups.set(lookups.get() + 1);
-                        weight(row)
-                    });
-                assert_eq!(actual.to_bits(), expected.to_bits(), "len={len}");
+                let mut power = NativeNoisePower {
+                    descriptors: initial,
+                    ..Default::default()
+                };
+                power.accumulate(sources, densities, None, 1., &|row| {
+                    lookups.set(lookups.get() + 1);
+                    weight(row)
+                });
+                assert_eq!(power.finish(0.).to_bits(), expected.to_bits(), "len={len}");
                 if len == 5 {
                     // One branch spans the first full block and its tail.
                     assert_eq!(lookups.get(), 2);
@@ -3173,10 +3333,16 @@ mod tests {
         let large = 2_f64.powi(53);
         // With one unit carried in, adding the pair first would yield large + 2.
         for (initial, density, expected) in [(0., 3., 4.), (1., large, large)] {
-            let actual =
-                accumulate_noise_power(initial, &sources, &[density], Some(pair), 1., &weight);
-            assert_eq!(actual.to_bits(), expected.to_bits());
+            let mut power = NativeNoisePower::default();
+            power.accumulate(&sources, &[density], Some(pair), 1., &weight);
+            assert_eq!(power.finish(initial).to_bits(), expected.to_bits());
         }
+        // Even a pair from the first device follows the last device's
+        // descriptors. Interleaving it here would round to large + 2.
+        let mut power = NativeNoisePower::default();
+        power.accumulate(&sources, &[1.], Some(pair), 1., &weight);
+        power.accumulate(&sources, &[large], None, 1., &weight);
+        assert_eq!(power.finish(0.).to_bits(), large.to_bits());
     }
 
     #[test]
@@ -3776,6 +3942,114 @@ mod tests {
         let mut builder = CircuitBuilder::new();
         unsafe { builder.load_osdi_library(mock_fixture::compile_mock(fixture))? };
         Ok(builder)
+    }
+
+    #[test]
+    fn osdi05_stride_376_mixed_rows_one_and_twenty_workers_zero_ulp() -> Result<()> {
+        let mut builder = delayed_resistor("step376")?;
+        let out = builder.node("out");
+        // Equal conductances share a node. Only the second descriptor accumulates
+        // accepted steps, so the voltage is half its private offset plus half dt.
+        for _ in 0..257 {
+            for model in ["resistor_2", "resistor"] {
+                builder.add_osdi_instance(model, &[], &[], &[], &[out, GROUND], 27.)?;
+            }
+        }
+        let circuit = builder.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: crate::Method::BackwardEuler,
+                osdi_workers,
+                adaptive: false,
+                initial_step: 0.25,
+                max_step: 0.25,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            for (end, expected) in [(0.125, 0.0625), (0.1875, 0.53125), (0.3125, 1.0625)] {
+                let (step, _) = sim.step(end)?;
+                assert_eq!(sim.time, end);
+                assert!((sim.voltage(out) - expected).abs() < 1e-10);
+                trace.extend(step.last.iter().map(|v| v.to_bits()));
+                trace.push(sim.trajectory_hash);
+            }
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn osdi05_accept_follows_transient_endpoints_and_snapshot_replay() -> Result<()> {
+        for fixture in ["step376", "step400"] {
+            let mut b = delayed_resistor(fixture)?;
+            let out = b.node("out");
+            b.add_osdi_instance("resistor_2", &[], &[], &[], &[out, GROUND], 27.)?;
+            let c = b.build()?;
+            // The callback updates only private bytes, with zero OSDI states.
+            assert!(c.stateful());
+            assert!(!c.periodic_memoryless());
+            for method in [crate::Method::BackwardEuler, crate::Method::TrBdf2] {
+                let config = Config {
+                    method,
+                    adaptive: false,
+                    initial_step: 0.5,
+                    max_step: 0.5,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+                assert_eq!(sim.voltage(out), 0.);
+                // The DSO deliberately corrupts its trial bytes then fails
+                // whenever dt exceeds 0.25. The retry must start clean.
+                assert!(sim.step(0.5).is_err());
+                assert_eq!(sim.time, 0.);
+                sim.step(0.125)?;
+                assert!((sim.voltage(out) - 0.125).abs() < 1e-10);
+                let saved = sim.snapshot()?;
+                let advance = |sim: &mut Simulator| -> Result<_> {
+                    let mut bits = Vec::new();
+                    for (end, expected) in [(0.1875, 1.0625), (0.3125, 2.125)] {
+                        sim.step(end)?;
+                        assert_eq!(sim.time, end);
+                        let v = sim.voltage(out);
+                        assert!((v - expected).abs() < 1e-10, "{fixture} {method:?}: {v}");
+                        bits.push(v.to_bits());
+                    }
+                    Ok(bits)
+                };
+                let reference = advance(&mut sim)?;
+                sim.restore(&saved)?;
+                assert_eq!(advance(&mut sim)?, reference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declined_and_rolled_back_chords_restore_negative_zero_limiter_state() -> Result<()> {
+        let mut b = delayed_resistor("limiter")?;
+        let pin = b.node("out");
+        for _ in 0..512 {
+            b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let circuit = b.build()?;
+        let h = 1. / 262144.;
+        for sign in [-1., 1.] {
+            for workers in [1, 20] {
+                let c = circuit.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let history = [512. * sign * 1024. * h];
+                let (x, _) = c.stage(1., &[-0.], 1., &history, &Backend::Sparse)?;
+                assert_eq!(x[0].to_bits(), (sign * 1023.5 * h).to_bits());
+                let w = c.workspace.lock().unwrap();
+                assert_eq!(w.chords.modifiable, 1);
+                assert_eq!(w.chords.rollbacks, usize::from(sign > 0.));
+                let saved = &w.native.as_ref().unwrap().chord_history;
+                assert_eq!(saved.len(), 512);
+            }
+        }
+        Ok(())
     }
 
     #[test]

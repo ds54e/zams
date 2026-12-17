@@ -1,15 +1,19 @@
 //! Local Schur complements of passive chains and private OSDI rows after the full Newton stamp.
+//! A second structural pass eliminates bounded blocks of retained voltages.
 //! The topology and gather lists are shared. Only a workspace owns numerical
 //! admittances, elimination records and the reduced factorization.
 #![forbid(unsafe_code)]
 
+#[path = "condense/second.rs"]
+mod second;
+
 use super::*;
 use crate::linear::{
-    parallel, parallel_chunks, parallel_jobs, rank_threshold, schur_warning_threshold, NewtonPlan,
-    CHUNK_CSC, CHUNK_ROWS,
+    parallel_chunks, parallel_jobs, rank_threshold, schur_warning_threshold, NewtonPlan,
+    ReducedPlan, CHUNK_CSC, CHUNK_ROWS,
 };
 use crate::sparse_lu::{match_columns, CscPattern};
-use std::sync::{atomic::Ordering, OnceLock};
+use std::sync::atomic::Ordering;
 
 const MAX_INTERIOR: usize = 8;
 const MAX_BOUNDARY: usize = 10;
@@ -123,9 +127,10 @@ pub(super) struct Plan {
     blocks: Vec<Block>,
     kept: Vec<usize>,
     matrix: Matrix,
-    symbolic: OnceLock<Result<NewtonPlan>>,
+    symbolic: ReducedPlan,
     values: Vec<Gather>,
     rhs: Vec<Gather>,
+    second: Option<second::Plan>,
 }
 
 impl Plan {
@@ -397,7 +402,9 @@ impl Plan {
     fn build(circuit: &Circuit, a: &Matrix, minimum: usize) -> Option<Arc<Self>> {
         let full = circuit.core.newton_plan.get()?.as_ref().ok()?;
         let blocks = Self::blocks(circuit, a, full);
-        Self::from_blocks(a, full, blocks, minimum)
+        let mut plan = Self::from_blocks(a, full, blocks, minimum)?;
+        plan.second = second::Plan::build(circuit, &plan);
+        Some(Arc::new(plan))
     }
 
     fn from_blocks(
@@ -405,7 +412,7 @@ impl Plan {
         full: &NewtonPlan,
         blocks: Vec<Block>,
         minimum: usize,
-    ) -> Option<Arc<Self>> {
+    ) -> Option<Self> {
         let eliminated: usize = blocks.iter().map(|b| b.interior.len()).sum();
         if eliminated < minimum {
             return None;
@@ -439,7 +446,7 @@ impl Plan {
             }
         }
         matrix.freeze();
-        let reduced = NewtonPlan::analyze(&matrix).ok()?;
+        let reduced = ReducedPlan::analyze(&matrix).ok()?;
         let (_, slots) = reduced.slots();
         let (_, original) = full.slots();
         let mut values: Vec<_> = (0..matrix.nnz()).map(|_| Gather::default()).collect();
@@ -465,15 +472,16 @@ impl Plan {
                 }
             }
         }
-        Some(Arc::new(Self {
+        Some(Self {
             full: full.clone(),
             blocks,
             kept,
             matrix,
-            symbolic: OnceLock::from(Ok(reduced)),
+            symbolic: reduced,
             values,
             rhs,
-        }))
+            second: None,
+        })
     }
 }
 
@@ -487,7 +495,7 @@ struct Rook {
 }
 
 impl Rook {
-    fn factor(&mut self, d: &mut Square, n: usize) -> Result<Square> {
+    fn factor<const N: usize>(&mut self, d: &mut [[f64; N]; N], n: usize) -> Result<[[f64; N]; N]> {
         self.p = std::array::from_fn(|i| i);
         self.q = self.p;
         let mut a = d.map(|row| row.map(f64::abs));
@@ -517,13 +525,17 @@ impl Rook {
             if !p.is_finite() || p == 0. || p.abs() <= PIVOT_TAU * a[r][c] {
                 return Err(error("invalid OSDI interior pivot"));
             }
-            self.p.swap(s, r);
-            self.q.swap(s, c);
-            d.swap(s, r);
-            a.swap(s, r);
-            for i in 0..n {
-                d[i].swap(s, c);
-                a[i].swap(s, c);
+            if r != s {
+                self.p.swap(s, r);
+                d.swap(s, r);
+                a.swap(s, r);
+            }
+            if c != s {
+                self.q.swap(s, c);
+                for i in 0..n {
+                    d[i].swap(s, c);
+                    a[i].swap(s, c);
+                }
             }
             for i in s + 1..n {
                 let l = d[i][s] / p;
@@ -547,8 +559,9 @@ impl Rook {
         Ok(a)
     }
 
-    fn solve(&self, lu: &Square, n: usize, b: &Interior) -> Interior {
-        let mut y = [0.; MAX_INTERIOR];
+    #[inline]
+    fn solve<const N: usize>(&self, lu: &Square, n: usize, b: &[f64; N]) -> [f64; N] {
+        let mut y = [0.; N];
         // Subtract each dot product once. Starting each sum at +0 preserves
         // a -0 RHS even when a missing entry multiplies a negative value.
         for i in 0..n {
@@ -558,7 +571,7 @@ impl Rook {
             }
             y[i] = b[self.p[i]] - sum;
         }
-        let mut x = [0.; MAX_INTERIOR];
+        let mut x = [0.; N];
         for i in (0..n).rev() {
             let mut sum = 0.;
             for j in i + 1..n {
@@ -572,15 +585,16 @@ impl Rook {
 
     // Carry the LU majorant through both substitutions so cancellation in
     // a factor or an intermediate solution cannot hide a Schur pivot's scale.
-    fn solve_scaled(
+    #[inline]
+    fn solve_scaled<const N: usize>(
         &self,
         lu: &Square,
-        lu_scale: &Square,
+        lu_scale: &[[f64; N]; N],
         n: usize,
-        b: &Interior,
-    ) -> (Interior, Interior) {
+        b: &[f64; N],
+    ) -> ([f64; N], [f64; N]) {
         let x = self.solve(lu, n, b);
-        let mut sy = [0.; MAX_INTERIOR];
+        let mut sy = [0.; N];
         for i in 0..n {
             let mut sum = 0.;
             for j in 0..i {
@@ -590,7 +604,7 @@ impl Rook {
             }
             sy[i] = b[self.p[i]].abs() + sum;
         }
-        let mut sx = [0.; MAX_INTERIOR];
+        let mut sx = [0.; N];
         for i in (0..n).rev() {
             let mut sum = 0.;
             for j in i + 1..n {
@@ -605,19 +619,28 @@ impl Rook {
     }
 }
 
+// Store F and the Schur cancellation bounds together, only for dense
+// interiors. Structural holes in F remain positive zero across stamps.
+#[derive(Debug, Default)]
+struct BoundaryRow {
+    f: Interior,
+    scale: [f64; MAX_BOUNDARY],
+}
+
 // Mesh weights are indexed by the pivot's local node. Dense blocks reuse
 // the same space for LU and X, retained across chord right sides.
 #[derive(Debug)]
 struct Output {
     wi: Square,
     wb: [f64; 80],
+    // Positive, non-ground mesh weights in local node order. A new
+    // coefficient can open a link, so rebuild the mask at each pivot.
+    incident: [u32; MAX_INTERIOR],
     rook: Rook,
     total: [f64; MAX_INTERIOR],
     r: [f64; MAX_INTERIOR],
     u: [f64; 100],
-    // Same slots as u, allocated only for dense blocks. Mesh terms
-    // are nonnegative, so their magnitudes already give the scale.
-    schur_scale: Vec<f64>,
+    boundary_rows: Vec<BoundaryRow>,
     transfer: [Option<f64>; MAX_BOUNDARY],
 }
 
@@ -626,13 +649,26 @@ impl Output {
         Self {
             wi: [[0.; MAX_INTERIOR]; MAX_INTERIOR],
             wb: [0.; 80],
+            incident: [0; MAX_INTERIOR],
             rook: Rook::default(),
             total: [0.; MAX_INTERIOR],
             r: [0.; MAX_INTERIOR],
             u: [0.; 100],
-            schur_scale: Vec::new(),
+            boundary_rows: Vec::new(),
             transfer: [None; MAX_BOUNDARY],
         }
+    }
+
+    fn neighbors(&self, k: usize) -> impl Iterator<Item = usize> {
+        let mut edges = self.incident[k];
+        std::iter::from_fn(move || {
+            if edges == 0 {
+                return None;
+            }
+            let j = edges.trailing_zeros() as usize;
+            edges &= edges - 1;
+            Some(j)
+        })
     }
 
     fn weight(&self, k: usize, j: usize, n: usize) -> f64 {
@@ -655,9 +691,10 @@ impl Output {
             }
             y[slot(e.a, e.b)] = v;
         }
-        self.u.fill(0.);
-        self.wi.fill([0.; MAX_INTERIOR]);
-        self.wb.fill(0.);
+        // Off-diagonals are assigned below. Only the diagonal accumulates.
+        for b in 0..block.boundary.len() {
+            self.u[b * MAX_BOUNDARY + b] = 0.;
+        }
         let mut remaining = [true; LOCAL];
         for &k in &block.order {
             remaining[k] = false;
@@ -671,6 +708,7 @@ impl Output {
                 return Err(error("invalid passive elimination pivot"));
             }
             self.total[k] = total;
+            self.incident[k] = 0;
             let mut incident = [0; LOCAL];
             let mut count = 0;
             let mut w = [0.; LOCAL];
@@ -680,6 +718,9 @@ impl Output {
                     if w[j] > 0. {
                         incident[count] = j;
                         count += 1;
+                        if j < ground {
+                            self.incident[k] |= 1 << j;
+                        }
                         if j < n {
                             self.wi[k][j] = w[j];
                         } else if j < ground {
@@ -713,50 +754,45 @@ impl Output {
         for (r, &i) in self.r.iter_mut().zip(&block.interior) {
             *r = rhs[i];
         }
-        self.transfer.fill(None);
+        self.transfer[..block.boundary.len()].fill(None);
         for &k in &block.order {
-            for j in 0..n + block.boundary.len() {
-                let w = self.weight(k, j, n);
-                if w > 0. {
-                    let term = w * self.r[k];
-                    if j < n {
-                        self.r[j] += term;
-                    } else {
-                        let dest = &mut self.transfer[j - n];
-                        *dest = Some(dest.map_or(term, |v| v + term));
-                    }
+            for j in self.neighbors(k) {
+                let term = self.weight(k, j, n) * self.r[k];
+                if j < n {
+                    self.r[j] += term;
+                } else {
+                    let dest = &mut self.transfer[j - n];
+                    *dest = Some(dest.map_or(term, |v| v + term));
                 }
             }
         }
     }
 
     fn dense(&mut self, block: &Block, values: &[f64], rhs: &[f64], stamp: bool) -> Result<()> {
-        let n = block.interior.len();
-        let m = block.boundary.len();
-        // E is stored by column. Missing structural entries stay positive zero.
-        let mut d = [[0.; MAX_INTERIOR]; MAX_INTERIOR];
-        let mut e = [[0.; MAX_INTERIOR]; MAX_BOUNDARY];
-        let mut f = [[0.; MAX_INTERIOR]; MAX_BOUNDARY];
-        // A chord needs only F from the unchanged CSC stamp.
-        let start = if stamp {
-            0
-        } else {
-            block.entries.partition_point(|&(i, _, _)| i < n)
-        };
-        for &(i, j, slot) in &block.entries[start..] {
-            let v = values[slot];
-            if !v.is_finite() {
-                return Err(error("nonfinite OSDI block"));
-            }
-            if i >= n {
-                f[i - n][j] = v;
-            } else if j >= n {
-                e[j - n][i] = v;
-            } else {
-                d[i][j] = v;
-            }
+        // A private drain and/or source needs only one or two pivots. Size
+        // the temporary matrices and substitutions to those active rows.
+        match block.interior.len() {
+            1 => self.dense_sized::<1>(block, values, rhs, stamp),
+            2 => self.dense_sized::<2>(block, values, rhs, stamp),
+            _ => self.dense_sized::<MAX_INTERIOR>(block, values, rhs, stamp),
         }
-        let product = |row: &Interior, x: &Interior| {
+    }
+
+    fn dense_sized<const N: usize>(
+        &mut self,
+        block: &Block,
+        values: &[f64],
+        rhs: &[f64],
+        stamp: bool,
+    ) -> Result<()> {
+        let n = if N == MAX_INTERIOR {
+            block.interior.len()
+        } else {
+            N
+        };
+        debug_assert_eq!(block.interior.len(), n);
+        let m = block.boundary.len();
+        let product = |row: &Interior, x: &[f64; N]| {
             let mut sum = 0.;
             for j in 0..n {
                 sum += row[j] * x[j];
@@ -764,35 +800,53 @@ impl Output {
             sum
         };
         if stamp {
+            let mut d = [[0.; N]; N];
+            // E is stored by column.
+            let mut e = [[0.; N]; MAX_BOUNDARY];
+            self.boundary_rows.resize_with(m, BoundaryRow::default);
+            for &(i, j, slot) in &block.entries {
+                let v = values[slot];
+                if !v.is_finite() {
+                    return Err(error("nonfinite OSDI block"));
+                }
+                if i >= n {
+                    self.boundary_rows[i - n].f[j] = v;
+                } else if j >= n {
+                    e[j - n][i] = v;
+                } else {
+                    d[i][j] = v;
+                }
+            }
             let lu_scale = self.rook.factor(&mut d, n)?;
-            self.wi = d;
-            self.schur_scale.resize(m * MAX_BOUNDARY, 0.);
+            for (dst, src) in self.wi.iter_mut().zip(d) {
+                dst[..N].copy_from_slice(&src);
+            }
             for (c, col) in e[..m].iter().enumerate() {
                 let (x, sx) = self.rook.solve_scaled(&self.wi, &lu_scale, n, col);
                 for (j, &v) in x[..n].iter().enumerate() {
                     self.wb[j * MAX_BOUNDARY + c] = v;
                 }
-                for (r, row) in f[..m].iter().enumerate() {
-                    let slot = r * MAX_BOUNDARY + c;
-                    self.u[slot] = product(row, &x);
+                for (r, row) in self.boundary_rows.iter_mut().enumerate() {
+                    self.u[r * MAX_BOUNDARY + c] = product(&row.f, &x);
                     let mut scale = 0.;
                     for j in 0..n {
-                        if row[j] != 0. && sx[j] != 0. {
-                            scale += row[j].abs() * sx[j];
+                        if row.f[j] != 0. && sx[j] != 0. {
+                            scale += row.f[j].abs() * sx[j];
                         }
                     }
-                    self.schur_scale[slot] = scale;
+                    row.scale[c] = scale;
                 }
             }
         }
-        let mut b = [0.; MAX_INTERIOR];
+        let mut b = [0.; N];
         for (v, &row) in b.iter_mut().zip(&block.interior) {
             *v = rhs[row];
         }
-        self.r = self.rook.solve(&self.wi, n, &b);
-        for (r, row) in f[..m].iter().enumerate() {
+        let solved = self.rook.solve(&self.wi, n, &b);
+        self.r[..N].copy_from_slice(&solved);
+        for (r, row) in self.boundary_rows.iter().enumerate() {
             // The shared gather adds transfers, so store -w.
-            self.transfer[r] = Some(-product(row, &self.r));
+            self.transfer[r] = Some(-product(&row.f, &solved));
         }
         Ok(())
     }
@@ -814,16 +868,13 @@ impl Output {
             // The additive identity must also preserve an all-negative-zero
             // sum, including a pivot with no remaining neighbors.
             let mut sum = -0.;
-            for j in 0..n + block.boundary.len() {
-                let w = self.weight(k, j, n);
-                if w > 0. {
-                    let value = if j < n {
-                        interior[j]
-                    } else {
-                        x[block.boundary[j - n]]
-                    };
-                    sum += w * value;
-                }
+            for j in self.neighbors(k) {
+                let value = if j < n {
+                    interior[j]
+                } else {
+                    x[block.boundary[j - n]]
+                };
+                sum += self.weight(k, j, n) * value;
             }
             interior[k] = sum + self.r[k] / self.total[k];
         }
@@ -845,24 +896,38 @@ fn has_resolved_matching(
     pattern: &CscPattern,
     values: &[f64],
     cancelled: impl Fn(usize) -> bool,
+    matching_slots: &mut Vec<usize>,
 ) -> bool {
+    // A matching remains a witness on this frozen pattern as long as
+    // each of its edges still resolves. Other edges may change freely.
+    let resolved = |k: usize| values[k] != 0. && !cancelled(k);
+    if matching_slots.len() == pattern.n && matching_slots.iter().copied().all(resolved) {
+        return true;
+    }
     let mut col_ptr = Vec::with_capacity(pattern.n + 1);
     let mut row_idx = Vec::with_capacity(pattern.row_idx.len());
     col_ptr.push(0);
     for column in pattern.col_ptr.windows(2) {
-        for k in column[0]..column[1] {
-            if values[k] != 0. && !cancelled(k) {
-                row_idx.push(pattern.row_idx[k]);
+        for (offset, &row) in pattern.row_idx[column[0]..column[1]].iter().enumerate() {
+            if resolved(column[0] + offset) {
+                row_idx.push(row);
             }
         }
         col_ptr.push(row_idx.len());
     }
-    match_columns(&CscPattern {
+    let Ok(rows) = match_columns(&CscPattern {
         n: pattern.n,
         col_ptr,
         row_idx,
-    })
-    .is_ok()
+    }) else {
+        return false;
+    };
+    matching_slots.clear();
+    for (col, row) in pattern.col_ptr.windows(2).zip(rows) {
+        let offset = pattern.row_idx[col[0]..col[1]].binary_search(&row).unwrap();
+        matching_slots.push(col[0] + offset);
+    }
+    true
 }
 
 #[derive(Debug)]
@@ -874,9 +939,16 @@ pub(super) struct State {
     full_values: Vec<f64>,
     red: Vec<f64>,
     cancel_scales: Vec<f64>,
+    matching_slots: Vec<usize>,
     rhs_red: Vec<f64>,
     solution: Vec<f64>,
-    lu: CachedNewtonLu,
+    lu: Option<ReducedLu>,
+    second: Option<second::State>,
+    // A new stamp clears chord eligibility immediately, but the last
+    // successful reduction can still match once assembly has finished.
+    reduction: Option<(u64, RankPolicy)>,
+    #[cfg(test)]
+    rhs_solves: u64,
     pub(super) valid: bool,
     rank_warning: bool,
     failures: usize,
@@ -884,10 +956,16 @@ pub(super) struct State {
 
 impl State {
     fn new(plan: Arc<Plan>, workers: usize) -> Result<Self> {
-        let lu = CachedNewtonLu {
-            factorization: Factorization::symbolic_sparse(&plan.matrix, workers, &plan.symbolic)?,
-            backend: Backend::Sparse,
-            frozen_pattern: true,
+        // If the separator pattern lacks a matching, retain the first
+        // complement just as for a rejected second-level pivot.
+        let second = plan
+            .second
+            .as_ref()
+            .and_then(|p| second::State::new(p, workers).ok());
+        let lu = if second.is_none() {
+            Some(ReducedLu::new(&plan.matrix, &plan.symbolic, workers)?)
+        } else {
+            None
         };
         Ok(Self {
             outputs: plan.blocks.iter().map(|_| Output::new()).collect(),
@@ -895,10 +973,15 @@ impl State {
             full_values: Vec::new(),
             red: vec![0.; plan.values.len()],
             cancel_scales: vec![0.; plan.values.len()],
+            matching_slots: Vec::new(),
             rhs_red: vec![0.; plan.kept.len()],
             solution: Vec::with_capacity(plan.kept.len()),
             plan,
             lu,
+            second,
+            reduction: None,
+            #[cfg(test)]
+            rhs_solves: 0,
             valid: false,
             rank_warning: false,
             failures: 0,
@@ -911,11 +994,23 @@ impl State {
 
     pub(super) fn reset(&mut self) {
         self.valid = false;
-        self.lu
-            .factorization
-            .sparse_numeric()
-            .unwrap()
-            .invalidate_numeric();
+        self.reduction = None;
+        if let Some(lu) = &mut self.lu {
+            lu.reset();
+        }
+        if let Some(second) = &mut self.second {
+            second.reset();
+        }
+    }
+
+    fn matches_chord(&mut self, k: f64) -> bool {
+        if let Some(second) = self.second.as_mut().filter(|s| s.active()) {
+            second.matches_chord(k)
+        } else {
+            self.lu
+                .as_mut()
+                .is_some_and(|lu| lu.matches_chord(k, &self.red))
+        }
     }
 
     fn reduce(
@@ -928,36 +1023,52 @@ impl State {
     ) -> Result<()> {
         let plan = &self.plan;
         self.rank_warning = false;
-        let mut chunks: Vec<_> = self.outputs.chunks_mut(BLOCKS_PER_CHUNK).collect();
+        // Passive weights depend only on k. A changed device stamp also
+        // leaves unrelated private blocks intact, including their scales.
+        let same_k = coefficient
+            .is_some_and(|k| self.reduction.is_some_and(|(bits, _)| bits == k.to_bits()));
+        let previous = &self.full_values;
+        let chunks = self.outputs.chunks_mut(BLOCKS_PER_CHUNK);
         let lanes = phase_workers(chunks.len(), PAR_MIN_BLOCK_CHUNKS, workers);
-        parallel(&mut chunks, lanes, 1, |chunk, part| {
-            for (out, block) in part
-                .iter_mut()
-                .zip(&plan.blocks[chunk * BLOCKS_PER_CHUNK..])
-            {
-                match block.kind {
-                    Kind::Dense => out.dense(block, values, rhs, coefficient.is_some())?,
-                    Kind::Mesh => {
-                        if let Some(k) = coefficient {
-                            out.eliminate(block, k)?;
+        parallel_jobs(
+            chunks.zip(plan.blocks.chunks(BLOCKS_PER_CHUNK)),
+            lanes,
+            |(part, blocks)| {
+                for (out, block) in part.iter_mut().zip(blocks) {
+                    match block.kind {
+                        Kind::Dense => {
+                            // Dense blocks read the assembled slots only. A
+                            // step change can leave all of them unchanged.
+                            let changed = coefficient.is_some()
+                                && (self.reduction.is_none()
+                                    || block.entries.iter().any(|&(_, _, s)| {
+                                        values[s].to_bits() != previous[s].to_bits()
+                                    }));
+                            out.dense(block, values, rhs, changed)?;
                         }
-                        out.move_rhs(block, rhs);
+                        Kind::Mesh => {
+                            if let Some(k) = coefficient.filter(|_| !same_k) {
+                                out.eliminate(block, k)?;
+                            }
+                            out.move_rhs(block, rhs);
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let outputs = &self.outputs;
         if coefficient.is_some() {
             let lanes = phase_workers(self.red.len(), PAR_MIN_VALUES, workers);
-            let threshold = rank_threshold(rhs.len());
             let conservative = schur_warning_threshold(rhs.len());
+            let suspect = AtomicBool::new(false);
             let jobs = self
                 .red
                 .chunks_mut(CHUNK_CSC)
                 .zip(self.cancel_scales.chunks_mut(CHUNK_CSC))
                 .zip(plan.values.chunks(CHUNK_CSC));
             parallel_jobs(jobs, lanes, |((part, scales), sources)| {
+                let mut check_chunk = false;
                 for ((v, cancel), src) in part.iter_mut().zip(scales).zip(sources) {
                     *v = src.original.map_or(0., |s| values[s]);
                     let mut scale = v.abs();
@@ -965,80 +1076,103 @@ impl State {
                         let out = &outputs[id];
                         let term = out.u[slot];
                         *v -= term;
-                        scale += out.schur_scale.get(slot).copied().unwrap_or(term.abs());
+                        // Mesh terms are nonnegative and carry their own scale.
+                        scale += out
+                            .boundary_rows
+                            .get(slot / MAX_BOUNDARY)
+                            .map_or(term.abs(), |row| row.scale[slot % MAX_BOUNDARY]);
                     }
                     // The sum retains any nonfinite Schur scale. Preserve it
                     // for the row check even when a NaN fails the comparison.
                     *cancel = if !scale.is_finite() || v.abs() <= conservative * scale {
+                        check_chunk |= scale != 0.;
                         scale
                     } else {
                         0.
                     };
                 }
+                if check_chunk {
+                    suspect.store(true, Ordering::Relaxed);
+                }
                 Ok(())
             })?;
 
-            // Equilibration can promote roundoff to a pivot when an entire
-            // row or column cancels. Scan complete rows and columns so
-            // CSC chunk boundaries never split a norm.
-            let (pattern, slots) = plan.symbolic.get().unwrap().as_ref().unwrap().slots();
-            let cancelled = |k: usize| {
-                let scale = self.cancel_scales[k];
-                scale > 0. && self.red[k].abs() <= threshold * scale
-            };
-            let lost_coupling = AtomicBool::new(false);
-            self.rank_warning = !all_rows(plan.kept.len(), lanes, |i| {
-                let limit = if policy == RankPolicy::Strict || plan.matrix.row(i).len() == 1 {
-                    conservative
-                } else {
-                    threshold
-                };
-                let (mut row_max, mut row_cancel) = (0_f64, 0_f64);
-                for s in plan.matrix.row_slots(i) {
-                    let k = slots[s];
-                    let magnitude = self.red[k].abs();
-                    let scale = self.cancel_scales[k];
-                    if !scale.is_finite() {
-                        return false;
-                    }
-                    if plan.matrix.column_at(s) == i {
-                        if magnitude != 0. && magnitude <= limit * scale {
-                            return false;
-                        }
-                    } else if cancelled(k) {
-                        lost_coupling.store(true, Ordering::Relaxed);
-                    }
-                    row_max = row_max.max(magnitude);
-                    row_cancel = row_cancel.max(scale);
-                }
-                let (mut col_max, mut col_cancel) = (0_f64, 0_f64);
-                for k in pattern.col_ptr[i]..pattern.col_ptr[i + 1] {
-                    col_max = col_max.max(self.red[k].abs());
-                    col_cancel = col_cancel.max(self.cancel_scales[k]);
-                }
-                !(row_cancel > 0. && row_max <= threshold * row_cancel
-                    || col_cancel > 0. && col_max <= threshold * col_cancel)
-            })?;
-            // An off-block coupling can keep every row and column nonempty
-            // while several columns still compete for too few rows.
-            if !self.rank_warning && lost_coupling.into_inner() {
-                self.rank_warning = !has_resolved_matching(pattern, &self.red, cancelled);
-            }
+            // With zero cancellation scales every row and column passes.
+            // Nonfinite scales always require the full check.
+            self.rank_warning =
+                suspect.into_inner() && self.cancellation_warning(rhs.len(), lanes, policy)?;
             if self.rank_warning {
                 return Err(error("cancelled Schur complement entry"));
             }
         }
         let lanes = phase_workers(self.rhs_red.len(), PAR_MIN_ROWS, workers);
         parallel_chunks(&mut self.rhs_red, CHUNK_ROWS, lanes, |start, part| {
-            for (v, src) in part.iter_mut().zip(&plan.rhs[start..]) {
+            for (v, src) in part.iter_mut().zip(&self.plan.rhs[start..]) {
                 *v = rhs[src.original.unwrap()];
                 for &(id, slot) in &src.terms {
-                    if let Some(term) = outputs[id].transfer[slot] {
+                    if let Some(term) = self.outputs[id].transfer[slot] {
                         *v += term;
                     }
                 }
             }
         })
+    }
+
+    fn cancellation_warning(
+        &mut self,
+        dim: usize,
+        lanes: usize,
+        policy: RankPolicy,
+    ) -> Result<bool> {
+        let plan = &self.plan;
+        let threshold = rank_threshold(dim);
+        let conservative = schur_warning_threshold(dim);
+        // Equilibration can promote roundoff to a pivot when an entire
+        // row or column cancels. Scan complete rows and columns so
+        // CSC chunk boundaries never split a norm.
+        let (pattern, slots) = plan.symbolic.slots();
+        let cancelled = |k: usize| {
+            let scale = self.cancel_scales[k];
+            scale > 0. && self.red[k].abs() <= threshold * scale
+        };
+        let lost_coupling = AtomicBool::new(false);
+        let warning = !all_rows(plan.kept.len(), lanes, |i| {
+            let limit = if policy == RankPolicy::Strict || plan.matrix.row(i).len() == 1 {
+                conservative
+            } else {
+                threshold
+            };
+            let (mut row_max, mut row_cancel) = (0_f64, 0_f64);
+            for s in plan.matrix.row_slots(i) {
+                let k = slots[s];
+                let magnitude = self.red[k].abs();
+                let scale = self.cancel_scales[k];
+                if !scale.is_finite() {
+                    return false;
+                }
+                if plan.matrix.column_at(s) == i {
+                    if magnitude != 0. && magnitude <= limit * scale {
+                        return false;
+                    }
+                } else if cancelled(k) {
+                    lost_coupling.store(true, Ordering::Relaxed);
+                }
+                row_max = row_max.max(magnitude);
+                row_cancel = row_cancel.max(scale);
+            }
+            let (mut col_max, mut col_cancel) = (0_f64, 0_f64);
+            for k in pattern.col_ptr[i]..pattern.col_ptr[i + 1] {
+                col_max = col_max.max(self.red[k].abs());
+                col_cancel = col_cancel.max(self.cancel_scales[k]);
+            }
+            !(row_cancel > 0. && row_max <= threshold * row_cancel
+                || col_cancel > 0. && col_max <= threshold * col_cancel)
+        })?;
+        // An off-block coupling can keep every row and column nonempty
+        // while several columns still compete for too few rows.
+        Ok(warning
+            || (lost_coupling.into_inner()
+                && !has_resolved_matching(pattern, &self.red, cancelled, &mut self.matching_slots)))
     }
 
     fn expand(
@@ -1106,54 +1240,7 @@ impl State {
     }
 
     fn same_full_stamp(&self, values: &[f64]) -> bool {
-        self.full_values.len() == values.len()
-            && self
-                .full_values
-                .iter()
-                .zip(values)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-    }
-
-    fn update(
-        &mut self,
-        stamp: Stamp<'_>,
-        values: &[f64],
-        workers: usize,
-        timing: &mut NewtonTiming,
-    ) -> Result<bool> {
-        let Stamp {
-            k,
-            iter,
-            mode,
-            limited,
-            calls,
-        } = stamp;
-        let cross = mode == crate::SparseLuMode::CrossStageRefactor;
-        let candidate = cross && !limited && self.same_full_stamp(values);
-        let factor = self.lu.factorization.sparse_numeric().unwrap();
-        factor.set_workers(workers);
-        let before = factor.stats();
-        let start = Instant::now();
-        let reused = candidate && factor.reuse_stage(k, &self.red, iter);
-        if cross && !reused {
-            let _stage = crate::profiling::Stage::Refactor.enter();
-            factor.update_stage(&self.plan.matrix, Some(&self.red), iter, None)?;
-            timing.lu_refactor_time += start.elapsed();
-        } else if !cross && (iter == 0 || self.failures > 0) {
-            let _stage = crate::profiling::Stage::Factor.enter();
-            factor.factor_csc(&self.red)?;
-            timing.lu_factor_time += start.elapsed();
-        } else if !cross {
-            let _stage = crate::profiling::Stage::Refactor.enter();
-            factor.refactor_csc(&self.red)?;
-            timing.lu_refactor_time += start.elapsed();
-        }
-        if !reused {
-            factor.record_stage(k, &self.red);
-            values.clone_into(&mut self.full_values);
-        }
-        self.lu.record_update(before, calls, self.plan.kept.len());
-        Ok(reused)
+        crate::sparse_lu::same_stamp(&self.full_values, values)
     }
 
     fn solve(
@@ -1171,35 +1258,195 @@ impl State {
             workers,
         } = system;
         let start = Instant::now();
-        let reduced = self.reduce(values, rhs, stamp.as_ref().map(|s| s.k), workers, policy);
+        #[cfg(test)]
+        if stamp.is_none() {
+            self.rhs_solves += 1;
+        }
+        // An identical reduction is reusable even when limiting or the
+        // pivot policy requires a fresh numeric LU below.
+        let same_reduction = stamp.as_ref().is_some_and(|s| {
+            self.reduction == Some((s.k.to_bits(), policy)) && self.same_full_stamp(values)
+        });
+        let coefficient = stamp.as_ref().filter(|_| !same_reduction).map(|s| s.k);
+        let reduced = self.reduce(values, rhs, coefficient, workers, policy);
         timing.condense_reduce_time += start.elapsed();
         reduced?;
-        let reused = if let Some(stamp) = stamp {
-            self.update(stamp, values, workers, timing)?
-        } else {
-            true
-        };
-        let start = Instant::now();
-        let stage = crate::profiling::Stage::Solve.enter();
-        let result = self.lu.solve_csc(
-            &self.plan.matrix,
-            &self.red,
-            &self.rhs_red,
-            workers,
-            &mut self.solution,
+        let mut trial = Trial {
+            stamp,
+            same_reduction,
             policy,
-        );
-        drop(stage);
-        timing.lu_solve_time += start.elapsed();
-        let mut metrics = result?;
-        metrics.reused_factor = reused;
+            timing,
+        };
+        let first = System {
+            matrix: &self.plan.matrix,
+            values: &self.red,
+            rhs: &self.rhs_red,
+            workers,
+        };
+        let mut reduced_dim = self.rhs_red.len();
+        let mut result = None;
+        if let Some(second) = self
+            .second
+            .as_mut()
+            .filter(|s| s.active() || trial.stamp.is_some())
+        {
+            match second.solve(
+                &self.plan,
+                &first,
+                &self.cancel_scales,
+                &mut self.solution,
+                &mut trial,
+            ) {
+                Ok(metrics) => {
+                    if !metrics.reused_factor
+                        && second.rank_warning(self.plan.second.as_ref().unwrap(), matrix.dim())
+                    {
+                        self.rank_warning = true;
+                        return Err(error("unresolved block Schur rank"));
+                    }
+                    reduced_dim = second.dimension();
+                    result = Some(metrics);
+                    if let Some(lu) = self.lu.as_mut().filter(|lu| lu.valid) {
+                        lu.reset();
+                    }
+                }
+                Err(e) => {
+                    second.reset();
+                    trial.timing.condense_fallbacks += 1;
+                    // Only a fresh stamp can rebuild the one-stage factor.
+                    if trial.stamp.is_none() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let metrics = match result {
+            Some(metrics) => metrics,
+            None => {
+                let lu = match &mut self.lu {
+                    Some(lu) => lu,
+                    None => {
+                        self.lu
+                            .insert(ReducedLu::new(first.matrix, &self.plan.symbolic, workers)?)
+                    }
+                };
+                lu.solve(first, &mut self.solution, &mut trial)?
+            }
+        };
         let start = Instant::now();
         let expanded = self.expand(matrix, values, rhs, y, workers);
         timing.condense_expand_time += start.elapsed();
         expanded?;
-        timing.condensed_rows = rhs.len() - self.rhs_red.len();
+        if let Some(k) = coefficient {
+            values.clone_into(&mut self.full_values);
+            self.reduction = Some((k.to_bits(), policy));
+        }
+        timing.condensed_rows = rhs.len() - reduced_dim;
         self.valid = true;
         self.failures = 0;
+        Ok(metrics)
+    }
+}
+
+struct Trial<'a> {
+    stamp: Option<Stamp<'a>>,
+    same_reduction: bool,
+    policy: RankPolicy,
+    timing: &'a mut NewtonTiming,
+}
+
+#[derive(Debug)]
+struct ReducedLu {
+    lu: CachedNewtonLu,
+    valid: bool,
+}
+
+impl ReducedLu {
+    fn new(matrix: &Matrix, symbolic: &ReducedPlan, workers: usize) -> Result<Self> {
+        Ok(Self {
+            lu: CachedNewtonLu {
+                factorization: symbolic.factorization(matrix, workers)?,
+                backend: Backend::Sparse,
+                frozen_pattern: true,
+            },
+            valid: false,
+        })
+    }
+
+    fn numeric(&mut self) -> &mut crate::linear::SparseFactor {
+        self.lu.factorization.sparse_numeric().unwrap()
+    }
+
+    fn reset(&mut self) {
+        self.valid = false;
+        self.numeric().invalidate_numeric();
+    }
+
+    fn matches_chord(&mut self, k: f64, values: &[f64]) -> bool {
+        self.valid && self.numeric().matches_chord(k, values)
+    }
+
+    fn solve(
+        &mut self,
+        system: System<'_>,
+        y: &mut Vec<f64>,
+        trial: &mut Trial<'_>,
+    ) -> Result<Metrics> {
+        let System {
+            matrix,
+            values,
+            rhs,
+            workers,
+        } = system;
+        let timing = &mut trial.timing;
+        let mut reused = true;
+        if let Some(stamp) = &mut trial.stamp {
+            let Stamp { k, iter, mode, .. } = *stamp;
+            let cross = mode == crate::SparseLuMode::CrossStageRefactor;
+            let factor = self.lu.factorization.sparse_numeric().unwrap();
+            factor.set_workers(workers);
+            let before = factor.stats();
+            let start = Instant::now();
+            reused = cross
+                && !stamp.limited
+                && trial.same_reduction
+                && self.valid
+                && if iter == 0 || iter == crate::sparse_lu::REPIVOT_ITER {
+                    // Stage entry must reconsider a pivoted fallback.
+                    // A forced pivot search applies to all factors.
+                    factor.reuse_stage(k, values, iter)
+                } else {
+                    // Within Newton the pivot order is locked. Even a
+                    // pivoted LU can serve another RHS at the same stamp.
+                    factor.matches_chord(k, values)
+                };
+            if cross && !reused {
+                let _stage = crate::profiling::Stage::Refactor.enter();
+                factor.update_stage(matrix, Some(values), iter, None)?;
+                timing.lu_refactor_time += start.elapsed();
+            } else if !cross && (iter == 0 || !self.valid) {
+                let _stage = crate::profiling::Stage::Factor.enter();
+                factor.factor_csc(values)?;
+                timing.lu_factor_time += start.elapsed();
+            } else if !cross {
+                let _stage = crate::profiling::Stage::Refactor.enter();
+                factor.refactor_csc(values)?;
+                timing.lu_refactor_time += start.elapsed();
+            }
+            if !reused {
+                factor.record_stage(k, values);
+            }
+            self.lu.record_update(before, stamp.calls, matrix.dim());
+        }
+        let start = Instant::now();
+        let _stage = crate::profiling::Stage::Solve.enter();
+        let result = self
+            .lu
+            .solve_csc(matrix, values, rhs, workers, y, trial.policy);
+        timing.lu_solve_time += start.elapsed();
+        let mut metrics = result?;
+        metrics.reused_factor = reused;
+        self.valid = true;
         Ok(metrics)
     }
 }
@@ -1263,14 +1510,7 @@ impl Workspace {
             |native| native.jr.as_slice(),
         );
         if let Some(state) = self.condense.as_mut().filter(|s| s.active()) {
-            return state.valid
-                && state.same_full_stamp(values)
-                && state
-                    .lu
-                    .factorization
-                    .sparse_numeric()
-                    .unwrap()
-                    .matches_chord(k, &state.red);
+            return state.valid && state.same_full_stamp(values) && state.matches_chord(k);
         }
         self.sparse[0]
             .as_mut()
@@ -1404,6 +1644,85 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn schur_matching_rechecks_edges_and_rematches_after_cancellation() {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let mut slots = Vec::new();
+        let mut values = [1.; 4];
+        assert!(has_resolved_matching(
+            &pattern,
+            &values,
+            |_| false,
+            &mut slots
+        ));
+        assert_eq!(slots, [0, 3]);
+        // A cancellation outside the matching needs only two edge checks.
+        let checks = std::cell::Cell::new(0);
+        assert!(has_resolved_matching(
+            &pattern,
+            &values,
+            |k| {
+                checks.set(checks.get() + 1);
+                k == 1
+            },
+            &mut slots
+        ));
+        assert_eq!(checks.get(), 2);
+        assert!(has_resolved_matching(
+            &pattern,
+            &values,
+            |k| k == 0,
+            &mut slots
+        ));
+        assert_eq!(slots, [1, 2]);
+        for zero in [0., -0.] {
+            values[1] = zero;
+            assert!(!has_resolved_matching(
+                &pattern,
+                &values,
+                |k| k == 0,
+                &mut slots
+            ));
+        }
+        assert!(has_resolved_matching(
+            &pattern,
+            &values,
+            |_| false,
+            &mut slots
+        ));
+        assert_eq!(slots, [0, 3]);
+    }
+
+    #[test]
+    fn mesh_restamp_drops_open_boundary_and_replays_signed_zero() -> Result<()> {
+        let mut block = Block {
+            kind: Kind::Mesh,
+            interior: vec![0],
+            boundary: vec![1, 2],
+            branches: vec![],
+            order: vec![],
+            entries: vec![],
+        };
+        block.branch(Node(0), Node(1)).g = 1.;
+        block.branch(Node(0), Node(2)).c = 1.;
+        block.order();
+        let mut out = Output::new();
+        for k in [1., 0., 2.] {
+            out.eliminate(&block, k)?;
+            out.move_rhs(&block, &[-0.; 3]);
+            assert_eq!(out.transfer[1].is_some(), k != 0.);
+            let x = out.expand(&block, &[0., -0., 3.]);
+            let expected: f64 = if k == 0. { -0. } else { 3. * (k / (1. + k)) };
+            assert_eq!(x[0].to_bits(), expected.to_bits());
+            assert_eq!(out.u[MAX_BOUNDARY + 1], k * (k / (1. + k)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_coupling_and_grounded_islands_stay_condensed() -> Result<()> {
         let mut b = CircuitBuilder::new();
         let l = b.node("l");
@@ -1453,7 +1772,7 @@ pub(super) mod tests {
             let plan = &state.plan;
             assert_eq!(plan.kept, [l.0, r.0, d.0]);
             assert!(plan.blocks[1..].iter().all(|b| b.boundary.is_empty()));
-            let slots = plan.symbolic.get().unwrap().as_ref().unwrap().slots().1;
+            let slots = plan.symbolic.slots().1;
             assert_eq!(state.red[slots[plan.matrix.slot(0, 1)]], tiny);
             assert_eq!(state.red[slots[plan.matrix.slot(1, 1)]], shunt);
             for &(a, z) in &islands {
@@ -1761,6 +2080,42 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn rook_rows(gap: f64) -> [[f64; 3]; 3] {
+        // The search walks columns 0 -> 1 -> 2 before taking the 8.
+        // After both permutations the last pivot is gap/4, with a
+        // cancellation bound of 3/2 + 3*gap/4 for nonnegative gaps.
+        [[1., 2., 0.], [0., 1., 2. + gap], [0., 4., 8.]]
+    }
+
+    #[test]
+    fn rook_multi_step_search_rejects_unresolved_last_pivot() -> Result<()> {
+        let mut rook = Rook::default();
+        for gap in [0., 4. * PIVOT_TAU] {
+            let mut lu = square(rook_rows(gap));
+            assert!(rook.factor(&mut lu, 3).is_err());
+            assert_eq!(lu[2][2], gap / 4.);
+        }
+        let gap = 8. * PIVOT_TAU;
+        let d = square(rook_rows(gap));
+        let mut lu = d;
+        let scale = rook.factor(&mut lu, 3)?;
+        assert_eq!(rook.p[..3], [2, 0, 1]);
+        assert_eq!(rook.q[..3], [2, 1, 0]);
+        assert_eq!(lu[2][2], gap / 4.);
+        assert_eq!(scale[2][2], 1.5 + 0.75 * gap);
+        let mut b = [0.; MAX_INTERIOR];
+        b[..3].copy_from_slice(&[5., 8. + 3. * gap, 32.]);
+        let (x, bounds) = rook.solve_scaled(&lu, &scale, 3, &b);
+        assert_eq!(bits(&x[..3]), bits(&[1., 2., 3.]));
+        check_residual(&d, &b, &x, 3);
+        for i in 0..3 {
+            assert!(bounds[i].is_finite() && bounds[i] >= x[i].abs());
+        }
+        let zero = rook.solve(&lu, 3, &[-0.; MAX_INTERIOR]);
+        assert_eq!(bits(&zero[..3]), bits(&[-0.; 3]));
+        Ok(())
+    }
+
     #[test]
     fn rook_guards_and_ties() -> Result<()> {
         let mut rook = Rook::default();
@@ -1811,7 +2166,10 @@ pub(super) mod tests {
                 entries,
             });
         }
-        Ok((Plan::from_blocks(a, &full, blocks, n).unwrap(), values))
+        Ok((
+            Arc::new(Plan::from_blocks(a, &full, blocks, n).unwrap()),
+            values,
+        ))
     }
 
     fn check_dense_warning<const N: usize>(
@@ -2029,6 +2387,69 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rook_parallel_permutations_and_chord_preserve_bits() -> Result<()> {
+        // One shared hub and enough independent interiors for all 20 workers.
+        let count = 20 * BLOCKS_PER_CHUNK + 1;
+        let hub = 3 * count;
+        let gap = 2_f64.powi(-16);
+        let mut a = Matrix::new(hub + 1);
+        let mut rhs = vec![1.; a.dim()];
+        let mut expected = vec![1.; a.dim()];
+        for start in (0..hub).step_by(3) {
+            for (i, row) in rook_rows(gap).iter().enumerate() {
+                for (j, &v) in row.iter().enumerate() {
+                    a.add(start + i, start + j, v);
+                }
+            }
+            a.add(start, hub, 1.);
+            a.add(hub, start, -1.);
+            let x = (start + 1) as f64;
+            expected[start..start + 3].copy_from_slice(&[x, 2., 3.]);
+            rhs[start..start + 3].copy_from_slice(&[x + 5., 8. + 3. * gap, 32.]);
+            rhs[hub] -= x;
+        }
+        a.add(hub, hub, 1.);
+        a.freeze();
+        let (plan, values) = dense_plan(&a, 3, 1)?;
+        let zero = vec![-0.; a.dim()];
+        let run = |workers| -> Result<_> {
+            let mut state = State::new(plan.clone(), workers)?;
+            let system = |rhs| System {
+                matrix: &a,
+                values: &values,
+                rhs,
+                workers,
+            };
+            let mut y = Vec::new();
+            let mut timing = NewtonTiming::default();
+            let stamp = Stamp {
+                k: 1.,
+                iter: 0,
+                mode: SparseLuMode::CrossStageRefactor,
+                limited: false,
+                calls: &mut (0, 0),
+            };
+            state.solve(
+                system(&rhs),
+                &mut y,
+                RankPolicy::Strict,
+                &mut timing,
+                Some(stamp),
+            )?;
+            assert_eq!(state.red, [1. + count as f64]);
+            let solution = bits(&y);
+            state.solve(system(&zero), &mut y, RankPolicy::Strict, &mut timing, None)?;
+            Ok((solution, bits(&y)))
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, (bits(&expected), bits(&zero)));
+        for workers in [2, 7, 20] {
+            assert_eq!(serial, run(workers)?, "{workers} workers");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dense_parallel_reduction_preserves_bits_and_negative_zero() -> Result<()> {
         let count = 20 * BLOCKS_PER_CHUNK + 1;
         let hub = 2 * count;
@@ -2057,7 +2478,175 @@ pub(super) mod tests {
             assert_eq!(bits(&y[hub - 2..]), bits(&[-0.; 3]));
             Ok((bits(&state.red), bits(&state.rhs_red), bits(&y)))
         };
+        let serial = run(1)?;
+        for workers in [2, 7, 20] {
+            assert_eq!(run(workers)?, serial, "{workers} workers");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pivoted_condensed_lu_reuses_only_locked_unchanged_iterations() -> Result<()> {
+        // Eliminating row 0 leaves a nonsingular off-diagonal pair. Its
+        // structural diagonal forces the static schedule to fall back to GP.
+        let mut a = Matrix::new(3);
+        for (i, j, v) in [
+            (0, 0, 2.),
+            (0, 1, 1.),
+            (1, 1, 1.),
+            (1, 2, 3.),
+            (2, 1, 2.),
+            (2, 2, 1.),
+        ] {
+            a.add(i, j, v);
+        }
+        a.freeze();
+        let (plan, mut values) = dense_plan(&a, 1, 2)?;
+        let slots = plan.full.slots().1;
+        values[slots[a.slot(2, 2)]] = 0.;
+        let run = |workers| -> Result<_> {
+            let mut state = State::new(plan.clone(), workers)?;
+            let mut values = values.clone();
+            let mut calls = (0, 0);
+            let mut y = Vec::new();
+            let mut trace = Vec::new();
+            for (step, (iter, hit)) in [
+                (0, false),
+                (1, true),
+                (2, false),
+                (3, true),
+                (4, false),
+                (0, false),
+                (1, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                values[slots[a.slot(1, 1)]] = if step < 2 { 0. } else { -0. };
+                let b = step as f64 + 1.;
+                let before = calls;
+                let m = state.solve(
+                    System {
+                        matrix: &a,
+                        values: &values,
+                        rhs: &[4., 3. * b, 4.],
+                        workers,
+                    },
+                    &mut y,
+                    RankPolicy::Strict,
+                    &mut NewtonTiming::default(),
+                    Some(Stamp {
+                        k: 1.,
+                        iter,
+                        mode: SparseLuMode::CrossStageRefactor,
+                        limited: false,
+                        calls: &mut calls,
+                    }),
+                )?;
+                assert_eq!(m.reused_factor, hit, "step {step}");
+                assert_eq!(before == calls, hit);
+                assert_eq!(bits(&y), bits(&[1., 2., b]));
+                trace.extend(bits(&y));
+            }
+            Ok((trace, calls))
+        };
         assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn signed_zero_change_in_eliminated_slot_invalidates_reuse() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 2.);
+        a.add(0, 1, 1.);
+        a.add(1, 0, -1.);
+        a.add(1, 1, 4.);
+        a.freeze();
+        let (plan, mut values) = dense_plan(&a, 1, 1)?;
+        let slot = plan.full.slots().1[a.slot(0, 1)];
+        for workers in [1, 20] {
+            let mut state = State::new(plan.clone(), workers)?;
+            let mut calls = (0, 0);
+            let mut y = vec![];
+            for (i, zero) in [0., 0., -0., -0.].into_iter().enumerate() {
+                // The separator diagonal is 4 for either sign of E.
+                values[slot] = zero;
+                let before = calls;
+                let m = state.solve(
+                    System {
+                        matrix: &a,
+                        values: &values,
+                        rhs: &[-0.; 2],
+                        workers,
+                    },
+                    &mut y,
+                    RankPolicy::Strict,
+                    &mut NewtonTiming::default(),
+                    Some(Stamp {
+                        k: 1.,
+                        iter: 0,
+                        mode: SparseLuMode::CrossStageRefactor,
+                        limited: false,
+                        calls: &mut calls,
+                    }),
+                )?;
+                assert_eq!(state.red, [4.]);
+                assert_eq!(m.reused_factor, i % 2 == 1);
+                assert_eq!(calls == before, m.reused_factor);
+                assert_eq!(bits(&y), bits(&[-0.; 2]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_private_blocks_match_full_width_on_restamp_and_chord() -> Result<()> {
+        for n in [1, 2] {
+            let mut block = Block {
+                kind: Kind::Dense,
+                interior: (0..n).collect(),
+                boundary: (n..n + 3).collect(),
+                branches: vec![],
+                order: vec![],
+                entries: vec![],
+            };
+            let mut values = vec![];
+            for i in 0..n + 3 {
+                for j in 0..n + 3 {
+                    if (i < n || j < n) && (i < n && j < n || i != j + 2) {
+                        block.entries.push((i, j, values.len()));
+                        // The two-row case needs both row and column swaps.
+                        values.push(if i < n && j < n {
+                            [[-1., 2.], [3., 9.]][i][j]
+                        } else {
+                            (i as f64 - j as f64) / 7.
+                        });
+                    }
+                }
+            }
+            let mut small = Output::new();
+            let mut full = Output::new();
+            for (stamp, rhs) in [(true, [1., -3.]), (false, [-0.; 2]), (true, [0., -0.])] {
+                let input = if stamp { values.as_slice() } else { &[] };
+                small.dense(&block, input, &rhs, stamp)?;
+                full.dense_sized::<MAX_INTERIOR>(&block, input, &rhs, stamp)?;
+                let trace = |out: &Output| {
+                    let mut result = bits(&out.u);
+                    result.extend(bits(&out.wb));
+                    result.extend(bits(&out.r));
+                    for (i, row) in out.boundary_rows.iter().enumerate() {
+                        result.extend(bits(&row.scale));
+                        result.push(out.transfer[i].unwrap().to_bits());
+                    }
+                    result.extend(bits(&out.expand(&block, &[-0.; 5])));
+                    result
+                };
+                assert_eq!(trace(&small), trace(&full));
+                values[0] = 16.;
+            }
+            values[0] = f64::NAN;
+            assert!(small.dense(&block, &values, &[0.; 2], true).is_err());
+        }
         Ok(())
     }
 
@@ -2087,7 +2676,16 @@ pub(super) mod tests {
         assert_eq!(out.transfer[..2], [Some(-6.), Some(3.)]);
         let x = out.expand(&block, &[0., 0., 1., 2.]);
         assert_eq!(x[..2], [2., -3.]);
-        out.dense(&block, &values, &[-0.; 4], false)?;
+        // A chord reads no CSC entries. Refresh only F on the next stamp
+        // and confirm its replacement is used on the following RHS.
+        out.dense(&block, &[], &[4., 12., 0., 0.], false)?;
+        assert_eq!(out.transfer[..2], [Some(-9.), Some(2.)]);
+        let mut changed = values;
+        changed[3] = -2.;
+        out.dense(&block, &changed, &[4., 12., 0., 0.], true)?;
+        out.dense(&block, &[], &[6., 8., 0., 0.], false)?;
+        assert_eq!(out.transfer[..2], [Some(4.), Some(3.)]);
+        out.dense(&block, &[], &[-0.; 4], false)?;
         let x = out.expand(&block, &[-0.; 4]);
         assert_eq!(bits(&x[..2]), bits(&[-0.; 2]));
         for term in &out.transfer[..2] {
@@ -2305,6 +2903,104 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn condensed_restamp_reuses_only_a_matching_unlimited_factor() -> Result<()> {
+        let c = network(CircuitBuilder::new(), 640, false, false)?;
+        let run = |workers, mode| -> Result<_> {
+            let mut c = c.worker_clone()?;
+            c.condense = true;
+            c.set_osdi_workers(workers);
+            let guess = c.initial();
+            c.stage(0., &guess, 1e10, &[], &Backend::Sparse)?;
+            c.reset_replay_caches();
+            let mut w = c.workspace.lock().unwrap();
+            let mut trace = Vec::new();
+            for (step, (iter, k, limited, hit)) in [
+                (0, 1e10, false, false),
+                (0, 1e10, false, true),
+                (1, 1e10, true, false),
+                (4, 1e10, false, false),
+                (0, 2e10, false, false),
+                (1, 2e10, false, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let eq = Equation::Transient(k, &[]);
+                w.direct_csc = true;
+                w.stamp_newton(&c, step as f64 * 1e-11, &guess, eq, None, true);
+                assert!(!w.direct_factor_current(k));
+                w.limited = limited;
+                let before = w.lu_calls;
+                let (y, m) =
+                    w.solve_iteration(eq, &Backend::Sparse, iter, true, mode, &mut None)?;
+                let expected = hit && mode == SparseLuMode::CrossStageRefactor;
+                assert_eq!(m.reused_factor, expected, "step {step}");
+                assert_eq!(w.lu_calls == before, expected);
+                assert_eq!(w.timing.condensed_rows, 640);
+                assert_eq!(w.timing.condense_fallbacks, 0);
+                trace.push(bits(&y));
+            }
+            assert_ne!(trace[0], trace[1]);
+            Ok(trace)
+        };
+        let reference = run(1, SparseLuMode::FullFactorPerStage)?;
+        for workers in [1, 20] {
+            assert_eq!(reference, run(workers, SparseLuMode::CrossStageRefactor)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn certified_condensed_chord_solves_the_defect_once() -> Result<()> {
+        let c = network(CircuitBuilder::with_mock_resistor()?, 640, true, false)?;
+        let run = |osdi_workers, sparse_lu_mode| -> Result<_> {
+            let h = 2f64.powi(-38);
+            let config = Config {
+                condense: true,
+                tral: Some(crate::TralConfig {
+                    certify: true,
+                    ..Default::default()
+                }),
+                osdi_workers,
+                sparse_lu_mode,
+                backend: Backend::Sparse,
+                method: Method::BackwardEuler,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            for _ in 0..6 {
+                sim.step(8. * h)?;
+                trace.extend(bits(&sim.x));
+                trace.extend(bits(sim.accepted_charge()));
+                trace.push(sim.trajectory_hash);
+            }
+            let stats = sim.tral_stats();
+            assert!(stats.certify_evals > 0 && stats.latent_hits > 0);
+            assert_eq!(stats.defect_wakes, 0);
+            let w = sim.circuit.workspace.lock().unwrap();
+            assert_eq!(w.timing.condensed_rows, 640);
+            assert_eq!(w.timing.condense_fallbacks, 0);
+            assert!(w.timing.chord_solves > 0);
+            assert_eq!(
+                w.condense.as_ref().unwrap().rhs_solves,
+                w.timing.chord_solves
+            );
+            Ok((trace, w.lu_calls))
+        };
+        let (reference, full) = run(1, SparseLuMode::FullFactorPerStage)?;
+        for workers in [1, 20] {
+            let (trace, calls) = run(workers, SparseLuMode::CrossStageRefactor)?;
+            assert_eq!(reference, trace);
+            assert!(calls.0 + calls.1 < full.0 + full.1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn condensed_chord_requires_same_coefficient_and_full_stamp() -> Result<()> {
         let mut c = network(CircuitBuilder::new(), 512, false, false)?;
         c.condense = true;
@@ -2330,7 +3026,7 @@ pub(super) mod tests {
         let mut w = c.workspace.lock().unwrap();
         let mut bad = Plan::build(&c, &w.matrix, MIN_ELIMINATED).unwrap();
         Arc::get_mut(&mut bad).unwrap().blocks[0].branches.clear();
-        w.condense.as_mut().unwrap().plan = bad;
+        w.condense = Some(Box::new(State::new(bad, w.workers)?));
         for i in 0..9 {
             let k = if i < 2 { 1e10 } else { 2e10 };
             let eq = Equation::Transient(k, &[]);
@@ -2573,7 +3269,7 @@ pub(super) mod tests {
                 }
             }
         }
-        let slots = plan.symbolic.get().unwrap().as_ref().unwrap().slots().1;
+        let slots = plan.symbolic.slots().1;
         for (i, row) in dense[..2].iter().enumerate() {
             assert!((row[n] - state.rhs_red[i]).abs() <= 1e-12);
             for (j, &v) in row[..2].iter().enumerate() {

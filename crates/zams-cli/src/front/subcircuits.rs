@@ -293,6 +293,7 @@ impl Expansion<'_> {
         definition: &mut Vec<SpiceLine>,
     ) -> Result<Option<f64>> {
         if self.model_cache.is_none()
+            || !scope.view_path.is_empty()
             || self.pins.is_some()
             || !scope.alter_targets.is_empty()
             || !child.children.is_empty()
@@ -607,6 +608,41 @@ Xtop n cell"
                 assert_eq!(elements.len(), 2);
                 assert_eq!(elements[0].name, "xtop.xone.rload");
                 assert_eq!(elements[1].name, "xtop.xtwo.rload");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_master_shadowing_ends_at_the_enclosing_ends() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("local.sp");
+        std::fs::write(
+            &path,
+            "local and global masters
+.subckt wrapper p scale=2
+Xinner p leaf
+.subckt Leaf a
+Rlocal a 0 {scale*3}
+.ends
+.ends
+.subckt leaf a
+Rglobal a 0 11
+.ends
+Xfirst n wrapper scale=5
+Xoutside m LEAF
+Xlast k wrapper",
+        )?;
+        for deck in [elaborate(&path)?, parse_spice_file(&path)?] {
+            let elements = deck.elements();
+            assert_eq!(elements.len(), 3);
+            for (element, (name, value)) in elements.iter().zip([
+                ("xfirst.xinner.rlocal", "15"),
+                ("xoutside.rglobal", "11"),
+                ("xlast.xinner.rlocal", "6"),
+            ]) {
+                assert_eq!(element.name, name);
+                assert_eq!(element.args, [value], "{name}");
             }
         }
         Ok(())

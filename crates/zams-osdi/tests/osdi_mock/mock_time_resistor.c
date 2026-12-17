@@ -3,9 +3,9 @@
 #define CUSTOM_DESCRIPTORS
 #include "mock_resistor.c"
 
-uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = 3;
-uint32_t OSDI_NUM_DESCRIPTORS = 1;
-OsdiDescriptor OSDI_DESCRIPTORS[1];
+MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = 3;
+MOCK_EXPORT uint32_t OSDI_NUM_DESCRIPTORS = 1;
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[1];
 
 static uint32_t delayed(void *h, void *inst, void *model, OsdiSimInfo *s) {
     uint32_t status = eval(h, inst, model, s);
@@ -19,7 +19,7 @@ static uint32_t delayed(void *h, void *inst, void *model, OsdiSimInfo *s) {
     return status;
 }
 
-__attribute__((constructor)) static void descriptor_init(void) {
+MOCK_INIT(descriptor_init) {
     OsdiDescriptor d = make_descriptor();
     for (size_t k = 0; k < N; ++k) d.nodes[k].react_residual_off = X;
     d.eval = delayed;

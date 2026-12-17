@@ -98,10 +98,19 @@ impl BinFamily {
             let nf = super::super::number(nf)?;
             crate::device::positive_parameter(base, "nf", nf)?;
             // Use only visible members, including replacements in child scopes.
-            if wnflag && self.bins.values().all(|(_, bin)| bin.bsim4) {
-                w /= nf;
+            if self.bins.values().all(|(_, bin)| bin.bsim4) {
+                if nf.fract() != 0. {
+                    return Err(error(format!("expected integer nf for {base}, got {nf}")));
+                }
+                if wnflag {
+                    w /= nf;
+                }
             }
         }
+        // A zero lower bound is common. Underflow at scale or per-finger
+        // conversion must not turn an invalid MOS into a first-bin match.
+        crate::device::positive_parameter(base, "l", l)?;
+        crate::device::positive_parameter(base, "w", w)?;
         let bins = self.bins.values().map(|(depth, bin)| ModelBin {
             name: &bin.name,
             bounds: bin.bounds,

@@ -371,3 +371,29 @@ impl Simulator {
         ))
     }
 }
+
+#[test]
+fn portable_size_limit_includes_history_and_owned_path_bytes() -> Result<()> {
+    const LIMIT: usize = 100 * 1024;
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1\nC1 x 0 1u")?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
+    sim.step(1e-3)?;
+    let base = sim.checkpoint(&[])?;
+    let mut path = vec![0xff; LIMIT - base.size_bytes() - 1];
+    path[0] = 0;
+    let saved = sim.checkpoint(&path)?;
+    assert_eq!(saved.size_bytes(), LIMIT - 1);
+    path.push(0);
+    assert!(sim.checkpoint(&path).is_err());
+    path.pop();
+    assert_eq!(saved.path_word(), path);
+    sim.step(1e-3)?;
+    sim.resume(&saved)?;
+    assert_eq!(sim.time.to_bits(), base.time().to_bits());
+    assert_eq!(sim.trajectory_hash, base.trajectory_hash());
+    Ok(())
+}

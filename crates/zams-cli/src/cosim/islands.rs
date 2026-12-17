@@ -31,18 +31,6 @@ pub(crate) fn paths(
     Ok(paths)
 }
 
-pub(super) fn load(
-    netlist: Option<&String>,
-    map_dir: &Path,
-    map: &Map,
-    flags: &BTreeMap<String, String>,
-) -> Result<Vec<(String, LoadedDeck)>> {
-    paths(netlist, map_dir, map, flags)?
-        .into_iter()
-        .map(|(name, path)| Ok((name, crate::deck::load_cosim_deck(&path, flags)?)))
-        .collect()
-}
-
 /// The map name is the stable noise stream ID, even when replaying one named
 /// deck in isolation. Keep the original stream for the unnamed --netlist.
 pub(super) fn noise_seed(base: u64, name: &str) -> u64 {
@@ -328,13 +316,44 @@ fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
 pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pin<'a>>> {
     declared_rails(groups, map)?;
     let mut pins = Vec::new();
+    let mut fixed = BTreeMap::new();
     for port in map.d2a.iter().chain(&map.a2d) {
         for (bit, name) in port.nodes.iter().enumerate() {
             let (group, local) = mapped_address(groups, name, port.island())?;
-            let [Some(dd), Some(ss)] =
-                rails(groups, group, port.electrical.rails.each_ref().map(Some))?
-            else {
-                unreachable!("effective rails have both names");
+            if let Some(expected) = port.ie_owners.get(bit) {
+                if groups[group].name != expected {
+                    return Err(format!(
+                        "analog node {name:?} resolved to island {:?}, but its IE card was bound to island {expected:?}",
+                        groups[group].name
+                    )
+                    .into());
+                }
+            }
+            let [dd_name, ss_name] = &port.electrical.rails;
+            let (dd, ss) = if let Some(zams_cli::cosim_config::Supply::Volts(volts)) =
+                port.electrical.supply
+            {
+                // Fixed supplies float with the local return. Share one private
+                // source per domain, including all three slots of a split pad.
+                let ss = rails(groups, group, [None, Some(ss_name)])?[1].unwrap();
+                let dd = *fixed
+                    .entry((group, ss, volts.to_bits()))
+                    .or_insert_with(|| {
+                        let island = &mut groups[group];
+                        let node = island.builder.private_node();
+                        island
+                            .builder
+                            .voltage(node, ss, zams_solve::Source::Dc(volts));
+                        island.rails.insert(node);
+                        node
+                    });
+                (dd, ss)
+            } else {
+                let [Some(dd), Some(ss)] = rails(groups, group, [Some(dd_name), Some(ss_name)])?
+                else {
+                    unreachable!()
+                };
+                (dd, ss)
             };
             pins.push(Pin {
                 group,

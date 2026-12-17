@@ -1368,9 +1368,13 @@ impl TypedAnalogIr {
             Expr::Branch(branch) => {
                 let ((p, n), _) = scope.terminals(branch)?;
                 if branch.kind != AccessKind::Voltage {
+                    let probe = match &branch.n {
+                        Some(n) => format!("I({},{n})", branch.p),
+                        None => format!("I({})", branch.p),
+                    };
                     return Err(error(
                         span,
-                        "branch current reads require a current unknown",
+                        format!("cannot evaluate {probe}: branch current reads require a current unknown"),
                     ));
                 }
                 if p == n {

@@ -206,8 +206,8 @@ impl WitnessDeck {
         let libs = deck
             .libraries
             .iter()
-            .map(|p| unsafe { OsdiLibrary::load(p) })
-            .collect::<zams_osdi::Result<Vec<_>>>()?;
+            .map(|p| unsafe { OsdiLibrary::load(p) }.map_err(|e| crate::native::load_error(p, e)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mismatch = &settings.mismatch;
         let mut matched = vec![false; mismatch.requests.len()];
         let mut instance = 0;
@@ -357,7 +357,11 @@ impl WitnessDeck {
         }
         w.text.push_str(".control\n");
         for lib in &deck.libraries {
-            writeln!(w.text, "pre_osdi {}", lib.canonicalize()?.display())?;
+            writeln!(
+                w.text,
+                "pre_osdi {}",
+                crate::ngspice_path(&lib.canonicalize()?)
+            )?;
         }
         w.fragments.push(w.text);
         let mut text = String::new();

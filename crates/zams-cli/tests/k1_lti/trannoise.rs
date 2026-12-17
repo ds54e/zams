@@ -408,7 +408,7 @@ fn flicker_sg13g2_mixer() {
 fn flicker_suite(case: &str) {
     let bench = Bench::new(case);
     success(
-        std::process::Command::new("python3")
+        std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
             .current_dir(&bench.0)
             .args([
                 "-I",

@@ -3,10 +3,177 @@ use zams_solve::{
     *,
 };
 
+#[path = "../../zams-osdi/tests/support/bsim4_ecl.rs"]
+mod bsim4;
+#[path = "support/osdi_dir.rs"]
+mod osdi_dir;
+
 fn simulator(deck: &SpiceDeck, workers: usize) -> Result<Simulator> {
     let mut config = deck.transient_config()?;
     config.osdi_workers = workers;
+    configured_simulator(deck, config)
+}
+
+fn configured_simulator(deck: &SpiceDeck, config: Config) -> Result<Simulator> {
     Simulator::new(unsafe { deck.build_circuit()? }, config, vec![], true)
+}
+
+#[test]
+fn bsim4_modified_newton_after_gate_step() -> Result<()> {
+    use std::fmt::Write;
+    let Some(path) = bsim4::library() else {
+        return Ok(());
+    };
+    let mut src = String::from(
+        "gate steps
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vg g 0 PWL(0 1.58 20p 1.592 40p 1.604)
+",
+    );
+    for bank in 0..20 {
+        writeln!(src, "R{bank} d d{bank} 10").unwrap();
+        for i in 0..64 {
+            writeln!(src, "M{bank}_{i} d{bank} g 0 0 dut w=1u l=0.5u").unwrap();
+        }
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            backend: linear::Backend::Sparse,
+            method: Method::BackwardEuler,
+            osdi_workers,
+            adaptive: false,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            ..Default::default()
+        };
+        let mut sim = configured_simulator(&deck, config)?;
+        // Each 12 mV gate step exceeds the chord seed radius. The
+        // second full solve should need just the unlimited endpoint
+        // sample and a correction estimate with its existing factors.
+        let mark = sim.snapshot()?;
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let before = sim.circuit.newton_timing();
+            let mut bits = vec![];
+            for t in [20e-12, 40e-12] {
+                sim.step(t)?;
+                assert_eq!(sim.time, t);
+                bits.push(sim.trajectory_hash);
+                for row in [
+                    &sim.x[..],
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                    sim.accepted_osdi_states(0).unwrap(),
+                    sim.accepted_osdi_states(1279).unwrap(),
+                ] {
+                    bits.extend(row.iter().map(|v| v.to_bits()));
+                }
+            }
+            let after = sim.circuit.newton_timing();
+            assert_eq!(after.newton_iters_total() - before.newton_iters_total(), 4);
+            assert_eq!(after.osdi_newton_evals - before.osdi_newton_evals, 4);
+            assert_eq!(after.osdi_residual_evals - before.osdi_residual_evals, 2);
+            assert_eq!(after.chord_solves - before.chord_solves, 2);
+            Ok(bits)
+        };
+        let expected = trace(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(trace(&mut sim)?, expected);
+        Ok(expected)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn bsim4_condensed_chords_with_partial_batch_replay_bitwise() -> Result<()> {
+    use std::fmt::Write;
+    let Some(path) = bsim4::library() else {
+        return Ok(());
+    };
+    let mut src = String::from(
+        "shared supply with one switching bank and a partial final batch
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vbias bias 0 0.2
+Vg g 0 PWL(0 0.2 20p 0.2005 40p 0.201 60p 0.2005)
+",
+    );
+    for i in 0..1281 {
+        let gate = if i % 64 == 63 || i == 1280 {
+            "g"
+        } else {
+            "bias"
+        };
+        writeln!(src, "M{i} d {gate} 0 0 dut w=1u l=0.5u").unwrap();
+    }
+    // Force a Schur solve on the same Newton passes as the limiter probes.
+    for i in 0..512 {
+        writeln!(src, "R{i} g p{i} 1k\nC{i} p{i} 0 1f").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            backend: linear::Backend::Sparse,
+            method: Method::BackwardEuler,
+            condense: true,
+            osdi_workers,
+            adaptive: false,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            ..Default::default()
+        };
+        let mut sim = configured_simulator(&deck, config)?;
+        let mark = sim.snapshot()?;
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let mut bits = Vec::new();
+            let before = sim.circuit.newton_timing();
+            let initial = sim.circuit.tral_arena_stats();
+            for t in [20e-12, 40e-12, 60e-12] {
+                sim.advance(t)?;
+                bits.push(sim.trajectory_hash);
+                bits.extend(
+                    sim.x
+                        .iter()
+                        .chain(sim.accepted_charge())
+                        .chain(sim.accepted_qdot())
+                        .map(|v| v.to_bits()),
+                );
+                for i in [0, 63, 64, 1279, 1280] {
+                    bits.extend(
+                        sim.accepted_osdi_states(i)
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits()),
+                    );
+                }
+            }
+            let after = sim.circuit.newton_timing();
+            // A residual-only Newton iteration uses the previous factor.
+            // A small update can converge without an extra defect solve.
+            let iterations = after.newton_iters_total() - before.newton_iters_total();
+            let jacobians = after.osdi_newton_evals - before.osdi_newton_evals;
+            assert!(iterations > jacobians, "{before:?} -> {after:?}");
+            assert!(after.condensed_rows >= 512);
+            assert_eq!(after.condense_fallbacks, before.condense_fallbacks);
+            // The switching devices at bit 63 and in the tail need new
+            // probes while their fixed-bias neighbors can replay.
+            let final_stats = sim.circuit.tral_arena_stats();
+            let calls = |i: usize| final_stats[i].active_evals - initial[i].active_evals;
+            assert!(calls(0) < calls(63), "{} vs {}", calls(0), calls(63));
+            assert_eq!(calls(63), calls(1280));
+            Ok(bits)
+        };
+        let bits = trace(&mut sim)?;
+        sim.restore(&mark)?;
+        assert_eq!(trace(&mut sim)?, bits);
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
 }
 
 #[test]

@@ -1,0 +1,146 @@
+// DPI-C functions for zams_dpi.sv. Keep protocol traffic on the same
+// stdout stream as $display, separating any unterminated DUT output.
+#include <cstdio>
+#include <cstring>
+#include <climits>
+#include <cstdlib>
+#include <string>
+
+namespace {
+using Tick = unsigned long long;
+constexpr Tick quantum_fs = @QUANTUM@ULL;
+constexpr Tick stop = @STOP@ULL;
+constexpr size_t senses = @SENSES@, drives = @DRIVES@;
+constexpr size_t real_in = @REAL_IN@, real_out = @REAL_OUT@;
+constexpr bool split = @SPLIT@, adc = @ADC@;
+
+enum class Phase { Start, Open, Drive, Done };
+Phase phase = Phase::Start;
+Tick earliest = 0, deadline = 0;
+bool private_grant = false;
+std::string reply;
+
+[[noreturn]] void fail(const char *why) {
+    std::fprintf(stderr, "ZAMS DPI: %s\n", why);
+    std::exit(1);
+}
+
+void send_frame(Tick tick, const char *payload) {
+    if (phase == Phase::Start && std::puts("\nZAMS_COSIM_RENEW_V1") < 0)
+        fail("cannot advertise renewals");
+    if (std::printf("\nZAMS_COSIM %llu%s%s\n", tick, payload ? " " : "",
+                    payload ? payload : "") < 0 || std::fflush(stdout))
+        fail("cannot send frame");
+}
+
+void exchange(Tick tick, const char *payload, size_t limit) {
+    send_frame(tick, payload);
+    reply.clear();
+    for (;;) {
+        int ch = std::getchar();
+        if (ch == '\n') return;
+        if (ch == EOF || !ch || reply.size() == limit) fail("invalid or truncated reply");
+        reply.push_back(static_cast<char>(ch));
+    }
+}
+
+// Validate complete fields before sending any user text to the host.
+void validate(const std::string &text, bool output) {
+    size_t pos = 0;
+    auto field = [&](size_t width, const char *alphabet) {
+        if (pos && (pos == text.size() || text[pos++] != ' '))
+            fail("missing field separator");
+        size_t start = pos;
+        while (pos < text.size() && text[pos] != ' ') {
+            if (!std::strchr(alphabet, text[pos++])) fail("invalid field character");
+        }
+        if (pos - start != width) fail("invalid field width");
+    };
+    size_t bits = output ? drives : senses;
+    for (int i = 0; i < (output && split ? 3 : 1); ++i)
+        field(bits ? bits : 1, bits ? "01xz" : "0");
+    for (size_t i = 0; i < (output ? real_out : real_in); ++i)
+        field(16, "0123456789abcdefABCDEF");
+    if (output && adc) {
+        field(1, "01xz");
+        if (text.size() <= pos + 1 || text.size() > pos + 54) fail("invalid ADC width");
+        field(text.size() - pos - 1, "01xz");
+    }
+    if (pos != text.size()) fail("extra fields");
+}
+
+long long grant(Tick tick, const char *payload, bool renewal) {
+    exchange(tick, payload, 20);
+    private_grant = !reply.empty() && reply.front() == '-';
+    size_t first = private_grant ? 1 : 0;
+    if (reply.size() == first) fail("empty grant");
+    deadline = 0;
+    for (size_t i = first; i < reply.size(); ++i) {
+        unsigned digit = reply[i] - '0';
+        if (digit > 9 || deadline > (LLONG_MAX - digit) / 10)
+            fail("invalid grant");
+        deadline = deadline * 10 + digit;
+    }
+    if (deadline > ULLONG_MAX / quantum_fs || deadline > stop || (private_grant && deadline == stop) ||
+        (tick == stop ? deadline != stop : deadline <= tick))
+        fail("grant outside run");
+    phase = tick == stop ? Phase::Done : Phase::Open;
+    // A later delta can preempt a renewal in this same slot.
+    earliest = renewal ? tick : tick + 1;
+    auto ack = static_cast<long long>(deadline);
+    return private_grant ? -ack : ack;
+}
+} // namespace
+
+// A fractional drive wakes the top early. Coalesce to the next boundary
+// before sampling, without rounding down or overflowing near 2^64 fs.
+extern "C" Tick zams_align_delay_fs(Tick now_fs) {
+    Tick offset = now_fs % quantum_fs;
+    Tick delay = offset ? quantum_fs - offset : 0;
+    if (delay > ULLONG_MAX - now_fs || (now_fs + delay) / quantum_fs > stop)
+        fail("alignment outside run");
+    return delay;
+}
+
+extern "C" Tick zams_tick(Tick now_fs) {
+    if (zams_align_delay_fs(now_fs)) fail("off-grid sample");
+    return now_fs / quantum_fs;
+}
+
+extern "C" Tick zams_deadline_delay_fs(Tick now_fs) {
+    // grant() checked that the absolute deadline fits in simulator time.
+    if (phase != Phase::Open || now_fs > deadline * quantum_fs)
+        fail("no active deadline");
+    return deadline * quantum_fs - now_fs;
+}
+
+extern "C" void zams_unsettled(Tick tick) {
+    // The host aborts without replying. A watcher can fire before OPEN
+    // or while the top is settling the senses for the pending DRIVE.
+    if (phase == Phase::Done || tick < earliest || tick > deadline ||
+        (phase == Phase::Drive && tick != earliest))
+        fail("unexpected UNSETTLED");
+    send_frame(tick, "UNSETTLED");
+    phase = Phase::Done;
+}
+
+extern "C" const char *zams_open(Tick tick) {
+    if ((phase != Phase::Start && phase != Phase::Open) || tick < earliest || tick > deadline)
+        fail("unexpected OPEN");
+    exchange(tick, nullptr, (senses ? senses : 1) + 17 * real_in);
+    validate(reply, false);
+    phase = Phase::Drive;
+    earliest = tick;
+    return reply.c_str();
+}
+
+extern "C" long long zams_drive(Tick tick, const char *payload) {
+    if (phase != Phase::Drive || tick != earliest || !payload) fail("unexpected DRIVE");
+    validate(payload, true);
+    return grant(tick, payload, false);
+}
+
+extern "C" long long zams_renew(Tick tick) {
+    if (phase != Phase::Open || !private_grant || tick != deadline) fail("unexpected RENEW");
+    return grant(tick, "RENEW", true);
+}

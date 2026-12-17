@@ -1,6 +1,7 @@
 //! Extend Spectre at the card boundary. The solver's Spectre front end still
 //! binds the ordinary instances and elaborates one shared hierarchy.
 mod alter;
+pub(crate) mod amsd;
 mod dcmatch;
 pub(crate) use dcmatch::MatchCard;
 mod front;
@@ -16,13 +17,49 @@ pub(crate) mod statistics;
 mod structural;
 mod sweep;
 
-use crate::{cards::split, Result};
+use crate::{cards::split, front::views, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     path::{Path, PathBuf},
 };
 use zams_solve::{SourceLine, SpiceDeck, SpiceLine, SpiceTemplate, SweepGrid};
+
+// Cards::load_for_analysis constructs its own Cards and calls Template::read
+// synchronously. Pass the external config through that call once, before
+// Spectre compiles any hierarchy. SPICE can take it after the load instead.
+thread_local! {
+    static PENDING_CONFIG: std::cell::Cell<Option<views::Config>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn load_with_config(
+    config: views::Config,
+    load: impl FnOnce() -> Result<crate::cards::Cards>,
+) -> Result<crate::cards::Cards> {
+    struct Restore(Option<views::Config>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PENDING_CONFIG.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PENDING_CONFIG.replace(Some(config)));
+    let mut cards = load()?;
+    if let Some(config) = PENDING_CONFIG.take() {
+        cards.cosim_config = Some(config);
+    }
+    Ok(cards)
+}
+
+fn merge_config(
+    external: Option<views::Config>,
+    embedded: Option<(String, SourceLine)>,
+) -> Result<Option<views::Config>> {
+    let Some((block, origin)) = embedded else {
+        return Ok(external);
+    };
+    let config = external.unwrap_or_default().with_embedded(&block);
+    Ok(Some(config.map_err(|e| located(Some(&origin), e))?))
+}
 
 fn fields(s: &str) -> Result<Vec<&str>> {
     crate::front::grouped_fields(s, true)
@@ -298,10 +335,15 @@ fn compile_solver(text: &str, dir: &Path, origins: &[Option<SourceLine>]) -> Res
 }
 
 impl Template {
-    // Only a standalone DC analysis can continue between these rows. MC,
-    // mismatch and nested sweeps still need independently elaborated corners.
+    pub(super) fn dc_source_rows(&self) -> Option<&crate::rows::RowAxis> {
+        self.rows
+            .as_ref()
+            .filter(|r| self.variants.is_empty() && r.dc_operating_points)
+    }
+
+    // Standalone DC emits its own bias column. MC retains the row axis.
     pub(super) fn continue_dc_source(&mut self) {
-        if self.variants.is_empty() && self.rows.as_ref().is_some_and(|r| r.dc_operating_points) {
+        if self.dc_source_rows().is_some() {
             self.dc_values = self.rows.take().map(std::sync::Arc::new);
         }
     }
@@ -315,6 +357,9 @@ impl Template {
         if !input::detected(src, path) {
             return Ok(false);
         }
+        if cards.cosim_config.is_none() {
+            cards.cosim_config = PENDING_CONFIG.take();
+        }
         // A plain SPICE deck may contain arbitrary simulator and function
         // text after .end. Only expand functions for mixed-language input.
         let expanded = crate::front::mixed_functions(src, path)?;
@@ -322,6 +367,9 @@ impl Template {
         let src = expanded.as_deref().unwrap_or(src);
         let mut flat = input::read(src, path, dir, &mut cards.inputs)?;
         cards.control.present = flat.control.present;
+        if flat.conditions.path.is_empty() {
+            cards.cosim_config = merge_config(cards.cosim_config.take(), flat.amsd.take())?;
+        }
         let analysis = cards.analysis.clone();
         // Older decks use DC sweep blocks to select mismatch bias points.
         let wanted = match analysis.as_deref() {
@@ -376,6 +424,17 @@ impl Template {
         structural: bool,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
+        let mut swaps = None;
+        if let Some(config) = &cards.cosim_config {
+            if config.needs_hierarchy() {
+                let layout = sampling::Hierarchy::new(&lines, Some(&BTreeSet::new()))?;
+                let mut plan = crate::front::views::check_spectre(config, &layout)?;
+                // Keep the parsed config available for inspection. Report missing
+                // implementations when constructing the executable template.
+                cards.view_errors.append(&mut plan.unavailable);
+                swaps = plan.into_swaps();
+            }
+        }
         // Alter plans and control runs validate their shared declarations
         // before filtering or materializing individual runs.
         if epoch.is_none() {
@@ -408,6 +467,7 @@ impl Template {
                         || crate::front::dc_list_args(cmd, args).is_some()
                         || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B', 'w', 'W'])
                         || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
+                        || cmd.eq_ignore_ascii_case(".soa")
                         || cmd.eq_ignore_ascii_case(".meas")
                         || cmd.eq_ignore_ascii_case(".measure"))
             });
@@ -444,8 +504,9 @@ impl Template {
             }
             return Ok(());
         }
-        // Keep dependent and structural LISTs in the front end and bind
-        // their selected values as singleton axes, even for one structural step.
+        // Even the first LIST can depend on a structural choice or a draw.
+        // Retain the operands so each trial can bind its own singleton axes.
+        let defer_lists = structural || cards.statistics.is_some();
         let dynamic_grid = if lines
             .iter()
             .filter(|line| {
@@ -453,11 +514,11 @@ impl Template {
                 line.spice
                     && (cmd.eq_ignore_ascii_case(".step") || cmd.eq_ignore_ascii_case(".temp"))
             })
-            .nth(if structural { 0 } else { 1 })
+            .nth(if defer_lists { 0 } else { 1 })
             .is_some()
         {
             let defs = sweep::top_defaults(&lines)?;
-            let grid = sweep::inner_grid(&lines, &defs, rows.as_ref(), structural)?;
+            let grid = sweep::inner_grid(&lines, &defs, rows.as_ref(), defer_lists)?;
             grid.has_lists().then_some(grid)
         } else {
             None
@@ -504,14 +565,18 @@ impl Template {
         }
         // A sampled source belongs to one instance, even when multiple
         // instances share its declaration. Bind it during specialization.
-        let conditional = scoped_global
+        let conditional = swaps.is_some()
+            || scoped_global
             || cards.sampled_source.is_some()
             || lines
                 .iter()
                 .any(|l| (l.spice && split(&l.text).0 == ".if") || sampling::needs_binding(l));
-        let sampling = (conditional || cards.statistics.is_some())
+        let mut sampling = (conditional || cards.statistics.is_some())
             .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
             .transpose()?;
+        if let Some(layout) = &mut sampling {
+            layout.hierarchy.swaps = swaps;
+        }
         if conditional {
             lines = sampling
                 .as_ref()
@@ -684,7 +749,8 @@ impl Template {
                     declarations.grid_card = Some(format!(".model {tag} grid"));
                     card.text = declarations.xf_instance(index, &pins, sweep, &tag)?;
                     changed = true;
-                } else if name.starts_with(['b', 'B'])
+                } else if name.eq_ignore_ascii_case(".soa")
+                    || name.starts_with(['b', 'B'])
                     || (name.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
                 {
                     spice_devices.insert(index);
@@ -1423,6 +1489,58 @@ fn remap(origins: &[Option<SourceLine>], err: impl Display) -> Box<dyn std::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alters_rebind_caller_expressions_without_overwriting_subckt_defaults() -> Result<()> {
+        let src = "simulator lang=spectre
+parameters gain=1 bias=2
+subckt cell (p) gain=10
+parameters level=gain+bias
+drive (p 0) vsource dc=level
+ends cell
+fixed (a) cell
+bound (b) cell gain=gain
+drive (c 0) vsource dc=gain
+raise alter param=gain value=3
+pair altergroup {
+parameters bias=4
+drive (c 0) vsource dc=gain+20
+}
+again alter param=gain value=5";
+        let mut cards = crate::cards::Cards {
+            analysis: Some("dc".into()),
+            ..Default::default()
+        };
+        Template::read(src, Path::new("scope.scs"), Path::new("."), &mut cards)?;
+        let plan = crate::front::Template::new(&cards, 0)?;
+        assert_eq!(plan.axes(), ["alter"]);
+        assert_eq!(plan.point_count(), 4);
+        // The group changes bias and the top-level drive in a single point.
+        // Only the explicit gain=gain argument follows the caller's gain.
+        for (point, [fixed, bound, drive]) in
+            [[12., 3., 1.], [12., 5., 3.], [14., 7., 23.], [14., 9., 25.]]
+                .into_iter()
+                .enumerate()
+        {
+            let deck = plan.elaborate(point, &mut BTreeSet::new())?.0;
+            let values = deck
+                .elements()
+                .iter()
+                .map(|element| {
+                    (
+                        element.nodes[0].as_str(),
+                        crate::deck::dc_source_value(&element.args).unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                values,
+                BTreeMap::from([("a", fixed), ("b", bound), ("c", drive)]),
+                "point {point}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn lowering_retains_each_linear_dc_cards_grid_and_origin() -> Result<()> {

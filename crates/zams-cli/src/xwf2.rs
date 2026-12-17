@@ -425,12 +425,21 @@ impl<R: Read + Seek> Reader<R> {
         wanted: &[String],
         canonical: impl Fn(String) -> String,
     ) -> Result<Self> {
-        Self::open_columns(input, Some(wanted), canonical)
+        Self::open_filtered_by(input, |label| wanted.iter().any(|s| s == label), canonical)
+    }
+
+    /// Retain matching canonical labels without merging distinct spellings.
+    pub fn open_filtered_by(
+        input: R,
+        keep: impl Fn(&str) -> bool,
+        canonical: impl Fn(String) -> String,
+    ) -> Result<Self> {
+        Self::open_columns(input, Some(&keep), canonical)
     }
 
     fn open_columns(
         mut input: R,
-        wanted: Option<&[String]>,
+        wanted: Option<&dyn Fn(&str) -> bool>,
         canonical: impl Fn(String) -> String,
     ) -> Result<Self> {
         input.seek(SeekFrom::Start(0))?;
@@ -457,8 +466,8 @@ impl<R: Read + Seek> Reader<R> {
             let mut label = vec![0; n];
             input.read_exact(&mut label)?;
             let label = canonical(String::from_utf8(label).map_err(|_| invalid())?);
-            if let (Some(wanted), Some(map)) = (wanted, physical_columns.as_mut()) {
-                if !wanted.contains(&label) {
+            if let (Some(keep), Some(map)) = (wanted, physical_columns.as_mut()) {
+                if !keep(&label) {
                     continue;
                 }
                 if let Some(i) = labels.iter().position(|s| *s == label) {

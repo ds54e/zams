@@ -20,6 +20,7 @@ module zams_cosim_harness;
     endtask
 
     @TOP@ dut(@CONNECTIONS@);
+    @BINDINGS@
 
     `ifdef ZAMS_VPI
     reg vpi_kick = 0;

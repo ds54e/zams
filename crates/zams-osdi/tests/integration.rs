@@ -17,14 +17,25 @@ mod layout;
 
 #[path = "support/mock.rs"]
 mod mock;
-use mock::{fingerprint, gcc};
+use mock::{compile, fingerprint};
 
 struct Fixtures(PathBuf);
 fn fixtures() -> &'static Fixtures {
     static BUILT: OnceLock<Fixtures> = OnceLock::new();
     BUILT.get_or_init(|| {
         let dir = mock::build_dir();
-        gcc(
+        compile(&dir, "mock_bsim.c", "bsim3v3", &[], true);
+        for (name, flags) in [
+            ("bsim_charge", &[][..]),
+            ("bsim_flat", &["-DDROP_BULK_TANGENT"]),
+            ("bsim_bad_q", &["-DEXTRA_BULK_CHARGE"]),
+            ("bsim_bad_c", &["-DEXTRA_BULK_CAP"]),
+        ] {
+            let mut defines = vec!["-DBSIM3_CHARGE"];
+            defines.extend_from_slice(flags);
+            compile(&dir, "mock_bsim.c", name, &defines, true);
+        }
+        compile(
             &dir,
             "mock_resistor.c",
             "snapshot_offsets",
@@ -36,9 +47,9 @@ fn fixtures() -> &'static Fixtures {
             ("arity", "-DWRONG_LIMIT_ARITY"),
             ("lim_len", "-DMISSING_LIMIT_LEN"),
         ] {
-            gcc(&dir, "mock_diode.c", out, &[flag], true);
+            compile(&dir, "mock_diode.c", out, &[flag], true);
         }
-        gcc(
+        compile(
             &dir,
             "mock_domains.c",
             "electrical_names",
@@ -46,7 +57,7 @@ fn fixtures() -> &'static Fixtures {
             true,
         );
         for name in ["resistor", "diode", "mos4", "domains"] {
-            gcc(&dir, &format!("mock_{name}.c"), name, &[], true)
+            compile(&dir, &format!("mock_{name}.c"), name, &[], true)
         }
         for (out, flag) in [
             ("wrong_g", "-DWRONG_G"),
@@ -61,9 +72,9 @@ fn fixtures() -> &'static Fixtures {
             ("time_dependent", "-DTIME_DEPENDENT"),
             ("time_step_history", "-DTIME_STEP_HISTORY"),
         ] {
-            gcc(&dir, "mock_resistor.c", out, &[flag], true);
+            compile(&dir, "mock_resistor.c", out, &[flag], true);
         }
-        gcc(&dir, "mock_resistor.c", "v4", &["-DVERSION_04"], true);
+        compile(&dir, "mock_resistor.c", "v4", &["-DVERSION_04"], true);
         for (out, flags) in [
             (
                 "flat_flow",
@@ -81,7 +92,7 @@ fn fixtures() -> &'static Fixtures {
                 vec!["-DVERSION_04", "-DCOLORED_FLOW", "-DWRONG_FLOW_FD"],
             ),
         ] {
-            gcc(&dir, "mock_resistor.c", out, &flags, true);
+            compile(&dir, "mock_resistor.c", out, &flags, true);
         }
         for (out, flag) in [
             ("zero_vsb", "-DZERO_VSB_ERROR"),
@@ -89,13 +100,13 @@ fn fixtures() -> &'static Fixtures {
             ("active_n", "-DACTIVE_G_ERROR=1"),
             ("active_p", "-DACTIVE_G_ERROR=-1"),
         ] {
-            gcc(&dir, "mock_mos4.c", out, &[flag], true);
+            compile(&dir, "mock_mos4.c", out, &[flag], true);
         }
         for (out, flag) in [
             ("negative_noise", "-DBAD_COLORED_PSD"),
             ("nan_noise", "-DBAD_WHITE_PSD"),
         ] {
-            gcc(&dir, "mock_resistor.c", out, &["-DVERSION_04", flag], true);
+            compile(&dir, "mock_resistor.c", out, &["-DVERSION_04", flag], true);
         }
         for (out, flag) in [
             ("null_units", "-DNULL_RESIDUAL_UNITS"),
@@ -103,6 +114,7 @@ fn fixtures() -> &'static Fixtures {
             ("no_electrical_rows", "-DNO_ELECTRICAL_ROWS"),
             ("bad_version", "-DBAD_VERSION"),
             ("missing", "-DMISSING_DESCRIPTOR"),
+            #[cfg(unix)]
             ("unresolved", "-DUNRESOLVED_SYMBOL"),
             ("charge", "-DNONCONSERVING"),
             ("offset", "-DBAD_OFFSET"),
@@ -111,10 +123,10 @@ fn fixtures() -> &'static Fixtures {
             ("null", "-DNULL_EVAL"),
             ("size", "-DWRONG_SIZE"),
         ] {
-            gcc(&dir, "mock_bad_abi.c", out, &[flag], true);
+            compile(&dir, "mock_bad_abi.c", out, &[flag], true);
         }
         for (out, flags) in [("layout3", &[][..]), ("layout4", &["-DVERSION_04"][..])] {
-            gcc(&dir, "layout.c", out, flags, false)
+            compile(&dir, "layout.c", out, flags, false)
         }
         Fixtures(dir)
     })
@@ -129,8 +141,119 @@ fn builder(name: &str) -> InstanceBuilder {
 }
 
 #[test]
+fn bsim3v3_charge_conservation_across_zero_body_bias() -> zams_osdi::Result<()> {
+    let lib = open("bsim_charge")?;
+    deterministic_traces(|i| {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        let mut card = lib.instance("bsim3v3")?;
+        card.set_param_numeric(Model, "type", sign)?;
+        let mut arena = card.setup(300.15, &[0, 1, 2, 3], 4)?;
+        arena.purity_report().require_charge_conservation()?;
+        let mut bits = Vec::new();
+        let gate = sign * (i + 1) as f64 / 16.;
+        for (vbs, cbs) in [
+            (-sign * 0.25, 2e-12),
+            (-0., 4e-12),
+            (0., 4e-12),
+            (sign * 0.25, 4e-12),
+        ] {
+            let out = arena.eval(&[0.5 * sign, gate, 0., vbs], 0., ANALYSIS_TRAN)?;
+            let balanced = |values: &[f64]| {
+                let norm: f64 = values.iter().map(|v| v.abs()).sum();
+                assert!(norm.is_finite() && norm > 0.);
+                assert!(values.iter().sum::<f64>().abs() <= 4. * f64::EPSILON * norm);
+            };
+            balanced(out.q);
+            let mut columns = [[0.; 4]; 4];
+            for (&(row, col), &c) in out.scatter.jacobian.iter().zip(out.jq) {
+                columns[col as usize][row as usize] += c;
+            }
+            for column in &columns {
+                balanced(column);
+            }
+            assert_eq!(columns[3], [0., 0., -cbs, cbs]);
+            assert_eq!(out.q[3], cbs * vbs);
+            bits.extend(fingerprint(out));
+            assert_eq!(arena.snapshot().prev_solve()[3].to_bits(), vbs.to_bits());
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_zero_body_bias_does_not_mask_charge_defects() {
+    for (name, defect) in [
+        ("bsim_flat", "dQ/dV"),
+        ("bsim_bad_q", "nonconserving charge,"),
+        ("bsim_bad_c", "nonconserving charge Jacobian column"),
+    ] {
+        let Err(err) = open(name) else {
+            panic!("{name} qualified")
+        };
+        assert!(
+            matches!(&err, OsdiError::QualificationFailed { reason, .. }
+            if reason.contains(defect)),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
+fn bsim3v3_3_temperature_and_geometry_isolate_evaluation_reuse() -> zams_osdi::Result<()> {
+    let lib = open("bsim3v3")?;
+    let setup = |temp, tnom, width, polarity| {
+        let mut b = lib.instance("bsim3v3")?;
+        b.set_string_param(Model, "version", "3.3.0")?;
+        b.set_param_numeric(Model, "type", polarity)?;
+        b.set_param_numeric(Instance, "l", 1e-6)?;
+        b.set_param_numeric(Instance, "w", width)?;
+        b.setup_with_report(temp, &[0, 1, GROUND, GROUND], 2, tnom, None)
+    };
+    let mut base = setup(300.15, 300.15, 2e-6, 1.)?;
+    assert_eq!(base.get_string_param(Model, "version")?, "3.3.0");
+    assert!(base.same_pure_setup(&setup(300.15, 300.15, 2e-6, 1.)?));
+    // Operating temperature and width belong to the instance. Changing
+    // either permits sharing the card, but requires a fresh evaluation.
+    for other in [
+        setup(233.15, 300.15, 2e-6, 1.)?,
+        setup(398.15, 300.15, 2e-6, 1.)?,
+        setup(300.15_f64.next_up(), 300.15, 2e-6, 1.)?,
+        setup(300.15, 300.15, 4e-6, 1.)?,
+    ] {
+        assert!(Arc::ptr_eq(
+            base.configured_model(),
+            other.configured_model()
+        ));
+        assert!(!base.same_pure_setup(&other));
+    }
+    for other in [
+        setup(300.15, 298.15, 2e-6, 1.)?,
+        setup(300.15, 300.15_f64.next_down(), 2e-6, 1.)?,
+        setup(300.15, 300.15, 2e-6, -1.)?,
+    ] {
+        assert!(!Arc::ptr_eq(
+            base.configured_model(),
+            other.configured_model()
+        ));
+        assert!(!base.same_pure_setup(&other));
+    }
+    for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(setup(bad, 300.15, 2e-6, 1.).is_err());
+        assert!(setup(300.15, bad, 2e-6, 1.).is_err());
+        assert!(setup(300.15, 300.15, bad, 1.).is_err());
+    }
+    for bad in [0., 1.5, -2.] {
+        assert!(setup(300.15, 300.15, 2e-6, bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn bsim_versions_follow_the_descriptor_type() -> zams_osdi::Result<()> {
-    let dir = mock::build_dir();
+    // Exercise quoted string defines and native paths with spaces together.
+    let dir = mock::build_dir().join("BSIM versions");
+    std::fs::create_dir(&dir).unwrap();
     for (model, dotted, numeric) in [("bsim3v3", "3.2.4", 3.24), ("bsim4va", "4.8.3", 4.83)] {
         let define = format!(r#"-DMODEL_NAME="{model}""#);
         for real in [true, false] {
@@ -138,8 +261,8 @@ fn bsim_versions_follow_the_descriptor_type() -> zams_osdi::Result<()> {
             if real {
                 flags.push("-DREAL_VERSION");
             }
-            let name = format!("{model}-{real}");
-            gcc(&dir, "mock_bsim.c", &name, &flags, true);
+            let name = format!("{model} {real}");
+            compile(&dir, "mock_bsim.c", &name, &flags, true);
             // The fixture exposes the same card with either scalar version type.
             let lib = unsafe { OsdiLibrary::load(dir.join(format!("{name}.osdi")))? };
             let mut b = lib.instance(model)?;
@@ -170,9 +293,18 @@ fn mos(rd: f64, mode: i32, term: &[u32]) -> OsdiArena {
 #[test]
 fn c_abi_every_field_and_flag() {
     for (v4, name) in [(false, "layout3"), (true, "layout4")] {
-        let out = Command::new(fixtures().0.join(name)).output().unwrap();
+        let out = Command::new(
+            fixtures()
+                .0
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .output()
+        .unwrap();
         assert!(out.status.success());
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), layout::expected(v4));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+            layout::expected(v4)
+        );
     }
 }
 #[test]
@@ -224,7 +356,7 @@ fn v4_walks_full_descriptor_array() {
 }
 
 fn open_compat(name: &str, defines: &[&str]) -> zams_osdi::Result<Arc<OsdiLibrary>> {
-    gcc(&fixtures().0, "mock_compat.c", name, defines, true);
+    compile(&fixtures().0, "mock_compat.c", name, defines, true);
     open(name)
 }
 
@@ -298,6 +430,880 @@ fn v5_strides_callbacks_and_per_model_flags() {
 }
 
 #[test]
+fn v5_op_info_and_frozen_queries_are_descriptor_local() -> zams_osdi::Result<()> {
+    let lib = open_compat(
+        "v5_op_info",
+        &[
+            "-DSTRIDE=400",
+            "-DOP_INFO",
+            "-DSTEP_PROBE",
+            "-DACCEPT_PROBE",
+        ],
+    )?;
+    let rows = lib.model_info().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].opvars.len(), 1);
+    assert_eq!(rows[0].opvars[0].name, "current");
+    assert!(rows[0].opvars[0].units.is_none());
+    let info = rows[1];
+    assert_eq!(info.version, AbiVersion::V0_5);
+    assert_eq!(info.name, "resistor_2");
+    assert_eq!(info.unsupported_extensions, ["accept"]);
+    assert_eq!(
+        info.opvars
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Current", "mode", "noise_only"]
+    );
+    assert_eq!(info.opvars[0].units.as_deref(), Some("A"));
+    assert_eq!(
+        info.opvars[0].description.as_deref(),
+        Some("Current from p to n")
+    );
+    for output in &info.opvars[1..] {
+        assert!(output.units.is_none() && output.description.is_none());
+    }
+
+    deterministic_traces(|i| {
+        let mut a = lib.instance(info.name)?.setup(300., &[7, GROUND], 8)?;
+        a.set_transient_origin(Some(1.))?;
+        let dt = (i + 1) as f64 / 128.;
+        let mut bits = fingerprint(a.eval(&[-0.], 1. + dt, ANALYSIS_TRAN)?);
+        let names = ["iBRANCH", "mode", "current", "resistance", "missing"];
+        let sample = a.dc_opvars(&[1.], names)?;
+        assert_eq!(sample, [Some(0.001), Some(1.), Some(0.001), None, None]);
+        let zero = a.dc_opvars(&[-0.], names)?;
+        assert_eq!(zero[1], Some(-1.));
+        for index in [0, 2] {
+            assert_eq!(zero[index].unwrap().to_bits(), (-0.0_f64).to_bits());
+        }
+        bits.extend(sample.into_iter().chain(zero).flatten().map(f64::to_bits));
+        // The noise slot is NaN outside noise analysis. Even a partial read
+        // failure must restore the native outputs and pending accept callback.
+        assert_eq!(
+            a.dc_opvars(&[2.], ["Current", "noise_only"]),
+            Err(OsdiError::InvalidDescriptor(
+                "non-finite opvar noise_only".into()
+            ))
+        );
+        assert_eq!(a.get_opvar("IBRANCH")?.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(a.get_opvar("mode")?, -1.);
+        a.accept_step(1. + dt)?;
+        a.set_transient_origin(Some(1. + dt))?;
+        let next = a.eval(&[0.], 1. + 2. * dt, ANALYSIS_TRAN)?;
+        assert_eq!(next.f, [-(1. + dt) / 1000.]);
+        bits.extend(fingerprint(next));
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_terminal_collapse_distinguishes_ground_from_an_omitted_pin() -> zams_osdi::Result<()> {
+    let lib = open_compat(
+        "v5_short",
+        &["-DSTRIDE=368", "-DTERMINAL_SHORT", "-DDIRECT_VALUES"],
+    )?;
+    let short = |pins: &[u32]| {
+        let mut b = lib.instance("resistor_2")?;
+        b.set_int_param(Model, "scale", 2)?;
+        b.setup(300., pins, 18)
+    };
+    for (pin, label) in [(9, "9"), (GROUND, "ground")] {
+        assert_eq!(
+            short(&[17, pin]).err(),
+            Some(OsdiError::UnsupportedFeature(format!(
+                "resistor_2: terminal collapse (0, 1) would short distinct circuit nodes 17 and {label}"
+            )))
+        );
+    }
+    deterministic_traces(|i| {
+        let separate = lib.instance("resistor_2")?.setup(300., &[17], 18)?;
+        assert_eq!(separate.scatter().local_to_external, [17, 18]);
+        let mut tied = short(if i % 2 == 0 { &[17] } else { &[17, 17] })?;
+        assert_eq!(tied.collapsed_pairs(), [(0, 1)]);
+        assert_eq!(tied.active_node_names(), ["p"]);
+        assert_eq!(tied.scatter().local_to_external, [17]);
+        assert_eq!(tied.scatter().jacobian, [(0, 0); 4]);
+        let out = tied.eval(&[-0.], 0., ANALYSIS_DC)?;
+        assert_eq!(out.f, [0.]);
+        assert_eq!(out.jr, [0.002, -0.002, -0.002, 0.002]);
+        let mut bits = fingerprint(out);
+        let bias = tied.snapshot().prev_solve()[0].to_bits();
+        assert_eq!(bias, (-0.0_f64).to_bits());
+        bits.push(bias);
+        assert!(separate.collapsed_pairs().is_empty());
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_terminal_collapse_with_ground_or_no_wired_pins() -> zams_osdi::Result<()> {
+    let lib = open_compat(
+        "v5_ground_short",
+        &["-DSTRIDE=400", "-DTERMINAL_SHORT", "-DDIRECT_VALUES"],
+    )?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let first = 20 + i as u32;
+        let short = |pins: &[u32]| {
+            let mut b = lib.instance("resistor_2")?;
+            b.set_int_param(Model, "scale", 2)?;
+            b.setup(300., pins, first)
+        };
+        assert_eq!(
+            short(&[GROUND, 17]).err(),
+            Some(OsdiError::UnsupportedFeature(
+                "resistor_2: terminal collapse (0, 1) would short distinct circuit nodes ground and 17".into()
+            ))
+        );
+
+        // Keep the same wiring live with collapse disabled while changing the model.
+        let mut separate = lib.instance("resistor_2")?.setup(300., &[GROUND], first)?;
+        let mut bits = Vec::new();
+        for pins in [&[GROUND][..], &[GROUND, GROUND]] {
+            let mut grounded = short(pins)?;
+            assert_eq!(grounded.collapsed_pairs(), [(0, 1)]);
+            assert_eq!(grounded.scatter().node_mapping, [GROUND; 2]);
+            assert_eq!(grounded.scatter().external_node(1)?, GROUND);
+            assert_eq!(grounded.active_nodes(), 0);
+            assert!(
+                grounded
+                    .scatter()
+                    .active_jacobian_indices()
+                    .next()
+                    .is_none()
+            );
+            let out = grounded.eval(&[], 0., ANALYSIS_DC)?;
+            assert!(out.f.is_empty() && out.q.is_empty());
+            bits.extend(fingerprint(out));
+        }
+        // With neither pin wired the pair consumes exactly one internal ID.
+        let mut floating = short(&[])?;
+        assert_eq!(floating.collapsed_pairs(), [(0, 1)]);
+        assert_eq!(floating.scatter().local_to_external, [first]);
+        assert_eq!(floating.scatter().node_mapping, [0, 0]);
+        assert_eq!(floating.scatter().jacobian, [(0, 0); 4]);
+        let out = floating.eval(&[-0.], 0., ANALYSIS_DC)?;
+        assert_eq!(out.f[0].to_bits(), 0.0_f64.to_bits());
+        bits.extend(fingerprint(out));
+        assert_eq!(
+            floating.snapshot().prev_solve()[0].to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        assert!(separate.collapsed_pairs().is_empty());
+        assert_eq!(separate.scatter().node_mapping, [GROUND, 0]);
+        assert_eq!(separate.scatter().external_node(1)?, first);
+        let out = separate.eval(&[1.], 0., ANALYSIS_DC)?;
+        assert_eq!(out.f, [0.001]);
+        bits.extend(fingerprint(out));
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_rejects_malformed_metadata_on_the_second_descriptor() {
+    use OsdiError::{InvalidDescriptor, InvalidNodeIndex, LayoutMismatch};
+    for (flag, expected) in [
+        (
+            "BAD_ALIAS_COUNT",
+            InvalidDescriptor("alias count overflow".into()),
+        ),
+        (
+            "BAD_OP_COUNT",
+            InvalidDescriptor("parameter count overflow".into()),
+        ),
+        ("BAD_ALIAS_NAME", InvalidDescriptor("null name".into())),
+        (
+            "BAD_FIRST_PIN",
+            InvalidNodeIndex {
+                index: GROUND as usize,
+                count: 2,
+            },
+        ),
+        ("COLLAPSE_TO=2", InvalidNodeIndex { index: 2, count: 2 }),
+        ("NULL_PAIRS", InvalidDescriptor("collapse pairs".into())),
+        (
+            "OVERLAP_FLAGS",
+            LayoutMismatch("overlapping control fields".into()),
+        ),
+    ] {
+        let result = open_compat(
+            &format!("v5_{flag}"),
+            &[
+                "-DSTRIDE=376",
+                "-DOP_INFO",
+                "-DTERMINAL_SHORT",
+                &format!("-D{flag}"),
+            ],
+        );
+        assert_eq!(result.err(), Some(expected), "{flag}");
+    }
+}
+
+#[test]
+fn v5_noise_preserves_pending_transient_accept() -> zams_osdi::Result<()> {
+    let lib = open_compat(
+        "noise_accept",
+        &[
+            "-DSTRIDE=400",
+            "-DSTEP_PROBE",
+            "-DACCEPT_PROBE",
+            "-DACCEPT_STATE",
+        ],
+    )?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    let mut a = lib.instance("resistor_2")?.setup(300., &[7, GROUND], 8)?;
+    a.set_transient_origin(Some(1.))?;
+    a.eval(&[1.], 1.125, ANALYSIS_TRAN)?;
+    let pending = a.snapshot();
+    assert_eq!(pending.state_values(), [0.125]);
+
+    for sample in [a.white_noise(&[2.], 1.25)?, a.periodic_noise(&[2.], 1.25)?] {
+        assert!(sample.has_nonzero_colored);
+        assert_eq!(sample.sources.len(), 4);
+        for (source, (index, weight, sign)) in sample.sources.iter().zip([
+            (0, 0.5, 1.),
+            (2, 0.25, 1.),
+            (3, 0.125, -1.),
+            (4, 0.125, 1.),
+        ]) {
+            assert_eq!(source.descriptor_index, index);
+            assert_eq!(source.rows, [(7, sign)]);
+            assert_eq!(source.density.to_bits(), (weight * 5e-18_f64).to_bits());
+        }
+    }
+    assert_eq!(a.snapshot().epoch(), pending.epoch());
+    assert_eq!(a.get_opvar("current")?, 0.001);
+    // The 400-byte descriptor's accept callback checks both state buffers and dt.
+    a.accept_step(1.125)?;
+    assert_eq!(a.snapshot().state_values(), [1.125]);
+    a.set_transient_origin(Some(1.125))?;
+    assert_eq!(a.eval(&[0.], 1.25, ANALYSIS_TRAN)?.f[0], -0.001125);
+    Ok(())
+}
+
+#[test]
+fn v5_noise_and_limiter_replay_are_bit_exact_across_threads() {
+    fn trace(mut a: OsdiArena, bias: f64) -> zams_osdi::Result<Vec<u64>> {
+        let flags = ANALYSIS_TRAN | ENABLE_LIM;
+        let init = a.eval(&[8.], 0., flags | INIT_LIM)?;
+        assert!(init.limited);
+        assert_eq!(a.snapshot().state_values(), [0.1]);
+        let first = a.eval(&[8.], 1e-9, flags)?;
+        assert!(first.limited);
+        assert_eq!(first.f, [0.004]);
+        assert_eq!(first.lim_rhs_resist, [-0.004]);
+        let mut bits = fingerprint(first);
+        let saved = a.snapshot_states();
+        assert_eq!(saved.state_values(), [4.]);
+
+        let grid = [1., 32., 1e6];
+        let tape = a.noise_tape(&[bias], &grid)?;
+        assert_eq!(tape.sources()[1], ("igs".to_owned(), 7, GROUND));
+        assert_eq!(tape.sources()[3], ("igig".to_owned(), GROUND, 7));
+        let power = 1e-18 * (1. + bias * bias);
+        for (row, hz) in grid.into_iter().enumerate() {
+            let psd = tape.densities(row).unwrap();
+            assert_eq!(
+                psd,
+                [power / 2., 1e-15 / hz, power / 4., power / 8., power / 8.]
+            );
+            bits.extend(psd.iter().map(|v| v.to_bits()));
+        }
+        assert_eq!(a.snapshot().epoch(), saved.epoch());
+        // A valid subnormal frequency overflows the mock's 1/f source.
+        assert!(matches!(
+            a.noise_tape(&[2.], &[f64::from_bits(1)]),
+            Err(OsdiError::InvalidDescriptor(reason)) if reason.contains("PSD")
+        ));
+        let restored = a.snapshot();
+        assert_eq!(restored.epoch(), saved.epoch());
+        assert_eq!(restored.state_values(), [4.]);
+        assert_eq!(restored.prev_solve(), saved.prev_solve());
+        assert_eq!(a.get_opvar("current")?, 0.004);
+
+        // From 4 V the next step may reach 8 V. A leaked low noise bias
+        // would instead clamp the repeated request to 4 V.
+        let next = a.eval(&[8.], 2e-9, flags)?;
+        assert!(!next.limited);
+        assert_eq!(next.f, [0.008]);
+        let expected = fingerprint(next);
+        assert_eq!(a.snapshot().state_values(), [8.]);
+        a.eval(&[0.], 3e-9, ANALYSIS_DC)?;
+        a.restore(&saved)?;
+        assert_eq!(fingerprint(a.eval(&[8.], 2e-9, flags)?), expected);
+        bits.extend(expected);
+        Ok(bits)
+    }
+
+    let lib = open_compat("noise_limiter", &["-DSTRIDE=400", "-DLIMVDS_PROBE"]).unwrap();
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let a = lib.instance("resistor_2")?.setup(300., &[7, GROUND], 8)?;
+        trace(a, i as f64 / 8.)
+    });
+}
+
+#[test]
+fn v5_correlated_noise_projects_one_flow_only_for_white_sampling() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_correlated", &["-DTHERMAL_NOII"])?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let mut arena = lib
+            .instance("PSP103_mock")?
+            .setup(280. + i as f64, &[7, 3], 8)?;
+        let bias = [0.5, -0., 0.];
+        let white = arena.white_noise(&bias, 0.)?;
+        let periodic = arena.periodic_noise(&bias, 0.)?;
+        assert!(!white.has_nonzero_colored && !periodic.has_nonzero_colored);
+        assert_eq!(white.sources.len(), 3);
+        assert_eq!(periodic.sources.len(), 3);
+        let flow = &white.sources[0];
+        assert_eq!(flow.name, "igig");
+        assert_eq!(flow.rows, [(7, 2.), (3, -2.)]);
+        assert_eq!(white.sources[1].name, "idid");
+        assert_eq!(white.sources[1].rows, [(7, 1.), (3, -1.)]);
+        // The same realization drives both terminals. Its projected power
+        // is 4P, in parallel with an independent direct power of 2P.
+        let fraction = white.c_igid_squared.unwrap();
+        assert!((fraction - 2. / 3.).abs() <= f64::EPSILON);
+        assert_eq!(periodic.c_igid_squared, None);
+        assert_eq!(periodic.sources[0].rows, [(8, 1.)]);
+        let mut bits = vec![fraction.to_bits()];
+        for (direct, spectral) in white.sources.iter().zip(&periodic.sources) {
+            assert_eq!(direct.density.to_bits(), spectral.density.to_bits());
+            bits.push(direct.density.to_bits());
+            bits.extend(direct.rows.iter().map(|(_, gain)| gain.to_bits()));
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_thermal_noise_scales_with_kelvin_and_preserves_negative_zero() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_thermal", &["-DTHERMAL_NOII"])?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let mut bits = Vec::new();
+        let cold = 200. + i as f64;
+        for kelvin in [cold, 2. * cold] {
+            let mut arena = lib.instance("PSP103_mock")?.setup(kelvin, &[7, 3], 8)?;
+            let bias = [0.5, -0., 0.];
+            let power = 4. * 1.380649e-23 * kelvin;
+            let expected = [power, 2. * power, -0.].map(f64::to_bits);
+            let white = arena.white_noise(&bias, 0.)?;
+            let densities: Vec<_> = white.sources.iter().map(|s| s.density.to_bits()).collect();
+            assert_eq!(densities, expected);
+            bits.extend(densities);
+            let grid = [1., 1e3, 1e9];
+            let tape = arena.noise_tape(&bias, &grid)?;
+            assert_eq!(tape.sources()[0], ("igig".into(), 8, GROUND));
+            for row in 0..grid.len() {
+                let densities: Vec<_> = tape
+                    .densities(row)
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.to_bits())
+                    .collect();
+                assert_eq!(densities, expected);
+                bits.extend(densities);
+            }
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
+// Keep case order fixed across worker counts and compare IEEE bits, including signed zeros.
+fn deterministic_traces(
+    case: impl Fn(usize) -> zams_osdi::Result<Vec<u64>> + Sync,
+) -> Vec<Vec<u64>> {
+    let run = |threads| {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|worker| {
+                    let case = &case;
+                    scope.spawn(move || {
+                        (worker * 20 / threads..(worker + 1) * 20 / threads)
+                            .map(|i| case(i).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let serial = run(1);
+    assert_eq!(serial, run(20));
+    serial
+}
+
+#[test]
+fn resistor_stamp_and_signed_zero_match_across_abis() -> zams_osdi::Result<()> {
+    let cases = [
+        (open("resistor")?, AbiVersion::V0_3, "resistor"),
+        (open("v4")?, AbiVersion::V0_4, "resistor_2"),
+        (
+            open_compat("parity_v5", &["-DSTRIDE=400", "-DDIRECT_VALUES"])?,
+            AbiVersion::V0_5,
+            "resistor_2",
+        ),
+    ];
+    let mut reference = None;
+    for (lib, version, name) in cases {
+        assert_eq!(lib.version(), version);
+        let traces = deterministic_traces(|i| {
+            let mut builder = lib.instance(name)?;
+            builder.set_real_param(Model, "R", 1024.)?;
+            let mut a = builder.setup(300., &[9, 3], 10)?;
+            assert!(!a.has_accept());
+            a.set_transient_origin(Some(1.))?;
+            let mut bits = fingerprint(a.eval(&[-0., 0.], 0., ANALYSIS_DC)?);
+            let saved = a.snapshot();
+            let negative_zero = (-0.0_f64).to_bits();
+            assert_eq!(saved.prev_solve()[0].to_bits(), negative_zero);
+            assert_eq!(a.get_opvar("current")?.to_bits(), negative_zero);
+            let bias = [i as f64 / 8., 1.];
+            let out = a.eval(&bias, 1.125, ANALYSIS_TRAN)?;
+            let current = (bias[0] - bias[1]) / 1024.;
+            assert_eq!(out.f, [current, -current]);
+            let transient = fingerprint(out);
+            let epoch = a.snapshot().epoch();
+            a.accept_step(1.125)?;
+            assert_eq!(a.snapshot().epoch(), epoch);
+            a.restore(&saved)?;
+            assert_eq!(a.get_opvar("current")?.to_bits(), negative_zero);
+            assert_eq!(fingerprint(a.eval(&bias, 1.125, ANALYSIS_TRAN)?), transient);
+            bits.extend(transient);
+            Ok(bits)
+        });
+        if let Some(expected) = &reference {
+            assert_eq!(expected, &traces, "{version:?}");
+        } else {
+            reference = Some(traces);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v5_transient_jacobian_paths_match_at_one_and_twenty_workers() -> zams_osdi::Result<()> {
+    let flags = [
+        "-DSTRIDE=400",
+        "-DSTEP_PROBE",
+        "-DACCEPT_PROBE",
+        "-DACCEPT_STATE",
+    ];
+    let callbacks = open_compat("v5_workers_callbacks", &flags)?;
+    let mut direct_flags = flags.to_vec();
+    direct_flags.push("-DDIRECT_VALUES");
+    let direct = open_compat("v5_workers_direct", &direct_flags)?;
+
+    let traces = |lib: &Arc<OsdiLibrary>| {
+        assert_eq!(lib.version(), AbiVersion::V0_5);
+        deterministic_traces(|i| {
+            let mut builder = lib.instance("resistor_2")?;
+            let resistance = 1024. + i as f64;
+            builder.set_real_param(Model, "R", resistance)?;
+            let mut arena = builder.setup(300., &[7, GROUND], 8)?;
+            assert!(arena.has_accept());
+            let dt = (i + 1) as f64 / 128.;
+            let mut bits = Vec::new();
+            for (step, bias) in [-0., 0.75, -0.25].into_iter().enumerate() {
+                let origin = step as f64 * dt;
+                let end = origin + dt;
+                arena.set_transient_origin(Some(origin))?;
+                let out = arena.eval(&[bias], end, ANALYSIS_TRAN)?;
+                let g = 1. / resistance;
+                assert_eq!(out.jr, [g, -g, -g, g]);
+                // Each accepted step increments the mock's private counter.
+                let current = g * bias;
+                assert_eq!(
+                    out.f[0].to_bits(),
+                    (current - (step as f64 + dt) / resistance).to_bits()
+                );
+                bits.extend(fingerprint(out));
+                let op = arena.get_opvar("current")?.to_bits();
+                assert_eq!(op, current.to_bits());
+                bits.push(op);
+                arena.accept_step(end)?;
+                let saved = arena.snapshot();
+                assert_eq!(saved.state_values(), [(step + 1) as f64 + end]);
+                assert_eq!(saved.prev_solve()[0].to_bits(), bias.to_bits());
+                bits.extend(saved.state_values().iter().map(|x| x.to_bits()));
+                bits.push(saved.prev_solve()[0].to_bits());
+            }
+            Ok(bits)
+        })
+    };
+    assert_eq!(traces(&callbacks), traces(&direct));
+    Ok(())
+}
+
+#[test]
+fn v5_refresh_preserves_cloned_pending_step_and_clears_accepted_step() -> zams_osdi::Result<()> {
+    let lib = open_compat(
+        "refresh_pending",
+        &[
+            "-DSTRIDE=400",
+            "-DSTEP_PROBE",
+            "-DACCEPT_PROBE",
+            "-DACCEPT_STATE",
+        ],
+    )?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let mut a = lib.instance("resistor_2")?.setup(300., &[7, GROUND], 8)?;
+        let dt = (i + 1) as f64 / 128.;
+        let end = 1. + dt;
+        a.set_transient_origin(Some(1.))?;
+        let mut bits = fingerprint(a.eval(&[-0.], end, ANALYSIS_TRAN)?);
+        let mut slot = a.snapshot_states();
+        let pending = slot.clone();
+        assert_eq!(pending.state_values(), [dt]);
+
+        // Refresh a shared image, then reuse its private buffers after accept.
+        a.accept_step(end)?;
+        a.set_transient_origin(Some(end))?;
+        let next = end + 0.0625;
+        let trial = fingerprint(a.eval(&[0.], next, ANALYSIS_TRAN)?);
+        assert_eq!(trial[0], (-1.0625_f64 / 1000.).to_bits());
+        a.snapshot_states_into(&mut slot);
+        assert_eq!(slot.state_values(), [1. + dt + 0.0625]);
+        a.accept_step(next)?;
+        a.snapshot_states_into(&mut slot);
+        assert_eq!(slot.state_values(), [2. + dt + 0.0625]);
+
+        // The callback validates the original dt and BOTH state buffers.
+        // A mismatch poisons the hidden counter used by the next residual.
+        a.restore(&pending)?;
+        let restored = a.snapshot();
+        assert_eq!(restored.epoch(), pending.epoch());
+        assert_eq!(restored.state_values(), [dt]);
+        assert_eq!(restored.prev_solve()[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(a.get_opvar("current")?.to_bits(), (-0.0_f64).to_bits());
+        a.accept_step(end)?;
+        assert_eq!(a.snapshot().state_values(), [1. + dt]);
+        assert_eq!(fingerprint(a.eval(&[0.], next, ANALYSIS_TRAN)?), trial);
+        bits.extend(trial);
+
+        a.restore(&slot)?;
+        assert!(a.accept_step(next).is_err());
+        a.set_transient_origin(Some(next))?;
+        let out = a.eval(&[0.], next + dt, ANALYSIS_TRAN)?;
+        assert_eq!(out.f, [-(2. + dt) / 1000.]);
+        bits.extend(fingerprint(out));
+        bits.extend(a.snapshot().state_values().iter().map(|v| v.to_bits()));
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_limvds_boundaries_replay_bit_exactly_with_mapped_bias() -> zams_osdi::Result<()> {
+    let lib = open_compat("limvds_edges", &["-DSTRIDE=400", "-DLIMVDS_PROBE"])?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        let mut builder = lib.instance("resistor_2")?;
+        builder.set_real_param(Model, "R", 1024.)?;
+        let mut a = builder.setup(300., &[9, 3], 10)?;
+        let high = 16. + i as f64;
+        let mut bits = Vec::new();
+        for (old, raw, expected) in [
+            (-0., -0., -0.),
+            (0., -0.5, -0.5),
+            (0., (-0.5_f64).next_down(), -0.5),
+            (0., 4., 4.),
+            (0., 4.0_f64.next_up(), 4.),
+            (3.5_f64.next_down(), high, 4.),
+            (3.5, high, 12.5),
+            (3.5, 2.0_f64.next_down(), 2.),
+            (3.5, 2., 2.),
+        ] {
+            a.eval(&[old, 0.], 0., ANALYSIS_TRAN)?;
+            let saved = a.snapshot_states();
+            assert_eq!(saved.state_values()[0].to_bits(), old.to_bits());
+            let flags = ANALYSIS_TRAN | ENABLE_LIM;
+            let out = a.eval_dae_with_gmin(&[raw, 0.], 1., flags, 1e-12, true)?;
+            assert_eq!(out.limited, raw != expected);
+            assert_eq!(out.f[0], expected / 1024.);
+            assert_eq!(out.lim_rhs_resist[0], (expected - raw) / 1024.);
+            let local = fingerprint(out);
+            a.restore(&saved)?;
+            let mapped = a.eval_dae_mapped(&[0., high, raw], &[2, 0], 1., flags, 1e-12, true)?;
+            assert_eq!(fingerprint(mapped), local);
+            let image = a.snapshot();
+            assert_eq!(image.state_values()[0].to_bits(), expected.to_bits());
+            assert_eq!(image.prev_solve()[0].to_bits(), raw.to_bits());
+            bits.extend(local);
+            bits.extend(
+                image
+                    .state_values()
+                    .iter()
+                    .chain(image.prev_solve())
+                    .map(|v| v.to_bits()),
+            );
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_limited_trial_invalidates_pending_accept_for_both_signatures() -> zams_osdi::Result<()> {
+    for stride in [376, 400] {
+        let lib = open_compat(
+            &format!("limited_accept_{stride}"),
+            &[
+                &format!("-DSTRIDE={stride}"),
+                "-DSTEP_PROBE",
+                "-DACCEPT_PROBE",
+                "-DLIMVDS_PROBE",
+            ],
+        )?;
+        deterministic_traces(|i| {
+            let mut a = lib.instance("resistor_2")?.setup(300., &[7, GROUND], 8)?;
+            a.set_transient_origin(Some(1.))?;
+            for t in [0.875, 1.] {
+                a.eval(&[-0.], t, ANALYSIS_TRAN)?;
+                assert!(a.accept_step(t).is_err());
+            }
+            let dt = (i + 1) as f64 / 128.;
+            let end = 1. + dt;
+            let mut bits = fingerprint(a.eval(&[-0.], end, ANALYSIS_TRAN)?);
+            let pending = a.snapshot_states();
+            let limited = a.eval(&[8.], end, ANALYSIS_TRAN | ENABLE_LIM | INIT_LIM)?;
+            assert!(limited.limited);
+            bits.extend(fingerprint(limited));
+            assert!(a.accept_step(end).is_err());
+            a.restore(&pending)?;
+            a.accept_step(end)?;
+            assert!(a.accept_step(end).is_err());
+            assert_eq!(
+                a.snapshot().state_values()[0].to_bits(),
+                (-0.0_f64).to_bits()
+            );
+            a.set_transient_origin(Some(end))?;
+            let next = a.eval(&[0.], end + dt, ANALYSIS_TRAN)?;
+            assert_eq!(next.f, [-(1. + dt) / 1000.]);
+            bits.extend(fingerprint(next));
+            Ok(bits)
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn v5_jacobian_values_fallback_checks_storage_and_descriptor_stride() {
+    for stride in [368, 376, 400] {
+        let lib = open_compat(
+            &format!("values_{stride}"),
+            &[&format!("-DSTRIDE={stride}"), "-DDIRECT_VALUES"],
+        )
+        .unwrap();
+        for info in lib.model_info() {
+            assert_eq!(info.descriptor_size, stride);
+            assert!(info.unsupported_extensions.is_empty());
+            let mut arena = lib
+                .instance(info.name)
+                .unwrap()
+                .setup(300., &[0, 1], 2)
+                .unwrap();
+            let out = arena.eval(&[1., 0.], 0., ANALYSIS_DC).unwrap();
+            assert_eq!(out.jr, [0.001, -0.001, -0.001, 0.001]);
+            assert_eq!(out.jq, [0.; 4]);
+        }
+    }
+    for flag in [
+        "BAD_VALUE_OFFSET",
+        "BAD_MODEL_OFFSET",
+        "BAD_VALUE_KIND",
+        "MISSING_VALUE",
+    ] {
+        let err = open_compat(
+            flag,
+            &["-DSTRIDE=376", "-DDIRECT_VALUES", &format!("-D{flag}")],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                err,
+                OsdiError::LayoutMismatch(_) | OsdiError::InvalidDescriptor(_)
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn v5_stride_376_keeps_adjacent_extensions_per_descriptor() {
+    let lib = open_compat(
+        "v5_combined_376",
+        &[
+            "-DSTRIDE=376",
+            "-DFLAGS=17",
+            "-DDIRECT_VALUES",
+            "-DDIRECT_CHARGE",
+            "-DSTEP_PROBE",
+            "-DACCEPT_PROBE",
+        ],
+    )
+    .unwrap();
+    let rows = lib.model_info().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.version, AbiVersion::V0_5);
+        assert_eq!(row.descriptor_size, 376);
+        assert_eq!(row.name, ["resistor", "resistor_2"][index]);
+        assert_eq!(row.uses_abstime, index == 1);
+    }
+    assert!(rows[0].unsupported_extensions.is_empty());
+    assert_eq!(rows[1].unsupported_extensions, ["accept"]);
+
+    // Request the second row first so allocation order cannot stand in for model ID.
+    let builders = lib.instances(&["resistor_2", "resistor"]).unwrap();
+    for (builder, timed) in builders.into_iter().zip([true, false]) {
+        let mut arena = builder.setup(300., &[0, 1], 2).unwrap();
+        assert_eq!(arena.has_accept(), timed);
+        assert_eq!(
+            arena.module_flags(),
+            if timed {
+                MODULEFLAG_COMPACT | MODULEFLAG_ABSTIME
+            } else {
+                0
+            }
+        );
+        arena.set_transient_origin(Some(0.)).unwrap();
+        let out = arena.eval(&[1., 0.], 0.125, ANALYSIS_TRAN).unwrap();
+        assert_eq!(out.jr, [0.001, -0.001, -0.001, 0.001]);
+        assert_eq!(out.jq, [1e-12, -1e-12, -1e-12, 1e-12]);
+        assert_eq!(out.q, [1e-12, -1e-12]);
+        if timed {
+            arena.accept_step(0.125).unwrap();
+        }
+        arena.set_transient_origin(Some(0.125)).unwrap();
+        let next = arena.eval(&[0.; 2], 0.25, ANALYSIS_TRAN).unwrap();
+        assert_eq!(next.f[0], if timed { -0.001125 } else { 0. });
+    }
+}
+
+#[test]
+fn v5_mixed_model_and_instance_charge_matches_legacy_stamp() {
+    let lib = open_compat(
+        "v5_charge",
+        &["-DSTRIDE=368", "-DDIRECT_VALUES", "-DDIRECT_CHARGE"],
+    )
+    .unwrap();
+    let mut inputs = Vec::new();
+    for info in lib.model_info() {
+        let mut a = lib
+            .instance(info.name)
+            .unwrap()
+            .setup(300., &[0, 1], 2)
+            .unwrap();
+        let out = a.eval(&[1., 0.], 0., ANALYSIS_TRAN).unwrap();
+        assert_eq!(out.q, [1e-12, -1e-12]);
+        assert_eq!(out.jq, [1e-12, -1e-12, -1e-12, 1e-12]);
+        inputs.push(fingerprint(out));
+        let dc = a
+            .eval_dae_with_gmin(&[1., 0.], 0., ANALYSIS_DC | ANALYSIS_STATIC, 1e-12, true)
+            .unwrap();
+        assert_eq!(dc.jq, [0.; 4]);
+    }
+    assert_eq!(inputs[0], inputs[1]);
+}
+
+#[test]
+fn v5_dt_alone_prevents_time_independent_reuse() {
+    let lib = open_compat("v5_dt", &["-DSTRIDE=360", "-DSTEP_PROBE"]).unwrap();
+    let mut a = lib
+        .instance("resistor")
+        .unwrap()
+        .setup(300., &[0, 1], 2)
+        .unwrap();
+    assert!(!a.model_uses_abstime() && !a.has_accept());
+    assert!(!a.purity_report().periodic_memoryless());
+    a.set_transient_origin(Some(1.)).unwrap();
+    PurityReport::probe(&mut a, 1e-9).unwrap();
+    let step = a.eval(&[0.; 2], 1.125, ANALYSIS_TRAN).unwrap();
+    assert_eq!(step.f[0], -0.000125);
+    a.set_transient_origin(None).unwrap();
+    assert_eq!(a.eval(&[0.; 2], 1.125, ANALYSIS_TRAN).unwrap().f[0], 0.);
+}
+
+#[test]
+fn v5_accept_restores_pending_endpoint_and_advances_only_once() {
+    for stride in [376, 400] {
+        let mut flags = vec!["-DSTEP_PROBE", "-DACCEPT_PROBE", "-DFLAGS=16"];
+        flags.extend(if stride == 400 {
+            vec!["-DSTRIDE=400", "-DACCEPT_STATE"]
+        } else {
+            vec!["-DSTRIDE=376"]
+        });
+        let lib = open_compat(&format!("accept_{stride}"), &flags).unwrap();
+        let setup = |name| lib.instance(name).unwrap().setup(300., &[0, 1], 2).unwrap();
+        let first = setup("resistor");
+        assert!(!first.has_accept());
+        assert!(first.purity_report().periodic_memoryless());
+        let mut a = setup("resistor_2");
+        assert!(a.has_accept());
+        assert_eq!(a.module_flags(), MODULEFLAG_COMPACT);
+        assert!(!a.purity_report().periodic_memoryless());
+        assert!(a.set_transient_origin(Some(f64::NAN)).is_err());
+        a.set_transient_origin(Some(1.)).unwrap();
+        a.eval(&[0.; 2], 1.125, ANALYSIS_DC).unwrap();
+        assert!(a.accept_step(1.125).is_err());
+        let initial = a.snapshot();
+        let out = a
+            .eval_dae_mapped(&[0.; 2], &[1, 0], 1.125, ANALYSIS_TRAN, 1e-12, false)
+            .unwrap();
+        assert_eq!(out.f, [-0.000125, 0.000125]);
+        let pending = a.snapshot_states();
+        a.eval(&[1., 0.], 1.25, ANALYSIS_TRAN).unwrap();
+        assert!(a.eval(&[0.; 2], 1.5, ANALYSIS_TRAN).is_err());
+        assert!(a.accept_step(1.25).is_err());
+        a.restore(&pending).unwrap();
+        assert!(a.accept_step(1.25).is_err());
+        a.accept_step(1.125).unwrap();
+        assert!(a.accept_step(1.125).is_err());
+        let accepted = a.snapshot_states();
+        assert_ne!(accepted.epoch(), pending.epoch());
+        if stride == 400 {
+            assert_eq!(accepted.state_values(), [1.125]);
+        }
+        a.set_transient_origin(Some(1.125)).unwrap();
+        for (image, expected) in [
+            (&accepted, -0.001125),
+            (&initial, -0.000125),
+            (&accepted, -0.001125),
+        ] {
+            a.restore(image).unwrap();
+            let out = a
+                .eval_mapped_stamp(
+                    &[0.; 2],
+                    &[0, 1],
+                    1.25,
+                    ANALYSIS_TRAN,
+                    1e-12,
+                    MappedStamp::Newton,
+                )
+                .unwrap();
+            assert_eq!(out.f[0], expected);
+        }
+    }
+}
+
+#[test]
 fn unsupported_descriptor_features_fail_closed() {
     for (name, flags, feature) in [
         ("v4_delay", ["-DMINOR=4", "-DABSDELAY"], "absdelay"),
@@ -311,6 +1317,12 @@ fn unsupported_descriptor_features_fail_closed() {
             "v5_discontinuity",
             ["-DSTRIDE=400", "-DDISCONTINUITY"],
             "discontinuity",
+        ),
+        ("v5_376_delay", ["-DSTRIDE=376", "-DABSDELAY"], "absdelay"),
+        (
+            "v5_376_hidden",
+            ["-DSTRIDE=376", "-DFLAGS=18"],
+            "hidden_state",
         ),
         ("v5_hidden", ["-DSTRIDE=400", "-DFLAGS=2"], "hidden_state"),
         ("v5_initial", ["-DSTRIDE=368", "-DFLAGS=4"], "initial_step"),
@@ -337,8 +1349,122 @@ fn unsupported_descriptor_features_fail_closed() {
 }
 
 #[test]
+fn descriptor_count_and_optional_size_follow_the_abi() -> zams_osdi::Result<()> {
+    for minor in [3, 4, 5] {
+        let version = format!("-DMINOR={minor}");
+        assert_eq!(
+            open_compat(&format!("empty_v{minor}"), &[&version, "-DEMPTY_ARRAY"]).err(),
+            Some(OsdiError::NullDescriptor)
+        );
+        assert!(matches!(
+            open_compat(
+                &format!("zero_stride_v{minor}"),
+                &[&version, "-DBAD_SIZE=0"]
+            ),
+            Err(OsdiError::LayoutMismatch(_))
+        ));
+    }
+    assert_eq!(
+        open_compat("v4_missing_size", &["-DMINOR=4", "-DMISSING_SIZE"]).err(),
+        Some(OsdiError::MissingSymbol("OSDI_DESCRIPTOR_SIZE"))
+    );
+    compile(
+        &fixtures().0,
+        "mock_resistor.c",
+        "v3_missing_size",
+        &["-DMISSING_SIZE"],
+        true,
+    );
+    let lib = open("v3_missing_size")?;
+    assert_eq!(lib.version(), AbiVersion::V0_3);
+    let mut arena = lib.instance("resistor")?.setup(300., &[0, 1], 2)?;
+    assert_eq!(arena.eval(&[1., 0.], 0., ANALYSIS_DC)?.f, [0.001, -0.001]);
+    Ok(())
+}
+
+#[test]
+fn qualification_cache_separates_abi_images_and_signed_zero() -> zams_osdi::Result<()> {
+    use zams_osdi::QualificationCache;
+    let dir = mock::build_dir();
+    let cache = QualificationCache::with_disk_cache(&dir);
+    let mut reference = None;
+    let zero = "-DSIGNED_ZERO_GMIN";
+    compile(&fixtures().0, "mock_resistor.c", "cache_v3", &[zero], true);
+    for lib in [
+        open("cache_v3")?,
+        open_compat("cache_v4", &[zero, "-DMINOR=4"])?,
+        open_compat("cache_v5_base", &[zero])?,
+        open_compat("cache_v5_ext", &[zero, "-DSTRIDE=400"])?,
+    ] {
+        let build = |cache: &QualificationCache, gmin| {
+            lib.instance("resistor")?
+                .setup_cached(300., &[0, 1], 2, 300., gmin, cache)
+        };
+        let positive = build(&cache, 0.)?;
+        let negative = build(&cache, -0.)?;
+        assert!(!Arc::ptr_eq(
+            positive.configured_model(),
+            negative.configured_model()
+        ));
+        for (gmin, cold) in [(0., positive), (-0., negative)] {
+            let report = cold.purity_report().clone();
+            assert!(setup_evals(cold) > 1);
+            assert_eq!(setup_evals(build(&cache, gmin)?), 1);
+            // A fresh memory cache must recover the matching disk entry.
+            let disk = build(&QualificationCache::with_disk_cache(&dir), gmin)?;
+            assert_eq!(disk.purity_report(), &report);
+            assert_eq!(setup_evals(disk), 1);
+        }
+        let traces = deterministic_traces(|i| {
+            let mut arena = build(&cache, if i % 2 == 0 { 0. } else { -0. })?;
+            let mut bits = fingerprint(arena.eval(&[-0., 0.], 0., ANALYSIS_DC)?);
+            assert_eq!(arena.get_opvar("current")?.to_bits(), (-0.0_f64).to_bits());
+            bits.extend(fingerprint(arena.eval(
+                &[i as f64 / 8., 1.],
+                1e-9,
+                ANALYSIS_TRAN,
+            )?));
+            Ok(bits)
+        });
+        assert_eq!(reference.get_or_insert_with(|| traces.clone()), &traces);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_qualification_never_publishes_a_certificate() -> zams_osdi::Result<()> {
+    use zams_osdi::QualificationCache;
+    let lib = open_compat("cache_v5_bad_card", &["-DSTRIDE=400", "-DCARD_WRONG_G"])?;
+    let dir = mock::build_dir();
+    let build = |cache: &QualificationCache, scale| {
+        let mut b = lib.instance("resistor_2")?;
+        b.set_int_param(Model, "scale", scale)?;
+        b.setup_cached(300., &[0, 1], 2, 300., 1e-12, cache)
+    };
+    let cache = QualificationCache::with_disk_cache(&dir);
+    assert!(setup_evals(build(&cache, 1)?) > 1);
+    for current in [&cache, &cache, &QualificationCache::with_disk_cache(&dir)] {
+        assert!(matches!(build(current, 2),
+            Err(OsdiError::QualificationFailed { reason, .. }) if reason.contains("dF/dV")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(setup_evals(build(current, 1)?), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn descriptor_version_and_stride_are_checked_before_array_lookup() {
-    for (minor, size) in [(4, 368), (5, 352), (5, 364), (5, 376), (5, 4104)] {
+    for (minor, size) in [
+        (4, 368),
+        (4, 376),
+        (5, 352),
+        (5, 364),
+        (5, 375),
+        (5, 377),
+        (5, 384),
+        (5, 392),
+        (5, 4104),
+    ] {
         let name = format!("v{minor}_size_{size}");
         let result = open_compat(
             &name,
@@ -1135,9 +2261,13 @@ fn fetlim_and_bias_history_probe() {
 
 #[test]
 fn snapshot_sanitizes_native_pointer_ranges() {
-    let out = Command::new(fixtures().0.join("snapshot_offsets"))
-        .output()
-        .unwrap();
+    let out = Command::new(
+        fixtures()
+            .0
+            .join(format!("snapshot_offsets{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .output()
+    .unwrap();
     assert!(out.status.success());
     let offsets: Vec<usize> = String::from_utf8(out.stdout)
         .unwrap()
@@ -2274,7 +3404,11 @@ mod batch_allocations {
     #[test]
     fn identical_and_distinct_batches_reuse_setup_scratch_and_preserve_bits() {
         const N: usize = 1024;
-        let lib = open("mos4").unwrap();
+        // Load an isolated copy so parallel tests sharing fixtures()/mos4.osdi
+        // cannot mutate the weak model table during zero-allocation checks.
+        let isolated = crate::mock::build_dir().join("mos4_batch_alloc.osdi");
+        std::fs::copy(fixtures().0.join("mos4.osdi"), &isolated).unwrap();
+        let lib = unsafe { OsdiLibrary::load(&isolated) }.unwrap();
         let cache = zams_osdi::QualificationCache::default();
         let setup = |b: InstanceBuilder| {
             b.setup_cached(300., &[0, 1, GROUND, GROUND], 2, 300.15, 1e-12, &cache)

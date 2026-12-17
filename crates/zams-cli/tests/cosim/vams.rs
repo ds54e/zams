@@ -192,8 +192,9 @@ fn vams_map_rejects_conditional_branches_before_loading_islands() {
         let out = b.run(&[&["cosim"], FLAGS, &["--sv-bin", "missing"]].concat());
         assert!(!out.status.success());
         let err = String::from_utf8(out.stderr).unwrap();
+        let norm = err.replace('\\', "/");
         assert!(
-            err.contains(&format!(
+            norm.contains(&format!(
                 "{path}:2:3: unsupported preprocessor directive `ifdef ALT"
             )),
             "{err}"

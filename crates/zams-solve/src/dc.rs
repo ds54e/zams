@@ -370,6 +370,22 @@ impl Progress {
     }
 }
 
+// Rounded quarter-steps can coincide with each other or an endpoint.
+// Leave the exact target (including its zero sign) to the final solve.
+fn interior_biases(start: f64, target: f64) -> impl Iterator<Item = f64> {
+    let mid = start.midpoint(target);
+    let mut previous = start;
+    [start.midpoint(mid), mid, mid.midpoint(target)]
+        .into_iter()
+        .filter(move |&value| {
+            if value == previous || value == target {
+                return false;
+            }
+            previous = value;
+            true
+        })
+}
+
 // Steps are in decades for Gmin and fractions of full bias for sources.
 // Keep the first success after a cutback from immediately undoing it.
 struct Ramp {
@@ -1587,9 +1603,9 @@ impl<'a> DcSearch<'a> {
         }
         // Bisect twice, changing only this source. Keep the exact target
         // (including signed zero) and use intermediate roots only as seeds.
-        let mid = start.midpoint(target);
         let mut seed = std::borrow::Cow::Borrowed(guess);
-        for value in [start.midpoint(mid), mid, mid.midpoint(target)] {
+        let mut steps = 0;
+        for value in interior_biases(start, target) {
             let step = DcTerms {
                 swept: Some((index, value)),
                 ..probe
@@ -1598,15 +1614,19 @@ impl<'a> DcSearch<'a> {
                 return Ok(None);
             };
             seed = std::borrow::Cow::Owned(next);
+            steps += 1;
             // Each substep solves against the original callback history.
             self.resume()?;
+        }
+        if steps == 0 {
+            return Ok(None);
         }
         let Some(root) = attempt(&seed, probe)? else {
             return Ok(None);
         };
         let mut w = self.circuit.workspace.lock().unwrap();
         w.dc_stats.stage = 2;
-        w.dc_stats.steps.sources = 4;
+        w.dc_stats.steps.sources = steps + 1;
         Ok(Some(root))
     }
 
