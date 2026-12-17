@@ -1053,6 +1053,90 @@ mod tests {
         Ok(())
     }
 
+    struct Cubic(Node);
+    impl DeviceEval for Cubic {
+        fn nodes(&self) -> &[Node] {
+            std::slice::from_ref(&self.0)
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            crate::NoiseCapability::WhiteOnly
+        }
+        fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+            Ok(vec![])
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let v = p.x[0];
+            s.f[0] = -0.0032 * v + 0.002 * v * v * v;
+            s.jf[0] = -0.0032 + 0.006 * v * v;
+            EvalFlags::default()
+        }
+    }
+
+    #[test]
+    fn current_tuned_varactor_sensitivity_is_per_copy_at_one_and_twenty_workers() -> Result<()> {
+        let solve = |value: f64, m: f64, workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let tank = b.node("tank");
+            let tune = b.node("tune");
+            b.named_current_scaled(
+                "itune",
+                GROUND,
+                tune,
+                crate::Source::Dc(value * m),
+                Z::default(),
+                m,
+            )?;
+            b.resistor(tune, GROUND, 50.);
+            b.diode_with_capacitance(
+                tank,
+                tune,
+                1e-14,
+                0.025,
+                crate::DiodeCapacitance::new(2e-12, 0.8, 0.5, 0.5, 0.)?,
+            );
+            b.inductor(tank, GROUND, 10e-9);
+            b.capacitor(tank, GROUND, 9e-12);
+            b.resistor(tank, GROUND, 1e3);
+            b.device(Box::new(Cubic(tank)));
+            let c = b.build()?;
+            c.set_osdi_workers(workers);
+            let orbit = c.harmonic_balance_auto(AutoHb {
+                probe: (tank, GROUND),
+                frequency_band_hz: (450e6, 550e6),
+                harmonics: 7,
+                initial_amplitude: 0.05,
+            })?;
+            Ok((c, orbit))
+        };
+        let sensitivity = |value, m, workers| -> Result<_> {
+            let (c, orbit) = solve(value, m, workers)?;
+            let df = c.hb_auto_adjoint(&orbit)?.source_sensitivities["itune"];
+            Ok([orbit.frequency_hz, df])
+        };
+        let [f, df] = sensitivity(0.04, 1., 1)?;
+        let h = 5e-5;
+        let slope = (solve(0.02 + h, 2., 1)?.1.frequency_hz
+            - solve(0.02 - h, 2., 1)?.1.frequency_hz)
+            / (2. * h);
+        assert!(slope > 0. && (2. * df / slope - 1.).abs() < 1e-5);
+        for workers in [1, 20] {
+            assert_eq!(
+                sensitivity(0.02, 2., workers)?.map(f64::to_bits),
+                [f, 2. * df].map(f64::to_bits)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn floating_varactor_bias_has_sensitivity_and_phase_noise() -> Result<()> {
         let mut b = CircuitBuilder::new();
@@ -1061,33 +1145,6 @@ mod tests {
         b.inductor(tank, GROUND, 10e-9);
         b.capacitor(tank, GROUND, 10e-12);
         b.resistor(tank, GROUND, 1e3);
-        struct Cubic(Node);
-        impl DeviceEval for Cubic {
-            fn nodes(&self) -> &[Node] {
-                std::slice::from_ref(&self.0)
-            }
-            fn is_time_invariant(&self) -> bool {
-                true
-            }
-            fn has_nonlinear_resist(&self) -> bool {
-                true
-            }
-            fn has_nonlinear_charge(&self) -> bool {
-                false
-            }
-            fn noise_capability(&self) -> crate::NoiseCapability {
-                crate::NoiseCapability::WhiteOnly
-            }
-            fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
-                Ok(vec![])
-            }
-            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
-                let v = p.x[0];
-                s.f[0] = -0.0032 * v + 0.002 * v * v * v;
-                s.jf[0] = -0.0032 + 0.006 * v * v;
-                EvalFlags::default()
-            }
-        }
         b.device(Box::new(Cubic(tank)));
         b.named_voltage("vbias", shifted, tank, crate::Source::Dc(3.), Z::default())?;
         b.diode_with_capacitance(

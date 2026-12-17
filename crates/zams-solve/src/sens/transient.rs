@@ -37,6 +37,24 @@ impl ParameterStencil<false> {
 }
 
 impl Circuit {
+    /// Private rows of one diode in assembly order, for pairing an isolated
+    /// transient stamp with the same instance in a full circuit. Each series
+    /// resistor introduces an intrinsic anode and, for a stiff link, a KVL
+    /// current. A shared bottom/sidewall anode therefore appears only once.
+    pub fn diode_internal_rows(&self, index: usize) -> impl Iterator<Item = Node> + '_ {
+        use crate::circuit::DiodeInstance;
+        let resistors = match &self.core.diode_instances[index] {
+            DiodeInstance::Standard(i) => self.core.diodes[*i]
+                .series_resistor
+                .map_or(0..0, |r| r..r + 1),
+            DiodeInstance::Foundry { resistors, .. } => resistors.clone(),
+        };
+        resistors.flat_map(|r| {
+            let (_, anode, _) = self.core.resistors[r];
+            std::iter::once(anode).chain(self.core.resistor_branches.get(&r).copied())
+        })
+    }
+
     pub(crate) fn transient_stencil(&self, param: &ScopedParam) -> Result<ParameterStencil<false>> {
         let stencil = self.mismatch_stencil(param)?;
         if [&stencil.fine.plus, &stencil.fine.minus]
@@ -160,5 +178,63 @@ impl Circuit {
             nominal,
             derivative,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diode_ledger_rows_cover_rsw_and_match_full_transient_stamp_at_zero_ulp() -> Result<()> {
+        for (series, private) in [
+            ("", 0),
+            ("rs=20", 1),
+            ("rsw=50", 1),
+            ("rs=20 rsw=50", 2),
+            ("rs=1n rsw=1p", 4),
+        ] {
+            let diode = format!(
+                "D1 out 0 dfoundry\n.model dfoundry D(IS=1e-14 PJ=10u JSW=1e-9 CJO=0.2p CJSW=1e-10 {series})"
+            );
+            let local = crate::parse_netlist(&diode)?;
+            let full = crate::parse_netlist(&format!(
+                "V1 in 0 1.2\nR1 in out 1k\nC1 out 0 1p\nD0 0 in other\n.model other D(rs=5)\n{diode}"
+            ))?;
+            let mut rows = vec![None; local.initial().len()];
+            rows[local.node("out").unwrap().0] = full.node("out");
+            for (src, dst) in local
+                .diode_internal_rows(0)
+                .zip(full.diode_internal_rows(1))
+            {
+                assert!(rows[src.0].replace(dst).is_none());
+            }
+            let rows = rows.into_iter().collect::<Option<Vec<_>>>().unwrap();
+            assert_eq!(rows.len(), private + 1, "{series}");
+            let run = |workers| -> Result<_> {
+                full.set_osdi_workers(workers);
+                local.set_osdi_workers(workers);
+                let bias = full.dc(0., &Backend::Sparse)?;
+                let x = rows.iter().map(|r| bias[r.0]).collect::<Vec<_>>();
+                let (g, c) = local.transient_jacobians(5e-9, &x)?;
+                let (gf, cf) = full.transient_jacobians(5e-9, &bias)?;
+                let mut bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                for (i, a) in rows.iter().enumerate() {
+                    for (j, b) in rows.iter().enumerate() {
+                        // Only the external diagonal also contains R1 and C1.
+                        if i != 0 || j != 0 {
+                            for (local, full) in [(&g, &gf), (&c, &cf)] {
+                                let entry = local.get(i, j).to_bits();
+                                assert_eq!(entry, full.get(a.0, b.0).to_bits(), "{series}");
+                                bits.push(entry);
+                            }
+                        }
+                    }
+                }
+                Ok(bits)
+            };
+            assert_eq!(run(1)?, run(20)?);
+        }
+        Ok(())
     }
 }

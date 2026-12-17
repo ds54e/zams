@@ -99,10 +99,12 @@ pub(crate) struct Layout {
 
 pub(crate) struct Hierarchy {
     pub(crate) swaps: Option<front::views::Swaps>,
+    pub(crate) deferred_views: Option<Box<front::views::Config>>,
     pub(crate) lines: Vec<SpiceLine>,
     // These markers replay an explicit temperature after parameter binding.
-    pub(crate) temperature_cards: BTreeSet<usize>,
+    temperature_cards: BTreeSet<usize>,
     cards: Vec<Line>,
+    include_scopes: Option<Box<Declarations>>,
     sources: front::Sources,
 }
 
@@ -111,6 +113,34 @@ impl Hierarchy {
     // devices stamped by the CLI. Sampling replays the other cards by index.
     pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {
         let declarations = Declarations::collect(lines, true)?;
+        let (hierarchy, temperature_cards) =
+            Self::translate(lines, selected, 0, |index, master| {
+                declarations.cell(index, master)
+            })?;
+        Ok(Self {
+            swaps: None,
+            deferred_views: None,
+            lines: hierarchy,
+            include_scopes: lines
+                .iter()
+                .any(Line::is_include)
+                .then(|| Box::new(declarations)),
+            temperature_cards,
+            sources: Default::default(),
+            cards: if selected.is_none() {
+                lines.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn translate(
+        lines: &[Line],
+        selected: Option<&BTreeSet<usize>>,
+        offset: usize,
+        cell: impl Fn(usize, &str) -> bool,
+    ) -> Result<(Vec<SpiceLine>, BTreeSet<usize>)> {
         let mut guards = super::parameters::Guards::default();
         let check_selected = selected.is_none()
             && lines.iter().any(|line| {
@@ -118,7 +148,8 @@ impl Hierarchy {
             });
         let mut hierarchy = Vec::new();
         let mut temperature_cards = BTreeSet::new();
-        for (index, line) in lines.iter().enumerate() {
+        for (local, line) in lines.iter().enumerate() {
+            let index = offset + local;
             let (cmd, args) = split(&line.text);
             // Options are otherwise opaque markers until after the draws.
             // Bind both temperatures before lowering SPICE inductors in this scope.
@@ -150,7 +181,11 @@ impl Hierarchy {
                 }
                 Some(_) => String::new(),
             };
-            let text = if line.spice {
+            let text = if line.is_include() {
+                // Use the normal include selection path, carrying the original
+                // language, path and optional section by card index.
+                format!(".include {index}")
+            } else if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
                 } else if (selected.is_none() && spice_inductor(line))
@@ -184,7 +219,7 @@ impl Hierarchy {
                         // Group positional calls just as in ordinary device lowering.
                         // Preserve the pin spelling when replaying the specialized cell.
                         match super::front::instance_parts(tail) {
-                            Some((pins, master, rest)) if declarations.cell(index, master) => {
+                            Some((pins, master, rest)) if cell(local, master) => {
                                 let group = match pins {
                                     [group] if group.starts_with('(') => group.to_string(),
                                     _ => format!("({})", pins.join(" ")),
@@ -228,27 +263,98 @@ impl Hierarchy {
                 });
             }
         }
-        Ok(Self {
-            swaps: None,
-            lines: hierarchy,
-            temperature_cards,
-            sources: Default::default(),
-            cards: if selected.is_none() {
-                lines.to_vec()
+        Ok((hierarchy, temperature_cards))
+    }
+}
+
+// Each expansion keeps the cards from selected files after the immutable
+// layout's indices. Other instances can reuse their syntax in this expansion.
+pub(crate) struct Replay<'a> {
+    layout: &'a Hierarchy,
+    included: Vec<Line>,
+    // A selected include can introduce private cells and further guarded
+    // includes. Keep the declaration table and enclosing directive by offset.
+    scopes: BTreeMap<usize, (Declarations, usize)>,
+    temperatures: BTreeSet<usize>,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(layout: &'a Hierarchy) -> Self {
+        Self {
+            layout,
+            included: Vec::new(),
+            scopes: BTreeMap::new(),
+            temperatures: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn include(
+        &mut self,
+        index: usize,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<Vec<SpiceLine>> {
+        let directive = self.card(index)?;
+        let mut lines = super::input::selected_include(directive, inputs)?;
+        for line in &mut lines {
+            let replacement = if line.spice {
+                self.layout.sources.lower(&line.text, false)
             } else {
-                Vec::new()
-            },
-        })
+                super::front::normalize_pins(&line.text)
+            };
+            if let Some(text) = replacement.map_err(|e| super::located(Some(&line.origin), e))? {
+                line.text = text;
+            }
+        }
+        let offset = self.layout.cards.len() + self.included.len();
+        let declarations = Declarations::collect(&lines, true)?;
+        let root = self
+            .layout
+            .include_scopes
+            .as_ref()
+            .ok_or("missing include scope")?;
+        let (hierarchy, temperatures) =
+            Hierarchy::translate(&lines, None, offset, |local, master| {
+                // Resolve forward declarations in this file first. A local model
+                // also shadows a cell from an enclosing file.
+                let mut table = &declarations;
+                let mut position = local;
+                let mut parent = index;
+                loop {
+                    if let Some(cell) = table.cell_binding(position, master) {
+                        return cell;
+                    }
+                    let Some((&start, (outer, site))) = self.scopes.range(..=parent).next_back()
+                    else {
+                        return root.cell(parent, master);
+                    };
+                    table = outer;
+                    position = parent - start;
+                    parent = *site;
+                }
+            })?;
+        if lines.iter().any(Line::is_include) {
+            self.scopes.insert(offset, (declarations, index));
+        }
+        self.temperatures.extend(temperatures);
+        self.included.extend(lines);
+        Ok(hierarchy)
+    }
+
+    pub(crate) fn temperature(&self, index: usize) -> bool {
+        self.layout.temperature_cards.contains(&index) || self.temperatures.contains(&index)
     }
 
     fn card(&self, index: usize) -> Result<&Line> {
-        self.cards
-            .get(index)
+        if let Some(line) = self.layout.cards.get(index) {
+            return Ok(line);
+        }
+        self.included
+            .get(index - self.layout.cards.len())
             .ok_or_else(|| format!("invalid Spectre card index {index}").into())
     }
 
     pub(crate) fn model_name(&self, index: usize) -> Option<&str> {
-        super::front::model_name(self.cards.get(index)?)
+        super::front::model_name(self.card(index).ok()?)
     }
 
     // The native instance reader accepts arithmetic only. Evaluate a whole
@@ -262,9 +368,9 @@ impl Hierarchy {
         let line = self.card(index)?;
         let mut marker = format!(".spectre_card {index}");
         let name = split(&line.text).0.split('(').next().unwrap_or_default();
-        if self.sources.samples(path, name) {
+        if self.layout.sources.samples(path, name) {
             if line.spice {
-                if let Some(text) = self.sources.lower_sampled(&line.text)? {
+                if let Some(text) = self.layout.sources.lower_sampled(&line.text)? {
                     return Ok(format!("{marker} {text}"));
                 }
             } else {
@@ -384,7 +490,7 @@ impl Layout {
         };
         let lines = match selected {
             Some(lines) => lines,
-            None => self.expand(coordinates, key, trial)?,
+            None => self.expand(coordinates, key, trial, inputs)?,
         };
         Template::compile_lines(
             &lines,
@@ -401,26 +507,35 @@ impl Layout {
         mut coordinates: BTreeMap<String, f64>,
         key: DrawKey,
         trial: Option<&Trial>,
+        inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Vec<Line>> {
         let bound = !coordinates.is_empty();
         let temperature = coordinates.get("temp").copied();
         // Let the native solver apply each source bias as a singleton step.
         // Only parameter coordinates may override lexical definitions here.
         let mut lines = Vec::new();
+        let origin = || {
+            self.hierarchy
+                .cards
+                .first()
+                .map(|l| l.origin.clone())
+                .ok_or("missing Spectre source card")
+        };
         for name in &self.source_steps {
             if let Some(value) = coordinates.remove(name) {
                 lines.push(Line::directive(
                     format!(".step {name} list {value:e}"),
-                    self.hierarchy.card(0)?.origin.clone(),
+                    origin()?,
                 ));
             }
         }
-        let expanded = front::sample_hierarchy(&self.hierarchy, coordinates, key, trial)?;
+        let (expanded, replay) =
+            front::sample_hierarchy(&self.hierarchy, coordinates, key, trial, inputs)?;
         if let Some(t) = temperature {
             lines.push(Line {
                 spice: true,
                 text: format!(".temp {t:e}"),
-                origin: self.hierarchy.card(0)?.origin.clone(),
+                origin: origin()?,
                 inline: None,
                 primary: false,
                 outer: None,
@@ -434,11 +549,11 @@ impl Layout {
                 header = Some(lines.len());
             }
             if cmd == ".spectre_param" {
-                declarations.push(self.hierarchy.card(args.parse()?)?.clone());
+                declarations.push(replay.card(args.parse()?)?.clone());
                 continue;
             }
             if cmd == ".spectre_inline" {
-                let original = self.hierarchy.card(args.parse()?)?;
+                let original = replay.card(args.parse()?)?;
                 let index = header.take().ok_or("missing inline subckt header")?;
                 lines[index].inline.clone_from(&original.inline);
                 lines[index].origin.clone_from(&original.origin);
@@ -446,7 +561,7 @@ impl Layout {
             }
             if cmd == ".spectre_card" {
                 let (index, bound_text) = split(args);
-                let mut line = self.hierarchy.card(index.parse()?)?.clone();
+                let mut line = replay.card(index.parse()?)?.clone();
                 if !bound_text.is_empty() {
                     line.text = bound_text.into();
                 }
@@ -499,7 +614,7 @@ impl Layout {
             }
             let origin = match card.source {
                 Some(origin) => origin,
-                None => self.hierarchy.card(0)?.origin.clone(),
+                None => origin()?,
             };
             if cmd == ".ends" && !declarations.is_empty() {
                 declarations.push(Line::directive(".ends".into(), origin.clone()));
@@ -559,7 +674,12 @@ b (y) cell offset=offset m=4";
             for run in 0..16 {
                 let trial = Trial::new(&stats, mode);
                 let expanded = trial.replay(|| {
-                    layout.expand(BTreeMap::new(), DrawKey::new(42, run), Some(&trial))
+                    layout.expand(
+                        BTreeMap::new(),
+                        DrawKey::new(42, run),
+                        Some(&trial),
+                        &mut BTreeSet::new(),
+                    )
                 })?;
                 let values = |key: &str| -> Result<Vec<f64>> {
                     let prefix = format!(".param {key}=");
@@ -602,6 +722,7 @@ simulator lang=spice
             BTreeMap::from([("temp".into(), 85.), ("temper".into(), 85.)]),
             Default::default(),
             None,
+            &mut BTreeSet::new(),
         )?;
         let cards: Vec<_> = swept.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(
@@ -613,7 +734,12 @@ simulator lang=spice
                 ".options tnom = 45 reltol = 1e-4",
             ]
         );
-        let fixed = layout.expand(BTreeMap::new(), Default::default(), None)?;
+        let fixed = layout.expand(
+            BTreeMap::new(),
+            Default::default(),
+            None,
+            &mut BTreeSet::new(),
+        )?;
         assert_eq!(fixed.last().unwrap().text, lines.last().unwrap().text);
         Ok(())
     }
@@ -633,6 +759,7 @@ simulator lang=spice
             BTreeMap::from([("temp".into(), 25.)]),
             Default::default(),
             None,
+            &mut BTreeSet::new(),
         );
         let err = result
             .err()
@@ -662,7 +789,12 @@ dut (out) stage";
         let lines =
             super::super::input::read(src, Path::new("test.scs"), dir, &mut BTreeSet::new())?.lines;
         let layout = Layout::new(&lines, dir, true, &Default::default())?;
-        let expanded = layout.expand(BTreeMap::new(), Default::default(), None)?;
+        let expanded = layout.expand(
+            BTreeMap::new(),
+            Default::default(),
+            None,
+            &mut BTreeSet::new(),
+        )?;
         assert!(expanded
             .iter()
             .any(|line| line.text == "r (a b) resistor r=1k"));

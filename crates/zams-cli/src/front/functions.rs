@@ -397,9 +397,65 @@ impl Functions {
     }
 }
 
+// Prune constant arms before opening includes. Once a reachable predicate
+// depends on cell parameters, pass the rest of that chain (including nested
+// guards) to instance expansion. Still check the directive nesting here.
+#[derive(Default)]
+pub(crate) struct MixedConditions {
+    conditions: SpiceConditions,
+    deferred: usize,
+}
+
+pub(crate) enum MixedCard {
+    Skip,
+    Keep,
+    StartGuard,
+}
+
+impl MixedConditions {
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred != 0
+    }
+
+    pub(crate) fn select(&mut self, cmd: &str, args: &str, local: bool) -> Result<MixedCard> {
+        let mut defer = false;
+        let selected = self.conditions.select(cmd, || -> Result<f64> {
+            if self.deferred != 0 {
+                return Ok(0.);
+            }
+            // A forward .func call may not even parse until the function
+            // pass has expanded it. Only fold known constant predicates.
+            let expr = Expr::parse(args);
+            if local && !expr.as_ref().is_ok_and(|e| e.independent(false)) {
+                defer = true;
+                return Ok(1.);
+            }
+            expr?.constant_value()
+        })?;
+        if defer {
+            self.deferred = 1;
+            Ok(MixedCard::StartGuard)
+        } else if self.deferred != 0 {
+            match cmd {
+                ".if" => self.deferred += 1,
+                ".endif" => self.deferred -= 1,
+                _ => {}
+            }
+            Ok(MixedCard::Keep)
+        } else if selected {
+            Ok(MixedCard::Keep)
+        } else {
+            Ok(MixedCard::Skip)
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        Ok(self.conditions.finish()?)
+    }
+}
+
 // The mixed reader compiles its source immediately. Expand only its SPICE
 // cards, retaining physical line numbers and leaving native text untouched.
-// Like the mixed reader, select SPICE guards using constant expressions.
 pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> {
     if !src.contains("simulator")
         || !src
@@ -442,23 +498,28 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     {
         return Ok(None);
     }
-    let mut conditions = SpiceConditions::default();
+    let mut conditions = MixedConditions::default();
     let mut scopes = vec![(0, Functions::default())];
     let mut scope = 0;
     let mut active = Vec::new();
     for line in &mut cards {
         let (cmd, args) = split(&line.text);
         let cmd = lowercase(cmd);
-        if !conditions
-            .select(&cmd, || -> Result<f64> {
-                Expr::parse(args)?.constant_value()
-            })
+        // The reader sees native cell boundaries too and enforces constant
+        // top-level guards. This prepass sees only SPICE cards.
+        if let MixedCard::Skip = conditions
+            .select(&cmd, args, true)
             .map_err(|e| located(line, e))?
         {
             continue;
         }
         match cmd.as_ref() {
             ".func" => {
+                if conditions.deferred() {
+                    return Err(
+                        located(line, "unsupported instance-dependent .func declaration").into(),
+                    );
+                }
                 scopes[scope].1.declare(line, &BTreeSet::new())?;
                 line.text.clear();
             }

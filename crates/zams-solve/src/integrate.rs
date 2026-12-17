@@ -132,7 +132,8 @@ pub struct Config {
     /// Pivot selection and numeric column reuse in sparse transient Newton solves.
     pub sparse_lu_mode: crate::SparseLuMode,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
-    /// also start its second stage with the first stage's tangent.
+    /// also start its second stage with the first stage's tangent. With
+    /// TRAL, reuse requires a fully latent, stateless native network.
     pub chord_depth: u8,
     /// Eliminate short passive RC chains and private OSDI rows in direct sparse
     /// transient Newton solves. Large complements also eliminate sparse
@@ -153,7 +154,8 @@ pub struct Config {
     pub keep_noise_clock: bool,
     /// Enable trust-region affine latency for eligible native devices.
     pub tral: Option<crate::TralConfig>,
-    /// Round adaptive proposals to eight logarithmic steps per octave.
+    /// Round adaptive proposals and cutbacks to eight logarithmic steps
+    /// per octave, preserving reachable stops and breakpoints.
     pub step_ladder: bool,
     /// Hard upper bound on the difference between accepted transient times.
     pub max_step: f64,
@@ -192,6 +194,14 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn retry_step(&self, reduced: f64) -> f64 {
+        if self.step_ladder && self.adaptive {
+            ladder_floor(reduced, 0.)
+        } else {
+            reduced
+        }
+    }
+
     /// Select a reproducible transient noise stream by absolute Monte Carlo
     /// trial index. Trial zero replays the base simulation. The translated
     /// SplitMix64 permutation matches cosimulation and keeps distinct indices
@@ -614,6 +624,12 @@ impl std::ops::DerefMut for ChargeHistory {
 // Replay uses descriptor states when sufficient, plus private instance
 // history for models that require it. The Newton workspace stays live.
 pub(crate) type NativeImage = Arc<[(usize, zams_osdi::OsdiStateSnapshot)]>;
+pub(crate) fn limiter_values(image: &NativeImage) -> impl Iterator<Item = f64> + '_ {
+    image
+        .iter()
+        .flat_map(|(_, state)| state.state_values().iter().copied())
+}
+
 /// Accepted numerical state and pending events for replay on the originating simulator.
 pub struct SimSnapshot {
     dense_promoted: [bool; 2],
@@ -664,8 +680,12 @@ impl SimSnapshot {
         self.controller.freeze_next_cell
     }
 
-    fn restore_devices(&self, circuit: &mut Circuit) -> Result<()> {
-        circuit.native_restore(&self.native)?;
+    fn restore_devices(
+        &self,
+        circuit: &mut Circuit,
+        native: Option<NativeImage>,
+    ) -> Result<Accepted> {
+        circuit.native_restore(&native)?;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.line_history = self.line_history.clone();
         circuit.channels = self.channels.clone();
@@ -673,14 +693,11 @@ impl SimSnapshot {
         circuit.transitions = self.transitions.clone();
         circuit.drivers = self.drivers.clone();
         circuit.switches = self.switches.clone();
-        Ok(())
-    }
-    fn accepted(&self, circuit: &Circuit) -> Accepted {
-        Accepted {
+        Ok(Accepted {
             initial_dc: self.initial_dc,
             startup_dc: self.startup_dc.clone(),
             bound_step: self.bound_step,
-            native: self.native.clone(),
+            native,
             tral: self.tral.clone(),
             truncation: self.truncation.clone(),
             time: self.time,
@@ -688,7 +705,7 @@ impl SimSnapshot {
             q: self.q.clone(),
             qdot: self.qdot.clone(),
             circuit: circuit.clone(),
-        }
+        })
     }
 }
 impl Accepted {
@@ -1080,10 +1097,9 @@ impl Simulator {
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.config.check_noise_declarations(&self.circuit)?;
-        s.restore_devices(&mut self.circuit)?;
+        self.accepted = s.restore_devices(&mut self.circuit, s.native.clone())?;
         self.circuit.reset_replay_caches();
         self.guards = s.guards.clone();
-        self.accepted = s.accepted(&self.circuit);
         self.norton.clone_from(&s.norton);
         self.time = s.time;
         self.x = s.x.clone();
@@ -1097,15 +1113,25 @@ impl Simulator {
     }
 
     pub(crate) fn replay(&self, s: &SimSnapshot) -> Result<Self> {
-        self.replay_on(s, self.circuit.snapshot_replay(s.dense_promoted))
+        self.replay_on(
+            s,
+            self.circuit.snapshot_replay(s.dense_promoted),
+            s.native.clone(),
+        )
     }
 
     /// Independent numerical storage for disk capture and transactional restore.
     pub(crate) fn disk_replay(&self, s: &SimSnapshot) -> Result<Self> {
-        if self.circuit.stateful() {
-            return Err(error("native model requires an arena-local state snapshot"));
-        }
-        self.replay_on(s, self.circuit.worker_clone()?)
+        self.circuit.check_disk_native()?;
+        let circuit = self.circuit.worker_clone()?;
+        let native = s
+            .native
+            .as_ref()
+            .map(|image| {
+                circuit.replay_limiters(s.time, &s.x, s.tral.as_ref(), limiter_values(image))
+            })
+            .transpose()?;
+        self.replay_on(s, circuit, native)
     }
 
     /// Run a speculative path with private Newton scratch. Reuse its storage
@@ -1133,7 +1159,7 @@ impl Simulator {
             self.circuit.native_snapshot()
         };
         let result = self
-            .replay_on(s, circuit.clone())
+            .replay_on(s, circuit.clone(), s.native.clone())
             .and_then(|mut sim| run(&mut sim));
         if native.is_some() {
             let transaction = self.circuit.native_transaction();
@@ -1143,16 +1169,21 @@ impl Simulator {
         result
     }
 
-    fn replay_on(&self, s: &SimSnapshot, mut circuit: Circuit) -> Result<Self> {
+    fn replay_on(
+        &self,
+        s: &SimSnapshot,
+        mut circuit: Circuit,
+        native: Option<NativeImage>,
+    ) -> Result<Self> {
         let transaction = circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.config.check_noise_declarations(&circuit)?;
-        s.restore_devices(&mut circuit)?;
+        let accepted = s.restore_devices(&mut circuit, native)?;
         Ok(Self {
             scratch: TrialScratch::default(),
             lineage: self.lineage.clone(),
             norton: s.norton.clone(),
-            accepted: s.accepted(&circuit),
+            accepted,
             circuit,
             config: self.config.clone(),
             guards: s.guards.clone(),
@@ -1497,6 +1528,8 @@ impl Simulator {
                 .zip(circuit.switches.iter())
                 .all(|(a, b)| a.on == b.on)
         {
+            // Keep the exact 0- solution. Re-solving DC from a cold start
+            // can select a different operating point in a multistable circuit.
             accepted.startup_dc = Some(self.x.clone());
         }
         self.guards = guards;
@@ -3289,16 +3322,20 @@ impl Simulator {
         let exp_limit = self.circuit.exp_step_limit(self.time);
         let floor = self.config.min_step.max(self.time.next_up() - self.time);
         // Allow for roundoff in (time + h) - time at unit growth. Keep the
-        // controller's proposal intact and apply all landing limits afterwards.
+        // controller's proposal intact when it can already land on a stop,
+        // breakpoint or noise boundary. Flooring could leave a tiny tail.
         let proposal = self.controller.next_h;
-        let proposal =
-            if self.config.step_ladder && self.config.adaptive && proposal < self.config.max_step {
-                ladder_floor_at(self.time, proposal, 2. * (self.time.next_up() - self.time))
-                    .max(self.config.min_step)
-                    .min(self.config.max_step)
-            } else {
-                proposal
-            };
+        let proposal = if self.config.step_ladder
+            && self.config.adaptive
+            && proposal < self.config.max_step
+            && self.time + proposal < cap
+        {
+            ladder_floor_at(self.time, proposal, 2. * (self.time.next_up() - self.time))
+                .max(self.config.min_step)
+                .min(self.config.max_step)
+        } else {
+            proposal
+        };
         let mut next_h = proposal
             .min(self.accepted.bound_step)
             .min(exp_limit.max(floor));
@@ -3475,7 +3512,8 @@ impl Simulator {
                     // Retry once from the accepted bias (or the TR stage), keeping
                     // the integration stencil, noise interval and LTE test intact.
                     let retry_bias = e.predicted && self.circuit.traits().nonlinear();
-                    let retry_end = self.time + (h * 0.25).max(self.config.min_step);
+                    let retry_end =
+                        self.time + self.config.retry_step(h * 0.25).max(self.config.min_step);
                     if crate::circuit::is_fatal_osdi_error(&e.cause)
                         || !self.config.adaptive
                         || (!retry_bias
@@ -3621,12 +3659,7 @@ impl Simulator {
                     } else {
                         (0.85 * err.powf(-1. / 3.)).clamp(0.1, 0.8)
                     };
-                    let reduced = h * reduction;
-                    let retry_h = if self.config.step_ladder {
-                        ladder_floor(reduced, 0.)
-                    } else {
-                        reduced
-                    };
+                    let retry_h = self.config.retry_step(h * reduction);
                     let retry_end = self.time + retry_h.max(floor);
                     if retry_end <= self.time || retry_end >= end {
                         return Err(self.stats.failures.attach(
@@ -6113,6 +6146,26 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
         assert!(c.capacitive_source_corner(0.));
         assert!(c.is_corner(0.25e-6));
         assert!(!c.capacitive_source_corner(0.25e-6));
+        Ok(())
+    }
+
+    #[test]
+    fn inductive_startup_keeps_exact_pre_jump_dc_bias() -> Result<()> {
+        let c = crate::parse_netlist("I1 0 p PWL(0 1m 1u 2m)\nL1 p out 1m\nR1 out 0 1k")?;
+        let p = c.node("p").unwrap();
+        let mut sim = Simulator::new(c, Config::default(), vec![], true)?;
+        let dc = sim.x.clone();
+        assert!((dc[p.0] - 1.).abs() < 1e-12);
+
+        sim.jump()?;
+        // L di/dt adds 1 V at 0+ without changing the DC solution at 0-.
+        assert!((sim.voltage(p) - 2.).abs() < 1e-12);
+        assert!(Arc::ptr_eq(sim.adjoint_dc_bias().unwrap(), &dc));
+
+        let snapshot = sim.snapshot()?;
+        sim.advance(1e-7)?;
+        sim.restore(&snapshot)?;
+        assert!(Arc::ptr_eq(sim.adjoint_dc_bias().unwrap(), &dc));
         Ok(())
     }
 

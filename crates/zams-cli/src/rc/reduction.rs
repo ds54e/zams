@@ -352,6 +352,8 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         }
     }
     let owners = (!layout.indices.is_empty()).then(|| Owners::collect(&mut layout, &n));
+    // Ownership no longer refers to the input short indices.
+    n.boundary_shorts.retain(|(p, n)| p != n);
     let mut edges = Vec::with_capacity(n.resistors.len() + n.capacitors.len());
     // A double reciprocal can change even an untouched resistor by one ULP.
     // Keep only those exceptions for exact export, keyed by undirected edge.
@@ -519,7 +521,7 @@ fn dspf_names_round_trip_before_comments() {
     for name in [r"a$b", r"$top$1", r"x\$pin", r"n;1", r"n\\2"] {
         for comment in [" $ trailing", "; trailing"] {
             let line = format!("{}{comment}", escape(name));
-            assert_eq!(super::dspf_record(&line).trim(), name);
+            assert_eq!(super::dspf_record(&line, &mut None, 1).trim(), name);
         }
     }
 }

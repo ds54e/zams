@@ -234,7 +234,10 @@ rising edge in the transient.
 For these probes, `zams sim` interpolates linearly between accepted
 solver endpoints. DC and AC use adjacent sweep points. `DERIV` returns
 the local slope with respect to the analysis coordinate. At a shared
-endpoint the incoming segment takes precedence. A single sample or
+endpoint the incoming segment takes precedence. For transient and AC
+`DERIV AT`, an endpoint one floating-point step from the requested
+coordinate counts as a match. This accommodates rounding when computing
+pulse corners and sweep frequencies. A single sample or
 repeated copies of that sample cannot establish a slope. A jump can
 trigger a crossing, but its derivative is unresolved. A missing crossing
 fails an ordinary analysis. In `zams mc --analysis dc` the trial is marked
@@ -326,6 +329,8 @@ A `.four` card measures one or more voltages or branch currents over the last co
 ```
 
 `zams four --netlist amp.sp` integrates the accepted dense steps using Hermite quadrature. `zams fft --netlist amp.sp` samples the same window on a uniform grid for a radix-2 FFT. Both commands accept `--harmonics N` and `--format csv|json`. A deck with only a `.tran` card can select a signal with `--fundamental 1000 --probe 'v(out)'`.
+
+With PULSE or PWL sources, switching harmonics above the FFT grid's Nyquist frequency can fold into the reported bins. `zams fft` checks these bins against Hermite quadrature on the same solver steps. If a phasor differs by more than one part per million plus a roundoff allowance, the command reports the integrated spectrum and its THD.
 
 Harmonic zero is the signed mean. Each higher row reports peak amplitude and phase in degrees, referenced to a cosine at the start of the window. THD in percent is 100 times the root-sum-square of harmonics 2 through N divided by the fundamental amplitude. With only one harmonic, THD is zero for a resolved fundamental. The print interval can be coarser than the analysis grid.
 

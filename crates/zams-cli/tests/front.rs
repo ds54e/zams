@@ -186,6 +186,32 @@ fn param_comments_end_at_the_physical_line() {
 }
 
 #[test]
+fn issue_493_separately_grouped_resistor_pins_bind_to_subcircuit_ports() {
+    for (header, card) in [
+        ("plain", "R1 (p) (q) 1k"),
+        ("plain", "R1 p (q) 1k"),
+        ("plain", "R1 ( p ), ( q ) (500 + 500)"),
+        ("plain", "R1 (p, q) (500 + 500)"),
+        ("specialized\n.if 1\n.endif", "R1 (p) (q) r={max(1k, 500)}"),
+        ("simulator lang=spice", "R1 p\n+ (q) 1k"),
+    ] {
+        let deck = Deck::new(&format!(
+            "{header}
+.subckt link p q
+{card}
+.ends
+V1 input 0 1
+X1 input output link
+Rload output 0 1k
+.end"
+        ));
+        let dc = output(deck.run("dc", &["--probe", "v(output)"]));
+        let volts: f64 = dc.lines().nth(1).unwrap().parse().unwrap();
+        assert!((volts - 0.5).abs() < 1e-12, "{header} {card}: {dc}");
+    }
+}
+
+#[test]
 fn duplicate_formal_pins_are_rejected_before_binding_actuals() {
     for (header, pins) in [
         ("plain", "tap Sense sense"),
@@ -940,6 +966,76 @@ fn three_winding_groups_validate_before_analysis_and_report_singular_rank() {
         assert!(!run.status.success() && run.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[test]
+fn amsd_fallback_distinguishes_missing_and_incompatible_adapters() {
+    let src = r#"simulator lang=spectre
+subckt tap (p n)
+  V (p n) vsource dc=1
+ends tap
+subckt tap__rtl (p n)
+  V (p n) vsource dc=3
+ends tap__rtl
+subckt stage (out)
+  inner (out 0) tap
+ends stage
+amsd {
+  config instance="top.A.inner" use=rtl fallback=spice; // }
+  config inst=B.inner view=osdi fallback=spice
+};
+A (a) stage
+B (b) stage"#;
+    let deck = Deck::new(src);
+    for (probe, volts) in [("v(a)", 3), ("v(b)", 1)] {
+        let run = deck.run("dc", &["--probe", probe]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(log.contains("B.inner: osdi view unavailable"), "{log}");
+        assert_eq!(output(run), format!("{probe}\n{volts}\n"));
+    }
+
+    // An adapter with reversed pins must fail even with fallback enabled.
+    deck.write("test.sp", &src.replace("tap__rtl (p n)", "tap__rtl (n p)"));
+    let run = deck.run("dc", &["--probe", "v(a)"]);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+    assert!(
+        err.contains("top.A.inner: rtl view tap__rtl pin mismatch"),
+        "{err}"
+    );
+}
+
+#[test]
+fn included_amsd_errors_preserve_block_origin_and_statement_location() {
+    let deck = Deck::new("simulator lang=spectre\ninclude \"views.scs\"\nV (out 0) vsource dc=1");
+    for (statement, reason) in [
+        (
+            "ie scope=X.pad trise_ps=5mV",
+            r#"IE card X.pad trise_ps: unexpected unit V in "5mV", expected s"#,
+        ),
+        (
+            "ie instance=X.pad rhi=1k",
+            "duplicate IE card X.pad (first defined as top.X.pad at amsd 2:1)",
+        ),
+        (
+            r#"config inst=X.pad view=veryl fallback="rtl; }""#,
+            r#"X.pad: expected fallback=spice, got "rtl; }""#,
+        ),
+    ] {
+        deck.write(
+            "views.scs",
+            &format!(
+                "// bindings\r\n\r\namsd {{\r\nie scope=top.X.pad vsup=auto // }}\r\nie rlo=1k; {statement}\r\n}};"
+            ),
+        );
+        let run = deck.run("dc", &["--probe", "v(out)"]);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        assert!(
+            err.contains(&format!("views.scs:3: amsd 3:12: {reason}")),
+            "{err}"
+        );
     }
 }
 
@@ -2159,6 +2255,30 @@ fn compile_mock_mos(lib: &Path) {
         .success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pdk_inspect_reads_optional_sidecar_only_once() {
+    use std::{io::Write, os::unix::fs::symlink, process::Stdio};
+
+    let deck = Deck::new("");
+    let lib = deck.0.join("mos.osdi");
+    compile_mock_mos(&lib);
+    let digest = zams_osdi::OsdiLibrary::file_sha256(&lib).unwrap();
+    // A second read of this sidecar would return EOF, even for the same path.
+    symlink("/proc/self/fd/0", lib.with_added_extension("sha256")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&deck.0)
+        .args(["pdk", "inspect", "--osdi", "mos.osdi,./mos.osdi"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{digest}").unwrap();
+    let csv = output(child.wait_with_output().unwrap());
+    assert!(csv.contains("\"mos4\""), "{csv}");
+}
+
 #[cfg(unix)]
 #[test]
 fn op_info_skips_builtin_mos1_before_selecting_native_slots() {
@@ -2639,6 +2759,46 @@ I1 0 a 1m",
     );
     let csv = output(deck.run("dc", &["--probe", "v(a)"]));
     close(csv.lines().nth(1).unwrap().parse().unwrap(), 1.58, 1e-12);
+}
+
+#[test]
+fn spice_header_alter_edits_only_the_selected_point_and_stops_at_end() {
+    // The replacement omits bias, so it uses the cell default only at pick=1.
+    let deck = Deck::new(
+        "\u{feff}* header comment
+simulator lang = spice
+.step param pick list 0 1
+.subckt cell p gain=1 bias=0
+V1 p 0 {gain+bias}
+.ends
+X1 out cell gain=2 bias=10
+.AlTeR conditional edit
+.if pick
+x1 out CELL GAIN=5
+.endif
+.alter
+.end
+simulator lang=spectre
+.alter unreachable",
+    );
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "alter,pick,v(out)\n0,0,12\n0,1,12\n1,0,12\n1,1,5\n2,0,12\n2,1,12\n"
+    );
+}
+
+#[test]
+fn spice_header_alter_before_a_language_switch_reports_the_physical_line() {
+    let deck = Deck::new(
+        "* header comment\r\nsimulator lang=spice\r\nV1 out 0 1\r\n.AlTeR edit\r\nsimulator lang=spectre\r\n",
+    );
+    let run = deck.run("dc", &["--probe", "v(out)"]);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+    assert!(
+        err.contains("test.sp:4: unsupported .alter in a Spectre deck, use alter or altergroup"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -10262,6 +10422,57 @@ fn tier3_library_labels_preserve_the_full_code_sweep_at_both_thread_counts() {
 }
 
 #[test]
+fn deferred_lib_error_survives_disk_cache_replay_and_repair() {
+    let deck = Deck::new("guard\n.param enabled=0\n.lib kit.lib TT\nV1 out 0 1");
+    deck.write("kit.lib", ".lib tt\n.include mid.inc\n.endl");
+    deck.write(
+        "mid.inc",
+        "* guard\r\n.if enabled\r\n\r\n.lib corners.lib Fast\r\n.endif",
+    );
+    deck.write("corners.lib", ".lib slow\n.param bias=1\n.endl");
+    let cache = deck.0.join("cache");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .env("ZAMS_CACHE_DIR", &cache)
+            .args(["dc", "--netlist", "test.sp", "--probe", "v(out)"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(output(run()), "v(out)\n1\n");
+    let tree = fs::read_dir(cache.join("spice-cards"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tree"))
+        .unwrap();
+    let original = fs::read(&tree).unwrap();
+
+    // Only the caller changes. The deferred card must still refer to mid.inc.
+    deck.write(
+        "test.sp",
+        "guard\n.param enabled=1\n.lib kit.lib TT\nV1 out 0 1",
+    );
+    let diagnostic = || {
+        let result = run();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            err.contains("mid.inc:4: missing .lib section Fast in ") && err.contains("corners.lib"),
+            "{err}"
+        );
+        result.stderr
+    };
+    let warm = diagnostic();
+    fs::write(&tree, b"truncated").unwrap();
+    assert_eq!(diagnostic(), warm);
+    assert_eq!(fs::read(&tree).unwrap(), original);
+    assert_eq!(diagnostic(), warm);
+}
+
+#[test]
 fn library_corner_errors_identify_the_physical_card_before_solving() {
     let d = Deck::new("corner\n.lib 'cornerMOSlv.lib' \"mos_tt\" $ select\nV1 dq 0 1\n.end");
     for (library, diagnostic) in [
@@ -10954,4 +11165,275 @@ X.a.X.b q inner
     let xf = output(deck.run("xf", &["--probe", "v(o)"]));
     assert!(xf.contains("x%2ea.x%2eb.v%2es"), "{xf}");
     assert!(xf.contains("x%2ea%2ex%2eb.v%2es"), "{xf}");
+}
+
+#[test]
+fn bug_487_sens_reports_dspf_rwire_and_cwire_once_with_inline_derivatives() {
+    let deck = Deck::new("wire");
+    deck.write(
+        "wire.dspf",
+        "\u{feff}*|DSPF 1.0\n.subckt extracted in out\n*|NET out 0\n\
+         Cwire out VSS 1n\nRwire in out 1k\n* Instance Section\nRload out 0 2k\n\
+         *|GROUND_NET VSS\n.ends",
+    );
+    for sweep in ["DC", "AC LIN 2 1k 100k"] {
+        let host = format!("wire\nV1 in 0 DC 1 AC 1\nRload out 0 2k\n.sens V(out) {sweep}\n");
+        deck.write("test.sp", &host);
+        deck.write(
+            "inline.sp",
+            &format!("{host}Rwire in out 1k\nCwire out 0 1n"),
+        );
+        let actual = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+        let expected = output(deck.run_netlist("inline.sp", "sens", &[]));
+        assert!(
+            actual.contains("\"rwire\"") && actual.contains("\"cwire\""),
+            "{actual}"
+        );
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn sens_dspf_preserves_bound_internal_nodes_and_omits_ideal_ties() {
+    let deck =
+        Deck::new("wire\nV1 in 0 1\nX1 in load\n.subckt load a\nR1 a mid 1k\nR2 mid 0 1k\n.ends");
+    deck.write("wire.dspf", "*|NET X1.mid 0\n*|I (tap X1.R2 p I 0 0 0)\nRwire X1.mid link 1k\nR__zams_short_0 link tap 0\nCopen tap 0 0\nCwire X1.mid 0 1p");
+    let args = ["--probe", "i(v1)", "--parasitics", "wire.dspf"];
+    let table = output(deck.run("sens", &args));
+    let rows: Vec<_> = table.lines().skip(1).collect();
+    assert_eq!(rows.len(), 5, "{table}");
+    for (name, expected) in [
+        ("v1.dc", -1. / 3000.),
+        ("x1.r1", 1. / 9e6),
+        ("x1.r2", 1. / 9e6),
+        ("rwire", 1. / 9e6),
+        ("cwire", 0.),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.starts_with(&format!("\"{name}\",")))
+            .unwrap();
+        close(
+            row.rsplit(',').next().unwrap().parse().unwrap(),
+            expected,
+            1e-15,
+        );
+    }
+}
+
+#[test]
+fn sens_dspf_capacitor_alone_can_load_a_nested_voltage() {
+    let deck = Deck::new(
+        "wire\nV1 in 0 DC 1 AC 1\nX1 in load\n.subckt load a\nR1 a mid 1k\nR2 mid 0 1k\n.ends",
+    );
+    deck.write("wire.dspf", "Cwire X1.mid 0 1n");
+    let csv = output(deck.run(
+        "sens",
+        &[
+            "--probe",
+            "i(v1)",
+            "--start",
+            "1k",
+            "--parasitics",
+            "wire.dspf",
+        ],
+    ));
+    let row = csv.lines().find(|row| row.contains("\"cwire\"")).unwrap();
+    // dI/dC = -jw / (2 + jwRC)^2 for the equal-resistance divider.
+    let w = std::f64::consts::TAU * 1e3;
+    let x = w * 1e-6;
+    let mut fields = row.split(',').skip(3);
+    close(
+        fields.next().unwrap().parse().unwrap(),
+        -4. * x * w / (4. + x * x).powi(2),
+        1e-10,
+    );
+    close(
+        fields.next().unwrap().parse().unwrap(),
+        (x * x - 4.) * w / (4. + x * x).powi(2),
+        1e-10,
+    );
+}
+
+#[test]
+fn sens_dspf_comments_keep_labels_aligned_with_finite_branches() {
+    let host = "comments\nV1 in 0 DC 1 AC 1\nRload out 0 2k\n.sens V(out) AC LIN 2 1k 100k\n";
+    let deck = Deck::new(host);
+    deck.write(
+        "wire.dspf",
+        "Copen out 0 0\n\
+         Rfirst\\$1/* label */ in a 250 /* ignored\n\
+         Cfake a 0 1n\n\
+         */ R__zams_short_0 a b 0$ideal tie\n\
+         Cwire out /* return */ 0 1n\n\
+         Rsecond b out 750",
+    );
+    deck.write(
+        "inline.sp",
+        &format!("{host}Rfirst$1 in a 250\nRsecond b out 750\nCwire out 0 1n\nVtie a b 0"),
+    );
+    let actual = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+    let expected = output(deck.run_netlist("inline.sp", "sens", &[]));
+    let without_tie: Vec<_> = expected
+        .lines()
+        .filter(|row| !row.contains("vtie"))
+        .collect();
+    assert_eq!(actual.lines().collect::<Vec<_>>(), without_tie);
+}
+
+#[test]
+fn sens_dspf_short_alone_binds_internal_node() {
+    let deck = Deck::new(
+        "short\nV1 in 0 1\nX1 in load\n.subckt load a\nR1 a mid 1k\nR2 mid 0 1k\n.ends\n.sens I(V1) DC",
+    );
+    deck.write("wire.dspf", "R__zams_short_0 X1.mid 0 0 $ bypass R2");
+    let csv = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+    assert_eq!(csv.lines().count(), 4, "{csv}");
+    for (name, derivative) in [("v1.dc", -1e-3), ("x1.r1", 1e-6), ("x1.r2", 0.)] {
+        let row = csv
+            .lines()
+            .find(|row| row.starts_with(&format!("\"{name}\",")))
+            .unwrap();
+        close(
+            row.rsplit(',').next().unwrap().parse().unwrap(),
+            derivative,
+            1e-15,
+        );
+    }
+}
+
+#[test]
+fn sens_dspf_disambiguates_only_top_level_collisions() {
+    let deck = Deck::new("collisions");
+    deck.write("wire.dspf", "r1 in tap 1k\nC1 out 0 1n\nR2 tap out 500");
+    for selection in ["R1 out 0 2k", ".if 1\nR1 out 0 2k\n.endif"] {
+        let host = format!(
+            "collisions\nV1 in 0 DC 1 AC 1\n{selection}\nc1 tap 0 2n\nR1__dspf out 0 4k\n\
+             X1 out load\n.subckt load p\nR2 p 0 3k\n.ends\n.sens V(out) AC LIN 2 1k 100k\n"
+        );
+        deck.write("test.sp", &host);
+        deck.write(
+            "inline.sp",
+            &format!("{host}R1__dspf_2 in tap 1k\nR2 tap out 500\nC1__dspf out 0 1n"),
+        );
+        assert_eq!(
+            output(deck.run("sens", &["--parasitics", "wire.dspf"])),
+            output(deck.run_netlist("inline.sp", "sens", &[]))
+        );
+    }
+}
+
+#[test]
+fn sens_dspf_short_resolves_literal_dot_and_late_ground() {
+    let deck = Deck::new("literal\nV1 in 0 1\nR1 in tap.mid 1k\nR2 tap.mid 0 1k\n.sens I(V1) DC");
+    deck.write(
+        "wire.dspf",
+        "R__zams_short_0 tap.mid VSS 0\nCopen in 0 0\n*|GROUND_NET VSS",
+    );
+    let csv = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+    assert!(csv.contains("\"v1.dc\",1,-0.001\n"), "{csv}");
+}
+
+#[test]
+fn sens_dspf_preserves_host_and_extracted_spectre_labels() {
+    let deck = Deck::new(
+        "simulator lang=spectre\nV1 (in 0) vsource dc=1\nR1 (out 0) resistor r=2k\nC1 (out 0) capacitor c=1n",
+    );
+    deck.write("wire.dspf", "R1 in out 1k\nC1 out 0 2n\nCwire in 0 1p");
+    let csv = output(deck.run("sens", &["--parasitics", "wire.dspf", "--probe", "v(out)"]));
+    for label in ["r1", "c1", "r1__dspf", "c1__dspf", "cwire"] {
+        assert_eq!(csv.matches(&format!("\"{label}\",")).count(), 1, "{csv}");
+    }
+}
+
+#[test]
+fn dspf_line_comments_cannot_start_block_comments() {
+    let deck = Deck::new("comments\nV1 in 0 1\nRload out 0 1k");
+    for text in [
+        "* ignored /*\nRwire in out 1k",
+        "Rwire in out 1k // ignored /*",
+        "Rwire in out 1k//ignored",
+        "*|NET out 0 // ignored /*\nRwire in out 1k",
+    ] {
+        deck.write("wire.dspf", text);
+        let csv = output(deck.run("dc", &["--parasitics", "wire.dspf", "--probe", "v(out)"]));
+        close(csv.lines().nth(1).unwrap().parse().unwrap(), 0.5, 1e-12);
+    }
+}
+
+#[test]
+fn sens_dspf_flat_dotted_port_stays_separate_from_internal_voltage() {
+    let deck = Deck::new(
+        "flat port\nV1 in 0 1\nRload X1.mid 0 1k\nX1 in load\n\
+         .subckt load a\nR1 a mid 1k\nR2 mid 0 2k\n.ends\n.sens I(V1) DC",
+    );
+    for internal in ["", "*|NET X1/mid 0\nRinner X1/mid 0 1k"] {
+        deck.write(
+            "wire.dspf",
+            &format!("*|DIVIDER /\n*|NET X1.mid 0\n*|P (X1.mid O)\nRflat in X1.mid 1k\n{internal}"),
+        );
+        let csv = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+        let derivative = |name: &str| {
+            csv.lines()
+                .find(|row| row.starts_with(&format!("\"{name}\",")))
+                .unwrap()
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        close(derivative("rflat"), 1. / 4e6, 1e-15);
+        if !internal.is_empty() {
+            close(derivative("rinner"), 4. / 25e6, 1e-15);
+        }
+    }
+}
+
+#[test]
+fn dspf_double_slashes_in_net_and_pin_names_survive_reduction() {
+    let deck = Deck::new("");
+    deck.write(
+        "wire.dspf",
+        "*|NET out//bus 0 // ignore /*\n*|P (out//bus O)\n\
+         *|I(tap//1 X1//Rload p)// ignore /*\nRwire out//bus tap//1 1k// ignore",
+    );
+    let reduced = reduce_extraction(&deck, "wire.dspf", "out.dspf", "1");
+    assert!(reduced.contains("*|NET out//bus 0"), "{reduced}");
+    assert!(reduced.contains("*|I (tap//1 x1//rload p)"), "{reduced}");
+}
+
+#[test]
+fn sens_dspf_preserves_literal_dot_in_instance_path() {
+    let deck = Deck::new(
+        "literal\nV1 in 0 1\nX1.a in load\n.subckt load a\nR1 a mid 1k\nR2 mid 0 1k\n.ends\n.sens I(V1) DC",
+    );
+    deck.write(
+        "wire.dspf",
+        "*|DIVIDER /\n*|NET X1.a/mid 0\nRwire X1.a/mid 0 1k",
+    );
+    let csv = output(deck.run("sens", &["--parasitics", "wire.dspf"]));
+    let row = csv
+        .lines()
+        .find(|row| row.starts_with("\"rwire\","))
+        .unwrap();
+    // Rwire shunts R2 at x1%2ea.mid.
+    close(
+        row.rsplit(',').next().unwrap().parse().unwrap(),
+        1. / 9e6,
+        1e-15,
+    );
+}
+
+#[test]
+fn dspf_ground_self_short_adds_no_branch() {
+    let deck = Deck::new("ground\nV1 in 0 1\nRload out 0 1k");
+    let wire = "Rwire in out 1k\n*|GROUND_NET VSS";
+    for analysis in ["dc", "sens"] {
+        let args = ["--parasitics", "wire.dspf", "--probe", "v(out)"];
+        deck.write("wire.dspf", wire);
+        let expected = output(deck.run(analysis, &args));
+        deck.write("wire.dspf", &format!("{wire}\nR__zams_short_0 VSS 0 0"));
+        assert_eq!(output(deck.run(analysis, &args)), expected);
+    }
 }

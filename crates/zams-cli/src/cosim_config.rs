@@ -122,8 +122,8 @@ fn instance_path(path: &str) -> Result<()> {
 }
 
 /// Case-sensitive, exact instance paths made of dot-separated simple identifiers.
-/// Views default to SPICE. Each IE card inherits the global `*` card field by
-/// field, regardless of declaration order. A card can target an unbound instance.
+/// Views default to SPICE. IE fields cascade from `*` through enclosing scopes,
+/// regardless of declaration order. A card can target an unbound instance.
 #[derive(Debug, Default)]
 pub struct Config {
     pub views: BTreeMap<String, View>,
@@ -170,9 +170,11 @@ impl Config {
                 .apply(config.default_ie)
                 .map_err(|e| format!("global IE card: {e}"))?;
         }
+        // BTreeMap visits each parent before its descendants, even when the
+        // child was declared first. Validate only after inheriting its fields.
         for (scope, card) in cards {
             let resolved = card
-                .apply(config.default_ie)
+                .apply(config.ie_for(&scope))
                 .map_err(|e| format!("IE card {scope:?}: {e}"))?;
             config.ie_cards.insert(scope, resolved);
         }
@@ -184,9 +186,8 @@ impl Config {
     }
 
     pub fn ie_for(&self, instance: &str) -> IeCard {
-        self.ie_cards
-            .get(instance)
-            .copied()
+        std::iter::successors(Some(instance), |s| s.rsplit_once('.').map(|(p, _)| p))
+            .find_map(|scope| self.ie_cards.get(scope).copied())
             .unwrap_or(self.default_ie)
     }
 }
@@ -240,6 +241,24 @@ mod tests {
             assert_eq!(other.params.rise, 12e-12);
             assert_eq!(other.params.policy, GuardPolicy::Snap);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn descendants_inherit_nearest_whole_scope_and_explicit_resets() -> Result<()> {
+        let config = Config::parse(
+            r#"{"ie_cards":{
+            "chip.A.pad":{"low_ratio":0.8,"vsup":"auto","trise_ps":0},
+            "*":{"vsup":1.2,"tr_ps":4},
+            "chip.A":{"high_ratio":0.9,"rhi":77}
+        }}"#,
+        )?;
+        let pad = config.ie_for("chip.A.pad.rx");
+        assert_eq!(pad.vsup, Supply::Auto);
+        assert_eq!((pad.params.rise, pad.params.fall), (0., 4e-12));
+        assert_eq!(pad.params.model.rhi, 77.);
+        assert_eq!(config.ie_for("chip.A.pad2").vsup, Supply::Volts(1.2));
+        assert_eq!(config.ie_for("chip.AA.pad"), config.default_ie);
         Ok(())
     }
 

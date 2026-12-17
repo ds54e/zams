@@ -115,6 +115,15 @@ impl Circuit {
         correlation: Option<&[Vec<f64>]>,
     ) -> Result<HbMismatch> {
         let (mut unique, mut indices) = Self::hb_readouts(orbit, harmonics)?;
+        // An exponential BJT junction can mix retained harmonics out to
+        // their sums even when the orbit itself is already resolved. Keep
+        // those sidebands in the adjoint, without changing the readout bins.
+        let k = orbit.harmonics.len() - 1;
+        let adjoint_order = if self.core.bjts.is_empty() {
+            k
+        } else {
+            (2 * k).min(MAX_HARMONICS)
+        };
         let distortion = unique.iter().any(|&h| h >= 2);
         if distortion && indices[1] == usize::MAX {
             indices[1] = unique.len();
@@ -138,7 +147,7 @@ impl Circuit {
         // selected nonlinear devices cause the two phase grids to be built.
         let preflight = |sampled| {
             let bytes = check_batch_bytes(
-                orbit.harmonics.len() - 1,
+                adjoint_order,
                 self.core.init.len(),
                 &unique,
                 harmonics.len(),
@@ -162,7 +171,7 @@ impl Circuit {
             preflight(true)?;
         }
         let factor = ac_projection(parameters, draws, correlation)?;
-        let rows = self.hb_derivatives(orbit, &unique, output, &mut columns)?;
+        let rows = self.hb_derivatives(orbit, adjoint_order, &unique, output, &mut columns)?;
         let y = |h: usize| difference(&orbit.harmonics[h], output);
         if unique.iter().any(|&h| !y(h).is_finite())
             || rows.iter().flatten().any(|z| !z.is_finite())

@@ -1,4 +1,142 @@
 use super::*;
+use crate::cards::disk::{Decoder, Encoder};
+
+pub(crate) type Index = BTreeMap<IncludeSite, Arc<Literals>>;
+
+// Offsets refer to the retained logical line. Sorting within one directive
+// saves sorting thousands of long names on each load. Stable order preserves
+// last-wins semantics for duplicate assignments, including case variants.
+pub(crate) struct Literals {
+    text: String,
+    fields: Vec<(u32, u32, f64)>,
+}
+
+fn visit_literals(args: &str, mut visit: impl FnMut(&str, f64)) -> Option<()> {
+    let mut rest = args;
+    while !rest.is_empty() {
+        let (name, tail) = rest.split_once('=')?;
+        let name = name.trim_end();
+        if !parameter_name_start(name)
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || name.eq_ignore_ascii_case("temp")
+            || name.eq_ignore_ascii_case("temper")
+        {
+            return None;
+        }
+        let (rhs, tail) = split(tail);
+        let x = rhs.parse::<f64>().ok().filter(|v| v.is_finite())?;
+        visit(name, x);
+        rest = tail;
+    }
+    Some(())
+}
+
+impl Literals {
+    pub(crate) fn compile(line: &SpiceLine) -> Option<Self> {
+        if line.text.len() < 4096 || line.text.len() > u32::MAX as usize {
+            return None;
+        }
+        let (cmd, args) = split(&line.text);
+        if !cmd.eq_ignore_ascii_case(".param") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        visit_literals(args, |name, x| {
+            let start = name.as_ptr() as usize - line.text.as_ptr() as usize;
+            fields.push((start as u32, (start + name.len()) as u32, x));
+        })?;
+        fields.sort_by_cached_key(|&(a, b, _)| {
+            line.text[a as usize..b as usize].to_ascii_lowercase()
+        });
+        Some(Self {
+            text: line.text.clone(),
+            fields,
+        })
+    }
+
+    pub(crate) fn encode(&self, out: &mut Encoder) {
+        out.number(self.fields.len());
+        for &(start, end, x) in &self.fields {
+            out.number(start as usize);
+            out.number(end as usize);
+            out.literal(Some(x));
+        }
+    }
+
+    pub(crate) fn decode(input: &mut Decoder, line: &SpiceLine) -> Option<Arc<Self>> {
+        if !split(&line.text).0.eq_ignore_ascii_case(".param") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for _ in 0..input.number()? {
+            let start = input.number()?;
+            let end = input.number()?;
+            if !parameter_name_start(line.text.get(start..end)?) {
+                return None;
+            }
+            fields.push((
+                start.try_into().ok()?,
+                end.try_into().ok()?,
+                input.literal()??,
+            ));
+        }
+        Some(Arc::new(Self {
+            text: line.text.clone(),
+            fields,
+        }))
+    }
+}
+
+// Large corner tables commonly consist entirely of independent decimal
+// literals. Bind these once, without constructing an expression, origin and
+// dependency graph for every coefficient. Keep overlays, guards and sweep
+// namespaces on the ordinary declaration path.
+pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
+    if cards.rows.is_some()
+        || cards.statistics.is_some()
+        || cards.cosim_config.is_some()
+        || cards.sampled_source.is_some()
+        || !cards
+            .lines
+            .iter()
+            .any(|l| l.text.len() >= 4096 && split(&l.text).0.eq_ignore_ascii_case(".param"))
+    {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut values = Vec::new();
+    for line in &cards.lines {
+        let (cmd, args) = split(&line.text);
+        if crate::cards::is_include(cmd) {
+            return None;
+        }
+        match lowercase(cmd).as_ref() {
+            ".step" | ".alter" | ".temp" | ".if" | ".func" | ".control" => return None,
+            ".subckt" => depth += 1,
+            ".ends" => depth = depth.checked_sub(1)?,
+            ".param" if depth == 0 => {
+                let cached = line.source.as_ref().and_then(|origin| {
+                    cards
+                        .preloaded
+                        .literals
+                        .get(&(origin.file.clone(), origin.line))
+                });
+                if let Some(table) = cached.filter(|table| table.text == line.text) {
+                    values.extend(table.fields.iter().map(|&(start, end, x)| {
+                        (
+                            table.text[start as usize..end as usize].to_ascii_lowercase(),
+                            x,
+                        )
+                    }));
+                } else {
+                    visit_literals(args, |name, x| values.push((name.to_ascii_lowercase(), x)))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    (values.len() >= 64).then(|| Arc::new(values.into_iter().collect()))
+}
 
 // Only the selected scope can establish a cycle. A sweep coordinate or a
 // subcircuit argument may still override one of the definitions. Route such
@@ -141,4 +279,54 @@ pub(super) fn resolve_inner<'a>(
         env.insert(name.into(), x);
     }
     Ok(*env.get(k).expect("resolved root"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_literal_table_matches_normal_binding_and_local_shadowing() -> Result<()> {
+        let mut table = String::from(".param");
+        for n in 0..256 {
+            write!(table, " coefficient_{n} = {n}.125")?;
+        }
+        table.push_str(" signed=-0 coefficient_1=1.0000000000000002");
+        let deck = |table: &str| Cards {
+            lines: [
+                table,
+                ".options scale=1 temp=27",
+                ".subckt cell p coefficient_2=9",
+                "R1 p 0 {coefficient_1+coefficient_2}",
+                ".ends",
+                "X1 out cell",
+                "V1 out 0 {coefficient_255}",
+            ]
+            .into_iter()
+            .map(|text| SpiceLine {
+                text: text.into(),
+                source: None,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let fast = deck(&table);
+        let ordinary = deck(&table.replace("255.125", "{255.125}"));
+        assert!(literal_table(&fast).is_some());
+        assert!(literal_table(&ordinary).is_none());
+        let bind = |input: &Cards| -> Result<_> {
+            let parsed = Template::new(input, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            let params: Vec<_> = parsed
+                .parameters
+                .iter()
+                .map(|(k, x)| (k.clone(), x.to_bits()))
+                .collect();
+            let args: Vec<_> = parsed.elements().iter().map(|e| e.args.clone()).collect();
+            Ok((params, args))
+        };
+        assert_eq!(bind(&fast)?, bind(&ordinary)?);
+        Ok(())
+    }
 }

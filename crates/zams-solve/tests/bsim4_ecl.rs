@@ -332,6 +332,60 @@ fn mos_currents(src: &str, library: PathBuf, drains: &[&str]) -> Result<Vec<f64>
     Ok(currents)
 }
 
+#[test]
+fn bsim4_process_corners_at_shared_bin_edges_1t_20t_zero_ulp() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    // Synthetic threshold corners keep the bin and polarity checks independent
+    // of foundry cards. L and W/NF land exactly on the two shared edges.
+    let corner = |name: &str, vn: f64, vp: f64| -> Result<_> {
+        let mut src = format!(
+            "BSIM4 {name}
+.options scale=1u wnflag=1
+.model nch.0 nmos level=54 lmin=.25u lmax=.5u wmin=.5u wmax=2u vth0=.9
+.model nch.1 nmos level=54 lmin=.5u lmax=1u wmin=.5u wmax=2u vth0={vn}
+.model pch.0 pmos level=54 lmin=.25u lmax=1u wmin=.5u wmax=1u vth0=-.9
+.model pch.1 pmos level=54 lmin=.25u lmax=1u wmin=1u wmax=1.5u vth0=-{vp}
+Vn n 0 1.2
+Vp p 0 -1.2
+Vnr nr 0 1.2
+Vpr pr 0 -1.2
+.subckt row n p nr pr
+Mn n n 0 0 nch l=.5 w=2 nf=2
+Mp p p 0 0 pch l=.5 w=2 nf=2
+Mnr nr nr 0 0 nch.1 l=.5 w=2 nf=2
+Mpr pr pr 0 0 pch.1 l=.5 w=2 nf=2
+.ends
+"
+        );
+        // Twenty full batches stamp the same four drain currents.
+        for i in 0..320 {
+            writeln!(src, "X{i} n p nr pr row").unwrap();
+        }
+        let ids = mos_currents(&src, path.clone(), &["vn", "vp", "vnr", "vpr"])?;
+        assert!(ids[0] > 0. && ids[1] < 0., "{name}: {ids:?}");
+        close(ids[0], ids[2]);
+        close(ids[1], ids[3]);
+        Ok([ids[0], -ids[1]])
+    };
+    let tt = corner("tt", 0.6, 0.6)?;
+    let ff = corner("ff", 0.5, 0.5)?;
+    let ss = corner("ss", 0.7, 0.7)?;
+    for i in 0..2 {
+        assert!(ff[i] > tt[i] && tt[i] > ss[i], "{ff:?} {tt:?} {ss:?}");
+    }
+    for (name, vn, vp, expected) in [
+        ("fs", 0.5, 0.7, [ff[0], ss[1]]),
+        ("sf", 0.7, 0.5, [ss[0], ff[1]]),
+    ] {
+        assert_eq!(
+            corner(name, vn, vp)?.map(f64::to_bits),
+            expected.map(f64::to_bits),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
 // Set ZAMS_GF180_MODEL_FILE to sm141064.ngspice to exercise the foundry
 // wrappers as well as the standalone fixture. Only the pinned DSO is loaded.
 #[test]

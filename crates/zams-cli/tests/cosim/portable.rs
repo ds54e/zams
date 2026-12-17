@@ -143,3 +143,121 @@ fn portable_invalid_active_drivers_cannot_publish() {
         assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
     }
 }
+
+#[test]
+fn inout_wire_drives_both_levels_and_tracks_external_edges_while_released() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "pad\nVdd vdd 0 1\nVext ext 0 PWL(0 0 5p 0 6p 1)\nRpull ext p 1k\n.tran 1p 12p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"io":[{"port":"pad","node":"p","rhi":5,"rlo":5,"tr_ps":0}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+module sar(inout wire pad);
+    reg hi = 0, lo = 0;
+    assign pad = hi ? 1'b1 : 1'bz;
+    assign pad = lo ? 1'b0 : 1'bz;
+    initial begin #2 hi = 1; #2 hi = 0; #4 lo = 1; #2 lo = 0; end
+    always @(pad) $display("sense %b", pad);
+endmodule"#,
+    );
+    for mode in ["event", "sampled"] {
+        let stdout = b.recording(
+            "dut.sp",
+            "sar",
+            mode,
+            &["--mode", mode, "--wave-grid", "uniform"],
+        );
+        let reads: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("sense "))
+            .collect();
+        assert_eq!(reads, ["0", "1", "0", "1", "0", "1"], "{mode}: {stdout}");
+        let mut wave = b.wave(&format!("{mode}.xwf2"));
+        let drive = column(&mut wave, "d(pad__out)");
+        let enable = column(&mut wave, "d(pad__oe)");
+        let sense = column(&mut wave, "d(pad)");
+        let volts = column(&mut wave, "v(p)");
+        // The external source rises while both assignments are Z (code 3).
+        for (ps, out, oe, input) in [
+            (1, 3., 0., 0.),
+            (3, 1., 1., 1.),
+            (5, 3., 0., 0.),
+            (7, 3., 0., 1.),
+            (9, 0., 1., 0.),
+            (11, 3., 0., 1.),
+        ] {
+            assert_eq!(
+                (drive[ps], enable[ps], sense[ps]),
+                (out, oe, input),
+                "{mode} at {ps} ps"
+            );
+            assert!((volts[ps] - input).abs() < 0.01, "{mode}: {volts:?}");
+        }
+    }
+}
+
+#[test]
+fn portable_scalar_eenet_matches_packed_io_real_through_partial_and_full_release() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "bias\nVref ref 0 1\nRbias ref p 4\n.tran 1p 9p\n.end\n",
+    );
+    b.put("map.json", r#"{"io_udn":[{"port":"pad","node":"p"}]}"#);
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_ee_pkg::*;
+module sar(inout EEnet pad);
+    reg src = 1, sink = 1;
+    assign pad = ee_thv(src, 2.0, 4.0);
+    assign pad = ee_isrc(sink, -0.125);
+    initial begin
+        #2 $display("both %g %g %g", pad.V, pad.G, pad.J);
+        #1 src = 0;
+        #2 $display("sink %g %g %g", pad.V, pad.G, pad.J);
+        #1 sink = 0;
+        #2 $display("off %g %g %g", pad.V, pad.G, pad.J);
+    end
+endmodule"#,
+    );
+    let stdout = b.recording("dut.sp", "sar", "portable", &["--wave-grid", "uniform"]);
+    // The 4 ohm bias contributes to V = (0.25 + J) / (0.25 + G),
+    // but never to the DUT's G and J.
+    for reading in ["both 1.25 0.25 0.375", "sink 0.5 0 -0.125", "off 1 0 0"] {
+        assert!(stdout.lines().any(|line| line == reading), "{stdout}");
+    }
+    let mut wave = b.wave("portable.xwf2");
+    let voltage = [1.25, 1.25, 1.25, 0.5, 0.5, 0.5, 1., 1., 1., 1.];
+    assert_eq!(column(&mut wave, "v(p)"), voltage);
+    assert_eq!(column(&mut wave, "r(pad)"), voltage);
+
+    b.put(
+        "map.json",
+        r#"{"io_real":[{"sense_port":"pad","node":"p","g_port":"pad__g","j_port":"pad__j"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+module sar(input [63:0] pad, output [63:0] pad__g, pad__j);
+    real g = 0.25, j = 0.375;
+    initial begin #3 g = 0.0; j = -0.125; #3 j = 0.0; end
+    assign pad__g = $realtobits(g);
+    assign pad__j = $realtobits(j);
+endmodule"#,
+    );
+    b.recording("dut.sp", "sar", "packed", &["--wave-grid", "uniform"]);
+    for ext in ["events", "xwf2"] {
+        assert_eq!(
+            b.bytes(&format!("portable.{ext}")),
+            b.bytes(&format!("packed.{ext}")),
+            "{ext}"
+        );
+    }
+}

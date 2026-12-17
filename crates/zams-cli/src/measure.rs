@@ -1418,6 +1418,16 @@ impl SignalArc {
 }
 
 impl Accumulator<'_> {
+    // A computed pulse corner or AC grid point and the parsed AT coordinate
+    // can round to adjacent floats. Keep reversing DC sweeps exact.
+    fn deriv_at_bounds(&self, at: f64) -> (f64, f64) {
+        if self.spec.analysis == "dc" {
+            (at, at)
+        } else {
+            (at.next_down(), at.next_up())
+        }
+    }
+
     /// Index 0 is time; indices 1 and 2 are signal extrema including the
     /// incoming endpoint. Every contributing segment must pass this test.
     pub(crate) fn may_contribute<E>(
@@ -1431,7 +1441,11 @@ impl Accumulator<'_> {
             };
         match &self.spec.kind {
             Kind::Supply(s) => overlaps(0, s.from, s.to),
-            Kind::Find(_, t) | Kind::Deriv(_, t) => overlaps(0, *t, *t),
+            Kind::Find(_, t) => overlaps(0, *t, *t),
+            Kind::Deriv(_, t) => {
+                let (lo, hi) = self.deriv_at_bounds(*t);
+                overlaps(0, lo, hi)
+            }
             Kind::When(e) => overlaps(1, e.level, e.level),
             Kind::DerivWhen(_, e) => {
                 // A jump at the selected crossing can start the next block,
@@ -1551,17 +1565,26 @@ impl Accumulator<'_> {
                     );
                 }
             }
-            Kind::Deriv(_, time) => {
+            Kind::Deriv(_, at) => {
                 if !arc.defined() {
                     return;
                 }
-                let time = *time;
+                // Snap to the incoming endpoint before testing containment.
+                // A jump at that same endpoint must still invalidate the slope.
+                let (lo, hi) = self.deriv_at_bounds(*at);
+                let time = if t0 != *at && lo <= t && t <= hi {
+                    t
+                } else {
+                    *at
+                };
                 if t == t0 && t == time && x != y && self.edges[0].is_none() {
                     // Remember the jump so the outgoing chord cannot supply a slope.
                     self.edges[0] = Some(t);
                     self.result = None;
                 } else if self.edges[0].is_none()
-                    && self.result.is_none()
+                    // An exact endpoint supersedes a rounded match if the
+                    // entire segment spans just one representable step.
+                    && (self.result.is_none() || (t0 == lo && t == *at))
                     && t != t0
                     && arc.contains(time)
                 {
@@ -2105,6 +2128,30 @@ mod tests {
         for op in ["deriv v(a) at=1", "deriv v(a) when v(a)=4"] {
             assert_unresolved(op, &jump, "is undefined at a jump");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_395_deriv_at_snaps_only_one_ulp_and_preserves_jumps() -> Result<()> {
+        let corner = 1_f64;
+        let samples = [(0., 0.), (corner, 2.), (2., 1.)];
+        for at in [corner.next_down(), corner, corner.next_up()] {
+            let op = format!("deriv v(a) at={at}");
+            assert_eq!(transient_value(&op, &samples)?, 2.);
+            let jump = [(0., 0.), (corner, 2.), (corner, 3.), (2., 1.)];
+            assert_unresolved(&op, &jump, "is undefined at a jump");
+        }
+        let beyond = corner.next_up().next_up();
+        assert_eq!(
+            transient_value(&format!("deriv v(a) at={beyond}"), &samples)?,
+            -1.
+        );
+        let base = 2_f64.powi(52);
+        let adjacent = [(base, 0.), (base + 1., 2.), (base + 2., 1.)];
+        assert_eq!(
+            transient_value(&format!("deriv v(a) at={}", base + 2.), &adjacent)?,
+            -1.
+        );
         Ok(())
     }
 

@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    void *inst, *model;
+    double *solve, *prev, *next, *f, *q, *lr, *lq;
+    uint32_t ret;
+} BatchLane;
+extern void ZAMS_OSDI_EVAL_BATCH_V1(BatchLane *, uint32_t, OsdiSimParas *,
+                                    double, uint32_t, uint32_t);
 extern OsdiDescriptor OSDI_DESCRIPTORS[];
 extern OsdiLimFunction OSDI_LIM_TABLE[];
 static const OsdiDescriptor *const d = OSDI_DESCRIPTORS;
@@ -82,6 +89,8 @@ static void check(int thermal, int gate, int body) {
     OsdiSimInfo sim = {.flags = ANALYSIS_NOISE | CALC_NOISE | CALC_OP};
     d->setup_model(NULL, model, &sim.paras, &init);
     assert(!init.flags && !init.num_errors && !init.errors);
+    unsigned char card[d->model_size];
+    memcpy(card, model, sizeof card);
     memset(&init, 0xff, sizeof init);
     d->setup_instance(NULL, inst, model, 300.15, 4, &sim.paras, &init);
     assert(!init.flags && !init.num_errors && !init.errors);
@@ -99,12 +108,31 @@ static void check(int thermal, int gate, int body) {
     uint32_t *map = (uint32_t *)(inst + d->node_mapping_offset);
     for (uint32_t i = 0; i < d->num_nodes; ++i) map[i] = i;
     sim.prev_solve = v;
+    const double *cgg = NULL;
+    for (uint32_t i = d->num_params; i < d->num_params + d->num_opvars; ++i)
+        if (!strcmp(d->param_opvar[i].name[0], "cgg"))
+            cgg = d->access(inst, model, i, ACCESS_FLAG_READ);
+    assert(cgg);
     double power[d->num_noise_src], reference[d->num_noise_src];
     const double frequencies[] = {0, -1, 1, 1e6};
     for (int on = 0; on <= 1; ++on) {
         v[0] = v[4] = on * 0.8;
         assert(d->eval(NULL, inst, model, &sim) == 0);
+        double diagonal = *cgg;
         d->load_noise(inst, model, 1, reference);
+        // Compare the OP-only gate capacitance with a fresh AC stamp and
+        // its repeat at the same bias. Change the simulator parameter layout.
+        OsdiSimInfo ac = sim;
+        ac.flags = ANALYSIS_AC | CALC_OP | CALC_REACT_JACOBIAN;
+        ac.paras.names = (char *[]){"tnom", "gmin", NULL};
+        ac.paras.vals = (double[]){27, 1e-12};
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            assert(d->eval(NULL, inst, model, &ac) == 0);
+            assert(!memcmp(cgg, &diagonal, sizeof diagonal));
+        }
+        ac.paras.names = (char *[]){NULL};
+        assert(d->eval(NULL, inst, model, &ac) == 0);
+        assert(!memcmp(cgg, &diagonal, sizeof diagonal));
         for (size_t j = 0; j < sizeof frequencies / sizeof *frequencies; ++j) {
             double hz = frequencies[j];
             d->load_noise(inst, model, hz, power);
@@ -119,10 +147,19 @@ static void check(int thermal, int gate, int body) {
         }
     }
     relocate(inst, model, sim);
+    assert(!memcmp(model, card, sizeof card));
     free(model);
 }
 
 int main(void) {
+    // Empty or incomplete raw batches must return before reading any lane.
+    ZAMS_OSDI_EVAL_BATCH_V1(NULL, 0, NULL, 0, 0, 0);
+    OsdiSimParas paras = {0};
+    BatchLane lane = {.ret = UINT32_MAX};
+    ZAMS_OSDI_EVAL_BATCH_V1(&lane, 0, &paras, 0, 0, 0);
+    ZAMS_OSDI_EVAL_BATCH_V1(NULL, 1, &paras, 0, 0, 0);
+    ZAMS_OSDI_EVAL_BATCH_V1(&lane, 1, NULL, 0, 0, 0);
+    assert(lane.ret == UINT32_MAX);
     assert(!strcmp(d->name, "bsim4_ecl"));
     for (int i = 0; i < 3; ++i) assert(!OSDI_LIM_TABLE[i].func_ptr);
     for (uint32_t i = 1; i < d->num_jacobian_entries; ++i) {

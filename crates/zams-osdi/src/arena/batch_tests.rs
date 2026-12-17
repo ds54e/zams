@@ -8,7 +8,13 @@ fn devices() -> &'static [Arc<OsdiLibrary>; 2] {
     LIBS.get_or_init(|| {
         let dir = mock::build_dir();
         ["diode", "mos4"].map(|name| {
-            mock::compile(&dir, &format!("mock_{name}.c"), name, &[], true);
+            mock::compile(
+                &dir,
+                &format!("mock_{name}.c"),
+                name,
+                &["-DBATCH_PROBE"],
+                true,
+            );
             // SAFETY: these audited fixtures have only scalar state and
             // descriptor-declared Jacobian pointer slots.
             unsafe { OsdiLibrary::load(dir.join(format!("{name}.osdi"))) }.unwrap()
@@ -173,4 +179,312 @@ fn batch_conserves_charge_and_jacobian_columns_including_ground() {
         let (ok, max) = crate::purity::conservation(a.scatter(), jq, 1e-12);
         assert!(ok, "largest column imbalance {max}");
     }
+}
+
+#[test]
+fn native_batch_stops_at_failed_lane_and_replays_hidden_state() {
+    let [_, mos] = devices();
+    let mut arenas: Vec<_> = mos
+        .instances(&["mos4"; 4])
+        .unwrap()
+        .into_iter()
+        .map(|mut b| {
+            b.set_int_param(ParamScope::Instance, "stateful_mode", 1)
+                .unwrap();
+            b.setup(300., &[0, 1, GROUND, GROUND], 2).unwrap()
+        })
+        .collect();
+    let initial: Vec<_> = arenas.iter().map(OsdiArena::snapshot).collect();
+    let rows = &[0, 1][..];
+    let run = |arenas: &mut [OsdiArena], time, bindings: [&[u32]; 4]| {
+        let mut outputs = Vec::new();
+        let result = OsdiArena::eval_mapped_batch_with_native(
+            arenas,
+            &[-0., 0.9],
+            bindings.into_iter(),
+            time,
+            ANALYSIS_TRAN,
+            1e-12,
+            MappedStamp::Newton,
+            true,
+            |o| outputs.push(fingerprint(o)),
+        );
+        (result, outputs)
+    };
+    // Failure in a valid lane takes precedence over a bad row discovered
+    // while staging the rest of the chunk. No failed state is committed.
+    let (status, prefix) = run(&mut arenas, -1., [rows, &[0], rows, rows]);
+    assert_eq!(
+        status,
+        Err(OsdiError::EvalFailed {
+            flags: EVAL_RET_FLAG_FATAL
+        })
+    );
+    assert!(prefix.is_empty());
+    for (i, (a, image)) in arenas.iter_mut().zip(&initial).enumerate() {
+        assert_eq!(a.epoch != image.epoch(), i == 0);
+        assert_eq!(a.snapshot().prev_solve(), image.prev_solve());
+        a.restore(image).unwrap();
+    }
+
+    let (status, prefix) = run(&mut arenas, 42., [rows; 4]);
+    assert_eq!(
+        status,
+        Err(OsdiError::EvalFailed {
+            flags: EVAL_RET_FLAG_STOP
+        })
+    );
+    assert_eq!(prefix.len(), 1);
+    for (i, (a, image)) in arenas.iter_mut().zip(&initial).enumerate() {
+        let after = a.snapshot();
+        assert_eq!(after.epoch() != image.epoch(), i < 2);
+        if i == 0 {
+            assert_eq!(after.prev_solve()[0].to_bits(), (-0_f64).to_bits());
+        } else {
+            assert_eq!(after.prev_solve(), image.prev_solve());
+            assert_eq!(after.state_values(), image.state_values());
+        }
+        a.restore(image).unwrap();
+    }
+    let (status, replay) = run(&mut arenas, 1., [rows; 4]);
+    status.unwrap();
+    assert_eq!(replay, vec![prefix[0].clone(); 4]);
+
+    // A bad row cannot advance that lane or any later instance.
+    let epochs: Vec<_> = arenas.iter().map(|a| a.epoch).collect();
+    let (status, prefix) = run(&mut arenas, 2., [rows, rows, &[0, 2], rows]);
+    assert!(status.is_err());
+    assert_eq!(prefix.len(), 2);
+    assert!(
+        arenas
+            .iter()
+            .zip(epochs)
+            .enumerate()
+            .all(|(i, (a, e))| (a.epoch != e) == (i < 2))
+    );
+}
+
+#[test]
+fn mapped_batch_mixed_runs_match_scalar_stamps_state_and_signed_zero() {
+    let [diode, mos] = devices();
+    let build = || {
+        (0..37)
+            .map(|i| {
+                if i == 17 {
+                    return diode
+                        .instance("diode")
+                        .unwrap()
+                        .setup(300., &[0, 1], 2)
+                        .unwrap();
+                }
+                let mut b = mos.instance("mos4").unwrap();
+                if i % 2 == 0 {
+                    b.set_real_param(ParamScope::Instance, "rd", 5.).unwrap();
+                }
+                b.setup(300., &[0, 1, GROUND, GROUND], 2).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut batch = build();
+    let mut scalar = build();
+    let rows: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if a.active_nodes() == 3 {
+                &[0, 1, 2][..]
+            } else if i % 3 == 0 {
+                &[1, 0][..]
+            } else {
+                &[0, 1][..]
+            }
+        })
+        .collect();
+    let bits = |a: &OsdiArena| {
+        let s = a.snapshot();
+        s.prev_solve()
+            .iter()
+            .chain(s.state_values())
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    for (flags, stamp) in [
+        (
+            ANALYSIS_TRAN | ENABLE_LIM | INIT_LIM,
+            MappedStamp::Transient(1e9),
+        ),
+        (ANALYSIS_TRAN, MappedStamp::Residual),
+        (ANALYSIS_DC | ANALYSIS_STATIC, MappedStamp::Newton),
+        (ANALYSIS_AC, MappedStamp::Newton),
+        (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Newton),
+    ] {
+        let x = [-0., 1.3, 0.5];
+        let expected: Vec<_> = scalar
+            .iter_mut()
+            .zip(&rows)
+            .map(|(a, r)| {
+                fingerprint(
+                    a.eval_mapped_stamp(&x, r, 1e-9, flags, 1e-12, stamp)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let mut actual = Vec::new();
+        OsdiArena::eval_mapped_batch_with_native(
+            &mut batch,
+            &x,
+            rows.iter().copied(),
+            1e-9,
+            flags,
+            1e-12,
+            stamp,
+            true,
+            |o| actual.push(o),
+        )
+        .unwrap();
+        assert!(actual.into_iter().map(fingerprint).eq(expected));
+        assert!(batch.iter().map(bits).eq(scalar.iter().map(bits)));
+        assert_eq!(
+            batch[0].snapshot().prev_solve()[0].to_bits(),
+            (-0_f64).to_bits()
+        );
+    }
+}
+
+#[test]
+fn mapped_batch_requires_exact_environment_opt_in() {
+    // Isolate the process-wide setting without mutating other tests' environment.
+    const EXPECT: &str = "ZAMS_TEST_EXPECT_BATCH";
+    let Ok(expected) = std::env::var(EXPECT) else {
+        for (value, mode) in [
+            (None, "scalar"),
+            (Some("0"), "scalar"),
+            (Some("true"), "scalar"),
+            (Some("1"), "native"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", std::thread::current().name().unwrap()])
+                .env(EXPECT, mode)
+                .env_remove("ZAMS_OSDI_BATCH");
+            if let Some(value) = value {
+                cmd.env("ZAMS_OSDI_BATCH", value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{value:?}: {output:?}");
+        }
+        return;
+    };
+
+    // Only the native singleton callback returns FINISH at t=43.
+    let [_, mos] = devices();
+    let mut arena = mos
+        .instance("mos4")
+        .unwrap()
+        .setup(300., &[0, 1, GROUND, GROUND], 2)
+        .unwrap();
+    let result = OsdiArena::eval_mapped_batch(
+        std::slice::from_mut(&mut arena),
+        &[0., 0.9],
+        std::iter::once(&[0, 1][..]),
+        43.,
+        ANALYSIS_TRAN,
+        1e-12,
+        MappedStamp::Newton,
+        |_| {},
+    );
+    if expected == "native" {
+        assert_eq!(
+            result,
+            Err(OsdiError::EvalFailed {
+                flags: EVAL_RET_FLAG_FINISH
+            })
+        );
+    } else {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn zams_osdi_eval_batch_v1_singleton_failure_after_full_chunks() {
+    let [_, mos] = devices();
+    let width = OsdiArena::BATCH_WIDTH;
+    let mut batch: Vec<_> = mos
+        .instances(&vec!["mos4"; 2 * width + 1])
+        .unwrap()
+        .into_iter()
+        .map(|b| b.setup(300., &[0, 1, GROUND, GROUND], 2).unwrap())
+        .collect();
+    let rows = &[0, 1][..];
+    let run = |arenas: &mut [OsdiArena], n: usize, native: bool| {
+        let mut outputs = Vec::new();
+        let status = OsdiArena::eval_mapped_batch_with_native(
+            arenas,
+            &[-0., 0.9],
+            std::iter::repeat_n(rows, n),
+            43.,
+            ANALYSIS_TRAN,
+            1e-12,
+            MappedStamp::Newton,
+            native,
+            |o| outputs.push(fingerprint(o)),
+        );
+        (status, outputs)
+    };
+    assert_eq!(run(&mut [], 0, true), (Ok(()), vec![]));
+    let initial: Vec<_> = batch.iter().map(OsdiArena::snapshot).collect();
+    let count = batch.len();
+    for n in [0, count - 1, count + 1] {
+        let (status, outputs) = run(&mut batch, n, true);
+        assert!(matches!(status, Err(OsdiError::LayoutMismatch(_))));
+        assert!(outputs.is_empty());
+        assert!(
+            batch
+                .iter()
+                .zip(&initial)
+                .all(|(a, s)| a.epoch == s.epoch())
+        );
+    }
+
+    // Only a native singleton reports FINISH at this time. A scalar
+    // tail or a lost partial chunk would incorrectly report success.
+    let mut scalar = mos
+        .instance("mos4")
+        .unwrap()
+        .setup(300., &[0, 1, GROUND, GROUND], 2)
+        .unwrap();
+    let expected = fingerprint(
+        scalar
+            .eval_mapped_stamp(
+                &[-0., 0.9],
+                rows,
+                43.,
+                ANALYSIS_TRAN,
+                1e-12,
+                MappedStamp::Newton,
+            )
+            .unwrap(),
+    );
+    for n in [1, count] {
+        let (status, outputs) = run(&mut batch[..n], n, true);
+        assert_eq!(
+            status,
+            Err(OsdiError::EvalFailed {
+                flags: EVAL_RET_FLAG_FINISH
+            })
+        );
+        assert_eq!(outputs, vec![expected.clone(); n - 1]);
+        for (i, (a, s)) in batch.iter_mut().zip(&initial).enumerate() {
+            let image = a.snapshot();
+            assert_eq!(image.epoch() != s.epoch(), i < n);
+            if i < n - 1 {
+                assert_eq!(image.prev_solve()[0].to_bits(), (-0_f64).to_bits());
+                assert_eq!(image.state_values(), scalar.state_values());
+            } else {
+                assert_eq!(image.prev_solve(), s.prev_solve());
+                assert_eq!(image.state_values(), s.state_values());
+            }
+            a.restore(s).unwrap();
+        }
+    }
+    assert_eq!(run(&mut batch[..1], 1, false), (Ok(()), vec![expected]));
 }

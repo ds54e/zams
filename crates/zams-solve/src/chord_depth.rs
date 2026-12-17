@@ -496,3 +496,303 @@ fn validates_depth_and_hashes_config_before_first_step() -> Result<()> {
     assert!(sim.resume(&depth).is_err());
     Ok(())
 }
+
+#[test]
+fn tral_chord_requires_frozen_anchors_and_preserves_negative_zero() -> Result<()> {
+    let c = resistor()?.0.build()?;
+    for workers in [1, 20] {
+        for depth in [1, 2] {
+            let mut c = c.worker_clone()?;
+            c.chord_depth = depth;
+            c.configure_tral(Some(TralConfig::default()));
+            c.set_osdi_workers(workers);
+            c.begin_tral(None, 0., false);
+            c.charges_at(0., &[-0.])?;
+            let anchor = c.finish_tral().unwrap();
+            for sync in [true, false] {
+                c.begin_tral(Some(&anchor), 1., sync);
+                c.stage(0.5, &[-0.], 1., &[0.], &Backend::Sparse)?;
+                c.arm_stage_tangent();
+                let before = c.newton_timing().osdi_newton_evals;
+                let (end, _) = c.stage(1., &[-0.], 1., &[0.], &Backend::Sparse)?;
+                let reused = depth > 1 && !sync;
+                assert_eq!(counts(&c).accepted, usize::from(reused));
+                assert_eq!(
+                    c.newton_timing().osdi_newton_evals - before,
+                    u64::from(!reused)
+                );
+                if reused {
+                    assert_eq!(end[0].to_bits(), (-0_f64).to_bits());
+                }
+                c.finish_tral();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tral_chord_refreshes_on_predictor_or_endpoint_wake() -> Result<()> {
+    let radius = 2f64.powi(-23);
+    for guess in [0., 2. * radius] {
+        let mut c = resistor()?.0.build()?;
+        c.chord_depth = 4;
+        c.configure_tral(Some(TralConfig {
+            rho_v: radius,
+            ..Default::default()
+        }));
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &[0.])?;
+        let anchor = c.finish_tral().unwrap();
+        c.begin_tral(Some(&anchor), 1., false);
+        c.stage(0.5, &[0.], 1., &[0.], &Backend::Sparse)?;
+        c.arm_stage_tangent();
+        let before = c.newton_timing().osdi_newton_evals;
+        let (end, _) = c.stage(1., &[guess], 1., &[0.001 * 2. * radius], &Backend::Sparse)?;
+        let work = counts(&c);
+        assert_eq!(work.entry_probes, 1);
+        assert_eq!(work.entries, usize::from(guess == 0.));
+        assert_eq!(work.accepted, 0);
+        assert!(c.newton_timing().osdi_newton_evals > before);
+        assert!(c.workspace.lock().unwrap().stage_tangent.is_none());
+        assert_eq!(c.tral_stats().wake_events, 1);
+        assert_eq!(end[0].to_bits(), (2. * radius).to_bits());
+        let refreshed = c.finish_tral().unwrap();
+        assert_eq!(refreshed.anchors[0].as_ref().unwrap().step, refreshed.step);
+    }
+    Ok(())
+}
+
+#[test]
+fn tral_chord_skips_partially_active_networks_even_without_active_columns() -> Result<()> {
+    for grounded in [false, true] {
+        let (mut b, out) = resistor()?;
+        let pin = if grounded { GROUND } else { out };
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 25.)?;
+        let mut c = b.build()?;
+        c.chord_depth = 4;
+        c.configure_tral(Some(TralConfig::default()));
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &[0.])?;
+        let mut image = c.finish_tral().unwrap();
+        Arc::make_mut(&mut image.anchors)[1] = None;
+        c.begin_tral(Some(&image), 1., false);
+        c.stage(0.5, &[0.], 1., &[0.], &Backend::Sparse)?;
+        c.arm_stage_tangent();
+        c.stage(1., &[0.], 1., &[0.], &Backend::Sparse)?;
+        assert!(c.tral_stats().latent_hits > 0);
+        assert_eq!(counts(&c).entry_probes, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn certified_tral_chord_retries_a_large_update_with_a_fresh_tangent() -> Result<()> {
+    let mut c = resistor()?.0.build()?;
+    c.chord_depth = 4;
+    c.configure_tral(Some(TralConfig {
+        certify: true,
+        ..Default::default()
+    }));
+    c.begin_tral(None, 0., false);
+    c.charges_at(0., &[0.])?;
+    let image = c.finish_tral().unwrap();
+    c.begin_tral(Some(&image), 1., false);
+    c.stage(0.5, &[0.], 1., &[0.], &Backend::Sparse)?;
+    c.arm_stage_tangent();
+    // Inside rho_v but too large to certify immediately.
+    let v = 2f64.powi(-12);
+    let before = c.newton_timing().osdi_newton_evals;
+    let (end, _) = c.stage(1., &[0.], 1., &[0.001 * v], &Backend::Sparse)?;
+    assert_eq!(end[0].to_bits(), v.to_bits());
+    assert_eq!(counts(&c).entries, 1);
+    assert_eq!(counts(&c).accepted, 0);
+    assert!(c.newton_timing().osdi_newton_evals > before);
+    assert_eq!(c.tral_stats().wake_events, 0);
+    Ok(())
+}
+
+#[test]
+fn tral_chord_and_ladder_replay_across_scatter_batches() -> Result<()> {
+    fn compare(a: &[u64], b: &[u64]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (left, right)) in a.iter().zip(b).enumerate() {
+            assert_eq!(left, right, "trace word {i}");
+        }
+    }
+    let circuit = CircuitBuilder::mock_rc_ramp(20 * 64 + 1, false)?;
+    let run = |osdi_workers, certify| -> Result<_> {
+        let config = Config {
+            backend: Backend::Sparse,
+            tral: Some(TralConfig {
+                certify,
+                ..Default::default()
+            }),
+            chord_depth: 4,
+            step_ladder: true,
+            osdi_workers,
+            initial_step: 5e-12,
+            max_step: 10e-12,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+        sim.step(1e-9)?;
+        let saved = sim.snapshot()?;
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let mut bits = Vec::new();
+            for _ in 0..6 {
+                let s = sim.step(1e-9)?.0;
+                bits.extend([
+                    s.middle.to_bits(),
+                    s.end.to_bits(),
+                    sim.stats.rejected,
+                    sim.trajectory_hash,
+                ]);
+                for row in [
+                    &s.first[..],
+                    &s.stage,
+                    &s.last,
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                ] {
+                    bits.extend(row.iter().map(|x| x.to_bits()));
+                }
+            }
+            Ok(bits)
+        };
+        let expected = trace(&mut sim)?;
+        // Work counters include speculative passes and survive snapshot restore.
+        let stats = sim.tral_stats();
+        assert!(stats.latent_hits > 0);
+        assert_eq!(stats.certify_evals > 0, certify);
+        assert!(counts(&sim.circuit).accepted > 0);
+        sim.restore(&saved)?;
+        compare(&trace(&mut sim)?, &expected);
+        Ok((expected, stats))
+    };
+    for certify in [false, true] {
+        let (serial, stats) = run(1, certify)?;
+        let (parallel, parallel_stats) = run(20, certify)?;
+        compare(&serial, &parallel);
+        assert_eq!(stats, parallel_stats);
+    }
+    Ok(())
+}
+
+#[test]
+fn tral_chord_resumes_after_an_off_ladder_sync_stop() -> Result<()> {
+    let h = 2_f64.powi(-38);
+    let limit = 16. * h;
+    let mut b = CircuitBuilder::with_mock_resistor()?;
+    let mut pads = Vec::new();
+    for _ in 0..20 * 64 + 1 {
+        let pad = b.private_node();
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 25.)?;
+        pads.push(pad);
+    }
+    // Only the partial final scatter batch has a changing charge.
+    let (&tail, idle) = pads.split_last().unwrap();
+    b.capacitor(tail, GROUND, 1e-12);
+    b.current(GROUND, tail, Source::Pwl(vec![(0., 0.), (limit, 1e-9)]));
+    let circuit = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            backend: Backend::Sparse,
+            method: Method::TrBdf2,
+            tral: Some(TralConfig {
+                certify: true,
+                ..Default::default()
+            }),
+            chord_depth: 4,
+            step_ladder: true,
+            initial_step: 1.0625 * h,
+            max_step: 2. * h,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+        let mut trace = Vec::new();
+        for i in 0..4 {
+            let stop = if i == 2 { sim.time + 0.75 * h } else { limit };
+            let before = counts(&sim.circuit);
+            let step = sim.step(stop)?.0;
+            let after = counts(&sim.circuit);
+            if i == 0 {
+                assert_eq!(step.end.to_bits(), h.to_bits());
+            }
+            if i == 2 {
+                assert_eq!(step.end.to_bits(), stop.to_bits());
+                assert_eq!(sim.tral_stats().wake_events, pads.len() as u64);
+            }
+            if i == 0 || i == 2 {
+                assert_eq!(sim.active_tral_rows(), pads);
+                assert_eq!(after.entry_probes, before.entry_probes);
+            } else {
+                assert!(sim.active_tral_rows().is_empty());
+                assert_eq!(after.accepted, before.accepted + 1);
+            }
+            assert!(step.last[tail.0] > step.first[tail.0]);
+            for &pad in idle {
+                assert_eq!(sim.accepted_qdot()[pad.0].to_bits(), (-0_f64).to_bits());
+            }
+            trace.extend([
+                step.middle.to_bits(),
+                step.end.to_bits(),
+                sim.trajectory_hash,
+            ]);
+            for row in [
+                &step.first[..],
+                &step.stage,
+                &step.last,
+                sim.accepted_charge(),
+                sim.accepted_qdot(),
+            ] {
+                trace.extend(row.iter().map(|v| v.to_bits()));
+            }
+        }
+        assert_eq!(sim.stats.rejected, 0);
+        assert!(sim.tral_stats().certify_evals > 0);
+        Ok((trace, sim.tral_stats()))
+    };
+    let (serial, stats) = run(1)?;
+    let (parallel, parallel_stats) = run(20)?;
+    assert_eq!(stats, parallel_stats);
+    assert_eq!(serial.len(), parallel.len());
+    for (i, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+        assert_eq!(a, b, "trace word {i}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ladder_floors_newton_cutback_after_off_grid_stop() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.device(Box::new(Law([out], |v, t| {
+        if t > 0.5 {
+            (f64::NAN, f64::NAN)
+        } else {
+            (v, 1.)
+        }
+    })));
+    let c = b.build()?;
+    for step_ladder in [false, true] {
+        let config = Config {
+            adaptive: true,
+            initial_step: 2.,
+            max_step: 2.,
+            step_ladder,
+            ..fixed(1)
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+        let step = sim.step(1.32)?.0;
+        assert_eq!(sim.stats.rejection_reasons.newton, 1);
+        let expected: f64 = if step_ladder {
+            1.2968395546510096 / 4.
+        } else {
+            1.32 / 4.
+        };
+        assert_eq!(step.end.to_bits(), expected.to_bits());
+    }
+    Ok(())
+}

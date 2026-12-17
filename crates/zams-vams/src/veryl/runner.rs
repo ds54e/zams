@@ -56,7 +56,8 @@ impl VerylCompilationPlan {
             {
                 let names: Vec<_> = module.ports.iter().map(|p| &p.name).collect();
                 return Err(format!(
-                    "{}:{}: Veryl module {} pin mismatch: expected {pins:?}, got {names:?}",
+                    "{}: {}:{}: Veryl module {} pin mismatch: expected {pins:?}, got {names:?}",
+                    self.project.manifest_path.display(),
                     module.source.display(),
                     module.line,
                     module.name
@@ -204,10 +205,23 @@ impl<'a> Scanner<'a> {
         Ok(ports)
     }
 
-    fn module(&mut self, path: &Path) -> Result<VerylModule, String> {
+    fn module(
+        &mut self,
+        path: &Path,
+        modules: &mut BTreeMap<String, Arc<VerylModule>>,
+    ) -> Result<(), String> {
         let line = self.line;
         let name = self.next()?;
         identifier(name)?;
+        // Report both declaration sites before consuming the second body.
+        let key = name.to_ascii_lowercase();
+        if let Some(first) = modules.get(&key) {
+            return Err(format!(
+                "duplicate module {name} (first at {}:{})",
+                first.source.display(),
+                first.line
+            ));
+        }
         let ports = match self.next()? {
             "(" => {
                 let ports = self.ports()?;
@@ -222,12 +236,16 @@ impl<'a> Scanner<'a> {
             }
         };
         self.body()?;
-        Ok(VerylModule {
-            name: name.into(),
-            source: path.into(),
-            line,
-            ports,
-        })
+        modules.insert(
+            key,
+            Arc::new(VerylModule {
+                name: name.into(),
+                source: path.into(),
+                line,
+                ports,
+            }),
+        );
+        Ok(())
     }
 }
 
@@ -249,19 +267,7 @@ pub(super) fn index_modules(
         match scanner.next()? {
             "" => return Ok(()),
             "{" => scanner.body()?,
-            "module" => {
-                let module = scanner.module(path)?;
-                let key = module.name.to_ascii_lowercase();
-                if let Some(first) = modules.get(&key) {
-                    return Err(format!(
-                        "duplicate module {} (first at {}:{})",
-                        module.name,
-                        first.source.display(),
-                        first.line
-                    ));
-                }
-                modules.insert(key, Arc::new(module));
-            }
+            "module" => scanner.module(path, modules)?,
             _ => {}
         }
     };

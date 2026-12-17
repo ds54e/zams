@@ -439,3 +439,31 @@ fn certified_zero_radius_keeps_its_sign_in_both_checkpoint_keys() -> Result<()> 
     assert_eq!(trace(&mut restart, 2)?, trace(&mut negative, 2)?);
     Ok(())
 }
+
+#[test]
+fn certified_tral_chord_wakes_on_charge_defect_and_rebuilds() -> Result<()> {
+    let mut c = quadratic(1)?.0.build()?;
+    c.chord_depth = 4;
+    c.configure_tral(Some(certified()));
+    c.begin_tral(None, 0., false);
+    c.charges_at(0., &[0.])?;
+    let anchor = c.finish_tral().unwrap();
+    c.begin_tral(Some(&anchor), H, false);
+    c.stage(H / 2., &[0.], 1. / H, &[0.], &Backend::Sparse)?;
+    c.arm_stage_tangent();
+    let before = c.tral_stats();
+    // The affine correction is small and inside the radius, but its
+    // omitted v^2 term implies a correction above the voltage floor.
+    let v = 2f64.powi(-22);
+    let (end, _) = c.stage(H, &[0.], 1. / H, &[G * v], &Backend::Sparse)?;
+    assert!(0. < end[0] && end[0] < v);
+    let stats = c.tral_stats();
+    // Both the chord predictor and its unlimited candidate use the native law.
+    assert_eq!(stats.certify_evals - before.certify_evals, 2);
+    assert_eq!(stats.defect_wakes, 1);
+    let w = c.workspace.lock().unwrap();
+    assert_eq!(w.chords.entries, 1);
+    assert_eq!(w.chords.accepted, 0);
+    assert!(w.stage_tangent.is_none());
+    Ok(())
+}

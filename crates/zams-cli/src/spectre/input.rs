@@ -1,6 +1,9 @@
 //! File-relative includes and section selection, before declaration lookup.
 use super::{error, fields, located};
-use crate::Result;
+use crate::{
+    front::{MixedCard, MixedConditions},
+    Result,
+};
 use std::{
     borrow::Cow,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -20,6 +23,17 @@ pub(super) struct Line {
 }
 
 impl Line {
+    pub(super) fn is_include(&self) -> bool {
+        let (cmd, args) = super::split(&self.text);
+        if self.spice {
+            cmd.eq_ignore_ascii_case(".include")
+                || cmd.eq_ignore_ascii_case(".inc")
+                || crate::cards::is_bare_include(cmd, args)
+        } else {
+            cmd == "include"
+        }
+    }
+
     // Native keywords are case sensitive. In SPICE only dotted directives
     // open or close a cell, even if a device is named "ends".
     pub(super) fn opens_cell(&self) -> bool {
@@ -321,7 +335,18 @@ struct Reader<'a> {
     cells: usize,
 }
 
-impl Reader<'_> {
+impl<'i> Reader<'i> {
+    fn new(path: &Path, inputs: &'i mut BTreeSet<PathBuf>) -> Self {
+        Self {
+            inputs,
+            cache: IncludeCache::default(),
+            stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
+            flat: Flat::default(),
+            in_section_include: false,
+            cells: 0,
+        }
+    }
+
     fn read<'a>(
         &mut self,
         lines: impl Iterator<Item = (&'a str, Option<&'a str>)>,
@@ -336,7 +361,7 @@ impl Reader<'_> {
             wanted: section,
             ..Default::default()
         };
-        let mut conditions = zams_solve::SpiceConditions::default();
+        let mut conditions = MixedConditions::default();
         let mut branches = super::structural::Branches::default();
         let mut pending = None::<(usize, String)>;
         let mut output = crate::cards::OutputCard::default();
@@ -396,16 +421,26 @@ impl Reader<'_> {
             } else {
                 Cow::Borrowed("")
             };
-            if !conditions
-                .select(&directive, || {
-                    let expr = crate::expr::Expr::parse(args)?;
-                    expr.constant_value()
-                })
+            match conditions
+                .select(&directive, args, self.cells != 0)
                 .map_err(at)?
             {
-                self.flat.translated = true;
-                previous = None;
-                continue;
+                MixedCard::Skip => {
+                    self.flat.translated = true;
+                    previous = None;
+                    continue;
+                }
+                MixedCard::StartGuard => {
+                    // A dynamic .elseif after constant false arms becomes
+                    // the first surviving predicate in the hierarchy.
+                    previous = Some(self.flat.lines.len());
+                    self.flat
+                        .lines
+                        .push(Line::directive(format!(".if {args}"), origin));
+                    self.flat.translated = true;
+                    continue;
+                }
+                MixedCard::Keep => {}
             }
             if output.start(&directive, args, self.cells, || origin.clone()) {
                 self.flat.translated = true;
@@ -516,12 +551,18 @@ impl Reader<'_> {
                 _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
                     return Err(at(error(format!("invalid {}", line.text))));
                 }
-                _ if (!spice && cmd == "include")
-                    || (spice
-                        && (cmd.eq_ignore_ascii_case(".include")
-                            || cmd.eq_ignore_ascii_case(".inc")
-                            || crate::cards::is_bare_include(cmd, args))) =>
-                {
+                _ if line.is_include() => {
+                    if conditions.deferred() {
+                        // Even resolving the path touches the filesystem. Keep the
+                        // directive and its origin until a call selects this arm.
+                        if spice && !cmd.starts_with('.') {
+                            line.text.insert(0, '.');
+                        }
+                        self.flat.lines.push(line);
+                        self.flat.translated = true;
+                        previous = None;
+                        continue;
+                    }
                     // The original-source reader requires dotted SPICE directives
                     // and tokenizes unquoted paths as expressions.
                     let path_needs_translation = if args.starts_with(['\'', '"']) {
@@ -628,20 +669,28 @@ pub(super) fn read_bound(
     inputs: &mut BTreeSet<PathBuf>,
     bindings: BTreeMap<String, String>,
 ) -> Result<Flat> {
-    let mut reader = Reader {
-        inputs,
-        cache: IncludeCache::default(),
-        stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
-        flat: Flat::default(),
-        in_section_include: false,
-        cells: 0,
-    };
+    let mut reader = Reader::new(path, inputs);
     reader.flat.conditions.bindings = bindings;
     let lines = src
         .trim_start_matches('\u{feff}')
         .lines()
         .map(|raw| (raw, None));
     reader.read(lines, path, dir, None, false)?;
+    finish(reader)
+}
+
+pub(super) fn selected_include(line: &Line, inputs: &mut BTreeSet<PathBuf>) -> Result<Vec<Line>> {
+    let path = line.origin.file.as_ref();
+    let mut reader = Reader::new(path, inputs);
+    // The file is part of the calling cell. Its own guards can also
+    // depend on instance parameters.
+    reader.cells = 1;
+    let args = super::split(&line.text).1;
+    reader.include(args, path.parent().unwrap(), line.spice, &line.origin)?;
+    Ok(finish(reader)?.lines)
+}
+
+fn finish(mut reader: Reader<'_>) -> Result<Flat> {
     let mut depth = super::sweep::ScopeDepth::default();
     // A language switch can pair a SPICE boundary with a native one.
     // Leave those scopes to the mixed-language hierarchy parser.
@@ -676,7 +725,7 @@ pub(super) fn read_bound(
             if spice_cells && !depth.in_block() {
                 subckts.boundary(cmd, args, &line.origin)?;
             }
-            reader.flat.translated |= crate::cards::normalize_params_marker(&mut line.text);
+            reader.flat.translated |= crate::cards::normalize_spice_header(&mut line.text);
         }
     }
     subckts.finish()?;

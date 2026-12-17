@@ -85,10 +85,19 @@ for wf in re.findall(r'actions/workflows/([A-Za-z0-9_.-]+\.ya?ml)/badge\.svg', r
         if wf_path not in allow:
             fail(f"README.md workflow badge {wf_path} not in scripts/public_allowlist.txt")
 
-# 4. setup-zams/action.yml parity
+# 4. setup-zams/action.yml and public-ci.yml parity
 action_yml = open(".github/actions/setup-zams/action.yml", encoding="utf-8").read()
 if f"v{ver}" not in action_yml:
     fail(f".github/actions/setup-zams/action.yml missing v{ver} example")
+public_ci_path = ".github/workflows/public-ci.yml"
+if os.path.exists(public_ci_path):
+    public_ci = open(public_ci_path, encoding="utf-8").read()
+    expected_ver_check = f'"zams {ver}"'
+    if public_ci.count(expected_ver_check) < 3:
+        fail(f"{public_ci_path} must verify {expected_ver_check} across Linux and Windows release smoke checks")
+    stale_ver_checks = [m for m in re.findall(r'"zams ([0-9]+\.[0-9]+\.[0-9]+)"', public_ci) if m != ver]
+    if stale_ver_checks:
+        fail(f"{public_ci_path} contains stale version checks: {stale_ver_checks}")
 
 # 5. CHANGELOG.md parity, descending order, monotonic stable versions, no stale draft markers
 changelog = open("CHANGELOG.md", encoding="utf-8").read()
@@ -101,7 +110,7 @@ parsed = [tuple(int(x) for x in h.split(".")) for h in headings]
 for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
-required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0", "0.5.1", "0.5.2"}
+required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0", "0.5.1", "0.5.2", "0.6.0"}
 missing = required_versions - set(headings)
 if missing:
     fail(f"CHANGELOG.md missing required stable versions: {sorted(missing)}")

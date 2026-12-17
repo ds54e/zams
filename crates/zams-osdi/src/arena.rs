@@ -13,10 +13,9 @@ use crate::library::{Accept, JacobianSource, Model, Parameter, invalid};
 use crate::{OsdiError, OsdiInitErrorReport, OsdiLibrary, PurityReport, Result, ScatterMap};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamScope {
@@ -323,7 +322,6 @@ enum Value {
 #[repr(align(64))]
 pub struct OsdiModel {
     setup_conditions: Option<(u64, u64)>,
-    param_hash: u64,
     storage: Arc<Allocation>,
     settings: Vec<Setting>,
 }
@@ -332,7 +330,6 @@ impl OsdiModel {
     fn blank(bytes: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             storage: Allocation::new(bytes.max(1))?,
-            param_hash: 0,
             setup_conditions: None,
             settings: Vec::new(),
         }))
@@ -1070,10 +1067,6 @@ impl OsdiArena {
         )?;
         let model = Arc::get_mut(&mut self.configured_model).expect("private model");
         model.setup_conditions = Some((key.tnom, key.gmin));
-        // Qualification uses the same ordered, explicit values as model lookup.
-        let mut hash = DefaultHasher::new();
-        key.settings.hash(&mut hash);
-        model.param_hash = hash.finish();
         Ok(())
     }
 
@@ -2045,6 +2038,157 @@ impl OsdiArena {
         }
     }
 
+    // Limit temporary lane storage independently of the solver's reduction tree.
+    const BATCH_WIDTH: usize = 16;
+
+    fn native_prefix(arenas: &[Self], enabled: bool) -> Option<(EvalBatch, usize)> {
+        if !enabled {
+            return None;
+        }
+        let first = arenas.first()?;
+        let eval = first.lib.eval_batch?;
+        let count = arenas
+            .iter()
+            .take(Self::BATCH_WIDTH)
+            .take_while(|a| {
+                Arc::ptr_eq(&a.lib, &first.lib)
+                    && a.tnom.to_bits() == first.tnom.to_bits()
+                    && !a.combine_psp
+                    && a.junctions.is_none()
+                    && a.last_issued_epoch != u64::MAX
+            })
+            .count();
+        // A singleton (including a one-lane tail) is a valid V1 call.
+        (count != 0).then_some((eval, count))
+    }
+
+    fn prepare_lane(&mut self, mode: EvalMode) -> BatchLane {
+        let (inst, model) = self.data();
+        let (solve, prev, next) = self.prepare_buffers();
+        self.clear_stamp(mode);
+        let l = &self.model().layout;
+        BatchLane {
+            inst,
+            model,
+            solve,
+            prev,
+            next,
+            f: self.storage.buffer_ptr(l.residual[0]),
+            q: self.storage.buffer_ptr(l.residual[1]),
+            lr: self.storage.buffer_ptr(l.lim[0]),
+            lq: self.storage.buffer_ptr(l.lim[1]),
+            ret: EVAL_RET_FLAG_FATAL,
+        }
+    }
+
+    /// Evaluate compact row bindings in instance order. Native V1 batching
+    /// defaults to off until v0.6.2. Set `ZAMS_OSDI_BATCH=1` before the first
+    /// call to enable it process-wide, or use [Self::eval_mapped_batch_with_native]
+    /// for per-call control.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_mapped_batch<'a, 'r>(
+        arenas: &'a mut [Self],
+        x: &[f64],
+        bindings: impl ExactSizeIterator<Item = &'r [u32]>,
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        stamp: MappedStamp,
+        emit: impl FnMut(InstanceEvalOutput<'a>),
+    ) -> Result<()> {
+        static NATIVE: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("ZAMS_OSDI_BATCH").as_deref() == Ok("1"));
+        Self::eval_mapped_batch_with_native(
+            arenas, x, bindings, time, flags, gmin, stamp, *NATIVE, emit,
+        )
+    }
+
+    /// Overrides `ZAMS_OSDI_BATCH` for this call. When `native` is true,
+    /// adjacent compatible instances share one native call if the descriptor
+    /// and V1 callback belong to the same loaded image. Otherwise use scalar
+    /// evaluation, including transient chords and accept hooks. On failure only
+    /// successful predecessors are emitted, and the failing callback gets an epoch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_mapped_batch_with_native<'a, 'r>(
+        mut arenas: &'a mut [Self],
+        x: &[f64],
+        mut bindings: impl ExactSizeIterator<Item = &'r [u32]>,
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        stamp: MappedStamp,
+        native: bool,
+        mut emit: impl FnMut(InstanceEvalOutput<'a>),
+    ) -> Result<()> {
+        let wrong_count = || OsdiError::LayoutMismatch("wrong batch binding count".into());
+        if bindings.len() != arenas.len() {
+            return Err(wrong_count());
+        }
+        // ExactSizeIterator is a safe trait. Treat premature exhaustion
+        // like any other invalid binding, including prefix error ordering.
+        let mut next_rows = || bindings.next().ok_or_else(wrong_count);
+        while !arenas.is_empty() {
+            let Some((eval, count)) = Self::native_prefix(arenas, native) else {
+                let (a, tail) = arenas.split_first_mut().unwrap();
+                arenas = tail;
+                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+                continue;
+            };
+            let (run, tail) = arenas.split_at_mut(count);
+            arenas = tail;
+            let mode = match stamp {
+                MappedStamp::Transient(_) => EvalMode::Newton,
+                _ => run[0].dae_mode(flags, matches!(stamp, MappedStamp::Newton)),
+            };
+            let mut lanes = [BatchLane::default(); Self::BATCH_WIDTH];
+            let mut prepared = 0;
+            let mut status = Ok(());
+            for (a, lane) in run.iter_mut().zip(&mut lanes) {
+                status = next_rows().and_then(|rows| a.gather(x, rows, |i| i as usize));
+                if status.is_err() {
+                    // Evaluate the valid prefix first. An earlier callback
+                    // error takes precedence over this invalid binding.
+                    break;
+                }
+                *lane = a.prepare_lane(mode);
+                prepared += 1;
+            }
+            if prepared == 0 {
+                return status;
+            }
+            // SAFETY: the loaded single descriptor owns this callback.
+            // Each lane borrows disjoint, fixed-address arena buffers.
+            // Parameters and lane pointers live through this call only.
+            with_paras(gmin, run[0].tnom, |paras| unsafe {
+                eval(
+                    lanes.as_mut_ptr(),
+                    prepared as u32,
+                    paras,
+                    time,
+                    mode.native_flags(flags),
+                    u32::from(!mode.residual_only()),
+                )
+            });
+            // Commit the executed prefix before handing borrows to caller
+            // code. Later scratch was staged but never swapped.
+            let mut completed = 0;
+            for (a, lane) in run.iter_mut().zip(&lanes[..prepared]) {
+                a.issue_epoch()?;
+                if let Err(e) = Self::check_return(lane.ret) {
+                    status = Err(e);
+                    break;
+                }
+                a.current = !a.current;
+                completed += 1;
+            }
+            for (a, lane) in run.iter().zip(&lanes[..completed]) {
+                emit(a.stamp_output(mode, lane.ret, None));
+            }
+            status?;
+        }
+        Ok(())
+    }
+
     fn gather<T: Copy>(&mut self, x: &[f64], rows: &[T], index: impl Fn(T) -> usize) -> Result<()> {
         if rows.len() != self.active_nodes() {
             return Err(OsdiError::LayoutMismatch(
@@ -2176,6 +2320,44 @@ impl OsdiArena {
         Ok(())
     }
 
+    fn issue_epoch(&mut self) -> Result<()> {
+        // A failed callback can still modify a stateful instance. Its entry
+        // snapshot must not be skipped when the caller rolls back.
+        self.last_issued_epoch = self
+            .last_issued_epoch
+            .checked_add(1)
+            .ok_or_else(|| invalid("arena epoch exhausted"))?;
+        self.epoch = self.last_issued_epoch;
+        Ok(())
+    }
+
+    fn check_return(flags: u32) -> Result<()> {
+        if flags & (EVAL_RET_FLAG_FATAL | EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP) != 0 {
+            return Err(OsdiError::EvalFailed { flags });
+        }
+        Ok(())
+    }
+
+    fn prepare_buffers(&mut self) -> (*mut f64, *mut f64, *mut f64) {
+        let n = self.active_nodes();
+        let l = &self.lib.models[self.id].layout;
+        let current = self.current as usize;
+        let next = (!self.current) as usize;
+        if l.state[current].len != 0 {
+            self.storage.copy(l.state[current], l.state[next]);
+        }
+        let v = l.solve[next];
+        let solve = self.storage.buffer_ptr(v);
+        // SAFETY: the solve buffer includes all active nodes, collapsed
+        // nodes and the ground sentinel. Clear only its unused suffix.
+        unsafe { solve.add(n).write_bytes(0, v.len - n) };
+        (
+            solve,
+            self.storage.buffer_ptr(l.state[current]),
+            self.storage.buffer_ptr(l.state[next]),
+        )
+    }
+
     fn eval_prepared(
         &mut self,
         abstime: f64,
@@ -2183,13 +2365,7 @@ impl OsdiArena {
         gmin: f64,
         mode: EvalMode,
     ) -> Result<InstanceEvalOutput<'_>> {
-        let n = self.active_nodes();
         let (inst, model) = self.data();
-        let m = &self.lib.models[self.id];
-        let l = &m.layout;
-        let current = self.current as usize;
-        let next = (!self.current) as usize;
-        let v = l.solve[next];
         let mut dt = 0.;
         if let Transient::Osdi05(runtime) = &mut self.transient {
             runtime.pending = None;
@@ -2202,31 +2378,21 @@ impl OsdiArena {
         } else {
             self.transient = Transient::Idle;
         }
-        // A failed callback can still modify a stateful instance. Its entry
-        // snapshot must not be skipped when the caller rolls back.
-        self.last_issued_epoch = self
-            .last_issued_epoch
-            .checked_add(1)
-            .ok_or_else(|| invalid("arena epoch exhausted"))?;
-        self.epoch = self.last_issued_epoch;
+        self.issue_epoch()?;
         let flags = mode.native_flags(flags);
-        if l.state[current].len != 0 {
-            self.storage.copy(l.state[current], l.state[next]);
-        }
+        let (solve, prev_state, next_state) = self.prepare_buffers();
+        let m = &self.lib.models[self.id];
         let bound_step;
         let ret;
         unsafe {
-            let solve = self.storage.buffer_ptr(v);
-            // Collapsed nodes and the ground sentinel must still read zero.
-            solve.add(n).write_bytes(0, v.len - n);
             ret = with_paras(gmin, self.tnom, |paras| {
                 let mut info = OsdiSimInfo05 {
                     base: OsdiSimInfo {
                         paras: *paras,
                         abstime,
                         prev_solve: solve,
-                        prev_state: self.storage.buffer_ptr(l.state[current]),
-                        next_state: self.storage.buffer_ptr(l.state[next]),
+                        prev_state,
+                        next_state,
                         flags,
                     },
                     dt,
@@ -2238,9 +2404,7 @@ impl OsdiArena {
                     (&raw mut info).cast::<OsdiSimInfo>(),
                 )
             });
-            if ret & (EVAL_RET_FLAG_FATAL | EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP) != 0 {
-                return Err(OsdiError::EvalFailed { flags: ret });
-            }
+            Self::check_return(ret)?;
             bound_step = if m.bound != u32::MAX {
                 let dt = self.storage.ptr::<f64>(m.bound as usize).read();
                 if dt.is_nan() || dt <= 0.0 {
@@ -2269,7 +2433,6 @@ impl OsdiArena {
         }
         self.load_stamp(flags, mode);
         let m = &self.lib.models[self.id];
-        let l = &m.layout;
         if let EvalMode::Combined(k) = mode
             && m.states == 0
             && flags == mode.native_flags(ANALYSIS_TRAN | ENABLE_LIM)
@@ -2282,6 +2445,17 @@ impl OsdiArena {
         {
             self.transient = Transient::Chord(abstime, gmin, k);
         }
+        Ok(self.stamp_output(mode, ret, bound_step))
+    }
+
+    fn stamp_output(
+        &self,
+        mode: EvalMode,
+        ret: u32,
+        bound_step: Option<f64>,
+    ) -> InstanceEvalOutput<'_> {
+        let n = self.active_nodes();
+        let l = &self.model().layout;
         let (jr, jq) = if mode.residual_only() {
             (&[][..], &[][..])
         } else if self.combined {
@@ -2289,7 +2463,7 @@ impl OsdiArena {
         } else {
             (self.storage.values(l.jac[0]), self.storage.values(l.jac[1]))
         };
-        Ok(InstanceEvalOutput {
+        InstanceEvalOutput {
             scatter: &self.scatter,
             f: &self.storage.values(l.residual[0])[..n],
             q: &self.storage.values(l.residual[1])[..n],
@@ -2299,8 +2473,20 @@ impl OsdiArena {
             lim_rhs_react: &self.storage.values(l.lim[1])[..n],
             limited: ret & EVAL_RET_FLAG_LIM != 0,
             bound_step,
-        })
+        }
     }
+
+    fn clear_stamp(&mut self, mode: EvalMode) {
+        let l = &self.lib.models[self.id].layout;
+        // Clear only the prefix being loaded. Static Newton also returns
+        // the zeroed reactive Jacobian, while combined stamps only use JR.
+        self.storage.clear_stamp(if mode.residual_only() {
+            l.lim[1]
+        } else {
+            l.jac[usize::from(!self.combined)]
+        });
+    }
+
     // Load the stamp from the current native instance without advancing it.
     fn load_stamp(&mut self, flags: u32, mode: EvalMode) {
         let (inst, model) = self.data();
@@ -2310,15 +2496,9 @@ impl OsdiArena {
             self.combined = !self.combined;
             self.rebind();
         }
+        self.clear_stamp(mode);
         let m = &self.lib.models[self.id];
         let l = &m.layout;
-        // Clear only the prefix being loaded. Static Newton also returns
-        // the zeroed reactive Jacobian, while combined stamps only use JR.
-        self.storage.clear_stamp(if mode.residual_only() {
-            l.lim[1]
-        } else {
-            l.jac[usize::from(!self.combined)]
-        });
         unsafe {
             for j in 0..2 {
                 (m.residual[j])(inst, model, self.storage.buffer_ptr(l.residual[j]));

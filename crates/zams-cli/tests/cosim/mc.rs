@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use super::executable;
 use super::{success, xezim, Bench};
 use std::process::Output;
 
@@ -417,6 +419,32 @@ fn cosim_startup_and_protocol_failures_are_trial_local() {
         let invalid = mc(&b, "4", "4", &["--probe", "r(absent)"]);
         assert!(!invalid.status.success() && invalid.stdout.is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn vpi_peer_exit_before_banner_aborts_the_entire_mc_job() {
+    let b = bench();
+    executable::write(&b.0.join("compiler"), "#!/bin/sh\nexec iverilog \"$@\"\n").unwrap();
+    executable::write(&b.0.join("vvp"), "#!/bin/sh\nexit 1\n").unwrap();
+    let out = mc(
+        &b,
+        "2",
+        "1",
+        &[
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            "icarus",
+            "--sv-bin",
+            "./compiler",
+        ],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("VPI startup failed"),
+        "{out:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]

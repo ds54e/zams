@@ -259,3 +259,228 @@ fn quasi_static_charge_and_tangent_do_not_depend_on_time() -> Result<()> {
     assert_eq!(first, sample(&bias, 2e-10)?);
     Ok(())
 }
+
+#[test]
+fn bsim4_ecl_native_batch_matches_scalar_at_one_and_twenty_threads() -> Result<()> {
+    use zams_osdi::abi::{ANALYSIS_STATIC, ENABLE_LIM, INIT_LIM};
+    use zams_osdi::{InstanceEvalOutput, MappedStamp, OsdiArena};
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    let trace = |index: usize, batch: bool, count: usize| -> Result<Vec<u64>> {
+        let mut devices = lib
+            .instances(&vec!["bsim4_ecl"; count])?
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut b)| {
+                b.set_real_param(zams_osdi::ParamScope::Instance, "w", (i + 1) as f64 * 1e-6)?;
+                b.setup(300.15, &[0, 1, 2, 3], 4)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let x = [0.8, 0.9 + index as f64 * 0.02, -0., 0., 2.];
+        let rows: Vec<_> = [[0, 1, 2, 3], [2, 1, 0, 3], [0, 4, 3, 2]]
+            .into_iter()
+            .cycle()
+            .take(count)
+            .collect();
+        let mut bits = Vec::new();
+        for (flags, stamp) in [
+            (
+                ANALYSIS_DC | ANALYSIS_STATIC | ENABLE_LIM | INIT_LIM,
+                MappedStamp::Newton,
+            ),
+            (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Transient(1e9)),
+            (ANALYSIS_TRAN, MappedStamp::Residual),
+            (ANALYSIS_AC, MappedStamp::Newton),
+        ] {
+            let mut record = |out: InstanceEvalOutput<'_>| {
+                bits.push(out.limited as u64);
+                for slice in [
+                    out.f,
+                    out.q,
+                    out.jr,
+                    out.jq,
+                    out.lim_rhs_resist,
+                    out.lim_rhs_react,
+                ] {
+                    bits.extend(slice.iter().map(|v| v.to_bits()));
+                }
+            };
+            if batch {
+                OsdiArena::eval_mapped_batch_with_native(
+                    &mut devices,
+                    &x,
+                    rows.iter().map(|r| &r[..]),
+                    1e-9,
+                    flags,
+                    1e-6,
+                    stamp,
+                    true,
+                    record,
+                )?;
+            } else {
+                for (a, r) in devices.iter_mut().zip(&rows) {
+                    record(a.eval_mapped_stamp(&x, r, 1e-9, flags, 1e-6, stamp)?);
+                }
+            }
+            for a in &devices {
+                let image = a.snapshot();
+                bits.extend(
+                    image
+                        .state_values()
+                        .iter()
+                        .chain(image.prev_solve())
+                        .map(|v| v.to_bits()),
+                );
+            }
+        }
+        Ok(bits)
+    };
+    // Full chunks, a one-lane tail and a partial final chunk.
+    for count in [0, 1, 16, 17, 32, 33, 35] {
+        assert_eq!(
+            trace(0, true, count)?,
+            trace(0, false, count)?,
+            "count {count}"
+        );
+    }
+    let reference = (0..20)
+        .map(|i| trace(i, false, 3))
+        .collect::<Result<Vec<_>>>()?;
+    for (i, expected) in reference.iter().enumerate() {
+        assert_eq!(&trace(i, true, 3)?, expected);
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..20)
+            .map(|i| scope.spawn(move || trace(i, true, 3)))
+            .collect();
+        for (worker, expected) in workers.into_iter().zip(reference) {
+            assert_eq!(worker.join().unwrap()?, expected);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_bsim4_model_back_to_back_dc_tran_ac_noise_matches_fresh_devices() -> Result<()> {
+    use std::sync::Barrier;
+    use zams_osdi::{OsdiArena, ParamScope::Instance, abi::ANALYSIS_NOISE};
+
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    let build = |i: usize| {
+        let mut b = lib.instance("bsim4_ecl")?;
+        b.set_int_param(Model, "tnoimod", 2)?;
+        b.set_int_param(Model, "fnoimod", 0)?;
+        b.set_real_param(Model, "kf", 1e-25)?;
+        b.set_real_param(Instance, "w", (1. + i as f64) * 1e-6)?;
+        b.set_real_param(Instance, "l", [0.5e-6, 1e-6][i % 2])?;
+        b.setup(250.15 + 15. * i as f64, &[0, 1, 2, 3], 4)
+    };
+    let sample = |a: &mut OsdiArena, reverse: bool, analysis| -> Result<Vec<u64>> {
+        let bias = if reverse {
+            [-0., 1.1, 0.7, -0.1]
+        } else {
+            [0.8, 1., 0., 0.]
+        };
+        let mut values = Vec::new();
+        if analysis == ANALYSIS_NOISE {
+            let before = a.snapshot();
+            let grid = [1., 1e3, 1e9];
+            let tape = a.noise_tape(&bias, &grid)?;
+            let pair = tape.drain_gate.unwrap();
+            assert_eq!(
+                (pair.drain, pair.source),
+                if reverse { (2, 0) } else { (0, 2) }
+            );
+            values.extend([pair.drain_amplitude, pair.gate_amplitude, pair.tau]);
+            for i in 0..grid.len() {
+                let row = tape.densities(i).unwrap();
+                assert!(row[tape.model_flicker.unwrap()] > 0.);
+                values.extend_from_slice(row);
+            }
+            let after = a.snapshot();
+            assert_eq!(before.epoch(), after.epoch());
+            for (saved, restored) in [
+                (before.prev_solve(), after.prev_solve()),
+                (before.state_values(), after.state_values()),
+            ] {
+                assert!(
+                    saved
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(restored.iter().map(|v| v.to_bits()))
+                );
+            }
+        } else {
+            let time = if analysis == ANALYSIS_TRAN { 1e-9 } else { 0. };
+            let out = a.eval(&bias, time, analysis)?;
+            assert!(!out.limited);
+            for slice in [
+                out.f,
+                out.q,
+                out.jr,
+                out.jq,
+                out.lim_rhs_resist,
+                out.lim_rhs_react,
+            ] {
+                values.extend_from_slice(slice);
+            }
+            for name in ["id", "gm", "cgg", "corl_mode"] {
+                values.push(a.get_opvar(name)?);
+            }
+            values.extend_from_slice(a.snapshot().state_values());
+        }
+        assert!(values.iter().all(|v| v.is_finite()));
+        Ok(values.into_iter().map(f64::to_bits).collect())
+    };
+
+    // Establish each reference with no other device alive on this card.
+    const WORKERS: usize = 8;
+    let sequence: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|reverse| {
+            [ANALYSIS_DC, ANALYSIS_TRAN, ANALYSIS_AC, ANALYSIS_NOISE]
+                .map(|analysis| (reverse, analysis))
+        })
+        .collect();
+    let mut references = Vec::new();
+    for i in 0..WORKERS {
+        let mut trace = Vec::new();
+        for &(reverse, analysis) in &sequence {
+            trace.push(sample(&mut build(i)?, reverse, analysis)?);
+        }
+        references.push(trace);
+    }
+    assert_ne!(references[0], references[1]);
+
+    let anchor = build(0)?;
+    let shared = anchor.configured_model();
+    let start = Barrier::new(WORKERS);
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (i, expected) in references.into_iter().enumerate() {
+            let (start, sequence) = (&start, &sequence);
+            jobs.push(scope.spawn(move || -> Result<()> {
+                start.wait();
+                let mut device = build(i)?;
+                assert!(Arc::ptr_eq(shared, device.configured_model()));
+                for _ in 0..8 {
+                    for (&(reverse, analysis), reference) in sequence.iter().zip(&expected) {
+                        assert_eq!(
+                            &sample(&mut device, reverse, analysis)?,
+                            reference,
+                            "device {i}, reverse {reverse}, analysis {analysis}"
+                        );
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for job in jobs {
+            job.join().unwrap()?;
+        }
+        Ok(())
+    })
+}

@@ -1,14 +1,17 @@
 //! Expand file-relative SPICE includes and selected library sections.
 mod control;
 pub(crate) mod disk;
-use crate::{front::bins, Result};
+use crate::{
+    front::{bins, parameters, psp},
+    Result,
+};
 pub(crate) use control::{ControlBlock, ControlState};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use zams_solve::{SourceLine, SpiceLine};
 
@@ -46,6 +49,7 @@ pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Op
 
 #[derive(Default)]
 pub struct Cards {
+    pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,
     pub cosim_config: Option<crate::front::views::Config>,
@@ -542,10 +546,36 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
     };
     Ok((file, section))
 }
-// Both hierarchy readers expect PARAMS: as a separate field. Only split
-// the first assignment name, leaving pin names and expressions untouched.
-pub(super) fn normalize_params_marker(card: &mut String) -> bool {
+// Normalize after continuations, before either hierarchy reader binds pins.
+pub(super) fn normalize_spice_header(card: &mut String) -> bool {
     let (cmd, args) = split(card);
+    if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L']) && args.contains('(') {
+        // The native reader opens only the first group. Unwrap singleton
+        // pins separately, leaving (p q), bit names and the value untouched.
+        let Ok(fields) = crate::front::comma_fields(args) else {
+            return false;
+        };
+        let &[first, second, ..] = fields.as_slice() else {
+            return false;
+        };
+        let single = |field| {
+            let mut pins = crate::front::terminal_fields(field);
+            let pin = pins.next()?;
+            pins.next().is_none().then_some(pin)
+        };
+        let (Some(p), Some(n)) = (single(first), single(second)) else {
+            return false;
+        };
+        if p == first && n == second {
+            return false;
+        }
+        let start = first.as_ptr() as usize - card.as_ptr() as usize;
+        let end = second.as_ptr() as usize - card.as_ptr() as usize + second.len();
+        card.replace_range(start..end, &format!("{p} {n}"));
+        return true;
+    }
+    // Both hierarchy readers expect PARAMS: as a separate field. Only split
+    // the first assignment name, leaving pin names and expressions untouched.
     if !(cmd.starts_with(['x', 'X']) || cmd.eq_ignore_ascii_case(".subckt")) || !args.contains(':')
     {
         return false;
@@ -691,7 +721,7 @@ impl Cards {
                 )
                 .into());
             }
-            normalize_params_marker(&mut line.text);
+            normalize_spice_header(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
         Ok(cards)
@@ -728,31 +758,17 @@ impl Cards {
             periodic_stb,
             sampled_source,
             false,
+            None,
         )
     }
-    pub(crate) fn load_for_cosim(
-        path: &Path,
-        meter_native_lines: bool,
-        analysis: Option<&str>,
-        periodic_stb: bool,
-        sampled_source: Option<&str>,
-    ) -> Result<Self> {
-        Self::load_with_options(
-            path,
-            meter_native_lines,
-            analysis,
-            periodic_stb,
-            sampled_source,
-            true,
-        )
-    }
-    fn load_with_options(
+    pub(crate) fn load_with_options(
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
         periodic_stb: bool,
         sampled_source: Option<&str>,
         check_ie_invariance: bool,
+        sens_rc: Option<Arc<crate::deck::SensRc>>,
     ) -> Result<Self> {
         let mut cards = Self {
             sampled_source: sampled_source.map(str::to_ascii_lowercase),
@@ -760,6 +776,7 @@ impl Cards {
             periodic_stb,
             meter_native_lines,
             check_ie_invariance,
+            sens_rc,
             ..Self::default()
         };
         let path = path
@@ -770,6 +787,8 @@ impl Cards {
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             cache = CardCache {
                 bins: cache.bins,
+                psp: cache.psp,
+                literals: cache.literals,
                 ..Default::default()
             };
         }
@@ -780,7 +799,7 @@ impl Cards {
             cards.lines.retain(|l| split(&l.text).0 != ".control");
         }
         for line in &mut cards.lines {
-            normalize_params_marker(&mut line.text);
+            normalize_spice_header(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
         if cards.spectre.is_empty() && cards.rows.is_none() {
@@ -899,6 +918,14 @@ impl Cards {
         stack: &mut Vec<IncludeTarget>,
         cache: &mut CardCache,
     ) -> Result<()> {
+        if !parsed.literals.is_empty() {
+            Arc::make_mut(&mut cache.literals)
+                .extend(parsed.literals.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if !parsed.psp.is_empty() {
+            Arc::make_mut(&mut cache.psp)
+                .extend(parsed.psp.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         if !parsed.bins.is_empty() {
             Arc::make_mut(&mut cache.bins)
                 .extend(parsed.bins.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -908,8 +935,8 @@ impl Cards {
             self.lines.extend_from_slice(&parsed.lines[start..*end]);
             start = *end;
             match action {
-                Action::Include(raw, origin) => {
-                    self.read_include(&Include::resolve(raw, origin)?, stack, cache)?;
+                Action::Include(edge) => {
+                    self.read_include(&edge.resolve()?, stack, cache)?;
                 }
                 Action::Deferred(site) => {
                     if let Some(paths) = &mut self.include_paths {
@@ -987,27 +1014,52 @@ impl<'a> Include<'a> {
 pub(crate) struct CardCache {
     disk: disk::Disk,
     pub(crate) bins: Arc<bins::Index>,
+    pub(crate) psp: Arc<psp::Index>,
+    pub(crate) literals: Arc<parameters::Index>,
     sources: BTreeMap<PathBuf, Arc<String>>,
     sections: BTreeMap<IncludeTarget, Arc<ParsedCards>>,
 }
 
 impl CardCache {
+    fn snapshot(
+        path: &Path,
+        ready: impl FnOnce(&Arc<String>),
+    ) -> std::io::Result<(Arc<String>, String)> {
+        // Let the decoder borrow a plain UTF-8 snapshot during the hash.
+        // Hash other encodings before transforming a single byte.
+        let (src, hash) = match String::from_utf8(fs::read(path)?) {
+            Ok(text) if !text.starts_with('\u{feff}') => {
+                let src = Arc::new(text);
+                ready(&src);
+                let hash = crate::compile::digest(src.as_bytes())?;
+                return Ok((src, hash));
+            }
+            Ok(mut text) => {
+                let hash = crate::compile::digest(text.as_bytes())?;
+                text.drain(..3);
+                (text, hash)
+            }
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let hash = crate::compile::digest(&bytes[..])?;
+                let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                (raw.iter().copied().map(char::from).collect(), hash)
+            }
+        };
+        let src = Arc::new(src);
+        ready(&src);
+        Ok((src, hash))
+    }
+
     fn source(&mut self, path: &Path) -> Result<&Arc<String>> {
-        let entry = self.sources.entry(path.to_owned());
-        Ok(match entry {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                // Some foundry libraries use Latin-1 in their comments.
-                let mut bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                self.disk
-                    .hashes
-                    .insert(path.to_owned(), crate::compile::digest(&bytes[..])?);
-                if bytes.starts_with(b"\xef\xbb\xbf") {
-                    bytes.drain(..3);
-                }
-                let src = String::from_utf8(bytes)
-                    .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect());
-                entry.insert(Arc::new(src))
+        use std::collections::btree_map::Entry;
+        Ok(match self.sources.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let (src, hash) =
+                    Self::snapshot(path, |_| {}).map_err(|e| format!("{}: {e}", path.display()))?;
+                self.disk.hashes.insert(path.to_owned(), hash);
+                entry.insert(src)
             }
         })
     }
@@ -1017,12 +1069,37 @@ impl CardCache {
 struct ParsedCards {
     first_section: Option<String>,
     bins: bins::Index,
+    psp: psp::Index,
+    literals: parameters::Index,
     lines: Vec<SpiceLine>,
     actions: Vec<(usize, Action)>,
 }
 
+// Resolve once per source snapshot. Publication and replay must use the
+// same target that was read or validated, even if a symlink changes later.
+struct EagerInclude {
+    raw: String,
+    origin: SourceLine,
+    target: OnceLock<IncludeTarget>,
+}
+
+impl EagerInclude {
+    fn resolve(&self) -> Result<Include<'_>> {
+        if let Some(target) = self.target.get() {
+            return Ok(Include {
+                target: target.clone(),
+                section: target.1.as_deref(),
+                origin: &self.origin,
+            });
+        }
+        let include = Include::resolve(&self.raw, &self.origin)?;
+        let _ = self.target.set(include.target.clone());
+        Ok(include)
+    }
+}
+
 enum Action {
-    Include(String, SourceLine),
+    Include(EagerInclude),
     Deferred(IncludeSite),
     Control(ControlBlock, bool),
 }
@@ -1204,7 +1281,7 @@ impl ParsedCards {
                     }
                     let (line, indexed) = bins::Card::index(src, start..end, source());
                     if let Some(entry) = indexed {
-                        self.bins.insert((file.clone(), i + 1), entry);
+                        self.bins.insert((i + 1, file.clone()), entry);
                     }
                     self.lines.push(line);
                 }
@@ -1226,7 +1303,11 @@ impl ParsedCards {
                             }));
                         continue;
                     }
-                    self.record(Action::Include(raw.into(), source()));
+                    self.record(Action::Include(EagerInclude {
+                        raw: raw.into(),
+                        origin: source(),
+                        target: OnceLock::new(),
+                    }));
                 }
                 _ => {
                     previous = Some(self.lines.len());

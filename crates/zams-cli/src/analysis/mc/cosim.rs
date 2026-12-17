@@ -156,6 +156,8 @@ impl Batch<'_> {
                             Some([r.trajectory_hash, r.event_hash]),
                         )
                     }
+                    #[cfg(unix)]
+                    Err(e) if e.is::<boundary::PeerStartError>() => return Err(e.to_string()),
                     Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
                     Err(e) => (Err(e), None),
                 };

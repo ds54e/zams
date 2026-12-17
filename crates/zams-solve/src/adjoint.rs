@@ -11,6 +11,7 @@ use crate::{error, Circuit, Method, Node, Result, Simulator, GAMMA};
 pub use crate::{
     DcMismatchParameter as TransientParameter, DcMismatchProjection as TransientMismatch,
 };
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 pub use zams_osdi::ParamScope;
@@ -391,12 +392,56 @@ impl From<&ParamSpec> for ScopedParam {
 struct InitialDc {
     x: Arc<[f64]>,
     lu: GpLu,
-    projected: bool,
+    // dQ/dx at 0- for a tape beginning after a startup projection.
+    pre_charge: Option<Matrix>,
 }
 
-struct StartupFlux {
-    slopes: Vec<f64>,
+struct StartupAdjoint {
+    pre_weights: Vec<(f64, f64)>,
+    flux: Option<StartupSample>,
+    slope: Option<StartupSample>,
+}
+
+pub(crate) enum StartupPartial {
+    Constant,
+    Linear,
+    Nonlinear(Vec<(usize, f64)>),
+}
+
+#[derive(Clone)]
+struct StartupSample {
+    x: Vec<f64>,
     weights: Vec<(f64, f64)>,
+}
+
+impl StartupSample {
+    // Differentiate the parameter stamp along the outgoing state velocity.
+    // Only nonlinear stamps need a pair of probes at the projected bias.
+    fn probes(&self, partial: StartupPartial, bias: &[f64]) -> Cow<'_, [Self]> {
+        let direction = match partial {
+            StartupPartial::Constant => return Cow::Borrowed(&[]),
+            StartupPartial::Linear => return Cow::Borrowed(std::slice::from_ref(self)),
+            StartupPartial::Nonlinear(direction) => direction,
+        };
+        let norm = direction.iter().fold(0_f64, |m, (_, v)| m.max(v.abs()));
+        if norm == 0. {
+            return Cow::Borrowed(&[]);
+        }
+        let step = f64::EPSILON.cbrt() / norm;
+        let probe = |h: f64| {
+            let mut x = bias.to_vec();
+            for &(i, v) in &direction {
+                x[i] = bias[i] + h * v;
+            }
+            let weights = self
+                .weights
+                .iter()
+                .map(|&(f, q)| (f / (2. * h), q / (2. * h)))
+                .collect();
+            Self { x, weights }
+        };
+        Cow::Owned(vec![probe(step), probe(-step)])
+    }
 }
 
 /// Reusable factors for linear stage and terminal objectives on the recorded interval.
@@ -450,16 +495,19 @@ impl AdjointTape {
         // The DC initialization is another implicit equation on the tape. An
         // explicit IC replaces its KCL row with a parameter-independent clamp.
         let mut pool = LuTemplatePool::new();
-        let initial_dc = sim
-            .adjoint_dc_bias()
-            .map(|x| -> Result<_> {
-                Ok(InitialDc {
-                    x: x.clone(),
-                    projected: !sim.at_initial_dc(),
-                    lu: pool.initial_dc(&sim.circuit, start.t, x)?,
-                })
+        let initial_dc = if let Some(x) = sim.adjoint_dc_bias() {
+            let projected = !sim.at_initial_dc();
+            // Keep the accepted startup bias, including the selected DC branch.
+            let x = x.clone();
+            let (f, q) = sim.circuit.jacobians(start.t, &x)?;
+            Some(InitialDc {
+                x,
+                lu: pool.linearize(&f, &q, 0., sim.circuit.dc_clamps())?,
+                pre_charge: projected.then_some(q),
             })
-            .transpose()?;
+        } else {
+            None
+        };
         let mut tape = Self {
             initial_dc,
             circuit: sim.circuit.clone(),
@@ -566,9 +614,10 @@ impl AdjointTape {
 
     /// Derivatives of a linear terminal objective on the accepted mesh, in
     /// parameter order. A tape starting at its original DC operating point
-    /// includes the DC sensitivity. An inductive startup projection retains
-    /// this sensitivity and includes the explicit flux derivative at the
-    /// outgoing current slope.
+    /// includes the DC sensitivity. After an inductive startup jump, stored
+    /// charge carries the DC sensitivity through the projection. Algebraic
+    /// partials use the projected state. Differentiated constraints and
+    /// flux partials also use the outgoing state slopes.
     /// Other initial states are held fixed.
     /// One reverse sweep is shared by all parameters. Each worker contracts
     /// local residual differences in chronological order using no new factors.
@@ -647,70 +696,128 @@ impl AdjointTape {
     // The projected KVL rows satisfy Vp - Vn + Q_L i' = 0. Recover
     // the outgoing slopes together so mutual fluxes are included too.
     // Contract dQ_L/dp with i' using the ordinary primitive charge stamps.
-    fn startup_flux(&self, initial: &[f64]) -> Result<StartupFlux> {
-        let n = initial.len();
+    fn startup_flux(&self, rate: &[f64]) -> Result<StartupSample> {
+        let n = rate.len();
         let first = &self.biases[0];
         let branches: Vec<_> = self.circuit.inductor_branches().map(|b| b.0).collect();
         let mut local = vec![usize::MAX; n];
         for (k, &i) in branches.iter().enumerate() {
             local[i] = k;
         }
-        let mut inductance = Matrix::new(branches.len());
-        let mut voltage = Vec::with_capacity(branches.len());
-        for (k, &i) in branches.iter().enumerate() {
-            for &(j, q) in first.q.row(i) {
-                if local[j] != usize::MAX {
-                    inductance.add(k, local[j], -q);
-                }
-            }
-            voltage.push(first.f.row(i).iter().map(|&(j, g)| g * first.x[j]).sum());
+        let count = branches.len();
+        let mut equations = Vec::with_capacity(count);
+        for &i in &branches {
+            let inductance = first
+                .q
+                .row(i)
+                .iter()
+                .filter(|&&(j, _)| local[j] != usize::MAX)
+                .map(|&(j, q)| (local[j], -q))
+                .collect();
+            let voltage = first.f.row(i).iter().map(|&(j, g)| g * first.x[j]).sum();
+            equations.push((inductance, voltage, 0.));
         }
-        let (rates, _) =
-            crate::linear::solve(&inductance, &voltage, &crate::linear::Backend::Auto)?;
-        // A flux perturbation drives the outgoing DAE, with currents
-        // fixed by charge continuity and their slopes by differentiated
-        // KCL. Transpose the coupled equations for state and slope:
-        //   F dx + Q dx' = -dQ i',   Q_d dx = 0,   F_a dx' = 0.
-        // The DC transpose alone would split the weights according to
-        // resistance even when the slope split is purely inductive.
-        let (projection, differential) = self.circuit.jump_linearization(first.t, &first.x)?;
-        let mut equations = vec![(std::collections::BTreeMap::new(), 0., 0.); 2 * n];
-        let mut next = n;
-        let start = 2 * n - branches.len();
-        for i in 0..n {
-            equations[i].1 = initial[i];
-            // Eliminate redundant KCL and projection multipliers first
-            // so free gauges cannot obscure the unique KVL weights.
-            let column = if local[i] == usize::MAX {
-                next += 1;
-                next - 1
-            } else {
-                start + local[i]
-            };
-            for &(j, g) in first.f.row(i) {
-                equations[j].0.insert(column, g);
-            }
-            for &(j, q) in first.q.row(i) {
-                equations[n + j].0.insert(column, q);
-            }
-            let offset = if differential.binary_search(&i).is_ok() {
-                0
-            } else {
-                n
-            };
-            for &(j, v) in projection.row(i) {
-                equations[offset + j].0.insert(i, v);
-            }
-        }
-        let lambda = crate::linear::constrained_solution(equations, 2 * n, start..2 * n, true)
-            .map_err(|e| error(format!("inductive startup adjoint: {e}")))?;
+        let rates = crate::linear::constrained_solution(equations, count, 0..count, true)?;
         let mut slopes = vec![0.; n];
         let mut weights = vec![(0., 0.); n];
-        for ((i, rate), l) in branches.into_iter().zip(rates).zip(lambda) {
-            slopes[i] = rate;
-            weights[i].1 = -l;
+        for (i, slope) in branches.into_iter().zip(rates) {
+            slopes[i] = slope;
+            weights[i].1 = -rate[i];
         }
-        Ok(StartupFlux { slopes, weights })
+        Ok(StartupSample { x: slopes, weights })
+    }
+
+    // Solve for x and x' together as in the forward jump. The projection
+    // alone can be singular, with free rates even when x is unique.
+    fn startup_slope(&self, differential: &[usize], rate: &[f64]) -> Result<Option<StartupSample>> {
+        let first = &self.biases[0];
+        let mut weights: Vec<_> = rate.iter().map(|&r| (-r, 0.)).collect();
+        for &i in differential {
+            weights[i] = (0., -rate[i]);
+        }
+        // Winding fluxes use the direct KVL solve above.
+        for branch in self.circuit.inductor_branches() {
+            weights[branch.0].1 = 0.;
+        }
+        for group in self.circuit.floating_charge_groups() {
+            for &i in &group[1..] {
+                weights[i].0 -= rate[group[0]];
+            }
+        }
+        if weights.iter().all(|&w| w == (0., 0.)) {
+            return Ok(None);
+        }
+
+        let x = self.circuit.startup_rates(first.t, &first.x)?;
+        Ok(Some(StartupSample { x, weights }))
+    }
+
+    // Transpose the outgoing DAE and its consistency constraints at 0+:
+    //   F_d dx + Q_d dx' = -df_d - dQ_d x',    F_a dx' = -dF_a x',
+    //   Q_d dx = dq_minus - dq_plus,            F_a dx = -df_a.
+    // The first block of multipliers fixes the rate response. The second
+    // can have free gauges (e.g. forced current and flux continuity impose
+    // the same current). Keep a consistent solution for both blocks.
+    fn reverse_startup(
+        &self,
+        initial: &mut [f64],
+        pre_charge: &Matrix,
+        post_weights: &mut [(f64, f64)],
+        need_flux: bool,
+        need_slope: bool,
+    ) -> Result<StartupAdjoint> {
+        let first = &self.biases[0];
+        let n = initial.len();
+        let (p, differential) = self.circuit.jump_linearization(first.t, &first.x)?;
+        let mut equations = vec![(std::collections::BTreeMap::new(), 0., 0.); 2 * n];
+        for i in 0..n {
+            equations[i].1 = initial[i];
+            // P contains charge rows and independent algebraic rows,
+            // including summed KCL for floating capacitor groups.
+            for &(j, v) in p.row(i) {
+                equations[j].0.insert(n + i, v);
+                equations[n + j].0.insert(i, v);
+            }
+        }
+        for &i in &differential {
+            for &(j, g) in first.f.row(i) {
+                equations[j].0.insert(i, g);
+            }
+        }
+        let lambda = crate::linear::constrained_state_and_rates(equations, n, true)
+            .map_err(|e| error(format!("inductive startup adjoint: {e}")))?;
+        let (rate, projection) = lambda.split_at(n);
+        let mut flow = projection.to_vec();
+        let mut pre_weights = vec![(0., 0.); n];
+        initial.fill(0.);
+        for &i in &differential {
+            flow[i] = rate[i];
+            // Q(0+) - Q(0-) = 0. Only the 0- side depends on the DC
+            // solution, through Q_x(0-)^T times the continuity multiplier.
+            let mu = projection[i];
+            post_weights[i].1 -= mu;
+            pre_weights[i].1 = mu;
+            for &(j, q) in pre_charge.row(i) {
+                initial[j] += q * mu;
+            }
+        }
+        for group in self.circuit.floating_charge_groups() {
+            for &i in &group[1..] {
+                flow[i] += projection[group[0]];
+            }
+        }
+        for (w, l) in post_weights.iter_mut().zip(flow) {
+            w.0 -= l;
+        }
+        Ok(StartupAdjoint {
+            pre_weights,
+            flux: need_flux.then(|| self.startup_flux(rate)).transpose()?,
+            slope: if need_slope {
+                self.startup_slope(&differential, rate)?
+            } else {
+                None
+            },
+        })
     }
 
     fn derivatives(
@@ -739,14 +846,18 @@ impl AdjointTape {
         let startup = self
             .initial_dc
             .as_ref()
-            .filter(|dc| dc.projected)
-            .filter(|_| params.iter().any(inductive))
-            .map(|_| self.startup_flux(&initial))
+            .and_then(|dc| dc.pre_charge.as_ref())
+            .map(|q| {
+                self.reverse_startup(
+                    &mut initial,
+                    q,
+                    &mut weights[0],
+                    params.iter().any(inductive),
+                    params.iter().any(|p| !inductive(p)),
+                )
+            })
             .transpose()?;
         let dc_weights = self.initial_dc.as_ref().map(|dc| {
-            // A forced inductor current adds L di/dt to the feed voltage.
-            // The offset can be nonzero even when the feed still tracks its
-            // DC bias one-for-one. Pass the full initial adjoint through DC.
             dc.lu.solve_transpose(&mut initial, &mut vec![0.; n]);
             for node in self.circuit.dc_clamps() {
                 initial[node.0] = 0.;
@@ -756,30 +867,36 @@ impl AdjointTape {
                 initial.into_iter().map(|l| (-l, 0.)).collect::<Vec<_>>(),
             )
         });
+        let t = self.biases[0].t;
+        let dc = dc_weights
+            .as_ref()
+            .map(|&(x, ref w)| (t, x, ANALYSIS_DC | ANALYSIS_STATIC, w.as_slice()));
+        let pre = dc
+            .zip(startup.as_ref())
+            .map(|((_, x, ..), s)| (t, x, ANALYSIS_TRAN, s.pre_weights.as_slice()));
         let mut result = vec![DcMismatchDerivative::default(); params.len()];
         crate::linear::parallel(&mut result, workers, 1, |index, value| {
-            let first = &self.biases[0];
-            let dc = dc_weights
-                .as_ref()
-                .map(|&(x, ref w)| (first.t, x, ANALYSIS_DC | ANALYSIS_STATIC, w.as_slice()));
-            let flux = startup
-                .as_ref()
-                .filter(|_| inductive(&params[index]))
-                .map(|s| {
-                    (
-                        first.t,
-                        s.slopes.as_slice(),
-                        ANALYSIS_TRAN,
-                        s.weights.as_slice(),
-                    )
-                });
+            let param = &params[index];
+            let probes = match &startup {
+                Some(s) if inductive(param) => Cow::Borrowed(s.flux.as_slice()),
+                Some(StartupAdjoint {
+                    slope: Some(slope), ..
+                }) => {
+                    let partial = self.circuit.startup_partial(param, &slope.x);
+                    slope.probes(partial, &self.biases[0].x)
+                }
+                _ => Cow::Borrowed(&[][..]),
+            };
+            let slopes = probes
+                .iter()
+                .map(|s| (t, s.x.as_slice(), ANALYSIS_TRAN, s.weights.as_slice()));
             let tran = self
                 .samples()
                 .zip(&weights)
                 .map(|((t, x), w)| (t, x, ANALYSIS_TRAN, w.as_slice()));
             *value = self
                 .circuit
-                .transient_derivative(&params[index], dc.into_iter().chain(flux).chain(tran))?;
+                .transient_derivative(param, slopes.chain(dc).chain(pre).chain(tran))?;
             Ok(())
         })?;
         Ok(result)
@@ -1343,6 +1460,83 @@ R1 out 0 19",
     }
 
     #[test]
+    fn ramp_controlled_vccs_includes_startup_gain_slope() -> Result<()> {
+        let c = parse_netlist(
+            "* Vfeed(0+) = L g Vctrl'(0+)
+Vctrl ctrl 0 PWL(0 0 1u 2)
+G1 0 feed ctrl 0 3m
+L1 feed 0 4u",
+        )?;
+        let feed = c.node("feed").unwrap();
+        let mut sim = startup_simulator(c, 1e-8)?;
+        sim.jump()?;
+        relative(sim.voltage(feed), 4e-6 * 3e-3 * 2e6, 1e-12);
+        let saved = sim.adjoint_dc_bias().unwrap().clone();
+        let tape = AdjointTape::record(&mut sim, 1e-8)?;
+        assert!(Arc::ptr_eq(&tape.initial_dc.as_ref().unwrap().x, &saved));
+        let mut weights = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        weights[0][feed.0] = 1.;
+        let params = ["g1", "l1"].map(|name| TransientParameter::Primitive(name.into()));
+        let gradient = tape.stage_gradient(&weights, &params, 1)?;
+        relative(gradient[0].derivative, 4e-6 * 2e6, 1e-12);
+        relative(gradient[1].derivative, 3e-3 * 2e6, 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_gain_slope_survives_dc_offset_on_picosecond_step() -> Result<()> {
+        let c = parse_netlist(
+            "* Vfeed(0+) = L g Vctrl'(0+)
+Vctrl ctrl 0 PWL(0 1 1 2)
+G1 0 feed ctrl 0 3m
+L1 feed 0 4u",
+        )?;
+        let feed = c.node("feed").unwrap();
+        let mut sim = startup_simulator(c, 1e-12)?;
+        sim.jump()?;
+        relative(sim.voltage(feed), 4e-6 * 3e-3, 1e-12);
+        let tape = AdjointTape::record(&mut sim, 1e-12)?;
+        let mut weights = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        weights[0][feed.0] = 1.;
+        let gain = TransientParameter::Primitive("g1".into());
+        let gradient = tape.stage_gradient(&weights, &[gain], 1)?;
+        relative(gradient[0].derivative, 4e-6, 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_ramp_derivatives_ignore_unrelated_fast_rates() -> Result<()> {
+        let c = parse_netlist(
+            "* A global directional step would round the 1 V/s ramp away
+Vctrl ctrl 0 PWL(0 1 1 2)
+G1 0 feed ctrl 0 3m
+L1 feed 0 4u
+D1 0 ctrl dm
+.model dm D(IS=1e-14 CJO=1p VJ=1 M=0.5)
+Vfast fast 0 PWL(0 0 1p 1)",
+        )?;
+        let feed = c.node("feed").unwrap();
+        let branch = c.branch("vctrl").unwrap();
+        let mut sim = startup_simulator(c, 1e-12)?;
+        sim.jump()?;
+        relative(sim.voltage(feed), 4e-6 * 3e-3, 1e-12);
+        let tape = AdjointTape::record(&mut sim, 1e-12)?;
+        let mut weights = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        weights[0][feed.0] = 1.;
+        weights[0][branch.0] = 1.;
+        // Vfeed = L g Vctrl', Ictrl includes -Cjo Vctrl' / sqrt(1 + Vctrl/Vj).
+        let params = ["g1", "d1.cjo"].map(|name| TransientParameter::Primitive(name.into()));
+        let gradient = tape.stage_gradient(&weights, &params, 2)?;
+        relative(gradient[0].derivative, 4e-6, 1e-12);
+        relative(
+            gradient[1].derivative,
+            -std::f64::consts::FRAC_1_SQRT_2,
+            1e-8,
+        );
+        Ok(())
+    }
+
+    #[test]
     fn inductive_trigger_keeps_the_reference_dc_sensitivity() -> Result<()> {
         let c = parse_netlist(
             "* forced inductor current and independently biased reference
@@ -1386,6 +1580,116 @@ Vramp ramp 0 PWL(0 0 10u 1)",
             Ok([delay.time, bias, trigger_sensitivity].map(f64::to_bits))
         };
         assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    fn startup_simulator(c: Circuit, step: f64) -> Result<Simulator> {
+        Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: step,
+                max_step: step,
+                atol: 1e-12,
+                rtol: 1e-9,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    }
+
+    fn relative(actual: f64, expected: f64, tol: f64) {
+        let err = ((actual - expected) / expected).abs();
+        assert!(
+            err < tol,
+            "got {actual:e}, expected {expected:e}, relative error {err:e}"
+        );
+    }
+
+    #[test]
+    fn tranmatch_inductive_jump_with_charging_capacitor_matches_finite_differences() -> Result<()> {
+        for load in [
+            "R2 out held 1MEG\nC2 held 0 1f",
+            // The isolated G2/C2 node has no DC path. Initialize its
+            // charge explicitly and let it charge freely after the jump.
+            "G2 0 held a 0 1m\nC2 held 0 1p\n.ic v(held)=0",
+            "G2 0 held a 0 1m\nR2 held 0 1k\nC2 held 0 1p",
+        ] {
+            let measure = |[r, g, l]: [f64; 3], params: &[TransientParameter]| -> Result<_> {
+                let c = parse_netlist(&format!(
+                    "* inductive drive with a charging load in the same component
+Iin 0 a SIN(0 1m 25MEG)
+L1 a 0 {l}
+G1 0 out a 0 {g}
+R1 out 0 {r}
+{load}"
+                ))?;
+                let out = c.node("out").unwrap();
+                let held = c.node("held").unwrap();
+                let mut sim = startup_simulator(c, 5e-10)?;
+                sim.jump()?;
+                assert!(sim.voltage(out) > 0.1569);
+                assert_eq!(sim.voltage(held), 0.);
+                let tape = AdjointTape::record(&mut sim, 5e-10)?;
+                assert!(sim.voltage(held) > 0.);
+                let grid: Vec<_> = tape.samples().map(|(t, _)| t.to_bits()).collect();
+                let target = CrossingSpec::new(out, 0.1569, CrossingDirection::Falling);
+                Ok((grid, tape.crossing_gradient(&target, params, 1)?))
+            };
+            let nominal = [1e3, 1e-3, 1e-6];
+            let params = ["r1", "g1", "l1"].map(|name| TransientParameter::Primitive(name.into()));
+            let (grid, center) = measure(nominal, &params)?;
+            for (i, axis) in center.parameters.iter().enumerate() {
+                let mut lo = nominal;
+                let mut hi = nominal;
+                lo[i] *= 1. - 1e-7;
+                hi[i] *= 1. + 1e-7;
+                let (lo_grid, left) = measure(lo, &[])?;
+                let (hi_grid, right) = measure(hi, &[])?;
+                assert_eq!(grid, lo_grid);
+                assert_eq!(grid, hi_grid);
+                relative(
+                    axis.derivative,
+                    (right.time - left.time) / (hi[i] - lo[i]),
+                    1e-6,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tranmatch_startup_separates_load_jump_from_stored_dc_bias() -> Result<()> {
+        let c = parse_netlist(
+            "* DC bias charges C2 through R2 before the inductive jump
+Iin 0 a PWL(0 0 10n 1m)
+L1 a 0 1u
+G1 0 out a 0 1m
+Ibias 0 out 50u
+R1 out 0 1k
+R2 out held 1k
+C2 held 0 1p",
+        )?;
+        let out = c.node("out").unwrap();
+        let held = c.node("held").unwrap();
+        let mut sim = startup_simulator(c, 1e-10)?;
+        sim.jump()?;
+        relative(sim.voltage(held), 0.05, 1e-12);
+        relative(sim.voltage(out), 0.1, 1e-12);
+        let tape = AdjointTape::record(&mut sim, 1e-10)?;
+        let mut weights = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        weights[0][out.0] = 1.;
+        // Vout(0+) = Ibias R1 + G1 Va (R1 || R2). The initial C2
+        // voltage tracks Ibias R1 independently of its capacitance.
+        let params = ["ibias", "r1", "r2", "g1", "c2"]
+            .map(|name| TransientParameter::Primitive(name.into()));
+        let gradient = tape.stage_gradient(&weights, &params, 1)?;
+        for (axis, expected) in gradient.iter().zip([1e3, 75e-6, 25e-6, 50.]) {
+            relative(axis.derivative, expected, 1e-12);
+        }
+        assert_eq!(gradient[4].derivative, 0.);
         Ok(())
     }
 }

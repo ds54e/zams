@@ -25,6 +25,8 @@ type Domains = BTreeMap<String, [String; 2]>;
 #[derive(Clone)]
 pub(super) struct Electrical {
     pub rails: [String; 2],
+    // A packed bus shares IE parameters but its bits can use distinct live rails.
+    bit_rails: Vec<[String; 2]>,
     // An explicit "vdd" or "0" must survive auto inference just like any other name.
     mapped: [bool; 2],
     pub ie: IeParams,
@@ -36,6 +38,7 @@ impl Default for Electrical {
     fn default() -> Self {
         Self {
             rails: ["vdd".into(), "0".into()],
+            bit_rails: Vec::new(),
             mapped: [false; 2],
             ie: IeParams::default(),
             supply: None,
@@ -45,6 +48,10 @@ impl Default for Electrical {
 }
 
 impl Electrical {
+    pub fn rails_for(&self, bit: usize) -> &[String; 2] {
+        self.bit_rails.get(bit).unwrap_or(&self.rails)
+    }
+
     fn declared_rails(&self) -> [Option<String>; 2] {
         std::array::from_fn(|i| self.mapped[i].then(|| self.rails[i].clone()))
     }
@@ -124,9 +131,13 @@ struct Binding {
 
 impl Binding {
     fn scope_pin(&mut self, scope: &str, name: &str) {
-        if let Some((parent, _)) = name.rsplit_once('.') {
-            self.instance
-                .get_or_insert_with(|| format!("{scope}.{parent}"));
+        if self.instance.is_none() {
+            let parent = name.rsplit_once('.').map(|(parent, _)| parent);
+            self.instance = match (scope, parent) {
+                ("*", parent) => parent.map(str::to_owned),
+                (_, Some(parent)) => Some(format!("{scope}.{parent}")),
+                (_, None) => Some(scope.to_owned()),
+            };
         }
     }
 
@@ -163,6 +174,10 @@ impl Port {
         self.binding.island.as_deref()
     }
 
+    pub fn instance(&self) -> Option<&str> {
+        self.binding.instance.as_deref()
+    }
+
     pub fn load(&self) -> Load {
         self.binding.load
     }
@@ -195,6 +210,7 @@ pub(super) struct RealDrive {
     pub dc: Option<(f64, f64)>,
     pub transition: f64,
     pub ie_owner: Option<String>,
+    pub instance: Option<String>,
 }
 
 fn check_island(islands: &BTreeMap<String, String>, island: Option<&str>) -> Result<()> {
@@ -290,11 +306,13 @@ impl RealDrive {
             dc,
             transition,
             ie_owner: None,
+            instance: None,
         })
     }
 }
 
 pub(super) struct RealSense {
+    pub instance: Option<String>,
     pub island: Option<String>,
     pub port: String,
     pub node: String,
@@ -308,6 +326,7 @@ pub(super) struct RealSense {
 
 #[derive(Default, Clone)]
 struct SenseFields {
+    instance: Option<String>,
     nodes: Option<Vec<String>>,
     port: Option<String>,
     delta_abs: Option<f64>,
@@ -352,6 +371,7 @@ impl SenseFields {
             1e-3
         };
         Ok(RealSense {
+            instance: self.instance,
             port: self.port.ok_or("missing real receiver port")?,
             node,
             island,
@@ -610,6 +630,7 @@ impl Map {
         let mut domains = Domains::new();
         let mut rules = BTreeMap::new();
         let mut split = Vec::new();
+        let mut wires = Vec::new();
         let mut real_pairs = Vec::new();
         let mut udn_pairs = Vec::new();
         let mut json = Json::new(src, "connect map");
@@ -678,7 +699,8 @@ impl Map {
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
                 "io_real" => real_pairs = parse_pairs(j, false)?,
                 "io_udn" => udn_pairs = parse_pairs(j, true)?,
-                "io" | "inout" => split.extend(j.array(|j| Split::parse(j, key == "inout"))?),
+                "io" => split = j.array(|j| Split::parse(j, false))?,
+                "inout" => wires = j.array(|j| Split::parse(j, true))?,
                 "a2d" => map.a2d = j.array(Port::parse)?,
                 _ => defaults.field(key, j)?,
             }
@@ -687,6 +709,9 @@ impl Map {
         if !json.rest().is_empty() {
             return Err("trailing data after connect map".into());
         }
+        // JSON object key order must not change the split slots or the report.
+        // Preserve array order within io, then inout, then inferred pads.
+        split.extend(wires);
         map.vams = declarations
             .into_iter()
             .map(|d| d.load(&map, dir))
@@ -697,11 +722,13 @@ impl Map {
             || !split.is_empty()
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
-        let mut decks = load(&map, needs_ie)?;
+        let decks = load(&map, needs_ie)?;
+        let external;
         let config = if decks.len() == 1 && needs_ie {
-            decks.pop_first().unwrap().1.config
+            decks.first_key_value().unwrap().1.config.as_ref()
         } else {
-            config_src.map(views::parse).transpose()?
+            external = config_src.map(views::parse).transpose()?;
+            external.as_ref()
         };
         if let Some(source) = config_src {
             map.source.push('\0');
@@ -717,7 +744,7 @@ impl Map {
             map.source.push_str(scope);
         }
         let cards = acmi::Cards {
-            config: config.as_ref(),
+            config,
             decks: &decks,
             scope,
             defaults: &defaults,
@@ -1018,7 +1045,7 @@ impl Port {
         let name = name.ok_or("missing port")?;
         port_path(&name)?;
         let nodes = nodes
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty() && v.iter().all(|s| !s.trim().is_empty()))
             .ok_or("port requires node or nonempty nodes")?;
         Ok(Self {
             name,
@@ -1033,6 +1060,50 @@ impl Port {
 
 pub(super) const INOUT: &str =
     "COSIM-INOUT: use a scalar inout wire with port and node or separate out, oe and in ports in io";
+
+#[derive(Default)]
+struct PadOptions {
+    model: IoModel,
+    enable_policy: bool,
+    specified: bool,
+}
+
+impl PadOptions {
+    fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<bool> {
+        match key {
+            "drive" => {
+                self.model.mode = match j.string()?.as_str() {
+                    "push_pull" => DriveMode::PushPull,
+                    "open_drain" => DriveMode::OpenDrain,
+                    _ => return Err("io drive requires push_pull or open_drain".into()),
+                }
+            }
+            "oe_polarity" => {
+                self.enable_policy = true;
+                self.model.active_low = match j.string()?.as_str() {
+                    "high" => false,
+                    "low" => true,
+                    _ => return Err("io oe_polarity requires high or low".into()),
+                }
+            }
+            "x_enable" => {
+                self.enable_policy = true;
+                self.model.x_enable = match j.string()?.as_str() {
+                    "uncertain" => XEnable::Uncertain,
+                    "drive" => XEnable::Drive,
+                    "release" => XEnable::Release,
+                    "fatal" => XEnable::Fatal,
+                    _ => {
+                        return Err("io x_enable requires uncertain, drive, release or fatal".into())
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        self.specified = true;
+        Ok(true)
+    }
+}
 
 struct Split {
     out: String,
@@ -1059,9 +1130,8 @@ impl Split {
 
     fn parse(j: &mut Json<'_>, raw_only: bool) -> Result<Self> {
         let mut port = None;
-        let mut enable_policy = false;
+        let mut options = PadOptions::default();
         let (mut out, mut oe, mut input, mut node) = (None, None, None, None);
-        let mut model = IoModel::default();
         let mut binding = Binding::default();
         j.object(|key, j| {
             match key {
@@ -1070,35 +1140,7 @@ impl Split {
                 "oe" => oe = Some(j.string()?),
                 "in" => input = Some(j.string()?),
                 "node" => node = Some(j.string()?),
-                "drive" => {
-                    model.mode = match j.string()?.as_str() {
-                        "push_pull" => DriveMode::PushPull,
-                        "open_drain" => DriveMode::OpenDrain,
-                        _ => return Err("io drive requires push_pull or open_drain".into()),
-                    }
-                }
-                "oe_polarity" => {
-                    enable_policy = true;
-                    model.active_low = match j.string()?.as_str() {
-                        "high" => false,
-                        "low" => true,
-                        _ => return Err("io oe_polarity requires high or low".into()),
-                    }
-                }
-                "x_enable" => {
-                    enable_policy = true;
-                    model.x_enable = match j.string()?.as_str() {
-                        "uncertain" => XEnable::Uncertain,
-                        "drive" => XEnable::Drive,
-                        "release" => XEnable::Release,
-                        "fatal" => XEnable::Fatal,
-                        _ => {
-                            return Err(
-                                "io x_enable requires uncertain, drive, release or fatal".into()
-                            )
-                        }
-                    }
-                }
+                _ if options.field(key, j)? => (),
                 _ => binding.field(key, j)?,
             }
             Ok(())
@@ -1106,6 +1148,11 @@ impl Split {
         let node = node
             .filter(|s| !s.trim().is_empty())
             .ok_or("io requires node")?;
+        let PadOptions {
+            model,
+            enable_policy,
+            ..
+        } = options;
         if let Some(name) = port {
             if out.is_some() || oe.is_some() || input.is_some() || enable_policy {
                 return Err(INOUT.into());

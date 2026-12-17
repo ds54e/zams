@@ -1,5 +1,5 @@
 mod sha256;
-use crate::{env_compat, osdi_dir, Result, Scratch};
+use crate::{deck::LibraryRequest, env_compat, osdi_dir, Result, Scratch};
 pub(crate) use sha256::digest;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -203,21 +203,51 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     Ok(artifact)
 }
 
-// A compile-cache hit always needs its sidecar. Standalone deck libraries
-// can also carry a digest when supplied directly to the simulator.
+// The synchronous op inspector passes only paths between preflight and
+// loading. Keep the verified requests (including absent sidecars) together
+// for that invocation, and discard them even if preflight exits early.
+thread_local! {
+    static INSPECTION: std::cell::RefCell<Option<Vec<LibraryRequest>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_inspection_receipts(inspect: impl FnOnce() -> Result<()>) -> Result<()> {
+    struct Restore(Option<Vec<LibraryRequest>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INSPECTION.set(self.0.take());
+        }
+    }
+    let _restore = Restore(INSPECTION.replace(Some(Vec::new())));
+    inspect()
+}
+
+pub(super) fn take_inspection_requests(paths: &[PathBuf]) -> Result<Vec<LibraryRequest>> {
+    let requests = INSPECTION
+        .take()
+        .ok_or("missing OSDI inspection receipts")?;
+    if !requests.iter().map(|r| &r.path).eq(paths) {
+        return Err("OSDI inspection paths changed after verification".into());
+    }
+    Ok(requests)
+}
+
 pub(super) fn verify_osdi_digest(path: &Path, required: bool) -> Result<()> {
-    let sidecar = path.with_added_extension("sha256");
-    let recorded = match fs::read_to_string(&sidecar) {
-        Ok(text) => text,
-        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into()),
-    };
-    if osdi_sha256(path)? != recorded.trim_end() {
-        return Err(format!(
-            "OSDI SHA-256 mismatch for {}; rebuild the artifact",
-            path.display()
-        )
-        .into());
+    let request = LibraryRequest::from_sidecar(path, required)?;
+    if let Some(expected) = &request.expected {
+        if osdi_sha256(path)? != *expected {
+            return Err(format!(
+                "OSDI SHA-256 mismatch for {}; rebuild the artifact",
+                path.display()
+            )
+            .into());
+        }
+    }
+    if !required {
+        INSPECTION.with_borrow_mut(|requests| {
+            if let Some(requests) = requests {
+                requests.push(request);
+            }
+        });
     }
     Ok(())
 }
@@ -264,6 +294,29 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_keeps_verified_digest_when_sidecar_disappears() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("model.osdi");
+        let sidecar = path.with_added_extension("sha256");
+        fs::write(&path, b"original")?;
+        fs::write(&sidecar, osdi_sha256(&path)?)?;
+        with_inspection_receipts(|| {
+            verify_osdi_digest(&path, false)?;
+            fs::remove_file(sidecar)?;
+            fs::write(&path, b"replacement")?;
+            let error = crate::front::ModelRouter::libraries(
+                std::slice::from_ref(&path),
+                &Default::default(),
+                |_, _| panic!("unexpected native load"),
+            )
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+            Ok(())
+        })
+    }
 
     #[test]
     fn external_tools_get_drive_and_network_paths() {

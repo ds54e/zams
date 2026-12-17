@@ -23,8 +23,16 @@ pub(super) fn verification_count(n: usize) -> usize {
 
 impl Tangent {
     pub(super) fn new(circuit: &Circuit, orbit: &HarmonicBalance) -> Result<Self> {
+        Self::with_order(circuit, orbit, orbit.harmonics.len().saturating_sub(1))
+    }
+
+    pub(super) fn bands(&self) -> usize {
+        self.system.waves.len()
+    }
+
+    pub(super) fn with_order(circuit: &Circuit, orbit: &HarmonicBalance, k: usize) -> Result<Self> {
         let dim = circuit.core.init.len();
-        let k = orbit.harmonics.len().saturating_sub(1);
+        debug_assert!(k + 1 >= orbit.harmonics.len());
         if let Some(control) = circuit.hb_transient_control {
             return Err(error(format!("HB tangent does not support {control}")));
         }

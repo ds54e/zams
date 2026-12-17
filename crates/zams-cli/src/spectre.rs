@@ -95,13 +95,19 @@ fn located(
 }
 
 pub(super) fn number(s: &str) -> Result<f64> {
+    number_in(s, None)
+}
+
+// Bare numbers use the field's native units. When an explicit unit is
+// present, convert its SI exponent before rounding the decimal literal.
+fn number_in(s: &str, expected: Option<(&str, i32)>) -> Result<f64> {
     let i = s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
     let suffix = &s[i..];
-    let scale = ["Ohm", "Hz", "V", "A", "F", "H", "s", "m"]
-        .iter()
-        .filter(|&&u| u != "m" || suffix.len() > 1)
-        .find_map(|u| suffix.strip_suffix(u))
-        .unwrap_or(suffix);
+    let (scale, unit) = ["Ohm", "Hz", "V", "A", "F", "H", "s", "m"]
+        .into_iter()
+        .filter(|&u| u != "m" || suffix.len() > 1)
+        .find_map(|u| suffix.strip_suffix(u).map(|scale| (scale, u)))
+        .unwrap_or((suffix, ""));
     let power = match scale {
         "" => 0,
         "T" => 12,
@@ -116,7 +122,19 @@ pub(super) fn number(s: &str) -> Result<f64> {
         "a" => -18,
         _ => return Err(format!("unsupported Spectre scale factor {suffix}").into()),
     };
-    let v = crate::expr::scale_decimal(&s[..i], power)?;
+    let offset = match expected {
+        Some((wanted, _)) if !unit.is_empty() && unit != wanted => {
+            let wanted = if wanted.is_empty() {
+                "a unitless ratio"
+            } else {
+                wanted
+            };
+            return Err(format!("unexpected unit {unit} in {s:?}, expected {wanted}").into());
+        }
+        Some((_, exponent)) if !unit.is_empty() => exponent,
+        _ => 0,
+    };
+    let v = crate::expr::scale_decimal(&s[..i], power - offset)?;
     if !v.is_finite() {
         return Err("non-finite Spectre number".into());
     }
@@ -424,9 +442,17 @@ impl Template {
         structural: bool,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
+        // Cell-local conditions survive as SPICE guards. The same instance
+        // name can denote different masters in different calls or samples.
+        let guarded = lines
+            .iter()
+            .any(|l| l.spice && split(&l.text).0.eq_ignore_ascii_case(".if"));
         let mut swaps = None;
+        let mut deferred_views = None;
         if let Some(config) = &cards.cosim_config {
-            if config.needs_hierarchy() {
+            if guarded && config.needs_hierarchy() {
+                deferred_views = Some(Box::new(config.clone()));
+            } else if config.needs_hierarchy() {
                 let layout = sampling::Hierarchy::new(&lines, Some(&BTreeSet::new()))?;
                 let mut plan = crate::front::views::check_spectre(config, &layout)?;
                 // Keep the parsed config available for inspection. Report missing
@@ -446,7 +472,12 @@ impl Template {
             cards.use_waveform(),
         )?;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
-        changed |= front::rename_ground_formals(&mut lines)?;
+        if let Some(config) = &mut deferred_views {
+            config.ground_alias = front::bind_ground_formals(&mut lines)?;
+            changed |= config.ground_alias.is_some();
+        } else {
+            changed |= front::rename_ground_formals(&mut lines)?;
+        }
         let (mismatch, has_match) = dcmatch::take(&mut lines, wanted)?;
         changed |= has_match;
         // Use the ordinary SPICE elaborator when the circuit is entirely SPICE.
@@ -503,6 +534,12 @@ impl Template {
                 });
             }
             return Ok(());
+        }
+        if let Some(rc) = &cards.sens_rc {
+            lines.extend(rc.lines.iter().map(|line| {
+                input::Line::directive(line.text.clone(), line.source.clone().unwrap())
+            }));
+            changed = true;
         }
         // Even the first LIST can depend on a structural choice or a draw.
         // Retain the operands so each trial can bind its own singleton axes.
@@ -568,20 +605,22 @@ impl Template {
         let conditional = swaps.is_some()
             || scoped_global
             || cards.sampled_source.is_some()
-            || lines
-                .iter()
-                .any(|l| (l.spice && split(&l.text).0 == ".if") || sampling::needs_binding(l));
+            || guarded
+            || lines.iter().any(sampling::needs_binding);
         let mut sampling = (conditional || cards.statistics.is_some())
             .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
             .transpose()?;
         if let Some(layout) = &mut sampling {
             layout.hierarchy.swaps = swaps;
+            layout.hierarchy.deferred_views = deferred_views;
         }
         if conditional {
-            lines = sampling
-                .as_ref()
-                .unwrap()
-                .expand(BTreeMap::new(), Default::default(), None)?;
+            lines = sampling.as_ref().unwrap().expand(
+                BTreeMap::new(),
+                Default::default(),
+                None,
+                &mut cards.inputs,
+            )?;
             changed = true;
         } else {
             input::inline_cells(&mut lines)?;

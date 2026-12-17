@@ -21,6 +21,8 @@ pub struct PortableCheckpoint {
     qdot: Arc<[f64]>,
     initial_dc: bool,
     dense_promoted: [bool; 2],
+    // Only disk images replay limiter state. Portable branches exclude it.
+    limiter_states: Option<Arc<[f64]>>,
     bound_step: f64,
     truncation: Option<Arc<[f64]>>,
     tral: Option<Arc<[u8]>>,
@@ -170,6 +172,9 @@ impl PortableCheckpoint {
 }
 
 fn portable_history(circuit: &Circuit) -> Result<()> {
+    if circuit.stateful() {
+        return Err(error("native model requires an arena-local state snapshot"));
+    }
     if circuit.has_delay_history() {
         return Err(error(
             "portable checkpoint cannot store delay histories; use a simulator snapshot",
@@ -185,7 +190,20 @@ fn key(
     launch_events: bool,
 ) -> Result<(u64, u64)> {
     config.check_noise_declarations(circuit)?;
-    let (mut layout, mut params) = circuit.checkpoint_key(launch_events)?;
+    finish_key(
+        circuit,
+        config,
+        guards,
+        circuit.checkpoint_key(launch_events)?,
+    )
+}
+
+fn finish_key(
+    circuit: &Circuit,
+    config: &Config,
+    guards: &[SsE2l],
+    (mut layout, mut params): (crate::fingerprint::Digest, crate::fingerprint::Digest),
+) -> Result<(u64, u64)> {
     layout.word(guards.len() as u64);
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
@@ -297,6 +315,12 @@ impl Simulator {
             trajectory_hash: self.trajectory_hash,
             initial_dc: a.initial_dc,
             dense_promoted: self.circuit.dense_promoted(),
+            // Keep the accepted limiter bits paired with a.tral. A dormant
+            // device's last native bias can differ from the circuit endpoint.
+            limiter_states: a
+                .native
+                .as_ref()
+                .map(|image| limiter_values(image).collect()),
             bound_step: a.bound_step,
             q: a.q.clone(),
             qdot: a.qdot.clone(),
@@ -370,6 +394,73 @@ impl Simulator {
             tral,
         ))
     }
+}
+
+#[test]
+fn transient_checkpoint_replays_a_falling_ramp_across_worker_counts() -> Result<()> {
+    use crate::{CircuitBuilder, GROUND};
+
+    let h = 2f64.powi(-20);
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let out = b.node("out");
+    let id = b.transition_voltage(input, GROUND, 1., h, 4. * h, 4. * h)?;
+    b.resistor(input, out, 1.);
+    b.capacitor(out, GROUND, h);
+    let build = |circuit, osdi_workers| {
+        let config = Config {
+            osdi_workers,
+            backend: Backend::Sparse,
+            initial_step: h,
+            max_step: h,
+            ..Default::default()
+        };
+        Simulator::new(circuit, config, vec![], true)
+    };
+    let mut circuit = b.build()?;
+    // Only the live circuit receives the event. The other worker must
+    // recover the pending corner and adaptive history from the checkpoint.
+    let mut resumed = build(circuit.worker_clone()?, 20)?;
+    Arc::make_mut(&mut circuit.transitions)[id.0].drive(0., -0., h, false, None)?;
+    let mut live = build(circuit, 1)?;
+    live.advance(3. * h)?;
+    assert_eq!(live.voltage(input), 0.5);
+    let cp = live.checkpoint(b"fall")?;
+    resumed.resume(&cp)?;
+    assert_eq!(resumed.config.osdi_workers, 20);
+    assert_eq!(resumed.time.to_bits(), cp.time().to_bits());
+    assert_eq!(resumed.trajectory_hash, cp.trajectory_hash());
+    let corner = 5. * h;
+    let stop = 7. * h;
+    let mut landed = false;
+    for sim in [&live, &resumed] {
+        let ramp = &sim.circuit.transitions[id.0];
+        assert_eq!(ramp.next_break(sim.time), Some(corner));
+        assert_eq!(ramp.value(corner).to_bits(), (-0.0_f64).to_bits());
+    }
+    let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    while live.time < stop {
+        let a = live.step(stop)?.0;
+        let b = resumed.step(stop)?.0;
+        landed |= a.end == corner;
+        assert_eq!(a.method, b.method);
+        assert_eq!(a.start.to_bits(), b.start.to_bits());
+        assert_eq!(a.middle.to_bits(), b.middle.to_bits());
+        assert_eq!(a.end.to_bits(), b.end.to_bits());
+        assert_eq!(bits(&a.first), bits(&b.first));
+        assert_eq!(bits(&a.stage), bits(&b.stage));
+        assert_eq!(bits(&a.last), bits(&b.last));
+        assert_eq!(
+            bits(live.accepted_charge()),
+            bits(resumed.accepted_charge())
+        );
+        assert_eq!(bits(live.accepted_qdot()), bits(resumed.accepted_qdot()));
+        assert_eq!(live.stats.rejected, resumed.stats.rejected);
+        assert_eq!(live.trajectory_hash, resumed.trajectory_hash);
+    }
+    assert!(landed);
+    assert!(live.voltage(out) > 0. && live.voltage(out) < 0.5);
+    Ok(())
 }
 
 #[test]

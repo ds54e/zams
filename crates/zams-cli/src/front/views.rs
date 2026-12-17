@@ -1,6 +1,8 @@
 //! Instance bindings override cell bindings, which override the default liblist.
 //! A liblist searches sibling views in order. Explicit spice ends the search.
 //! IE fields cascade down case-sensitive instance paths.
+//! A decimal index in a path such as Xlane[0].Xbit[03] is part of the
+//! literal call name. No range expansion or numeric normalization is done.
 //! In an IEEE `use [library.]view` rule only the cell selects the view.
 //! An alternate implementation is a sibling subcircuit with the same ordered
 //! pins and a __osdi, __svrnm, __rtl or __veryl suffix. The adapter supplies the device
@@ -36,6 +38,8 @@ pub(crate) enum View {
 #[derive(Clone, Default)]
 pub(crate) struct Config {
     design: Option<String>,
+    // Only present on a deferred Spectre layout after pin lowering.
+    pub(crate) ground_alias: Option<String>,
     pub views: BTreeMap<String, View>,
     instance_lists: BTreeMap<String, Vec<View>>,
     cells: BTreeMap<String, Vec<View>>,
@@ -97,8 +101,12 @@ impl Config {
         path.strip_prefix(self.root())?.strip_prefix('.')
     }
 
-    fn lookup<'a, T>(&self, map: &'a BTreeMap<String, T>, path: &str) -> Option<&'a T> {
-        if let Some(value) = map.get(path) {
+    fn lookup<'a, T>(
+        &self,
+        map: &'a BTreeMap<String, T>,
+        path: &str,
+    ) -> Option<(&'a String, &'a T)> {
+        if let Some(value) = map.get_key_value(path) {
             return Some(value);
         }
         if let Some(relative) = self.relative(path) {
@@ -106,32 +114,53 @@ impl Config {
             if relative == self.root() || self.relative(relative).is_some() {
                 return None;
             }
-            map.get(relative)
+            map.get_key_value(relative)
         } else if path != self.root() {
-            map.get(&format!("{}.{path}", self.root()))
+            map.get_key_value(&format!("{}.{path}", self.root()))
         } else {
             None
         }
     }
 
     pub fn view_for(&self, path: &str) -> View {
-        self.lookup(&self.views, path).copied().unwrap_or_default()
+        self.lookup(&self.views, path)
+            .map(|(_, view)| *view)
+            .unwrap_or_default()
     }
 
-    pub fn ie_for(&self, mut path: &str) -> IeCard {
+    pub fn ie_for(&self, path: &str) -> IeCard {
+        self.ie_with_scope(path).1
+    }
+
+    fn ie_with_scope(&self, mut path: &str) -> (&str, IeCard) {
         loop {
-            if let Some(card) = self.lookup(&self.ie_cards, path) {
-                return *card;
+            if let Some((scope, card)) = self.lookup(&self.ie_cards, path) {
+                return (scope, *card);
             }
             let Some((parent, _)) = path.rsplit_once('.') else {
                 return self
                     .ie_cards
-                    .get(self.root())
-                    .copied()
-                    .unwrap_or(self.default_ie);
+                    .get_key_value(self.root())
+                    .map_or(("*", self.default_ie), |(scope, card)| {
+                        (scope.as_str(), *card)
+                    });
             };
             path = parent;
         }
+    }
+
+    // Check aliases in declaration order, before sorting for inheritance.
+    pub(crate) fn insert_ie(&mut self, scope: &str, card: Overrides) -> Result<()> {
+        if let Some((first, previous)) = self.lookup(&self.overrides, scope) {
+            let location = previous
+                .span
+                .map_or_else(String::new, |s| format!(" at amsd {s}"));
+            return Err(
+                format!("duplicate IE card {scope} (first defined as {first}{location})").into(),
+            );
+        }
+        self.overrides.insert(scope.to_owned(), card);
+        Ok(())
     }
 
     pub fn with_embedded(self, src: &str) -> Result<Self> {
@@ -241,7 +270,20 @@ pub(crate) fn parse(src: &str) -> Result<Config> {
 
 pub(crate) fn instance_path(path: &str) -> Result<()> {
     for part in path.split('.') {
-        identifier(part).map_err(|e| format!("invalid instance path {path:?}: {e}"))?;
+        let mut fields = part.split('[');
+        identifier(fields.next().unwrap())
+            .map_err(|e| format!("invalid instance path {path:?}: {e}"))?;
+        for index in fields {
+            if !index
+                .strip_suffix(']')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(format!(
+                    "invalid instance path {path:?}: expected a decimal instance index in brackets"
+                )
+                .into());
+            }
+        }
     }
     Ok(())
 }
@@ -273,14 +315,35 @@ fn parse_view(path: &str, name: &str) -> Result<View> {
 // default value (including vsup=auto).
 #[derive(Clone, Default)]
 pub(crate) struct Overrides {
+    pub span: Option<zams_vams::Span>,
     pub vsup: Option<Supply>,
     pub params: IeOverrides,
+}
+
+impl Overrides {
+    pub(crate) fn native_field(&mut self, field: &str, j: &mut Json<'_>) -> Result<()> {
+        if field != "vsup" {
+            return self.params.field(field, j);
+        }
+        self.vsup = Some(if j.rest().starts_with('"') {
+            if j.string()? != "auto" {
+                return Err("vsup requires auto or a positive voltage".into());
+            }
+            Supply::Auto
+        } else {
+            let volts = j.finite()?;
+            if volts <= 0. {
+                return Err("vsup requires auto or a positive voltage".into());
+            }
+            Supply::Volts(volts)
+        });
+        Ok(())
+    }
 }
 
 fn native(src: &str) -> Result<Config> {
     let mut json = Json::new(src, "co-simulation config");
     let mut config = Config::default();
-    let mut cards = BTreeMap::new();
     json.object(|key, j| match key {
         "views" => j.object(|path, j| {
             if !j.rest().starts_with('{') {
@@ -307,47 +370,27 @@ fn native(src: &str) -> Result<Config> {
             }
             let mut card = Overrides::default();
             j.object(|field, j| {
-                if field != "vsup" {
-                    return card.params.field(field, j);
-                }
-                card.vsup = Some(if j.rest().starts_with('"') {
-                    if j.string()? != "auto" {
-                        return Err("vsup requires auto or a positive voltage".into());
-                    }
-                    Supply::Auto
-                } else {
-                    let volts = j.finite()?;
-                    if volts <= 0. {
-                        return Err("vsup requires auto or a positive voltage".into());
-                    }
-                    Supply::Volts(volts)
-                });
-                Ok(())
+                card.native_field(field, j)
+                    .map_err(|e| format!("{field}: {e}").into())
             })
             .map_err(|e| format!("IE card {scope:?}: {e}"))?;
-            cards.insert(scope.to_owned(), card);
-            Ok(())
+            config.insert_ie(scope, card)
         }),
         _ => Err(format!("unknown co-simulation config field {key:?}").into()),
     })?;
     if !json.rest().is_empty() {
         return Err("trailing data after co-simulation config".into());
     }
-    resolve(config, cards)
+    resolve(config)
 }
 
 pub(crate) fn same_ie_settings(a: Option<&Config>, b: Option<&Config>) -> bool {
     a.map(|c| (c.default_ie, &c.ie_cards)) == b.map(|c| (c.default_ie, &c.ie_cards))
 }
 
-pub(crate) fn resolve(mut config: Config, cards: BTreeMap<String, Overrides>) -> Result<Config> {
+pub(crate) fn resolve(mut config: Config) -> Result<Config> {
     // Resolve the global and root cards first, then parents before children
     // even when only one of them includes the root qualifier.
-    for (scope, fields) in cards {
-        if config.overrides.insert(scope.clone(), fields).is_some() {
-            return Err(format!("duplicate IE card {scope}").into());
-        }
-    }
     config.default_ie = IeCard::default();
     config.ie_cards.clear();
     let mut cards: Vec<_> = config.overrides.iter().collect();
@@ -357,16 +400,19 @@ pub(crate) fn resolve(mut config: Config, cards: BTreeMap<String, Overrides>) ->
         s => 2 + config.relative(s).unwrap_or(s).matches('.').count(),
     });
     for (scope, fields) in cards {
-        if config.lookup(&config.ie_cards, scope).is_some() {
-            return Err(format!("duplicate IE card {scope}").into());
-        }
-        let base = config.ie_for(scope);
+        let (parent, base) = config.ie_with_scope(scope);
         let card = IeCard {
             vsup: fields.vsup.unwrap_or(base.vsup),
-            params: fields
-                .params
-                .apply(base.params)
-                .map_err(|e| format!("IE card {scope}: {e}"))?,
+            params: fields.params.apply(base.params).map_err(|e| {
+                let ancestor = config.overrides.get(parent).filter(|_| scope != parent);
+                let location = fields
+                    .span
+                    .or_else(|| ancestor.and_then(|a| a.span))
+                    .map_or_else(String::new, |span| format!("amsd {span}: "));
+                let inherited =
+                    ancestor.map_or_else(String::new, |_| format!(" (inherits from {parent})"));
+                format!("{location}IE card {scope}: {e}{inherited}")
+            })?,
         };
         if scope == "*" {
             config.default_ie = card;
@@ -394,6 +440,9 @@ pub(super) fn child_path(parent: &str, instance: &str) -> String {
 #[derive(Default, Debug)]
 pub(crate) struct Plan {
     swaps: BTreeMap<String, String>,
+    // Spectre keeps loading the layout for config inspection even when
+    // execution is blocked. These calls must never expand their SPICE body.
+    blocked: BTreeSet<String>,
     // Same relative instance keys as swaps. Adapter-only calls have no project.
     veryl: BTreeMap<String, VerylRunnerContract>,
     pub(crate) unavailable: Vec<String>,
@@ -401,8 +450,26 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn adapter(&self, path: &str) -> Option<&String> {
-        self.swaps.get(path)
+    // Checkpoint identity must cover the selected projects, including when
+    // the specialized Spectre hierarchy is discarded after lowering.
+    pub(super) fn record_inputs(&self, inputs: &mut BTreeSet<PathBuf>) {
+        let mut seen = BTreeSet::new();
+        for contract in self.veryl.values() {
+            let project = &contract.inputs;
+            let manifest = &project.project.manifest_path;
+            if seen.insert(manifest) {
+                inputs.insert(manifest.clone());
+                inputs.extend(project.sources.iter().cloned());
+            }
+        }
+    }
+
+    pub(super) fn selection(&self, path: &str) -> Selection<'_> {
+        match self.swaps.get(path) {
+            Some(name) => Selection::Adapter(name),
+            None if self.blocked.contains(path) => Selection::Unavailable,
+            None => Selection::Spice,
+        }
     }
 
     pub(super) fn has_path_or_descendant(&self, path: &str) -> bool {
@@ -422,7 +489,7 @@ impl Plan {
 
     pub(crate) fn into_swaps(mut self) -> Option<Swaps> {
         self.warn();
-        (!self.swaps.is_empty()).then(|| Swaps::new(self))
+        (!self.swaps.is_empty() || !self.blocked.is_empty()).then(|| Swaps::new(self))
     }
 
     pub(super) fn require_available(&self) -> Result<()> {
@@ -470,11 +537,18 @@ impl VerylProjects {
         line: &zams_solve::SpiceLine,
         master: &str,
         pins: &[String],
+        ground_alias: Option<&str>,
     ) -> Result<Option<VerylRunnerContract>> {
         let Some(inputs) = self.resolve(line)? else {
             return Ok(None);
         };
-        Ok(Some(inputs.elaborate(master, pins)?))
+        // The runner binds the public terminal names, even when SPICE
+        // needs a private name to distinguish a Spectre GND pin from 0.
+        let mut pins = std::borrow::Cow::Borrowed(pins);
+        if let Some(i) = ground_alias.and_then(|alias| pins.iter().position(|pin| pin == alias)) {
+            pins.to_mut()[i] = "gnd".into();
+        }
+        Ok(Some(inputs.elaborate(master, &pins)?))
     }
 
     fn resolve(
@@ -499,7 +573,10 @@ impl VerylProjects {
                 Some(match entry {
                     Entry::Occupied(entry) => entry.get().clone(),
                     Entry::Vacant(entry) => {
-                        entry.insert(Arc::new(project.compilation_plan()?)).clone()
+                        let plan = project
+                            .compilation_plan()
+                            .map_err(|e| format!("{}: {e}", entry.key().display()))?;
+                        entry.insert(Arc::new(plan)).clone()
                     }
                 })
             }
@@ -514,7 +591,9 @@ impl VerylProjects {
 #[derive(Default)]
 pub(super) struct Resolver {
     missing: BTreeMap<String, String>,
-    parents: BTreeSet<String>,
+    // A shared config can match one island and miss a child in another.
+    // Keep the enclosing call site for paths that require descent.
+    parents: BTreeMap<String, Option<zams_solve::SourceLine>>,
     projects: VerylProjects,
     plan: Plan,
 }
@@ -525,12 +604,20 @@ struct Request<'a> {
     path: String,
 }
 
+// An unavailable strict view has no body. Walking the original SPICE
+// dependencies would let unrelated errors mask the missing implementation.
+pub(super) enum Selection<'a> {
+    Spice,
+    Adapter(&'a str),
+    Unavailable,
+}
+
 impl Resolver {
     pub(super) fn new(config: &Config) -> Result<Self> {
         // Keep the sparse walk for exact paths. Broad rules require visiting all
         // reachable calls, including descendants of a selected implementation.
         let mut missing = BTreeMap::new();
-        let mut parents = BTreeSet::new();
+        let mut parents = BTreeMap::new();
         for path in config
             .ie_cards
             .keys()
@@ -553,7 +640,7 @@ impl Resolver {
             let relative = config.relative(path).unwrap_or(path);
             missing.insert(relative.to_owned(), path.clone());
             for (i, _) in relative.match_indices('.') {
-                parents.insert(relative[..i].to_owned());
+                parents.insert(relative[..i].to_owned(), None);
                 missing
                     .entry(relative[..i].to_owned())
                     .or_insert_with(|| path.clone());
@@ -589,9 +676,9 @@ impl Resolver {
         master: &str,
         pins: usize,
         owner: &super::Block<'_>,
-    ) -> Result<Option<&String>> {
+    ) -> Result<Selection<'_>> {
         let Some(request) = self.request(config, prefix) else {
-            return Ok(None);
+            return Ok(Selection::Spice);
         };
         self.select(request, line, master, pins, owner)
     }
@@ -603,12 +690,15 @@ impl Resolver {
         master: &str,
         pins: usize,
         owner: &super::Block<'_>,
-    ) -> Result<Option<&String>> {
+    ) -> Result<Selection<'_>> {
         let Request {
             config,
             prefix,
             path,
         } = request;
+        if let Some(origin) = self.parents.get_mut(prefix) {
+            origin.clone_from(&line.source);
+        }
         let path = path.as_str();
         let child = &owner.children[master];
         let choices = config
@@ -635,7 +725,7 @@ impl Resolver {
                 if choice == View::Veryl {
                     if let Some(contract) = self
                         .projects
-                        .elaborate(line, master, &child.ports)
+                        .elaborate(line, master, &child.ports, config.ground_alias.as_deref())
                         .map_err(|e| {
                             super::located(line, format!("{path}: veryl view {target}: {e}"))
                         })?
@@ -643,8 +733,8 @@ impl Resolver {
                         self.plan.veryl.insert(prefix.to_owned(), contract);
                     }
                 }
-                self.plan.swaps.insert(prefix.to_owned(), target);
-                break;
+                let name = self.plan.swaps.entry(prefix.to_owned()).or_insert(target);
+                return Ok(Selection::Adapter(name));
             }
             if i + 1 == choices.len() {
                 let reason = if choices.len() == 1 {
@@ -666,23 +756,30 @@ impl Resolver {
                         format!("{reason}; falling back to spice"),
                     ));
                 } else {
+                    self.plan.blocked.insert(prefix.to_owned());
                     self.plan.unavailable.push(super::located(
                         line,
                         format!("{reason}; no implicit spice fallback"),
                     ));
+                    return Ok(Selection::Unavailable);
                 }
             }
         }
-        Ok(self.plan.adapter(prefix))
+        Ok(Selection::Spice)
     }
 
     pub(super) fn finish(self) -> Result<Plan> {
         if let Some((prefix, path)) = self.missing.first_key_value() {
-            let part = prefix.rsplit('.').next().unwrap();
-            return Err(format!(
+            // A missing parent implementation also hides all its descendants.
+            self.plan.require_available()?;
+            let (origin, part) = match prefix.rsplit_once('.') {
+                Some((parent, part)) => (self.parents[parent].as_ref(), part),
+                None => (None, prefix.as_str()),
+            };
+            let message = format!(
                 "unmatched instance path {path:?} at {part:?}, instance names are case-sensitive"
-            )
-            .into());
+            );
+            return Err(super::located_at(origin, message).into());
         }
         Ok(self.plan)
     }
@@ -755,9 +852,13 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
                 .ok_or_else(|| {
                     super::located(line, format!("{path}: unknown subcircuit {master:?}"))
                 })?;
-            let target = resolver.select(request, line, &master, pins.len(), frames[index])?;
-            let selected = target.map_or(child, |name| frames[index].children[name].as_ref());
-            if config.searches_cells() || resolver.parents.contains(&prefix) {
+            let selected =
+                match resolver.select(request, line, &master, pins.len(), frames[index])? {
+                    Selection::Spice => child,
+                    Selection::Adapter(name) => frames[index].children[name].as_ref(),
+                    Selection::Unavailable => continue,
+                };
+            if config.searches_cells() || resolver.parents.contains_key(&prefix) {
                 // Siblings see their declaring scope, not the caller's private definitions.
                 let mut next = frames[..=index].to_vec();
                 next.push(selected);
@@ -846,6 +947,74 @@ Xc c leaf",
         let err = plan.require_available().unwrap_err().to_string();
         assert!(err.contains("Xb: rtl view unavailable"), "{err}");
         assert!(!err.contains("Xa"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_calls_match_exactly_in_static_and_guarded_hierarchies() -> Result<()> {
+        let src = ".subckt tap p
+R1 p 0 10
+.ends
+.subckt tap__rtl p
+R1 p 0 20
+.ends
+.subckt lane p q
+Xtap[03] p tap
+Xtap[3] q tap
+.ends
+Xlane[1][0] a b lane
+Xlane[1][1] c d lane";
+        for config in [
+            "amsd { config inst=Xlane[1][0].Xtap[03] view=rtl
+                    config inst=top.Xlane[1][1].Xtap[3] view=osdi fallback=spice
+                    ie scope=top.Xlane[1][0] rhi=75 }",
+            "config c; design lib.Chip;
+             instance Chip.Xlane[1][0].Xtap[03] use work.rtl;
+             instance Chip.Xlane[1][1].Xtap[3] liblist osdi spice;
+             endconfig",
+            r#"{"views":{"Xlane[1][0].Xtap[03]":"rtl",
+                         "Xlane[1][1].Xtap[3]":{"view":"osdi","fallback":"spice"}}}"#,
+        ] {
+            let cfg = parse(config)?;
+            if config.starts_with("amsd") {
+                assert_eq!(cfg.ie_for("Xlane[1][0].Xtap[03]").params.model.rhi, 75.);
+                assert_eq!(cfg.ie_for("Xlane[1][1]"), cfg.default_ie);
+            }
+            for lines in [
+                spice(src),
+                spice(&src.replace("Xtap[03] p tap", ".if 1\nXtap[03] p tap\n.endif")),
+            ] {
+                let cards = crate::cards::Cards {
+                    lines,
+                    cosim_config: Some(cfg.clone()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    resistances(&cards)?,
+                    BTreeMap::from([
+                        ("a".into(), 20.),
+                        ("b".into(), 10.),
+                        ("c".into(), 10.),
+                        ("d".into(), 10.)
+                    ])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_fallback_still_requires_an_exact_call() -> Result<()> {
+        for invalid in ["X[]", "X[1:0]", "X[-1]", "X[1]tail", "X[1][a]", "X[1"] {
+            let err = parse(&format!("amsd {{ config inst={invalid} view=rtl }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid instance path"), "{err}");
+        }
+        let cfg = parse("amsd { config inst=X[1] view=rtl fallback=spice }")?;
+        let lines = spice(".subckt tap p\n.ends\nX[10] a tap");
+        let err = check_spice(&cfg, &lines).unwrap_err().to_string();
+        assert!(err.contains("unmatched instance path \"X[1]\""), "{err}");
         Ok(())
     }
 

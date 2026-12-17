@@ -484,22 +484,25 @@ pub(crate) fn sampled_overrides(
     Ok(scope.overrides)
 }
 
-pub(crate) fn sample_hierarchy(
-    layout: &crate::spectre::sampling::Hierarchy,
+pub(crate) fn sample_hierarchy<'a>(
+    layout: &'a crate::spectre::sampling::Hierarchy,
     coordinates: Env,
-    key: DrawKey,
-    trial: Option<&Trial>,
-) -> Result<Vec<SpiceLine>> {
+    key: DrawKey<'a>,
+    trial: Option<&'a Trial<'a>>,
+    inputs: &mut BTreeSet<PathBuf>,
+) -> Result<(Vec<SpiceLine>, Replay<'a>)> {
     let mut root = Block::read(&mut layout.lines.iter(), None)?;
     root.swaps.clone_from(&layout.swaps);
+    root.deferred_views = layout.deferred_views.as_deref();
     let mut expansion = Expansion {
         seed: key,
         statistics: trial,
-        spectre_hierarchy: Some(layout),
+        spectre_hierarchy: Some(Replay::new(layout)),
         ..Default::default()
     };
     let mut out = Vec::new();
     expansion.render(&root, &[], Scope::point(coordinates), &mut out)?;
     expansion.check_statistics()?;
-    Ok(out)
+    inputs.append(&mut expansion.inputs);
+    Ok((out, expansion.spectre_hierarchy.unwrap()))
 }

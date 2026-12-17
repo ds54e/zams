@@ -32,9 +32,13 @@ fn instance(
         }
     }
     if element.kind == 'd' {
-        let junction = local.diode_anode(0);
-        if junction != GROUND {
-            rows[junction.0] = Some(full.diode_anode(diode_index));
+        for (local_row, full_row) in local
+            .diode_internal_rows(0)
+            .zip(full.diode_internal_rows(diode_index))
+        {
+            if local_row != GROUND {
+                rows[local_row.0] = Some(full_row);
+            }
         }
     }
     if let Some(id) = local.branch(&element.name) {
@@ -160,6 +164,39 @@ Rend last 0 1
         let last = full.node("last").unwrap().0;
         assert_eq!(mapped.len(), 6);
         assert_eq!(mapped, (first..last).map(Node).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn diode_sidewall_and_series_resistor_internal_rows_map_in_ledger() -> Result<()> {
+        for model in [
+            ".model dsw d(is=1e-14 cjo=1p jsw=1e-15 cjsw=0.5p rsw=50)",
+            ".model dsw d(is=1e-14 cjo=1p jsw=1e-15 cjsw=0.5p rs=20 rsw=50)",
+        ] {
+            let deck = parse_spice_str(
+                &format!(
+                    "sidewall diode ledger
+V1 a 0 0.7
+D1 a 0 dsw area=1 pj=2
+{model}
+.end"
+                ),
+                None,
+            )?;
+            let full = unsafe { deck.build_circuit()? };
+            let d1 = deck
+                .elements()
+                .iter()
+                .find(|e| e.kind == 'd')
+                .expect("diode element");
+            let mut next = 0;
+            let (local, rows) = instance(&deck, d1, &full, 0, 0, &mut next)?;
+            let expected: Vec<_> = full.diode_internal_rows(0).collect();
+            assert!(!expected.is_empty());
+            for (local_row, full_row) in local.diode_internal_rows(0).zip(expected) {
+                assert_eq!(rows[local_row.0], full_row);
+            }
+        }
         Ok(())
     }
 }

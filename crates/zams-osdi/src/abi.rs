@@ -202,6 +202,28 @@ pub type SetupModel = unsafe extern "C" fn(Data, Data, *mut OsdiSimParas, *mut O
 pub type SetupInstance =
     unsafe extern "C" fn(Data, Data, Data, f64, u32, *mut OsdiSimParas, *mut OsdiInitInfo);
 pub type Eval = unsafe extern "C" fn(Data, Data, Data, *mut OsdiSimInfo) -> u32;
+/// One lane of the optional ZAMS_OSDI_EVAL_BATCH_V1 extension. The host
+/// supplies disjoint scratch, zeroed additive targets and prebound Jacobian
+/// pointers. The adapter writes the ordinary eval return flags to `ret`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BatchLane {
+    pub inst: Data,
+    pub model: Data,
+    pub solve: *mut f64,
+    pub prev: *mut f64,
+    pub next: *mut f64,
+    pub f: *mut f64,
+    pub q: *mut f64,
+    pub lr: *mut f64,
+    pub lq: *mut f64,
+    pub ret: u32,
+}
+
+/// Lanes, count, common parameters, time, native flags, load Jacobians (0/1).
+/// Dynamic residuals can request derivatives without loading their values.
+pub(crate) type EvalBatch =
+    unsafe extern "C" fn(*mut BatchLane, u32, *mut OsdiSimParas, f64, u32, u32);
 pub type Load = unsafe extern "C" fn(Data, Data, *mut f64);
 pub type Jacobian = unsafe extern "C" fn(Data, Data);
 pub type JacobianScaled = unsafe extern "C" fn(Data, Data, f64);

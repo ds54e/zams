@@ -421,3 +421,33 @@ fn chord_and_step_ladder_are_bit_exact_across_scatter_batches() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ladder_lands_directly_on_reachable_stops_and_source_breaks() -> Result<()> {
+    let stop = STEP_RUNGS[3] + 1e-8;
+    for source in [false, true] {
+        let mut b = crate::CircuitBuilder::new();
+        let input = b.node("in");
+        b.voltage(
+            input,
+            crate::GROUND,
+            crate::Source::Pwl(vec![(0., 0.), (stop, 0.), (2., 1.)]),
+        );
+        let mut sim = Simulator::new(
+            b.build()?,
+            Config {
+                step_ladder: true,
+                initial_step: 1.3,
+                max_step: 2.,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let limit = if source { 2. } else { stop.next_down() };
+        let expected = if source { stop } else { limit };
+        assert_eq!(sim.step(limit)?.0.end.to_bits(), expected.to_bits());
+        assert_eq!(sim.stats.rejected, 0);
+    }
+    Ok(())
+}

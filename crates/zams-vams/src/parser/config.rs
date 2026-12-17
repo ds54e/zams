@@ -48,7 +48,7 @@ pub fn parse_config(src: &str) -> Result<ConfigDecl, Vec<Diagnostic>> {
 }
 
 impl Parser<'_> {
-    fn config_error(&mut self, message: impl Into<String>) -> Option<ConfigDecl> {
+    fn config_error<T>(&mut self, message: impl Into<String>) -> Option<T> {
         self.errors
             .push(Diagnostic::error("VAMS-CFG008", self.peek().span, message));
         None
@@ -91,6 +91,20 @@ impl Parser<'_> {
             path.push_str(&self.config_id()?);
             if !hierarchical {
                 break;
+            }
+            // Indexed calls in a netlist are literal names. Keep the original
+            // digits (including padding) instead of converting via f64.
+            while self.eat(&TokenKind::LBracket) {
+                let span = self.peek().span;
+                let digits = &self.src[span.start..span.end];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return self.config_error("expected a decimal instance index");
+                }
+                self.bump();
+                self.expect(&TokenKind::RBracket, "']' after instance index")?;
+                path.push('[');
+                path.push_str(digits);
+                path.push(']');
             }
         }
         Some(path)
@@ -250,6 +264,105 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_indices_beyond_f64_precision_select_distinct_instances() {
+        // Both decimal tokens round to the same f64 in the lexer.
+        let src = "config c; design work.Chip;
+            instance Chip.bank[9007199254740992] liblist rtl spice;
+            instance Chip.bank[9007199254740993] use models.osdi;
+            endconfig : c";
+        let cfg = parse_config(src).unwrap();
+        assert_eq!(
+            cfg.rules[0].selector,
+            ConfigSelector::Instance("Chip.bank[9007199254740992]".into())
+        );
+        let [binding] = cfg.bindings.as_slice() else {
+            panic!("expected only the use rule in bindings: {:?}", cfg.bindings);
+        };
+        assert_eq!(binding.instance, "Chip.bank[9007199254740993]");
+        assert_eq!(binding.target, "models.osdi");
+        assert_eq!(&src[binding.span.start..binding.span.end], binding.instance);
+    }
+
+    #[test]
+    fn named_endconfig_requires_exact_case_and_ends_the_declaration() {
+        for (ending, token, reason) in [
+            ("pick", "pick", "expected Pick"),
+            (
+                "Pick config next; design t; endconfig",
+                "config",
+                "expected end of configuration",
+            ),
+        ] {
+            let src = format!("config Pick; design t; endconfig : /* label */\r\n  {ending}");
+            let errors = parse_config(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{src}");
+            let err = &errors[0];
+            assert_eq!(err.code, "VAMS-PAR001");
+            assert_eq!(err.span.line, 2);
+            assert_eq!(&src[err.span.start..err.span.end], token);
+            assert!(err.message.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn indexed_instance_rules_preserve_literal_digits_and_selector_spans() {
+        let selector = "Chip . Xbank [ 02 ][1] . Xbit[3]";
+        let src = format!(
+            "config c; design work.Chip;
+             instance {selector} use models.svrnm;
+             instance Chip.Xbank[2][1].Xbit[3] liblist rtl spice;
+             endconfig"
+        );
+        let cfg = parse_config(&src).unwrap();
+        let binding = &cfg.bindings[0];
+        assert_eq!(binding.instance, "Chip.Xbank[02][1].Xbit[3]");
+        assert_eq!(&src[binding.span.start..binding.span.end], selector);
+        let duplicate = src.replace("[ 02 ]", "[ 2 ]");
+        assert_eq!(parse_config(&duplicate).unwrap_err()[0].code, "VAMS-CFG003");
+        for invalid in ["[]", "[3:0]", "[-1]", "[0.5]", "[1k]", "[i]", "[2"] {
+            let bad = src.replace("[ 02 ]", invalid);
+            let err = &parse_config(&bad).unwrap_err()[0];
+            assert!(err.message.contains("instance index"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_config_identifiers_point_only_to_the_bad_component() {
+        for (rule, token) in [
+            ("instance Chip.bank.$bad use rtl;", "$bad"),
+            ("cell work.real liblist spice;", "real"),
+            ("instance Chip.pad use models.config;", "config"),
+            ("default liblist rtl use;", "use"),
+        ] {
+            let src = format!("config c; design work.Chip;\r\n  {rule}\r\nendconfig");
+            let errors = parse_config(&src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{rule}");
+            let err = &errors[0];
+            assert_eq!(err.code, "VAMS-CFG001", "{err}");
+            assert_eq!(err.span.line, 2);
+            assert_eq!(&src[err.span.start..err.span.end], token);
+            assert_eq!(
+                err.message,
+                format!("invalid configuration identifier {token:?}")
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_qualified_cell_spans_the_second_selector_across_comments() {
+        let selector = "work /* library */ .\r\n    Amp";
+        let src = format!(
+            "config c; design work.Chip;\r\ncell work.Amp use rtl;\r\n  cell {selector} liblist spice;\r\nendconfig"
+        );
+        let errors = parse_config(&src).unwrap_err();
+        let err = &errors[0];
+        assert_eq!(err.code, "VAMS-CFG005");
+        assert_eq!(err.message, "duplicate cell work.Amp");
+        assert_eq!((err.span.line, err.span.col), (3, 8));
+        assert_eq!(&src[err.span.start..err.span.end], selector);
+    }
 
     #[test]
     fn instance_root_must_match_the_design_component_exactly() {

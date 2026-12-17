@@ -31,6 +31,7 @@ impl Circuit {
 }
 
 // Retain storage across biases, never the previous topology or tangent.
+#[derive(Debug)]
 pub(super) struct DcScratch {
     components: circuit_components::Components,
     block: BlockScratch,
@@ -45,6 +46,7 @@ impl DcScratch {
     }
 }
 
+#[derive(Debug)]
 struct BlockScratch {
     dense: DenseScratch,
     x: Vec<f64>,
@@ -481,8 +483,8 @@ pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
 
 const STIFF_CONDUCTANCE: f64 = 1e2;
 
-#[derive(Default)]
-struct StiffIslands {
+#[derive(Debug, Default)]
+pub(super) struct StiffIslands {
     visited: Vec<bool>,
     queue: Vec<usize>,
 }
@@ -618,7 +620,9 @@ impl Circuit {
         };
         let flow = &mut w.newton_scratch.flow;
         self.physical_flow_into(t, x, terms, false, w.native.as_ref(), None, flow);
-        let mut islands = StiffIslands::default();
+        // The tangent can change on every iteration. Retain capacity only.
+        let islands = &mut w.newton_scratch.stiff_islands;
+        islands.visited.clear();
         flow.r
             .iter()
             .zip(&flow.scale)

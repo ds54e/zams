@@ -122,12 +122,25 @@ impl VerylManifest {
     /// Read a manifest at the given file path, retaining its location in errors.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
+        // Discovery walks arbitrary ancestor directories. A directory or
+        // named pipe at the nearest manifest must fail before opening it.
+        if !fs::metadata(path).map_err(io_error(path))?.is_file() {
+            return Err(format!(
+                "{}: expected a regular manifest file",
+                path.display()
+            ));
+        }
         let src = fs::read_to_string(path).map_err(io_error(path))?;
-        Self::parse(&src).map_err(|e| format!("{}: {e}", path.display()))
+        Self::parse_at(&src, path)
     }
 
     pub fn parse(src: &str) -> Result<Self, String> {
-        let mut project = false;
+        Self::parse_at(src, Path::new("Veryl.toml"))
+    }
+
+    fn parse_at(src: &str, path: &Path) -> Result<Self, String> {
+        let mut project = None;
+        let at = |line: usize, message: &str| format!("{} line {line}: {message}", path.display());
         let mut keys = BTreeSet::new();
         let mut name = None;
         let mut version = None;
@@ -137,8 +150,9 @@ impl VerylManifest {
         let mut license = None;
         let mut repository = None;
 
-        for (index, line) in src.trim_start_matches('\u{feff}').lines().enumerate() {
-            let error = |msg: &str| format!("Veryl.toml line {}: {msg}", index + 1);
+        let mut lines = src.trim_start_matches('\u{feff}').lines().enumerate();
+        while let Some((index, line)) = lines.next() {
+            let error = |msg: &str| at(index + 1, msg);
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -148,13 +162,13 @@ impl VerylManifest {
                 if header != "[project]" {
                     return Err(error(&format!("unsupported table {header}")));
                 }
-                if project {
+                if project.is_some() {
                     return Err(error("duplicate [project]"));
                 }
-                project = true;
+                project = Some(index + 1);
                 continue;
             }
-            if !project {
+            if project.is_none() {
                 return Err(error("expected [project]"));
             }
             let (key, value) = line
@@ -167,8 +181,17 @@ impl VerylManifest {
             let field_error = |msg: &str| error(&format!("project.{key}: {msg}"));
             let mut rest = value.trim_start();
             match key {
-                "authors" => authors = strings(&mut rest).map_err(field_error)?,
-                "categories" => categories = strings(&mut rest).map_err(field_error)?,
+                "authors" | "categories" => {
+                    let mut row = index;
+                    let values = strings(rest, &mut lines, &mut row)
+                        .map_err(|msg| at(row + 1, &format!("project.{key}: {msg}")))?;
+                    if key == "authors" {
+                        authors = values;
+                    } else {
+                        categories = values;
+                    }
+                    continue;
+                }
                 "name" => {
                     let text = string(&mut rest).map_err(field_error)?;
                     if text.is_empty()
@@ -196,12 +219,10 @@ impl VerylManifest {
                 return Err(field_error("unexpected trailing text"));
             }
         }
-        if !project {
-            return Err("Veryl.toml: missing [project]".into());
-        }
+        let header = project.ok_or_else(|| at(1, "missing [project]"))?;
         Ok(Self {
-            name: name.ok_or("Veryl.toml: missing project.name")?,
-            version: version.ok_or("Veryl.toml: missing project.version")?,
+            name: name.ok_or_else(|| at(header, "missing project.name"))?,
+            version: version.ok_or_else(|| at(header, "missing project.version"))?,
             authors,
             categories,
             description,
@@ -237,24 +258,43 @@ fn string(rest: &mut &str) -> Result<String, &'static str> {
     Err("unterminated string")
 }
 
-fn strings(rest: &mut &str) -> Result<Vec<String>, &'static str> {
-    *rest = rest
+fn strings<'a>(
+    rest: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+    row: &mut usize,
+) -> Result<Vec<String>, &'static str> {
+    let mut rest = rest
         .strip_prefix('[')
         .ok_or("expected string array")?
         .trim_start();
     let mut result = Vec::new();
-    while !rest.starts_with(']') {
-        result.push(string(rest)?);
-        let Some(next) = rest.strip_prefix(',') else {
-            break;
-        };
-        *rest = next.trim_start();
+    let mut need_comma = false;
+    loop {
+        // Only consume comments and line breaks between tokens. A '#' or
+        // ']' inside a quoted author belongs to that string.
+        while rest.is_empty() || rest.starts_with('#') {
+            let (index, line) = lines.next().ok_or("unterminated string array")?;
+            *row = index;
+            rest = line.trim_start();
+        }
+        if let Some(tail) = rest.strip_prefix(']') {
+            let tail = tail.trim_start();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return Err("unexpected trailing text");
+            }
+            return Ok(result);
+        }
+        if need_comma {
+            rest = rest
+                .strip_prefix(',')
+                .ok_or("expected ',' or ']'")?
+                .trim_start();
+            need_comma = false;
+            continue;
+        }
+        result.push(string(&mut rest)?);
+        need_comma = true;
     }
-    *rest = rest
-        .strip_prefix(']')
-        .ok_or("expected ',' or ']'")?
-        .trim_start();
-    Ok(result)
 }
 
 fn semver(version: &str) -> bool {
@@ -287,6 +327,62 @@ fn semver(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_string_errors_keep_the_physical_line_and_field() {
+        let prefix = "[project]\r\nname='ip'\r\nversion='1.0.0'\r\n\
+                      categories = [\r\n'logic\\rtl', # ]\r\n\r\n";
+        for (entry, reason) in [
+            (r#""bad\q""#, "unsupported string escape"),
+            ("'bad\u{1f}'", "invalid control character"),
+            ("\"open # ]", "unterminated string"),
+        ] {
+            let src = format!("{prefix}{entry}\r\n]");
+            assert_eq!(
+                VerylManifest::parse(&src).unwrap_err(),
+                format!("Veryl.toml line 7: project.categories: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn closing_array_resumes_project_diagnostics_on_the_next_line() {
+        let prefix = "[project]\nname='ip'\nversion='1.0.0'\nauthors=[\n'A',\n] # done\n";
+        for (line, reason) in [
+            ("authors = []", "duplicate project.authors"),
+            ("[project] # again", "duplicate [project]"),
+            ("[build] # unsupported", "unsupported table [build]"),
+        ] {
+            assert_eq!(
+                VerylManifest::parse(&format!("{prefix}{line}")).unwrap_err(),
+                format!("Veryl.toml line 7: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_metadata_preserves_quoted_delimiters_and_error_lines() {
+        let header = "\u{feff}[project]\r\nname='ip'\r\nversion='0.6.0'\r\n";
+        let manifest = VerylManifest::parse(&format!(
+            "{header}authors = [ # ignored ]\r\n 'A #1',\r\n\r\n \"B, ]\",\r\n] # done\r\ncategories = [\n'logic'\n]\nlicense='MIT'"
+        )).unwrap();
+        assert_eq!(manifest.authors, ["A #1", "B, ]"]);
+        assert_eq!(manifest.categories, ["logic"]);
+        assert_eq!(manifest.license.as_deref(), Some("MIT"));
+        for (tail, reason) in [
+            ("'B']", "expected ',' or ']'"),
+            (", 'B'", "unterminated string array"),
+            (", 'B' ] junk", "unexpected trailing text"),
+            (", 12 ]", "expected quoted string"),
+        ] {
+            let src = format!("{header}authors = [\n'A' # comment\n{tail}");
+            let err = VerylManifest::parse(&src).unwrap_err();
+            assert!(
+                err.contains(&format!("line 6: project.authors: {reason}")),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn discovers_nearest_project_from_file_or_directory() -> Result<(), Box<dyn std::error::Error>>
@@ -326,6 +422,27 @@ mod tests {
                 "{err}"
             );
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn non_file_manifest_blocks_discovery_of_parent_project(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("zams-veryl-nonfile-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        fs::write(
+            root.join("Veryl.toml"),
+            "[project]\nname='outer'\nversion='1.0.0'",
+        )?;
+        let nearest = root.join("child/Veryl.toml");
+        fs::create_dir_all(&nearest)?;
+        let err = VerylProject::discover(root.join("child")).unwrap_err();
+        assert!(
+            err.contains(&nearest.display().to_string()) && err.contains("regular manifest file"),
+            "{err}"
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }

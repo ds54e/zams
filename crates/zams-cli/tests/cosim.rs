@@ -5,6 +5,10 @@ use std::{
 };
 use zams_cli::xwf2::Reader;
 
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
+
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -56,10 +60,13 @@ impl Bench {
         )
     }
     fn recording(&self, deck: &str, top: &str, id: &str, options: &[&str]) -> String {
+        success(self.recording_output(deck, top, id, options))
+    }
+    fn recording_output(&self, deck: &str, top: &str, id: &str, options: &[&str]) -> Output {
         let wave = format!("{id}.xwf2");
         let events = format!("{id}.events");
         let paths = ["--wave", &wave, "--event-log", &events];
-        success(self.cosim_top(deck, top, &[options, &paths].concat()))
+        self.cosim_top(deck, top, &[options, &paths].concat())
     }
     fn bytes(&self, file: &str) -> Vec<u8> {
         fs::read(self.0.join(file)).unwrap()
@@ -458,6 +465,150 @@ endmodule",
             b.bytes(&format!("second.{ext}"))
         );
     }
+}
+
+#[test]
+fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
+    use std::io::Cursor;
+    use zams_cli::fst::{
+        Kind::{Real, Wire},
+        Writer,
+    };
+
+    let b = wire_and_eenet_pulse();
+    b.recording(
+        "dut.sp",
+        "sar",
+        "pulse",
+        &[
+            "--tick",
+            "100fs",
+            "--wave-grid",
+            "uniform",
+            "--fst-out",
+            "live.fst",
+        ],
+    );
+
+    // Only the event log sees the pulse. The sampled node voltages stay flat
+    // even when the receiver and the Norton words change between rows.
+    let mut wave = b.wave("pulse.xwf2");
+    assert_eq!(column(&mut wave, "time_s"), [0., 4e-12]);
+    assert_eq!(column(&mut wave, "d(pad__out)"), [3., 3.]);
+    assert_eq!(column(&mut wave, "r(bias)"), [0., 0.]);
+    let vars = [
+        ("v(0)", Real),
+        ("v(b)", Real),
+        ("v(p)", Real),
+        ("v(vdd)", Real),
+        ("d(pad__out)", Wire),
+        ("d(pad__oe)", Wire),
+        ("d(pad)", Wire),
+        ("r(bias)", Real),
+        ("r(bias__g)", Real),
+        ("r(bias__j)", Real),
+    ];
+    let idle = [0., 0., 0., 1., 3., 0., 0., 0., 0., 0.];
+    let active = [0., 0., 0., 1., 1., 1., 1., 1., 0.25, 0.5];
+    let export = ["wave", "export", "pulse.xwf2", "--format", "fst"];
+    for (out, events) in [
+        ("merged.fst", &["--events", "pulse.events"][..]),
+        ("samples.fst", &[]),
+    ] {
+        success(b.run(&[&export[..], &["--out", out], events].concat()));
+        let mut expected = Cursor::new(Vec::new());
+        let mut writer = Writer::new(&mut expected, &vars).unwrap();
+        writer.row(0, &idle).unwrap();
+        if !events.is_empty() {
+            writer.row(1200, &active).unwrap();
+            writer.row(2700, &idle).unwrap();
+            assert_eq!(b.bytes("live.fst"), b.bytes(out));
+        }
+        writer.row(4000, &idle).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(b.bytes(out), expected.into_inner(), "{out}");
+    }
+}
+
+fn wire_and_eenet_pulse() -> Bench {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "pulse\nVdd vdd 0 1\nRpull p 0 1k\nRb b 0 4\n.tran 1p 4p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"sample_ps":4,"io_udn":[{"port":"bias","node":"b"}],
+           "io":[{"port":"pad","node":"p","rhi":5,"tr_ps":0}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_ee_pkg::*;
+module sar(inout EEnet bias, inout wire pad);
+    reg en = 0;
+    assign bias = ee_thv(en, 2.0, 4.0);
+    assign pad = en ? 1'b1 : 1'bz;
+    initial begin #1.2 en = 1; #1.5 en = 0; end
+endmodule"#,
+    );
+    b
+}
+
+#[test]
+fn chained_checkpoints_preserve_fst_pulse_between_xwf2_rows() {
+    let b = wire_and_eenet_pulse();
+    let run = |name: &str, extra: &[&str], cut_fs: Option<u64>| {
+        let fst = format!("{name}.fst");
+        let flags = [
+            "--tick",
+            "100fs",
+            "--wave-grid",
+            "uniform",
+            "--fst-out",
+            &fst,
+        ];
+        let out = b.recording_output("dut.sp", "sar", name, &[&flags[..], extra].concat());
+        if let Some(fs) = cut_fs {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("saved cosim checkpoint at {fs} fs")),
+                "{name}: {err}"
+            );
+        }
+        success(out);
+    };
+    run("cold", &[], None);
+    // The pulse rises at 1200 fs and falls at 2700 fs. Neither edge is
+    // sampled, so the second checkpoint must carry both events in its prefix.
+    run("rise", &["--save-at", "1", "rise.ckpt"], Some(1200));
+    run("direct", &["--save-at", "2", "direct.ckpt"], Some(2700));
+    run(
+        "chained",
+        &["--restore", "rise.ckpt", "--save-at", "2", "chained.ckpt"],
+        Some(2700),
+    );
+    run("restored", &["--restore", "chained.ckpt"], None);
+    assert!(
+        b.bytes("direct.ckpt") == b.bytes("chained.ckpt"),
+        "checkpoint differs at falling edge"
+    );
+    assert_eq!(column(&mut b.wave("restored.xwf2"), "time_s"), [0., 4e-12]);
+    for ext in ["xwf2", "events", "fst"] {
+        let cold = b.bytes(&format!("cold.{ext}"));
+        for name in ["rise", "direct", "chained", "restored"] {
+            assert!(
+                b.bytes(&format!("{name}.{ext}")) == cold,
+                "{name}.{ext} differs from cold"
+            );
+        }
+    }
+    let export = ["wave", "export", "restored.xwf2", "--format", "fst"];
+    success(b.run(&[&export[..], &["--out", "samples.fst"]].concat()));
+    let merged = ["--events", "restored.events", "--out", "merged.fst"];
+    success(b.run(&[&export[..], &merged].concat()));
+    assert_ne!(b.bytes("samples.fst"), b.bytes("merged.fst"));
+    assert_eq!(b.bytes("merged.fst"), b.bytes("cold.fst"));
 }
 
 #[test]
@@ -1355,6 +1506,9 @@ fn icarus_native_real_acmi_closed_loop() {
     }
 }
 
+#[path = "cosim/acmi.rs"]
+mod acmi;
+
 #[path = "cosim/sv_top.rs"]
 mod sv_top;
 
@@ -1380,6 +1534,21 @@ mod sweep;
 #[cfg(unix)]
 #[path = "cosim/checkpoint.rs"]
 mod checkpoint;
+
+#[path = "cosim/ie_report.rs"]
+mod ie_report;
+
+#[path = "../../zams-solve/tests/support/json.rs"]
+#[allow(dead_code)]
+mod json;
+
+#[cfg(unix)]
+#[path = "cosim/spice_top.rs"]
+mod spice_top;
+
+#[cfg(unix)]
+#[path = "cosim/open_pdk.rs"]
+mod open_pdk;
 
 #[test]
 fn solver_overrides_match_deck_settings_and_preserve_default_tran() {

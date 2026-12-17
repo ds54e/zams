@@ -3,8 +3,8 @@ use crate::{InstanceBuilder, OsdiError, Result, ScatterMap, SlotClass};
 use libloading::Library;
 #[cfg(unix)]
 use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
-use std::collections::HashMap;
-use std::ffi::{CStr, c_char};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, c_char, c_void};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -115,49 +115,81 @@ impl FileStamp {
 }
 
 #[derive(Clone)]
-struct Digests {
+struct ImageDigest {
     sha256: String,
-    fnv1a64: u64,
 }
 
-// Fold the same chunks into the legacy archive fingerprint as the SHA reader
-// fills its buffer. Neither digest needs a second pass or a file-sized Vec.
-struct Fingerprint<R> {
-    reader: R,
-    fnv1a64: u64,
-}
+impl ImageDigest {
+    fn read(reader: impl Read) -> io::Result<Self> {
+        Ok(Self {
+            sha256: sha256::digest(BufReader::new(reader))?,
+        })
+    }
 
-impl<R: Read> Read for Fingerprint<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        for &byte in &buf[..n] {
-            self.fnv1a64 = (self.fnv1a64 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-        Ok(n)
+    fn file_hash(&self) -> u64 {
+        u64::from_str_radix(&self.sha256[..16], 16).expect("SHA-256 hex prefix")
     }
 }
 
-impl Digests {
-    fn read(reader: impl Read) -> io::Result<Self> {
-        let mut input = Fingerprint {
-            reader,
-            fnv1a64: 0xcbf29ce484222325,
-        };
-        let sha256 = sha256::digest(BufReader::new(&mut input))?;
-        Ok(Self {
-            sha256,
-            fnv1a64: input.fnv1a64,
-        })
+// Split receipt/load callers pass only a path. A descriptor can still be
+// written in place, so a digest can be reused only after exact comparison.
+// Bound abandoned receipts (including standalone file_sha256 calls) across
+// all paths. Never keep a resident Arc alive for a receipt.
+struct Receipt {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    digest: ImageDigest,
+}
+
+const RECEIPT_BYTES: usize = 32 * 1024 * 1024;
+static RECEIPTS: Mutex<VecDeque<Receipt>> = Mutex::new(VecDeque::new());
+
+impl Receipt {
+    fn take(path: &Path) -> Option<Self> {
+        let mut receipts = RECEIPTS.lock().unwrap_or_else(|p| p.into_inner());
+        let i = receipts.iter().position(|r| r.path == path)?;
+        receipts.remove(i)
+    }
+
+    fn save(self) {
+        let mut receipts = RECEIPTS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut size = receipts.iter().map(|r| r.bytes.capacity()).sum::<usize>();
+        while receipts.len() >= 16 || size + self.bytes.capacity() > RECEIPT_BYTES {
+            let Some(old) = receipts.pop_front() else {
+                return;
+            };
+            size -= old.bytes.capacity();
+        }
+        receipts.push_back(self);
+    }
+
+    fn verify(self, mut reader: impl Read) -> io::Result<ImageDigest> {
+        let mut buf = [0; 16384];
+        let mut matched = 0;
+        for chunk in self.bytes.chunks(buf.len()) {
+            let part = &mut buf[..chunk.len()];
+            reader.read_exact(part)?;
+            if part != chunk {
+                // A standalone fingerprint does not pin a path. Hash the
+                // current contents without rereading the identical prefix.
+                let prefix = &self.bytes[..matched];
+                return ImageDigest::read(prefix.chain(&*part).chain(reader));
+            }
+            matched += chunk.len();
+        }
+        if reader.read(&mut buf[..1])? != 0 {
+            return Err(io::Error::other("OSDI file changed during load"));
+        }
+        Ok(self.digest)
     }
 }
 
 #[derive(Default)]
 struct RegistryEntry {
-    verified: Option<(FileStamp, Digests)>,
     library: Weak<OsdiLibrary>,
     // Arc::into_inner can invalidate the wrapper's Weak while dlopen still
     // owns the image. All handles for this path share a separate lifetime.
-    resident: Weak<Digests>,
+    resident: Weak<ImageDigest>,
 }
 
 // Serialize first loads of one canonical path only. Never hold the map lock
@@ -181,26 +213,121 @@ fn registry_entry(path: &Path) -> Arc<Mutex<RegistryEntry>> {
 }
 
 impl RegistryEntry {
-    fn verify(&mut self, path: &Path) -> io::Result<&Digests> {
-        let stamp = FileStamp::read(fs::metadata(path)?)?;
-        // Without a Unix file identity, length and mtime alone cannot
-        // distinguish a replacement copied with preserved timestamps.
-        if !cfg!(unix) || !self.verified.as_ref().is_some_and(|(old, _)| old == &stamp) {
-            let file = File::open(path)?;
-            stamp.check(file.metadata()?)?;
-            let hashes = Digests::read(&file)?;
-            stamp.check(file.metadata()?)?;
-            stamp.check(fs::metadata(path)?)?;
-            // Rebuilding identical bytes is fine. For a changed image,
-            // dlopen could return the old mapping under the new digest.
-            if let Some(live) = self.resident.upgrade()
-                && live.sha256 != hashes.sha256
+    fn verify(
+        &self,
+        path: &Path,
+        image: &Path,
+        for_receipt: bool,
+    ) -> io::Result<(FileStamp, Arc<ImageDigest>)> {
+        // Stamps can detect a change during a read, but even ctime can
+        // repeat on coarse filesystems. Verify every byte, even on a hit.
+        let file = File::open(image)?;
+        let stamp = FileStamp::read(file.metadata()?)?;
+        let previous = Receipt::take(path);
+        let mut snapshot = None;
+        let digest =
+            if for_receipt && stamp.len < RECEIPT_BYTES as u64 && self.resident.strong_count() == 0
             {
+                let mut bytes = Vec::with_capacity(stamp.len as usize + 1);
+                (&file).take(stamp.len + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != stamp.len {
+                    return Err(io::Error::other("OSDI file changed during load"));
+                }
+                let digest = match previous {
+                    Some(r) if r.bytes == bytes => r.digest,
+                    _ => ImageDigest {
+                        sha256: sha256::digest(bytes.as_slice())?,
+                    },
+                };
+                snapshot = Some(bytes);
+                digest
+            } else if let Some(r) = previous.filter(|r| r.bytes.len() as u64 == stamp.len) {
+                r.verify(&file)?
+            } else {
+                ImageDigest::read(&file)?
+            };
+        stamp.check(file.metadata()?)?;
+        stamp.check(fs::metadata(image)?)?;
+        // dlopen can return an existing mapping. Keep its guard alive
+        // across the load, including when the wrapper was moved out of Arc.
+        if let Some(live) = self.resident.upgrade() {
+            if live.sha256 != digest.sha256 {
                 return Err(io::Error::other("OSDI file changed while still loaded"));
             }
-            self.verified = Some((stamp, hashes));
+            return Ok((stamp, live));
         }
-        Ok(&self.verified.as_ref().unwrap().1)
+        if let Some(bytes) = snapshot {
+            Receipt {
+                path: path.to_owned(),
+                bytes,
+                digest: digest.clone(),
+            }
+            .save();
+        }
+        Ok((stamp, Arc::new(digest)))
+    }
+}
+
+// A pathname check after dlopen is too late for constructors. Seal the
+// snapshot before hashing it, then pass that same image to the loader.
+#[cfg(target_os = "linux")]
+struct SealedImage {
+    file: File,
+    path: PathBuf,
+    source: FileStamp,
+}
+
+#[cfg(target_os = "linux")]
+impl SealedImage {
+    fn create_memfd(mut create: impl FnMut(u32) -> io::Result<File>) -> io::Result<File> {
+        const MFD_CLOEXEC: u32 = 1;
+        const MFD_ALLOW_SEALING: u32 = 2;
+        const MFD_EXEC: u32 = 0x0010;
+        const EINVAL: i32 = 22;
+
+        // vm.memfd_noexec=1 requires explicit execution for dlopen. Only
+        // retry on older kernels that reject the unknown MFD_EXEC flag.
+        let flags = MFD_CLOEXEC | MFD_ALLOW_SEALING;
+        match create(flags | MFD_EXEC) {
+            Err(e) if e.raw_os_error() == Some(EINVAL) => create(flags),
+            result => result,
+        }
+    }
+
+    fn copy(path: &Path) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        unsafe extern "C" {
+            fn memfd_create(name: *const c_char, flags: u32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_ADD_SEALS: i32 = 1033;
+        const SEAL_WRITE_GROW_SHRINK_SEAL: i32 = 0x0f;
+
+        let mut input = File::open(path)?;
+        let source = FileStamp::read(input.metadata()?)?;
+        let mut file = Self::create_memfd(|flags| {
+            // SAFETY: the name is NUL terminated and a successful call returns
+            // a new descriptor owned solely by the File below.
+            let fd = unsafe { memfd_create(c"zams-osdi".as_ptr(), flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })?;
+        let fd = file.as_raw_fd();
+        if io::copy(&mut (&mut input).take(source.len), &mut file)? != source.len {
+            return Err(io::Error::other("OSDI file changed during load"));
+        }
+        source.check(input.metadata()?)?;
+        // SAFETY: F_ADD_SEALS takes an integer bit mask on this live fd.
+        if unsafe { fcntl(fd, F_ADD_SEALS, SEAL_WRITE_GROW_SHRINK_SEAL) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            path: format!("/proc/self/fd/{fd}").into(),
+            source,
+        })
     }
 }
 
@@ -324,6 +451,7 @@ pub(crate) struct Model {
 // Independent deck builders now acquire references to the same library.
 #[repr(align(64))]
 pub struct OsdiLibrary {
+    pub(crate) eval_batch: Option<EvalBatch>,
     pub(crate) explicit_residuals: bool,
     pub(crate) stateless_instance: bool,
     pub(crate) time_independent_charge: bool,
@@ -333,9 +461,12 @@ pub struct OsdiLibrary {
     pub(crate) models: Vec<Model>,
     pub(crate) configured: Mutex<crate::arena::ModelCache>,
     _library: Library,
+    // Keep the /proc/self/fd name unique until dlclose.
+    #[cfg(target_os = "linux")]
+    _image: Option<File>,
     // Fields drop in declaration order. Keep the registry guard alive
     // through dlclose, even when this value moves out of its Arc.
-    digests: Option<Arc<Digests>>,
+    digest: Option<Arc<ImageDigest>>,
 }
 
 pub(crate) fn invalid(s: impl Into<String>) -> OsdiError {
@@ -349,6 +480,70 @@ unsafe fn symbol<T>(lib: &Library, name: &'static str) -> Result<*mut T> {
         return Err(invalid(name));
     }
     Ok(*p)
+}
+
+// A lookup can resolve a dependency's symbol or a forwarded export. Compare
+// loaded image bases, since even identical paths can describe distinct loads.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "android"
+))]
+fn image_base(address: *const c_void) -> Option<*mut c_void> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> std::ffi::c_int;
+    }
+    let mut info = DlInfo::default();
+    // SAFETY: info matches the native Dl_info layout. We only compare bases
+    // while the library is loaded and never dereference the returned pointers.
+    let ok = unsafe { dladdr(address, &mut info) };
+    (ok != 0 && !info.dli_fbase.is_null()).then_some(info.dli_fbase)
+}
+
+// Other Unix targets need not provide dladdr or the same Dl_info ABI.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "android"
+    ))
+))]
+fn image_base(_: *const c_void) -> Option<*mut c_void> {
+    None
+}
+
+#[cfg(windows)]
+fn image_base(address: *const c_void) -> Option<*mut c_void> {
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
+    }
+    let flags =
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: FROM_ADDRESS treats the second argument as an address.
+    // The library stays loaded throughout the comparison.
+    let ok = unsafe { GetModuleHandleExW(flags, address.cast(), &mut module) };
+    (ok != 0 && !module.is_null()).then_some(module)
 }
 
 // Native provenance and allocation lengths are part of the load contract.
@@ -425,13 +620,12 @@ fn check_module_flags(flags: u32) -> Result<()> {
 }
 
 unsafe fn read_models(
-    lib: &Library,
+    base_ptr: *const u8,
+    stride: usize,
     version: AbiVersion,
     count: usize,
-) -> Result<(usize, Vec<Model>)> {
-    let stride = unsafe { descriptor_stride(lib, version)? };
+) -> Result<Vec<Model>> {
     // symbol rejects null. All allowed strides preserve 8-byte alignment.
-    let base_ptr = unsafe { symbol::<u8>(lib, "OSDI_DESCRIPTORS")? };
     if !base_ptr.addr().is_multiple_of(8)
         || count
             .checked_mul(stride)
@@ -506,33 +700,36 @@ unsafe fn read_models(
             models.push(model);
         }
     }
-    Ok((stride, models))
+    Ok(models)
 }
 
 impl OsdiLibrary {
-    /// FNV-1a of the library file, if loaded from a readable path.
+    /// First eight SHA-256 bytes as a big-endian integer, for compact fingerprints.
+    /// Use [Self::sha256] for identity checks.
     pub fn file_hash(&self) -> Option<u64> {
-        self.digests.as_ref().map(|d| d.fnv1a64)
+        self.digest.as_ref().map(|d| d.file_hash())
     }
 
     /// SHA-256 of the same file bytes used for [Self::file_hash].
     pub fn sha256(&self) -> Option<&str> {
-        self.digests.as_ref().map(|d| d.sha256.as_str())
+        self.digest.as_ref().map(|d| d.sha256.as_str())
     }
 
-    /// Hash a receipt's artifact before running any native code. A subsequent
-    /// load reuses both digests only while the file identity remains unchanged.
+    /// Hash an artifact without running native code. This does not pin a
+    /// path to a digest. Use [Self::load_with_sha256] to enforce a receipt.
     pub fn file_sha256(path: &Path) -> io::Result<String> {
         let path = path.canonicalize()?;
         let slot = registry_entry(&path);
-        let mut entry = slot.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(entry.verify(&path)?.sha256.clone())
+        let entry = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let (_, digest) = entry.verify(&path, &path, true)?;
+        Ok(digest.sha256.clone())
     }
 
     /// Identify the PSP103VA descriptor in the pinned SG13G2 toolchain image.
     pub fn is_pinned_psp103(&self, descriptor: &str) -> bool {
-        self.file_hash() == Some(0x5b00_515a_9aa0_55ba)
-            && descriptor.eq_ignore_ascii_case("PSP103VA")
+        const PSP103_SHA256: &str =
+            "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48";
+        self.sha256() == Some(PSP103_SHA256) && descriptor.eq_ignore_ascii_case("PSP103VA")
     }
 
     /// Load native code, validate its metadata and qualify every default model at
@@ -557,35 +754,99 @@ impl OsdiLibrary {
     /// after relocation. OSDI does not
     /// describe private pointers, external mutable state, or an instance destructor.
     /// Native code may not retain temporary arguments or change registered callbacks.
+    /// If exported, ZAMS_OSDI_EVAL_BATCH_V1 must follow the BatchLane ABI
+    /// in abi.rs, treat common parameters as read-only, and implement eval
+    /// followed by the requested additive loads in lane order. It must stop
+    /// on fatal, finish or stop before loading that lane or touching later ones.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
-        let supplied = path.as_ref();
+        // SAFETY: the caller provides the native library contract above.
+        unsafe { Self::load_inner(path.as_ref(), None) }
+    }
+
+    /// Check the complete file against a lowercase hexadecimal SHA-256
+    /// receipt before dlopen or reuse of a live library, in one pass.
+    /// A bare name is resolved as a file in the current directory.
+    /// On Linux a new image is loaded from a sealed memfd. Dependencies
+    /// must be independently trusted and discoverable without the original
+    /// directory as `$ORIGIN`.
+    ///
+    /// # Safety
+    /// The native library contract of [Self::load] applies.
+    pub unsafe fn load_with_sha256(path: impl AsRef<Path>, expected: &str) -> Result<Arc<Self>> {
+        // SAFETY: same contract as load, with an additional digest check.
+        unsafe { Self::load_inner(path.as_ref(), Some(expected)) }
+    }
+
+    /// Use [Self::load_with_sha256] for a supplied receipt, or [Self::load]
+    /// when no receipt applies.
+    ///
+    /// # Safety
+    /// The native library contract of [Self::load] applies.
+    pub unsafe fn load_with_optional_sha256(
+        path: impl AsRef<Path>,
+        expected: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        match expected {
+            Some(sha) => unsafe { Self::load_with_sha256(path, sha) },
+            None => unsafe { Self::load(path) },
+        }
+    }
+
+    unsafe fn load_inner(supplied: &Path, expected: Option<&str>) -> Result<Arc<Self>> {
+        let load_error = |e: io::Error| OsdiError::LoadFailed(e.to_string());
         // A bare loader search name need not refer to the file in cwd.
-        let canonical = supplied
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|_| supplied.canonicalize().ok());
+        let explicit_path = supplied.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        let canonical = (expected.is_some() || explicit_path)
+            .then(|| supplied.canonicalize())
+            .transpose()
+            .map_err(load_error)?;
         let path = canonical.as_deref().unwrap_or(supplied);
         let slot = canonical.as_ref().map(|p| registry_entry(p));
         let mut entry = slot
             .as_ref()
             .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()));
-        let load_error = |e: io::Error| OsdiError::LoadFailed(e.to_string());
-        let digests = if let Some(entry) = &mut entry {
-            if let Some(library) = entry.library.upgrade() {
-                entry.verify(path).map_err(load_error)?;
-                return Ok(library);
-            }
-            let resident = entry.resident.upgrade();
-            let hashes = entry.verify(path).map_err(load_error)?;
-            Some(resident.unwrap_or_else(|| Arc::new(hashes.clone())))
+        let live = entry.as_ref().and_then(|e| e.library.upgrade());
+        #[cfg(target_os = "linux")]
+        let sealed = (expected.is_some() && live.is_none())
+            .then(|| SealedImage::copy(path))
+            .transpose()
+            .map_err(load_error)?;
+        #[cfg(target_os = "linux")]
+        let image = sealed.as_ref().map_or(path, |s| s.path.as_path());
+        #[cfg(not(target_os = "linux"))]
+        let image = path;
+        // Deny writes and replacement from before verification through LoadLibraryExW.
+        #[cfg(windows)]
+        let _guard = if expected.is_some() {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            Some(
+                File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(path)
+                    .map_err(load_error)?,
+            )
         } else {
             None
+        };
+        let (stamp, digest) = if let Some(entry) = &entry {
+            let (stamp, digest) = entry.verify(path, image, false).map_err(load_error)?;
+            if expected.is_some_and(|sha| sha != digest.sha256) {
+                return Err(OsdiError::LoadFailed("OSDI SHA-256 mismatch".into()));
+            }
+            if let Some(library) = live {
+                return Ok(library);
+            }
+            (Some(stamp), Some(digest))
+        } else {
+            (None, None)
         };
         #[cfg(target_os = "linux")]
         preload_libm()?;
         #[cfg(unix)]
         let lib =
-            unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(Library::from);
+            unsafe { UnixLibrary::open(Some(image), RTLD_NOW | RTLD_LOCAL) }.map(Library::from);
         #[cfg(windows)]
         let lib = {
             use libloading::os::windows::{
@@ -615,52 +876,82 @@ impl OsdiLibrary {
                 _ => return Err(OsdiError::UnsupportedVersion { major, minor }),
             };
             #[cfg(target_os = "linux")]
-            if let Some(entry) = &entry
-                && entry.resident.strong_count() == 0
+            if let (Some(entry), Some(stamp), Some(digest)) = (&entry, &stamp, &digest)
+                && (sealed.is_some() || entry.resident.strong_count() == 0)
             {
-                let (stamp, hashes) = entry.verified.as_ref().unwrap();
                 stamp
-                    .check_mapping(minor_ptr.addr(), &hashes.sha256)
+                    .check_mapping(minor_ptr.addr(), &digest.sha256)
                     .map_err(load_error)?;
             }
             let count = *symbol::<u32>(&lib, "OSDI_NUM_DESCRIPTORS")?;
             if count == 0 {
                 return Err(OsdiError::NullDescriptor);
             }
-            let (descriptor_stride, models) = read_models(&lib, version, count as usize)?;
+            // Report an invalid ABI size even if the descriptor array is absent.
+            let descriptor_stride = descriptor_stride(&lib, version)?;
+            let descriptors = symbol::<u8>(&lib, "OSDI_DESCRIPTORS")?;
+            let models = read_models(descriptors, descriptor_stride, version, count as usize)?;
             static REGISTER: Mutex<()> = Mutex::new(());
             {
                 let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
                 crate::limiter::register(&lib)?;
             }
-            let declares = |symbol: &[u8]| {
-                lib.get::<*const u32>(symbol)
-                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p == 1)
+            let descriptor_base = image_base(descriptors.cast());
+            let local = |address: *const c_void| {
+                !address.is_null()
+                    && descriptor_base.is_some_and(|base| image_base(address) == Some(base))
             };
+            let marker = |symbol: &[u8]| {
+                lib.get::<*const u32>(symbol)
+                    .ok()
+                    .filter(|p| local(p.cast()) && p.is_aligned())
+                    .map(|p| **p)
+            };
+            // V1 shares analysis inputs across a single descriptor. Step
+            // bounds, dt/accept and value tables require host work between
+            // callbacks, so keep them on the standard descriptor path.
+            let eval_batch = match models.as_slice() {
+                [m] if version != AbiVersion::V0_5
+                    && m.bound == u32::MAX
+                    && matches!(m.jacobian, JacobianSource::Loaders(..)) =>
+                {
+                    lib.get::<Option<EvalBatch>>(b"ZAMS_OSDI_EVAL_BATCH_V1")
+                        .ok()
+                        .and_then(|f| *f)
+                        .filter(|&f| local(f as *const c_void))
+                }
+                _ => None,
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(snapshot) = &sealed {
+                snapshot
+                    .source
+                    .check(fs::metadata(path).map_err(load_error)?)
+                    .map_err(load_error)?;
+            }
+            if let Some(stamp) = stamp {
+                stamp
+                    .check(fs::metadata(image).map_err(load_error)?)
+                    .map_err(load_error)?;
+            }
             let library = Arc::new(Self {
                 version,
+                eval_batch,
                 // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
-                explicit_residuals: lib.get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS").is_ok(),
-                time_independent_charge: declares(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE"),
-                time_independent_stamp: declares(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP"),
-                stateless_instance: lib
-                    .get::<*const u32>(b"ZAMS_OSDI_STATELESS_INSTANCE")
-                    .is_ok_and(|p| !p.is_null() && p.is_aligned() && **p != 0),
-                digests,
+                explicit_residuals: lib
+                    .get::<Data>(b"ZAMS_OSDI_EXPLICIT_RESIDUALS")
+                    .is_ok_and(|p| local(*p)),
+                time_independent_charge: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE") == Some(1),
+                time_independent_stamp: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP") == Some(1),
+                stateless_instance: marker(b"ZAMS_OSDI_STATELESS_INSTANCE").is_some_and(|v| v != 0),
+                digest,
                 descriptor_stride,
                 models,
                 configured: Mutex::default(),
                 _library: lib,
+                #[cfg(target_os = "linux")]
+                _image: sealed.map(|s| s.file),
             });
-            if let Some(entry) = &entry {
-                entry
-                    .verified
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .check(fs::metadata(path).map_err(load_error)?)
-                    .map_err(load_error)?;
-            }
             let cache = crate::QualificationCache::default();
             for (id, model) in library.models.iter().enumerate() {
                 let terminals: Vec<_> = (0..model.terminals as u32).collect();
@@ -679,7 +970,7 @@ impl OsdiLibrary {
                 }
             }
             if let Some(entry) = &mut entry {
-                entry.resident = Arc::downgrade(library.digests.as_ref().unwrap());
+                entry.resident = Arc::downgrade(library.digest.as_ref().unwrap());
                 entry.library = Arc::downgrade(&library);
             }
             Ok(library)
@@ -1135,12 +1426,159 @@ fn collapse_indices_reserve_ground_for_the_second_endpoint() {
 
 #[test]
 fn fingerprints_match_the_sha256_and_fnv1a64_vectors() {
-    let d = Digests::read(&b"abc"[..]).unwrap();
-    assert_eq!(d.fnv1a64, 0xe71fa2190541574b);
+    let d = ImageDigest::read(&b"abc"[..]).unwrap();
+    assert_eq!(d.file_hash(), 0xba78_16bf_8f01_cfea);
     assert_eq!(
         d.sha256,
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+#[test]
+fn receipt_checks_the_entire_stream_including_the_tail() -> io::Result<()> {
+    let original = vec![0x5a; 65537];
+    let digest = ImageDigest::read(original.as_slice())?;
+    let receipt = || Receipt {
+        path: PathBuf::new(),
+        digest: digest.clone(),
+        bytes: original.clone(),
+    };
+    let mut bytes = original.clone();
+    let saved = receipt();
+    let allocation = saved.digest.sha256.as_ptr();
+    let verified = saved.verify(bytes.as_slice())?;
+    assert_eq!(verified.sha256.as_ptr(), allocation);
+    assert_eq!(verified.sha256, digest.sha256);
+    for offset in [0, 16383, 16384, 32769, 65536] {
+        bytes[offset] ^= 1;
+        let current = receipt().verify(bytes.as_slice())?;
+        assert_eq!(current.sha256, sha256::digest(bytes.as_slice())?);
+        assert_ne!(current.sha256, digest.sha256);
+        bytes[offset] ^= 1;
+    }
+    assert!(receipt().verify(&bytes[..65536]).is_err());
+    bytes.push(0);
+    assert!(receipt().verify(bytes.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn checked_image_is_immutable_across_source_replacement() -> io::Result<()> {
+    use std::io::Write;
+    let dir = crate::mock::build_dir();
+    let path = dir.join("model.osdi");
+    fs::write(&path, b"verified")?;
+    let mut image = SealedImage::copy(&path)?;
+    fs::write(&path, b"replaced")?;
+    assert!(image.file.write_all(b"changed").is_err());
+    assert_eq!(fs::read(&image.path)?, b"verified");
+    assert_ne!(fs::read(&path)?, fs::read(&image.path)?);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn checked_load_rejects_changed_receipt_before_dlopen_and_live_reuse() -> io::Result<()> {
+    use std::io::{Seek, Write};
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
+    let path = dir.join("mos4.osdi");
+    let mut file = File::options().append(true).open(&path)?;
+    file.write_all(b"A")?;
+    let modified = file.metadata()?.modified()?;
+    drop(file);
+    let first = OsdiLibrary::file_sha256(&path)?;
+    let mut file = File::options().write(true).open(&path)?;
+    file.seek(io::SeekFrom::End(-1))?;
+    file.write_all(b"B")?;
+    file.set_modified(modified)?;
+    drop(file);
+    let second = sha256::digest(File::open(&path)?)?;
+    assert_ne!(first, second);
+    // SAFETY: the native fixture is unchanged except for a trailer byte.
+    let load = |expected: &str| unsafe { OsdiLibrary::load_with_sha256(&path, expected) };
+    let rejected = || {
+        assert!(matches!(
+            load(&first),
+            Err(OsdiError::LoadFailed(msg)) if msg.contains("SHA-256 mismatch")
+        ))
+    };
+    rejected();
+    let lib = load(&second).unwrap();
+    assert_eq!(lib.sha256(), Some(second.as_str()));
+    #[cfg(target_os = "linux")]
+    assert!(lib._image.is_some());
+    rejected();
+    assert!(Arc::ptr_eq(&lib, &load(&second).unwrap()));
+    drop(lib);
+    fs::remove_dir_all(dir)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memfd_retries_without_exec_only_on_einval() {
+    for (errno, expected) in [(22, &[0x13, 0x03][..]), (13, &[0x13][..])] {
+        let mut attempts = Vec::new();
+        let result = SealedImage::create_memfd(|flags| {
+            attempts.push(flags);
+            Err(io::Error::from_raw_os_error(errno))
+        });
+        assert_eq!(attempts, expected);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_symbol_from_a_dependency_is_ignored() {
+    use crate::mock;
+
+    let dir = mock::build_dir();
+    fs::write(
+        dir.join("markers.h"),
+        "#include <stdint.h>
+         const uint32_t ZAMS_OSDI_EXPLICIT_RESIDUALS = 0;
+         const uint32_t ZAMS_OSDI_TIME_INDEPENDENT_CHARGE = 1;
+         const uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
+         const uint32_t ZAMS_OSDI_STATELESS_INSTANCE = 2;",
+    )
+    .unwrap();
+    mock::compile(
+        &dir,
+        "mock_mos4.c",
+        "provider",
+        &["-Wl,-Bsymbolic", "-include", "markers.h"],
+        true,
+    );
+    let provider = dir.join("provider.osdi");
+    mock::compile(
+        &dir,
+        "mock_resistor.c",
+        "consumer",
+        &["-Wl,--no-as-needed", provider.to_str().unwrap()],
+        true,
+    );
+    // SAFETY: both are trusted fixtures. Only the provider owns a V1 callback.
+    let lib = unsafe { OsdiLibrary::load(dir.join("consumer.osdi")) }.unwrap();
+    assert_eq!(lib.models[0].name, "resistor");
+    // Verify the dynamic linker really found the dependency's export.
+    let symbol = unsafe {
+        lib._library
+            .get::<Option<EvalBatch>>(b"ZAMS_OSDI_EVAL_BATCH_V1")
+    };
+    assert!(symbol.unwrap().is_some());
+    assert!(lib.eval_batch.is_none());
+    assert!(!lib.explicit_residuals);
+    assert!(!lib.time_independent_charge);
+    assert!(!lib.time_independent_stamp);
+    assert!(!lib.stateless_instance);
+
+    // The same markers opt in only the image that defines them.
+    let owner = unsafe { OsdiLibrary::load(provider) }.unwrap();
+    assert!(owner.explicit_residuals);
+    assert!(owner.time_independent_charge);
+    assert!(owner.time_independent_stamp);
+    assert!(owner.stateless_instance);
 }
 
 #[cfg(target_os = "linux")]

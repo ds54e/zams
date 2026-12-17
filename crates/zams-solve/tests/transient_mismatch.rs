@@ -512,3 +512,86 @@ C2 out 0 5f"
     eprintln!("SG13G2 PSP103 crossing and delay worst relative error {worst:e}");
     Ok(())
 }
+
+#[test]
+fn tranmatch_inductive_jump_load_matches_same_grid_difference() -> Result<()> {
+    let run = |osdi_workers| -> Result<_> {
+        let measure = |r: f64, params: &[Param]| -> Result<_> {
+            let c = parse_netlist(&format!(
+                "* inductive startup driving a resistive load
+Iin 0 a SIN(0 1m 25MEG)
+L1 a 0 1u
+G1 0 out a 0 1m
+R1 out 0 {r}"
+            ))?;
+            let out = c.node("out").unwrap();
+            // Freeze every TR-BDF2 stage time across the three runs.
+            let mut sim = simulator(c, 5e-10, osdi_workers)?;
+            assert_eq!(sim.voltage(out), 0.);
+            sim.jump()?;
+            assert!(sim.voltage(out) > 0.1569);
+            let tape = AdjointTape::record(&mut sim, 1e-8)?;
+            let grid: Vec<_> = tape.samples().map(|(t, _)| t.to_bits()).collect();
+            let target = CrossingSpec::new(out, 0.1569, Falling);
+            Ok((grid, tape.crossing_gradient(&target, params, osdi_workers)?))
+        };
+        let params = ["r1", "g1", "l1"].map(primitive);
+        let (grid, center) = measure(1000., &params)?;
+        let (lo_grid, lo) = measure(999.999, &[])?;
+        let (hi_grid, hi) = measure(1000.001, &[])?;
+        assert_eq!(grid, lo_grid);
+        assert_eq!(grid, hi_grid);
+        let fd = (hi.time - lo.time) * (10. / 0.002);
+        // Vout is proportional to R, G and L. Equal fractional
+        // changes therefore give the same crossing derivative.
+        let projected = center.project(&[[(0, 10.)], [(1, 1e-5)], [(2, 1e-8)]], None)?;
+        assert!((projected.output - 3.524608636747e-10).abs() < 1e-20);
+        assert!((fd - 1.22e-9).abs() < 1e-11, "{fd}");
+        let mut bits = grid;
+        bits.extend([projected.output, projected.variance, fd].map(f64::to_bits));
+        for factor in projected.factors {
+            let s = factor.sensitivity;
+            assert!((s / fd - 1.).abs() < 1e-6, "{s} vs {fd}");
+            bits.extend([s, factor.contribution].map(f64::to_bits));
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn tranmatch_startup_preserves_independent_capacitor_bias() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        // Both drives jump by L di/dt = 0.1 V. Only the unbuffered
+        // resistive output can follow the drive instantaneously.
+        let c = parse_netlist(
+            "* parallel measurements
+I1 0 a PWL(0 0 10n 1m)
+L1 a 0 1u
+G1 0 out a 0 1m
+R1 out 0 1k
+I2 0 b PWL(0 0 10n 1m)
+L2 b 0 1u
+G2 0 held b 0 1m
+R2 held 0 1k
+C2 held 0 1p",
+        )?;
+        let out = c.node("out").unwrap();
+        let held = c.node("held").unwrap();
+        let mut sim = simulator(c, 1e-10, workers)?;
+        sim.jump()?;
+        assert!((sim.voltage(out) - 0.1).abs() < 1e-14);
+        assert_eq!(sim.voltage(held), 0.);
+        let tape = AdjointTape::record(&mut sim, 1e-10)?;
+        let mut weights = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        weights[0][out.0] = 1.;
+        weights[0][held.0] = 1.;
+        let gradient = tape.stage_gradient(&weights, &["g1", "g2"].map(primitive), workers)?;
+        assert!((gradient[0].derivative - 100.).abs() < 1e-10);
+        assert_eq!(gradient[1].derivative, 0.);
+        Ok([gradient[0].derivative, gradient[1].derivative].map(f64::to_bits))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

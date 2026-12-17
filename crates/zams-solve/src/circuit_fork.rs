@@ -1,6 +1,11 @@
 //! Mutable solver and model storage for independent branch workers.
 use super::*;
 use crate::fingerprint::Digest;
+use std::path::{Path, PathBuf};
+use zams_osdi::OsdiLibrary;
+
+#[path = "../../zams-cli/src/compile/sha256.rs"]
+mod sha256;
 
 impl Circuit {
     /// Share immutable topology and allocate private Newton, LU and OSDI storage.
@@ -83,6 +88,7 @@ impl Circuit {
                 report.clone_from(arena.purity_report());
             }
             core.stateful = arenas.iter().any(osdi::needs_snapshot);
+            core.disk_limiters = Core::disk_limiters(arenas);
             core.pure_osdi_transient = osdi::pure_osdi_transient(arenas, core.stateful);
             core.replayable_limiters = circuit_probe::replayable_limiters(arenas);
         }
@@ -104,6 +110,7 @@ impl Circuit {
         Self::worker_arenas(&mut self.core, edited, &mut arenas)?;
         native.replace_dc_arenas(&self.core, arenas);
         w.probe_cache = None;
+        w.jacobian_cache = None;
         w.condense = None;
         w.full_direct_solved = false;
         w.constant_devices = None;
@@ -230,12 +237,119 @@ impl Circuit {
         }
     }
 
+    pub(crate) fn check_disk_native(&self) -> Result<()> {
+        self.core.check_disk_native()
+    }
+
+    // Replay the last unlimited stamp locally to recover the Newton limiter
+    // inputs, since snapshot ownership cannot cross arenas.
+    pub(crate) fn replay_limiters(
+        &self,
+        time: f64,
+        x: &[f64],
+        tral: Option<&TralImage>,
+        expected: impl Iterator<Item = f64>,
+    ) -> Result<crate::integrate::NativeImage> {
+        self.check_disk_native()?;
+        let _guard = self.transaction.lock().unwrap();
+        let workspace = self.workspace.lock().unwrap();
+        let native = workspace
+            .native
+            .as_ref()
+            .ok_or_else(|| error("missing native limiter model"))?;
+        let mut arenas = native.pool.lock().unwrap();
+        let before = arenas.native_snapshot();
+        // Avoid touching the live solver's trial buffers and evaluation counters.
+        let result = (|| {
+            // Certified steps evaluate native residuals even for latent devices.
+            // Otherwise each dormant limiter still belongs to its own anchor.
+            let affine = tral.filter(|_| self.tral.is_some_and(|cfg| !cfg.certify));
+            let flags = zams_osdi::abi::ANALYSIS_TRAN;
+            let gmin = self.core.gmin;
+            let mut local = Vec::new();
+            for &(i, _) in before.iter() {
+                let latent = affine
+                    .and_then(|image| image.anchors[i].as_ref().filter(|a| a.step < image.step));
+                let arena = &mut arenas.devices[i];
+                if let Some(anchor) = latent {
+                    local.clear();
+                    local.extend(anchor.rows.iter().map(|row| row[0]));
+                    if local.iter().any(|v| !v.is_finite()) {
+                        return Err(crate::disk_io::invalid());
+                    }
+                    arena.eval_dae_with_gmin(&local, time, flags, gmin, false)
+                } else {
+                    let rows = self.core.layouts[i].rows();
+                    arena.eval_dae_mapped(x, rows, time, flags, gmin, false)
+                }
+                .map_err(osdi::native_error)?;
+            }
+            let image = arenas.native_snapshot();
+            if !crate::integrate::limiter_values(&image)
+                .map(f64::to_bits)
+                .eq(expected.map(f64::to_bits))
+            {
+                return Err(error("native limiter checkpoint did not replay exactly"));
+            }
+            Ok(image)
+        })();
+        // Invalidate cached stamps on either outcome and undo a failed replay.
+        arenas.restore(result.as_deref().unwrap_or(&before))?;
+        result
+    }
+
     pub(crate) fn checkpoint_key(&self, launch_events: bool) -> Result<(Digest, Digest)> {
-        let (layout, params) = self
+        let core = self
             .core
             .checkpoint_key
-            .get_or_init(|| self.core.fingerprint())
+            .get_or_init(|| self.core.fingerprint(OsdiLibrary::file_hash))
             .clone()?;
+        Ok(self.checkpoint_key_from(core, launch_events))
+    }
+
+    // The cached core always uses the current library identity, even after
+    // restoring a v0.5.2 disk image. Hash each distinct binary at most once.
+    pub(crate) fn legacy_osdi_fingerprint(&self) -> Option<(u64, u64)> {
+        if self.core.recipes.is_empty() {
+            return None;
+        }
+        let mut hashes = BTreeMap::new();
+        for (recipe, _) in self.core.recipes.iter() {
+            hashes.insert(recipe.library.sha256()?, None);
+        }
+        let mut missing = hashes.len();
+        let mut paths = loaded_library_paths();
+        // OSDI libraries can also be ordinary .so or .dll files.
+        let priority = |p: &Path| {
+            p.extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("osdi"))
+        };
+        paths.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.cmp(b)));
+        paths.dedup();
+        for (digest, fnv) in paths.iter().filter_map(|path| library_hashes(path)) {
+            if let Some(slot @ None) = hashes.get_mut(digest.as_str()) {
+                *slot = Some(fnv);
+                missing -= 1;
+                if missing == 0 {
+                    return self.osdi_fingerprint(|lib| hashes[lib.sha256()?]);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn osdi_fingerprint(
+        &self,
+        file_hash: impl Fn(&OsdiLibrary) -> Option<u64>,
+    ) -> Option<(u64, u64)> {
+        self.core.fingerprint(file_hash).ok()
+    }
+
+    pub(crate) fn checkpoint_key_from(
+        &self,
+        (layout, params): (u64, u64),
+        launch_events: bool,
+    ) -> (Digest, Digest) {
         let mut layout = Digest(layout);
         let mut params = Digest(params);
         if !self.channels.is_empty() {
@@ -287,15 +401,29 @@ impl Circuit {
             t.hash_params(&mut params);
         }
         layout.word(self.transitions.len() as u64);
-        Ok((layout, params))
+        (layout, params)
     }
 }
 
 impl Core {
-    fn fingerprint(&self) -> Result<(u64, u64)> {
-        if self.stateful {
+    // Rollback still needs snapshots even when only Newton limiters
+    // carry state. Every arena in the bank must opt into value replay.
+    pub(super) fn disk_limiters(arenas: &[zams_osdi::OsdiArena]) -> bool {
+        arenas.iter().all(|arena| {
+            let report = arena.purity_report();
+            arena.stateless_instance() && report.periodic_memoryless() && report.limiter_replays
+        })
+    }
+
+    fn check_disk_native(&self) -> Result<()> {
+        if self.stateful && !self.disk_limiters {
             return Err(error("native model requires an arena-local state snapshot"));
         }
+        Ok(())
+    }
+
+    fn fingerprint(&self, file_hash: impl Fn(&OsdiLibrary) -> Option<u64>) -> Result<(u64, u64)> {
+        self.check_disk_native()?;
         if !self.smooth.is_empty() {
             return Err(error("smooth current callback has no portable identity"));
         }
@@ -500,9 +628,7 @@ impl Core {
                 params.word(i as u64);
             }
             params.word(
-                recipe
-                    .library
-                    .file_hash()
+                file_hash(&recipe.library)
                     .ok_or_else(|| error("cannot fingerprint native library contents"))?,
             );
             params.numbers(&[recipe.temp_c, recipe.gmin]);
@@ -525,4 +651,96 @@ impl Core {
         }
         Ok((layout.0, params.0))
     }
+}
+
+// Bind the exact bytes folded into FNV to the resident image's full SHA-256.
+// A path may have been replaced since load. Stream both in a single pass.
+fn library_hashes(path: &Path) -> Option<(String, u64)> {
+    use std::io::{BufReader, Read};
+    struct Image {
+        file: std::fs::File,
+        fnv: u64,
+    }
+    impl Read for Image {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.file.read(buf)?;
+            self.fnv = crate::fnv1a(self.fnv, &buf[..n]);
+            Ok(n)
+        }
+    }
+    if !path.is_file() {
+        return None;
+    }
+    let mut image = Image {
+        file: std::fs::File::open(path).ok()?,
+        fnv: crate::FNV_OFFSET,
+    };
+    let digest = sha256::digest(BufReader::new(&mut image)).ok()?;
+    Some((digest, image.fnv))
+}
+
+// The recipe holds an OsdiLibrary with the full digest but no public path.
+// Use the loader's recorded paths as candidates only, never as identities.
+#[cfg(target_os = "linux")]
+fn loaded_library_paths() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let maps = std::fs::read("/proc/self/maps").unwrap_or_default();
+    maps.split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let perms = line.split(|&b| b == b' ').nth(1)?;
+            if perms.get(2) != Some(&b'x') {
+                return None;
+            }
+            let start = line.iter().position(|&b| b == b'/')?;
+            Some(std::ffi::OsStr::from_bytes(&line[start..]).into())
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn loaded_library_paths() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32EnumProcessModules(
+            process: isize,
+            modules: *mut isize,
+            size: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn GetModuleFileNameW(module: isize, name: *mut u16, size: u32) -> u32;
+    }
+    let mut modules = vec![0isize; 128];
+    loop {
+        let mut needed = 0;
+        let size = std::mem::size_of_val(&modules[..]) as u32;
+        // SAFETY: The buffer holds size bytes and needed is a writable DWORD.
+        if unsafe {
+            K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), size, &mut needed)
+        } == 0
+        {
+            return Vec::new();
+        }
+        modules.resize(needed as usize / size_of::<isize>(), 0);
+        if needed <= size {
+            break;
+        }
+    }
+    let mut name = vec![0u16; 32768];
+    modules
+        .into_iter()
+        .filter_map(|module| {
+            // SAFETY: The module handle is passed back to Windows, and the
+            // writable buffer size is measured in UTF-16 code units.
+            let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) }
+                as usize;
+            (n > 0 && n < name.len()).then(|| std::ffi::OsString::from_wide(&name[..n]).into())
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn loaded_library_paths() -> Vec<PathBuf> {
+    Vec::new()
 }

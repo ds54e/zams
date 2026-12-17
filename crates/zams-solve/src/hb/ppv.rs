@@ -13,7 +13,7 @@ pub struct HbAdjoint {
     pub mu: f64,
     /// Maximum sampled |v1(t)^T C(t) x_dot(t) - 1|.
     pub normalization_error: f64,
-    /// df0/dp for each named independent DC source, in Hz/V or Hz/A.
+    /// df0/dp per declared DC source value (before multiplication), in Hz/V or Hz/A.
     pub source_sensitivities: BTreeMap<String, f64>,
     frequency_hz: f64,
 }
@@ -227,10 +227,12 @@ impl Circuit {
         for (name, source) in &self.core.named_sources {
             let (p, n) = self.source_rows(source.index);
             let dc = |r: crate::Node| v1[0].get(r.0).map_or(0., |v| v.re);
-            let df = orbit.frequency_hz * (dc(p) - dc(n));
-            if !df.is_finite() {
-                return Err(error("non-finite HB source sensitivity"));
-            }
+            // The PPV differentiates total injection. A unit change on the
+            // source card changes every parallel copy by that amount.
+            let df = source
+                .multiplier
+                .apply(orbit.frequency_hz * (dc(p) - dc(n)))
+                .map_err(|_| error("non-finite HB source sensitivity"))?;
             source_sensitivities.insert(name.clone(), df);
         }
         Ok(HbAdjoint {

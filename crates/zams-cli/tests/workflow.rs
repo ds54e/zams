@@ -2527,10 +2527,50 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
         .skip_while(|line| *line != "on:")
         .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with(' '))
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| {
+            line.starts_with("  ") && !line.starts_with("   ") && !line.trim().is_empty()
+        })
         .map(str::trim)
         .collect();
     assert_eq!(triggers, ["workflow_dispatch:"]);
+    assert!(ci.contains("permissions:\n  contents: read\n"));
+    assert!(ci.contains("CARGO_INCREMENTAL: \"0\""));
+    for input in ["run_ubuntu:", "run_windows:", "run_tier2:"] {
+        let block = ci
+            .split_once(input)
+            .unwrap_or_else(|| panic!("missing workflow_dispatch input {input}"))
+            .1;
+        let block_head: String = block.lines().take(5).collect::<Vec<_>>().join("\n");
+        assert!(block_head.contains("default: false"), "{input}");
+    }
+    for (job, timeout) in [
+        ("tier1-rust-and-valgrind:", "timeout-minutes: 30"),
+        ("tier1-windows:", "timeout-minutes: 60"),
+        ("tier2-silicon-and-icarus:", "timeout-minutes: 45"),
+    ] {
+        let section = ci
+            .split_once(job)
+            .unwrap_or_else(|| panic!("missing job {job}"))
+            .1;
+        let head: String = section.lines().take(8).collect::<Vec<_>>().join("\n");
+        assert!(head.contains(timeout), "{job} missing {timeout}");
+    }
+    for line in ci.lines() {
+        if let Some((_, uses)) = line.split_once("uses: ") {
+            let (action, sha) = uses
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .split_once('@')
+                .unwrap_or_else(|| panic!("unpinned action in ci.yml: {uses}"));
+            assert_eq!(sha.len(), 40, "ci.yml {action}");
+            assert!(
+                sha.bytes().all(|c| c.is_ascii_hexdigit()),
+                "ci.yml {action}"
+            );
+        }
+    }
+    assert!(ci.contains("crates/zams-osdi/pdk/**"));
     for suite in [
         "--test silicon_corpus",
         "--test dbeta",
@@ -2547,6 +2587,43 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
             "{suite}"
         );
     }
+}
+
+#[test]
+fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
+    let public_ci = include_str!("../../../.github/workflows/public-ci.yml");
+    assert!(public_ci.contains("CARGO_INCREMENTAL: \"0\""));
+    assert!(!public_ci.contains("pull_request_target"));
+    assert!(public_ci.contains("--offline --locked"));
+    let py_pos = public_ci
+        .find("C:\\hostedtoolcache\\windows\\Python\\3.*\\x64")
+        .expect("public-ci.yml must expose hostedtoolcache Python on Windows");
+    let msys_pos = public_ci
+        .find("Install MSYS2 Icarus Verilog")
+        .expect("public-ci.yml must have MSYS2 Icarus step");
+    assert!(
+        py_pos < msys_pos,
+        "hostedtoolcache Python PATH must be configured unconditionally before MSYS2 step"
+    );
+    for line in public_ci.lines() {
+        if let Some((_, uses)) = line.split_once("uses: ") {
+            let (action, sha) = uses
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .split_once('@')
+                .unwrap_or_else(|| panic!("unpinned action in public-ci.yml: {uses}"));
+            assert_eq!(action, "actions/checkout");
+            assert_eq!(sha.len(), 40, "public-ci.yml {action}");
+            assert!(
+                sha.bytes().all(|c| c.is_ascii_hexdigit()),
+                "public-ci.yml {action}"
+            );
+        }
+    }
+    let release = include_str!("../../../.github/workflows/release.yml");
+    assert!(release.contains("CARGO_INCREMENTAL: \"0\""));
+    assert!(!release.contains("sccache") && !release.contains("RUSTC_WRAPPER"));
 }
 
 #[test]
@@ -3340,6 +3417,90 @@ fn laplace_rejects_bad_laws_at_the_card_and_preserves_uic_diagnostic() {
 #[path = "../../zams-solve/tests/support/json.rs"]
 #[allow(dead_code)]
 mod json;
+
+#[test]
+fn issue_395_deriv_at_pulse_corner_uses_incoming_ramp() {
+    let f = Fixture::new();
+    for source in [
+        "PULSE(0 1 15n 1n 1n 5n 20n)",
+        "PWL(0 0 15n 0 16n 1 21n 1 22n 0)",
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Ramp to plateau
+V1 a 0 {source}
+R1 a 0 1k
+.tran 1n 20n 0 0.1n
+.meas tran by_time DERIV v(a) AT=16n
+.meas tran by_level DERIV v(a) WHEN v(a)=1 RISE=1
+.end"
+            ),
+        )
+        .unwrap();
+        let report = f.success(&["sim", "--netlist", "bench.sp", "--json-out", "-"]);
+        let parsed = json::parse(&report);
+        let values = &parsed["measurements"];
+        let slope = values["by_time"].number();
+        assert!((slope / 1e9 - 1.).abs() < 1e-10, "{source}: {report}");
+        assert_eq!(slope, values["by_level"].number());
+    }
+}
+
+#[test]
+fn issue_395_deriv_at_ac_lin_uses_incoming_segment_at_30khz() {
+    let f = Fixture::new();
+    for grid in ["101 1k 101k", "3 29k 31k"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Series RLC near resonance
+Vin in 0 AC 1
+L1 in x 1m
+C1 x out 28n
+R1 out 0 1
+.ac lin {grid}
+.meas ac slope DERIV vm(out) AT=30k
+.end"
+            ),
+        )
+        .unwrap();
+        let run = f.run(&["ac", "--netlist", "bench.sp", "--probe", "v(out)"]);
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{log}");
+        let slope: f64 = log_field(&log, "slope = ").parse().unwrap();
+        assert!((slope - 6.4381944967e-4).abs() < 1e-12, "{grid}: {log}");
+    }
+}
+
+#[test]
+fn issue_443_fft_8192_point_grid_rejects_folding_of_100khz_switching_ripple() {
+    let f = Fixture::new();
+    // The 82nd switching harmonic is bin 8200. On an 8192-point grid it
+    // nearly cancels the independent 100 uV cosine at bin 8.
+    fs::write(
+        f.0.join("bench.sp"),
+        "Switching ripple
+Vin in 0 sin(0 10m 1k)
+Vh mid in sin(0 100u 8k 0 0 90)
+Vclk out mid pulse(0 1 0 1u 1u 3u 10u)
+R1 out 0 10k
+.tran 10n 1m 0 10n
+.four 1k v(out)
+.end",
+    )
+    .unwrap();
+    let report = f.success(&["fft", "--netlist", "bench.sp", "--format", "json"]);
+    let parsed = json::parse(&report);
+    let rows = parsed["rows"].array();
+    assert_eq!(rows.len(), 10);
+    assert!((rows[1].at(4) - 0.01).abs() < 1e-9, "{report}");
+    assert!(rows[4].at(4) < 1e-10, "{report}");
+    assert_eq!(rows[8].at(3), 8000.);
+    assert!((rows[8].at(4) - 100e-6).abs() < 1e-10, "{report}");
+    assert!(rows[8].at(5).abs() < 1e-4, "{report}");
+    assert!((rows[8].at(6) - 1.).abs() < 1e-6, "{report}");
+}
 
 #[test]
 fn pvt_sim_forwards_noise_flicker_without_an_operand() {
@@ -4394,4 +4555,266 @@ endmodule",
             start = t;
         }
     }
+}
+
+#[test]
+fn issue_442_fft_sizes_grid_for_square_law_harmonics() {
+    let f = Fixture::new();
+    // The 4094th harmonic aliases onto H2 on the old 4096-point grid.
+    fs::write(
+        f.0.join("bench.sp"),
+        "Square-law detector
+B1 out 0 V=(1+sin(2*pi*1k*time)+sin(2*pi*2047k*time))^2
+R1 out 0 1k
+.tran 10n 1m
+.four 1k v(out)
+.end",
+    )
+    .unwrap();
+    for (extra, count) in [(&[][..], 9), (&["--harmonics", "17"][..], 17)] {
+        let args = ["fft", "--netlist", "bench.sp", "--format", "json"];
+        let report = f.success(&[&args[..], extra].concat());
+        let parsed = json::parse(&report);
+        let rows = parsed["rows"].array();
+        assert_eq!(rows.len(), count + 1);
+        assert!((rows[1].at(4) - 2.).abs() < 1e-6, "{report}");
+        assert!((rows[2].at(4) - 0.5).abs() < 1e-6, "{report}");
+        assert!((rows[2].at(5).abs() - 180.).abs() < 1e-3, "{report}");
+        assert!((rows[2].at(6) - 25.).abs() < 1e-4, "{report}");
+        assert!(rows[3..].iter().all(|row| row.at(4) < 1e-6), "{report}");
+    }
+}
+
+#[test]
+fn issue_540_cmrr_floor_includes_paired_laplace_and_analytic_draws() {
+    let f = Fixture::new();
+    for (negative, sigma) in [
+        ("E2 outn 0 LAPLACE vn 0 1 / 1,1m", 0.),
+        (
+            ".param r2=agauss(1000,0.1,1)\nR2 vn outn {r2}\nC2 outn 0 1u",
+            0.0001,
+        ),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Balanced low pass
+.param tau1=agauss(1m,10u,1)
+Vp vp 0 AC 1
+Vn vn 0 AC 1
+E1 outp 0 LAPLACE vp 0 1 / 1,{{tau1}}
+{negative}
+.ac lin 2 159.15494309189535 318.3098861837907
+.end"
+            ),
+        )
+        .unwrap();
+        let report = f.success(&[
+            "acmatch",
+            "--netlist",
+            "bench.sp",
+            "--cmrr",
+            "Vp,Vn",
+            "--probe",
+            "v(outp,outn)",
+        ]);
+        let mut lines = report.lines();
+        let names: Vec<_> = lines.next().unwrap().split(',').collect();
+        let column = |name| names.iter().position(|&n| n == name).unwrap();
+        for x in [1_f64, 2.] {
+            // At x = omega*tau, |dH/H| = x / sqrt(1+x^2) per fractional change.
+            let rms = 0.01_f64.hypot(sigma) * x / x.hypot(1.);
+            for _ in 0..if sigma == 0. { 1 } else { 2 } {
+                let fields: Vec<_> = lines.next().unwrap().split(',').collect();
+                let value = |name| fields[column(name)].parse::<f64>().unwrap();
+                assert!((value("rms") - rms).abs() < 1e-10, "{report}");
+                assert!(
+                    (value("rejection_floor") - rms.recip()).abs() < 1e-6,
+                    "{report}"
+                );
+            }
+        }
+        assert!(lines.next().is_none());
+    }
+}
+
+#[test]
+fn issue_540_cmrr_nonzero_leakage_uses_numerator_variance() {
+    let f = Fixture::new();
+    // Both paths scale together. The ratio is fixed, but leakage has sigma 0.5.
+    fs::write(
+        f.0.join("bench.sp"),
+        "Shared gain
+.param g=agauss(1,0.5,1)
+Vp vp 0 AC 1
+Vn vn 0 AC 1
+E1 outp 0 LAPLACE vp 0 {2*g} / 1
+E2 outn 0 LAPLACE vn 0 {g} / 1
+.ac lin 1 1000 1000
+.end",
+    )
+    .unwrap();
+    let report = f.success(&[
+        "acmatch",
+        "--netlist",
+        "bench.sp",
+        "--cmrr",
+        "Vp,Vn",
+        "--probe",
+        "v(outp,outn)",
+        "--format",
+        "json",
+    ]);
+    let parsed = json::parse(&report);
+    let row = &parsed["rows"].array()[0];
+    assert!(row.at(10) < 1e-10, "{report}");
+    assert!(
+        (row.at(14) - 1.5 / 1_f64.hypot(0.5)).abs() < 1e-9,
+        "{report}"
+    );
+}
+
+#[test]
+fn dcmatch_single_sweep_preserves_hysteresis_for_analytic_and_paired_draws() {
+    let f = Fixture::new();
+    // Varying the swept source multiplier forces paired solves. In both
+    // cases the load makes the switch history visible in the sensitivity.
+    for multiplier in ["", "m={variation}"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Single switch history
+.param variation=agauss(1,0.1,1)
+Ictl 0 ctl 0 {multiplier}
+Rctl ctl 0 1k
+Iload 0 out {{variation*1m}}
+S1 out 0 ctl 0 contact
+.model contact sw(ron=2 roff=20 vt=0.5 vh=0.25)
+.dc Ictl list 1m 0.5m 0 0.5m
+.end"
+            ),
+        )
+        .unwrap();
+        let report = f.success(&[
+            "dcmatch",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--format",
+            "json",
+        ]);
+        let parsed = json::parse(&report);
+        let rows = parsed["rows"].array();
+        // The same 0.5 V control bias is ON after 1 V and OFF after 0 V.
+        let expected = [0.002, 0.002, 0.02, 0.02];
+        assert_eq!(rows.len(), expected.len());
+        for (row, nominal) in rows.iter().zip(expected) {
+            assert!((row.at(2) - nominal).abs() < 1e-12, "{report}");
+            for field in [4, 5] {
+                assert!((row.at(field) - nominal * 0.1).abs() < 1e-12, "{report}");
+            }
+        }
+    }
+}
+
+fn nested_match_hysteresis(row: &str, column: &str, load: &str, scale: f64) {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        format!(
+            "Nested switch history
+.param variation=agauss(1,0.1,1)
+Vrow row 0 {row}
+Icol 0 ctl 0 {column}
+Rctl ctl row 1k
+Iload 0 out {load}
+S1 out 0 ctl 0 contact
+.model contact sw(ron=2 roff=20 vt=0.5 vh=0.25)
+.dc Icol 0 -1m -0.5m Vrow 1 0 -0.5
+.end"
+        ),
+    )
+    .unwrap();
+    let run = |threads| {
+        f.success(&[
+            "dcmatch",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--format",
+            "json",
+            "--threads",
+            threads,
+        ])
+    };
+    let report = run("1");
+    assert_eq!(report, run("20"));
+    let parsed = json::parse(&report);
+    let rows = parsed["rows"].array();
+    // At 0.5 V inside the deadband the switch retains its previous state.
+    // The first row must end OFF to distinguish the next row's anchor.
+    let expected = [0.002, 0.002, 0.02, 0.002, 0.02, 0.02, 0.02, 0.02, 0.02];
+    assert_eq!(rows.len(), expected.len());
+    for (i, (row, nominal)) in rows.iter().zip(expected).enumerate() {
+        assert_eq!(row.at(0), 1. - (i / 3) as f64 * 0.5);
+        assert_eq!(row.at(1), -((i % 3) as f64) * 0.0005);
+        assert!((row.at(3) - nominal).abs() < 1e-12, "{report}");
+        for field in [5, 6] {
+            assert!((row.at(field) - nominal * scale).abs() < 1e-12, "{report}");
+        }
+    }
+}
+
+#[test]
+fn dcmatch_nested_paired_draw_preserves_hysteresis_on_both_sides() {
+    // Varying a swept current multiplier forces paired solves. The same
+    // draw on the load makes their switch states visible in sensitivity.
+    nested_match_hysteresis("0", "m={variation}", "1m m={variation}", 0.1);
+}
+
+#[test]
+fn dcmatch_nested_empty_draws_preserve_hysteresis() {
+    // Clamping Vrow removes the only statistical loading.
+    nested_match_hysteresis("{variation}", "", "1m", 0.);
+}
+
+#[test]
+fn dcmatch_nested_analytic_draw_preserves_hysteresis() {
+    nested_match_hysteresis("0", "", "{variation*1m}", 0.1);
+}
+
+#[test]
+fn issue_443_cancelled_sampled_h1_uses_dense_spectrum() {
+    let f = Fixture::new();
+    // The two triangles are half a period apart. Their discrete H1 sums
+    // cancel on the 256-point FFT grid, but the second has half-tick corners.
+    fs::write(
+        f.0.join("bench.sp"),
+        "Cancelled sampled fundamental
+V1 out 0 PWL(0 0 54 0 64 1 74 0 181.5 0 192 0.9507753324258692 202.5 0 256 0)
+R1 out 0 1k
+.tran 0.0625 256 0 0.0625
+.four 0.00390625 v(out)
+.end",
+    )
+    .unwrap();
+    let run = |cmd| {
+        f.success(&[
+            cmd,
+            "--netlist",
+            "bench.sp",
+            "--harmonics",
+            "1",
+            "--format",
+            "json",
+        ])
+    };
+    let fft = run("fft");
+    assert_eq!(fft, run("four"));
+    let parsed = json::parse(&fft);
+    let h1 = &parsed["rows"].array()[1];
+    assert!((h1.at(4) - 0.00017101299).abs() < 1e-10, "{fft}");
+    assert!((h1.at(5) + 90.).abs() < 1e-8, "{fft}");
 }

@@ -4,7 +4,7 @@ use crate::{
     cards::{
         lowercase, split, CardCache, Cards, Include, IncludePaths, IncludeSite, IncludeTarget,
     },
-    deck::DcList,
+    deck::{DcList, LibraryRequest},
     devices::Extra,
     expr::Expr,
     measure::Measure,
@@ -33,10 +33,11 @@ mod diode;
 mod initial;
 pub(crate) use initial::{has_inline_ic, passive_fields, startup_directive, Startup};
 mod functions;
-pub(super) use functions::mixed_functions;
 use functions::Functions;
-mod parameters;
+pub(super) use functions::{mixed_functions, MixedCard, MixedConditions};
+pub(crate) mod parameters;
 mod passive;
+pub(crate) mod psp;
 mod resistor;
 mod scoped_env;
 pub(crate) use scoped_env::ParameterLookup;
@@ -44,7 +45,10 @@ use scoped_env::ScopedEnv;
 mod sources;
 mod statistics;
 mod subcircuits;
-use crate::spectre::statistics::{Trial, Variation};
+use crate::spectre::{
+    sampling::Replay,
+    statistics::{Trial, Variation},
+};
 pub(crate) use sources::Sources;
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::ReferenceHierarchy;
@@ -105,6 +109,19 @@ impl IncludeCache {
         }))
     }
 
+    fn parsed(&self, cards: Cards) -> Result<Rc<ParsedInclude>> {
+        let block = Block::indexed(&mut cards.lines.iter(), None, &self.syntax.bins)?;
+        Ok(Rc::new(ParsedInclude {
+            parameters_only: block.lines.is_empty() && block.children.is_empty(),
+            used_random_draw: block.used_random_draw,
+            params: block.params,
+            lines: cards.lines.into(),
+            control_sites: cards.control_sites,
+            inputs: cards.inputs,
+            paths: cards.include_paths.unwrap_or_default(),
+        }))
+    }
+
     fn load(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let key = (origin.file.clone(), line.text.clone());
@@ -120,16 +137,7 @@ impl IncludeCache {
             file.clone()
         } else {
             let cards = Cards::included(&include, &mut self.syntax)?;
-            let block = Block::indexed(&mut cards.lines.iter(), None, &self.syntax.bins)?;
-            let file = Rc::new(ParsedInclude {
-                parameters_only: block.lines.is_empty() && block.children.is_empty(),
-                used_random_draw: block.used_random_draw,
-                params: block.params,
-                lines: cards.lines.into(),
-                control_sites: cards.control_sites,
-                inputs: cards.inputs,
-                paths: cards.include_paths.unwrap_or_default(),
-            });
+            let file = self.parsed(cards)?;
             self.files.insert(include.target, file.clone());
             file
         };
@@ -275,6 +283,15 @@ fn declare_model<'a>(
     line: &'a SpiceLine,
     args: &str,
 ) -> Result<()> {
+    validate_model_name(declarations, line, args)?;
+    validate_model(line, args)
+}
+
+fn validate_model_name<'a>(
+    declarations: &mut BTreeMap<String, &'a SpiceLine>,
+    line: &'a SpiceLine,
+    args: &str,
+) -> Result<()> {
     let name = split(args).0;
     if let Some(first) = declarations.insert(name.to_ascii_lowercase(), line) {
         let mut message = format!("duplicate .model {name} in the same scope");
@@ -283,7 +300,7 @@ fn declare_model<'a>(
         }
         return Err(located(line, message).into());
     }
-    validate_model(line, args)
+    Ok(())
 }
 
 // Commands that use the solver parser directly still need the same CLI
@@ -692,10 +709,10 @@ impl<'a> Template<'a> {
                     multiplied_call |= call;
                 }
             }
-            // Once routing is required, scanning another full model body
-            // for dialect features cannot change the choice of elaborator.
+            // Once routing is required, scanning a large model or parameter
+            // table for dialect features cannot change the elaborator.
             // Block::read still sees and validates every declaration.
-            if specialize && c == ".model" {
+            if specialize && matches!(c.as_ref(), ".model" | ".param") {
                 continue;
             }
             specialize |= c.starts_with('p') && c != "pre_osdi"
@@ -770,7 +787,13 @@ impl<'a> Template<'a> {
         }
         let expand_reference = specialize || parameters::needs_expansion(&cards.lines);
         let body = if expand_reference || resistor_assignments {
-            let mut root = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
+            let mut root = Block::read_block(
+                &mut cards.lines.iter(),
+                None,
+                &cards.preloaded.bins,
+                0,
+                parameters::literal_table(cards),
+            )?;
             root.swaps = swaps;
             root.deferred_views = deferred_views;
             Self::specialized(root, grid_key, cards, !expand_reference)?
@@ -792,6 +815,9 @@ impl<'a> Template<'a> {
                     line.text
                         .truncate(crate::cards::physical_card(&line.text, None).len());
                 }
+            }
+            if let Some(rc) = &cards.sens_rc {
+                rc.append_to(&mut lines);
             }
             let prepared = prepare_lines(&mut lines, &sources)?;
             if cards.meter_native_lines {
@@ -1533,7 +1559,7 @@ impl<'a> Template<'a> {
                 )?;
                 // Large corner tables can contain thousands of coefficients
                 // used only by model equations evaluated in this front end.
-                if root.params.defs.len() >= 64 {
+                if root.literals.is_some() || root.params.defs.len() >= 64 {
                     data.root_params = Some(Env::new());
                 }
                 let mut out = Vec::new();
@@ -1549,6 +1575,9 @@ impl<'a> Template<'a> {
                 data.finish_bins(&mut out)?;
                 if let Some(scale) = data.scale {
                     scale_geometry(&mut out, scale)?;
+                }
+                if let Some(rc) = &self.cards.sens_rc {
+                    rc.append_to(&mut out);
                 }
                 let prepared = prepare_lines(&mut out, &data.sources)?;
                 data.rf.noise_origin = prepared.noise_origin;
@@ -1624,7 +1653,7 @@ fn parse_bound_lines(lines: Vec<SpiceLine>, mut params: Env) -> Result<SpiceDeck
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         {
             if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                if let Some((key, x)) = params.remove_entry(&word.to_ascii_lowercase()) {
+                if let Some((key, x)) = params.remove_entry(lowercase(word).as_ref()) {
                     declarations.push(SpiceLine {
                         text: format!(".param {key}={x:e}"),
                         source: None,
@@ -2525,6 +2554,7 @@ struct Block<'a> {
     opening: Option<&'a SourceLine>,
     ports: Vec<String>,
     params: Parameters,
+    literals: Option<Arc<Env>>,
     alter_params: BTreeSet<String>,
     bin_cards: bins::CardCache,
     bin_plan: Option<Arc<bins::Plan<'a>>>,
@@ -2774,7 +2804,7 @@ impl<'a> Block<'a> {
         name: Option<&str>,
         index: &bins::Index,
     ) -> Result<Self> {
-        Self::read_block(lines, name, index, 0)
+        Self::read_block(lines, name, index, 0, None)
     }
 
     fn read_block(
@@ -2782,8 +2812,10 @@ impl<'a> Block<'a> {
         name: Option<&str>,
         index: &bins::Index,
         definition_depth: usize,
+        literals: Option<Arc<Env>>,
     ) -> Result<Self> {
         let mut b = Self {
+            literals,
             name: name.unwrap_or_default().into(),
             ..Default::default()
         };
@@ -2856,7 +2888,8 @@ impl<'a> Block<'a> {
                     )
                     .into());
                 }
-                let mut child = Self::read_block(lines, Some(name), index, definition_depth + 1)?;
+                let mut child =
+                    Self::read_block(lines, Some(name), index, definition_depth + 1, None)?;
                 child.opening = l.source.as_ref();
                 child.ports = ports;
                 let mut params = Parameters::at(defaults, l);
@@ -2870,6 +2903,9 @@ impl<'a> Block<'a> {
                 b.bin_plan = bins::Plan::new(&b);
                 return Ok(b);
             } else if conditional_depth == 0 && c.eq_ignore_ascii_case(".param") {
+                if b.literals.is_some() {
+                    continue;
+                }
                 b.params.extend(Parameters::parse(a, l)?);
                 // Hoist defaults for forward references, but replay declarations
                 // after a conditional definition or include in source order.
@@ -4385,7 +4421,15 @@ impl ModelCache {
         Some(names.into_iter().collect())
     }
 
-    fn record(&mut self, id: &str, scope: &Scope, name: &str, text: &str, routed: bool) {
+    fn record(
+        &mut self,
+        id: &str,
+        scope: &Scope,
+        name: &str,
+        text: &str,
+        routed: bool,
+        cached: Option<&[String]>,
+    ) {
         let (kind, params) = model_parts(split(text).1);
         // Moving a card to the root drops its lexical .option tnom.
         // A routed NPN/PNP (VBIC) is no longer a native bipolar card.
@@ -4397,10 +4441,12 @@ impl ModelCache {
         {
             return;
         }
-        if !self.reads.contains_key(params) {
-            self.reads.insert(params.into(), Self::dependencies(params));
-        }
-        let Some(reads) = &self.reads[params] else {
+        let Some(reads) = cached.or_else(|| {
+            if !self.reads.contains_key(params) {
+                self.reads.insert(params.into(), Self::dependencies(params));
+            }
+            self.reads[params].as_deref()
+        }) else {
             return;
         };
         // A bare temp can be supplied implicitly by the solver's
@@ -4729,24 +4775,38 @@ impl ModelRouter {
         Ok(text)
     }
 
-    // DeckPlan verifies paths before loading any native code.
+    // Load exactly the receipts verified by the standalone inspector.
     pub(super) fn libraries(
         paths: &[PathBuf],
         cache: &crate::deck::ModelCache,
         on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
+        let requests = crate::compile::take_inspection_requests(paths)?;
+        Self::load_libraries(&requests, cache, on_load)
+    }
+
+    pub(super) fn load_libraries(
+        requests: &[LibraryRequest],
+        cache: &crate::deck::ModelCache,
+        on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
+    ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         use zams_osdi::OsdiLibrary;
-        if paths.is_empty() {
+        if requests.is_empty() {
             return Ok(Vec::new());
         }
         let mut loaded = cache.builder.lock().unwrap();
         let mut libraries = Vec::new();
-        for path in paths {
+        for request in requests {
+            let path = &request.path;
             let library = if let Some(library) = loaded.library(path) {
+                request.check(library)?;
                 library.clone()
             } else {
-                let library = unsafe { OsdiLibrary::load(path) }
-                    .map_err(|e| crate::native::load_error(path, e))?;
+                // SAFETY: deck and PDK paths designate trusted native models.
+                let library = unsafe {
+                    OsdiLibrary::load_with_optional_sha256(path, request.expected.as_deref())
+                }
+                .map_err(|e| crate::native::load_error(path, e))?;
                 on_load(path, &library);
                 loaded.register_library(path, &library);
                 library
@@ -4959,6 +5019,33 @@ fn scalar_ac_source(rhs: &str, env: &ScopedEnv, key: DrawKey) -> Result<Option<S
         .map(|(mag, phase)| format!("{bias:e} AC {mag:e} {phase:e}")))
 }
 
+// Return the byte offset just past the first complete group.
+fn group_end(s: &str) -> Option<usize> {
+    let open = *s.as_bytes().first()?;
+    match open {
+        b'{' => {
+            let mut depth = 1usize;
+            for (i, c) in s.bytes().enumerate().skip(1) {
+                match c {
+                    b'{' => depth += 1,
+                    b'}' if depth == 1 => return Some(i + 1),
+                    b'}' => depth -= 1,
+                    _ => (),
+                }
+            }
+            None
+        }
+        b'\'' | b'"' => s[1..].bytes().position(|c| c == open).map(|i| i + 2),
+        _ => None,
+    }
+}
+
+// The renderer substitutes one group at a time. Evaluating a suffix like
+// ^2 together with the group can change precedence for negative values.
+pub(crate) fn grouped_operand(rhs: &str) -> bool {
+    rhs.starts_with(['{', '\'']) && group_end(rhs) == Some(rhs.len())
+}
+
 // Substitute grouped SPICE values without treating model parentheses as an
 // expression. Native models may also contain quoted identifiers or filenames.
 fn group_values(s: &str, env: &ScopedEnv, seed: DrawKey) -> Result<String> {
@@ -4976,21 +5063,7 @@ fn group_values_with<'a>(
         text.push_str(&s[..i]);
         s = &s[i..];
         let open = s.as_bytes()[0];
-        let end = if open == b'{' {
-            let mut depth = 1usize;
-            s[1..].bytes().position(|c| {
-                match c {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    _ => (),
-                }
-                depth == 0
-            })
-        } else {
-            s[1..].bytes().position(|c| c == open)
-        }
-        .ok_or("unclosed expression or string")?
-            + 2;
+        let end = group_end(s).ok_or("unclosed expression or string")?;
         let group = &s[..end];
         let seed = seed.indexed(group_index);
         group_index += 1;
@@ -5028,7 +5101,7 @@ struct Expansion<'a> {
     statistics: Option<&'a Trial<'a>>,
     bound_statistics: BTreeSet<String>,
     bound_devices: BTreeMap<String, BTreeSet<String>>,
-    spectre_hierarchy: Option<&'a crate::spectre::sampling::Hierarchy>,
+    spectre_hierarchy: Option<Replay<'a>>,
     reference: bool,
     // The native parser also consumes expanded reference decks, but needs
     // scalar passives and does not accept ngspice instance parameters.
@@ -5117,7 +5190,7 @@ impl<'a> Expansion<'a> {
         // Native elaboration has already selected this point and any statistical
         // draws. Only expand the devices and observers omitted from its deck.
         let mut devices = Expansion {
-            spectre_hierarchy: Some(hierarchy),
+            spectre_hierarchy: Some(Replay::new(hierarchy)),
             seed: self.seed,
             temperature: deck
                 .options
@@ -5676,6 +5749,25 @@ impl<'a> Expansion<'a> {
         Ok(sections)
     }
 
+    fn load_include(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
+        let mut cache = self.include_cache.borrow_mut();
+        let Some(replay) = &mut self.spectre_hierarchy else {
+            return cache.load(line);
+        };
+        let origin = line.source.as_ref().ok_or("missing include origin")?;
+        let key = (origin.file.clone(), line.text.clone());
+        if let Some(file) = cache.directives.get(&key) {
+            return Ok(file.clone());
+        }
+        let mut cards = Cards::default();
+        cards.lines = replay
+            .include(split(&line.text).1.parse()?, &mut cards.inputs)
+            .map_err(|e| located(line, e))?;
+        let file = cache.parsed(cards)?;
+        cache.directives.insert(key, file.clone());
+        Ok(file)
+    }
+
     // Includes introduce declarations into the caller. Carry their parameter
     // values into subsequent predicates and keep subcircuit bodies lexical.
     // Return the names shadowed during selection for replay in the caller.
@@ -5713,7 +5805,7 @@ impl<'a> Expansion<'a> {
                 state.functions.declare(line, &state.alter_functions)?;
             } else if selected.is_some() && saw_guard && nested == 0 {
                 if crate::cards::is_include(cmd) {
-                    let file = self.include_cache.borrow_mut().load(line)?;
+                    let file = self.load_include(line)?;
                     state
                         .functions
                         .hoist(file.lines.iter(), &state.alter_functions)?;
@@ -5880,7 +5972,7 @@ impl<'a> Expansion<'a> {
             let file = if let Some(loaded) = files.remove(&index) {
                 loaded
             } else {
-                match self.include_cache.borrow_mut().load(line) {
+                match self.load_include(line) {
                     // The effective override may disable this guard. Report
                     // file errors only if the replay really selects the site.
                     Err(_) if state.discovering_alter => continue,
@@ -6008,6 +6100,20 @@ impl<'a> Expansion<'a> {
         }
         if let Some(temp) = self.temperature {
             scope.overrides.insert("temper".into(), temp);
+        }
+        if let Some(values) = &b.literals {
+            scope.env = ScopedEnv::from(values.clone());
+            if !self.collecting_temperature {
+                if let Some(params) = &mut self.root_params {
+                    params.clone_from(values);
+                } else {
+                    // Standalone reference decks must carry their own definitions.
+                    out.extend(values.iter().map(|(k, x)| SpiceLine {
+                        text: format!(".param {k}={x:e}"),
+                        source: None,
+                    }));
+                }
+            }
         }
         // Hoist unconditional temperatures for forward references. After include
         // and conditional selection this same pass sees the effective cards.
@@ -6367,8 +6473,12 @@ impl<'a> Expansion<'a> {
         for &line in lines {
             let (cmd, args) = split(&line.text);
             if !self.collecting_temperature && cmd.eq_ignore_ascii_case(".model") {
-                declare_model(&mut declarations, line, args)?;
-            } else if let (".spectre_card", Some(layout)) = (cmd, self.spectre_hierarchy) {
+                if self.psp(line).is_some() {
+                    validate_model_name(&mut declarations, line, args)?;
+                } else {
+                    declare_model(&mut declarations, line, args)?;
+                }
+            } else if let (".spectre_card", Some(layout)) = (cmd, &self.spectre_hierarchy) {
                 if let Some(name) = layout.model_name(args.parse()?) {
                     local_models.insert(&name.to_ascii_lowercase(), Model::Native);
                 }
@@ -6428,8 +6538,16 @@ impl<'a> Expansion<'a> {
                     None
                 };
                 if !outer.is_empty() {
+                    let psp = self.psp(line);
                     if let Some(cache) = &mut self.model_cache {
-                        cache.record(&scope.definition, &scope, name, &line.text, route.is_some());
+                        cache.record(
+                            &scope.definition,
+                            &scope,
+                            name,
+                            &line.text,
+                            route.is_some(),
+                            psp.as_ref().map(|t| t.reads.as_slice()),
+                        );
                     }
                 }
                 let model = match (diode, route) {
@@ -6710,9 +6828,9 @@ impl<'a> Expansion<'a> {
             }
             match c.as_ref() {
                 ".spectre_card" if self.spectre_hierarchy.is_some() => {
-                    let layout = self.spectre_hierarchy.unwrap();
+                    let layout = self.spectre_hierarchy.as_ref().unwrap();
                     let index = a.parse()?;
-                    if bound_temperature.is_some() && layout.temperature_cards.contains(&index) {
+                    if bound_temperature.is_some() && layout.temperature(index) {
                         bound_temperature = None;
                     }
                     let text = layout
@@ -6905,6 +7023,7 @@ impl<'a> Expansion<'a> {
                     // mutually exclusive calls can share a name and source line.
                     let native_args = self
                         .spectre_hierarchy
+                        .as_ref()
                         .and_then(|_| a.strip_prefix(".spectre_call "));
                     let native_call = native_args.is_some();
                     let (index, a) = native_args.map(split).unwrap_or(("", a));
@@ -6953,7 +7072,7 @@ impl<'a> Expansion<'a> {
                                 .into());
                             }
                         }
-                        let layout = self.spectre_hierarchy.unwrap();
+                        let layout = self.spectre_hierarchy.as_ref().unwrap();
                         let text = layout
                             .bind_card(index.parse()?, &scope.env, &scope.path)
                             .map_err(|e| located(l, e))?;
@@ -6969,7 +7088,7 @@ impl<'a> Expansion<'a> {
                             cmd
                         };
                         view_path = views::child_path(&scope.view_path, name);
-                        let target = match (&mut self.views, root.deferred_views) {
+                        let selection = match (&mut self.views, root.deferred_views) {
                             (Some(resolver), Some(config)) => resolver.active_adapter(
                                 config,
                                 &view_path,
@@ -6981,24 +7100,28 @@ impl<'a> Expansion<'a> {
                             _ => root
                                 .swaps
                                 .as_ref()
-                                .and_then(|swaps| swaps.adapter(&view_path)),
+                                .map_or(views::Selection::Spice, |swaps| {
+                                    swaps.selection(&view_path)
+                                }),
                         };
-                        if let Some(target) = target {
-                            let adapter =
-                                frames[i].block.children.get(target).ok_or_else(|| {
-                                    call_error(format!(
-                                        "{view_path}: missing view implementation {target}"
+                        match selection {
+                            views::Selection::Spice => (sub, child),
+                            views::Selection::Unavailable => continue,
+                            views::Selection::Adapter(target) => {
+                                let adapter =
+                                    frames[i].block.children.get(target).ok_or_else(|| {
+                                        call_error(format!(
+                                            "{view_path}: missing view implementation {target}"
+                                        ))
+                                    })?;
+                                if adapter.ports != child.ports {
+                                    return Err(call_error(format!(
+                                        "{view_path}: {target} pin mismatch"
                                     ))
-                                })?;
-                            if adapter.ports != child.ports {
-                                return Err(call_error(format!(
-                                    "{view_path}: {target} pin mismatch"
-                                ))
-                                .into());
+                                    .into());
+                                }
+                                (Cow::Borrowed(target), adapter)
                             }
-                            (Cow::Borrowed(target.as_str()), adapter)
-                        } else {
-                            (sub, child)
                         }
                     } else {
                         (sub, child)
@@ -7358,6 +7481,18 @@ impl<'a> Expansion<'a> {
                                 .map_err(|e| located(l, e))?,
                         ));
                     } else {
+                        if !self.reference {
+                            if let Some(card) = self
+                                .psp(l)
+                                .and_then(|t| t.bind(&scope, scope_key.named(&name)))
+                            {
+                                self.router
+                                    .compiled
+                                    .insert(scope.name(&name), Arc::new(card));
+                                out.push(rendered(format!(".model {name} {kind}")));
+                                continue;
+                            }
+                        }
                         // ngspice treats a subcircuit .option as global. For
                         // reference decks put the local default on the model.
                         let local_tnom = (self.reference
@@ -7490,7 +7625,10 @@ impl<'a> Expansion<'a> {
             if let Some(resolver) = self.views.take() {
                 let mut plan = resolver.finish()?;
                 plan.require_available()?;
+                plan.record_inputs(&mut self.inputs);
                 plan.warn();
+            } else if let Some(plan) = &b.swaps {
+                plan.record_inputs(&mut self.inputs);
             }
         }
         // Passives have already used the root binding. Supply the same value
@@ -9996,7 +10134,7 @@ Xb out bank",
         let lines = cards(".model j.a d is=1e-14\n.model j%b d is=2e-14");
         let mut cache = ModelCache::default();
         for (name, line) in ["j.a", "j%b"].into_iter().zip(&lines.lines) {
-            cache.record(&parent.definition, &parent, name, &line.text, false);
+            cache.record(&parent.definition, &parent, name, &line.text, false, None);
         }
         let prefix = forwarded.prefix.as_ref().unwrap();
         let models = &cache.definitions["cell"];

@@ -408,9 +408,16 @@ pub(super) struct Readout<'a> {
     pub command: &'a str,
 }
 
+#[derive(Default)]
+pub(super) struct PairedValues {
+    pub output: Vec<Complex64>,
+    // Rejection depends on the numerator alone, even when both paths vary.
+    pub numerator: Vec<Complex64>,
+}
+
 pub(super) struct Projection {
     // Whole-draw differences for devices without a solver parameter axis.
-    pub paired: Vec<(usize, Vec<Complex64>)>,
+    pub paired: Vec<(usize, PairedValues)>,
     pub lower: Option<Vec<Vec<f64>>>,
     pub parameters: Vec<DcMismatchParameter>,
     pub columns: Vec<Vec<(usize, f64)>>,
@@ -579,49 +586,60 @@ pub(super) fn run(
         }
         // Solve the complete draw on both sides, including any shared
         // primitive changes, then leave its analytic column empty.
-        let solve = |mut shifted: LoadedDeck| -> Result<Vec<Complex64>> {
+        let solve = |mut shifted: LoadedDeck| -> Result<PairedValues> {
             if let Some(grid) = &frequencies {
                 let c = shifted.circuit()?;
                 let output = pair(&shifted, &c, readout.probe)?;
                 return acmatch::outputs(&c, output, grid, ratio.as_ref());
             }
-            // Paired solves start cold at each bias. Reuse the compiled
-            // side, never the settled switches or pivot history of a solve.
+            // Reuse the compiled side, with independent continuation for each perturbation.
             if let Some(SourceSweep::Single { source, values, .. }) = &dc {
                 if values.len() > 1 && shifted.typed.is_empty() && native.is_empty() {
                     let template = shifted.circuit()?;
                     let (p, n) = pair(&shifted, &template, readout.probe)?;
-                    return values
+                    let mut previous = DcSeed::default();
+                    let output = values
                         .iter()
                         .map(|&value| {
-                            let mut c = template.worker_clone()?;
+                            let mut point = ScalarPoint {
+                                circuit: template.worker_clone()?,
+                                seed: &mut previous,
+                            };
                             let bias = shifted.source_bias(source, value);
-                            let x = c.operating_point(None, Some(bias), &Backend::Auto)?;
-                            Ok(Complex64::new(voltage(&x, p) - voltage(&x, n), 0.))
+                            let x = point.settle(Some(bias))?;
+                            Ok(Complex64::new(voltage(x, p) - voltage(x, n), 0.))
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
+                    return Ok(PairedValues {
+                        output,
+                        ..Default::default()
+                    });
                 }
             }
-            let mut values = Vec::new();
-            scalar_points(&mut shifted, dc.as_ref(), |d, _, _| {
-                let c = d.circuit()?;
+            let mut values = PairedValues::default();
+            scalar_points(&mut shifted, dc.as_ref(), None, |d, mut point, _, _| {
                 let value = if command == "tranmatch" {
-                    tranmatch::measure(d, c, readout, &[], 1)?.time
+                    tranmatch::measure(d, point.circuit, readout, &[], 1)?.time
                 } else {
-                    operating_value(d, c, readout.probe)?
+                    point.operating_value(d, readout.probe)?
                 };
-                values.push(Complex64::new(value, 0.));
+                values.output.push(Complex64::new(value, 0.));
                 Ok(())
             })?;
             Ok(values)
         };
         let lo = solve(lo).map_err(context)?;
         let hi = solve(hi).map_err(context)?;
-        let diff = hi
-            .into_iter()
-            .zip(lo)
-            .map(|(a, b)| (a - b) * (0.5 / h))
-            .collect();
+        let difference = |hi: Vec<Complex64>, lo: Vec<Complex64>| {
+            hi.into_iter()
+                .zip(lo)
+                .map(|(a, b)| (a - b) * (0.5 / h))
+                .collect()
+        };
+        let diff = PairedValues {
+            output: difference(hi.output, lo.output),
+            numerator: difference(hi.numerator, lo.numerator),
+        };
         Ok((
             (Changes::default(), Changes::default()),
             Some((i as usize, diff)),
@@ -720,10 +738,9 @@ pub(super) fn run(
             ])
             .map(String::from),
     )?;
-    let mut first = Some(c);
     let prefix = table.prefix.len();
     let mut point = 0;
-    scalar_points(deck, dc.as_ref(), |d, y, x| {
+    scalar_points(deck, dc.as_ref(), Some(c), |d, mut bias, y, x| {
         table.prefix.truncate(prefix);
         for value in [y, x].into_iter().flatten() {
             table
@@ -731,11 +748,16 @@ pub(super) fn run(
                 .push_str(&table.screening_fields([Some(value)]));
             table.prefix.push(',');
         }
-        let circuit = match first.take() {
-            Some(c) => c,
-            None => d.circuit()?,
-        };
-        scalar_report(d, circuit, readout, &draws, workers, table, point)?;
+        // The adjoint settles a private clone. In a switch sweep,
+        // settle the original too so the next bias inherits its switch bits.
+        // Empty projections already settle the original in operating_value.
+        if x.is_some()
+            && !draws.parameters.is_empty()
+            && !bias.circuit.switch_state_snapshot().is_empty()
+        {
+            bias.settle(None)?;
+        }
+        scalar_report(d, bias, readout, &draws, workers, table, point)?;
         point += 1;
         Ok(())
     })?;
@@ -743,26 +765,69 @@ pub(super) fn run(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct DcSeed {
+    solution: Option<Vec<f64>>,
+    switches: Vec<bool>,
+}
+
+struct ScalarPoint<'a> {
+    circuit: Circuit,
+    seed: &'a mut DcSeed,
+}
+
+impl ScalarPoint<'_> {
+    fn settle(&mut self, bias: Option<(&str, f64)>) -> Result<&[f64]> {
+        if self.seed.solution.is_some() {
+            self.circuit.seed_switch_state(&self.seed.switches)?;
+        }
+        let x =
+            self.circuit
+                .operating_point(self.seed.solution.as_deref(), bias, &Backend::Auto)?;
+        self.seed.switches = self.circuit.switch_state_snapshot();
+        Ok(self.seed.solution.insert(x))
+    }
+
+    fn operating_value(&mut self, deck: &LoadedDeck, probe: &str) -> Result<f64> {
+        let (p, n) = pair(deck, &self.circuit, probe)?;
+        let x = self.settle(None)?;
+        Ok(voltage(x, p) - voltage(x, n))
+    }
+}
+
 fn scalar_points(
     deck: &mut LoadedDeck,
     grid: Option<&SourceSweep>,
-    mut visit: impl FnMut(&LoadedDeck, Option<f64>, Option<f64>) -> Result<()>,
+    mut first: Option<Circuit>,
+    mut visit: impl FnMut(&LoadedDeck, ScalarPoint<'_>, Option<f64>, Option<f64>) -> Result<()>,
 ) -> Result<()> {
+    let mut at = |d: &LoadedDeck, seed: &mut DcSeed, y, x| {
+        let circuit = first.take().map_or_else(|| d.circuit(), Ok)?;
+        visit(d, ScalarPoint { circuit, seed }, y, x)
+    };
     match grid {
-        None => visit(deck, None, None)?,
+        None => at(deck, &mut DcSeed::default(), None, None)?,
         Some(SourceSweep::Single { source, values, .. }) => {
+            let mut previous = DcSeed::default();
             for &x in values {
                 deck.set_dc_source(source, x)?;
-                visit(deck, None, Some(x))?;
+                at(deck, &mut previous, None, Some(x))?;
             }
         }
         Some(SourceSweep::Nested { inner, outer }) => {
             let values = inner.values()?;
+            // Each nominal or perturbed grid owns its continuation. At a row
+            // boundary both the Newton seed and switch bits come from col 0.
+            let mut row_anchor = DcSeed::default();
             for y in outer.values()? {
                 deck.set_dc_source(&outer.source, y)?;
-                for &x in &values {
+                let mut previous = std::mem::take(&mut row_anchor);
+                for (col, &x) in values.iter().enumerate() {
                     deck.set_dc_source(&inner.source, x)?;
-                    visit(deck, Some(y), Some(x))?;
+                    at(deck, &mut previous, Some(y), Some(x))?;
+                    if col == 0 {
+                        row_anchor.clone_from(&previous);
+                    }
                 }
             }
         }
@@ -770,15 +835,9 @@ fn scalar_points(
     Ok(())
 }
 
-fn operating_value(deck: &LoadedDeck, mut c: Circuit, probe: &str) -> Result<f64> {
-    let (p, n) = pair(deck, &c, probe)?;
-    let x = c.operating_point(None, None, &Backend::Auto)?;
-    Ok(voltage(&x, p) - voltage(&x, n))
-}
-
 fn scalar_report(
     deck: &LoadedDeck,
-    c: Circuit,
+    mut bias: ScalarPoint<'_>,
     readout: Readout<'_>,
     draws: &Projection,
     workers: usize,
@@ -787,7 +846,7 @@ fn scalar_report(
 ) -> Result<()> {
     let correlation = draws.correlation.as_deref();
     let (output, result) = if readout.command == "tranmatch" {
-        let t = tranmatch::measure(deck, c, readout, &draws.parameters, workers)?;
+        let t = tranmatch::measure(deck, bias.circuit, readout, &draws.parameters, workers)?;
         (
             t.time,
             (!draws.parameters.is_empty())
@@ -795,8 +854,9 @@ fn scalar_report(
                 .transpose()?,
         )
     } else if draws.parameters.is_empty() {
-        (operating_value(deck, c, readout.probe)?, None)
+        (bias.operating_value(deck, readout.probe)?, None)
     } else {
+        let c = bias.circuit;
         let result = c.dc_mismatch_projected(
             pair(deck, &c, readout.probe)?,
             &draws.parameters,
@@ -833,7 +893,7 @@ fn scalar_report(
         }
     }
     for (i, values) in &draws.paired {
-        sensitivities[*i] = values[point].re;
+        sensitivities[*i] = values.output[point].re;
     }
     let factors = sensitivities
         .iter()

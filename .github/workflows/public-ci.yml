@@ -12,6 +12,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   docs:
     if: github.repository == 'ds54e/zams'
@@ -95,8 +98,12 @@ jobs:
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
     needs: [docs]
-    timeout-minutes: 75
+    timeout-minutes: 55
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [cli, remaining-workspace, static-release-smoke]
     steps:
       - name: Preserve LF line endings for SHA-256 seals
         shell: bash
@@ -127,28 +134,40 @@ jobs:
               }
             }
           }
+          $pyDir = Get-ChildItem 'C:\hostedtoolcache\windows\Python\3.*\x64' -Directory -ErrorAction SilentlyContinue | Sort-Object { [version]$_.Parent.Name } -Descending | Select-Object -First 1
+          if ($pyDir) { $pyDir.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
       - name: Install MSYS2 Icarus Verilog
+        if: matrix.leg != 'remaining-workspace'
         shell: pwsh
         run: |
           & 'C:\msys64\usr\bin\pacman.exe' -S --noconfirm mingw-w64-ucrt-x86_64-iverilog
           'C:\msys64\ucrt64\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $pyDir = Get-ChildItem 'C:\hostedtoolcache\windows\Python\3.*\x64' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-          if ($pyDir) { $pyDir.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
-      - name: Fetch and test workspace on Windows x64
+      - name: Fetch locked dependencies
         shell: pwsh
         run: |
           cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --offline --locked --workspace -- --test-threads=4
+      - name: Test zams-cli on Windows x64
+        if: matrix.leg == 'cli'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked -p zams-cli -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build static-CRT Windows release CLI and run smoke checks
+      - name: Test remaining workspace crates on Windows x64
+        if: matrix.leg == 'remaining-workspace'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked --workspace --exclude zams-cli -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build static-CRT Windows release CLI and run smoke + zip checks
+        if: matrix.leg == 'static-release-smoke'
         shell: bash
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.5.2"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.6.0"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
             --period 1n --seam x3,x0 --cells 4 > floquet.csv
@@ -159,6 +178,30 @@ jobs:
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
             --connect crates/zams-cli/tests/cosim/map.json \
             --wave-out sar.xwf2 --event-log sar.events | grep -F "SAR code 101"
+          mkdir -p dist
+          asset="zams-smoke-windows-x86_64.zip"
+          python - "dist/$asset" <<'PY'
+          import pathlib, sys, zipfile
+          out = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write("target/release/zams.exe", "zams.exe")
+              for item in ("LICENSE", "THIRD_PARTY_NOTICES.md", "crates/zams-detmath/LICENSE-libm.txt"):
+                  zf.write(item, item)
+              for p in sorted(pathlib.Path("LICENSES").rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.as_posix())
+          PY
+          (
+            cd dist
+            digest=$(sha256sum "$asset" | awk '{print $1}')
+            printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
+            sha256sum --check --strict "$asset.sha256"
+          )
+          unpack="$RUNNER_TEMP/zams-win-unpack"
+          mkdir -p "$unpack"
+          ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
+            powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.6.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -181,7 +224,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.5.2"
+        run: test "$(./target/release/zams --version)" = "zams 0.6.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench

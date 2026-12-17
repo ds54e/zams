@@ -102,6 +102,14 @@ impl Network {
         for port in self.formal_ports.iter_mut().flatten() {
             *port = canonical(*port);
         }
+        // A DSPF short can reference a late ground alias. SPEF boundary
+        // shorts deliberately retain both original external terminals.
+        if !spef {
+            for (p, n) in &mut self.boundary_shorts {
+                *p = canonical(*p);
+                *n = canonical(*n);
+            }
+        }
         for branches in [&mut self.resistors, &mut self.capacitors] {
             branches.retain_mut(|(p, n, _)| {
                 let was_self = p == n;

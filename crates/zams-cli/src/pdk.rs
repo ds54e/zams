@@ -1,5 +1,6 @@
 //! Offline PDK installation. A kit receipt is the last file replaced on update.
 use crate::compile::tool_path;
+use crate::deck::LibraryRequest;
 use crate::{compile, env_compat, osdi_dir, quoted, Result, Scratch, SpiceDeck};
 use std::{
     collections::BTreeSet,
@@ -24,7 +25,7 @@ Explicit --osdi and pre_osdi libraries take precedence.";
 
 const KITS: [&str; 3] = ["sg13g2", "sky130", "bsim4-ecl"];
 const STAGE: &str = include_str!("../pdk/stage.py");
-const SKY_INDEX: &str = "models/sky130.lib.spice";
+pub(super) const SKY_INDEX: &str = "models/sky130.lib.spice";
 
 fn python_bin() -> &'static str {
     if cfg!(windows) {
@@ -95,14 +96,36 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
     Ok(cards.map(|dir| dir.join(card_index(kit))))
 }
 
-fn checked_digest(path: &Path) -> Result<String> {
+// While large corner files are being hashed, prime the OSDI reader's
+// byte-for-byte receipt for the installed engine. This never loads code or
+// marks a path verified. bind() still selects the provider, checks the
+// sidecar and receipt, and the reader rechecks every byte before reuse.
+pub(super) fn prefetch_engine(index: &Path) -> Option<()> {
+    let base = cache().ok()?;
+    let kit = installed(&base, "sky130").ok()??;
+    if kit.cards?.join(SKY_INDEX) != index {
+        return None;
+    }
+    let path = installed(&base, "bsim4-ecl")
+        .ok()?
+        .map_or(kit.path, |entry| entry.path);
+    compile::osdi_sha256(&path).ok()?;
+    Some(())
+}
+
+fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
     let recorded = fs::read_to_string(path.with_added_extension("sha256"))
         .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
-    let digest = compile::osdi_sha256(path)?;
     // A sidecar may end in LF or CRLF. Only the digest belongs in the cache path.
-    if !recorded.lines().eq([digest.as_str()]) {
+    if !recorded.lines().eq([digest]) {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
     }
+    Ok(())
+}
+
+fn checked_digest(path: &Path) -> Result<String> {
+    let digest = compile::osdi_sha256(path)?;
+    check_sidecar(path, &digest)?;
     Ok(digest)
 }
 
@@ -115,10 +138,10 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
 
 // Resolve after the active corner, hierarchy and geometry bins have been selected.
 pub(super) fn bind(
-    deck: &mut SpiceDeck,
-    verified: &mut BTreeSet<PathBuf>,
+    deck: &SpiceDeck,
     explicit: &[std::sync::Arc<zams_osdi::OsdiLibrary>],
-) -> Result<()> {
+) -> Result<Vec<LibraryRequest>> {
+    let mut providers = Vec::new();
     let mut needed = BTreeSet::new();
     for e in deck
         .elements()
@@ -126,11 +149,14 @@ pub(super) fn bind(
         .filter(|e| matches!(e.kind, 'm' | 'n'))
     {
         if let Some(card) = deck.models.get(&e.args[0]) {
-            match card.model_type.to_ascii_lowercase().as_str() {
-                "psp103va" => needed.insert("sg13g2"),
-                "bsim4_ecl" => needed.insert("bsim4-ecl"),
-                _ => continue,
-            };
+            if card.model_type.eq_ignore_ascii_case("psp103va") {
+                needed.insert("sg13g2");
+            } else if card.model_type.eq_ignore_ascii_case("bsim4_ecl") {
+                needed.insert("bsim4-ecl");
+            }
+            if needed.len() == 2 {
+                break;
+            }
         }
     }
     for kit in needed {
@@ -147,14 +173,15 @@ pub(super) fn bind(
             entry = installed(&base, "sky130")?;
         }
         if let Some(entry) = entry {
-            if !verified.contains(&entry.path) {
-                verify(&entry.path, &entry.digest)?;
-                verified.insert(entry.path.clone());
-            }
-            deck.libraries.push(entry.path.canonicalize()?);
+            // Match the installed receipt before handing its digest to the loader.
+            check_sidecar(&entry.path, &entry.digest)?;
+            providers.push(LibraryRequest {
+                path: entry.path.canonicalize()?,
+                expected: Some(entry.digest),
+            });
         }
     }
-    Ok(())
+    Ok(providers)
 }
 
 fn stale_warning(path: &Path, lib: &OsdiLibrary) -> Option<String> {
@@ -179,9 +206,13 @@ pub(super) fn warn_if_stale(path: &Path, lib: &OsdiLibrary) {
     }
 }
 
-fn check_descriptor(path: &Path, kit: &str) -> Result<()> {
+fn check_descriptor(path: &Path, kit: &str, digest: &str) -> Result<()> {
+    let request = LibraryRequest {
+        path: path.to_owned(),
+        expected: Some(digest.into()),
+    };
     let libraries =
-        crate::front::ModelRouter::libraries(&[path.to_owned()], &Default::default(), |_, _| {})?;
+        crate::front::ModelRouter::load_libraries(&[request], &Default::default(), |_, _| {})?;
     let lib = &libraries[0];
     let expected = model(kit).1;
     if !lib.model_names().any(|s| s.eq_ignore_ascii_case(expected)) {
@@ -284,7 +315,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     let path = object.join(name);
     // Recheck the staged bytes before loading any native code.
     let digest = checked_digest(&path)?;
-    check_descriptor(&path, kit)?;
+    check_descriptor(&path, kit, &digest)?;
     let dest = base.join(&digest);
     let installed_path = dest.join(name);
     // Concurrent installers can publish the same object. Keep a healthy hit
@@ -471,7 +502,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let flags =
                 crate::parse_flags(rest.iter().map(|s| s.to_string()), &["--osdi", "--format"])?
                     .ok_or(HELP)?;
-            return crate::analysis::op::inspect(&flags);
+            return compile::with_inspection_receipts(|| crate::analysis::op::inspect(&flags));
         }
         ["doctor"] => return doctor(false),
         ["doctor", "--format", "json"] => return doctor(true),
@@ -656,8 +687,8 @@ mod tests {
                 .arg(&path)
                 .status()?;
             assert!(status.success());
-            let libs = crate::front::ModelRouter::libraries(
-                std::slice::from_ref(&path),
+            let libs = crate::front::ModelRouter::load_libraries(
+                &[LibraryRequest::from_sidecar(&path, false)?],
                 &Default::default(),
                 |_, _| {},
             )?;

@@ -76,8 +76,9 @@ fn read(
     cards: &mut Vec<Card>,
 ) -> Result<()> {
     let mut control = false;
-    for SpiceLine { text: line, source } in lines {
-        let line = line.trim();
+    cards.reserve(lines.len());
+    for SpiceLine { mut text, source } in lines {
+        let line = text.trim();
         if line.is_empty() || line.starts_with('*') {
             continue;
         }
@@ -175,12 +176,19 @@ fn read(
                 read(lines, path.parent().unwrap(), stack, cards)?;
                 stack.pop();
             }
-            _ => cards.push(Card {
-                kind: None,
-                cmd,
-                args: args.into(),
-                source,
-            }),
+            _ => {
+                // Keep the folded line's allocation for the argument string.
+                let end = text.trim_end().len();
+                let start = end - args.len();
+                text.truncate(end);
+                text.drain(..start);
+                cards.push(Card {
+                    kind: None,
+                    cmd,
+                    args: text,
+                    source,
+                });
+            }
         }
     }
     Ok(())
@@ -190,6 +198,12 @@ fn read(
 /// argument lists on PULSE, .model and V(node) are opened by their card readers.
 pub(super) fn fields(s: &str) -> Result<Vec<&str>> {
     let mut out = vec![];
+    split_fields(s, &mut out)?;
+    Ok(out)
+}
+
+fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
+    out.clear();
     let mut start = 0;
     let mut closes = vec![];
     for (i, c) in s.char_indices() {
@@ -234,7 +248,7 @@ pub(super) fn fields(s: &str) -> Result<Vec<&str>> {
     if start < s.len() {
         out.push(&s[start..]);
     }
-    Ok(out)
+    Ok(())
 }
 fn terminals<'a>(w: &[&'a str]) -> Result<Vec<&'a str>> {
     let mut nodes = Vec::new();
@@ -443,6 +457,11 @@ struct Scope<'a> {
 }
 impl Scope<'_> {
     fn qualify(&self, name: &str, paths: &Paths) -> String {
+        if self.prefix == 0 {
+            let mut local = super::escape_spice_name(name).into_owned();
+            local.make_ascii_lowercase();
+            return local;
+        }
         let lower = name.to_ascii_lowercase();
         paths.qualify(self.prefix, &lower)
     }
@@ -460,6 +479,9 @@ impl Scope<'_> {
         }
     }
     fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
+        if self.prefix == 0 && self.ports.is_empty() {
+            return self.qualify(name, paths);
+        }
         let lower = name.to_ascii_lowercase();
         let (path, label) = self.terminal(&lower, globals);
         paths.qualify(path, label)
@@ -563,7 +585,7 @@ impl SpiceTemplate {
     }
 
     fn read(lines: Vec<SpiceLine>, dir: &Path) -> Result<Self> {
-        let mut cards = vec![];
+        let mut cards = Vec::new();
         read(lines, dir, &mut vec![], &mut cards)?;
         Self::from_cards(cards)
     }
@@ -572,7 +594,7 @@ impl SpiceTemplate {
         let mut globals = BTreeSet::new();
         let mut root = block(&mut cards.into_iter(), None, &mut globals, 0)?;
         let mut grid = super::SweepGrid::default();
-        let mut ordinary = Vec::new();
+        let mut ordinary = Vec::with_capacity(root.cards.len());
         let mut temp_source = None;
         for card in root.cards {
             let at = |e| super::located(card.source.as_ref(), e);
@@ -645,6 +667,9 @@ impl SpiceTemplate {
         };
         let mut deck = SpiceDeck {
             parameters: scope.values.root_parameters(),
+            elements: Vec::with_capacity(
+                self.root.cards.iter().filter(|c| primitive_card(c)).count(),
+            ),
             ..Default::default()
         };
         let mut expansion = Elaborator {
@@ -822,6 +847,7 @@ impl<'a> Elaborator<'a> {
     fn expand(&mut self, deck: &mut SpiceDeck, body: &'a Block, scope: Scope<'a>) -> Result<()> {
         let globals = self.globals;
         let mut active = vec![self.enter(deck, body, scope)?];
+        let mut w = Vec::new();
         while let Some((current, parents)) = active.split_last_mut() {
             let scope = &current.scope;
             let remaining = current.remaining;
@@ -854,7 +880,7 @@ impl<'a> Elaborator<'a> {
                 }
                 continue;
             }
-            let w = fields(args)?;
+            split_fields(args, &mut w)?;
             let at = |e| super::located(source.as_ref(), e);
             let explicit = kind.is_some();
             if kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
@@ -1019,7 +1045,7 @@ fn model_string(value: &str) -> bool {
     identifier || filename
 }
 pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(w.len() / 3);
     let mut words: Vec<_> = w.iter().copied().rev().collect();
     while let Some(name) = words.pop() {
         // Open parameter groups only at a key boundary. A parenthesized
@@ -1822,7 +1848,12 @@ fn primitive(
             let mut params = model_params(rest)?;
             let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
-                *v = numeric_text(v, scope).map_err(|e| super::parameter_error(key, v, e))?;
+                if !super::number(v).is_ok_and(f64::is_finite) {
+                    *v = scope
+                        .num(v)
+                        .map_err(|e| super::parameter_error(key, v, e))?
+                        .to_string();
+                }
                 if key == "wnflag" {
                     wnflag = parse_wnflag(super::number(v)?)?;
                 }
@@ -1831,6 +1862,7 @@ fn primitive(
                 MosModel::Exact(name) => name,
                 MosModel::Family(family) => family.select(model, &mut params, wnflag)?,
             };
+            e.reserve_exact(1 + 2 * params.len());
             e.push(selected.into());
             for (k, v) in params {
                 // WNFLAG controls model selection, not the native device law.
@@ -1928,8 +1960,11 @@ fn primitive(
                 e.extend(["ic".into(), current.to_string()]);
             }
         }
+        (b'v' | b'i', [v]) => e.push(amplitude_text(v)?),
         (b'v' | b'i', _) => e.push(amplitude_text(&args.join(" "))?),
+        (b'e', [v]) => e.push(numeric_text(v, scope)?),
         (b'e', _) => e.push(numeric_text(&args.join(" "), scope)?),
+        (b'r' | b'c' | b'g', [v]) => e.push(scaled_text(v)?),
         (b'r' | b'c' | b'g', _) => e.push(scaled_text(&args.join(" "))?),
         _ => {
             let mut fields = args;

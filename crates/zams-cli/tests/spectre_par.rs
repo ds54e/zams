@@ -3001,6 +3001,82 @@ s sweep dev=bias param=dc values=[3 1] {
 }
 
 #[test]
+fn mixed_include_follows_the_instance_predicate() {
+    let missing = format!("absent-{}.inc", std::process::id());
+    for directive in [
+        format!(".include {missing}"),
+        format!(".INC \"{missing}\""),
+        format!("include \"{missing}\""),
+        format!("simulator lang=spectre\ninclude \"{missing}\"\nsimulator lang=spice"),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+subckt cell (p) enabled=1
+simulator lang=spice
+.if enabled
+{directive}
+.else
+V1 p 0 3
+.endif
+simulator lang=spectre
+ends
+dut (out) cell enabled=0"
+        );
+        assert_eq!(
+            success(run("dc", &deck, &["--probe", "v(out)"])),
+            "v(out)\n3\n"
+        );
+        let line = if directive.starts_with("simulator") {
+            6
+        } else {
+            5
+        };
+        assert_dc_error(&deck.replace("enabled=0", "enabled=1"), line, &missing);
+    }
+}
+
+#[test]
+fn mixed_include_keeps_nested_paths_and_instance_bindings() {
+    let dir = format!("spectre-guard-{}", std::process::id());
+    let root = std::env::temp_dir().join(&dir);
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("branch.inc"),
+        ".if enabled == 2\n.include missing.inc\n.else\nsimulator lang=spectre\ninclude \"source.scs\" section=tt\nsimulator lang=spice\n.endif",
+    )
+    .unwrap();
+    fs::write(
+        root.join("source.scs"),
+        "section tt\ndrive (p) bias voltage=level\nendsection",
+    )
+    .unwrap();
+    let deck = format!(
+        "simulator lang=spectre
+subckt bias (p) voltage=0
+source (p 0) vsource dc=voltage
+ends
+subckt cell (p) enabled=0 level=4
+simulator lang=spice
+.if 0
+.include never.inc
+.elseif enabled
+.include \"{dir}/branch.inc\"
+.else
+V1 p 0 1
+.endif
+simulator lang=spectre
+ends
+a (off) cell
+b (on) cell enabled=1 level=3"
+    );
+    let off = run("dc", &deck, &["--probe", "v(off)"]);
+    let on = run("dc", &deck, &["--probe", "v(on)"]);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(success(off), "v(off)\n1\n");
+    assert_eq!(success(on), "v(on)\n3\n");
+}
+
+#[test]
 fn mixed_spice_params_refreshes_structural_if_defaults() {
     let deck = "simulator lang=spectre
 parameters gate=1
@@ -4598,4 +4674,43 @@ amsd { config inst=active.d1.inner view=rtl }";
         !out.status.success() && stderr.contains("active.d1") && stderr.contains("local model"),
         "expected descendant explicit view shadowing failure, got {out:?}"
     );
+}
+
+#[test]
+fn deferred_include_binds_forward_local_subckt_and_caller_cell() {
+    let dir = format!("spectre-local-{}", std::process::id());
+    let root = std::env::temp_dir().join(&dir);
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("branch.scs"),
+        "drive (p) local level=setting
+subckt local (q) level=0
+inner (q) bias voltage=max(level,1)
+ends local",
+    )
+    .unwrap();
+    let deck = format!(
+        "simulator lang=spectre
+subckt bias (p) voltage=0
+source (p 0) vsource dc=voltage
+ends bias
+subckt stage (p) setting=0
+simulator lang=spice
+.if setting
+simulator lang=spectre
+include \"{dir}/branch.scs\"
+simulator lang=spice
+.else
+Voff p 0 0
+.endif
+simulator lang=spectre
+ends stage
+a (hi) stage setting=3
+b (lo) stage setting=0.5"
+    );
+    let hi = run("dc", &deck, &["--probe", "v(hi)"]);
+    let lo = run("dc", &deck, &["--probe", "v(lo)"]);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(success(hi), "v(hi)\n3\n");
+    assert_eq!(success(lo), "v(lo)\n1\n");
 }

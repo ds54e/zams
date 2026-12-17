@@ -10,6 +10,7 @@ fn check_real_ports(backend: &str, bin: &str) {
     // must wake the event harness even though there are no logic outputs.
     for (style, ports) in [
         ("ansi", "(output real drive, input real sense);"),
+        ("realtime", "(output realtime drive, input realtime sense);"),
         (
             "split",
             "(drive, sense); output drive; input real sense; real drive;",

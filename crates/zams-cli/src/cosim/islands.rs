@@ -271,11 +271,13 @@ fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
             rails(groups, i, pair)?;
         } else if groups.len() > 1
             && map.d2a.iter().chain(&map.a2d).any(|port| {
-                pair.iter()
-                    .zip(&port.electrical.rails)
-                    .all(|(declared, actual)| {
-                        declared.is_none_or(|name| name.eq_ignore_ascii_case(actual))
-                    })
+                (0..port.nodes.len()).any(|bit| {
+                    pair.iter()
+                        .zip(port.electrical.rails_for(bit))
+                        .all(|(declared, actual)| {
+                            declared.is_none_or(|name| name.eq_ignore_ascii_case(actual))
+                        })
+                })
             })
         {
             // The effective pins below establish ownership. A same-named
@@ -329,7 +331,7 @@ pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pi
                     .into());
                 }
             }
-            let [dd_name, ss_name] = &port.electrical.rails;
+            let [dd_name, ss_name] = port.electrical.rails_for(bit);
             let (dd, ss) = if let Some(zams_cli::cosim_config::Supply::Volts(volts)) =
                 port.electrical.supply
             {

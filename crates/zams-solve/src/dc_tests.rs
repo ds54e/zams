@@ -75,6 +75,68 @@ fn trace_dc(c: &Circuit, workers: usize, backend: &Backend) -> Result<Vec<Vec<u6
 }
 
 #[test]
+fn repeated_operating_points_reuse_scratch_at_zero_ulp() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let out = b.node("out");
+    b.named_current("bias", GROUND, input, Source::Dc(0.), Default::default())?;
+    b.resistor(input, GROUND, 1e4);
+    b.diode(input, GROUND, 1e-15, 0.025);
+    b.vccs(out, GROUND, input, GROUND, 1e-4);
+    b.resistor(out, GROUND, 1e4);
+    let circuit = b.build()?;
+    let run = |workers, reuse: bool| -> Result<_> {
+        let mut c = circuit.worker_clone()?;
+        c.set_osdi_workers(workers);
+        c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+        let mut guess = None;
+        let mut previous = None;
+        let mut storage = None;
+        let mut points = Vec::new();
+        for v in [0., 1e-6, 1e-4, 1e-4, 2e-6, -0.] {
+            if !reuse {
+                c.workspace.lock().unwrap().dc_scratch = None;
+            }
+            let x = c.operating_point_at_with_prev_bias(
+                0.,
+                guess.as_deref(),
+                Some(("bias", v)),
+                previous,
+                &Backend::Sparse,
+            )?;
+            let w = c.workspace.lock().unwrap();
+            let scratch = w.dc_scratch.as_ref().unwrap();
+            if reuse {
+                assert!(!scratch.block.x.is_empty());
+                let ptr = scratch.block.x.as_ptr();
+                assert_eq!(*storage.get_or_insert(ptr), ptr);
+            }
+            points.push((
+                w.dc_stats.iterations,
+                x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            previous = Some(v);
+            guess = Some(x);
+        }
+        let trace = c
+            .workspace
+            .lock()
+            .unwrap()
+            .newton_scratch
+            .dc_trace
+            .take()
+            .unwrap();
+        assert!(!trace.is_empty());
+        Ok((points, trace))
+    };
+    let reference = run(1, false)?;
+    for workers in [1, 20] {
+        assert_eq!(run(workers, true)?, reference);
+    }
+    Ok(())
+}
+
+#[test]
 fn profiling_dc_snapshots_are_per_solve_and_sessions_accumulate() -> Result<()> {
     use crate::profiling::{Counters, StageTimings};
 
@@ -3096,6 +3158,35 @@ fn bjt_multiplier_with_extracted_base_resistance() -> Result<()> {
     let current = solve("m=2", 1)?;
     assert!((current - reference).abs() < 1e-14);
     assert_eq!(current.to_bits(), solve("m=2", 20)?.to_bits());
+    Ok(())
+}
+
+#[test]
+fn gmin_homotopy_cuts_back_at_a_singular_decade_and_releases_cleanly() -> Result<()> {
+    let run = |workers| -> Result<_> {
+        // The 1 S anchor is +2 V. The clean root at -18 V is outside the
+        // endpoint probe's reach, and the first decade cancels the tangent.
+        let c = one_port(|v| (-0.1 * (v + 18.), -0.1))?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+        let root = path.gmin(&[-0.], 1.)?;
+        assert!(path.steps.cutbacks > 0 && path.steps.gmin > 0);
+        assert_eq!(root[0].to_bits(), (-18.0_f64).to_bits());
+        assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        let trace = c
+            .workspace
+            .lock()
+            .unwrap()
+            .newton_scratch
+            .dc_trace
+            .take()
+            .unwrap();
+        assert_eq!(trace[0][0], (-0.0_f64).to_bits());
+        Ok((path.steps, trace))
+    };
+    assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
 

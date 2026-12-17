@@ -15,6 +15,9 @@ struct Fixture<'a> {
 
 #[path = "psp103/island_loop.rs"]
 mod island_loop;
+#[cfg(unix)]
+#[path = "psp103/silicon.rs"]
+mod silicon;
 
 fn render_deck(b: &Bench, bundle: &Path, name: &str, dest: &str) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

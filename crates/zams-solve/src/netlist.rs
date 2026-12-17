@@ -37,7 +37,22 @@ pub fn scale_decimal(
     }
     let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
     match exponent.parse::<i64>() {
-        Ok(e) => format!("{mantissa}e{}", e.saturating_add(i64::from(power))).parse(),
+        Ok(e) => {
+            // Keep a single decimal-to-binary rounding, even at subnormal
+            // boundaries. Ordinary geometry literals fit on the stack.
+            use std::io::Write;
+            let exponent = e.saturating_add(i64::from(power));
+            let mut buf = [0; 64];
+            let mut out = &mut buf[..];
+            if write!(out, "{mantissa}e{exponent}").is_ok() {
+                let remaining = out.len();
+                std::str::from_utf8(&buf[..buf.len() - remaining])
+                    .unwrap()
+                    .parse()
+            } else {
+                format!("{mantissa}e{exponent}").parse()
+            }
+        }
         // An exponent outside i64 dominates any engineering suffix. Parsing
         // the original also rejects malformed exponents.
         Err(_) => number.parse(),
@@ -69,27 +84,31 @@ fn parse_number(
     if let Ok(v) = s.parse::<f64>() {
         return Ok(v);
     }
-    let s = s.to_ascii_lowercase();
-    let invalid = |_| error(format!("invalid scalar {s}"));
-    if let Some(n) = s.strip_suffix("mil") {
-        return scale_decimal(n, -5).map(|v| v * 2.54).map_err(invalid);
-    }
-    for (suffix, power) in [
-        ("meg", 6),
-        ("t", 12),
-        ("g", 9),
-        ("k", 3),
-        ("m", -3),
-        ("u", -6),
-        ("n", -9),
-        ("p", -12),
-        ("f", -15),
-    ] {
-        if let Some(n) = s.strip_suffix(suffix) {
-            return scale(n, power).map_err(invalid);
+    let invalid = || error(format!("invalid scalar {}", s.to_ascii_lowercase()));
+    let (n, power) = match s.as_bytes() {
+        [.., b'm' | b'M', b'i' | b'I', b'l' | b'L'] => {
+            return scale_decimal(&s[..s.len() - 3], -5)
+                .map(|v| v * 2.54)
+                .map_err(|_| invalid());
         }
-    }
-    Err(error(format!("invalid scalar {s}")))
+        [.., b'm' | b'M', b'e' | b'E', b'g' | b'G'] => (&s[..s.len() - 3], 6),
+        [.., suffix] => {
+            let power = match suffix.to_ascii_lowercase() {
+                b't' => 12,
+                b'g' => 9,
+                b'k' => 3,
+                b'm' => -3,
+                b'u' => -6,
+                b'n' => -9,
+                b'p' => -12,
+                b'f' => -15,
+                _ => return Err(invalid()),
+            };
+            (&s[..s.len() - 1], power)
+        }
+        [] => return Err(invalid()),
+    };
+    scale(n, power).map_err(|_| invalid())
 }
 const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
 
@@ -471,21 +490,40 @@ fn parameter_error(key: &str, value: &str, e: crate::api::AmsError) -> crate::ap
     }
 }
 
-fn instance_values<'a>(args: &'a [&'a str], allowed: &[&str]) -> Result<BTreeMap<&'a str, f64>> {
-    let mut result = BTreeMap::new();
+// Each built-in device has a short, fixed list of supported instance keys.
+struct InstanceValues<const N: usize> {
+    keys: &'static [&'static str; N],
+    values: [Option<f64>; N],
+}
+
+impl<const N: usize> InstanceValues<N> {
+    fn get(&self, key: &str) -> Option<&f64> {
+        self.values[self.keys.iter().position(|&k| k == key)?].as_ref()
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+fn instance_values<const N: usize>(
+    args: &[&str],
+    keys: &'static [&'static str; N],
+) -> Result<InstanceValues<N>> {
+    let mut values = [None; N];
     for (k, v) in pairs(args)? {
-        if !allowed.contains(&k) {
+        let Some(i) = keys.iter().position(|&key| key == k) else {
             return Err(error(format!("unsupported instance parameter {k}")));
-        }
+        };
         let value = number(v)?;
         if !value.is_finite() {
             return Err(error(format!("non-finite instance parameter {k}={value}")));
         }
-        if result.insert(k, value).is_some() {
+        if values[i].replace(value).is_some() {
             return Err(error(format!("duplicate instance parameter {k}")));
         }
     }
-    Ok(result)
+    Ok(InstanceValues { keys, values })
 }
 
 fn semiconductor_cap(
@@ -569,7 +607,7 @@ fn stamp_inductor(
 }
 
 // SPICE TEMP overrides both the deck temperature and an instance DTEMP.
-fn instance_temperature(params: &BTreeMap<&str, f64>, ambient: f64) -> Result<f64> {
+fn instance_temperature<const N: usize>(params: &InstanceValues<N>, ambient: f64) -> Result<f64> {
     let temp = params
         .get("temp")
         .copied()
@@ -2126,6 +2164,9 @@ impl SpiceDeck {
         let mut ordinal = 0;
         let mut capacitor_count = 0;
         let mut branch_controls = Vec::with_capacity(counts.branch_controls);
+        // Bind each referenced native card once, in first-use order. The
+        // qualified key also distinguishes shadowed subcircuit models.
+        let mut prepared = BTreeMap::new();
         self.expansion.stamp(
             &self.elements,
             &mut b,
@@ -2310,9 +2351,9 @@ impl SpiceDeck {
                         );
                     }
                     ('n' | 'm', [model, params @ ..]) => {
-                        let card = self
+                        let (key, card) = self
                             .models
-                            .get(*model)
+                            .get_key_value(*model)
                             .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
                         if element.kind == 'm' && card.is_mos1() {
                             return card
@@ -2324,20 +2365,22 @@ impl SpiceDeck {
                         } else {
                             1.
                         };
-                        let ip = pairs(params)?
-                            .map(|(k, v)| {
-                                Ok((k.into(), number(v)? * mos_geometry_factor(k, scale)))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let nominal = self.osdi_tnom.get(*model).copied().or(b.tnom);
-                        b.add_osdi_instance_at(
-                            &card.model_type,
-                            &card.numeric,
-                            &card.strings,
-                            &ip,
-                            element.nodes,
-                            (temp, nominal),
-                        )?;
+                        let mut ip = Vec::with_capacity(params.len() / 2);
+                        for (k, v) in pairs(params)? {
+                            ip.push((k.into(), number(v)? * mos_geometry_factor(k, scale)));
+                        }
+                        use std::collections::btree_map::Entry;
+                        let binding = match prepared.entry(key) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(b.prepare_osdi_model(
+                                &card.model_type,
+                                &card.numeric,
+                                &card.strings,
+                                self.osdi_tnom.get(*model).copied().or(b.tnom),
+                                element.nodes,
+                            )?),
+                        };
+                        b.add_osdi_instance_at(binding, ip, element.nodes, temp)?;
                     }
                     _ => return Err(error(format!("unsupported element {name}"))),
                 }
@@ -2679,6 +2722,66 @@ mod lowering_tests {
     use super::*;
     use crate::{linear::Backend, Config, Node, Simulator};
     use std::fmt::Write;
+
+    #[test]
+    fn engineering_literals_keep_decimal_and_stamp_rounding() -> Result<()> {
+        for (literal, suffix, power) in [
+            ("1.1", "P", -12),
+            ("-0", "m", -3),
+            ("4.9406564584124654E-315", "n", -9),
+            ("1.7976931348623157e302", "MeG", 6),
+            (
+                "123456789012345678901234567890123456789012345678901234567890123456789",
+                "u",
+                -6,
+            ),
+        ] {
+            let (base, exp) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+            let scaled = format!("{base}e{}", exp.parse::<i32>().unwrap() + power)
+                .parse::<f64>()
+                .unwrap();
+            let text = format!("{literal}{suffix}");
+            assert_eq!(number(&text)?.to_bits(), scaled.to_bits());
+            let raw = literal.parse::<f64>().unwrap() * 10_f64.powi(power);
+            let stamp = if raw.is_normal() { raw } else { scaled };
+            assert_eq!(stamp_number(&text)?.to_bits(), stamp.to_bits());
+        }
+        assert_eq!(number("3MiL")?.to_bits(), (3e-5_f64 * 2.54).to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn mos_array_preserves_geometry_and_dc_bits() -> Result<()> {
+        let mut spice = String::from(
+            "* MOS array\n.model NM nmos level=1 kp=135u vto=.41\nVdd vdd 0 1.8\nVg g 0 .6\n",
+        );
+        let mut reference = spice.clone();
+        for i in 0..24 {
+            writeln!(
+                spice,
+                " R{i} VDD D.{i} 1500\n M{i} D.{i} G GND 0 nm W={i}.7U L=180n\n+ AD=1.1p AS=1.1p  "
+            )
+            .unwrap();
+            writeln!(reference, "R{i} vdd d.{i} 1500\nM{i} d.{i} g 0 0 nm w={i}.7e-6 l=180e-9 ad=1.1e-12 as=1.1e-12").unwrap();
+        }
+        let deck = parse_spice_str(&spice, None)?;
+        let last = &deck.elements()[49];
+        assert_eq!(last.nodes, ["d%2e23", "g", "0", "0"]);
+        assert_eq!(
+            last.args,
+            ["nm", "w", "23.7U", "l", "180n", "ad", "1.1p", "as", "1.1p"]
+        );
+        assert_eq!(last.location.as_ref().unwrap().line, 75);
+        let bits = |s: &str| -> Result<Vec<u64>> {
+            Ok(parse_netlist(s)?
+                .dc(0., &Backend::Auto)?
+                .into_iter()
+                .map(f64::to_bits)
+                .collect())
+        };
+        assert_eq!(bits(&spice)?, bits(&reference)?);
+        Ok(())
+    }
 
     #[test]
     fn controlled_source_upset_adjoint_bitwise_1t_20t() -> Result<()> {

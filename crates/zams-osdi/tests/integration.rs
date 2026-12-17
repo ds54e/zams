@@ -820,6 +820,108 @@ fn v5_thermal_noise_scales_with_kelvin_and_preserves_negative_zero() -> zams_osd
     Ok(())
 }
 
+#[test]
+fn v5_thermal_noise_keeps_adjacent_instance_temperatures_distinct() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_thermal_shared", &["-DTHERMAL_NOII", "-DSTRIDE=400"])?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    let pins = [GROUND, 7];
+    let nominal = 325.15;
+    let template = lib
+        .instance("PSP103_mock")?
+        .setup_with_report(300., &pins, 8, nominal, None)?
+        .instance_template();
+    let cache = zams_osdi::QualificationCache::default();
+    deterministic_traces(|i| {
+        let setup = |kelvin| {
+            template
+                .instance()?
+                .setup_cached(kelvin, &pins, 8, nominal, 1e-12, &cache)
+        };
+        // In this range adjacent Kelvin values produce distinct rounded 4kT.
+        let t = 256. + i as f64;
+        let mut cold = setup(t)?;
+        let mut warm = setup(t.next_up())?;
+        assert!(Arc::ptr_eq(
+            cold.configured_model(),
+            warm.configured_model()
+        ));
+        assert!(!cold.same_pure_setup(&warm));
+
+        let bias = [0.5, -0.];
+        let mut bits = Vec::new();
+        for (arena, kelvin) in [(&mut cold, t), (&mut warm, t.next_up())] {
+            let p = 4. * 1.380649e-23 * kelvin;
+            let expected = [p, 2. * p, -0.].map(f64::to_bits);
+            let white = arena.white_noise(&bias, 0.)?;
+            let periodic = arena.periodic_noise(&bias, 0.)?;
+            // Grounding DI removes its row but not its intrinsic correlation.
+            assert_eq!(white.sources[0].rows, [(7, -2.)]);
+            assert_eq!(white.sources[1].rows, [(7, -1.)]);
+            assert_eq!(periodic.sources[0].rows, [(8, 1.)]);
+            let fraction = white.c_igid_squared.unwrap();
+            assert_eq!(fraction.to_bits(), (4. * p / (4. * p + 2. * p)).to_bits());
+            bits.push(fraction.to_bits());
+            for sample in [white, periodic] {
+                let psd: Vec<_> = sample.sources.iter().map(|s| s.density.to_bits()).collect();
+                assert_eq!(psd, expected, "T = {kelvin} K");
+                bits.extend(psd);
+            }
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
+#[test]
+fn v5_colored_noise_resolves_adjacent_frequencies_across_threads() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_band", &["-DSTRIDE=368", "-DBAND_COLORED_PSD"])?;
+    assert_eq!(lib.version(), AbiVersion::V0_5);
+    deterministic_traces(|i| {
+        // The fixture emits flicker only at the frequency selected by R.
+        let hz = 1000. + i as f64;
+        let mut builder = lib.instance("resistor_2")?;
+        builder.set_real_param(Model, "R", hz)?;
+        let mut arena = builder.setup(300., &[7, 3], 8)?;
+        let bias = [i as f64 / 8., -0.25];
+        let grid = [1., hz.next_down(), hz, hz.next_up()];
+        let tape = arena.noise_tape(&bias, &grid)?;
+        assert_eq!(tape.sources()[1], ("igs".into(), 7, 3));
+        assert_eq!(tape.sources()[3], ("igig".into(), 3, 7));
+        let voltage = bias[0] - bias[1];
+        let power = 1e-18 * (1. + voltage * voltage);
+        let mut bits = Vec::new();
+        for (row, flicker) in [0., 0., 1e-15 / hz, 0.].into_iter().enumerate() {
+            let expected = [power / 2., flicker, power / 4., power / 8., power / 8.];
+            let psd: Vec<_> = tape
+                .densities(row)
+                .unwrap()
+                .iter()
+                .map(|p| p.to_bits())
+                .collect();
+            assert_eq!(psd, expected.map(f64::to_bits), "f = {} Hz", grid[row]);
+            bits.extend(psd);
+        }
+        // A zero at the 1 Hz probe cannot certify a white spectrum.
+        for sample in [
+            arena.white_noise(&bias, 0.)?,
+            arena.periodic_noise(&bias, 0.)?,
+        ] {
+            assert!(sample.has_nonzero_colored);
+            assert_eq!(sample.sources.len(), 4);
+            for (src, index) in sample.sources.iter().zip([0, 2, 3, 4]) {
+                assert_eq!(src.descriptor_index, index);
+                assert_eq!(
+                    src.density.to_bits(),
+                    tape.densities(2).unwrap()[index].to_bits()
+                );
+                bits.push(src.density.to_bits());
+            }
+        }
+        Ok(bits)
+    });
+    Ok(())
+}
+
 // Keep case order fixed across worker counts and compare IEEE bits, including signed zeros.
 fn deterministic_traces(
     case: impl Fn(usize) -> zams_osdi::Result<Vec<u64>> + Sync,
@@ -1096,6 +1198,60 @@ fn v5_limited_trial_invalidates_pending_accept_for_both_signatures() -> zams_osd
             let next = a.eval(&[0.], end + dt, ANALYSIS_TRAN)?;
             assert_eq!(next.f, [-(1. + dt) / 1000.]);
             bits.extend(fingerprint(next));
+            Ok(bits)
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn v5_failed_trial_one_ulp_past_dt_limit_restores_pending_accept() -> zams_osdi::Result<()> {
+    for stride in [376, 400] {
+        let lib = open_compat(
+            &format!("v5_dt_edge_{stride}"),
+            &[
+                &format!("-DSTRIDE={stride}"),
+                "-DSTEP_PROBE",
+                "-DACCEPT_PROBE",
+                "-DACCEPT_STATE",
+            ],
+        )?;
+        assert_eq!(lib.version(), AbiVersion::V0_5);
+        deterministic_traces(|i| {
+            let mut a = lib.instance("resistor_2")?.setup(300., &[7, GROUND], 8)?;
+            let origin = i as f64 / 32.;
+            let end = origin + 0.25;
+            a.set_transient_origin(Some(origin))?;
+            let mut bits = fingerprint(a.eval(&[-0.], end, ANALYSIS_TRAN)?);
+            let pending = a.snapshot_states();
+            assert_eq!(pending.state_values(), [0.25]);
+
+            // STEP_PROBE poisons its private counter when dt exceeds 0.25.
+            let late = end.next_up();
+            assert!(matches!(
+                a.eval(&[1.], late, ANALYSIS_TRAN),
+                Err(OsdiError::EvalFailed {
+                    flags: EVAL_RET_FLAG_FATAL
+                })
+            ));
+            assert!(a.accept_step(end).is_err());
+            assert!(a.accept_step(late).is_err());
+            a.restore(&pending)?;
+            let current = a.get_opvar("current")?.to_bits();
+            assert_eq!(current, (-0.0_f64).to_bits());
+            bits.push(current);
+            assert!(a.accept_step(end.next_down()).is_err());
+            a.accept_step(end)?;
+            assert!(a.accept_step(end).is_err());
+            // Only the extended callback can update the declared state.
+            let state = if stride == 400 { 1.25 } else { 0.25 };
+            assert_eq!(a.snapshot().state_values(), [state]);
+            a.set_transient_origin(Some(end))?;
+            let dt = (i + 1) as f64 / 128.;
+            let next = a.eval(&[0.], end + dt, ANALYSIS_TRAN)?;
+            assert_eq!(next.f, [-(1. + dt) / 1000.]);
+            bits.extend(fingerprint(next));
+            assert_eq!(a.snapshot().state_values(), [state + dt]);
             Ok(bits)
         });
     }

@@ -744,6 +744,25 @@ Bload in 0 I=1m*v(in)^2
 }
 
 #[test]
+fn issue_395_deriv_at_keeps_the_incoming_block_one_ulp_below_at() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    // The ramp ends on the last row of the first XWF2 block. Pruning
+    // must retain that block even when AT falls just inside the next one.
+    for i in 0..8192 {
+        w.row(&[i as f64, i as f64]).unwrap();
+    }
+    w.row(&[8192., 8191.]).unwrap();
+    w.finish().unwrap();
+    let at = 8191_f64.next_up();
+    for (time, expected) in [(at, 1.), (at.next_up(), 0.)] {
+        let card = format!("tran slope deriv v(out) at={time}");
+        let result = f.post(&["meas", "wave", "--meas", &card]);
+        assert_eq!(result["measurements"]["slope"].number(), expected);
+    }
+}
+
+#[test]
 fn sampled_peaks_and_edges_across_pruned_subtrees() {
     let f = Fixture::new();
     let mut w = f.writer("wave", &["time_s", "v(p)", "v(n)"]);

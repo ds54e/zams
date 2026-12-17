@@ -10,6 +10,7 @@ const MAGIC: &[u8; 8] = b"XAMSCKP2";
 const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
+const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 
 impl Encoder {
@@ -177,6 +178,10 @@ impl Simulator {
             let length = (w.0.len() - length_at - 8) as u64;
             w.0[length_at..length_at + 8].copy_from_slice(&length.to_le_bytes());
         }
+        if let Some(states) = &cp.limiter_states {
+            w.word(LIMITER_STATES);
+            w.floats(states);
+        }
         if cp.dense_promoted != [false; 2] {
             w.0.extend_from_slice(DENSE_PROMOTION);
             for flag in cp.dense_promoted {
@@ -191,18 +196,41 @@ impl Simulator {
             .map_err(|e| error(format!("writing analog checkpoint: {e}")))
     }
 
-    fn historical_disk_circuit(&self, expected: (u64, u64)) -> Result<(Circuit, bool)> {
+    fn historical_disk_circuit(
+        &self,
+        expected: (u64, u64),
+        prepared: bool,
+    ) -> Result<(Circuit, bool)> {
         let mut circuit = self.circuit.clone();
+        // Only the library words changed in v0.5.2's parameter fingerprint.
+        // Reuse the alternate core across line realizations, never on save.
+        let legacy = std::cell::OnceCell::new();
+        let legacy_matches = |candidate: &Circuit, queues| -> Result<bool> {
+            let Some(core) = *legacy.get_or_init(|| self.circuit.legacy_osdi_fingerprint()) else {
+                return Ok(false);
+            };
+            let base = candidate.checkpoint_key_from(core, queues);
+            Ok(finish_key(candidate, &self.config, &self.guards, base)? == expected)
+        };
+        if (prepared || circuit.channels.is_empty()) && legacy_matches(&circuit, true)? {
+            return Ok((circuit, true));
+        }
         if !circuit.channels.is_empty() {
             // The destination itself may already be running a legacy image.
             use crate::passive::LegacyLines;
+            let matches = |candidate: &Circuit, queues| -> Result<bool> {
+                Ok(
+                    key(candidate, &self.config, &self.guards, queues)? == expected
+                        || legacy_matches(candidate, queues)?,
+                )
+            };
             // Only the current realization needs source-band refinement. A
             // matching historical fingerprint binds the original operator.
             if circuit
                 .reset_channels(self.accepted.initial_dc, true)
                 .is_ok()
             {
-                if key(&circuit, &self.config, &self.guards, true)? == expected {
+                if matches(&circuit, true)? {
                     return Ok((circuit, true));
                 }
                 for channel in Arc::make_mut(&mut circuit.channels) {
@@ -210,7 +238,7 @@ impl Simulator {
                 }
                 circuit.refresh_line_bound();
                 circuit.legacy_line_model = true;
-                if key(&circuit, &self.config, &self.guards, true)? == expected {
+                if matches(&circuit, true)? {
                     return Ok((circuit, true));
                 }
             }
@@ -221,7 +249,7 @@ impl Simulator {
                 circuit.refresh_line_bound();
                 circuit.legacy_line_model = true;
                 for queues in [true, false] {
-                    if key(&circuit, &self.config, &self.guards, queues)? == expected {
+                    if matches(&circuit, queues)? {
                         return Ok((circuit, queues));
                     }
                 }
@@ -293,7 +321,7 @@ impl Simulator {
             if params == cp.static_params_hash && (prepared || self.circuit.channels.is_empty()) {
                 (self.circuit.clone(), true)
             } else {
-                self.historical_disk_circuit((layout, params))?
+                self.historical_disk_circuit((layout, params), prepared)?
             };
         cp.trajectory_hash = r.word()?;
         cp.time = r.float()?;
@@ -438,6 +466,13 @@ impl Simulator {
                 return Err(invalid());
             }
         }
+        if let Some(states) = &mut cp.limiter_states {
+            // This bias will be passed to native code during limiter replay.
+            if r.word()? != LIMITER_STATES || cp.x.iter().any(|v| !v.is_finite()) {
+                return Err(invalid());
+            }
+            *states = r.floats(states.len())?;
+        }
         // Untagged images start with the context length, even when the
         // destination has already promoted one of its Newton patterns.
         cp.dense_promoted = if let Some(rest) = r.0.strip_prefix(DENSE_PROMOTION) {
@@ -455,10 +490,244 @@ impl Simulator {
             return Err(invalid());
         }
         let result = context(&mut cp, r.0)?;
+        let native = cp
+            .limiter_states
+            .as_ref()
+            .map(|states| {
+                circuit.replay_limiters(cp.time, &cp.x, tral.as_ref(), states.iter().copied())
+            })
+            .transpose()?;
         self.install_checkpoint(&cp, circuit, tral);
+        self.accepted.native = native;
         self.circuit.restore_tral_stats(tral_stats);
         Ok(result)
     }
+}
+
+#[test]
+fn disk_limiter_replay_uses_the_accepted_anchor_and_checks_every_bit() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+    let pin = b.node("pin");
+    for terminals in [[pin, GROUND], [GROUND, pin]] {
+        b.add_osdi_instance("limiter", &[], &[], &[], &terminals, 27.)?;
+    }
+    let h = 1e-10;
+    b.voltage(pin, GROUND, Source::Pwl(vec![(0., 0.), (8. * h, 0.001)]));
+    let mut live = Simulator::new(
+        b.build()?,
+        Config {
+            initial_step: h,
+            max_step: h,
+            adaptive: false,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let save = |sim: &Simulator| -> Result<_> {
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        Ok(bytes)
+    };
+    live.advance(3. * h)?;
+    assert!(live.circuit.stateful());
+    assert!(live.checkpoint(&[]).is_err());
+    let anchor = live.snapshot()?;
+    let saved = save(&live)?;
+    let bias = live.voltage(pin);
+    assert!(bias > 0.);
+    live.advance(7. * h)?;
+    let cold = save(&live)?;
+
+    // Bridge capture runs after lookahead, on an independent worker.
+    let mut replay = live.disk_replay(&anchor)?;
+    assert_eq!(replay.trajectory_hash, anchor.trajectory_hash);
+    assert_eq!(save(&live)?, cold);
+    let (mut cp, tral) = replay.disk_template()?;
+    let states = Arc::make_mut(cp.limiter_states.as_mut().unwrap());
+    assert_eq!(states, &[bias, -bias]);
+    states[1] = f64::from_bits(states[1].to_bits() ^ 1);
+    let mut corrupt = Vec::new();
+    replay.write_disk(&mut corrupt, &[], &cp, tral.as_ref())?;
+    let arena_bits = |sim: &Simulator| {
+        limiter_values(&sim.circuit.native_snapshot().unwrap())
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let before = arena_bits(&live);
+    assert!(live.restart_analog(&corrupt[..]).is_err());
+    assert_eq!(arena_bits(&live), before);
+    assert_eq!(save(&live)?, cold);
+
+    // The worker owns independent evaluation counters. Restore the full
+    // disk image into both arenas before comparing all serialized fields.
+    replay.advance(5. * h)?;
+    replay.restart_analog(&saved[..])?;
+    live.restart_analog(&saved[..])?;
+    for sim in [&mut live, &mut replay] {
+        assert_eq!(sim.accepted_osdi_states(0), Some([bias].as_slice()));
+        assert_eq!(sim.accepted_osdi_states(1), Some([-bias].as_slice()));
+        sim.advance(7. * h)?;
+        assert_eq!(save(sim)?, cold);
+    }
+    Ok(())
+}
+
+#[test]
+fn adaptive_disk_restart_replays_latent_tral_limiters_bit_exactly() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+    let pin = b.node("pin");
+    let other = b.node("other");
+    let out = b.node("out");
+    let h = 1e-11;
+    let stop = 64. * h;
+    for (node, bias) in [(pin, 0.0015), (other, -0.0015)] {
+        b.voltage(node, GROUND, Source::Pwl(vec![(0., 0.), (stop, bias)]));
+    }
+    b.resistor(pin, out, 1e3);
+    b.capacitor(out, GROUND, 1e-13);
+    // The second limiter sees twice the excursion and wakes first.
+    for terminals in [[pin, GROUND], [pin, other]] {
+        b.add_osdi_instance("limiter", &[], &[], &[], &terminals, 27.)?;
+    }
+    let config = Config {
+        adaptive: true,
+        initial_step: h,
+        max_step: 4. * h,
+        tral: Some(Default::default()),
+        ..Default::default()
+    };
+    let circuit = b.build()?;
+    let mut live = Simulator::new(circuit.worker_clone()?, config.clone(), vec![], true)?;
+    // Keep the stop beyond the save point. Landing on it forces a TRAL sync.
+    while live.time < 0.4 * stop {
+        live.step(stop)?;
+    }
+    assert!(live.tral_stats().latent_hits > 0);
+    let image = live.accepted.tral.as_ref().unwrap();
+    assert!(image.anchors[0].as_ref().unwrap().step < image.anchors[1].as_ref().unwrap().step);
+    let state = |sim: &Simulator, i| sim.accepted_osdi_states(i).unwrap()[0].to_bits();
+    assert_ne!(state(&live, 0), live.voltage(pin).to_bits());
+    let mut saved = Vec::new();
+    live.save_analog(&mut saved)?;
+    let (mut resumed, _) = Simulator::from_analog_checkpoint(circuit, config, true, &saved[..])?;
+    let replay = live.disk_replay(live.snapshot()?.as_ref())?;
+    for i in 0..2 {
+        assert_eq!(state(&live, i), state(&resumed, i));
+        assert_eq!(state(&live, i), state(&replay, i));
+    }
+    let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let wakes = live.tral_stats().wake_events;
+    while live.time < stop {
+        let a = live.step(stop)?.0;
+        let b = resumed.step(stop)?.0;
+        assert_eq!(a.method, b.method);
+        assert_eq!(a.end.to_bits(), b.end.to_bits());
+        assert_eq!(a.middle.to_bits(), b.middle.to_bits());
+        assert_eq!(bits(&a.stage), bits(&b.stage));
+        assert_eq!(bits(&a.last), bits(&b.last));
+        for i in 0..2 {
+            assert_eq!(state(&live, i), state(&resumed, i));
+        }
+        assert_eq!(live.trajectory_hash, resumed.trajectory_hash);
+        assert_eq!(live.tral_stats(), resumed.tral_stats());
+    }
+    assert!(live.tral_stats().wake_events > wakes);
+    Ok(())
+}
+
+#[test]
+fn disk_limiter_replay_rejects_a_mixed_bank_with_private_instances() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    // The ordinary MOS fixture lacks a stateless-instance declaration.
+    // Its stateful mode additionally writes private history.
+    for mode in [0., 1.] {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        unsafe { b.load_osdi_library(crate::mock_fixture::mock_mos())? };
+        let pin = b.node("pin");
+        b.voltage(pin, GROUND, Source::Dc(0.));
+        b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        b.add_osdi_instance(
+            "mos4",
+            &[],
+            &[],
+            &[("rd".into(), 0.), ("stateful_mode".into(), mode)],
+            &[pin, GROUND, GROUND, GROUND],
+            27.,
+        )?;
+        let mut sim = Simulator::new(b.build()?, Config::default(), vec![], true)?;
+        let mark = sim.snapshot()?;
+        let mut bytes = Vec::new();
+        let err = sim.save_analog(&mut bytes).unwrap_err();
+        assert!(err.to_string().contains("arena-local state snapshot"));
+        assert!(bytes.is_empty());
+        assert!(sim.disk_replay(&mark).is_err());
+        sim.restore(&mark)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn osdi_v052_fnv_checkpoint_restores_only_the_matching_library() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    let path = crate::mock_fixture::compile_mock("tnom");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut builder = CircuitBuilder::new();
+    // SAFETY: This is the repository's stateless resistor fixture.
+    unsafe { builder.load_osdi_library(&path)? };
+    let node = builder.node("pad");
+    builder.add_osdi_instance("resistor", &[], &[], &[], &[node, GROUND], 25.)?;
+    builder.capacitor(node, GROUND, 2e-12);
+    builder.current(GROUND, node, Source::Dc(1e-3));
+    let mut sim = Simulator::new(builder.build()?, Config::default(), vec![], false)?;
+    sim.step(1e-9)?;
+    let save = |sim: &Simulator| -> Result<_> {
+        let mut image = Vec::new();
+        sim.save_analog(&mut image)?;
+        Ok(image)
+    };
+    let current = save(&sim)?;
+    // Reproduce the old writer from the fixture bytes independently of
+    // the restore lookup. The outer checksum is valid even for a wrong DSO.
+    let old_image = |hash| -> Result<_> {
+        let (mut cp, tral) = sim.disk_template()?;
+        let core = sim.circuit.osdi_fingerprint(|_| Some(hash)).unwrap();
+        let base = sim.circuit.checkpoint_key_from(core, true);
+        let (layout, params) = finish_key(&sim.circuit, &sim.config, &sim.guards, base)?;
+        assert_eq!(layout, cp.layout_hash);
+        assert_ne!(params, cp.static_params_hash);
+        cp.static_params_hash = params;
+        let mut image = Vec::new();
+        sim.write_disk(&mut image, &[], &cp, tral.as_ref())?;
+        Ok(image)
+    };
+    let fnv = fnv1a(FNV_OFFSET, &bytes);
+    let legacy = old_image(fnv)?;
+    let wrong = old_image(fnv ^ 1)?;
+    let mut corrupt = legacy.clone();
+    corrupt[16] ^= 1;
+
+    sim.step(1e-9)?;
+    let before = save(&sim)?;
+    assert_ne!(before, current);
+    for bad in [wrong, corrupt] {
+        assert!(sim.restart_analog(&bad[..]).is_err());
+        assert_eq!(save(&sim)?, before);
+    }
+    sim.restart_analog(&legacy[..])?;
+    assert_eq!(save(&sim)?, current);
+    sim.step(1e-9)?;
+    assert_eq!(save(&sim)?, before);
+    sim.restart_analog(&current[..])?;
+    assert_eq!(save(&sim)?, current);
+    Ok(())
 }
 
 #[test]

@@ -14,7 +14,8 @@ pub(super) fn batch_size_for_devices(n: usize) -> usize {
     }
 }
 
-// Each batch holds one or more contiguous buffers of borrowed device stamps.
+// Consume stamps in small tiles while their loader targets are still hot.
+// The private sums and their reduction boundaries span the entire batch.
 const EVAL_DEVICES: usize = 16;
 const MIN_PARALLEL_DEVICES: usize = 24;
 const PRIVATE: u32 = 1 << 31;
@@ -201,10 +202,25 @@ impl BatchPlan {
         stamps: &mut Vec<Stamp<'a>>,
         request: &DeviceEvaluation<'_>,
     ) -> Result<()> {
-        let offsets = &self.device_offsets[offset..];
-        for (j, (dev, arena)) in devs.iter_mut().zip(native).enumerate() {
-            let rows = &self.voltage[offsets[j][0]..offsets[j + 1][0]];
-            stamps.push(request.evaluate(first + j, arena, dev, Some(rows))?);
+        let bindings = self.device_offsets[offset..=offset + native.len()]
+            .windows(2)
+            .map(|pair| &self.voltage[pair[0][0]..pair[1][0]]);
+        if request.trial.is_none() {
+            return OsdiArena::eval_mapped_batch(
+                native,
+                request.x,
+                bindings,
+                request.t,
+                request.flags,
+                request.gmin,
+                request.mapped_stamp(),
+                |out| stamps.push(Some(out)),
+            )
+            .map_err(native_error);
+        }
+        // A trial can substitute anchors or change limiter flags per device.
+        for (j, ((dev, arena), rows)) in devs.iter_mut().zip(native).zip(bindings).enumerate() {
+            stamps.push(request.evaluate_trial(first + j, arena, dev, Some(rows))?);
         }
         Ok(())
     }
@@ -299,7 +315,8 @@ impl BatchPlan {
 impl Batch {
     fn scatter(
         &mut self,
-        stamps: &[Vec<Stamp<'_>>],
+        offset: usize,
+        stamps: &[Stamp<'_>],
         local: &mut [f64],
         dst: &Targets<'_>,
         request: &DeviceEvaluation<'_>,
@@ -309,11 +326,13 @@ impl Batch {
         let fresh = request.trial.is_none();
         let jac = request.need_jacobian;
         let combined = request.combined;
-        self.bound = f64::INFINITY;
-        self.limited = false;
-        // A latent device can skip the planned first writer.
-        if !fresh {
-            self.sums.fill([0.; 3]);
+        if offset == 0 {
+            self.bound = f64::INFINITY;
+            self.limited = false;
+            // A latent device can skip the planned first writer.
+            if !fresh {
+                self.sums.fill([0.; 3]);
+            }
         }
 
         let plan = &self.plan;
@@ -341,7 +360,8 @@ impl Batch {
                 }
             }
         };
-        for (j, stamp) in stamps.iter().flatten().enumerate() {
+        for (k, stamp) in stamps.iter().enumerate() {
+            let j = offset + k;
             let Some(out) = stamp else {
                 continue;
             };
@@ -568,9 +588,17 @@ impl Colors {
     }
 
     pub(super) fn stamps(&self) -> Stamps {
-        let count: usize = self.color_sizes.iter().map(|c| c.devices).sum();
-        (0..count.div_ceil(EVAL_DEVICES))
-            .map(|_| Vec::with_capacity(EVAL_DEVICES))
+        self.batches
+            .iter()
+            .map(|batch| {
+                let count = batch.plan.device_offsets.len() - 1;
+                // Only later colors must retain every stamp until their barrier.
+                Vec::with_capacity(if batch.plan.color == 0 {
+                    count.min(EVAL_DEVICES)
+                } else {
+                    count
+                })
+            })
             .collect()
     }
 
@@ -590,10 +618,8 @@ impl Colors {
         let result = (|| {
             let dst = self.targets(buffers, endpoint, request);
             let size = self.batch_size;
-            let jobs_per_batch = size / EVAL_DEVICES;
             assert_eq!(devices.len(), arenas.len());
-            assert_eq!(devices.len().div_ceil(EVAL_DEVICES), outputs.len());
-            debug_assert_eq!(size % EVAL_DEVICES, 0);
+            assert_eq!(devices.len().div_ceil(size), outputs.len());
             // Claim complete batches in netlist order so the lowest failing
             // callback still wins. Color zero has disjoint public slots and
             // can consume its stamps immediately on the evaluating worker.
@@ -601,7 +627,7 @@ impl Colors {
             let jobs = devices
                 .chunks_mut(size)
                 .zip(arenas.chunks_mut(size))
-                .zip(outputs.chunks_mut(jobs_per_batch))
+                .zip(&mut outputs)
                 .zip(&mut self.batches)
                 .map(|(((devs, native), stamps), batch)| {
                     let (local, tail) =
@@ -613,10 +639,9 @@ impl Colors {
                 jobs,
                 workers,
                 |id, (devs, native, stamps, batch, local)| {
-                    for (part, ((devs, native), out)) in devs
+                    for (part, (devs, native)) in devs
                         .chunks_mut(EVAL_DEVICES)
                         .zip(native.chunks_mut(EVAL_DEVICES))
-                        .zip(stamps.iter_mut())
                         .enumerate()
                     {
                         let offset = part * EVAL_DEVICES;
@@ -625,23 +650,21 @@ impl Colors {
                             offset,
                             devs,
                             native,
-                            out,
+                            stamps,
                             request,
                         )?;
-                    }
-                    if batch.plan.color == 0 {
-                        let _scatter = crate::profiling::Stage::Scatter.enter();
-                        batch.scatter(stamps, local, &dst, request);
+                        if batch.plan.color == 0 {
+                            let _scatter = crate::profiling::Stage::Scatter.enter();
+                            batch.scatter(offset, stamps, local, &dst, request);
+                            stamps.clear();
+                        }
                     }
                     Ok(())
                 },
             )?;
             let _scatter = crate::profiling::Stage::Scatter.enter();
-            self.dispatch(charge, workers, |(first_device, batch, local)| {
-                let first = first_device / EVAL_DEVICES;
-                let count = batch.plan.device_offsets.len() - 1;
-                let stamps = &outputs[first..first + count.div_ceil(EVAL_DEVICES)];
-                batch.scatter(stamps, local, &dst, request);
+            self.dispatch(charge, workers, |(id, batch, local)| {
+                batch.scatter(0, &outputs[id], local, &dst, request);
                 Ok(())
             })?;
             Ok(self.merge_private(&dst, request))
@@ -765,7 +788,7 @@ impl Colors {
                 let local = &mut prefix[range.start - offset..];
                 rest = tail;
                 offset = range.end;
-                (id * self.batch_size, batch, local)
+                (id, batch, local)
             });
             // FIRST flags and public sums require the same color barriers at 1T.
             if size.parallel(workers) {
@@ -1034,7 +1057,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         .collect();
     let mut colors = Colors::new(&devices, 6, 6, 6).unwrap();
     let map = zams_osdi::ScatterMap::default();
-    let stamps = [std::iter::repeat_with(|| {
+    let stamps: Vec<_> = std::iter::repeat_with(|| {
         Some(zams_osdi::InstanceEvalOutput {
             scatter: &map,
             f: &[-0.; 2],
@@ -1048,7 +1071,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         })
     })
     .take(16)
-    .collect()];
+    .collect();
     let request = DeviceEvaluation {
         trial: None,
         x: &[],
@@ -1081,10 +1104,36 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
     for batch in &mut colors.batches {
         batch.sums.fill([f64::NAN; 3]);
         let mut local = [f64::NAN; 32];
-        batch.scatter(&stamps, &mut local, &dst, &request);
+        batch.scatter(0, &stamps, &mut local, &dst, &request);
         assert!(local.iter().all(|x| x.to_bits() == (-0_f64).to_bits()));
         assert!(batch.sums.iter().all(|sum| sum[0].to_bits() == 0));
     }
     colors.merge_private(&dst, &request);
     assert!(fields.iter().flatten().all(|x| x.to_bits() == 0));
+}
+
+#[test]
+fn stamp_storage_is_bounded_by_one_tile_except_for_deferred_colors() {
+    // Only the first two 64-device batches conflict. All other workers
+    // can consume four tiles successively, including a three-device tail.
+    let devices: Vec<_> = (0..515)
+        .map(|i| {
+            let row = (i / 64usize).saturating_sub(1);
+            Arc::new(InstanceSlots {
+                rows: Arc::from([row]),
+                charge_rows: vec![GROUND],
+                static_slots: vec![],
+                charge_slots: vec![],
+                columns: vec![],
+            })
+        })
+        .collect();
+    let colors = Colors::new(&devices, 8, 0, 0).unwrap();
+    let slots = colors.stamps();
+    assert_eq!(slots.len(), 9);
+    assert_eq!(slots[1].capacity(), 64);
+    assert_eq!(slots[8].capacity(), 3);
+    for i in [0, 2, 3, 4, 5, 6, 7] {
+        assert_eq!(slots[i].capacity(), EVAL_DEVICES);
+    }
 }

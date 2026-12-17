@@ -912,7 +912,10 @@ per prepared Icarus or Xezim image. Each simulation gets its own Unix socket
 in a private directory under `TMPDIR`. If the path is too long or the OS denies
 the bind, the child inherits one end of a private Unix socket pair. The host
 stops and reaps a peer after five seconds without progress during the handshake,
-socket I/O or shutdown. Time spent solving the analog circuit is excluded.
+reply writes or shutdown. Once the banner arrives, the peer has five seconds
+to send a complete frame, including the LF. Partial reads do not extend that
+deadline. The next frame gets a fresh five seconds after the host finishes
+processing the previous frame and flushes any reply.
 VPI restore mutes DUT stdout until the shim reads the ACK for the cut tick.
 The shim requires
 1 fs simulator precision. In both modes it samples drives in a read-only

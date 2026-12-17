@@ -1,4 +1,4 @@
-use super::{inverter, rnm::mixed_fixture, success, xezim, Bench};
+use super::{executable, inverter, rnm::mixed_fixture, success, xezim, Bench};
 use std::path::PathBuf;
 
 pub(super) fn peers() -> Vec<(&'static str, PathBuf)> {
@@ -412,4 +412,157 @@ fn sampled_sv_unsettled_before_open_is_an_oscillation() {
         String::from_utf8_lossy(&out.stderr).contains("COSIM-OSC"),
         "{out:?}"
     );
+}
+
+// Substitute a controlled peer for vvp after compiling the real Icarus image.
+// This exercises CLI negotiation, framing and publication through the Unix socket.
+fn socket_bench() -> Bench {
+    let b = Bench::new();
+    b.put(
+        "pad.sp",
+        "pad\nVdd vdd 0 1\nR1 p 0 1k\n.tran 1p 128p\n.end\n",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(output wire d); assign d = 0; endmodule",
+    );
+    b.put("map.json", r#"{"d2a":[{"port":"d","node":"p"}]}"#);
+    executable::write(&b.0.join("compiler"), "#!/bin/sh\nexec iverilog \"$@\"\n").unwrap();
+    b
+}
+
+fn socket_run(b: &Bench, script: &str, id: &str) -> std::process::Output {
+    let peer = format!(
+        r#"#!/usr/bin/env python3
+import os, socket
+path = os.environ["ZAMS_VPI_SOCK"]
+if path == "inherited":
+    fd = 0
+else:
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(path)
+    fd = sock.fileno()
+reader = os.fdopen(fd, "rb", closefd=False)
+def check(ok):
+    if not ok:
+        raise AssertionError("unexpected VPI exchange")
+def send(data):
+    check(os.write(fd, data) == len(data))
+def reply():
+    line = reader.readline()
+    check(line.endswith(b"\n"))
+    return int(line)
+{script}
+"#
+    );
+    executable::write(&b.0.join("vvp"), &peer).unwrap();
+    b.cosim(
+        "pad.sp",
+        &[
+            "--mode",
+            "event",
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            "icarus",
+            "--sv-bin",
+            "./compiler",
+            "--max-step",
+            "1p",
+            "--wave",
+            &format!("{id}.xwf2"),
+            "--event-log",
+            &format!("{id}.events"),
+        ],
+    )
+}
+
+#[test]
+fn v060_unix_socket_vpi_v1_private_renewals_preserve_public_events_and_wave() {
+    let b = socket_bench();
+    for (id, advertise) in [("legacy", "False"), ("renew", "True")] {
+        let script = format!(
+            r#"
+renew = {advertise}
+send(b"ZAMS_COSIM_VPI_")
+ad = b"ZAMS_COSIM_RENEW_V1\n" if renew else b""
+send(b"V1\n" + ad + b"ZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
+check(reply() == 0)
+check(reply() > 2)
+# Preempt the initial reservation and force shorter, renewable slices.
+send(b"ZAMS_COSIM 2\nZAMS_COSIM 2 1\n")
+check(reply() == 0)
+grant = reply()
+check((grant < 0) == renew)
+tick = 2
+while grant < 0:
+    check(tick < -grant < 128)
+    tick = -grant
+    send(f"ZAMS_COSIM {{tick}} REN".encode())
+    send(b"EW\n")
+    grant = reply()
+check(grant == 128)
+send(b"ZAMS_COSIM 128\nZAMS_COSIM 128 0\n")
+check(reply() == 0)
+check(reply() == 128)
+"#
+        );
+        let report = success(socket_run(&b, &script, id));
+        assert!(report.contains("ipc_exchanges=3\n"), "{report}");
+        let renewals = report
+            .lines()
+            .find_map(|s| s.strip_prefix("private_renewals="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(renewals > 0, id == "renew", "{report}");
+    }
+    let log = b.bytes("renew.events");
+    assert!(std::str::from_utf8(&log)
+        .unwrap()
+        .contains("2.0000000000000000\td2a\td\t1"));
+    assert_eq!(log, b.bytes("legacy.events"));
+    assert_eq!(b.bytes("renew.xwf2"), b.bytes("legacy.xwf2"));
+}
+
+#[test]
+fn v060_unix_socket_vpi_v1_rejects_bad_banner_renewals_and_truncated_drive() {
+    let b = socket_bench();
+    for (script, why) in [
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V2\n")
+reader.read()"#,
+            "invalid ZAMS_COSIM_VPI_V1 banner",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM_RENEW_V1\n")
+reader.read()"#,
+            "unexpected cosim renewal advertisement",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
+check(reply() == 0 and reply() > 2)
+send(b"ZAMS_COSIM 2\nZAMS_COSIM 2 1\n")
+check(reply() == 0)
+grant = reply()
+check(grant < -2)
+send(f"ZAMS_COSIM {-grant - 1} RENEW\n".encode())"#,
+            "unexpected private renewal",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+check(reply() == 0)
+send(b"ZAMS_COSIM 0 1")"#,
+            "missing LF",
+        ),
+    ] {
+        let out = socket_run(&b, script, "bad");
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(why),
+            "{out:?}"
+        );
+        for path in ["bad.xwf2", "bad.events"] {
+            assert!(!b.0.join(path).exists(), "published {path} after {why}");
+        }
+    }
 }

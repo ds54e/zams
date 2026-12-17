@@ -150,3 +150,36 @@ static void load_faulty_f(void *inst, void *model, double *dst) {
 #define load_f load_faulty_f
 #endif
 #include "descriptor.h"
+
+// Exercise the opt-in batch ABI through the same equations as scalar eval.
+// This fixture requests derivatives even in dynamic residual-only mode.
+typedef struct {
+    void *inst, *model;
+    double *solve, *prev, *next, *f, *q, *lr, *lq;
+    uint32_t ret;
+} BatchLane;
+
+MOCK_EXPORT void ZAMS_OSDI_EVAL_BATCH_V1(BatchLane *lanes, uint32_t count,
+        OsdiSimParas *paras, double time, uint32_t flags, uint32_t jacobians) {
+    for (uint32_t j=0; j<count; ++j) {
+        BatchLane *a=&lanes[j];
+        OsdiSimInfo info={.paras=*paras, .abstime=time, .flags=flags,
+            .prev_solve=a->solve, .prev_state=a->prev, .next_state=a->next};
+        a->ret=eval(NULL,a->inst,a->model,&info);
+#ifdef BATCH_PROBE
+        // Distinguish a single four-lane call from scalar dispatch. Fail
+        // after mutating the second instance to exercise epoch rollback.
+        if (time==42.0 && count==4 && j==1) a->ret=EVAL_RET_FLAG_STOP;
+        if (time==43.0 && count==1) a->ret=EVAL_RET_FLAG_FINISH;
+#endif
+        if (a->ret & (EVAL_RET_FLAG_FATAL|EVAL_RET_FLAG_FINISH|EVAL_RET_FLAG_STOP)) return;
+        load_f(a->inst,a->model,a->f);
+        if (flags&ENABLE_LIM) load_lr(a->inst,a->model,a->lr);
+        load_q(a->inst,a->model,a->q);
+        if (flags&ENABLE_LIM) load_lq(a->inst,a->model,a->lq);
+        if (jacobians) {
+            load_g(a->inst,a->model);
+            if (flags&CALC_REACT_JACOBIAN) load_c(a->inst,a->model,1.);
+        }
+    }
+}

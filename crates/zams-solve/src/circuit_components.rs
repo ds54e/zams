@@ -438,6 +438,7 @@ pub(super) fn grounded_rail(p: Node, n: Node) -> Option<(Node, f64)> {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct Components {
     parent: Vec<usize>,
 }

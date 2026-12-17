@@ -21,6 +21,7 @@ pub(crate) use scalar::{check_columns, qualified};
 pub(crate) mod rnm;
 mod tick;
 mod transcript;
+mod vpi;
 use crate::{
     deck::{DeckPlan, LoadedDeck},
     digital::{
@@ -43,6 +44,8 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) use tick::Tick;
+#[cfg(unix)]
+pub(crate) use vpi::PeerStartError;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
@@ -56,6 +59,7 @@ const HELP: &str =
     "Usage: zams cosim [--netlist FILE.cir|FILE.scs] (--sv FILE.sv | -f PROJECT.f) --top MODULE --connect MAP.json
        zams cosim --ie-report CONFIG             Print resolved views and IE cards (dry run)
        zams cosim --ie-report --connect MAP.json Print the ACMI boundary table (dry run)
+  Add --netlist FILE to resolve embedded IE cards and island ownership as in simulation.
   --config CONFIG                Apply JSON, amsd or IEEE config to deck views and map IE cards
   --format table|json            IE report format (default table). JSON lists instances or boundaries.
   --sweep                        Run trial zero at each deck corner, scalar output only
@@ -983,13 +987,15 @@ impl<'a> Circuit<'a> {
     }
 
     fn open(&mut self, tick: SvTick) -> Result<Vec<AmsBoundaryEvent>> {
-        open_sample(
+        let mut events = open_sample(
             &mut self.bridge,
             PhysTime::at(self.sealed),
             tick,
             self.generation,
             &self.producers,
-        )
+        )?;
+        order_publications(&mut events);
+        Ok(events)
     }
 
     // Save the preceding latches before OPEN publishes senses or DRIVE changes them.
@@ -1092,7 +1098,7 @@ impl<'a> Circuit<'a> {
             let replayed = self.bridge.drain_settled(at)?;
             if !replayed.is_empty() {
                 events.extend(replayed);
-                events.sort_by_key(|e| (e.at, e.part, e.seq));
+                order_publications(&mut events);
                 for event in &mut events {
                     event.at = at;
                 }
@@ -1334,6 +1340,14 @@ impl Grant {
             self.tick.to_string()
         }
     }
+}
+
+// OPEN may combine certified crossings with same-tick publications. A
+// shortened noisy step can likewise add earlier corrections at settlement.
+// Order by original physical time, partition, slot and sequence before
+// relabeling corrections or updating latches, logs and dense rows.
+fn order_publications(events: &mut [AmsBoundaryEvent]) {
+    events.sort();
 }
 
 struct Settlement {
@@ -2367,6 +2381,7 @@ fn exchange(
     let mut peak_history = circuit.bridge.solver().max_history_len();
     let mut ipc_exchanges = 0_u64;
     let mut pending_blank = false;
+    let mut advertised = false;
     let mut renewable = false;
     // R1 checkpoints witnessed the ACK for a fixed 16-step slice.
     let fixed_slice = replay.as_ref().is_some_and(|p| p.wire.fixed_slice());
@@ -2375,16 +2390,12 @@ fn exchange(
     let mut causes = BTreeMap::<Cause, u64>::new();
     let mut private_renewals = 0_u64;
     profile.switch(Phase::SvWaitIo);
-    // Allow the timestamp, the drive vector, both split-pad captures and
-    // every space-prefixed 16-digit RNM word, plus room for ordinary messages.
-    let words = map.d2a_real.iter().flat_map(|p| p.source.ports()).count();
-    let copies = if map.io.is_empty() { 1 } else { 3 };
-    let adc_bytes = if map.adc.is_some() { 56 } else { 0 };
-    let limit = (64 + adc_bytes + copies * width(&map.d2a).max(1) + 17 * words).max(8192);
+    let limit = session.frame_limit();
     let scalar_only = recording.is_none();
+    #[cfg(unix)]
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
-    let result = runner.exchange_wire_lines(scalar_only, mute, limit, |output, reply| {
+    let handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let raw = match output {
             PeerOutput::Line(raw) => raw,
             PeerOutput::Text(chunk) => {
@@ -2406,9 +2417,10 @@ fn exchange(
             return Ok(());
         }
         if line == "ZAMS_COSIM_RENEW_V1" {
-            if mode != Mode::Event || renewable || awaiting_drives || ipc_exchanges != 0 {
+            if mode != Mode::Event || advertised || awaiting_drives || ipc_exchanges != 0 {
                 return Err("unexpected cosim renewal advertisement".into());
             }
+            advertised = true;
             renewable = replay.as_ref().is_none_or(|p| p.wire.renewals());
             if renewable {
                 if let Some(save) = &mut save {
@@ -2467,6 +2479,19 @@ fn exchange(
             None
         };
         let tick: u64 = time.parse()?;
+        // Validate live ordering before sampling the ADC or changing any
+        // latches. A replayed prefix has already been checked by the journal.
+        if witness.is_none() && !renewal {
+            let early_osc = drives == Some("UNSETTLED");
+            if !allowed.as_ref().is_some_and(|range| range.contains(&tick))
+                || (drives.is_some() != awaiting_drives && !early_osc)
+            {
+                let expected = if awaiting_drives { "DRIVE" } else { "OPEN" };
+                return Err(format!(
+                    "unexpected cosim frame {frame:?}, expected {expected}, allowed ticks {allowed:?}"
+                ).into());
+            }
+        }
         // Rebuild the aperture from the replayed DRIVE prefix as well. The
         // checkpoint transcript verifies the original frame, including the ADC.
         let drives = match (&mut circuit.scalars.adc, drives) {
@@ -2481,11 +2506,11 @@ fn exchange(
         };
         if let (Some(prefix), Some(answer)) = (&replay, &witness) {
             if !prefix.wire.done() {
-                send_reply(
+                session.send_replay_reply(
                     reply.as_mut().ok_or("cosim pipe closed")?,
                     answer,
                     tick,
-                    quantum,
+                    awaiting_drives || renewal,
                 )?;
                 if let Some(save) = &mut save {
                     save.wire.record(frame, ending, answer)?;
@@ -2525,16 +2550,6 @@ fn exchange(
             // A drive in a later delta of this same time slot is a public OPEN.
             allowed = Some(tick..=grant.tick);
             return send_reply(pipe, &ack, tick, quantum);
-        }
-        // An event watcher can hit the change limit before OPEN, including
-        // while it is coalescing a fractional-tick drive.
-        let early_osc = drives == Some("UNSETTLED");
-        if witness.is_none() && !allowed.as_ref().is_some_and(|range| range.contains(&tick))
-            || (drives.is_some() != awaiting_drives && !early_osc)
-        {
-            return Err(
-                format!("unexpected cosim frame {frame:?}, allowed ticks {allowed:?}").into(),
-            );
         }
         if let Some(bits) = drives {
             if bits == "UNSETTLED" {
@@ -2696,7 +2711,20 @@ fn exchange(
         }
         awaiting_drives = !awaiting_drives;
         Ok(())
-    });
+    };
+    let result = if session.vpi {
+        #[cfg(unix)]
+        {
+            let peer = vpi::Peer::start(runner, scalar_only, mute)?;
+            let frames = vpi::Frames::new();
+            let result = peer.exchange(&frames, session.vpi_schema(), limit, handle);
+            frames.finish(result, awaiting_drives)
+        }
+        #[cfg(not(unix))]
+        return Err("--sync vpi requires Unix".into());
+    } else {
+        runner.exchange_wire_lines(scalar_only, false, limit, handle)
+    };
     if need_canary {
         return Err(format!(
             "COSIM-UDN-BACKEND: missing EEnet runtime canary ({})",

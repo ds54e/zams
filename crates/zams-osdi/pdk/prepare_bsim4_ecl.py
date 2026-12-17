@@ -100,6 +100,52 @@ def jacobian_table(pairs, core):
     yield "static const uint8_t core[] = {" + ",".join(map(str, core)) + "};"
 
 
+def share_model(src, tmp):
+    # The first setup has no instance. Subsequent calls start with a copy
+    # of those defaults, and run only the instance portion of b4set.
+    setup = src["b4set.c"]
+    start = setup.index("/* process defaults of model parameters */")
+    end = setup.index("DMCGeff = model->", start)
+    src["b4set.c"] = (setup[:start] + "if (!BSIM4instances(model)) {\n" +
+                      setup[start:end] + "}\n" + setup[end:])
+
+    # b4temp and b4check write model fields even for a single instance.
+    # Keep just the doubles also read during evaluation, beside the private
+    # size parameters. The inputs are pinned to Berkeley 4.8.3.
+    loads = ("b4ld.c", "b4acld.c", "b4noi.c")
+    writes = set(re.findall(r"model->(BSIM4\w+)\s*=(?!=)", src["b4temp.c"] + src["b4check.c"]))
+    writes.add("BSIM4tnom")
+    reads = set(re.findall(r"model->(BSIM4\w+)", "".join(src[name] for name in loads)))
+    fields = sorted(writes & reads)
+    if len(fields) != 52:
+        raise ValueError("unexpected temperature-dependent BSIM4 fields")
+    (tmp / "thermal.h").write_text("".join(f"THERMAL({field})\n" for field in fields))
+    definition = src["bsim4def.h"]
+    pos = definition.index("{", definition.index("struct bsim4SizeDependParam\n")) + 1
+    src["bsim4def.h"] = (definition[:pos] + """
+    struct {
+#define THERMAL(field) double field;
+#include "thermal.h"
+#undef THERMAL
+    } thermal;
+""" + definition[pos:])
+    # Carry const through the Berkeley entry points as well as their local
+    # model pointers. Only setup may take a mutable card.
+    src["bsim4ext.h"], count = re.subn(
+        r"(extern int BSIM4(?:load|acLoad|noise)\([^;]*?)GENmodel", r"\1const GENmodel",
+        src["bsim4ext.h"])
+    if count != 3:
+        raise ValueError("unexpected BSIM4 evaluation prototypes")
+    for name in loads:
+        # Pass the current instance through the call-local circuit. Never
+        # link it into the shared model, even briefly.
+        code = src[name].replace("BSIM4instances(model)", "ckt->instance")
+        code = code.replace("GENmodel *inModel", "const GENmodel *inModel")
+        code = re.sub(r"\bBSIM4model\b", "const BSIM4model", code)
+        src[name] = re.sub(r"model->(" + "|".join(fields) + r")\b",
+                           r"here->pParam->thermal.\1", code)
+
+
 def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
@@ -134,6 +180,7 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
     # The default access conductance is normal for zero-square noise nodes.
     src["b4temp.c"] = re.sub(r'printf \("Warning: (Source|Drain) conductance reset[^;]+;', "",
                              src["b4temp.c"])
+    share_model(src, tmp)
     for name, text in src.items():
         (tmp / name).write_text(text)
     source = HERE / "bsim4_ecl_osdi.c"
@@ -144,12 +191,13 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
                    "OSDI_LIM_TABLE_LEN", "ZAMS_OSDI_EXPLICIT_RESIDUALS",
                    "ZAMS_OSDI_STATELESS_INSTANCE", "ZAMS_OSDI_TIME_INDEPENDENT_CHARGE",
                    "ZAMS_OSDI_TIME_INDEPENDENT_STAMP")
-        (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols))
+        (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols) +
+                                       "  ZAMS_OSDI_EVAL_BATCH_V1\n")
         command = [os.getenv("CC", "cl.exe"), "/nologo", "/std:c11", "/MD", "/O2",
                    "/fp:precise", "/LD", "/I", tmp, source, "/link", "/DEF:model.def",
                    "/OUT:model.osdi"]
     else:
-        (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; local: *; };")
+        (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; ZAMS_OSDI_EVAL_BATCH_V1; local: *; };")
         command = [os.getenv("CC", "cc"), "-std=c99", *optimize, "-ffp-contract=off",
                    "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp,
                    source, "-lm", "-o", tmp / "model.osdi"]

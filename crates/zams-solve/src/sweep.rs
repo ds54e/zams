@@ -5,6 +5,7 @@ use crate::linear::Backend;
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Complex64, DcSweep, Result, SensOutput, SpiceDeck, SpiceLine};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct DcPoint {
@@ -465,7 +466,41 @@ impl Circuit {
             })
     }
 
-    // A read-only sweep may evaluate devices with private native history.
+    /// Copy the on/off bits in switch assembly order. After a successful
+    /// [`Circuit::operating_point`], these are the settled states. Read-only
+    /// analyses settle a private copy and leave this snapshot unchanged.
+    pub fn switch_state_snapshot(&self) -> Vec<bool> {
+        let mut state = Vec::new();
+        self.save_switch_state(&mut state);
+        state
+    }
+
+    fn save_switch_state(&self, state: &mut Vec<bool>) {
+        state.clear();
+        state.extend(self.switches.iter().map(|s| s.on));
+    }
+
+    /// Continue from a snapshot of a circuit with the same switch order.
+    /// For a nested DC sweep, seed a new row from the previous row's first
+    /// accepted point. Reject a size mismatch before changing any switch.
+    pub fn seed_switch_state(&mut self, state: &[bool]) -> Result<()> {
+        if state.len() != self.switches.len() {
+            return Err(error(format!(
+                "switch state length mismatch: expected {}, got {}",
+                self.switches.len(),
+                state.len()
+            )));
+        }
+        if !state.is_empty() {
+            for (switch, &on) in Arc::make_mut(&mut self.switches).iter_mut().zip(state) {
+                switch.on = on;
+            }
+        }
+        Ok(())
+    }
+
+    // Read-only analyses start from this circuit's switches. The clone owns
+    // any changes to them, but native device history needs explicit rollback.
     pub(super) fn with_sweep_state<T>(
         &self,
         run: impl FnOnce(&mut Circuit) -> Result<T>,
@@ -584,6 +619,13 @@ impl Circuit {
         Err(error("DC sweep switch state did not settle"))
     }
 
+    fn with_dc_sweep_state<T>(
+        &self,
+        run: impl FnOnce(&mut Circuit, &mut DcScratch) -> Result<T>,
+    ) -> Result<T> {
+        self.with_sweep_state(|c| c.with_dc_scratch(run))
+    }
+
     /// Sweep a named independent source at time zero on the assembled circuit.
     /// Try a bounded prediction where allowed, then the last accepted
     /// solution. Subdivide and continue warm before restarting cold.
@@ -603,13 +645,12 @@ impl Circuit {
         if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
             return Err(error("expected a nonempty list of finite DC biases"));
         }
-        self.with_sweep_state(|circuit| {
+        self.with_dc_sweep_state(|circuit, scratch| {
             let mut points = Vec::<DcPoint>::new();
             points
                 .try_reserve_exact(values.len())
                 .map_err(|_| error("sweep exceeds available storage"))?;
             let mut predictor = DcPredictor::default();
-            let mut scratch = DcScratch::new();
             let mut prev_bias = None;
             // Keep bias order independent of the worker count. Parallelism
             // is inside each Newton solve, so no chunk needs a new seed.
@@ -626,7 +667,7 @@ impl Circuit {
                     ..DcTerms::CLEAN
                 };
                 let x = circuit
-                    .sweep_bias(guess, seed, backend, terms, prev_bias, &mut scratch)
+                    .sweep_bias(guess, seed, backend, terms, prev_bias, scratch)
                     .map_err(|e| error(format!("DC sweep {name}={value}: {e}")))?;
                 prev_bias = Some(swept.1);
                 points.push(DcPoint { value, x });
@@ -660,25 +701,19 @@ impl Circuit {
             .map_err(|_| error("sweep exceeds available storage"))?;
         let columns = inner.values()?;
         let rows = outer.values()?;
-        self.with_sweep_state(|c| {
+        self.with_dc_sweep_state(|c, scratch| {
             let mut anchor = None;
-            // Only the on/off bits change. Holding another Arc to the switches
-            // would force a full copy on the next inner point of every row.
-            let mut switch_states = Vec::new();
+            // Reuse the row anchor's bit buffer without sharing the switches
+            // themselves, which would force a copy on every inner sweep.
+            let mut anchor_switches = Vec::new();
             let mut predictor = DcPredictor::default();
-            let mut scratch = DcScratch::new();
             for (row, &y) in rows.iter().enumerate() {
                 let row_start = points.len();
                 let outer_bias = outer_source.swept(y)?;
                 let mut previous = None;
                 let mut prev_bias = None;
                 if let Some((index, bias, image)) = anchor.take() {
-                    if !switch_states.is_empty() {
-                        let switches = std::sync::Arc::make_mut(&mut c.switches);
-                        for (s, on) in switches.iter_mut().zip(switch_states.drain(..)) {
-                            s.on = on;
-                        }
-                    }
+                    c.seed_switch_state(&anchor_switches)?;
                     c.native_restore(&image)?;
                     previous = Some(index);
                     prev_bias = Some(bias);
@@ -715,7 +750,7 @@ impl Circuit {
                         predictor.predict(c, x, history)
                     };
                     let solution = c
-                        .sweep_bias(guess, seed, backend, terms, prev_bias, &mut scratch)
+                        .sweep_bias(guess, seed, backend, terms, prev_bias, scratch)
                         .map_err(|e| {
                             error(format!(
                                 "DC sweep {}={x}, {}={y}: {e}",
@@ -729,7 +764,7 @@ impl Circuit {
                         x: solution,
                     });
                     if column == 0 && row + 1 < rows.len() {
-                        switch_states.extend(c.switches.iter().map(|s| s.on));
+                        c.save_switch_state(&mut anchor_switches);
                         anchor = Some((index, outer_bias.1, c.sweep_snapshot()));
                     }
                     previous = Some(index);
@@ -1225,6 +1260,46 @@ simulator lang=spice
             ..inner.clone()
         };
         assert_eq!(count(&longer)?, count(&inner)? + 4 * rows.len());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_warm_sweep_restores_the_first_columns_switch_state() -> Result<()> {
+        let run = |workers| -> Result<_> {
+            let c = parse_netlist(
+                "Vrow row 0 0
+Vcol ctl row 0
+I1 0 out 1m
+S1 out 0 ctl 0 2 20 0.5 0.25
+D1 out 0 1p 25m",
+            )?;
+            c.set_osdi_workers(workers);
+            let out = c.node("out").unwrap().0;
+            // Each row ends with the switch off. At 0.5 V the first column
+            // must inherit the on state from 1 V, even inside the deadband.
+            let columns = axis("vcol", -0., -32., -32.);
+            let rows = axis("vrow", 1., -0., -0.5);
+            let points = c.dc_sweep_nested(&columns, &rows, &Backend::Sparse)?;
+            assert_eq!(points.len(), 6);
+            // The last row stays off, so no switch re-solve masks the
+            // subdivision of the 32 V jump beyond the warm Newton limit.
+            let stats = c.dc_stats();
+            assert_eq!(stats.stage, 2);
+            assert_eq!(stats.steps.sources, 4);
+            assert!(stats.portfolio_index.is_none());
+            let mut bits = Vec::new();
+            for (i, point) in points.iter().enumerate() {
+                let inner = [-0.0_f64, -32.][i % 2];
+                let outer = [1.0_f64, 0.5, -0.][i / 2];
+                assert_eq!(point.inner.to_bits(), inner.to_bits());
+                assert_eq!(point.outer.to_bits(), outer.to_bits());
+                let expected = if i == 0 || i == 2 { 0.002 } else { 0.020 };
+                assert!((point.x[out] - expected).abs() < 1e-9, "point {i}");
+                bits.extend(point.x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 

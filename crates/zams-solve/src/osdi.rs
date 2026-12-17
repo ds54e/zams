@@ -7,11 +7,18 @@ mod mismatch;
 pub use mismatch::{PelgromMismatch, PelgromParameter};
 #[path = "osdi/scatter.rs"]
 mod scatter;
+// Keep the adjoint's jump replay inside the circuit module so it can use
+// the forward solver's private workspace and derivative stamps.
+#[path = "adjoint/startup.rs"]
+mod startup;
 use super::*;
 use crate::integrate::NativeImage;
 use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC, CHUNK_ROWS};
 use crate::tral::{Anchor, Baseline, Gauge};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zams_osdi::{
     abi, MappedStamp, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport, QualificationCache,
 };
@@ -39,6 +46,18 @@ impl Bsim {
             _ if zams_osdi::mos::is_bsim3(kind) => Some(Self::Bsim3),
             _ => None,
         }
+    }
+
+    fn check_terminals(self, terminals: &[Node]) -> Result<()> {
+        if terminals.len() != 4 {
+            let name = if self == Self::Bsim3 {
+                "BSIM3"
+            } else {
+                "BSIM4"
+            };
+            return Err(error(format!("{name} requires D, G, S, B terminals")));
+        }
+        Ok(())
     }
 
     fn descriptor<'a>(self, kind: &'a str, libraries: &Libraries) -> &'a str {
@@ -97,10 +116,20 @@ pub(super) struct Libraries {
 }
 
 // Keep a single replayable copy of a model card for worker clones and fingerprints.
-#[derive(Ord, PartialOrd, PartialEq, Eq)]
+#[derive(Clone, Ord, PartialOrd, PartialEq, Eq)]
 pub(super) struct ModelInputs {
     pub(super) numeric: Vec<(String, u64)>,
     pub(super) strings: Vec<(String, String)>,
+}
+
+// Per-build binding of a deck model. Instance selectors may specialize
+// its inputs, but never change the base card or another instance.
+pub(crate) struct PreparedModel {
+    library: Arc<OsdiLibrary>,
+    model: Arc<str>,
+    bsim: Option<(Bsim, [usize; 4])>,
+    inputs: Arc<ModelInputs>,
+    tnom_c: Option<f64>,
 }
 
 // A configured native model has a narrower key than an instance certificate.
@@ -324,8 +353,16 @@ impl Libraries {
 #[derive(Default)]
 pub struct DeckModelCache {
     certificates: Arc<QualificationCache>,
-    libraries: BTreeMap<std::path::PathBuf, Arc<OsdiLibrary>>,
+    libraries: BTreeMap<PathBuf, Arc<OsdiLibrary>>,
+    expected_sha256: BTreeMap<PathBuf, String>,
     models: ModelCards,
+}
+
+fn check_library(path: &Path, library: &OsdiLibrary, expected: Option<&str>) -> Result<()> {
+    if expected.is_some() && library.sha256() != expected {
+        return Err(error(format!("{}: OSDI SHA-256 mismatch", path.display())));
+    }
+    Ok(())
 }
 
 impl DeckModelCache {
@@ -342,15 +379,45 @@ impl DeckModelCache {
         self.libraries.get(path)
     }
 
+    /// Check the actual cached image, including handles pinned by another worker.
+    /// A missing fingerprint cannot satisfy a supplied receipt.
+    pub fn library_with_sha256(
+        &self,
+        path: &Path,
+        expected: Option<&str>,
+    ) -> Result<Option<&Arc<OsdiLibrary>>> {
+        let library = self.library(path);
+        if let Some(lib) = library {
+            check_library(path, lib, expected)?;
+        }
+        Ok(library)
+    }
+
+    /// Validate both the incoming handle and any handle already pinned to this path.
+    pub fn register_library_with_sha256(
+        &mut self,
+        path: &Path,
+        library: &Arc<OsdiLibrary>,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        check_library(path, library, expected)?;
+        if self.library_with_sha256(path, expected)?.is_none() {
+            self.register_library(path, library);
+        }
+        Ok(())
+    }
+
     pub(crate) unsafe fn attach(
         &mut self,
         builder: &mut CircuitBuilder,
         path: &Path,
     ) -> Result<()> {
-        let library = if let Some(library) = self.libraries.get(path) {
+        let expected = self.expected_sha256.get(path).map(String::as_str);
+        let library = if let Some(library) = self.library_with_sha256(path, expected)? {
             library.clone()
         } else {
-            let library = unsafe { OsdiLibrary::load(path) }.map_err(native_error)?;
+            let library = unsafe { OsdiLibrary::load_with_optional_sha256(path, expected) }
+                .map_err(native_error)?;
             if self.libraries.len() < MAX_LIBRARY_PATHS {
                 self.libraries.insert(path.to_owned(), library.clone());
             }
@@ -363,6 +430,59 @@ impl DeckModelCache {
     }
 }
 
+impl crate::SpiceDeck {
+    /// As in [Self::build_circuit], with receipts for the specified libraries.
+    ///
+    /// # Safety
+    /// The native-library contract of [Self::build_circuit] applies.
+    pub unsafe fn build_circuit_with_sha256(
+        &self,
+        expected: Option<&BTreeMap<PathBuf, String>>,
+    ) -> Result<Circuit> {
+        let circuit = unsafe { self.circuit_builder_with_sha256(expected)? }.build()?;
+        if let Some(noise) = &self.noise {
+            noise.resolve_output(&circuit)?;
+        }
+        Ok(circuit)
+    }
+
+    /// As in [Self::circuit_builder], with optional lowercase SHA-256 receipts
+    /// keyed by the exact paths in `self.libraries`. Unlisted paths load normally.
+    ///
+    /// # Safety
+    /// The native-library contract of [Self::build_circuit] applies.
+    pub unsafe fn circuit_builder_with_sha256(
+        &self,
+        expected: Option<&BTreeMap<PathBuf, String>>,
+    ) -> Result<CircuitBuilder> {
+        unsafe { self.circuit_builder_cached_with_sha256(&mut DeckModelCache::default(), expected) }
+    }
+
+    /// Apply receipts to this build, including cache hits and loads beyond
+    /// the cache capacity. The worker may serve other decks with different receipts.
+    ///
+    /// # Safety
+    /// The native-library contract of [Self::build_circuit] applies.
+    pub unsafe fn circuit_builder_cached_with_sha256(
+        &self,
+        cache: &mut DeckModelCache,
+        expected: Option<&BTreeMap<PathBuf, String>>,
+    ) -> Result<CircuitBuilder> {
+        let Some(expected) = expected else {
+            return unsafe { self.circuit_builder_cached(cache) };
+        };
+        // Only carry receipts for this deck through the existing builder loop.
+        cache.expected_sha256 = self
+            .libraries
+            .iter()
+            .filter_map(|path| expected.get(path).map(|sha| (path.clone(), sha.clone())))
+            .collect();
+        let result = unsafe { self.circuit_builder_cached(cache) };
+        cache.expected_sha256.clear();
+        result
+    }
+}
+
 impl CircuitBuilder {
     /// Load a native compact-model library.
     ///
@@ -370,9 +490,22 @@ impl CircuitBuilder {
     /// The DSO must satisfy the native callback and memory contract of
     /// `zams_osdi::OsdiLibrary::load`.
     pub unsafe fn load_osdi_library(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        self.libraries
-            .loaded
-            .push(unsafe { OsdiLibrary::load(path) }.map_err(native_error)?);
+        unsafe { self.load_osdi_library_with_sha256(path, None) }
+    }
+
+    /// Load a library with an optional lowercase SHA-256 receipt.
+    ///
+    /// # Safety
+    /// The native-library contract of [Self::load_osdi_library] applies.
+    pub unsafe fn load_osdi_library_with_sha256(
+        &mut self,
+        path: impl AsRef<Path>,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        self.libraries.loaded.push(
+            unsafe { OsdiLibrary::load_with_optional_sha256(path, expected) }
+                .map_err(native_error)?,
+        );
         Ok(())
     }
 
@@ -454,36 +587,22 @@ impl CircuitBuilder {
         terminals: &[Node],
         temp_c: f64,
     ) -> Result<()> {
-        self.add_osdi_instance_at(
-            model,
-            params,
-            strings,
-            instance,
-            terminals,
-            (temp_c, self.tnom),
-        )
+        let card = self.prepare_osdi_model(model, params, strings, self.tnom, terminals)?;
+        self.add_osdi_instance_at(&card, instance.to_vec(), terminals, temp_c)
     }
 
-    pub(crate) fn add_osdi_instance_at(
-        &mut self,
+    pub(crate) fn prepare_osdi_model(
+        &self,
         model: &str,
         params: &[(String, f64)],
         strings: &[(String, String)],
-        instance: &[(String, f64)],
+        mut tnom_c: Option<f64>,
         terminals: &[Node],
-        (temp_c, tnom_c): (f64, Option<f64>),
-    ) -> Result<()> {
+    ) -> Result<PreparedModel> {
         let kind = model.to_ascii_lowercase();
         let family = Bsim::from_card(&kind, params);
         if let Some(family) = family {
-            if terminals.len() != 4 {
-                let name = if family == Bsim::Bsim3 {
-                    "BSIM3"
-                } else {
-                    "BSIM4"
-                };
-                return Err(error(format!("{name} requires D, G, S, B terminals")));
-            }
+            family.check_terminals(terminals)?;
         }
         let model = family.map_or(model, |f| f.descriptor(&kind, &self.libraries));
         let lib = self
@@ -497,11 +616,7 @@ impl CircuitBuilder {
             .map(|(k, v)| (k.clone(), v.to_bits()))
             .collect();
         let mut strings = strings.to_vec();
-        let mut instance = instance.to_vec();
-        let mut temperature = temp_c;
-        let mut tnom_c = tnom_c;
-        let mapped;
-        let terminals = if let Some(family) = family {
+        if let Some(family) = family {
             if let Some(&(_, nominal)) = params
                 .iter()
                 .rev()
@@ -533,9 +648,45 @@ impl CircuitBuilder {
                 let polarity: f64 = if kind == "pmos" { -1. } else { 1. };
                 numeric.push(("type".into(), polarity.to_bits()));
             }
+        }
+        let bsim = family
+            .map(|f| lib.mos_terminal_order(model).map(|order| (f, order)))
+            .transpose()
+            .map_err(native_error)?;
+        Ok(PreparedModel {
+            library: lib.clone(),
+            model: model.into(),
+            bsim,
+            inputs: Arc::new(ModelInputs { numeric, strings }),
+            tnom_c,
+        })
+    }
+
+    pub(crate) fn add_osdi_instance_at(
+        &mut self,
+        card: &PreparedModel,
+        mut instance: Vec<(String, f64)>,
+        terminals: &[Node],
+        temp_c: f64,
+    ) -> Result<()> {
+        let lib = &card.library;
+        let model = card.model.as_ref();
+        let tnom_c = card.tnom_c;
+        let mut inputs = card.inputs.clone();
+        let mut temperature = temp_c;
+        let mapped;
+        let terminals = if let Some((family, order)) = card.bsim {
+            family.check_terminals(terminals)?;
             let mut delta = 0.;
             instance.retain(|(k, v)| {
-                match k.to_ascii_lowercase().as_str() {
+                let lowercase;
+                let key = if k.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lowercase = k.to_ascii_lowercase();
+                    lowercase.as_str()
+                } else {
+                    k.as_str()
+                };
+                match key {
                     "temp" => temperature = *v,
                     "dtemp" => delta = *v,
                     // VA exposes these SPICE instance selectors at model scope.
@@ -543,7 +694,9 @@ impl CircuitBuilder {
                     "rgatemod" | "rbodymod" | "geomod" | "trnqsmod" | "acnqsmod"
                         if family == Bsim::Bsim4 =>
                     {
-                        numeric.push((k.clone(), v.to_bits()));
+                        Arc::make_mut(&mut inputs)
+                            .numeric
+                            .push((k.clone(), v.to_bits()));
                     }
                     // A single finger is implicit on plain BSIM3 descriptors.
                     // Keep non-unit counts strict to avoid changing geometry.
@@ -554,17 +707,16 @@ impl CircuitBuilder {
                         if family == Bsim::Bsim3
                             && lib.parameter_scope(model, key) == Some(ParamScope::Model) =>
                     {
-                        numeric.push((k.clone(), v.to_bits()));
+                        Arc::make_mut(&mut inputs)
+                            .numeric
+                            .push((k.clone(), v.to_bits()));
                     }
                     _ => return true,
                 }
                 false
             });
             temperature += delta;
-            mapped = lib
-                .mos_terminal_order(model)
-                .map_err(native_error)?
-                .map(|i| terminals[i]);
+            mapped = order.map(|i| terminals[i]);
             &mapped[..]
         } else {
             terminals
@@ -582,7 +734,6 @@ impl CircuitBuilder {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let inputs = Arc::new(ModelInputs { numeric, strings });
         let key = ModelCard {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
@@ -603,7 +754,7 @@ impl CircuitBuilder {
             certificates: self.libraries.certificates.clone(),
             common_mode: None,
             library: lib.clone(),
-            model: model.into(),
+            model: card.model.clone(),
             inputs,
             instance,
             terminals: terms.into(),
@@ -1843,6 +1994,14 @@ impl DeviceEvaluation<'_> {
         self.mapped(arena, d, batch_rows, self.flags).map(Some)
     }
 
+    fn mapped_stamp(&self) -> MappedStamp {
+        match self.combined {
+            Some(k) => MappedStamp::Transient(k),
+            None if self.need_jacobian => MappedStamp::Newton,
+            None => MappedStamp::Residual,
+        }
+    }
+
     #[inline]
     fn mapped<'a>(
         &self,
@@ -1852,12 +2011,7 @@ impl DeviceEvaluation<'_> {
         flags: u32,
     ) -> Result<zams_osdi::InstanceEvalOutput<'a>> {
         let out = if let Some(rows) = batch_rows {
-            let stamp = match self.combined {
-                Some(k) => MappedStamp::Transient(k),
-                None if self.need_jacobian => MappedStamp::Newton,
-                None => MappedStamp::Residual,
-            };
-            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, stamp)
+            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, self.mapped_stamp())
         } else {
             debug_assert!(self.combined.is_none());
             arena.eval_dae_mapped(
@@ -3776,6 +3930,64 @@ mod tests {
         deck.libraries.push(mock_mos().into());
         let c = unsafe { deck.build_circuit()? };
         assert!(!c.can_predict_dc());
+        Ok(())
+    }
+
+    #[test]
+    fn deck_sha256_checks_cold_loads_cached_builds_and_worker_pins() -> Result<()> {
+        let path = mock_fixture::compile_mock("mos4");
+        let mut deck = crate::parse_spice_str(
+            "checked deck\n.model device mos4\nM1 d g 0 0 device rd=0",
+            None,
+        )?;
+        deck.libraries.push(path.clone());
+        let digest = OsdiLibrary::file_sha256(&path).unwrap();
+        let wrong = "0".repeat(64);
+        let good = BTreeMap::from([(path.clone(), digest.clone())]);
+        let bad = BTreeMap::from([(path.clone(), wrong.clone())]);
+        let mut cache = DeckModelCache::default();
+        let build = |cache: &mut DeckModelCache, receipts| unsafe {
+            deck.circuit_builder_cached_with_sha256(cache, Some(receipts))
+        };
+        assert!(
+            matches!(build(&mut cache, &bad), Err(e) if e.to_string().contains("SHA-256 mismatch"))
+        );
+        assert!(cache.library(&path).is_none());
+        assert!(unsafe { deck.build_circuit_with_sha256(Some(&bad)) }.is_err());
+        let first = build(&mut cache, &good)?;
+        let handle = &first.libraries.loaded[0];
+        assert_eq!(handle.sha256(), Some(digest.as_str()));
+        assert!(
+            matches!(build(&mut cache, &bad), Err(e) if e.to_string().contains("SHA-256 mismatch"))
+        );
+        let again = build(&mut cache, &good)?;
+        assert!(Arc::ptr_eq(handle, &again.libraries.loaded[0]));
+
+        let mut worker = DeckModelCache::default();
+        assert!(worker
+            .register_library_with_sha256(&path, handle, Some(&wrong))
+            .is_err());
+        assert!(worker.library(&path).is_none());
+        worker.register_library_with_sha256(&path, handle, Some(&digest))?;
+        assert!(worker.library_with_sha256(&path, Some(&wrong)).is_err());
+        assert!(build(&mut worker, &bad).is_err());
+        let legacy = unsafe { deck.circuit_builder_cached(&mut worker)? };
+        assert!(Arc::ptr_eq(handle, &legacy.libraries.loaded[0]));
+
+        let other = unsafe { OsdiLibrary::load(mock_fixture::compile_mock("diode")) }
+            .map_err(native_error)?;
+        let mut stale = DeckModelCache::default();
+        stale.register_library(&path, &other);
+        assert!(stale
+            .register_library_with_sha256(&path, handle, Some(&digest))
+            .is_err());
+        assert!(build(&mut stale, &good).is_err());
+
+        let mut direct = CircuitBuilder::new();
+        assert!(unsafe { direct.load_osdi_library_with_sha256(&path, Some(&wrong)) }.is_err());
+        assert!(direct.libraries.loaded.is_empty());
+        unsafe { direct.load_osdi_library_with_sha256(&path, Some(&digest))? };
+        assert!(Arc::ptr_eq(handle, &direct.libraries.loaded[0]));
         Ok(())
     }
 

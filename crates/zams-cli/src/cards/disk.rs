@@ -4,10 +4,9 @@
 use super::*;
 use crate::compile::digest;
 use std::io::Write;
-use std::sync::OnceLock;
 
-// v5 recorded only the first run position and discarded bare run commands.
-const SCHEMA: &[u8] = b"zams-spice-cards-v6";
+// v9 excludes partial expression groups from PSP and selected bin templates.
+const SCHEMA: &[u8] = b"zams-spice-cards-v9";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -44,7 +43,7 @@ impl Disk {
         digest(&key.0[..]).ok()
     }
 
-    fn read(&self, key: &str, ext: &str) -> Option<Vec<u8>> {
+    fn read(&self, key: &str, ext: &str) -> Option<(Vec<u8>, String)> {
         let path = self.directory()?.join(format!("{key}.{ext}"));
         let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -54,14 +53,15 @@ impl Disk {
         let len = data.len().checked_sub(64)?;
         // Bind the checksum to the lookup key as well as the payload, so
         // even a complete entry copied from another key is a miss.
-        if len < 64
-            || data.get(..64)? != key.as_bytes()
-            || digest(&data[..len]).ok()?.as_bytes() != &data[len..]
-        {
+        if len < 64 || data.get(..64)? != key.as_bytes() {
+            return None;
+        }
+        let checksum = digest(&data[..len]).ok()?;
+        if checksum.as_bytes() != &data[len..] {
             return None;
         }
         data.truncate(len);
-        Some(data)
+        Some((data, checksum))
     }
 
     fn write(&self, key: &str, ext: &str, data: Encoder) -> Option<()> {
@@ -79,46 +79,180 @@ impl Disk {
     }
 }
 
+// Keep large bin payloads out of the eager tree. Address a selected body
+// by the same manifest checksum (all source hashes and section identities),
+// section ordinal and physical line. No evaluated binding belongs here.
+pub(crate) struct BinStore {
+    disk: Disk,
+    prefix: Encoder,
+}
+
+impl BinStore {
+    fn attach(disk: &Disk, tree: &str, index: usize, cards: &ParsedCards) {
+        if cards.bins.is_empty() {
+            return;
+        }
+        let mut prefix = Encoder(tree.as_bytes().to_vec());
+        prefix.number(index);
+        let store = Arc::new(Self {
+            disk: Disk {
+                directory: disk.directory.clone(),
+                ..Default::default()
+            },
+            prefix,
+        });
+        for card in cards.bins.values() {
+            card.attach(&store);
+        }
+    }
+
+    fn key(&self, line: usize) -> Option<String> {
+        let mut key = Encoder(self.prefix.0.clone());
+        key.number(line);
+        digest(&key.0[..]).ok()
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        line: usize,
+        decode: impl FnOnce(&mut Decoder) -> Option<T>,
+    ) -> Option<T> {
+        let (data, _) = self.disk.read(&self.key(line)?, "bin")?;
+        let mut input = Decoder(&data[64..]);
+        let value = decode(&mut input)?;
+        input.0.is_empty().then_some(value)
+    }
+
+    pub(crate) fn write(&self, line: usize, encode: impl FnOnce(&mut Encoder)) -> Option<()> {
+        let key = self.key(line)?;
+        let mut out = Encoder(key.as_bytes().to_vec());
+        encode(&mut out);
+        self.disk.write(&key, "bin", out)
+    }
+}
+
 impl CardCache {
     pub(super) fn restore(&mut self, root: &IncludeTarget) -> Option<()> {
         let root_key = self.disk.identity(root)?;
-        let manifest = self.disk.read(&root_key, "deps")?;
+        // The verified manifest checksum is also the tree key.
+        let (manifest, key) = self.disk.read(&root_key, "deps")?;
         let mut edges = Decoder(&manifest[64..]);
         let mut targets = vec![root.clone()];
-        let mut seen = BTreeSet::from([root.clone()]);
+        let mut expected = BTreeMap::from([(root.clone(), root_key.as_str())]);
+        let mut validated = Vec::new();
         while !edges.0.is_empty() {
-            let parent = targets.get(edges.number()?)?;
-            let origin = SourceLine {
-                file: parent.0.as_path().into(),
-                line: edges.number()?,
-            };
-            let child = Include::resolve(edges.string()?, &origin).ok()?.target;
-            self.source(&child.0).ok()?;
-            if self.disk.identity(&child)? != edges.string()? {
+            let parent = edges.number()?;
+            let target = targets.get(parent)?;
+            // A changed parent could have removed or guarded this edge.
+            // Check its snapshot before resolving any child path.
+            if parent != 0 && !self.sources.contains_key(&target.0) {
+                self.source(&target.0).ok()?;
+            }
+            if parent != 0 && self.disk.identity(target)? != expected[target] {
                 return None;
             }
-            if seen.insert(child.clone()) {
-                targets.push(child);
+            let origin = SourceLine {
+                file: target.0.as_path().into(),
+                line: edges.number()?,
+            };
+            let raw = edges.string()?;
+            let (cmd, args) = split(raw);
+            if !is_include(cmd) && !is_bare_include(cmd, args) {
+                return None;
             }
+            let child = Include::resolve(raw, &origin).ok()?.target;
+            let hash = edges.string()?;
+            match expected.insert(child.clone(), hash) {
+                None => targets.push(child.clone()),
+                Some(old) if hash != old => return None,
+                _ => {}
+            }
+            validated.push((parent, origin.line, raw, child));
         }
-        let key = digest(&manifest[..]).ok()?;
-        let tree = self.disk.read(&key, "tree")?;
-        let mut input = Decoder(&tree[64..]);
-        let mut parsed = BTreeMap::new();
-        for target in targets {
-            let cards = ParsedCards::decode(&mut input, &target.0, self.sources.get(&target.0)?)?;
-            parsed.insert(target, Arc::new(cards));
+        let decoded = self.read_tree(&key, &targets)?;
+        let mut validated = validated.into_iter();
+        let mut parsed = Vec::new();
+        for (index, (target, cards)) in targets.into_iter().zip(decoded).enumerate() {
+            if index != 0 && self.disk.identity(&target)? != expected[&target] {
+                return None;
+            }
+            // Bind each action to exactly the edge checked above. Repeated
+            // edges still replay in deck order against the caller's stack.
+            for (_, action) in &cards.actions {
+                if let Action::Include(edge) = action {
+                    let (parent, line, raw, child) = validated.next()?;
+                    if (parent, line, raw) != (index, edge.origin.line, edge.raw.as_str()) {
+                        return None;
+                    }
+                    edge.target.set(child).ok()?;
+                }
+            }
+            BinStore::attach(&self.disk, &key, index, &cards);
+            parsed.push((target, Arc::new(cards)));
         }
-        if !input.0.is_empty() {
+        if validated.next().is_some() {
             return None;
         }
-        // Never expose partially decoded sections to the ordinary reader.
-        self.sections.extend(parsed);
+        // Commit only complete trees, preserving sections shared by roots.
+        for (target, cards) in parsed {
+            self.sections.entry(target).or_insert(cards);
+        }
         #[cfg(test)]
         {
             self.disk.hits += 1;
         }
         Some(())
+    }
+
+    // Independent model files dominate a warm load. Overlap their full
+    // byte hashes with tree verification and decoding. Only leaf files
+    // remain. Decoded cards stay private until every digest has matched.
+    fn read_tree(&mut self, key: &str, targets: &[IncludeTarget]) -> Option<Vec<ParsedCards>> {
+        std::thread::scope(|scope| {
+            let mut reads = BTreeMap::new();
+            for (path, _) in targets {
+                if self.sources.contains_key(path) || reads.contains_key(path) {
+                    continue;
+                }
+                if reads.len() < 2 && path.metadata().ok()?.len() >= 256 << 10 {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        Self::snapshot(path, |src| {
+                            let _ = send.send(src.clone());
+                        })
+                    }) {
+                        reads.insert(path, (worker, receive));
+                        continue;
+                    }
+                }
+                self.source(path).ok()?;
+            }
+            if !reads.is_empty() && targets[0].0.ends_with(crate::pdk::SKY_INDEX) {
+                let _ = std::thread::Builder::new()
+                    .spawn_scoped(scope, || crate::pdk::prefetch_engine(&targets[0].0));
+            }
+            let (tree, _) = self.disk.read(key, "tree")?;
+            let mut input = Decoder(&tree[64..]);
+            let mut pending = BTreeMap::new();
+            let mut decoded = Vec::new();
+            for (path, _) in targets {
+                let src = if let Some(src) = self.sources.get(path) {
+                    src
+                } else {
+                    if !pending.contains_key(path) {
+                        pending.insert(path, reads.get(path)?.1.recv().ok()?);
+                    }
+                    pending.get(path)?
+                };
+                decoded.push(ParsedCards::decode(&mut input, path, src)?);
+            }
+            for (path, (worker, _)) in reads {
+                let (src, hash) = worker.join().ok()?.ok()?;
+                self.sources.insert(path.clone(), src);
+                self.disk.hashes.insert(path.clone(), hash);
+            }
+            input.0.is_empty().then_some(decoded)
+        })
     }
 
     pub(super) fn publish(&self, root: &IncludeTarget) -> Option<()> {
@@ -131,16 +265,16 @@ impl CardCache {
         while index < targets.len() {
             let parsed = self.sections.get(&targets[index])?;
             for (_, action) in &parsed.actions {
-                if let Action::Include(raw, origin) = action {
-                    let child = Include::resolve(raw, origin).ok()?.target;
+                if let Action::Include(edge) = action {
+                    let child = edge.target.get()?;
                     // Record every edge, even two symlinks that currently
                     // resolve to one file. Either can be retargeted later.
                     manifest.number(index);
-                    manifest.number(origin.line);
-                    manifest.string(raw);
-                    manifest.string(&self.disk.identity(&child)?);
+                    manifest.number(edge.origin.line);
+                    manifest.string(&edge.raw);
+                    manifest.string(&self.disk.identity(child)?);
                     if seen.insert(child.clone()) {
-                        targets.push(child);
+                        targets.push(child.clone());
                     }
                 }
             }
@@ -148,8 +282,10 @@ impl CardCache {
         }
         let key = digest(&manifest.0[..]).ok()?;
         let mut tree = Encoder(key.as_bytes().to_vec());
-        for target in targets {
-            self.sections.get(&target)?.encode(&mut tree)?;
+        for (index, target) in targets.into_iter().enumerate() {
+            let cards = self.sections.get(&target)?;
+            cards.encode(&mut tree)?;
+            BinStore::attach(&self.disk, &key, index, cards);
         }
         self.disk.write(&key, "tree", tree)?;
         self.disk.write(&root_key, "deps", manifest)
@@ -166,6 +302,29 @@ impl Encoder {
     pub(crate) fn string(&mut self, s: &str) {
         self.number(s.len());
         self.0.extend_from_slice(s.as_bytes());
+    }
+    // PSP and binned BSIM4 use the same ordered numeric syntax. Only
+    // dynamic slots need an expression, each rebound by its own renderer.
+    pub(crate) fn model_fields<'a>(
+        &mut self,
+        numeric: impl ExactSizeIterator<Item = (&'a str, f64)>,
+        dynamic: impl ExactSizeIterator<Item = (usize, &'a str)>,
+        reads: &[String],
+    ) {
+        self.number(numeric.len());
+        for (name, x) in numeric {
+            self.string(name);
+            self.literal(Some(x));
+        }
+        self.number(dynamic.len());
+        for (index, expr) in dynamic {
+            self.number(index);
+            self.string(expr);
+        }
+        self.number(reads.len());
+        for name in reads {
+            self.string(name);
+        }
     }
     pub(crate) fn literal(&mut self, x: Option<f64>) {
         self.0
@@ -196,6 +355,40 @@ impl<'a> Decoder<'a> {
             _ => None,
         }
     }
+    pub(crate) fn model_fields(
+        &mut self,
+        mut numeric: impl FnMut(&str, f64),
+        mut dynamic: impl FnMut(usize, &str) -> Option<()>,
+    ) -> Option<Vec<String>> {
+        let count = self.number()?;
+        for _ in 0..count {
+            let name = self.string()?;
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            numeric(name, self.literal()??);
+        }
+        let mut previous = None;
+        for _ in 0..self.number()? {
+            let i = self.number()?;
+            if i >= count || previous.is_some_and(|prev| prev >= i) {
+                return None;
+            }
+            let rhs = self.string()?;
+            if !crate::front::grouped_operand(rhs) {
+                return None;
+            }
+            dynamic(i, rhs)?;
+            previous = Some(i);
+        }
+        let mut reads = Vec::new();
+        for _ in 0..self.number()? {
+            reads.push(self.string()?.to_owned());
+        }
+        Some(reads)
+    }
     pub(crate) fn literal(&mut self) -> Option<Option<f64>> {
         let x = f64::from_le_bytes(self.bytes(8)?.try_into().ok()?);
         if x.to_bits() == f64::NAN.to_bits() {
@@ -214,9 +407,15 @@ impl ParsedCards {
             let origin = line.source.as_ref()?;
             out.number(origin.line);
             out.string(&line.text);
-            if let Some(card) = self.bins.get(&(origin.file.clone(), origin.line)) {
+            if let Some(card) = self.bins.get(&(origin.line, origin.file.clone())) {
                 out.number(1);
                 card.encode(out)?;
+            } else if let Some(table) = parameters::Literals::compile(line) {
+                out.number(3);
+                table.encode(out);
+            } else if let Some(template) = psp::Template::compile(line) {
+                out.number(2);
+                template.encode(out);
             } else {
                 out.number(0);
             }
@@ -226,10 +425,10 @@ impl ParsedCards {
         for (index, action) in &self.actions {
             out.number(*index);
             match action {
-                Action::Include(raw, source) => {
+                Action::Include(edge) => {
                     out.number(0);
-                    out.number(source.line);
-                    out.string(raw);
+                    out.number(edge.origin.line);
+                    out.string(&edge.raw);
                 }
                 Action::Deferred((_, line)) => {
                     out.number(1);
@@ -270,9 +469,24 @@ impl ParsedCards {
                 source: Some(source),
                 text: input.string()?.into(),
             };
-            if input.boolean()? {
-                let card = bins::Card::decode(input, src, &line)?;
-                parsed.bins.insert(site, card);
+            match input.number()? {
+                0 => {}
+                1 => {
+                    parsed
+                        .bins
+                        .insert((site.1, site.0), bins::Card::decode(input, src, &line)?);
+                }
+                2 => {
+                    parsed
+                        .psp
+                        .insert(site, psp::Template::decode(input, &line)?);
+                }
+                3 => {
+                    parsed
+                        .literals
+                        .insert(site, parameters::Literals::decode(input, &line)?);
+                }
+                _ => return None,
             }
             parsed.lines.push(line);
         }
@@ -285,11 +499,19 @@ impl ParsedCards {
             }
             previous = index;
             let action = match input.number()? {
-                0 => {
-                    let source = origin(input.number()?)?;
-                    Action::Include(input.string()?.into(), source)
+                0 => Action::Include(EagerInclude {
+                    origin: origin(input.number()?)?,
+                    raw: input.string()?.into(),
+                    target: OnceLock::new(),
+                }),
+                1 => {
+                    let line = input.number()?;
+                    let card = parsed.lines.get(index)?;
+                    if card.source.as_ref()?.line != line || !is_include(split(&card.text).0) {
+                        return None;
+                    }
+                    Action::Deferred((file.clone(), line))
                 }
-                1 => Action::Deferred((file.clone(), origin(input.number()?)?.line)),
                 2 => {
                     let guarded = input.boolean()?;
                     let first_run = input.number()?.checked_sub(1);
@@ -378,6 +600,231 @@ mod tests {
     }
 
     #[test]
+    fn cached_psp_partial_groups_preserve_cold_precedence() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.pdk.0.join("deck.sp"),
+            "psp\n.param k=-2\n.include leaf.inc\nN1 a 0 dev",
+        )?;
+        for operand in ["{k}^2", "'k'^2", "{k}^{2}"] {
+            fs::write(
+                fixture.pdk.0.join("leaf.inc"),
+                format!(".model dev PSP103VA vfbo={operand}"),
+            )?;
+            let load = |hits| -> Result<_> {
+                let cards = fixture.read_cards()?;
+                assert_eq!(cards.preloaded.disk.hits, hits);
+                assert!(cards.preloaded.psp.is_empty());
+                let deck = crate::front::Template::new(&cards, 0)?
+                    .elaborate(0, &mut BTreeSet::new())?
+                    .0;
+                Ok(deck.models["dev"].numeric[0].1.to_bits())
+            };
+            let cold = load(0)?;
+            assert_eq!(cold, (-4.0f64).to_bits(), "{operand}");
+            assert_eq!(load(1)?, cold, "{operand}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_model_fields_reject_incomplete_or_multiple_groups() {
+        for rhs in ["{k}^2", "{k}+{k}", "'k'+'k'", "{k", "'k", "{k}}"] {
+            let mut out = Encoder(Vec::new());
+            out.model_fields([("vfbo", 0.)].into_iter(), [(0, rhs)].into_iter(), &[]);
+            assert!(
+                Decoder(&out.0)
+                    .model_fields(|_, _| {}, |_, _| Some(()))
+                    .is_none(),
+                "{rhs}"
+            );
+        }
+        assert!(crate::front::grouped_operand("{{k}+1}"));
+        assert!(crate::front::grouped_operand("'k+1'"));
+    }
+
+    #[test]
+    fn cached_psp_literals_preserve_order_and_rebind_each_instance() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.pdk.0.join("deck.sp"),
+            "psp\n.include leaf.inc\nX1 a cell k=1\nX2 b cell k=1.0000000000000002\nX3 c cell k=1",
+        )?;
+        fs::write(
+            fixture.pdk.0.join("leaf.inc"),
+            ".subckt cell p k=0\n.model dev PSP103VA type=+1 level=103.60\n+ off=-0 vfbo='k*2'\nN1 p 0 dev\n.ends",
+        )?;
+        let load = |hits| -> Result<_> {
+            let cards = fixture.read_cards()?;
+            assert_eq!(cards.preloaded.disk.hits, hits);
+            assert_eq!(cards.preloaded.psp.len(), hits);
+            let deck = crate::front::Template::new(&cards, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            let models: Vec<_> = deck
+                .elements()
+                .iter()
+                .map(|e| {
+                    let card = &deck.models[&e.args[0]];
+                    card.numeric
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(models.len(), 3);
+            assert_eq!(models[0][2], ("off".to_owned(), (-0.0f64).to_bits()));
+            assert_eq!(models[0][3], ("vfbo".to_owned(), 2.0f64.to_bits()));
+            assert_ne!(models[0], models[1]);
+            assert_eq!(models[0], models[2]);
+            Ok(models)
+        };
+        assert_eq!(load(0)?, load(1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_corner_and_selected_bin_preserve_bits_and_rebind() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.pdk.0.join("deck.sp");
+        let leaf = fixture.pdk.0.join("leaf.inc");
+        let table: String = (0..256)
+            .map(|i| format!(" coefficient_{i}={i}.125"))
+            .collect();
+        let model = format!(
+            ".param{table} COEFFICIENT_1=1.0000000000000002 signed=-0
+.subckt cell d offset=0 size=1u
+.model nch.1 nmos lmin=0 lmax=2u wmin=0 wmax=2u
+* {}
++ level=54 vth0={{coefficient_1+offset}} voff=-0 tnom={{temper}} u0=0.125
+.model nch.2 nmos lmin=0 lmax=2u wmin=2u wmax=4u level=54 vth0=9
+M1 d g 0 0 nch l=1u w={{size}}
+.ends",
+            "x".repeat(4096)
+        );
+        fs::write(&leaf, &model)?;
+        let load = |hits, temp, size| -> Result<_> {
+            fs::write(&root, format!(
+                "bins\n.lib kit.lib tt\n.options temp={temp}\nX1 a cell\nX2 b cell offset=2 size={size}u"
+            ))?;
+            let cards = fixture.read_cards()?;
+            assert_eq!(cards.preloaded.disk.hits, hits);
+            assert_eq!(cards.preloaded.literals.len(), hits);
+            let deck = crate::front::Template::new(&cards, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            let params = deck
+                .parameters
+                .iter()
+                .map(|(k, x)| (k.clone(), x.to_bits()))
+                .collect::<Vec<_>>();
+            let models = deck
+                .elements()
+                .iter()
+                .map(|e| {
+                    let card = &deck.models[&e.args[0]];
+                    card.numeric
+                        .iter()
+                        .map(|(k, x)| (k.clone(), x.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(deck.parameters["signed"].to_bits(), (-0f64).to_bits());
+            assert_eq!(
+                deck.parameters["coefficient_1"].to_bits(),
+                1.0000000000000002f64.to_bits()
+            );
+            assert!(models[0].contains(&("voff".into(), (-0f64).to_bits())));
+            assert!(models[0].contains(&("tnom".into(), (temp as f64).to_bits())));
+            assert!(
+                models[1].contains(&("vth0".into(), if size == 1 { 3f64 } else { 9f64 }.to_bits()))
+            );
+            Ok((params, models))
+        };
+        let cold = load(0, 27, 1)?;
+        let bin = fs::read_dir(&fixture.cache.0)?
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().unwrap() == "bin")
+            .unwrap();
+        // A hit must consume the typed entry, without recompiling it.
+        let epoch =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&bin)?
+            .set_modified(epoch)?;
+        assert_eq!(cold, load(1, 27, 1)?);
+        assert_ne!(cold, load(1, 80, 3)?);
+        assert_eq!(bin.metadata()?.modified()?, epoch);
+        let saved = fs::read(&bin)?;
+        fs::write(&bin, b"truncated")?;
+        assert_eq!(cold, load(1, 27, 1)?);
+        assert_eq!(saved, fs::read(bin)?);
+        let modified = leaf.metadata()?.modified()?;
+        fs::write(&leaf, model.replace("u0=0.125", "u0=0.625"))?;
+        fs::File::options()
+            .write(true)
+            .open(&leaf)?
+            .set_modified(modified)?;
+        let edited = load(0, 27, 1)?;
+        assert_ne!(edited, cold);
+        assert_eq!(edited, load(1, 27, 1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_hashes_original_encoding_before_decoding() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = fixture.pdk.0.join("leaf.inc");
+        let mut hashes = BTreeSet::new();
+        for raw in [
+            "café".as_bytes(),
+            "\u{feff}café".as_bytes(),
+            b"caf\xe9",
+            b"\xef\xbb\xbfcaf\xe9",
+        ] {
+            fs::write(&path, raw)?;
+            let mut ready = None;
+            let (src, hash) = CardCache::snapshot(&path, |s| ready = Some(s.clone()))?;
+            assert!(Arc::ptr_eq(&src, &ready.unwrap()));
+            assert_eq!(src.as_str(), "café");
+            assert_eq!(hash, digest(raw)?);
+            assert!(hashes.insert(hash));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_leaf_snapshots_invalidate_on_same_size_same_mtime_edits() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.pdk.0.join("mid.inc"),
+            ".include a.inc\n.include b.inc",
+        )?;
+        for name in ["a", "b"] {
+            fs::write(
+                fixture.pdk.0.join(format!("{name}.inc")),
+                format!("*{}\n.param {name}=1", " ".repeat(270_000)),
+            )?;
+        }
+        for (hits, expected) in [(0, "b=1"), (1, "b=1"), (0, "b=2"), (1, "b=2")] {
+            if hits == 0 && expected == "b=2" {
+                let path = fixture.pdk.0.join("b.inc");
+                let mtime = path.metadata()?.modified()?;
+                fs::write(&path, fs::read_to_string(&path)?.replace("b=1", "b=2"))?;
+                fs::File::options()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(mtime)?;
+            }
+            let cards = fixture.read_cards()?;
+            assert_eq!(cards.preloaded.disk.hits, hits);
+            assert_eq!(cards.lines[1].text, format!(".param {expected}"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cache_replays_every_bare_run_with_its_physical_line() -> Result<()> {
         let fixture = Fixture::new()?;
         fs::write(fixture.pdk.0.join("deck.sp"), "runs\n.include batch.inc")?;
@@ -457,6 +904,9 @@ M1 d g 0 0 nch l=1u w=1u
             b"zams-spice-cards-v3",
             b"zams-spice-cards-v4",
             b"zams-spice-cards-v5",
+            b"zams-spice-cards-v6",
+            b"zams-spice-cards-v7",
+            b"zams-spice-cards-v8",
         ] {
             let mut old = Encoder(schema.to_vec());
             old.string(path.to_str().unwrap());
@@ -514,6 +964,93 @@ M1 d g 0 0 nch l=1u w=1u
         assert_eq!(fixture.load()?, (1, 0.4f64.to_bits()));
         assert_eq!(fs::read_dir(&fixture.pdk.0)?.count(), 4);
         assert_eq!(fs::read_dir(&fixture.cache.0)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn hit_replays_validated_targets_without_reopening_paths() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fixture.load()?;
+        let mut cache = CardCache::default();
+        cache
+            .disk
+            .directory
+            .set(Some(fixture.cache.0.clone()))
+            .unwrap();
+        let root = (
+            fixture.pdk.0.join("kit.lib").canonicalize()?,
+            Some("tt".into()),
+        );
+        cache.source(&root.0)?;
+        cache.restore(&root).unwrap();
+        let parsed = cache.sections[&root].clone();
+        fs::remove_file(fixture.pdk.0.join("mid.inc"))?;
+        fs::remove_file(fixture.pdk.0.join("leaf.inc"))?;
+        let mut cards = Cards::default();
+        cards.append(&parsed, &mut vec![root], &mut cache)?;
+        assert_eq!(cards.lines.len(), 2);
+        assert_eq!(cache.bins.len(), 2);
+        // A fresh load must validate the paths again.
+        assert!(fixture
+            .load()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot open include mid.inc"));
+        Ok(())
+    }
+
+    #[test]
+    fn checksummed_tree_with_a_different_eager_edge_is_a_repairable_miss() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let cards = fixture.read_cards()?;
+        let disk = &cards.preloaded.disk;
+        let root = (
+            fixture.pdk.0.join("kit.lib").canonicalize()?,
+            Some("tt".into()),
+        );
+        let key = disk.identity(&root).unwrap();
+        let (_, tree_key) = disk.read(&key, "deps").unwrap();
+        let (mut tree, _) = disk.read(&tree_key, "tree").unwrap();
+        let name = b"leaf.inc";
+        let offset = tree.windows(name.len()).position(|s| s == name).unwrap();
+        tree[offset..offset + name.len()].copy_from_slice(b"gone.inc");
+        disk.write(&tree_key, "tree", Encoder(tree)).unwrap();
+        assert_eq!(fixture.load()?, (0, 0.4f64.to_bits()));
+        assert_eq!(fixture.load()?, (1, 0.4f64.to_bits()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_eager_aliases_are_validated_individually_and_replayed_in_order() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new()?;
+        let dir = &fixture.pdk.0;
+        fs::write(
+            dir.join("mid.inc"),
+            ".include a.inc\n.include b.inc\n.include a.inc",
+        )?;
+        fs::write(dir.join("one.inc"), ".param x=1")?;
+        fs::write(dir.join("two.inc"), ".param x=2")?;
+        symlink("one.inc", dir.join("a.inc"))?;
+        symlink("one.inc", dir.join("b.inc"))?;
+        for middle in [".param x=1", ".param x=2"] {
+            if middle == ".param x=2" {
+                fs::remove_file(dir.join("b.inc"))?;
+                symlink("two.inc", dir.join("b.inc"))?;
+            }
+            for hits in [0, 1] {
+                let cards = fixture.read_cards()?;
+                assert_eq!(cards.preloaded.disk.hits, hits);
+                let lines: Vec<_> = cards
+                    .lines
+                    .iter()
+                    .take(3)
+                    .map(|l| l.text.as_str())
+                    .collect();
+                assert_eq!(lines, [".param x=1", middle, ".param x=1"]);
+            }
+        }
         Ok(())
     }
 

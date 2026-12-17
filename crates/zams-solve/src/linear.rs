@@ -252,7 +252,7 @@ impl Matrix {
             }
             // Use the same monotone scaling and the same global RHS maximum
             // as ResidualCheck, including division for extreme exponents.
-            let scaling = RowScale::new(row_divisor(f64::from_bits(max)));
+            let scaling = RowScale::from_max(f64::from_bits(max));
             scaled_residual = scaled_residual.max(scaling.apply(upper));
             scaled_rhs = scaled_rhs.max(scaling.apply(b[i].abs()));
         }
@@ -358,7 +358,7 @@ impl ResidualCheck {
         if scale > 0. {
             self.eta = self.eta.max(r.abs() / scale);
         }
-        let scaling = RowScale::new(row_divisor(max));
+        let scaling = RowScale::from_max(max);
         // An ordinary dot product may round the entire residual away. If
         // its error bound matters, repeat with compensation before deciding.
         let bound = rounded_ops as f64 * f64::EPSILON * scale;
@@ -1008,6 +1008,17 @@ enum RowScale {
 }
 
 impl RowScale {
+    fn from_max(max: f64) -> Self {
+        // The divisor of a normal row is its leading power of two.
+        // Form its reciprocal directly unless it needs division.
+        let exponent = max.to_bits() >> 52;
+        if (1..=2045).contains(&exponent) {
+            RowScale::Multiply(f64::from_bits((2046 - exponent) << 52))
+        } else {
+            RowScale::new(row_divisor(max))
+        }
+    }
+
     fn new(divisor: f64) -> Self {
         let bits = divisor.to_bits();
         let exp = bits >> 52;
@@ -1522,6 +1533,12 @@ impl SparseFactor {
         &self.slots.csr_to_csc
     }
 
+    // A reduced CSC solve can satisfy its own residual after roundoff
+    // lifts a null mode. Let the caller verify rank on the original stamp.
+    pub(crate) fn csc_rank_warning(&self) -> bool {
+        self.csc_warning == Some(true)
+    }
+
     // If |delta S| has row sums bounded by eps * D, the relative
     // perturbation is bounded by eps * ||S^-1 D||_inf. Estimate this
     // as ||D S^-T||_1, independently of the Newton right-hand side.
@@ -1570,6 +1587,16 @@ impl SparseFactor {
 
     pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
         self.stage_k == Some(k.to_bits()) && self.backend.matches_unscaled(values, iter)
+    }
+
+    pub(crate) fn update_jacobian(&mut self, k: f64, values: &[f64], iter: usize) -> Result<()> {
+        let sparse = self.stage_k == Some(k.to_bits())
+            && self
+                .backend
+                .changed_jacobian_columns(values, iter, &mut self.changed_columns);
+        self.invalidate_warnings();
+        let columns = sparse.then_some(self.changed_columns.as_slice());
+        self.backend.update(iter, columns, |s| values[s])
     }
 
     pub(crate) fn matches_chord(&self, k: f64, values: &[f64]) -> bool {

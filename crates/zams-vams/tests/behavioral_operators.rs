@@ -43,6 +43,27 @@ fn transition_folds_timing_and_defaults_fall_to_rise() {
 }
 
 #[test]
+fn transition_distinguishes_omitted_edges_from_explicit_zero() {
+    for (args, expected) in [
+        ("level", (0., 1e-12, 1e-12)),
+        ("level, td", (1e-9, 1e-12, 1e-12)),
+        ("level, td, 0", (1e-9, 0., 0.)),
+        ("level, td, rise, 0", (1e-9, 2e-9, 0.)),
+    ] {
+        let ir = compile(&format!("V(p,n) <+ transition({args});"));
+        let [AnalogElement::Transition { delay, tr, tf, .. }] = ir.elements.as_slice() else {
+            panic!("unexpected lowering: {:?}", ir.elements);
+        };
+        assert_eq!((*delay, *tr, *tf), expected, "{args}");
+        let va = ir.emit_openvaf_va();
+        assert!(
+            va.contains(&format!("V(p, n) <+ transition({args});")),
+            "{va}"
+        );
+    }
+}
+
+#[test]
 fn ddt_keeps_differential_sense_separate_from_output() {
     let ir = compile("I(p,n) <+ 3*ddt(V(sense,p));");
     let [AnalogElement::Ddt {
@@ -83,6 +104,41 @@ fn check_behavioral_current(rhs: &str) {
 fn absdelay_preserves_delay_and_optional_maxdelay() {
     check_behavioral_current("absdelay(V(sense, n), td)");
     check_behavioral_current("absdelay(V(sense, n), td, fall)");
+}
+
+#[test]
+fn absdelay_accepts_inclusive_bounds_and_a_bounded_variable_delay() {
+    check_behavioral_current("absdelay(V(sense, n), 0, 0)");
+    check_behavioral_current("absdelay(V(sense, n), rise, rise)");
+    check_behavioral_current("absdelay(V(sense, n), V(p, n), fall)");
+}
+
+#[test]
+fn absdelay_diagnostics_distinguish_the_delay_from_its_bound() {
+    for (args, token, code, reason) in [
+        (
+            "late, limit",
+            "late",
+            "VAMS-ELAB007",
+            "between zero and maxdelay",
+        ),
+        ("V(p, n)", "V", "VAMS-TYPE001", "time-independent"),
+        ("0, V(p, n)", "V", "VAMS-TYPE001", "time-independent"),
+        ("0, -limit", "-", "VAMS-TYPE001", "nonnegative"),
+    ] {
+        let src = format!(
+            "module model(inout electrical p, n);
+                parameter real limit = 1n, late = 2*limit;
+                analog I(p,n) <+ absdelay(V(p,n), {args});
+            endmodule"
+        );
+        let errors = compile_vams(&src, &Default::default()).unwrap_err();
+        let err = &errors[0];
+        assert_eq!(err.code, code, "{args}: {err}");
+        assert!(err.message.contains(reason), "{args}: {err}");
+        assert_eq!(err.span.start, src.rfind(token).unwrap(), "{args}: {err}");
+        assert_eq!(&src[err.span.start..err.span.end], token);
+    }
 }
 
 #[test]

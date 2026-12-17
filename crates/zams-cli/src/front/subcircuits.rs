@@ -380,12 +380,12 @@ impl ModelRouter {
             let name = lowercase(split(args).0);
             let local = zams_solve::escape_spice_name(&name);
             let original = format!("{prefix}.{local}");
+            if let Some(compiled) = self.compiled.get(&original) {
+                self.compiled
+                    .insert(format!("{path}.{local}"), compiled.clone());
+            }
             if let Some(card) = self.cards.get(&original) {
-                let qualified = format!("{path}.{local}");
-                if let Some(compiled) = self.compiled.get(&original) {
-                    self.compiled.insert(qualified.clone(), compiled.clone());
-                }
-                self.cards.insert(qualified, card.clone());
+                self.cards.insert(format!("{path}.{local}"), card.clone());
             }
             if let Some(cache) = &mut cache {
                 if let Some(mut inputs) = cache

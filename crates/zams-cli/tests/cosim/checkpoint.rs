@@ -9,7 +9,7 @@ fn sar() -> Bench {
     b
 }
 
-fn run(b: &Bench, name: &str, args: &[&str]) -> Output {
+pub(super) fn run(b: &Bench, name: &str, args: &[&str]) -> Output {
     let wave = format!("{name}.xwf2");
     let log = format!("{name}.events");
     let mut flags = vec!["--wave-out", &wave, "--event-log", &log];
@@ -17,7 +17,7 @@ fn run(b: &Bench, name: &str, args: &[&str]) -> Output {
     b.cosim("dut.sp", &flags)
 }
 
-fn parity(b: &Bench, name: &str, stdout: &str, expected: &str) {
+pub(super) fn parity(b: &Bench, name: &str, stdout: &str, expected: &str) {
     for key in [
         "ipc_exchanges=",
         "wasted_steps=",

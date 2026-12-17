@@ -1,4 +1,4 @@
-//! Local Schur complements of passive chains and private OSDI rows after the full Newton stamp.
+//! Local Schur complements of passive RC meshes and private OSDI rows after the full Newton stamp.
 //! A second structural pass eliminates bounded blocks of retained voltages.
 //! The topology and gather lists are shared. Only a workspace owns numerical
 //! admittances, elimination records and the reduced factorization.
@@ -114,6 +114,53 @@ impl Block {
     }
 }
 
+// Grow a connected interior while bounding the number of retained
+// neighbors. At each step prefer the smallest resulting frontier, breaking
+// ties by global row. Freeze the entire frontier before choosing another
+// seed so no edge can join interiors owned by different blocks.
+fn grow_block(
+    neighbors: &[Vec<usize>],
+    eligible: &mut [bool],
+    seed: usize,
+    limit: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    debug_assert!(neighbors[seed].len() <= limit);
+    let mut group = vec![seed];
+    eligible[seed] = false;
+    let mut front = neighbors[seed].clone();
+    while group.len() < MAX_INTERIOR {
+        let next = front
+            .iter()
+            .copied()
+            .filter(|&j| eligible[j])
+            .map(|j| {
+                let mut size = front.len() - 1;
+                for i in &neighbors[j] {
+                    if !front.contains(i) && !group.contains(i) {
+                        size += 1;
+                    }
+                }
+                (size, j)
+            })
+            .min();
+        let Some((_, j)) = next.filter(|&(size, _)| size <= limit) else {
+            break;
+        };
+        eligible[j] = false;
+        group.push(j);
+        front.retain(|&i| i != j);
+        for &i in &neighbors[j] {
+            if !group.contains(&i) && !front.contains(&i) {
+                front.push(i);
+            }
+        }
+    }
+    for &i in &front {
+        eligible[i] = false;
+    }
+    (group, front)
+}
+
 // Each output has a unique writer and reads its terms in block order.
 #[derive(Debug, Default)]
 struct Gather {
@@ -211,13 +258,11 @@ impl Plan {
             }
         }
         let mut neighbors = vec![Vec::new(); n];
-        let mut resistive = vec![false; n];
         let mut grounded = vec![false; n];
-        let mut connect = |p: Node, q: Node, resistor: bool| {
+        let mut connect = |p: Node, q: Node| {
             if p != q {
                 for (i, j) in [(p, q), (q, p)] {
                     if i != GROUND {
-                        resistive[i.0] |= resistor;
                         if j == GROUND {
                             grounded[i.0] = true;
                         } else {
@@ -228,14 +273,14 @@ impl Plan {
             }
         };
         for &(p, q, c, d, g) in &core.linear_branches {
-            if p == c && q == d && g > 0. {
-                connect(p, q, true);
+            if p == c && q == d && g.is_finite() && g > 0. {
+                connect(p, q);
             } else {
                 [p, q, c, d].into_iter().for_each(&mut exclude);
             }
         }
         for &(p, q, _) in &core.capacitors {
-            connect(p, q, false);
+            connect(p, q);
         }
         let (pattern, _) = full.slots();
         for (i, adj) in neighbors.iter_mut().enumerate() {
@@ -243,19 +288,40 @@ impl Plan {
             adj.dedup();
             let col = &pattern.row_idx[pattern.col_ptr[i]..pattern.col_ptr[i + 1]];
             let expected = |j: usize| i == j || adj.contains(&j);
-            candidate[i] &= (resistive[i] || grounded[i])
-                && adj.len() <= 2
+            // A row can touch all other interiors plus the boundary.
+            candidate[i] &= (grounded[i] || !adj.is_empty())
+                && adj.len() < MAX_INTERIOR + MAX_BOUNDARY
                 && a.row(i).len() == adj.len() + 1
                 && a.row(i).iter().all(|&(j, _)| expected(j))
                 && col.len() == adj.len() + 1
                 && col.iter().copied().all(expected);
         }
 
-        // Walk in smallest-row order. The undirected graph joins any two
-        // adjacent candidates, so a boundary can never be another interior.
-        let mut seen = vec![false; n];
-        let mut owner = vec![None; n];
         let mut blocks = Vec::new();
+        let mut enroll = |mut interior: Vec<usize>, mut boundary: Vec<usize>| {
+            // A grounded island needs only local elimination and expansion.
+            if (boundary.is_empty() && !interior.iter().any(|&j| grounded[j]))
+                || boundary
+                    .iter()
+                    .any(|&j| a.row(j).binary_search_by_key(&j, |x| x.0).is_err())
+            {
+                return;
+            }
+            interior.sort_unstable();
+            boundary.sort_unstable();
+            blocks.push(Block {
+                kind: Kind::Mesh,
+                interior,
+                boundary,
+                branches: vec![],
+                order: vec![],
+                entries: vec![],
+            });
+        };
+
+        // Keep small connected components intact, including junctions and
+        // cycles. Leave only oversized components eligible for subdivision.
+        let mut seen = vec![false; n];
         for i in 0..n {
             if !candidate[i] || seen[i] {
                 continue;
@@ -267,7 +333,12 @@ impl Plan {
             while cursor < interior.len() {
                 for &j in &neighbors[interior[cursor]] {
                     if !candidate[j] {
-                        boundary.push(j);
+                        if interior.len() <= MAX_INTERIOR
+                            && boundary.len() <= MAX_BOUNDARY
+                            && !boundary.contains(&j)
+                        {
+                            boundary.push(j);
+                        }
                     } else if !seen[j] {
                         seen[j] = true;
                         interior.push(j);
@@ -275,30 +346,31 @@ impl Plan {
                 }
                 cursor += 1;
             }
-            boundary.sort_unstable();
-            boundary.dedup();
-            if interior.len() > MAX_INTERIOR
-                // A grounded island needs only local elimination and expansion.
-                || (boundary.is_empty() && !interior.iter().any(|&j| grounded[j]))
-                || boundary.len() > MAX_BOUNDARY
-                || boundary
-                    .iter()
-                    .any(|&j| a.row(j).binary_search_by_key(&j, |x| x.0).is_err())
-            {
-                continue;
+            if interior.len() <= MAX_INTERIOR && boundary.len() <= MAX_BOUNDARY {
+                for &j in &interior {
+                    candidate[j] = false;
+                }
+                enroll(interior, boundary);
             }
-            interior.sort_unstable();
-            for &j in &interior {
-                owner[j] = Some(blocks.len());
+        }
+
+        // Peel pendant chains without filling across their attachment.
+        // For the remaining mesh prefer low-degree seeds and bound the
+        // dense boundary clique that each local Schur update introduces.
+        for degree in 1..=MAX_BOUNDARY {
+            for seed in 0..n {
+                if candidate[seed] && neighbors[seed].len() == degree {
+                    let limit = if degree == 1 { 1 } else { MAX_BOUNDARY };
+                    let (interior, boundary) = grow_block(&neighbors, &mut candidate, seed, limit);
+                    enroll(interior, boundary);
+                }
             }
-            blocks.push(Block {
-                kind: Kind::Mesh,
-                interior,
-                boundary,
-                branches: vec![],
-                order: vec![],
-                entries: vec![],
-            });
+        }
+        let mut owner = vec![None; n];
+        for (id, block) in blocks.iter().enumerate() {
+            for &j in &block.interior {
+                owner[j] = Some(id);
+            }
         }
 
         // Only incidences of eliminated nodes contribute. Boundary-only
@@ -326,8 +398,9 @@ impl Plan {
         }
         if circuit.tral.is_none() && !core.layouts.is_empty() {
             Self::device_blocks(circuit, a, full, &mut blocks);
-            blocks.sort_unstable_by_key(|b| b.interior[0]);
         }
+        // Gather in global row order regardless of seed degree or block kind.
+        blocks.sort_unstable_by_key(|b| b.interior[0]);
         blocks
     }
 
@@ -1330,7 +1403,14 @@ impl State {
                             .insert(ReducedLu::new(first.matrix, &self.plan.symbolic, workers)?)
                     }
                 };
-                lu.solve(first, &mut self.solution, &mut trial)?
+                let metrics = lu.solve(first, &mut self.solution, &mut trial)?;
+                // Local pivots can all be positive even when a floating
+                // mesh has no resolved reference across its separators.
+                if !metrics.reused_factor && lu.numeric().csc_rank_warning() {
+                    self.rank_warning = true;
+                    return Err(error("unresolved passive Schur rank"));
+                }
+                metrics
             }
         };
         let start = Instant::now();
@@ -1719,6 +1799,66 @@ pub(super) mod tests {
             assert_eq!(x[0].to_bits(), expected.to_bits());
             assert_eq!(out.u[MAX_BOUNDARY + 1], k * (k / (1. + k)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_schur_chord_disconnects_and_reconnects_the_tail_block() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let hub = b.node("hub");
+        b.resistor(hub, GROUND, 2.);
+        // A separate nonlinear row keeps this on the Newton path and
+        // prevents dispatch to the specialized star solver.
+        let d = b.node("d");
+        b.diode(d, GROUND, 1e-14, 0.026);
+        b.resistor(d, GROUND, 1.);
+        let count = 20 * BLOCKS_PER_CHUNK + 1;
+        let spokes: Vec<_> = (0..count).map(|_| b.private_node()).collect();
+        for &node in &spokes {
+            b.resistor(node, GROUND, 1.);
+            b.capacitor(node, hub, 1.);
+        }
+        let tail = spokes.last().unwrap().0;
+        let drive = (count + 1) as f64;
+        let circuit = b.build()?;
+        let run = |workers| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.condense = true;
+            c.set_osdi_workers(workers);
+            let mut trace = Vec::new();
+            for k in [1., 0., 1.] {
+                c.stage(1., &c.initial(), k, &[], &Backend::Sparse)?;
+                let mut w = c.workspace.lock().unwrap();
+                assert_eq!(w.timing.condensed_rows, count);
+                assert_eq!(w.timing.condense_fallbacks, 0);
+                assert!(w.condense_active());
+                let calls = w.lu_calls;
+                w.direct_csc = true;
+                w.rhs.fill(-0.);
+                w.rhs[tail] = drive;
+                let mut y = Vec::new();
+                w.direct_solve(k, &mut y, RankPolicy::Strict).unwrap()?;
+                assert_eq!(w.lu_calls, calls);
+                // With open capacitors the tail cannot contribute even +0
+                // to the hub. At k=1 each spoke contributes 1/2 S and
+                // the tail transfers half its RHS, giving exactly 1 V.
+                let mut expected = vec![-0.; w.rhs.len()];
+                expected[tail] = drive;
+                if k == 1. {
+                    expected.fill(0.5);
+                    expected[d.0] = -0.;
+                    expected[hub.0] = 1.;
+                    expected[tail] = (drive + 1.) / 2.;
+                }
+                assert_eq!(y.len(), expected.len());
+                for (row, (&value, target)) in y.iter().zip(expected).enumerate() {
+                    assert_eq!(value.to_bits(), target.to_bits(), "k={k}, row {row}");
+                }
+                trace.extend(bits(&y));
+            }
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 
@@ -3209,6 +3349,154 @@ pub(super) mod tests {
         rhs[0] = 1.;
         out.move_rhs(&block, &rhs);
         assert_eq!(out.r[1].to_bits(), (-0f64).to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn rc_wheel_schur_matches_exact_modes_and_open_spokes_fail() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let ports = [(); 4].map(|_| b.private_node());
+        let rim = [(); 4].map(|_| b.private_node());
+        let hub = b.private_node();
+        b.diode(ports[0], GROUND, 1e-14, 0.026);
+        for i in 0..4 {
+            b.current(GROUND, ports[i], Source::Dc(0.));
+            b.resistor(ports[i], rim[i], 1.);
+            b.resistor(rim[i], GROUND, 1.);
+            b.resistor(rim[i], rim[(i + 1) % 4], 1.);
+            b.capacitor(rim[i], hub, 1.);
+        }
+        let c = b.build()?;
+        let w = c.workspace.lock().unwrap();
+        let a = &w.matrix;
+        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        let plan = Plan::build(&c, a, 1).unwrap();
+        assert_eq!(plan.kept, ports.map(|p| p.0));
+        assert_eq!(plan.blocks.len(), 1);
+        let block = &plan.blocks[0];
+        assert_eq!(block.interior.len(), 5);
+        assert!(block.interior.contains(&hub.0));
+        assert_eq!(block.boundary, plan.kept);
+
+        // Eliminating the capacitive hub leaves the rim's constant mode
+        // unchanged. The two dipoles and the alternating mode gain k.
+        // Each port has unit coupling, so the Schur update is the inverse
+        // of this circulant rim matrix.
+        let mut out = Output::new();
+        for k in [1., 2., 1.] {
+            out.eliminate(block, k)?;
+            let dipole = 1. / (4. + k);
+            let alternating = 1. / (6. + k);
+            for i in 0..ports.len() {
+                for j in 0..ports.len() {
+                    let expected = match i.abs_diff(j) {
+                        0 => 0.5 + 2. * dipole + alternating,
+                        2 => 0.5 - 2. * dipole + alternating,
+                        _ => 0.5 - alternating,
+                    } / 4.;
+                    let value = out.u[i * MAX_BOUNDARY + j];
+                    assert!((value - expected).abs() < 4. * f64::EPSILON);
+                    assert_eq!(value.to_bits(), out.u[j * MAX_BOUNDARY + i].to_bits());
+                }
+            }
+        }
+        assert!(out.eliminate(block, 0.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_rc_grid_restamps_and_chords_are_zero_ulp() -> Result<()> {
+        // No pendant chains. Every interior grid junction has degree four
+        // and the whole grid is a single connected passive component.
+        const COLS: usize = 49;
+        let mut b = CircuitBuilder::new();
+        let grid: Vec<_> = (0..48 * COLS).map(|_| b.private_node()).collect();
+        for (i, &v) in grid.iter().enumerate() {
+            b.capacitor(v, GROUND, 1.);
+            if i % COLS != 0 {
+                b.resistor(v, grid[i - 1], 1.);
+            }
+            if i >= COLS {
+                b.resistor(v, grid[i - COLS], 2.);
+                b.capacitor(v, grid[i - COLS], 0.25);
+            }
+        }
+        let d = b.private_node();
+        b.diode(d, GROUND, 1e-14, 0.026);
+        b.resistor(d, GROUND, 1.);
+        let c = b.build()?;
+        let mut history = c.initial();
+        for (i, &node) in grid.iter().enumerate() {
+            history[node.0] = 1. + (i % 17) as f64 / 16.;
+        }
+        let run = |condense, workers| -> Result<_> {
+            let mut c = c.worker_clone()?;
+            c.condense = condense;
+            c.set_osdi_workers(workers);
+            let mut trace = Vec::new();
+            let mut chords = Vec::new();
+            for k in [1., 2., 1.] {
+                let (x, _) = c.stage(1., &c.initial(), k, &history, &Backend::Sparse)?;
+                let mut w = c.workspace.lock().unwrap();
+                if !condense {
+                    assert!(w.condense.is_none());
+                    assert_eq!(w.timing.condensed_rows, 0);
+                } else {
+                    let plan = &w.condense.as_ref().unwrap().plan;
+                    assert!(plan.blocks.len().div_ceil(BLOCKS_PER_CHUNK) >= PAR_MIN_BLOCK_CHUNKS);
+                    assert!(plan.blocks.iter().any(|b| b.boundary.len() > 2));
+                    assert!(plan.blocks.iter().all(|b| {
+                        b.interior.len() <= MAX_INTERIOR
+                            && b.boundary.len() <= MAX_BOUNDARY
+                            && b.boundary
+                                .iter()
+                                .all(|i| plan.kept.binary_search(i).is_ok())
+                    }));
+                    assert!(w.timing.condensed_rows > grid.len() / 2);
+                    assert!(w.direct_factor_current(k));
+                    assert!(!w.direct_factor_current(k.next_up()));
+                    let calls = w.lu_calls;
+                    w.direct_csc = true;
+                    w.rhs.fill(-0.);
+                    let mut y = Vec::new();
+                    w.direct_solve(k, &mut y, RankPolicy::Strict).unwrap()?;
+                    assert_eq!(bits(&y), bits(&w.rhs));
+                    w.rhs.copy_from_slice(&history);
+                    w.direct_solve(k, &mut y, RankPolicy::Strict).unwrap()?;
+                    // Newton may have added a residual correction to x.
+                    // Compare each path bitwise across worker counts below.
+                    for (&v, &target) in y.iter().zip(&x) {
+                        assert!((v - target).abs() < 1e-12);
+                    }
+                    chords.extend(bits(&y));
+                    assert_eq!(w.lu_calls, calls);
+                    assert_eq!(w.timing.condense_fallbacks, 0);
+                }
+                trace.extend(x);
+            }
+            if condense {
+                // Opening all shunts leaves an unreferenced grid. A zero
+                // RHS must not conceal its singular common mode.
+                let err = c
+                    .stage(1., &c.initial(), 0., &[], &Backend::Sparse)
+                    .unwrap_err();
+                assert!(err.to_string().contains("singular"), "{err}");
+                let mut w = c.workspace.lock().unwrap();
+                assert!(!w.direct_factor_current(1.));
+                assert!(!w.direct_factor_current(0.));
+            }
+            Ok((trace, chords))
+        };
+        let (reference, _) = run(false, 1)?;
+        assert!(c.core.condense_plan.get().is_none());
+        let (serial, chords) = run(true, 1)?;
+        for (&v, &target) in serial.iter().zip(&reference) {
+            assert!((v - target).abs() < 1e-12, "{v} vs {target}");
+        }
+        let (parallel, parallel_chords) = run(true, 20)?;
+        assert_eq!(bits(&serial), bits(&parallel));
+        assert_eq!(chords, parallel_chords);
+        assert_eq!(bits(&reference), bits(&run(false, 20)?.0));
         Ok(())
     }
 

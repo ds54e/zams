@@ -1049,10 +1049,17 @@ impl Circuit {
         self.sens_output(output)
     }
 
-    pub(super) fn sens_output(&self, (p, n): Pair) -> Result<Vec<f64>> {
+    // A full table must not silently omit unsupported device parameters.
+    // Mismatch validates its explicit axes separately and still uses every
+    // fixed device's Jacobian and bias dependence.
+    pub(super) fn check_full_sensitivity(&self) -> Result<()> {
         for device in &self.core.devices {
             device.0.check_sensitivity()?;
         }
+        Ok(())
+    }
+
+    pub(super) fn sens_output(&self, (p, n): Pair) -> Result<Vec<f64>> {
         let mut h = vec![0.; self.core.init.len()];
         for (row, sign) in [(p, 1.), (n, -1.)] {
             if row != GROUND {
@@ -1119,6 +1126,7 @@ impl Circuit {
     /// Returns an error for a numerically rank-deficient DC Jacobian or
     /// an unrepresentable derivative, even at a zero-output bias.
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
+        self.check_full_sensitivity()?;
         self.with_sweep_state(|c| {
             let (x, h) = c.dc_adjoint(output, backend)?;
             let parts = c.sens_partials(&x, false)?;
@@ -1148,6 +1156,7 @@ impl Circuit {
         output: Pair,
         backend: &Backend,
     ) -> Result<SensitivityTable> {
+        self.check_full_sensitivity()?;
         self.ac_sensitivity_with(frequencies, output, backend, |c, bias| {
             c.sens_partials(bias, true)
         })
@@ -1571,6 +1580,94 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
+
+    #[test]
+    fn fixed_bjt_load_mismatch_matches_rebuilt_stage_at_one_and_twenty_workers() -> Result<()> {
+        let stage = |rc: f64| {
+            parse_netlist(&format!(
+                "Vcc vcc 0 5
+Vb base 0 SIN(0.8 0.05 1e6) AC 1
+Rb base b 2k
+Rc vcc out {rc}
+Re e 0 200
+Cload out 0 10p
+Vprobe out out_p 0
+Q1 out_p b e 0 npn_mod
+.model npn_mod NPN(IS=1e-16 BF=100 VAF=50 CJE=0.5p CJC=0.2p TF=50p)"
+            ))
+        };
+        let backend = &Backend::Sparse;
+        let grid = [1e5, 1e6];
+        let c = stage(2000.)?;
+        let out = c.node("out").unwrap();
+        let output = (out, GROUND);
+        let samples = |rc| -> Result<_> {
+            let mut side = stage(rc)?;
+            let dc = side.operating_point(None, None, backend)?[out.0];
+            let ac = side.ac_sweep(
+                &crate::AcSweep {
+                    scale: crate::AcScale::Lin,
+                    points: 2,
+                    start: grid[0],
+                    stop: grid[1],
+                },
+                backend,
+            )?;
+            let stb = side.stb_sweep(&grid, "vprobe", backend)?;
+            let hb = side.harmonic_balance(1e6, 7)?;
+            Ok([
+                Z::new(dc, 0.),
+                ac[0].x[out.0],
+                ac[1].x[out.0],
+                stb[0].return_ratio,
+                stb[1].return_ratio,
+                hb.harmonics[0][out.0],
+                hb.harmonics[1][out.0],
+            ])
+        };
+        let lo = samples(1999.9)?;
+        let hi = samples(2000.1)?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let draws = [[(0, 100.)]];
+            let dc = c.dc_mismatch_projected(
+                output,
+                &[DcMismatchParameter::Primitive("rc".into())],
+                &draws,
+                None,
+                backend,
+            )?;
+            assert!(dc.factors[0].sensitivity < 0.);
+            assert_eq!(dc.variance, dc.factors[0].sensitivity.powi(2));
+            let axes = [AcMismatchParameter::Primitive("rc".into())];
+            let ac = c.ac_mismatch(&grid, output, &axes, &draws, None, backend)?;
+            let stb = c.stb_mismatch(&grid, "vprobe", &axes, &draws, None, backend)?;
+            let orbit = c.harmonic_balance(1e6, 7)?;
+            let hb = c.hb_mismatch(&orbit, &[0, 1], output, &axes, &draws, None)?;
+            let mut bits = vec![dc.variance.to_bits()];
+            let changes = std::iter::once(Z::new(dc.factors[0].sensitivity, 0.))
+                .chain(ac.points.iter().map(|p| p.sensitivities[0]))
+                .chain(stb.points.iter().map(|p| p.sensitivities[0]))
+                .chain(hb.points.iter().map(|p| p.sensitivities[0]));
+            for (i, change) in changes.enumerate() {
+                let expected = (hi[i] - lo[i]) * (100. / 0.2);
+                assert!(
+                    (change - expected).abs() < 1e-5 * expected.abs() + 1e-9,
+                    "sample {i}: {change:?} vs {expected:?}"
+                );
+                bits.extend([change.re.to_bits(), change.im.to_bits()]);
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        let unsupported = [AcMismatchParameter::Primitive("q1.bf".into())];
+        assert!(c
+            .ac_mismatch(&grid, output, &unsupported, &[[(0, 1.)]], None, backend)
+            .unwrap_err()
+            .to_string()
+            .contains("q1.bf"));
+        Ok(())
+    }
 
     #[test]
     fn parameter_samples_use_representable_spans() -> Result<()> {

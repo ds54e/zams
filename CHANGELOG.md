@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0] - 2026-12-18
+
+### Added
+- **SPICE-Top Mixed-Signal Co-Simulation**: Added full per-instance view-swapping (`spice`/`osdi`/`svrnm`/`rtl`, explicit `fallback=spice`) on unmodified SPICE/Spectre top netlists, automatic connect-module insertion (`L2E`/`E2L`/split-`Bidir`/`E2R`/`R2E`/`EE2E`), scoped IE cards (`amsd` / IEEE `config` / native JSON) with `vsup=auto`, per-bit multi-island rail resolution, and pre-simulation `--ie-report` (`table` / `json`), automatic `real`/`realtime` port wrapping, nested `-f` filelists, and a peer-agnostic Unix-socket lockstep protocol (`ZAMS_COSIM_VPI_V1` / `ZAMS_COSIM_RENEW_V1`) with `PeerStartError` startup classification and a non-extending 5 s frame deadline.
+- **Real Open-PDK 3-Config Co-Simulation Verification**: Verified immutable-top `all-SPICE`, `SPICE+RTL`, and single-subblock `SVRNM` co-simulation with `{1, 20}`-thread `0 ULP` determinism and bidirectional `Icarus ↔ Xezim` `--save-at`/`--restore` replay across two unmodified open-PDK hierarchical schematics (SkyWater SKY130 11-bit SAR ADC on `bsim4_ecl.osdi`, IHP SG13G2 SSTL-2 DQ pad on `psp103.osdi`) and two transistor-level SG13G2 `psp103.osdi` test circuits (Dual-LDO and Charge-Pump PLL).
+- **SKY130 `bsim4_ecl` Disk Checkpoints (`--save-at` / `--restore`)**: Enabled bit-exact (`0 ULP`) disk checkpoint capture and restart (including mid-quiet-interval TRAL checkpoints) for stateless-instance OSDI models with replayable limiter states (`OSDILIM1`), while keeping truly stateful OSDI models fail-closed.
+- **Zero-TOCTOU Sealed `memfd` OSDI Loading & Ownership Guards**: Hardened Linux `.osdi` verification with `F_SEAL_WRITE|GROW|SHRINK|SEAL`-sealed `memfd` loading (with `MFD_EXEC` + `EINVAL` fallback), Windows write-deny loading, and same-image ownership verification (`dladdr` on standard-ABI Unix / `GetModuleHandleExW` on Windows) for optional `ZAMS_OSDI_*` symbols.
+- **Hermetic 3-Leg Public Windows CI**: Split Public CI `test-windows` into three cache-free parallel legs (`cli`, `remaining-workspace`, `static-release-smoke` running ThinLTO `+crt-static` and PowerShell `ZipFile::ExtractToFile` archive verification) with `CARGO_INCREMENTAL=0`.
+
+### Performance
+- **Bit-Exact (`0 ULP`) Open-PDK Startup & VACASK Speedup**: Re-sealed `docs/status.{md,json,sha256}` and `docs/timings.json` on `v0.6.0`, improving single-thread wins against `VACASK 0.3.4` from **`13/41` (`v0.5.2`) to `37/41` (`0.97×–3.15×`, `41/41` parity, `0` skips; SG13G2 `20/20` sweep)** and `ngspice-47` KLU speedups to `1.39×–28.20×` (`40/40`, peak error `0.0181 mV`, `60/60` `0 ULP` `{1, 20}`-thread parity) via schema-versioned (`zams-spice-cards-v9`) `.lib` PSP/SKY130 disk caching, `$ZAMS_CACHE_DIR/qual` qualification cache fallback, single-pass SHA-256 verification (retaining lazy `v0.5.2` FNV-1a64 checkpoint compatibility), shared read-only `BSIM4model` in `bsim4_ecl_osdi.c`, and `HelixLu`/Jacobian/`DcScratch` bit-exact reuse. In a separate unsealed quiet-host check (`20` threads, `--tral off`), `b01_sar` preserved `0 ULP` byte-identical output (`fa878cc0…`) against `v0.5.2` (`613.21 s` vs `622.26 s`).
+
+### Fixed
+- **Front-End, Solver & Analysis Regressions**: Fixed subcircuit parenthesized port tokens (`#493`), deferred mixed-language `.if` inactive `.include` handling and local Spectre `subckt` declarations, DSPF sensitivity branch labeling, comments, escaped dots, and ground self-shorts (`#487`), diode sidewall series-resistance (`RS`/`RSW`) `zams ledger` internal-row mapping (`#547`), 1D/2D `zams dcmatch` switch hysteresis continuation (`#542`), `tranmatch` startup adjoint sensitivity across inductive jumps and DC-offset ramps (`#543`), `acmatch --cmrr` paired LAPLACE rejection floors (`#540`), unchanged-BJT `*match` eligibility (`#538`), autonomous HB `m=` current-source sensitivity scaling (`#546`), `.meas DERIV AT` 1-ULP corner snapping (`#395`), and `zams fft` grid sizing and harmonic-folding fallback (`#442`, `#443`).
+
 ## [0.5.2] - 2026-12-17
 
 ### Added

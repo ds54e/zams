@@ -179,7 +179,7 @@ fn scratch_bench(root: &Path, tag: &str) -> std::io::Result<Bench> {
 }
 
 #[test]
-fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
+fn bsim4_ecl_forward_reverse_ngspice47_1t_20t_zero_ulp(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let Some(lib) = library() else {
         return Ok(());
@@ -188,7 +188,6 @@ fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
     let bench = scratch_bench(&root, "ecl-noise")?;
     bench.verify(PAIR, ["ma", "mb"], &lib, 0.005)?;
 
-    sky130_regenerative_dc_vs_ngspice47(&bench, &lib)?;
     let reverse = PAIR
         .replace("ECL pair", "Reverse ECL pair")
         .replace(
@@ -199,6 +198,60 @@ fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
         .replace("right ref tail", "tail ref right")
         .replace("w=2u", "nf=2 w=4u");
     bench.verify(&reverse, ["ma", "mb"], &lib, 0.005)?;
+    Ok(())
+}
+
+const SKY_LOD: &str = "pdk_models/sky130-models/models/parameters/lod.spice";
+
+fn sky130_available() -> std::io::Result<bool> {
+    // All SKY130 decks include this file. Let malformed cards and I/O errors fail.
+    let lod = osdi_dir::osdi_dir().join(SKY_LOD);
+    if lod.try_exists()? {
+        return Ok(true);
+    }
+    assert!(
+        !tier2::required(),
+        "ZAMS_REQUIRE_PDK_BUNDLES=1 missing bundle input {}",
+        lod.display()
+    );
+    eprintln!("SKY130 skipped, missing {}", lod.display());
+    Ok(false)
+}
+
+fn sky130_bench(tag: &str) -> std::io::Result<Option<(Bench, PathBuf)>> {
+    if !sky130_available()? {
+        return Ok(None);
+    }
+    let lib = library().expect("SKY130 requires the Berkeley BSIM4 bundle");
+    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, tag)?;
+    Ok(Some((bench, lib)))
+}
+
+#[test]
+fn missing_sky130_cards_skip_only_when_optional() {
+    let test = "noise::bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp";
+    let empty = native::build_dir();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .env_remove("ZAMS_REQUIRE_PDK_BUNDLES")
+        .env("ZAMS_OSDI_DIR", &empty)
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SKY130 skipped"),
+        "{out:?}"
+    );
+    tier2::assert_rejected(test, &empty, "missing bundle input");
+    fs::remove_dir(empty).unwrap();
+}
+
+#[test]
+fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some((bench, lib)) = sky130_bench("sky130-ecl")? else {
+        return Ok(());
+    };
+    sky130_regenerative_dc_vs_ngspice47(&bench, &lib)?;
     for (cell, rail, input, bias, current) in [
         ("nfet_01v8", 1.8, 1.02, 1., 100),
         ("pfet_01v8", -1.8, -1.12, -1.1, -60),
@@ -209,7 +262,7 @@ fn bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp(
             let body = format!(
                 "SKY130 {cell} {corner} ECL
 .options temp=27 tnom=27 reltol=1e-8
-.include pdk_models/sky130-models/models/parameters/lod.spice
+.include {SKY_LOD}
 .include {base}__mismatch.corner.spice
 .include {base}__{corner}.corner.spice
 Vdd dd 0 {rail}
@@ -336,12 +389,12 @@ fn qualify_berkeley() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "local/bin/ngspice",
             "osdi.h",
             "tarballs/ngspice-47.tar.gz",
-            "pdk_models/sky130-models/models/parameters/lod.spice",
+            SKY_LOD,
         ],
     );
-    let root = osdi_dir::osdi_dir().canonicalize()?;
-    let bench = scratch_bench(&root, "berkeley")?;
-    let lib = library().expect("requires third_party/osdi");
+    let Some((bench, lib)) = sky130_bench("berkeley")? else {
+        return Ok(());
+    };
     terminals(lib.clone())?;
     let modern = PAIR
         .replace("version=4.5", "version=4.83")
@@ -360,7 +413,7 @@ fn sky(cell: &str, corner: &str) -> String {
     let base = format!("{SKY}/cells/{cell}/sky130_fd_pr__{cell}");
     format!(
         "SKY130 {cell} {corner}
-.include {SKY}/models/parameters/lod.spice
+.include {SKY_LOD}
 .include {base}__mismatch.corner.spice
 .include {base}__{corner}.corner.spice"
     )
@@ -676,8 +729,9 @@ fn coherent_berkeley(bench: &Bench, lib: &Path, lna: &str) -> Result<f64> {
 #[test]
 fn sky130_source_follower_avoids_stalled_dc_corrections(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let Some(lib) = library() else { return Ok(()) };
-    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "follower")?;
+    let Some((bench, lib)) = sky130_bench("follower")? else {
+        return Ok(());
+    };
     let body = format!(
         "{}
 .options temp=27 tnom=27 reltol=1e-6 abstol=1e-14 vntol=1e-9
@@ -724,8 +778,9 @@ Vin in 0 0",
 #[test]
 fn sky130_cascode_mirror_cold_sweep_matches_ngspice(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let Some(lib) = library() else { return Ok(()) };
-    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "cascode")?;
+    let Some((bench, lib)) = sky130_bench("cascode")? else {
+        return Ok(());
+    };
     // Both stacks start in weak inversion. Checking only the output rail
     // would miss a wrong operating point on either high-impedance node.
     let n = "sky130_fd_pr__nfet_01v8 l=0.15u w=1u as=0.3p ad=0.3p ps=2.6u pd=2.6u";
@@ -885,8 +940,9 @@ R10 dd d10 400"
 #[test]
 fn sky130_pfet_small_newton_reuses_lu_and_wakes_limiters(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let Some(lib) = library() else { return Ok(()) };
-    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, "pfet-tran")?;
+    let Some((bench, lib)) = sky130_bench("pfet-tran")? else {
+        return Ok(());
+    };
     for corner in ["tt", "ss", "ff"] {
         check_pfet(&bench, &lib, corner)?;
     }
@@ -998,6 +1054,7 @@ C{i} out{i} 0 20f",
 #[test]
 fn open_pdk_tran_matches_ngspice_and_thread_bits(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let have_sky130 = sky130_available()?;
     let Some(bsim) = library() else { return Ok(()) };
     let root = osdi_dir::osdi_dir().canonicalize()?;
     let bench = scratch_bench(&root, "pdk-tran")?;
@@ -1028,6 +1085,9 @@ fn open_pdk_tran_matches_ngspice_and_thread_bits(
             "pre_osdi ./psp103.osdi\n",
         ),
     ] {
+        if prefix == "X" && !have_sky130 {
+            continue;
+        }
         let inverter = |out| {
             format!(
                 "Vin in 0 PWL(0 0 100p 0 250p {rail} 500p {rail} 650p 0)

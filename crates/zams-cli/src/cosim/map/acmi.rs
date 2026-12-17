@@ -42,6 +42,9 @@ impl Cards<'_> {
         if let Some(owner) = island {
             return Ok(Some(owner));
         }
+        if self.decks.len() == 1 {
+            return Ok(self.decks.keys().next().map(String::as_str));
+        }
         if !self.decks.is_empty() && self.decks.values().all(|deck| deck.has_node.is_some()) {
             let names: Vec<&str> = self.decks.keys().map(String::as_str).collect();
             let (index, _) =
@@ -60,6 +63,8 @@ impl Cards<'_> {
             Ok(qualified)
         } else if self.decks.contains_key("") {
             Ok(Some(""))
+        } else if self.decks.is_empty() && islands.len() == 1 {
+            Ok(islands.keys().next().map(String::as_str))
         } else {
             Ok(None)
         }
@@ -110,11 +115,33 @@ impl Cards<'_> {
     ) -> Result<(Electrical, Vec<String>)> {
         let (mut e, owners) = self.resolve(&port.binding, &port.name, &port.nodes, islands)?;
         if e.supply == Some(Supply::Auto) && e.mapped != [true; 2] && !self.domains.is_empty() {
-            let pair = self.auto_domain(port, &e, islands)?;
-            for (i, rail) in pair.iter().enumerate() {
-                if !e.mapped[i] {
-                    e.rails[i].clone_from(rail);
+            // Select once per owning deck. Preserve the LSB-first pin order
+            // even if a bus visits a deck more than once.
+            let mut by_owner = BTreeMap::new();
+            let mut bits = Vec::new();
+            for (bit, node) in port.nodes.iter().enumerate() {
+                let owner = match owners.get(bit) {
+                    Some(name) => Some(name.as_str()),
+                    None => self.owner_of(port.island(), node, islands)?,
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) = by_owner.entry(owner) {
+                    let pair = self.auto_domain(port, &e, owner, islands)?;
+                    entry.insert(std::array::from_fn(|i| {
+                        if e.mapped[i] {
+                            e.rails[i].clone()
+                        } else {
+                            pair[i].clone()
+                        }
+                    }));
                 }
+                bits.push(owner);
+            }
+            e.rails.clone_from(&by_owner[&bits[0]]);
+            if by_owner.len() > 1 {
+                e.bit_rails = bits
+                    .into_iter()
+                    .map(|owner| by_owner[&owner].clone())
+                    .collect();
             }
         }
         Ok((e, owners))
@@ -124,100 +151,88 @@ impl Cards<'_> {
         &self,
         port: &Port,
         e: &Electrical,
+        island: Option<&str>,
         islands: &BTreeMap<String, String>,
     ) -> Result<&[String; 2]> {
-        // Preserve single-domain maps, including a partial rail override.
-        if self.domains.len() == 1 {
-            return Ok(self.domains.first_key_value().unwrap().1);
-        }
-        let scope = port.binding.instance.as_deref().unwrap_or(self.scope);
-        // Prefer full paths, then short names, nearest first in each group.
-        // Walk whole components only, so top.io never matches top.io2.
-        let parents = std::iter::successors(Some(scope), |s| s.rsplit_once('.').map(|(p, _)| p));
-        if let Some(pair) = parents
-            .chain(scope.rsplit('.'))
-            .find_map(|key| self.domains.get(key))
-        {
-            return Ok(pair);
-        }
-
-        // A vector has one electrical model. Only use a node owner as its
-        // island when every bit resolves to the same deck (including "").
-        let node_owner =
-            |node: &str| -> Result<Option<&str>> { self.owner_of(port.island(), node, islands) };
-        let island = if let Some(owner) = port.island() {
-            Some(owner)
-        } else if let Some(first) = port.nodes.first() {
-            if let Some(owner) = node_owner(first)? {
-                let mut same = true;
-                for node in &port.nodes[1..] {
-                    if node_owner(node)? != Some(owner) {
-                        same = false;
-                        break;
-                    }
+        let scope = port.instance().unwrap_or(self.scope);
+        // Use the pin's local namespace for *both* declared and mapped rails.
+        // A dotted rail may be a real hierarchical node, even if its first
+        // component is also the name of another island.
+        let names: Vec<_> = self.decks.keys().map(String::as_str).collect();
+        let context = names.iter().position(|&name| Some(name) == island);
+        let probed = context.is_some() && self.decks.values().all(|d| d.has_node.is_some());
+        let identity = |rail: &str| -> Result<Option<(String, String)>> {
+            let (owner, local) = if probed {
+                let probe =
+                    |i: usize, local: &str| self.decks[names[i]].has_node.as_ref().unwrap()(local);
+                let (i, local) =
+                    crate::cosim::islands::address(names.iter().copied(), rail, context, probe)?;
+                if Some(i) != context || !probe(i, local)? {
+                    return Ok(None);
                 }
-                same.then_some(owner)
+                (names[i], local)
+            } else if let Some((prefix, local)) = rail
+                .split_once('.')
+                .filter(|(prefix, _)| islands.contains_key(*prefix))
+            {
+                if island.is_some_and(|owner| owner != prefix) {
+                    return Ok(None);
+                }
+                (prefix, local)
             } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(pair) = island
-            .filter(|name| !name.is_empty())
-            .and_then(|name| self.domains.get(name))
-        {
-            return Ok(pair);
-        }
-
-        // Island identifiers are case sensitive. Only the analog name follows
-        // probe_node's case and ground rules. Preserve the original map spelling.
-        let qualifier = |node: &str| {
-            let (prefix, _) = node.split_once('.')?;
-            islands.get_key_value(prefix).map(|(key, _)| key.as_str())
-        };
-        let identity = |rail: &String, use_island: bool| {
-            let owner = if rail == "0" || rail.eq_ignore_ascii_case("gnd") {
-                None
-            } else if use_island && island.is_some_and(|c| !c.is_empty()) && !rail.contains('.') {
-                island
-            } else if !self.decks.is_empty() {
-                self.owner_of(None, rail, islands).ok().flatten()
-            } else {
-                qualifier(rail)
+                (island.unwrap_or(""), rail)
             };
-            let local = owner
-                .filter(|name| !name.is_empty())
-                .and_then(|name| rail.strip_prefix(name)?.strip_prefix('.'))
-                .unwrap_or(rail.as_str());
             let node = if local.eq_ignore_ascii_case("gnd") {
                 "0".into()
             } else {
                 local.to_ascii_lowercase()
             };
-            (owner.or(island), node)
+            Ok(Some((owner.to_owned(), node)))
         };
-        let mapped = e.rails.each_ref().map(|rail| identity(rail, true));
-        let mut candidates = self.domains.values().filter_map(|pair| {
-            let rails = pair.each_ref().map(|rail| identity(rail, false));
-            rails
-                .iter()
-                .enumerate()
-                .all(|(i, rail)| {
-                    island.is_none_or(|owner| rail.0 == Some(owner))
-                        && (!e.mapped[i] || *rail == mapped[i])
-                })
-                .then_some((pair, rails))
-        });
-        let problem = match candidates.next() {
-            Some((pair, rails)) if candidates.all(|(_, other)| other == rails) => return Ok(pair),
-            Some(_) => "ambiguous",
-            None => "no compatible domain for",
+
+        // Prefer whole instance paths, then short names and the owning
+        // island. An explicit rail replaces that half of a scoped pair.
+        let parents = std::iter::successors(Some(scope), |s| s.rsplit_once('.').map(|(p, _)| p));
+        let keys = parents
+            .chain(scope.rsplit('.'))
+            .chain(island.filter(|s| !s.is_empty()));
+        for pair in keys
+            .filter_map(|key| self.domains.get(key))
+            .chain(self.domains.values().filter(|_| self.domains.len() == 1))
+        {
+            if (e.mapped[0] || identity(&pair[0])?.is_some())
+                && (e.mapped[1] || identity(&pair[1])?.is_some())
+            {
+                return Ok(pair);
+            }
+        }
+
+        // Unscoped fallback needs a unique compatible physical pair. BTreeMap
+        // order chooses a stable spelling among aliases of the same rails.
+        let mapped = [identity(&e.rails[0])?, identity(&e.rails[1])?];
+        let mut candidate = None;
+        let error = |problem: &str| {
+            format!(
+                "{problem} vsup=auto for port {} (instance {scope}): select a domain from {:?} or specify vdd and vss",
+                port.name, self.domains.keys().collect::<Vec<_>>()
+            )
         };
-        Err(format!(
-            "{problem} vsup=auto for port {} (instance {scope}): select a domain from {:?} or specify vdd and vss",
-            port.name, self.domains.keys().collect::<Vec<_>>()
-        ).into())
+        for pair in self.domains.values() {
+            let rails = [identity(&pair[0])?, identity(&pair[1])?];
+            if (0..2).any(|i| rails[i].is_none() || (e.mapped[i] && rails[i] != mapped[i])) {
+                continue;
+            }
+            if let Some((_, first)) = &candidate {
+                if first != &rails {
+                    return Err(error("ambiguous").into());
+                }
+            } else {
+                candidate = Some((pair, rails));
+            }
+        }
+        candidate
+            .map(|(pair, _)| pair)
+            .ok_or_else(|| error("no compatible domain for").into())
     }
 }
 
@@ -229,6 +244,7 @@ pub(super) struct Pin {
     binding: Binding,
     resistance: Option<f64>,
     logic_only: Option<String>,
+    options: PadOptions,
 }
 
 impl Pin {
@@ -236,6 +252,7 @@ impl Pin {
         let (mut name, mut nodes, mut resistance, mut logic_only) = (None, None, None, None);
         let (mut out, mut oe, mut input) = (None, None, None);
         let mut array = false;
+        let mut options = PadOptions::default();
         let mut binding = Binding::default();
         j.object(|key, j| {
             match key {
@@ -252,6 +269,7 @@ impl Pin {
                     nodes = Some(j.array(Json::string)?);
                 }
                 "r_ohm" => resistance = Some(j.resistance()?),
+                _ if options.field(key, j)? => (),
                 _ => {
                     if !matches!(key, "instance" | "island" | "rule") {
                         logic_only = Some(key.to_owned());
@@ -288,12 +306,15 @@ impl Pin {
             binding,
             resistance,
             logic_only,
+            options,
         })
     }
 
     pub fn ports(&self) -> impl Iterator<Item = (&str, usize)> {
-        std::iter::once((self.name.as_str(), self.nodes.len()))
-            .chain(self.split.iter().flatten().map(|p| (p.as_str(), 1)))
+        // As in udn_shapes, distinguish a scalar from an array of length one.
+        let size = if self.array { self.nodes.len() } else { 0 };
+        std::iter::once((self.name.as_str(), size))
+            .chain(self.split.iter().flatten().map(|p| (p.as_str(), 0)))
     }
 
     pub fn insert(
@@ -312,6 +333,7 @@ impl Pin {
             binding,
             resistance,
             logic_only,
+            options,
         } = self;
         let kind = *inferred
             .get(&name)
@@ -334,22 +356,20 @@ impl Pin {
                 oe,
                 input,
                 node: nodes[0].clone(),
-                model: IoModel::default(),
+                model: options.model,
                 binding,
             });
             return Ok(());
         }
         if kind == Crossing::Bidir {
-            if array || nodes.len() != 1 {
+            if array || nodes.len() != 1 || options.enable_policy {
                 return Err(INOUT.into());
             }
-            pads.push(Split::wire(
-                name,
-                nodes[0].clone(),
-                binding,
-                IoModel::default(),
-            )?);
+            pads.push(Split::wire(name, nodes[0].clone(), binding, options.model)?);
             return Ok(());
+        }
+        if options.specified {
+            return Err(format!("pad options require a bidirectional port on {name}").into());
         }
         if matches!(kind, Crossing::L2E | Crossing::E2L) {
             let ports = if kind == Crossing::L2E {
@@ -375,27 +395,38 @@ impl Pin {
         }
         let mut binding = binding;
         binding.scope_pin(cards.scope, &name);
-        let (resolved, owners) = cards.resolve(&binding, &name, &nodes, &map.islands)?;
-        let ie = resolved.ie;
-        let ie_owner = (kind == Crossing::R2E && resistance.is_none())
-            .then(|| owners.into_iter().next())
-            .flatten();
+        // Only a voltage driver without r_ohm consumes the IE model. EEnet
+        // array elements have independent Norton stamps, so differing cards
+        // on their owning decks cannot make the array ambiguous.
         let node = nodes[0].clone();
-        let island = binding.island;
+        if let Some(rule) = &binding.rule {
+            if !cards.rules.contains_key(rule) {
+                return Err(format!("unknown rule {rule:?} on {name}").into());
+            }
+        }
         if kind == Crossing::E2R {
             map.a2d_real.push(
                 SenseFields {
                     port: Some(name),
+                    instance: binding.instance,
                     ..Default::default()
                 }
-                .finish(node, island)?,
+                .finish(node, binding.island)?,
             );
             return Ok(());
         }
+        let mut ie_owner = None;
         let source = if kind == Crossing::R2E {
+            let resistance = if let Some(r) = resistance {
+                r
+            } else {
+                let (resolved, owners) = cards.resolve(&binding, &name, &nodes, &map.islands)?;
+                ie_owner = owners.into_iter().next();
+                resolved.ie.model.rhi
+            };
             Source::Voltage {
                 port: name.clone(),
-                resistance: resistance.unwrap_or(ie.model.rhi),
+                resistance,
             }
         } else {
             Source::Norton {
@@ -404,13 +435,14 @@ impl Pin {
             }
         };
         let drive = RealDrive {
-            island,
+            island: binding.island,
             node,
             return_node: None,
             source,
             dc: None,
             transition: 0.,
             ie_owner,
+            instance: binding.instance,
         };
         if kind == Crossing::R2E {
             map.d2a_real.push(drive);

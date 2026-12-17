@@ -2,7 +2,7 @@
 #include "bsim4_ecl_shim.h"
 
 // Quasi-static D/G/S/B wrapper. Configured cards are shared read-only.
-typedef struct { IFvalue value[NP]; bool given[NP]; } Card;
+typedef struct { IFvalue value[NP]; bool given[NP]; BSIM4model model; } Card;
 enum { NS=12, NN=14 };
 typedef struct { uint8_t row,col,slot; } Entry;
 typedef struct {
@@ -11,12 +11,16 @@ typedef struct {
     uint32_t map[N], state[NS];
     double *jr[NJ], *jq[NJ], g[NJ];
     double f[N], q[N], lr[N], lq[N], temp, power[NN];
-    BSIM4model model;
+    int gmin_index;
     BSIM4instance device;
     struct bsim4SizeDependParam size;
-    void *bound_self;
+    // Relocation may outlive the original allocation. Compare addresses
+    // without reading a pointer whose target has been freed.
+    uintptr_t bound_self;
     SMPmatrix mat;
     BSIM4instance work;
+    double ac_bias[N], ac_gmin;
+    bool ac_valid;
     Entry active[NJ];
     int count;
 } Instance;
@@ -25,7 +29,7 @@ typedef struct {
 #define ENTRY(i,r,c) {{r,c},OFF(jq[i]),JACOBIAN_ENTRY_RESIST|JACOBIAN_ENTRY_REACT}
 #include "jac.h"
 
-static void rebind(Instance *x);
+static void rebind(Instance *x,const BSIM4model *model);
 
 static void *access_param(void *inst,void *card,uint32_t id,uint32_t flags) {
     Instance *x=inst;
@@ -40,38 +44,66 @@ static void *access_param(void *inst,void *card,uint32_t id,uint32_t flags) {
     return &m->value[id];
 }
 
+static int sim_index(OsdiSimParas *p,const char *key) {
+    if (!p || !p->names) return -1;
+    for (int i=0;p->names[i];i++)
+        if (!strcmp(key,p->names[i])) return i;
+    return -1;
+}
+
+static double nominal_temp(OsdiSimParas *p) {
+    int i=sim_index(p,"tnom");
+    return (i<0 ? 27 : p->vals[i])+CONSTCtoK;
+}
+
 static void setup_model(void *handle,void *card,OsdiSimParas *p,OsdiInitInfo *result) {
-    *result=(OsdiInitInfo){0};
+    *result=(OsdiInitInfo){.flags=EVAL_RET_FLAG_FATAL};
     Card *m=card;
     if (!m->given[P_type]) m->value[P_type].iValue=1;
     if (!m->given[P_binunit]) m->value[P_binunit].iValue=1;
     if (!m->given[P_fnoimod]) m->value[P_fnoimod].iValue=1;
     if (!m->given[P_version]) m->value[P_version].rValue=4.83;
     if ((m->value[P_type].iValue!=1 && m->value[P_type].iValue!=-1) || (unsigned)m->value[P_tnoimod].iValue>2 ||
-        (unsigned)m->value[P_fnoimod].iValue>1) result->flags=EVAL_RET_FLAG_FATAL;
+        (unsigned)m->value[P_fnoimod].iValue>1) return;
+    BSIM4model *model=&m->model;
+    model->BSIM4type=m->value[P_type].iValue;
+    model->BSIM4typeGiven=1;
+    for (int j=0;j<NP;j++)
+        if (m->given[j] && mid[j] && BSIM4mParam(mid[j],&m->value[j],&model->gen)) return;
+    CKTcircuit c={.CKTnomTemp=nominal_temp(p)};
+    int states=0;
+    if (BSIM4setup(NULL,&model->gen,&c,&states)) return;
+    result->flags=0;
 }
 
-static double sim_param(OsdiSimParas *p,char *key,double fallback) {
-    for (int i=0;p->names && p->names[i];i++)
-        if (!strcmp(key,p->names[i])) return p->vals[i];
-    return fallback;
+static double gmin(Instance *x,OsdiSimParas *p) {
+    // Cache only the slot. Hosts may step the value or replace the list.
+    int i=x->gmin_index;
+    if (i>=0 && p->names) {
+        int j=0;
+        while (j<i && p->names[j]) j++;
+        if (p->names[j] && !strcmp(p->names[j],"gmin")) return p->vals[j];
+    }
+    x->gmin_index=sim_index(p,"gmin");
+    return x->gmin_index<0 ? 1e-12 : p->vals[x->gmin_index];
 }
 
 static void setup(void *handle,void *inst,void *card,double temp,uint32_t terminals,
                   OsdiSimParas *p,OsdiInitInfo *result) {
     *result=(OsdiInitInfo){0};
-    Card *a=card;
+    const Card *a=card;
     Instance *x=inst;
     BSIM4instance *h=&x->device;
-    BSIM4model *m=&x->model;
-    CKTcircuit c={.CKTtemp=temp,.CKTnomTemp=sim_param(p,"tnom",27)+CONSTCtoK,.size=&x->size};
+    // Berkeley mutates model fields during temperature and geometry setup.
+    // Only this temporary copy may hold a link to the instance or size.
+    BSIM4model local=a->model;
+    BSIM4model *m=&local;
+    CKTcircuit c={.CKTtemp=temp,.CKTnomTemp=nominal_temp(p),.size=&x->size};
     int states=0;
     result->flags=EVAL_RET_FLAG_FATAL;
     if (terminals!=4) return;
-    m->BSIM4type=a->value[P_type].iValue;
-    m->BSIM4typeGiven=1;
-    for (int j=0;j<NP;j++)
-        if (a->given[j] && mid[j] && BSIM4mParam(mid[j],&a->value[j],&m->gen)) return;
+    x->gmin_index=sim_index(p,"gmin");
+    if (!m->BSIM4tnomGiven) m->BSIM4tnom=c.CKTnomTemp;
     for (int j=0;j<NI;j++) {
         if (!x->given[j] && !mid[j] && a->given[j]) {
             x->given[j]=true;
@@ -88,10 +120,12 @@ static void setup(void *handle,void *inst,void *card,double temp,uint32_t termin
     m->gen.GENinstances=h;
     int error=BSIM4setup(NULL,&m->gen,&c,&states) || h->BSIM4trnqsMod || h->BSIM4acnqsMod ||
         h->BSIM4nf!=floor(h->BSIM4nf) || BSIM4temp(&m->gen,&c);
-    m->gen.GENinstances=m->pSizeDependParamKnot=NULL;
-    h->BSIM4name=m->BSIM4modName=m->BSIM4version=NULL;
+    h->BSIM4name=NULL;
     h->pParam=NULL;
     if (error) return;
+#define THERMAL(field) x->size.thermal.field=m->field;
+#include "thermal.h"
+#undef THERMAL
     x->temp=c.CKTtemp;
     int nodes[]={0,1,2,3,h->BSIM4dNodePrime,h->BSIM4sNodePrime,h->BSIM4gNodePrime,
         h->BSIM4gNodeMid,h->BSIM4bNodePrime,h->BSIM4sbNode,h->BSIM4dbNode};
@@ -109,39 +143,52 @@ static void setup(void *handle,void *inst,void *card,double temp,uint32_t termin
     x->count=0;
     for (int r=0;r<N;r++) for (int col=0;col<N;col++)
         if (slots[r][col]) x->active[x->count++]=(Entry){r,col,slots[r][col]-1};
-    rebind(x);
+    rebind(x,&a->model);
     result->flags=0;
 }
 
-static int bind_matrix(BSIM4instance *here,BSIM4model *model,SMPmatrix *matrix) {
+static int bind_matrix(BSIM4instance *here,const BSIM4model *model,SMPmatrix *matrix) {
 #include "bind.h"
     return OK;
 }
 
 // A relocated copy must rebuild all interior pointers from the immutable
 // setup device before reading any of the old scratch.
-static void rebind(Instance *x) {
+static void rebind(Instance *x,const BSIM4model *model) {
     x->work=x->device;
     x->work.pParam=&x->size;
-    x->model.gen.GENinstances=&x->work;
-    bind_matrix(&x->work,&x->model,&x->mat);
-    x->bound_self=x;
+    bind_matrix(&x->work,model,&x->mat);
+    x->ac_valid=false;
+    x->bound_self=(uintptr_t)x;
 }
 
 static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
     Instance *x=inst;
-    if (x->bound_self != x) rebind(x);
-    BSIM4model *model=&x->model;
+    const Card *a=card;
+    const BSIM4model *model=&a->model;
+    if (x->bound_self != (uintptr_t)x) rebind(x,model);
     BSIM4instance *h=&x->work;
     double saved_von=h->BSIM4von;
     int saved_mode=h->BSIM4mode;
-    memset(&x->mat,0,sizeof x->mat);
     double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N]={0};
     for (int j=0;j<N;j++) v[j]=info->prev_solve[x->map[j]];
     uint32_t flags=info->flags;
     CKTcircuit c={.CKTtemp=x->temp,.CKTomega=1,.CKTmode=MODEDCTRANCURVE,
-        .CKTgmin=sim_param(&info->paras,"gmin",1e-12),.CKTstates={s},
+        .instance=h,.CKTgmin=gmin(x,&info->paras),.CKTstates={s},
         .CKTrhsOld=v,.CKTrhs=rhs,.limit=flags&ENABLE_LIM,.init=flags&INIT_LIM};
+    // DC, AC and noise can request the same quasi-static tangent. BSIM4load
+    // writes only real cells. Preserve the imaginary cells only for an exact
+    // repeat without limiting, where no prior state enters the equations.
+    bool cache_ac=!c.limit && (flags&CALC_REACT_JACOBIAN);
+    bool reuse_ac=cache_ac && x->ac_valid &&
+        !memcmp(&x->ac_gmin,&c.CKTgmin,sizeof(double)) && !memcmp(x->ac_bias,v,sizeof v);
+    x->ac_valid=false;
+    for (int i=0;i<x->count;i++) {
+        Entry e=x->active[i];
+        double *cell=x->mat.v[e.row][e.col];
+        cell[0]=0;
+        if (!reuse_ac) cell[1]=0;
+    }
     if (c.limit && !c.init) {
         for (int j=0;j<11;j++) s[j]=info->prev_state[x->state[j]];
         h->BSIM4von=info->prev_state[x->state[11]];
@@ -197,13 +244,19 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
             x->lr[r]+=y*delta[j];
         }
     }
-    if ((flags&(CALC_REACT_JACOBIAN|CALC_OP)) ||
-        (c.limited && (flags&(CALC_REACT_RESIDUAL|CALC_REACT_LIM_RHS)))) {
-        BSIM4acLoad(&model->gen,&c);
+    bool need_lq=c.limited && (flags&CALC_REACT_LIM_RHS);
+    bool need_ac=(flags&CALC_REACT_JACOBIAN) || need_lq;
+    if (need_ac && !reuse_ac) {
+        error=BSIM4acLoad(&model->gen,&c);
+        if (error) goto done;
+        if (cache_ac) {
+            memcpy(x->ac_bias,v,sizeof v);
+            x->ac_gmin=c.CKTgmin;
+        }
         // acLoad also stamps the real part, so G was saved above in
         // active-entry order. The imaginary cells remain available to
         // both OSDI loaders without a second gather and scratch copy.
-        if (c.limited) for (int i=0;i<x->count;i++) {
+        if (need_lq) for (int i=0;i<x->count;i++) {
             Entry e=x->active[i];
             x->lq[e.row]+=x->mat.v[e.row][e.col][1]*delta[e.col];
         }
@@ -214,11 +267,19 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
         x->op[P_vgs-NP].rValue=v[1]-v[2];
         x->op[P_vds-NP].rValue=v[0]-v[2];
         x->op[P_vbs-NP].rValue=v[3]-v[2];
+        // OP-only calls need just the quasi-static gate diagonal. Match
+        // b4acld's order, including the separate midgate overlap for mode 3.
+        if (!need_ac) {
+            double cgg=h->BSIM4cggb;
+            if (h->BSIM4rgateMod!=3) cgg=cgg+h->BSIM4cgdo+h->BSIM4cgso+x->size.BSIM4cgbo;
+            x->mat.v[g][g][1]+=(h->BSIM4mult_q*h->BSIM4m)*cgg;
+        }
         x->op[P_cgg-NP].rValue=x->mat.v[g][g][1];
     }
     if (flags&(CALC_NOISE|CALC_OP)) {
-        Ndata data={.freq=1,.legacy=((Card*)card)->value[P_version].rValue==4.5};
-        BSIM4noise(N_DENS,0,&model->gen,&c,&data,x->power);
+        Ndata data={.freq=1,.legacy=a->value[P_version].rValue==4.5};
+        error=BSIM4noise(N_DENS,0,&model->gen,&c,&data,x->power);
+        if (error) goto done;
         x->op[P_corl_d-NP].rValue=data.drain;
         x->op[P_corl_g-NP].rValue=data.gate;
         x->op[P_corl_tau-NP].rValue=data.tau;
@@ -226,6 +287,7 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
         x->power[13]=h->BSIM4rgateMod==3 ? x->power[2] : 0;
         if (h->BSIM4rgateMod==3) x->power[2]=0;
     }
+    x->ac_valid=cache_ac;
 done:
     h->BSIM4von=saved_von;
     h->BSIM4mode=saved_mode;
@@ -237,13 +299,13 @@ static void noise(void *inst,void *model,double hz,double *out) {
     Instance *x=inst;
     memcpy(out,x->power,sizeof x->power);
     // The one-sided flicker law has no DC bin, even at zero drain current.
-    if (hz>0.0) out[BSIM4FLNOIZ]/=pow(hz,x->model.BSIM4ef);
+    if (hz>0.0) out[BSIM4FLNOIZ]/=pow(hz,((const Card*)model)->model.BSIM4ef);
     else out[BSIM4FLNOIZ]=0.0;
 }
 static void laws(void *inst,void *model,double *power,double *exp) {
     noise(inst,model,1,power);
     memset(exp,0,NN*sizeof(double));
-    exp[BSIM4FLNOIZ]=((Instance*)inst)->model.BSIM4ef;
+    exp[BSIM4FLNOIZ]=((const Card*)model)->model.BSIM4ef;
 }
 #define LOAD(field) static void load_##field(void *inst,void *model,double *out) { \
     Instance *x=inst; for (int j=0;j<N;j++) out[x->map[j]]+=x->field[j]; }
@@ -270,6 +332,37 @@ static void tran(void *inst,void *model,double alpha) {
     for (int i=0;i<x->count;i++) {
         Entry e=x->active[i];
         *x->jr[e.slot]+=x->g[i]+alpha*x->mat.v[e.row][e.col][1];
+    }
+}
+
+// Optional host extension, independent of the standard OSDI descriptor.
+// Keep the device matrix hot through the last requested additive load.
+typedef struct {
+    void *inst, *model;
+    double *solve, *prev, *next, *f, *q, *lr, *lq;
+    uint32_t ret;
+} BatchLane;
+
+void ZAMS_OSDI_EVAL_BATCH_V1(BatchLane *lanes, uint32_t count, OsdiSimParas *paras,
+                             double time, uint32_t flags, uint32_t jacobians) {
+    if (count == 0 || !lanes || !paras) return;
+    OsdiSimInfo info = {.paras=*paras, .abstime=time, .flags=flags};
+    for (uint32_t i=0; i<count; ++i) {
+        BatchLane *lane=&lanes[i];
+        void *x=lane->inst, *m=lane->model;
+        info.prev_solve=lane->solve;
+        info.prev_state=lane->prev;
+        info.next_state=lane->next;
+        lane->ret=eval(NULL,x,m,&info);
+        if (lane->ret & (EVAL_RET_FLAG_FATAL|EVAL_RET_FLAG_FINISH|EVAL_RET_FLAG_STOP)) return;
+        load_f(x,m,lane->f);
+        if (flags&ENABLE_LIM) load_lr(x,m,lane->lr);
+        load_q(x,m,lane->q);
+        if (flags&ENABLE_LIM) load_lq(x,m,lane->lq);
+        if (jacobians) {
+            resist(x,m);
+            if (flags&CALC_REACT_JACOBIAN) react(x,m,1.0);
+        }
     }
 }
 

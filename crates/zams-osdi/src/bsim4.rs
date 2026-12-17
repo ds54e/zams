@@ -4,7 +4,7 @@ use super::*;
 const NODES: [&str; 11] = [
     "d", "g", "s", "b", "di", "si", "gi", "gm", "bi", "sbulk", "dbulk",
 ];
-const ARCHIVE: u64 = 0x21f6_b14a_379d_14cb;
+const ARCHIVE_SHA256: &str = "e36c2a20488d8fe4a9111e04686d192ed603ecc5ee118709148718913e892f35";
 const DI: usize = 4;
 const SI: usize = 5;
 const SB: usize = 9;
@@ -110,7 +110,7 @@ impl OsdiArena {
     // The empirical law is proportional to KF at every bias.
     // FNOIMOD=1 uses oxide trap densities even when KF is zero.
     pub(super) fn bsim4_flicker_disabled(&mut self) -> bool {
-        (self.lib.file_hash() == Some(ARCHIVE) || self.is_berkeley_bsim4())
+        (self.lib.sha256() == Some(ARCHIVE_SHA256) || self.is_berkeley_bsim4())
             && self.supports_bsim4_noise()
             && matches!(self.get_int_param(ParamScope::Model, "tnoimod"), Ok(0 | 1))
             && matches!(self.get_int_param(ParamScope::Model, "fnoimod"), Ok(0))
@@ -197,7 +197,7 @@ impl OsdiArena {
     pub(super) fn prepare_bsim4(&mut self) -> Result<()> {
         // Only the archived binary drops the tangent of Qbs/Qbd at zero.
         // Do not double-stamp the junction adapter or a recompiled VA model.
-        if self.lib.file_hash() != Some(ARCHIVE) || self.node_names() != NODES {
+        if self.lib.sha256() != Some(ARCHIVE_SHA256) || self.node_names() != NODES {
             return Ok(());
         }
         let mut slots = [[0; 4]; 2];

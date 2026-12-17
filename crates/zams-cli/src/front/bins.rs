@@ -1,6 +1,6 @@
 //! Select MOS model bodies using final device geometry and lexical visibility.
 use super::*;
-use crate::cards::disk::{Decoder, Encoder};
+use crate::cards::disk::{BinStore, Decoder, Encoder};
 use std::sync::OnceLock;
 
 pub(crate) fn base(name: &str) -> Option<&str> {
@@ -19,6 +19,7 @@ pub(crate) struct Card {
     body: Option<Arc<LazyBody>>,
     family: OnceLock<Arc<Family>>,
     pub(crate) random: bool,
+    validated_header: bool,
     line: SpiceLine,
     bounds: [String; 4],
     literals: [Option<f64>; 4],
@@ -26,14 +27,18 @@ pub(crate) struct Card {
     compiled: OnceLock<Option<Compiled>>,
 }
 
-// A physical range belongs to the immutable, already hashed source snapshot.
-// Even on a disk hit no file is reopened when the selected body is needed.
-pub(crate) type Index = BTreeMap<IncludeSite, Arc<Card>>;
+// Compare line numbers first. A file usually contains many bins and
+// comparing the components of the same absolute path at every tree node
+// dominates both building the index and looking up a declaration.
+pub(crate) type Index = BTreeMap<(usize, Arc<Path>), Arc<Card>>;
 
+// A physical range belongs to the immutable, already hashed source snapshot.
+// No source file is reopened when the selected body is needed.
 struct LazyBody {
     source: Arc<String>,
     range: std::ops::Range<usize>,
     full: OnceLock<SpiceLine>,
+    store: OnceLock<Arc<BinStore>>,
 }
 
 impl LazyBody {
@@ -136,6 +141,7 @@ impl Card {
                 source: source.clone(),
                 range,
                 full: OnceLock::new(),
+                store: OnceLock::new(),
             }));
             return (card.line.clone(), Some(Arc::new(card)));
         }
@@ -146,6 +152,52 @@ impl Card {
             },
             None,
         )
+    }
+
+    pub(crate) fn attach(&self, store: &Arc<BinStore>) {
+        if let Some(body) = &self.body {
+            if !self.random && body.range.len() >= 4096 {
+                let _ = body.store.set(store.clone());
+            }
+        }
+    }
+
+    // Only a validated, unexpanded physical card may populate the store.
+    // On a miss, let the ordinary renderer diagnose invalid syntax.
+    fn compile(&self) -> Option<Compiled> {
+        let store = self.body.as_ref().and_then(|b| b.store.get());
+        let origin = self.line.source.as_ref().map_or(0, |s| s.line);
+        if let Some(template) = store.and_then(|s| s.read(origin, Compiled::decode)) {
+            return Some(template);
+        }
+        let line = self.selected();
+        let args = split(&line.text).1;
+        if self.body.is_some() {
+            validate_model(line, args).ok()?;
+        }
+        let mut compiled = Compiled::new(args)?;
+        if let Some(store) = store
+            .filter(|_| compiled.card.model_type == "bsim4_ecl" && compiled.card.strings.is_empty())
+        {
+            if let Some(reads) = ModelCache::dependencies(model_parts(args).1) {
+                store.write(origin, |out| {
+                    out.model_fields(
+                        compiled
+                            .card
+                            .numeric
+                            .iter()
+                            .map(|(name, x)| (name.as_str(), *x)),
+                        compiled
+                            .dynamic
+                            .iter()
+                            .map(|(i, rhs, _)| (*i, rhs.as_str())),
+                        &reads,
+                    )
+                });
+                compiled.reads = Some(reads);
+            }
+        }
+        Some(compiled)
     }
 
     fn selected(&self) -> &SpiceLine {
@@ -162,7 +214,7 @@ impl Card {
         let slot = OnceLock::new();
         let mut random = false;
         if let Some(origin) = &line.source {
-            if let Some(card) = index.get(&(origin.file.clone(), origin.line)) {
+            if let Some(card) = index.get(&(origin.line, origin.file.clone())) {
                 random = card.random;
                 // A lexical .func expansion can change the header. Recompute
                 // those bounds, keeping the same unexpanded physical body.
@@ -188,6 +240,7 @@ impl Card {
 struct Compiled {
     card: Arc<zams_solve::ModelCard>,
     dynamic: Vec<(usize, String, Expr)>,
+    reads: Option<Vec<String>>,
 }
 
 impl Compiled {
@@ -213,7 +266,7 @@ impl Compiled {
                 card.strings.push((name, rhs));
                 continue;
             }
-            let value = if rhs.starts_with('{') && rhs.ends_with('}') {
+            let value = if grouped_operand(&rhs) {
                 let expr = Expr::parse(&rhs).ok()?;
                 dynamic.push((card.numeric.len(), rhs, expr));
                 0.
@@ -225,6 +278,28 @@ impl Compiled {
         Some(Self {
             card: Arc::new(card),
             dynamic,
+            reads: None,
+        })
+    }
+
+    fn decode(input: &mut Decoder) -> Option<Self> {
+        let mut numeric = Vec::new();
+        let mut dynamic = Vec::new();
+        let reads = input.model_fields(
+            |name, x| numeric.push((name.to_owned(), x)),
+            |i, rhs| {
+                dynamic.push((i, rhs.to_owned(), Expr::parse(rhs).ok()?));
+                Some(())
+            },
+        )?;
+        Some(Self {
+            card: Arc::new(zams_solve::ModelCard {
+                model_type: "bsim4_ecl".into(),
+                numeric,
+                strings: Vec::new(),
+            }),
+            dynamic,
+            reads: Some(reads),
         })
     }
 
@@ -272,7 +347,7 @@ fn simple_bounds(params: &str) -> Option<[Option<String>; 4]> {
             return None;
         }
         let value = fields.next()?;
-        if value.starts_with('{') && value.ends_with('}') {
+        if value.starts_with('{') && grouped_operand(value) {
             if grouped_fields(value, true).ok()?.len() != 1 {
                 return None;
             }
@@ -331,6 +406,7 @@ impl Card {
             body: None,
             family: OnceLock::new(),
             random: false,
+            validated_header: false,
             line: line.clone(),
             bounds,
             literals,
@@ -416,7 +492,7 @@ impl<'a> Plan<'a> {
         for &line in &block.lines {
             let (cmd, args) = split(&line.text);
             if cmd.eq_ignore_ascii_case(".model") {
-                declare_model(&mut declarations, line, args).ok()?;
+                validate_model_name(&mut declarations, line, args).ok()?;
             } else if [".if", ".elseif", ".else", ".endif", ".spectre_card"]
                 .iter()
                 .any(|k| cmd.eq_ignore_ascii_case(k))
@@ -447,6 +523,9 @@ impl Table {
         let mut table = Table::default();
         for (name, &line) in declarations {
             let card = Card::read(cache, line, name).ok()??;
+            if !card.validated_header || line.text != card.line.text {
+                validate_model(line, split(&line.text).1).ok()?;
+            }
             let bounds = if let [Some(a), Some(b), Some(c), Some(d)] = card.literals {
                 let bounds = [a, b, c, d];
                 validate_bounds(name, bounds).ok()?;
@@ -495,6 +574,9 @@ fn covers(x: f64, lo: f64, hi: f64) -> bool {
 impl Card {
     pub(crate) fn encode(&self, out: &mut Encoder) -> Option<()> {
         let body = self.body.as_ref()?;
+        // Record only headers that pass the same validation as Plan::table.
+        // Never validate the unselected tail or expose a cold-cache error.
+        validate_model(&self.line, split(&self.line.text).1).ok()?;
         out.number(body.range.start);
         out.number(body.range.end);
         out.number(self.random as usize);
@@ -531,10 +613,12 @@ impl Card {
             bounds,
             literals,
             random,
+            validated_header: true,
             body: Some(Arc::new(LazyBody {
                 source: source.clone(),
                 range,
                 full: OnceLock::new(),
+                store: OnceLock::new(),
             })),
             level: OnceLock::new(),
             compiled: OnceLock::new(),
@@ -1147,54 +1231,63 @@ impl Bins {
                 }
                 let bin = &frame.table.bins[name];
                 let bounds = *frame.bounds(bin);
-                let mut line = bin.card.selected();
-                let mut expanded;
                 let functions = frame.functions.as_ref().filter(|_| bin.card.body.is_some());
+                let compiled = if reference || functions.is_some() {
+                    None
+                } else {
+                    bin.card
+                        .compiled
+                        .get_or_init(|| bin.card.compile())
+                        .as_ref()
+                };
+                // Cached dependencies let record() use just the original
+                // header for the model type. Rewritten cards need the body.
+                let reads = compiled.and_then(|c| c.reads.as_deref());
+                let mut line = if reads.is_some() {
+                    &bin.card.line
+                } else {
+                    bin.card.selected()
+                };
+                let mut expanded;
                 if let Some(functions) = functions {
                     expanded = line.clone();
                     functions.lines(std::slice::from_mut(&mut expanded))?;
                     line = &expanded;
                 }
-                if bin.card.body.is_some() {
+                if compiled.is_none() && bin.card.body.is_some() {
                     validate_model(line, split(&line.text).1)?;
                 }
                 if !id.is_empty() {
                     if let Some(cache) = &mut cache {
-                        cache.record(id, &frame.scope, name, &line.text, false);
+                        cache.record(id, &frame.scope, name, &line.text, false, reads);
                     }
                 }
                 let key = seed.named(&frame.scope.path).named(name);
-                if !reference && functions.is_none() {
-                    if let Some(compiled) = bin
-                        .card
-                        .compiled
-                        .get_or_init(|| Compiled::new(split(&line.text).1))
-                    {
-                        let card = compiled
-                            .bind(&frame.scope.env, &mut bound)
-                            .map_err(|e| located_at(line.source.as_ref(), e))?;
-                        let mut text = format!(".model {name} {}", card.model_type);
-                        let mut fields = Env::new();
-                        for (field, x) in BIN_BOUNDS.into_iter().zip(bounds) {
-                            write!(text, " {field}={x:e}")?;
-                            fields.insert(field.into(), x);
-                        }
-                        let qualified = frame.scope.name(name);
-                        router.compiled.insert(qualified.clone(), card);
-                        router.cards.insert(
-                            qualified,
-                            RoutedCard {
-                                source: line.source.clone(),
-                                bounds: fields,
-                                requires_descriptor: true,
-                            },
-                        );
-                        out.push(SpiceLine {
-                            text,
-                            source: line.source.clone(),
-                        });
-                        continue;
+                if let Some(compiled) = compiled {
+                    let card = compiled
+                        .bind(&frame.scope.env, &mut bound)
+                        .map_err(|e| located_at(line.source.as_ref(), e))?;
+                    let mut text = format!(".model {name} {}", card.model_type);
+                    let mut fields = Env::new();
+                    for (field, x) in BIN_BOUNDS.into_iter().zip(bounds) {
+                        write!(text, " {field}={x:e}")?;
+                        fields.insert(field.into(), x);
                     }
+                    let qualified = frame.scope.name(name);
+                    router.compiled.insert(qualified.clone(), card);
+                    router.cards.insert(
+                        qualified,
+                        RoutedCard {
+                            source: line.source.clone(),
+                            bounds: fields,
+                            requires_descriptor: true,
+                        },
+                    );
+                    out.push(SpiceLine {
+                        text,
+                        source: line.source.clone(),
+                    });
+                    continue;
                 }
                 let mut body = || -> Result<String> {
                     if !reference {
@@ -1831,6 +1924,15 @@ M1 d g 0 0 nch l=1u w=1u",
         assert!(bodies[0].full.get().is_some());
         assert!(bodies[1].full.get().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn compiled_bins_require_a_single_complete_group() {
+        let compile = |rhs: &str| Compiled::new(&format!("nch.1 nmos level=54 vth0={rhs}"));
+        assert!(compile("{k+1}").is_some());
+        for rhs in ["{k}^2", "{k}^{2}", "{k}+{k}", "'k'+'k'"] {
+            assert!(compile(rhs).is_none(), "{rhs}");
+        }
     }
 
     #[test]

@@ -1,4 +1,6 @@
 pub(crate) mod probe;
+mod sens_rc;
+pub(crate) use sens_rc::SensRc;
 mod trial;
 pub(crate) use trial::TrialCircuit;
 mod typed;
@@ -136,13 +138,42 @@ impl fmt::Display for Probe {
     }
 }
 
-// Each worker retains its own verification, network and builder caches.
-// Only a cold library lookup needs the plan's shared native handles.
+// Workers cache their own networks and builders. All native handles and
+// their receipt checks belong to the plan that loads them.
 #[derive(Default)]
 pub(super) struct ModelCache {
     pub builder: Arc<Mutex<zams_solve::DeckModelCache>>,
-    verified: Mutex<BTreeSet<PathBuf>>,
     networks: crate::touchstone::Cache,
+}
+
+// Keep each receipt paired with its load path, including on worker cache hits.
+pub(super) struct LibraryRequest {
+    pub path: PathBuf,
+    pub expected: Option<String>,
+}
+
+impl LibraryRequest {
+    pub fn from_sidecar(path: &Path, required: bool) -> Result<Self> {
+        let sidecar = path.with_added_extension("sha256");
+        let expected = match std::fs::read_to_string(&sidecar) {
+            Ok(text) => Some(text.trim_end().to_owned()),
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into()),
+        };
+        Ok(Self {
+            path: path.into(),
+            expected,
+        })
+    }
+
+    pub fn check(&self, library: &zams_osdi::OsdiLibrary) -> Result<()> {
+        if let Some(expected) = &self.expected {
+            if library.sha256() != Some(expected.as_str()) {
+                return Err(format!("OSDI SHA-256 mismatch for {}", self.path.display()).into());
+            }
+        }
+        Ok(())
+    }
 }
 
 // Assembly index and contributor names for the bound typed device.
@@ -211,6 +242,7 @@ pub(super) struct LoadedDeck {
     coupled_windings: BTreeMap<String, f64>,
     periodic_stb: bool,
     pub parasitics: Option<Arc<crate::rc::Network>>,
+    sens_rc: Option<Arc<SensRc>>,
     cache: Arc<Mutex<zams_solve::DeckModelCache>>,
     aliases: BTreeMap<String, String>,
     display_names: OnceLock<BTreeMap<String, String>>,
@@ -809,6 +841,9 @@ impl LoadedDeck {
         if let Some(rc) = &self.parasitics {
             rc.stamp(&mut b);
         }
+        if let Some(rc) = &self.sens_rc {
+            rc.stamp_ties(&mut b);
+        }
         Ok(b)
     }
 
@@ -929,6 +964,7 @@ pub(super) struct DeckPlan<'a> {
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
     parasitics: Option<Arc<crate::rc::Network>>,
+    sens_rc: Option<Arc<SensRc>>,
     artifact: Option<compile::Artifact>,
     typed: Option<Arc<TypedLaw>>,
     flags: &'a BTreeMap<String, String>,
@@ -964,12 +1000,31 @@ fn load_inputs_with(
         Some("tran" | "hb") => flags.get("--source").map(String::as_str),
         _ => None,
     };
-    let load = || {
-        if check_ie_invariance {
-            crate::cards::Cards::load_for_cosim(path, meters, analysis, periodic_stb, sampled)
+    let (network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
+        let path = Path::new(file)
+            .canonicalize()
+            .map_err(|e| format!("--parasitics {file}: {e}"))?;
+        let mut rc = if analysis == Some("sens") {
+            crate::rc::Network::load_for_sens(&path)
         } else {
-            crate::cards::Cards::load_for_analysis(path, meters, analysis, periodic_stb, sampled)
+            crate::rc::Network::load(&path)
         }
+        .map_err(|e| format!("--parasitics {file}: {e}"))?;
+        let sens_rc = SensRc::from_network(&path, &mut rc);
+        (Some(Arc::new(rc)), Some(path), sens_rc.map(Arc::new))
+    } else {
+        (None, None, None)
+    };
+    let load = || {
+        crate::cards::Cards::load_with_options(
+            path,
+            meters,
+            analysis,
+            periodic_stb,
+            sampled,
+            check_ie_invariance,
+            sens_rc,
+        )
     };
     let mut cards = if let Some(file) = flags.get("--config") {
         let config_path = Path::new(file)
@@ -1001,20 +1056,10 @@ fn load_inputs_with(
         cards.meter_native_lines &=
             flags.contains_key("--top-k") || flags.contains_key("--sideband");
     }
-    let network = if let Some(file) = flags.get("--parasitics") {
-        let path = Path::new(file)
-            .canonicalize()
-            .map_err(|e| format!("--parasitics {file}: {e}"))?;
-        let rc =
-            crate::rc::Network::load(&path).map_err(|e| format!("--parasitics {file}: {e}"))?;
-        if rc.has_pins() {
-            cards.spice_lines()?;
-        }
-        cards.inputs.insert(path);
-        Some(Arc::new(rc))
-    } else {
-        None
-    };
+    if network.as_ref().is_some_and(|rc| rc.has_pins()) {
+        cards.spice_lines()?;
+    }
+    cards.inputs.extend(extraction);
     Ok((cards, network))
 }
 impl<'a> DeckPlan<'a> {
@@ -1123,7 +1168,10 @@ impl<'a> DeckPlan<'a> {
             )?,
             inputs,
             models: Default::default(),
-            parasitics,
+            // The template keeps the network for pin binding. Once the RC
+            // cards are named primitives only the anonymous ties need stamps.
+            parasitics: parasitics.filter(|_| cards.sens_rc.is_none()),
+            sens_rc: cards.sens_rc.clone(),
             artifact,
             typed,
             flags,
@@ -1179,25 +1227,28 @@ impl<'a> DeckPlan<'a> {
     }
     fn libraries(
         &self,
-        paths: &[PathBuf],
+        requests: &[LibraryRequest],
         cache: &ModelCache,
         on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
-        if paths.is_empty() || std::ptr::eq(cache, &self.models) {
-            return crate::front::ModelRouter::libraries(paths, &self.models, on_load);
+        if requests.is_empty() || std::ptr::eq(cache, &self.models) {
+            return crate::front::ModelRouter::load_libraries(requests, &self.models, on_load);
         }
         let mut worker = cache.builder.lock().unwrap();
-        if let Some(handles) = paths
-            .iter()
-            .map(|p| worker.library(p).cloned())
-            .collect::<Option<Vec<_>>>()
-        {
-            return Ok(handles);
+        let mut cached = Vec::with_capacity(requests.len());
+        for request in requests {
+            if let Some(handle) = worker.library(&request.path) {
+                request.check(handle)?;
+                cached.push(handle.clone());
+            }
+        }
+        if cached.len() == requests.len() {
+            return Ok(cached);
         }
         // Preserve one loader and the exact handles shared with the router.
-        let handles = crate::front::ModelRouter::libraries(paths, &self.models, on_load)?;
-        for (path, handle) in paths.iter().zip(&handles) {
-            worker.register_library(path, handle);
+        let handles = crate::front::ModelRouter::load_libraries(requests, &self.models, on_load)?;
+        for (request, handle) in requests.iter().zip(&handles) {
+            worker.register_library(&request.path, handle);
         }
         Ok(handles)
     }
@@ -1278,11 +1329,6 @@ impl<'a> DeckPlan<'a> {
             *lib = lib
                 .canonicalize()
                 .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
-            let mut verified = cache.verified.lock().unwrap();
-            if !verified.contains(lib) {
-                compile::verify_osdi_digest(lib, false)?;
-                verified.insert(lib.clone());
-            }
         }
         deck.libraries.retain(|lib| libraries.insert(lib.clone()));
         if let Some(artifact) = &self.artifact {
@@ -1302,21 +1348,25 @@ impl<'a> DeckPlan<'a> {
             deck.libraries.retain(|lib| lib != &artifact.path);
             deck.libraries.insert(0, artifact.path.clone());
         }
-        let mut loaded_libraries = self.libraries(&deck.libraries, cache, |_, _| {})?;
+        let requests = deck
+            .libraries
+            .iter()
+            .map(|path| {
+                let required = self.artifact.as_ref().is_some_and(|a| a.path == *path);
+                LibraryRequest::from_sidecar(path, required)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut loaded_libraries = self.libraries(&requests, cache, |_, _| {})?;
         // PDK lookup scans the flat instance list for referenced models.
         // A model-free hierarchy can go straight to the circuit builder.
         if self.artifact.is_none() && !deck.models.is_empty() {
-            let explicit = deck.libraries.len();
-            crate::pdk::bind(
-                &mut deck,
-                &mut cache.verified.lock().unwrap(),
-                &loaded_libraries,
-            )?;
+            let providers = crate::pdk::bind(&deck, &loaded_libraries)?;
             loaded_libraries.extend(self.libraries(
-                &deck.libraries[explicit..],
+                &providers,
                 cache,
                 crate::pdk::warn_if_stale,
             )?);
+            deck.libraries.extend(providers.into_iter().map(|r| r.path));
         }
         let osdi_load = osdi_start
             .filter(|_| !deck.libraries.is_empty())
@@ -1330,7 +1380,10 @@ impl<'a> DeckPlan<'a> {
         }
 
         inputs.extend(deck.libraries.iter().cloned());
-        let aliases = spectre.map(|t| t.aliases(&deck)).unwrap_or_default();
+        let mut aliases = spectre.map(|t| t.aliases(&deck)).unwrap_or_default();
+        if let (Some(_), Some(rc)) = (spectre, &self.sens_rc) {
+            rc.spectre_aliases(&deck, &mut aliases);
+        }
         for (hz, output) in std::mem::take(&mut deck.four) {
             use zams_solve::SensOutput;
             let probe = match output {
@@ -1402,6 +1455,7 @@ impl<'a> DeckPlan<'a> {
             four,
             soa,
             parasitics: self.parasitics.clone(),
+            sens_rc: self.sens_rc.clone(),
             cache: cache.builder.clone(),
             coordinates,
             inputs,
@@ -1912,6 +1966,61 @@ X1 out cell";
             err.contains("cell.sp:6") && err.contains("x1.vref"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn osdi_load_enforces_captured_sidecar_before_opening_replacement() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("model.osdi");
+        std::fs::write(&path, b"original")?;
+        let sidecar = path.with_added_extension("sha256");
+        std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
+        let request = LibraryRequest::from_sidecar(&path, false)?;
+        std::fs::write(&path, b"replaced")?;
+        std::fs::write(&sidecar, compile::osdi_sha256(&path)?)?;
+        let error = crate::front::ModelRouter::load_libraries(
+            &[request],
+            &ModelCache::default(),
+            |_, _| panic!("unexpected native load"),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osdi_receipts_apply_to_plan_and_worker_cache_hits() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("resistor.osdi");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(source)
+            .args(["-lm", "-o"])
+            .arg(&path)
+            .status()?
+            .success());
+        let sidecar = path.with_added_extension("sha256");
+        let digest = compile::osdi_sha256(&path)?;
+        std::fs::write(&sidecar, format!("{digest}\r\n"))?;
+        let file = dir.0.join("test.sp");
+        std::fs::write(&file, "models\npre_osdi resistor.osdi\nR1 in 0 1k\n")?;
+        let cards = crate::cards::Cards::load(&file)?;
+        let flags = BTreeMap::new();
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let worker = ModelCache::default();
+        let point = plan.point(0, &worker)?;
+        assert_eq!(point.osdi_libraries[0].sha256(), Some(digest.as_str()));
+        std::fs::write(sidecar, "0".repeat(64))?;
+        for cache in [&plan.models, &worker] {
+            let error = plan.point(0, cache).err().unwrap().to_string();
+            assert!(error.contains("SHA-256 mismatch"), "{error}");
+        }
         Ok(())
     }
 

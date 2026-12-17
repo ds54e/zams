@@ -671,6 +671,46 @@ impl HelixLu {
             && super::same_stamp(values, &self.input[..values.len()])
     }
 
+    // At fixed k, compare the *assembled* Jacobian with the exact CSC that
+    // produced L/U. Skip whole unchanged runs before inspecting individual
+    // columns. A broad change is cheaper to load on the ordinary parallel path.
+    pub(crate) fn changed_jacobian_columns(
+        &self,
+        values: &[f64],
+        iter: usize,
+        changed: &mut Vec<usize>,
+    ) -> bool {
+        changed.clear();
+        let pattern = &self.symbolic.pattern;
+        let limit = pattern.n / 4;
+        if iter == 0
+            || self.force_factor(iter)
+            || !self.has_unscaled_input()
+            || values.len() + 1 != self.input.len()
+            || limit <= 1
+        {
+            return false;
+        }
+        let same = |range: std::ops::Range<usize>| {
+            super::same_stamp(&values[range.clone()], &self.input[range])
+        };
+        for first in (0..pattern.n).step_by(WIDTH) {
+            let end = (first + WIDTH).min(pattern.n);
+            if same(pattern.col_ptr[first]..pattern.col_ptr[end]) {
+                continue;
+            }
+            for j in first..end {
+                if !same(pattern.column(j)) {
+                    changed.push(j);
+                    if changed.len() == limit {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
     }
@@ -1007,8 +1047,14 @@ impl HelixLu {
                     break;
                 }
                 let (prev, cur) = self.levels.split_at_mut(l);
-                let lanes = workers_for(workers, self.symbolic.level_work[l], 1024);
-                parallel_batches(&mut cur[0], lanes, |panel| {
+                // A few fill-heavy panels near the root can exceed the work
+                // grain but offer little parallelism. Keep them on the caller.
+                let lanes = if cur[0].len() <= 4 {
+                    1
+                } else {
+                    workers_for(workers, self.symbolic.level_work[l], 1024)
+                };
+                let update = |panel: &mut Panel| {
                     panel.update(
                         prev,
                         &self.symbolic.position,
@@ -1017,7 +1063,12 @@ impl HelixLu {
                         &self.scaled_input_changed,
                     );
                     Ok(())
-                })?;
+                };
+                if lanes == 1 {
+                    cur[0].iter_mut().try_for_each(update)?;
+                } else {
+                    parallel_batches(&mut cur[0], lanes, update)?;
+                }
                 for panel in &cur[0] {
                     self.ratios[panel.pattern.tree_index] = panel.ratio;
                     ok &= panel.ratio != 0.;
@@ -2325,6 +2376,72 @@ mod tests {
         assert!(lu.refactor(&values).is_err());
         values[1] = -0.5;
         lu.factor(&values).unwrap();
+    }
+
+    #[test]
+    fn narrow_levels_and_fixed_k_jacobians_match_fresh_lu_at_zero_ulp() -> Result<()> {
+        // Three panels per level, with enough fill to exceed even 20 work
+        // grains near the root. Keep the factor above the compact limit.
+        const BLOCK: usize = 28;
+        let n = BLOCK * 3 * WIDTH;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|j| j * BLOCK).collect(),
+            row_idx: (0..n)
+                .flat_map(|j| {
+                    let base = j / BLOCK * BLOCK;
+                    base..base + BLOCK
+                })
+                .collect(),
+        };
+        let plan = HelixLu::newton_plan(&pattern)?;
+        assert!(plan.compact.is_none());
+        assert_eq!(plan.levels.last().unwrap().len(), 3);
+        assert!(plan.level_work.last().unwrap() >= &(20 * 1024));
+        let mut fresh = HelixLu::from_newton_plan(plan.clone(), 1);
+        for workers in [1, 20] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            let mut values: Vec<_> = (0..n)
+                .flat_map(|j| (0..BLOCK).map(move |i| if j % BLOCK == i { 8. } else { -0.03125 }))
+                .collect();
+            let first = plan.perm[0];
+            let lower = first * BLOCK + plan.row_perm[1] % BLOCK;
+            values[lower] = 0.;
+            lu.factor(&values)?;
+            let mut changed = Vec::new();
+            assert!(!lu.changed_jacobian_columns(&values, 0, &mut changed));
+            assert!(!lu.changed_jacobian_columns(
+                &values,
+                super::super::REPIVOT_ITER,
+                &mut changed
+            ));
+            for (iter, slot, v) in [
+                (1, lower, -0.),
+                (2, values.len() - 1, 8_f64.next_up()),
+                (3, lower, -0.125),
+            ] {
+                values[slot] = v;
+                assert!(lu.changed_jacobian_columns(&values, iter, &mut changed));
+                assert_eq!(changed, [slot / BLOCK]);
+                let before = lu.stats.updated_columns;
+                lu.update(iter, Some(&changed), |s| values[s])?;
+                assert!((1..=BLOCK as u64).contains(&(lu.stats.updated_columns - before)));
+                fresh.factor(&values)?;
+                assert!(!lu.fallback && !fresh.fallback);
+                assert_eq!(factors(&lu), factors(&fresh));
+                assert_eq!(
+                    lu.stats.min_pivot_ratio.to_bits(),
+                    fresh.stats.min_pivot_ratio.to_bits()
+                );
+                let solve = |f: &HelixLu| {
+                    let mut x = [1., -0., 0.125].repeat(n / 3);
+                    f.solve(&mut x, &mut vec![0.; n]);
+                    x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+                };
+                assert_eq!(solve(&lu), solve(&fresh));
+            }
+        }
+        Ok(())
     }
 
     #[test]

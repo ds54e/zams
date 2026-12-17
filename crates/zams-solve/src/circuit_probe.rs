@@ -1,13 +1,13 @@
-//! Exact residuals for modified Newton probes on large limiter banks.
-//! A probe never requests derivatives and never publishes endpoint charges.
+//! Exact replay for large limiter banks. Residual probes and direct Newton
+//! Jacobians have separate caches and never publish endpoint charges.
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::linear::workers_for;
+use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC};
 use zams_osdi::{abi, OsdiArena, OsdiStateSnapshot};
 
 pub(super) fn replayable_limiters(arenas: &[OsdiArena]) -> bool {
-    arenas.len() >= 512
+    !arenas.is_empty()
         && arenas.iter().all(|a| {
             let report = a.purity_report();
             a.num_states() > 0
@@ -31,6 +31,7 @@ struct Job {
     // Keep the bias and limiter keys contiguous in callback order.
     inputs: Box<[u64]>,
     pin_count: usize,
+    descriptors: usize,
     refreshed: u64,
     limited: bool,
     bound: f64,
@@ -39,6 +40,7 @@ struct Job {
 #[derive(Debug)]
 pub(super) struct ProbeCache {
     devices: Vec<Device>,
+    jacobian: Option<Jacobian>,
     jobs: Vec<Job>,
     rows: Vec<Row>,
     row_pins: Vec<usize>,
@@ -61,6 +63,7 @@ enum Reuse {
 #[derive(Debug)]
 struct Device {
     image: OsdiStateSnapshot,
+    voltage_rows: Box<[u32]>,
     retry: Option<OsdiStateSnapshot>,
     key_len: usize,
     calls: u64,
@@ -70,23 +73,49 @@ struct Device {
 }
 
 impl Device {
+    fn new(arena: &OsdiArena, jacobian: bool) -> Self {
+        Self {
+            image: arena.snapshot_states(),
+            voltage_rows: if jacobian {
+                arena.scatter().local_to_external.clone().into_boxed_slice()
+            } else {
+                Box::default()
+            },
+            retry: None,
+            key_len: arena.active_nodes() + 1 + arena.num_states(),
+            calls: 0,
+            reuse: Reuse::Invalid,
+            limited: false,
+            bound: f64::INFINITY,
+        }
+    }
+
     fn evaluate(
         &mut self,
         arena: &mut OsdiArena,
-        rows: &[usize],
+        layout: &osdi::BoundLayout,
         values: &mut [[f64; 4]],
         input: &mut [u64],
         point: ProbePoint<'_>,
+        derivatives: &mut [[f64; 1]],
     ) -> Result<bool> {
+        let rows = layout.rows();
         // BSIM4 has explicit limiter state. A rollback can restore different
         // state at identical bias, even when the only difference is -0.
-        let ProbePoint { x, t, gmin } = point;
+        let ProbePoint {
+            x,
+            t,
+            gmin,
+            k,
+            same_stage,
+        } = point;
         let (bias, state) = input.split_at_mut(rows.len() + 1);
         let voltages = rows.iter().map(|&i| x[i].to_bits()).chain([gmin.to_bits()]);
         // A time-independent stamp need not promise time-independent state
         // writes. Only replay a transition at its exact original time.
         let transition = self.reuse == Reuse::Transition(t.to_bits());
-        let candidate = (transition || self.reuse == Reuse::Stationary)
+        let candidate = same_stage
+            && (transition || self.reuse == Reuse::Stationary)
             && bias.iter().copied().eq(voltages.clone());
         // Preserve the output image only while checking a possible retry.
         // Ordinary probes can refresh both snapshots in the same storage.
@@ -102,9 +131,7 @@ impl Device {
             &mut self.image
         };
         let history = incoming.state_values();
-        let matches =
-            |bits: &[u64], v: &[f64]| bits.iter().copied().eq(v.iter().map(|v| v.to_bits()));
-        if candidate && matches(state, history) {
+        if candidate && matches_bits(state, history) {
             if transition {
                 arena.restore(&self.image).map_err(native_error)?;
             }
@@ -118,16 +145,33 @@ impl Device {
         for (dst, v) in state.iter_mut().zip(history) {
             *dst = v.to_bits();
         }
-        let out = arena
-            .eval_dae_mapped(
+        let flags = abi::ANALYSIS_TRAN | abi::ENABLE_LIM;
+        let out = if let Some(k) = k {
+            arena.eval_mapped_stamp(
                 x,
-                rows,
+                &self.voltage_rows,
                 t,
-                abi::ANALYSIS_TRAN | abi::ENABLE_LIM,
+                flags,
                 gmin,
-                false,
+                zams_osdi::MappedStamp::Transient(k),
             )
-            .map_err(native_error)?;
+        } else {
+            arena.eval_dae_mapped(x, rows, t, flags, gmin, false)
+        }
+        .map_err(native_error)?;
+        if let Some(k) = k {
+            // Fold reactive entries before reducing duplicate descriptors,
+            // exactly as the combined transient scatter does.
+            for (i, (dst, (_, _, reactive))) in
+                derivatives.iter_mut().zip(layout.entries()).enumerate()
+            {
+                let mut v = out.jr[i];
+                if reactive && !out.jq.is_empty() {
+                    v += k * out.jq[i];
+                }
+                dst[0] = v;
+            }
+        }
         self.limited = out.limited;
         self.bound = out.bound_step.unwrap_or(f64::INFINITY);
         for (j, dst) in values.iter_mut().enumerate() {
@@ -140,7 +184,7 @@ impl Device {
         }
         if !self.limited {
             arena.snapshot_states_into(&mut self.image);
-            self.reuse = if matches(state, self.image.state_values()) {
+            self.reuse = if matches_bits(state, self.image.state_values()) {
                 Reuse::Stationary
             } else {
                 Reuse::Transition(t.to_bits())
@@ -155,25 +199,31 @@ struct ProbePoint<'a> {
     x: &'a [f64],
     t: f64,
     gmin: f64,
+    k: Option<f64>,
+    same_stage: bool,
+}
+
+fn matches_bits(bits: &[u64], values: &[f64]) -> bool {
+    bits.iter().copied().eq(values.iter().map(|v| v.to_bits()))
 }
 
 // Private rows have a rounding boundary at each batch. A nonprivate
 // row confined to one batch can also cache its entire sum.
 #[derive(Debug)]
-struct BatchSum {
+struct BatchSum<const N: usize> {
     batch: usize,
     contributors: u64,
     end: usize,
-    sum: [f64; 4],
+    sum: [f64; N],
 }
 
 #[derive(Debug)]
-struct Row {
+struct Row<const N: usize = 4> {
     pins: std::ops::Range<usize>,
-    batches: Box<[BatchSum]>,
+    batches: Box<[BatchSum<N>]>,
 }
 
-impl Row {
+impl<const N: usize> Row<N> {
     fn prepare(
         mut terms: Vec<(usize, usize)>,
         private: bool,
@@ -195,7 +245,7 @@ impl Row {
                             .iter()
                             .fold(0, |mask, &(i, _)| mask | (1 << (i % BATCH))),
                         end,
-                        sum: [0.; 4],
+                        sum: [0.; N],
                     }
                 })
                 .collect()
@@ -213,10 +263,10 @@ impl Row {
         }
     }
 
-    fn sum(&mut self, pins: &[usize], values: &[[f64; 4]], dirty: &[u64]) -> [f64; 4] {
+    fn sum(&mut self, pins: &[usize], values: &[[f64; N]], dirty: &[u64]) -> [f64; N] {
         let pins = &pins[self.pins.clone()];
         let reduce = |terms: &[usize]| {
-            let mut sum = [0.; 4];
+            let mut sum = [0.; N];
             for &pin in terms {
                 for (a, v) in sum.iter_mut().zip(values[pin]) {
                     *a += v;
@@ -233,7 +283,7 @@ impl Row {
             }
             return only.sum;
         }
-        let mut sum = [0.; 4];
+        let mut sum = [0.; N];
         let mut start = 0;
         for group in &mut self.batches {
             if dirty[group.batch] & group.contributors != 0 {
@@ -248,20 +298,29 @@ impl Row {
     }
 }
 
+// The direct CSC path has one accumulator per coordinate. Keep the
+// descriptor streams separate from the four per-pin residual fields.
+#[derive(Debug)]
+struct Jacobian {
+    stage: Option<(u64, u64)>,
+    slots: Vec<Row<1>>,
+    indices: Vec<usize>,
+    values: Vec<[f64; 1]>,
+    csc: Vec<usize>,
+    corrections: Vec<[f64; 2]>,
+    checkpoint: (usize, OsdiStateSnapshot),
+}
+
 impl ProbeCache {
     pub(super) fn new(core: &Core, arenas: &osdi::Arenas) -> Self {
+        Self::build(core, arenas, None)
+    }
+
+    fn build(core: &Core, arenas: &osdi::Arenas, matrix: Option<&Matrix>) -> Self {
         let devices: Vec<_> = arenas
             .devices
             .iter()
-            .map(|a| Device {
-                image: a.snapshot_states(),
-                retry: None,
-                key_len: a.active_nodes() + 1 + a.num_states(),
-                calls: 0,
-                reuse: Reuse::Invalid,
-                limited: false,
-                bound: f64::INFINITY,
-            })
+            .map(|a| Device::new(a, matrix.is_some()))
             .collect();
         let mut pins = 0;
         let mut terms = vec![Vec::new(); core.init.len()];
@@ -320,7 +379,44 @@ impl ProbeCache {
                 Row::prepare(row, private, &colors, &mut row_pins)
             })
             .collect();
+        let jacobian = matrix.map(|a| {
+            let csc = crate::sparse_lu::CscPattern::from_matrix(a)
+                .unwrap()
+                .csr_to_csc;
+            let mut terms = vec![Vec::new(); a.nnz()];
+            let mut count = 0;
+            for (id, layout) in core.layouts.iter().enumerate() {
+                for (r, c, _) in layout.entries() {
+                    if r != GROUND && c != GROUND {
+                        terms[csc[a.slot(r.0, c.0)]].push((id, count));
+                    }
+                    count += 1;
+                }
+            }
+            let mut indices = Vec::with_capacity(count);
+            let slots = terms
+                .into_iter()
+                .map(|terms| {
+                    let private = terms
+                        .chunk_by(|a, b| a.0 / BATCH == b.0 / BATCH)
+                        .take(5)
+                        .count()
+                        > 4;
+                    Row::prepare(terms, private, &colors, &mut indices)
+                })
+                .collect();
+            Jacobian {
+                stage: None,
+                slots,
+                indices,
+                csc,
+                values: vec![[0.]; count],
+                corrections: vec![[0.; 2]; a.dim()],
+                checkpoint: (0, arenas.devices[0].snapshot_states()),
+            }
+        });
         Self {
+            jacobian,
             jobs: devices
                 .chunks(JOB)
                 .zip(core.layouts.chunks(JOB))
@@ -329,6 +425,11 @@ impl ProbeCache {
                     Job {
                         inputs: vec![0; size].into_boxed_slice(),
                         pin_count: layouts.iter().map(|layout| layout.rows().len()).sum(),
+                        descriptors: if matrix.is_some() {
+                            layouts.iter().map(|l| l.entries().len()).sum()
+                        } else {
+                            0
+                        },
                         refreshed: 0,
                         limited: false,
                         bound: f64::INFINITY,
@@ -361,6 +462,30 @@ impl ProbeCache {
         t: f64,
         x: &[f64],
     ) -> Result<bool> {
+        let corrected = self.gather(
+            core,
+            arenas,
+            n,
+            workers,
+            ProbePoint {
+                x,
+                t,
+                gmin: core.gmin,
+                k: None,
+                same_stage: true,
+            },
+        )?;
+        Ok(n.limited || corrected)
+    }
+
+    fn gather(
+        &mut self,
+        core: &Core,
+        arenas: &mut osdi::Arenas,
+        n: &mut Native,
+        workers: usize,
+        point: ProbePoint<'_>,
+    ) -> Result<bool> {
         let _eval = crate::profiling::Stage::Eval.enter();
         let start = Instant::now();
         let workers = workers_for(workers, self.devices.len(), BATCH);
@@ -368,10 +493,16 @@ impl ProbeCache {
         // that case the next successful pass must rebuild every sum.
         let reuse = std::mem::take(&mut self.sums_valid);
         let mut rest = self.values.as_mut_slice();
+        let mut derivatives = self
+            .jacobian
+            .as_mut()
+            .map_or(&mut [][..], |j| j.values.as_mut_slice());
         let buffers = self.jobs.iter_mut().map(|job| {
             let (values, tail) = std::mem::take(&mut rest).split_at_mut(job.pin_count);
             rest = tail;
-            (job, values)
+            let (jac, tail) = std::mem::take(&mut derivatives).split_at_mut(job.descriptors);
+            derivatives = tail;
+            (job, values, jac)
         });
         let jobs = self
             .devices
@@ -379,15 +510,10 @@ impl ProbeCache {
             .zip(arenas.devices.chunks_mut(JOB))
             .zip(core.layouts.chunks(JOB))
             .zip(buffers);
-        let point = ProbePoint {
-            x,
-            t,
-            gmin: core.gmin,
-        };
-        crate::linear::parallel_jobs(
+        parallel_jobs(
             jobs,
             workers,
-            |(((devices, arenas), layouts), (job, mut values))| {
+            |(((devices, arenas), layouts), (job, mut values, mut jac))| {
                 let mut refreshed = 0;
                 let mut limited = false;
                 let mut bound = f64::INFINITY;
@@ -398,7 +524,14 @@ impl ProbeCache {
                     let (pins, tail) = values.split_at_mut(rows.len());
                     let (key, rest) = inputs.split_at_mut(d.key_len);
                     inputs = rest;
-                    refreshed |= u64::from(d.evaluate(a, rows, pins, key, point)?) << i;
+                    let count = if point.k.is_some() {
+                        layout.entries().len()
+                    } else {
+                        0
+                    };
+                    let (entries, next) = jac.split_at_mut(count);
+                    jac = next;
+                    refreshed |= u64::from(d.evaluate(a, layout, pins, key, point, entries)?) << i;
                     limited |= d.limited;
                     bound = bound.min(d.bound);
                     values = tail;
@@ -430,17 +563,93 @@ impl ProbeCache {
         }
         n.tral_stats.active_evals += calls;
         n.tral_stats.total_device_evals += calls;
-        for ((f, q), row) in n.f.iter_mut().zip(&mut n.q).zip(&mut self.rows) {
+        for (i, ((f, q), row)) in n.f.iter_mut().zip(&mut n.q).zip(&mut self.rows).enumerate() {
             let [current, charge, lr, lq] =
                 row.sum(&self.row_pins, &self.values, &self.dirty_batches);
             *f = current;
             *q = charge;
+            if let Some(j) = &mut self.jacobian {
+                j.corrections[i] = [lr, lq];
+            }
             corrected |= lr != 0. || lq != 0.;
+        }
+        if let Some(j) = &mut self.jacobian {
+            // Partition only between complete CSC sums. A high-fanout
+            // coordinate always has one writer and the same reduction tree.
+            let lanes = workers_for(workers, n.jr.len(), CHUNK_CSC);
+            let chunks = j
+                .slots
+                .chunks_mut(CHUNK_CSC)
+                .zip(n.jr.chunks_mut(CHUNK_CSC));
+            parallel_jobs(chunks, lanes, |(slots, output)| {
+                for (slot, dst) in slots.iter_mut().zip(output) {
+                    *dst = slot.sum(&j.indices, &j.values, &self.dirty_batches)[0];
+                }
+                Ok(())
+            })?;
         }
         self.sums_valid = true;
         self.elapsed += start.elapsed();
         self.passes += 1;
-        Ok(n.limited || corrected)
+        Ok(corrected)
+    }
+}
+
+impl Workspace {
+    pub(super) fn stamp_cached_jacobian(
+        &mut self,
+        core: &Core,
+        arenas: &mut osdi::Arenas,
+        t: f64,
+        x: &[f64],
+        k: f64,
+        history: &[f64],
+    ) -> Result<bool> {
+        let cache = self
+            .jacobian_cache
+            .get_or_insert_with(|| Box::new(ProbeCache::build(core, arenas, Some(&self.matrix))));
+        let native = self.native.as_mut().unwrap();
+        let j = cache.jacobian.as_mut().unwrap();
+        // A pool may be shared with another workspace. Restoring one current
+        // state image advances its generation without moving any limiter.
+        arenas.devices[0].snapshot_states_into(&mut j.checkpoint.1);
+        arenas.restore(std::slice::from_ref(&j.checkpoint))?;
+        native.generation = None;
+        let stage = (t.to_bits(), k.to_bits());
+        // On failure a partially refreshed cache cannot certify any device.
+        let same_stage = j.stage.take() == Some(stage);
+        let point = ProbePoint {
+            x,
+            t,
+            gmin: core.gmin,
+            k: Some(k),
+            same_stage,
+        };
+        self.jacobian_corrected = cache.gather(core, arenas, native, self.workers, point)?;
+        let j = cache.jacobian.as_mut().unwrap();
+        j.stage = Some(stage);
+
+        // Keep the separate rounding boundaries of Native::delta_system.
+        // Only the device portion of each slot is cached: switch conductances,
+        // sources and history can change independently of the device bias.
+        for &(i, col, slot) in &self.linear_terms {
+            let g = self.frozen_linear[slot].1;
+            native.jr[j.csc[slot]] += g;
+            self.rhs[i] -= g * x[col];
+        }
+        for (slot, c) in self.rc.capacitance() {
+            native.jr[j.csc[slot]] += k * c;
+        }
+        for (i, b) in self.rhs.iter_mut().enumerate() {
+            let [lr, lq] = j.corrections[i];
+            *b += lr - native.f[i];
+            core.q.subtract_linear(i, x, k, b);
+            *b += k * (lq - native.q[i]);
+            if let Some(h) = history.get(i) {
+                *b += h;
+            }
+        }
+        Ok(native.limited)
     }
 }
 
@@ -538,6 +747,60 @@ mod tests {
             Ok(trace)
         };
         assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn small_limiter_endpoint_reuses_only_the_verified_sample() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let pin = b.node("out");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        let circuit = b.build()?;
+        let run = |workers, reuse| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            // The device lacks permission for reuse across different times.
+            let core = Arc::make_mut(&mut c.core);
+            assert!(core.replayable_limiters && !core.large_limiter_bank());
+            core.pure_osdi_transient = false;
+            core.replayable_limiters = reuse;
+            let mut bits = Vec::new();
+            for (time, bias, restore) in [
+                (0., 0., false),
+                (-0., 0., false),
+                (0., -0., false),
+                (0., 0., true),
+            ] {
+                let (x, report) = c
+                    .factored_stage(0., &[0.], 1., &[0.], &Backend::Sparse, &mut None)
+                    .map_err(|e| e.cause)?;
+                assert_eq!(x[0].to_bits(), 0);
+                if restore {
+                    c.native_restore(&c.native_snapshot())?;
+                }
+                let before = c.newton_timing().osdi_residual_evals;
+                let sample = c.sample_endpoint(time, &[bias], report, true)?;
+                let hit = reuse && time.to_bits() == 0 && bias.to_bits() == 0 && !restore;
+                assert_eq!(
+                    c.newton_timing().osdi_residual_evals - before,
+                    u64::from(!hit)
+                );
+                let image = sample.native.unwrap();
+                bits.extend(
+                    sample
+                        .flow
+                        .iter()
+                        .chain(&sample.charge)
+                        .chain(image[0].1.state_values())
+                        .map(|v| v.to_bits()),
+                );
+            }
+            Ok(bits)
+        };
+        let reference = run(1, false)?;
+        for workers in [1, 20] {
+            assert_eq!(reference, run(workers, true)?);
+        }
         Ok(())
     }
 
@@ -710,6 +973,173 @@ mod tests {
             let w = c.workspace.lock().unwrap();
             assert!(w.probe_cache.is_none());
             assert!(w.chords.rollbacks > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eight_row_transient_matches_fresh_jacobians_and_factors_at_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        for _ in 0..8 {
+            let pin = b.private_node();
+            for _ in 0..160 {
+                b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+            }
+        }
+        let circuit = b.build()?;
+        let run = |workers, cached: bool| -> Result<_> {
+            let mut template = circuit.clone();
+            if !cached {
+                Arc::make_mut(&mut template.core).replayable_limiters = false;
+            }
+            let mut c = template.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.workspace.lock().unwrap().full_newton = true;
+            if !cached {
+                c.sparse_lu_mode = crate::SparseLuMode::FullFactorPerStage;
+            }
+            let mut x = vec![0.; 8];
+            x[0] = -0.;
+            let mut bits = Vec::new();
+            // Only row zero crosses the slope change. Repeat a bias, then
+            // change k, keeping the seven idle rows available for reuse.
+            for (step, (drive, k)) in [(1024., 1.), (1025., 1.), (1025., 1.), (512., 2.)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut history = [0.; 8];
+                history[0] = 160. * drive / 262144.;
+                let t = step as f64 + 1.;
+                let (y, report) = c
+                    .factored_stage(t, &x, k, &history, &Backend::Auto, &mut None)
+                    .map_err(|e| e.cause)?;
+                bits.push(report.iterations as u64);
+                let sample = c.sample_endpoint(t, &y, report, true)?;
+                bits.extend(
+                    y.iter()
+                        .chain(&sample.flow)
+                        .chain(&sample.charge)
+                        .map(|v| v.to_bits()),
+                );
+                for (_, state) in sample.native.unwrap().iter() {
+                    bits.extend(state.state_values().iter().map(|v| v.to_bits()));
+                }
+                x = y;
+            }
+            assert!(c.sparse_calls().0 > 0);
+            Ok((bits, c.tral_stats().active_evals))
+        };
+        let (reference, calls) = run(1, false)?;
+        for workers in [1, 20] {
+            let (bits, actual) = run(workers, true)?;
+            assert_eq!(bits, reference);
+            assert!(actual < calls);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jacobian_replay_matches_fresh_scatter_and_limiter_bits_at_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let rail = b.node("rail");
+        let gate = b.node("gate");
+        b.resistor(gate, rail, 137.);
+        b.capacitor(gate, rail, 1.3e-4);
+        for i in 0..1281 {
+            let pin = if i == 0 { gate } else { rail };
+            // Tied terminals contribute multiple derivatives to one CSC slot.
+            let other = if i % 5 == 1 { rail } else { GROUND };
+            b.add_osdi_instance("limiter", &[], &[], &[], &[pin, other], 27.)?;
+        }
+        let circuit = b.build()?;
+        assert!(circuit.core.replayable_limiters && circuit.core.pure_osdi_transient);
+        let run = |workers, cached: bool| -> Result<_> {
+            let mut template = circuit.clone();
+            if !cached {
+                Arc::make_mut(&mut template.core).replayable_limiters = false;
+            }
+            let mut c = template.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut x = c.initial();
+            let mut w = c.workspace.lock().unwrap();
+            let Workspace { sparse, matrix, .. } = &mut *w;
+            CachedNewtonLu::prepare(
+                &mut sparse[0],
+                matrix,
+                &Backend::Sparse,
+                workers,
+                &c.core.newton_plan,
+            )?;
+            if w.use_fused() {
+                w.prepare_fused(&c.core);
+            }
+            let pool = w.native.as_ref().unwrap().pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            w.mode = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let mut trace = Vec::new();
+            let mut k = 1_f64;
+            let mut t = 1_f64;
+            for step in 0..15 {
+                match step {
+                    2 => {
+                        w.native.as_mut().unwrap().save_chord_history(&mut arenas)?;
+                        x[gate.0] = -0.;
+                    }
+                    3 => w
+                        .native
+                        .as_ref()
+                        .unwrap()
+                        .restore_chord_history(&mut arenas)?,
+                    6 => k = k.next_up(),
+                    7 => Arc::make_mut(&mut c.core).gmin = -0.,
+                    8 => t = t.next_up(),
+                    10 => x[gate.0] = 1020. / 262144.,
+                    12 => x[gate.0] = 1025. / 262144.,
+                    _ => (),
+                }
+                let before = w.native.as_ref().unwrap().tral_stats.active_evals;
+                w.direct_csc = true;
+                w.stamp_newton(
+                    &c,
+                    t,
+                    &x,
+                    Equation::Transient(k, &x),
+                    Some(&mut arenas),
+                    true,
+                );
+                if let Some(e) = w.native_error.take() {
+                    return Err(e);
+                }
+                assert!(w.direct_csc);
+                let n = w.native.as_ref().unwrap();
+                let calls = n.tral_stats.active_evals - before;
+                let expected = match step {
+                    1 | 3 | 5 | 9 | 14 => 0,
+                    2 | 4 | 10..=13 => 1,
+                    _ => 1281,
+                };
+                assert_eq!(calls, if cached { expected } else { 1281 }, "step {step}");
+                assert_eq!(n.limited, matches!(step, 10 | 11));
+                trace.extend([n.bound_step.to_bits(), u64::from(n.limited)]);
+                for field in [&n.f, &n.q, &n.jr, &w.rhs] {
+                    trace.extend(field.iter().map(|v| v.to_bits()));
+                }
+                let image = arenas.devices[0].snapshot_states();
+                trace.extend(image.state_values().iter().map(|v| v.to_bits()));
+            }
+            drop(arenas);
+            drop(w);
+            let calls: u64 = c.tral_arena_stats().iter().map(|a| a.active_evals).sum();
+            assert_eq!(calls, c.tral_stats().active_evals);
+            Ok(trace)
+        };
+        let reference = run(1, false)?;
+        assert_eq!(run(20, false)?, reference);
+        for workers in [1, 20] {
+            assert_eq!(run(workers, true)?, reference);
         }
         Ok(())
     }

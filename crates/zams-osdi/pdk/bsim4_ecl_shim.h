@@ -47,6 +47,7 @@ typedef struct {
     double *CKTstates[2], *CKTrhs, *CKTrhsOld;
     int CKTmode, CKTnoncon, CKTcopyNodesets;
     void *size;
+    struct sBSIM4instance *instance;
     CKTnode node;
     bool limit, init, limited;
 } CKTcircuit;

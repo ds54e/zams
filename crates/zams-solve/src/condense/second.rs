@@ -64,43 +64,11 @@ fn blocks(a: &Matrix, pattern: &CscPattern, mut eligible: Vec<bool>) -> Vec<Vec<
             if !eligible[seed] || neighbors[seed].len() != degree {
                 continue;
             }
-            let mut group = vec![seed];
-            eligible[seed] = false;
-            let mut front = neighbors[seed].clone();
-            while group.len() < MAX_INTERIOR {
-                let next = front
-                    .iter()
-                    .copied()
-                    .filter(|&j| eligible[j])
-                    .map(|j| {
-                        let mut size = front.len() - 1;
-                        for i in &neighbors[j] {
-                            if !front.contains(i) && !group.contains(i) {
-                                size += 1;
-                            }
-                        }
-                        (size, j)
-                    })
-                    .min();
-                let Some((0..=MAX_FRONT, j)) = next else {
-                    break;
-                };
-                eligible[j] = false;
-                group.push(j);
-                front.retain(|&i| i != j);
-                for &i in &neighbors[j] {
-                    if !group.contains(&i) && !front.contains(&i) {
-                        front.push(i);
-                    }
-                }
-            }
+            let (mut group, front) = grow_block(&neighbors, &mut eligible, seed, MAX_FRONT);
             // Leave a representative for the global rank check even on
             // disconnected islands.
             if front.is_empty() {
                 group.pop();
-            }
-            for i in front {
-                eligible[i] = false;
             }
             if !group.is_empty() {
                 groups.push(group);

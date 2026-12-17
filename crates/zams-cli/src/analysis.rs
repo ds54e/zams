@@ -665,10 +665,54 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
     if requests.is_empty() {
         return Err("expected a .four card or --fundamental and --probe".into());
     }
+    // Size the sampling grid separately from the transient noise clock.
+    // Reading budgets eight samples per half-period of the specified band.
+    // A polynomial source can generate sums up to degree * highest input.
+    let mut sampling = config.clone();
+    let mut unbounded = false;
+    if fft {
+        for (device, _) in &deck.extra {
+            let crate::devices::Extra::Behavior { expr, .. } = device else {
+                continue;
+            };
+            let order = expr.forcing_harmonic_order();
+            if order == usize::MAX {
+                unbounded = true;
+            } else if order > 1 {
+                let mut tones = Vec::new();
+                expr.forcing_tones(&mut tones);
+                let band = tones.into_iter().fold(0., f64::max) * order as f64;
+                if band > sampling.noise_fmax.unwrap_or(0.) {
+                    sampling.noise_fmax = Some(band);
+                }
+            }
+        }
+    }
+    // Non-polynomial powers and PULSE/PWL corners can exceed any Nyquist limit.
+    // Check the requested band against the same accepted steps, without
+    // resampling them or changing the solver mesh.
+    let check_folding = fft && (unbounded || circuit.min_source_interval().is_finite());
     let mut readings = requests
         .iter()
-        .map(|r| crate::four::Reading::start(r, harmonics, fft, &deck, stop, &circuit, &mut config))
+        .map(|r| {
+            let mut start = |sampled| {
+                crate::four::Reading::start(
+                    r,
+                    harmonics,
+                    sampled,
+                    &deck,
+                    stop,
+                    &circuit,
+                    &mut sampling,
+                )
+            };
+            Ok((
+                start(fft)?,
+                check_folding.then(|| start(false)).transpose()?,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
+    config.max_step = sampling.max_step;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = crate::sim::start_transient(&deck, circuit, config, &resistances)?;
     let jumps = crate::sim::prepare_transient(&mut sim, &deck, &resistances)?;
@@ -682,16 +726,53 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
         &resistances,
         &mut [],
         |_, step, _, _| {
-            for r in &mut readings {
+            for (r, check) in &mut readings {
                 r.observe(step);
+                if let Some(dense) = check {
+                    dense.observe(step);
+                }
             }
             Ok(())
         },
     )?;
-    for r in readings {
-        spectrum_table(r.finish(&mut sim, &initial)?, table)?;
+    for (r, check) in readings {
+        let spectrum = match (r.finish(&mut sim, &initial), check) {
+            (Ok(fft), Some(check)) => {
+                let dense = check.finish(&mut sim, &initial)?;
+                // Keep phases, amplitudes and THD from one projection.
+                if fft_disagrees(&fft, &dense) {
+                    dense
+                } else {
+                    fft
+                }
+            }
+            // Folding can cancel sampled H1 before we have phasors to
+            // compare. Let the dense integral decide whether THD exists.
+            (Err(e), Some(check)) if e.to_string().starts_with("undefined THD for ") => {
+                check.finish(&mut sim, &initial)?
+            }
+            (result, _) => result?,
+        };
+        spectrum_table(spectrum, table)?;
     }
     Ok(())
+}
+
+fn fft_disagrees(fft: &crate::four::Spectrum, dense: &crate::four::Spectrum) -> bool {
+    // Compare phasors to one part per million per bin, allowing roundoff
+    // relative to the largest AC component even for nominally empty bins.
+    let peak = dense
+        .harmonics()
+        .skip(1)
+        .map(|(_, _, a, _)| a)
+        .fold(0., f64::max);
+    let floor = 64. * f64::EPSILON * peak;
+    fft.harmonics()
+        .zip(dense.harmonics())
+        .any(|((_, _, a, p), (_, _, b, q))| {
+            let (sin, cos) = (p - q).to_radians().sin_cos();
+            (a * cos - b).hypot(a * sin) > floor + 1e-6 * b.abs()
+        })
 }
 
 fn spectrum_table(spectrum: crate::four::Spectrum, table: &mut Table) -> Result<()> {

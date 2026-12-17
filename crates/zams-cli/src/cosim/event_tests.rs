@@ -127,6 +127,9 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
                     return Err(format!("{backend}: expected {frame}, got {line}").into());
                 }
                 writeln!(reply.as_mut().unwrap(), "{answer}")?;
+                if script.len() == 0 {
+                    reply.take();
+                }
             }
             Ok(())
         })?;
@@ -449,6 +452,10 @@ fn vpi_peer(script: &str) -> Result<TrialResult> {
 }
 
 fn run_socket_peer(script: &str, map: &str, mode: &str) -> Result<TrialResult> {
+    socket_trials(script, map, mode)?()
+}
+
+fn socket_trials(script: &str, map: &str, mode: &str) -> Result<impl Fn() -> Result<TrialResult>> {
     let dir = Scratch::new()?;
     let path = dir.0.join("pad.sp");
     fs::write(&path, "pad\nVdd vdd 0 1\nR1 p 0 1k\n.tran 1p 128p\n.end\n")?;
@@ -499,7 +506,71 @@ def request(body):
             vpi: Some((PathBuf::new(), schema)),
         }),
     )?;
-    session.run(&runner, session.bind(&decks, &flags, false, 0)?, None)
+    Ok(move || session.run(&runner, session.bind(&decks, &flags, false, 0)?, None))
+}
+
+#[test]
+fn vpi_v1_slow_banner_leaves_a_full_first_frame_budget() -> Result<()> {
+    // Each startup read makes progress, but the handshake as a whole
+    // takes longer than the budget for a single post-banner frame.
+    run_socket_peer(
+        r#"
+import time
+send(b"ZAMS_")
+time.sleep(2.6)
+send(b"COSIM_VPI_")
+time.sleep(2.6)
+send(b"V1\nZAMS_COSIM 0\n")
+check(reader.readline() == b"0\n")
+check(request("0 1") == 0)
+check(request("128") == 0)
+check(request("128 0") == 0)
+"#,
+        r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#,
+        "sampled",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_stalled_banner_is_a_peer_start_error() {
+    let err = vpi_peer(
+        r#"
+send(b"ZAMS_COSIM_VPI_")
+reader.read()
+"#,
+    )
+    .unwrap_err();
+    assert!(err.is::<PeerStartError>(), "{err}");
+    assert!(
+        err.to_string().contains("timed out waiting for VPI shim"),
+        "{err}"
+    );
+}
+
+#[test]
+fn vpi_v1_trickling_open_times_out_before_newline() {
+    let err = vpi_peer(
+        r#"
+import time
+send(b"ZAMS_COSIM_VPI_V1\n")
+for part in [b"ZAMS_", b"COSIM ", b"0"]:
+    send(part)
+    time.sleep(2)
+# A reader that renews on partial progress will reach this malformed line.
+send(b" invalid\n")
+reader.read()
+"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        err.to_string(),
+        "timed out waiting for complete VPI frame awaiting OPEN"
+    );
 }
 
 const PRIVATE_GRANT: &str = r#"
@@ -676,5 +747,304 @@ for tick in range(0, 129, 32):
     let fragmented = run(true)?;
     assert_eq!(combined.event_hash, fragmented.event_hash);
     assert_eq!(combined.trajectory_hash, fragmented.trajectory_hash);
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_eof_before_final_ack_aborts_even_if_peer_stays_alive() {
+    for (prefix, why) in [
+        (
+            r#"send(b"ZAMS_COSIM_VPI_")"#,
+            "missing ZAMS_COSIM_VPI_V1 banner",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")"#,
+            "EOF awaiting OPEN",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+check(request("0") == 0)"#,
+            "EOF awaiting DRIVE",
+        ),
+    ] {
+        let script = format!("{prefix}\nos.close(fd)\nimport time\ntime.sleep(30)");
+        let err = vpi_peer(&script).unwrap_err();
+        assert!(err.to_string().contains(why), "{prefix}: {err}");
+    }
+}
+
+#[test]
+fn vpi_v1_rejects_out_of_order_and_trailing_frames() {
+    let map = r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#;
+    for (frames, tail, why) in [
+        ("0 1", "", "expected OPEN"),
+        ("0|0", "", "expected DRIVE"),
+        ("0|1 1", "", "expected DRIVE"),
+        ("0|0 1|0", "", "expected OPEN"),
+        ("0|0 1|128|128 0|128", "", "after final ACK"),
+        ("0|0 1|128|128 0", "Z", "after final ACK"),
+    ] {
+        let script = format!(
+            r#"
+frames = b"".join(b"ZAMS_COSIM " + frame + b"\n" for frame in b"{frames}".split(b"|"))
+send(b"ZAMS_COSIM_VPI_V1\n" + frames + b"{tail}")
+# Close after the final four replies even if a trailing partial
+# frame would otherwise leave both peers waiting for another byte.
+reader.read(8)
+"#
+        );
+        let err = run_socket_peer(&script, map, "sampled").unwrap_err();
+        assert!(err.to_string().contains(why), "{frames}: {err}");
+    }
+}
+
+#[test]
+fn vpi_v1_event_preemption_is_independent_of_packet_boundaries() -> Result<()> {
+    let map = r#"{"d2a":[{"port":"d","node":"p"}],"a2d":[{"port":"a","node":"p"},{"port":"b","node":"p"}]}"#;
+    let run = |chunk| {
+        let script = format!(
+            r#"
+def transmit(data):
+    for start in range(0, len(data), {chunk}):
+        send(data[start:start+{chunk}])
+transmit(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+tick = 0
+previous = 0
+while True:
+    drive = 1 - previous if tick < 4 else 0
+    transmit(f"ZAMS_COSIM {{tick}}\nZAMS_COSIM {{tick}} {{drive}}\n".encode())
+    check(reader.readline() == (b"11\n" if previous else b"00\n"))
+    previous = drive
+    grant = int(reader.readline())
+    if tick == 128:
+        check(grant == tick)
+        break
+    while grant < 0:
+        grant = request(f"{{-grant}} RENEW")
+    check(tick < grant <= 128)
+    tick = tick + 1 if tick < 4 else grant
+"#
+        );
+        run_socket_peer(&script, map, "event")
+    };
+    let combined = run(1024)?;
+    for chunk in [1, 7] {
+        let split = run(chunk)?;
+        assert_eq!(combined.event_hash, split.event_hash);
+        assert_eq!(combined.trajectory_hash, split.trajectory_hash);
+    }
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_shim_rejects_short_or_whitespace_padded_real_replies() -> Result<()> {
+    let dir = Scratch::new()?;
+    let source = dir.0.join("dut.sv");
+    fs::write(
+        &source,
+        "`timescale 1ps/1fs\nmodule dut(input [63:0] sense, output q); assign q = sense[0]; endmodule",
+    )?;
+    let flags = Flags::from([
+        ("--sync".into(), "vpi".into()),
+        ("--mode".into(), "sampled".into()),
+        ("--top".into(), "dut".into()),
+        ("--sv".into(), source.to_str().unwrap().into()),
+        ("--sv-backend".into(), "icarus".into()),
+        ("--sv-bin".into(), "iverilog".into()),
+    ]);
+    let map = Map::parse(
+        r#"{"sample_ps":1,"a2d_real":[{"port":"sense","node":"p"}],"d2a":[{"port":"q","node":"q"}]}"#,
+    )?;
+    let session = Session::new(&flags, map, PS, Clock::from_flags(&flags)?)?;
+    let runner = session.prepare_sv(&flags, &[])?;
+    for word in [
+        "0",
+        "+000000000000000",
+        " 0000000000000000",
+        "\n0000000000000000",
+    ] {
+        let mut frames = Vec::new();
+        let err = runner
+            .exchange_wire_lines(true, false, 128, |output, reply| {
+                let PeerOutput::Line(raw) = output else {
+                    return Err("unexpected text".into());
+                };
+                frames.push(raw.to_owned());
+                if frames.len() > 1 {
+                    return Err("shim accepted malformed reply".into());
+                }
+                // The host must reject malformed journal contents before
+                // the shim can consume even a prefix of the bad sense vector.
+                let answer = format!("0 {word}");
+                session.send_replay_reply(reply.as_mut().unwrap(), &answer, 0, false)
+            })
+            .unwrap_err();
+        assert_eq!(frames, ["ZAMS_COSIM 0\n"], "{word:?}");
+        assert!(
+            err.to_string().contains("16 hexadecimal digits"),
+            "{word:?}: {err}"
+        );
+    }
+    // Reuse the prepared image after all the failed sessions. The new child
+    // must read fresh replies and deliver each updated bit in the same tick.
+    let mut expected = [
+        ("ZAMS_COSIM 0", "0 3FF0000000000001"),
+        ("ZAMS_COSIM 0 1", "0"),
+        ("ZAMS_COSIM 1", "0 8000000000000000"),
+        ("ZAMS_COSIM 1 0", "0"),
+    ]
+    .into_iter();
+    runner.exchange_lines(|line, reply| {
+        let (frame, answer) = expected.next().ok_or("extra frame")?;
+        assert_eq!(line, frame);
+        session.send_replay_reply(reply.as_mut().unwrap(), answer, 0, answer == "0")?;
+        if expected.len() == 0 {
+            reply.take();
+        }
+        Ok(())
+    })?;
+    assert!(expected.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn vpi_merges_simultaneous_publications_by_slot_then_sequence() {
+    use zams_api::{AmsDrive, AmsDriverHandle, AmsSignalId};
+    let event = |time, part, slot, seq| AmsBoundaryEvent {
+        at: PhysTime(time),
+        part,
+        slot,
+        seq,
+        generation: 0,
+        driver: AmsDriverHandle {
+            net: AmsSignalId(slot as usize),
+            ordinal: 0,
+        },
+        drive: AmsDrive {
+            value: Logic::High.value(),
+            s0: 6,
+            s1: 6,
+        },
+    };
+    let a = vec![event(2, 0, 3, 1), event(2, 1, 1, 1)];
+    let b = vec![event(1, 1, 2, 2), event(2, 0, 1, 3), event(2, 0, 1, 2)];
+    for (mut events, batch) in [(a.clone(), b.clone()), (b, a)] {
+        events.extend(batch);
+        order_publications(&mut events);
+        assert_eq!(
+            events,
+            [
+                event(1, 1, 2, 2),
+                event(2, 0, 1, 2),
+                event(2, 0, 1, 3),
+                event(2, 0, 3, 1),
+                event(2, 1, 1, 1)
+            ]
+        );
+    }
+}
+
+#[test]
+fn frame_limit_includes_lf_and_distinguishes_partial_eof() -> Result<()> {
+    // One drive bit makes UNSETTLED the longest legal payload.
+    let prefix = r#"send(b"ZAMS_COSIM_VPI_V1\n")
+check(request("0") == 0)
+"#;
+    for (suffix, why) in [
+        (
+            r#"send(b"ZAMS_COSIM " + b"0"*20 + b" UNSETTLED\n")
+reader.read()"#,
+            "COSIM-OSC",
+        ),
+        (
+            r#"send(b"ZAMS_COSIM " + b"0"*21 + b" UNSETTLED\n")
+reader.read()"#,
+            "frame size limit",
+        ),
+        (r#"send(b"ZAMS_COSIM 0 1")"#, "missing LF"),
+        ("", "EOF awaiting DRIVE"),
+    ] {
+        let err = vpi_peer(&format!("{prefix}{suffix}")).unwrap_err();
+        assert!(err.to_string().contains(why), "{suffix}: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_reuses_prepared_peer_after_timeout_and_truncation() -> Result<()> {
+    let script = r#"
+import time
+with open(__file__ + ".runs", "ab") as runs:
+    run = runs.tell()
+    runs.write(b"x")
+send(b"ZAMS_COSIM_VPI_V1\n")
+check(request("0") == 0)
+if run == 1:
+    # Each fragment arrives inside the idle timeout. The full DRIVE
+    # misses its budget and must never be applied or acknowledged.
+    send(b"ZAMS_COSIM ")
+    time.sleep(2.6)
+    send(b"0 ")
+    time.sleep(2.6)
+    send(b"1\n")
+    check(reader.readline() == b"")
+elif run == 2:
+    send(b"ZAMS_COSIM 0 ")
+else:
+    check(request("0 1") == 0)
+    check(request("128") == 0)
+    check(request("128 0") == 0)
+"#;
+    let run = socket_trials(
+        script,
+        r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#,
+        "sampled",
+    )?;
+    let cold = run()?;
+    let timeout = run().unwrap_err();
+    assert!(
+        timeout.to_string().contains("timed out") && timeout.to_string().contains("DRIVE"),
+        "{timeout}"
+    );
+    let eof = run().unwrap_err();
+    assert!(eof.to_string().contains("missing LF"), "{eof}");
+    let recovered = run()?;
+    assert_eq!(cold.event_hash, recovered.event_hash);
+    assert_eq!(cold.trajectory_hash, recovered.trajectory_hash);
+    Ok(())
+}
+
+#[test]
+fn vpi_v1_replay_rejects_bad_grants_before_writing_any_bytes() -> Result<()> {
+    let flags = Flags::from([
+        ("--sync".into(), "vpi".into()),
+        ("--sv-backend".into(), "icarus".into()),
+    ]);
+    let map = Map::parse(r#"{"d2a":[{"port":"d","node":"p"}]}"#)?;
+    let session = Session::new(&flags, map, 128. * PS, Clock::from_flags(&flags)?)?;
+    let mut pipe = Vec::new();
+    for bad in [
+        "",
+        "-",
+        "+12",
+        " 12",
+        "12\r",
+        "12\n0",
+        "!12",
+        "9",
+        "-10",
+        "-128",
+        "129",
+        "18446744073709551616",
+    ] {
+        assert!(
+            session.send_replay_reply(&mut pipe, bad, 10, true).is_err(),
+            "{bad:?}"
+        );
+        assert!(pipe.is_empty(), "{bad:?}");
+    }
+    session.send_replay_reply(&mut pipe, "-12", 10, true)?;
+    session.send_replay_reply(&mut pipe, "128", 12, true)?;
+    assert_eq!(pipe, b"-12\n128\n");
     Ok(())
 }

@@ -127,7 +127,7 @@ impl Replay {
                 return Err("selected statistics change the structural condition".into());
             }
             layout
-                .expand(coordinates.clone(), key, Some(&selected))
+                .expand(coordinates.clone(), key, Some(&selected), inputs)
                 .map(Some)
         })
     }
@@ -375,6 +375,7 @@ impl Source<'_> {
                     let mut indices = Vec::new();
                     for (plot, lines) in input::plots(lines, &runs) {
                         let mut branch = Cards {
+                            sens_rc: cards.sens_rc.clone(),
                             cosim_config: super::merge_config(
                                 self.external.as_deref().cloned(),
                                 amsd.clone(),

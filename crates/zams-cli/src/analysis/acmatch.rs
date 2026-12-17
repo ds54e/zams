@@ -1,6 +1,6 @@
 //! Project AC gradients onto the same standardized draws used by DC mismatch.
 use super::{
-    dcmatch::{Axis, Changes, Projection},
+    dcmatch::{Axis, Changes, PairedValues, Projection},
     *,
 };
 use std::collections::BTreeSet;
@@ -262,24 +262,49 @@ pub(super) fn report(
     )?;
     let parameters = ac_parameters(draws.parameters);
     let mut index = 0;
-    let mut merge = |p: &mut AcMismatchPoint| -> Result<()> {
-        if !draws.paired.is_empty() {
-            for (i, values) in &draws.paired {
-                p.sensitivities[*i] = values[index];
+    let mut merge =
+        |p: &mut AcMismatchPoint, mut numerator: Option<&mut AcMismatchPoint>| -> Result<()> {
+            if !draws.paired.is_empty() {
+                for (i, values) in &draws.paired {
+                    p.sensitivities[*i] = values.output[index];
+                    if let Some(a) = &mut numerator {
+                        a.sensitivities[*i] = values.numerator[index];
+                    }
+                }
+                statistics(p, draws.lower.as_deref())?;
+                index += 1;
             }
-            statistics(p, draws.lower.as_deref())?;
-            index += 1;
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     if let Some([num, den]) = ratio {
+        let mut emit =
+            |mut q: AcMismatchPoint, mut a: AcMismatchPoint, b: Complex64, iq| -> Result<()> {
+                merge(&mut q, Some(&mut a))?;
+                // Combine the numerator columns before applying correlation. Ratio
+                // RMS also includes denominator changes when the nominal leaks.
+                let mut leakage = a.output.abs();
+                if draws.paired.is_empty() {
+                    leakage = leakage.hypot(a.rms);
+                } else {
+                    for s in dcmatch::components(&a.sensitivities, draws.lower.as_deref()) {
+                        leakage = leakage.hypot(s.abs());
+                    }
+                }
+                let floor = (leakage > 0.)
+                    .then(|| b.abs() / leakage)
+                    .filter(|v| v.is_finite());
+                ratio_rows(table, &draws.labels, q, floor, iq);
+                Ok(())
+            };
         if parameters.is_empty() {
             let xf = c.xf_sweep_with_workers(grid, pair, workers, &Backend::Auto)?;
-            return nominal_ratios(xf, &[num, den], |hz, q, floor, iq| {
-                let mut p = nominal(hz, q, draws.labels.len());
-                merge(&mut p)?;
-                ratio_rows(table, &draws.labels, p, floor, iq);
-                Ok(())
+            return nominal_ratios(xf, &[num, den], |hz, q, a, b, iq| {
+                emit(
+                    nominal(hz, q, draws.labels.len()),
+                    nominal(hz, a, draws.labels.len()),
+                    b,
+                    iq,
+                )
             });
         }
         let paths = [&num, &den].map(|excitation| XfPath {
@@ -294,9 +319,8 @@ pub(super) fn report(
             draws.correlation.as_deref(),
             &Backend::Auto,
         )?;
-        for mut p in result.points {
-            merge(&mut p.ratio)?;
-            ratio_rows(table, &draws.labels, p.ratio, p.rejection_floor, p.iq);
+        for p in result.points {
+            emit(p.ratio, p.numerator, p.denominator.output, p.iq)?;
         }
         return Ok(());
     }
@@ -325,7 +349,7 @@ pub(super) fn report(
             .points
         };
         for mut p in points {
-            merge(&mut p)?;
+            merge(&mut p, None)?;
             rows(table, &draws.labels, p, &[]);
         }
     }
@@ -353,19 +377,27 @@ pub(super) fn outputs(
     pair: (Node, Node),
     grid: &[f64],
     ratio: Option<&Ratio>,
-) -> Result<Vec<Complex64>> {
+) -> Result<PairedValues> {
     if let Some(paths) = ratio {
         let xf = c.xf_sweep_with_workers(grid, pair, 1, &Backend::Auto)?;
-        let mut values = Vec::with_capacity(grid.len());
-        nominal_ratios(xf, paths, |_, q, _, _| {
-            values.push(q);
+        let mut values = PairedValues {
+            output: Vec::with_capacity(grid.len()),
+            numerator: Vec::with_capacity(grid.len()),
+        };
+        nominal_ratios(xf, paths, |_, q, a, _, _| {
+            values.output.push(q);
+            values.numerator.push(a);
             Ok(())
         })?;
         return Ok(values);
     }
-    Ok(c.map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
+    let output = c.map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
         lti::ac_value(&p, pair.0) - lti::ac_value(&p, pair.1)
-    })?)
+    })?;
+    Ok(PairedValues {
+        output,
+        ..Default::default()
+    })
 }
 
 // Include cross terms between the analytic and paired draw sensitivities
@@ -405,7 +437,7 @@ fn statistics(p: &mut AcMismatchPoint, lower: Option<&[Vec<f64>]>) -> Result<()>
 fn nominal_ratios(
     xf: zams_solve::XfTable,
     [num, den]: &Ratio,
-    mut visit: impl FnMut(f64, Complex64, Option<f64>, Option<IqImbalance>) -> Result<()>,
+    mut visit: impl FnMut(f64, Complex64, Complex64, Complex64, Option<IqImbalance>) -> Result<()>,
 ) -> Result<()> {
     let weights = |path: &[Drive]| -> Result<Vec<_>> {
         path.iter()
@@ -438,15 +470,12 @@ fn nominal_ratios(
         if !q.is_finite() {
             return Err("non-finite AC transfer ratio".into());
         }
-        let floor = (a.abs() > 0.)
-            .then(|| b.abs() / a.abs())
-            .filter(|v| v.is_finite());
         let scale = q.re.abs().max(q.im.abs());
         let iq = (scale > 0.).then(|| IqImbalance {
             gain_db: 20. * (scale.log10() + (q.re / scale).hypot(q.im / scale).log10()),
             phase_error_deg: (q.im.atan2(q.re).to_degrees() + 90.).rem_euclid(360.) - 180.,
         });
-        visit(hz, q, floor, iq)?;
+        visit(hz, q, a, b, iq)?;
     }
     Ok(())
 }

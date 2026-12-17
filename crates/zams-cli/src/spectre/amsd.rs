@@ -12,7 +12,7 @@ use crate::{
     Result,
 };
 use std::collections::BTreeMap;
-use zams_cli::cosim_config::{reader::Json, Supply};
+use zams_cli::cosim_config::reader::Json;
 use zams_vams::{Token, TokenKind};
 
 pub(super) fn starts_block(text: &str) -> bool {
@@ -48,27 +48,23 @@ pub(super) fn read_block<'a>(
 
 impl Overrides {
     fn field(&mut self, key: &str, value: &str) -> Result<()> {
-        if key == "vsup" {
-            self.vsup = Some(if value == "auto" {
-                Supply::Auto
-            } else {
-                let v = super::number(value)?;
-                if v <= 0. {
-                    return Err("vsup requires auto or a positive voltage".into());
-                }
-                Supply::Volts(v)
-            });
-        } else {
-            // Reuse the connect map's units, policy and range checks.
-            let scalar = if key == "x_policy" {
-                zams_cli::quote_json(value)
-            } else {
-                super::number(value)?.to_string()
-            };
-            self.params
-                .field(key, &mut Json::new(&scalar, "amsd IE card"))?;
-        }
-        Ok(())
+        // The shared reader accepts time in ps, voltage in V, and
+        // resistance in Ohm. Preserve its validation and policy semantics.
+        let scalar = match key {
+            "x_policy" => zams_cli::quote_json(value),
+            "vsup" if value == "auto" => zams_cli::quote_json(value),
+            _ => {
+                let units = match key {
+                    "vsup" | "min_span_v" => ("V", 0),
+                    "rhi" | "rlo" | "rz" => ("Ohm", 0),
+                    "low_ratio" | "high_ratio" => ("", 0),
+                    "tr_ps" | "trise_ps" | "tfall_ps" | "tx_ps" | "tx_x_ps" => ("s", -12),
+                    _ => return Err(format!("unknown connect field {key:?}").into()),
+                };
+                super::number_in(value, Some(units))?.to_string()
+            }
+        };
+        self.native_field(key, &mut Json::new(&scalar, "amsd IE card"))
     }
 }
 
@@ -107,24 +103,18 @@ pub(crate) fn parse(mut config: Config, src: &str, tokens: &[Token]) -> Result<C
     if let Some(extra) = trailing.first() {
         return Err(format!("amsd {}: unexpected text after amsd block", extra.span).into());
     }
-    let mut cards = BTreeMap::new();
     for line in rest.chunk_by(|a, b| a.span.line == b.span.line) {
         for statement in line.split(|t| t.kind == TokenKind::Semi) {
             if let Some(first) = statement.first() {
-                parse_statement(src, statement, &mut config, &mut cards)
+                parse_statement(src, statement, &mut config)
                     .map_err(|e| format!("amsd {}: {e}", first.span))?;
             }
         }
     }
-    views::resolve(config, cards)
+    views::resolve(config)
 }
 
-fn parse_statement(
-    src: &str,
-    statement: &[Token],
-    config: &mut Config,
-    cards: &mut BTreeMap<String, Overrides>,
-) -> Result<()> {
+fn parse_statement(src: &str, statement: &[Token], config: &mut Config) -> Result<()> {
     let raw = |t: &Token| &src[t.span.start..t.span.end];
     let kind = raw(&statement[0]);
     if !matches!(kind, "config" | "ie") {
@@ -138,6 +128,9 @@ fn parse_statement(
         };
         if eq.kind != TokenKind::Eq {
             return Err(format!("expected '=' after {}", raw(key)).into());
+        }
+        if value.kind == TokenKind::Eq || tail.first().is_some_and(|t| t.kind == TokenKind::Eq) {
+            return Err(format!("expected value for {} in {kind}", raw(key)).into());
         }
         let key = match raw(key) {
             "scope" | "inst" | "instance" => "inst",
@@ -189,15 +182,15 @@ fn parse_statement(
             if fields.is_empty() {
                 return Err("expected IE parameters".into());
             }
-            let mut card = Overrides::default();
+            let mut card = Overrides {
+                span: Some(statement[0].span),
+                ..Overrides::default()
+            };
             for (key, value) in fields {
                 card.field(key, value)
                     .map_err(|e| format!("IE card {path} {key}: {e}"))?;
             }
-            if cards.insert(path.to_owned(), card).is_some() {
-                return Err(format!("duplicate IE card {path}").into());
-            }
-            Ok(())
+            config.insert_ie(path, card)
         }
         _ => unreachable!(),
     }
@@ -207,7 +200,7 @@ fn parse_statement(
 mod tests {
     use super::*;
     use views::View;
-    use zams_cli::cosim_config::{Config, View as NativeView};
+    use zams_cli::cosim_config::{Config, Supply, View as NativeView};
 
     #[test]
     fn commented_braces_and_statements_leave_the_next_deck_line_intact() -> Result<()> {
@@ -418,6 +411,105 @@ V (a 0) vsource dc=1
         )?;
         assert_eq!(cfg.ie_cards, native.ie_cards);
         assert_eq!(cfg.default_ie, native.default_ie);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_ie_units_match_native_fields_after_inheritance() -> Result<()> {
+        let cfg = views::parse(
+            r#"amsd {
+                ie instance="top.X1.pad" trise_ps=5ps vsup=auto min_span_v=80mV
+                ie scope=X1 tr_ps=1.25ns tx_ps=2e-12s vsup=900mV
+                ie rhi=1.5kOhm tfall_ps=9
+            }"#,
+        )?;
+        let native = views::parse(
+            r#"{"ie_cards":{
+                "X1.pad":{"trise_ps":5,"vsup":"auto","min_span_v":0.08},
+                "top.X1":{"tr_ps":1250,"tx_ps":2,"vsup":0.9},
+                "*":{"rhi":1500,"tfall_ps":9}
+            }}"#,
+        )?;
+        for path in ["top.X1.pad.child", "X1", "X10", "x1.pad"] {
+            assert_eq!(cfg.ie_for(path), native.ie_for(path), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_ie_operands_name_the_statement_scope_and_field() {
+        for (assignment, reason) in [
+            ("rhi=1V", "expected Ohm"),
+            ("vsup=2kOhm", "expected V"),
+            ("tr_ps=3mV", "expected s"),
+            ("low_ratio=.4V", "unitless ratio"),
+            ("bogus=auto", "unknown connect field"),
+        ] {
+            let src = format!("amsd {{\n  ie scope=X1 {assignment}\n}}");
+            let err = views::parse(&src).unwrap_err().to_string();
+            let key = assignment.split_once('=').unwrap().0;
+            assert!(
+                err.contains(&format!("amsd 2:3: IE card X1 {key}:")) && err.contains(reason),
+                "{err}"
+            );
+        }
+        let err = views::parse("amsd { ie scope= rhi=3 }")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected value for scope"), "{err}");
+        let err = views::parse(r#"{"ie_cards":{"X1":{"rlo":-3}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(r#"IE card "X1": rlo:"#), "{err}");
+    }
+
+    #[test]
+    fn duplicate_ie_aliases_point_to_the_later_declaration() -> Result<()> {
+        for (first, second) in [("top.X", "X"), ("X", "top.X"), ("*", "*")] {
+            let src =
+                format!("amsd {{\r\n  ie scope={first} rhi=1;\r\n    ie inst={second} rlo=2 }}");
+            let err = views::parse(&src).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("amsd 3:5: duplicate IE card {second}")),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("first defined as {first} at amsd 2:3")),
+                "{err}"
+            );
+        }
+        let err = views::parse(r#"{"ie_cards":{"top.X":{"rlo":3}}}"#)?
+            .with_embedded("amsd {\n  ie scope=X rhi=4 }")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("amsd 2:3: duplicate IE card X") && err.contains("top.X"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_threshold_diagnostics_retain_the_child_and_parent_scopes() -> Result<()> {
+        let cfg = views::parse("config c; design work.Chip; endconfig")?;
+        let err = cfg
+            .with_embedded(
+                "amsd {\n  ie scope=X.pad high_ratio=.5; ie scope=Chip.X low_ratio=.55 }",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("amsd 2:3: IE card X.pad:") && err.contains("inherits from Chip.X"),
+            "{err}"
+        );
+        let err = views::parse(r#"{"ie_cards":{"top.X.pad":{"high_ratio":0.5}}}"#)?
+            .with_embedded("amsd {\n  ie scope=X low_ratio=.55 }")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("amsd 2:3: IE card top.X.pad:") && err.contains("inherits from X"),
+            "{err}"
+        );
         Ok(())
     }
 

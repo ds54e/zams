@@ -1,6 +1,7 @@
 //! Dry-run inspection of standalone cards or the elaborated simulation map.
 use super::{
-    map::{Port, RealDrive, RealSense},
+    io::{DriveMode, IoModel, XEnable},
+    map::{Port, RealDrive, RealSense, Source},
     read_map, Map, Result,
 };
 use crate::front::views::{self, Config, View};
@@ -32,8 +33,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                     _ => return Err("--ie-report requires --format table or json".into()),
                 });
             }
-            "--connect" | "--config" | "--top" | "--sv" | "-f" | "--sv-backend" | "--sv-bin"
-            | "-I" | "--include-dir" | "--sv-include" => {
+            "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "-f" | "--sv-backend"
+            | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir" | "--sv-include" => {
                 let value = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.starts_with('-'))
@@ -62,8 +63,14 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             write_config(out, &config, format)
         }
         None if report && flags.contains_key("--connect") => {
-            let map = read_map(&flags, &includes, |_, _, _| Ok(Default::default()))
-                .map_err(|e| format!("--connect: {e}"))?;
+            // A map alone remains inspectable without deck files. With a
+            // netlist, use the same merged cards and node probes as a run.
+            let map = if flags.contains_key("--netlist") {
+                super::standalone(&flags, &includes)?.0
+            } else {
+                read_map(&flags, &includes, |_, _, _| Ok(Default::default()))
+                    .map_err(|e| format!("--connect: {e}"))?
+            };
             let plan = boundary_table(&map);
             write_rows(
                 out,
@@ -145,6 +152,67 @@ impl Row<'_> {
         )
     }
 
+    fn pad(&mut self, model: &IoModel) -> Result<()> {
+        self.word(
+            "drive",
+            match model.mode {
+                DriveMode::PushPull => "push_pull",
+                DriveMode::OpenDrain => "open_drain",
+            },
+        )?;
+        if !model.raw {
+            self.word("oe_polarity", if model.active_low { "low" } else { "high" })?;
+            self.word(
+                "x_enable",
+                match model.x_enable {
+                    XEnable::Uncertain => "uncertain",
+                    XEnable::Drive => "drive",
+                    XEnable::Release => "release",
+                    XEnable::Fatal => "fatal",
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn driver(&mut self, drive: &RealDrive) -> Result<()> {
+        if let Some((g, j)) = drive.dc {
+            self.field("dc_g", g)?;
+            self.field("dc_j", j)?;
+        }
+        if drive.transition != 0. {
+            self.field("tr_s", format_args!("{:e}", drive.transition))?;
+        }
+        if let Some(scope) = &drive.instance {
+            self.word("instance", scope)?;
+        }
+        Ok(())
+    }
+
+    fn observer(&mut self, sense: &RealSense) -> Result<()> {
+        use zams_solve::NortonDirection;
+        self.node("ref_node", sense.reference.as_deref().unwrap_or("0"))?;
+        if sense.delta_abs != 1e-3 || sense.delta_rel != 0. {
+            self.field("delta_abs", sense.delta_abs)?;
+            self.field("delta_rel", sense.delta_rel)?;
+        }
+        if !sense.levels.is_empty() {
+            let levels = sense.levels.iter().map(f64::to_string).collect::<Vec<_>>();
+            self.field("levels", format_args!("[{}]", levels.join(",")))?;
+        }
+        if let Some(slope) = sense.slope {
+            self.field("slope", slope)?;
+        }
+        if let Some(scope) = &sense.instance {
+            self.word("instance", scope)?;
+        }
+        match sense.direction {
+            NortonDirection::Rise => self.word("direction", "rise"),
+            NortonDirection::Fall => self.word("direction", "fall"),
+            NortonDirection::Both => Ok(()),
+        }
+    }
+
     fn address(&mut self, island: Option<&str>, node: &str) -> Result<()> {
         if let Some(name) = island {
             self.word("island", name)?;
@@ -219,15 +287,15 @@ fn write_config(out: &mut impl Write, config: &Config, format: Format) -> Result
 enum Boundary<'a> {
     L2E(&'a Port, usize),
     E2L(&'a Port, usize),
-    Wire(&'a Port),
     Bidir {
+        model: &'a IoModel,
         out: &'a Port,
         oe: &'a Port,
         input: &'a Port,
     },
     R2E(&'a RealDrive),
     E2R(&'a RealSense),
-    EE2E(&'a RealSense),
+    EE2E(&'a RealDrive, &'a RealSense),
 }
 
 /// Keep map order within each direction, LSB first. A split pad's enable
@@ -243,10 +311,11 @@ fn boundary_table(map: &Map) -> Vec<Boundary<'_>> {
         rows.extend((0..port.nodes.len()).map(|bit| Boundary::E2L(port, bit)));
     }
     for ([out, oe], input, model) in map.io_ports() {
-        rows.push(if model.raw {
-            Boundary::Wire(input)
-        } else {
-            Boundary::Bidir { out, oe, input }
+        rows.push(Boundary::Bidir {
+            out,
+            oe,
+            input,
+            model,
         });
     }
     rows.extend(
@@ -255,7 +324,12 @@ fn boundary_table(map: &Map) -> Vec<Boundary<'_>> {
             .map(Boundary::R2E),
     );
     rows.extend(map.packed_senses().iter().map(Boundary::E2R));
-    rows.extend(map.udn_ports().iter().map(Boundary::EE2E));
+    rows.extend(
+        map.d2a_real[map.d2a_real.len() - map.udn..]
+            .iter()
+            .zip(map.udn_ports())
+            .map(|(drive, sense)| Boundary::EE2E(drive, sense)),
+    );
     rows
 }
 
@@ -264,10 +338,10 @@ impl Boundary<'_> {
         match self {
             Self::L2E(..) => "L2E",
             Self::E2L(..) => "E2L",
-            Self::Bidir { .. } | Self::Wire(_) => "Bidir",
+            Self::Bidir { .. } => "Bidir",
             Self::R2E(_) => "R2E",
             Self::E2R(_) => "E2R",
-            Self::EE2E(_) => "EE2E",
+            Self::EE2E(..) => "EE2E",
         }
     }
 
@@ -282,30 +356,51 @@ impl Boundary<'_> {
                 }
                 (p, bit)
             }
-            Self::Wire(input) => {
-                row.word("port", &input.name)?;
-                (input, 0)
-            }
-            Self::Bidir { out, oe, input } => {
-                row.word("out", &out.name)?;
-                row.word("oe", &oe.name)?;
-                row.word("in", &input.name)?;
+            Self::Bidir {
+                out,
+                oe,
+                input,
+                model,
+            } => {
+                if model.raw {
+                    row.word("port", &input.name)?;
+                } else {
+                    row.word("out", &out.name)?;
+                    row.word("oe", &oe.name)?;
+                    row.word("in", &input.name)?;
+                }
                 (out, 0)
             }
             Self::R2E(drive) => {
                 let ports = drive.source.ports().map(String::as_str).collect::<Vec<_>>();
                 row.word("port", &ports.join(","))?;
                 row.address(drive.island.as_deref(), &drive.node)?;
-                return row.node("return", drive.return_node.as_deref().unwrap_or("0"));
+                row.node("return", drive.return_node.as_deref().unwrap_or("0"))?;
+                match &drive.source {
+                    Source::Voltage { resistance, .. } => row.field("r_ohm", resistance)?,
+                    Source::Norton { g_port, j_port } => {
+                        row.word("g_port", g_port)?;
+                        row.word("j_port", j_port)?;
+                    }
+                    Source::Thevenin { .. } => (),
+                }
+                return row.driver(drive);
             }
-            Self::E2R(sense) | Self::EE2E(sense) => {
+            Self::E2R(sense) | Self::EE2E(_, sense) => {
                 row.word("port", &sense.port)?;
                 row.address(sense.island.as_deref(), &sense.node)?;
-                return row.node("ref_node", sense.reference.as_deref().unwrap_or("0"));
+                row.observer(sense)?;
+                if let Self::EE2E(drive, _) = self {
+                    if let Some(node) = &drive.return_node {
+                        row.node("return", node)?;
+                    }
+                    row.driver(drive)?;
+                }
+                return Ok(());
             }
         };
         row.address(port.island(), &port.nodes[bit])?;
-        let [dd, ss] = &port.electrical.rails;
+        let [dd, ss] = port.electrical.rails_for(bit);
         match port.electrical.supply {
             Some(fixed @ Supply::Volts(_)) => {
                 row.supply(fixed)?;
@@ -324,7 +419,24 @@ impl Boundary<'_> {
             row.field("vdiff_low", low)?;
             row.field("vdiff_high", high)?;
         }
-        row.params(&port.electrical.ie)
+        row.params(&port.electrical.ie)?;
+        if let Some(scope) = port.instance() {
+            row.word("instance", scope)?;
+        }
+        let load = port.load();
+        for (key, value) in [
+            ("c_pad_f", load.cap),
+            ("pull_up_ohm", load.up),
+            ("pull_down_ohm", load.down),
+        ] {
+            if let Some(value) = value {
+                row.field(key, value)?;
+            }
+        }
+        if let Self::Bidir { model, .. } = self {
+            row.pad(model)?;
+        }
+        Ok(())
     }
 }
 
@@ -351,9 +463,10 @@ mod tests {
                     j.object(|field, j| {
                         let value = match field {
                             "kind" | "port" | "island" | "out" | "in" | "oe" | "node" | "vdd"
-                            | "vss" | "ref_node" | "return" | "instance" | "view" | "x_policy" => {
-                                j.string()?
-                            }
+                            | "vss" | "ref_node" | "return" | "instance" | "view" | "x_policy"
+                            | "drive" | "x_enable" | "oe_polarity" | "direction" | "g_port"
+                            | "j_port" => j.string()?,
+                            "levels" => format!("{:?}", j.array(Json::finite)?),
                             "vsup" if j.rest().starts_with('"') => {
                                 let value = j.string()?;
                                 assert_eq!(value, "auto");
@@ -742,7 +855,7 @@ mod tests {
         }"#,
         )?;
         let plan = boundary_table(&map);
-        let [Boundary::L2E(lo, 0), Boundary::L2E(hi, 1), Boundary::E2L(sense, 0), Boundary::Bidir { out, oe, input }] =
+        let [Boundary::L2E(lo, 0), Boundary::L2E(hi, 1), Boundary::E2L(sense, 0), Boundary::Bidir { out, oe, input, .. }] =
             plan.as_slice()
         else {
             panic!("expected two drivers, one receiver and one split pad");

@@ -27,7 +27,7 @@ impl Dual {
         selector: &[f64],
         unit: Z,
     ) -> Result<Self> {
-        let mut readout = vec![vec![Z::default(); selector.len()]; orbit.harmonics.len()];
+        let mut readout = vec![vec![Z::default(); selector.len()]; tangent.bands()];
         // Use L = y + <lambda, R>. Thus J* lambda = -grad(y). Parseval
         // counts both signs of a positive harmonic, while y reads only +h.
         let weight = if harmonic == 0 { -1. } else { -0.5 };
@@ -307,6 +307,7 @@ impl Circuit {
         output: (Node, Node),
     ) -> Result<SensitivityTable> {
         let (unique, indices) = Self::hb_readouts(orbit, harmonics)?;
+        self.check_full_sensitivity()?;
         let k = orbit.harmonics.len() - 1;
         let mut sampled = false;
         let mut columns = 0usize;
@@ -331,7 +332,7 @@ impl Circuit {
             columns,
         )?;
         let mut all = Columns::default();
-        let derivatives = self.hb_derivatives(orbit, &unique, output, &mut all)?;
+        let derivatives = self.hb_derivatives(orbit, k, &unique, output, &mut all)?;
         let parameters = all.labels;
         if parameters.is_empty() {
             return Err(error("no supported named HB sensitivity parameters"));
@@ -350,13 +351,13 @@ impl Circuit {
     fn hb_derivatives(
         &self,
         orbit: &HarmonicBalance,
+        k: usize,
         unique: &[usize],
         output: Rows,
         columns: &mut Columns<'_>,
     ) -> Result<Vec<Vec<Z>>> {
-        let k = orbit.harmonics.len() - 1;
         let selector = self.sens_output(output)?;
-        let tangent = Tangent::new(self, orbit)?;
+        let tangent = Tangent::with_order(self, orbit, k)?;
         let mut duals = Vec::with_capacity(unique.len());
         for &h in unique {
             let solve = |unit| {

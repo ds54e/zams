@@ -113,12 +113,16 @@ pub(super) fn normalize_pins(text: &str) -> Result<Option<String>> {
 // formal a private spelling before either native or sampled elaboration.
 // Only rewrite terminals in the declaring cell, never parameters or masters.
 pub(super) fn rename_ground_formals(lines: &mut [Line]) -> Result<bool> {
+    Ok(bind_ground_formals(lines)?.is_some())
+}
+
+pub(super) fn bind_ground_formals(lines: &mut [Line]) -> Result<Option<String>> {
     let mentions_gnd = |line: &Line| line.text.to_ascii_lowercase().contains("gnd");
     if !lines
         .iter()
         .any(|l| !l.spice && l.opens_cell() && mentions_gnd(l))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let mut alias = String::from("__zams_formal_gnd");
     while lines
@@ -188,7 +192,7 @@ pub(super) fn rename_ground_formals(lines: &mut [Line]) -> Result<bool> {
             changed = true;
         }
     }
-    Ok(changed)
+    Ok(changed.then_some(alias))
 }
 
 fn primitive(master: &str) -> bool {
@@ -1047,10 +1051,13 @@ impl Declarations {
     }
 
     pub(super) fn cell(&self, index: usize, master: &str) -> bool {
-        matches!(
-            self.master(self.scope_at[index], master),
-            Some(Master::Cell(_))
-        )
+        self.cell_binding(index, master).unwrap_or(false)
+    }
+
+    // Only an absent name may fall through to the enclosing include site.
+    pub(super) fn cell_binding(&self, index: usize, name: &str) -> Option<bool> {
+        self.master(self.scope_at[index], name)
+            .map(|master| matches!(master, Master::Cell(_)))
     }
     fn master(&self, from: usize, name: &str) -> Option<Master> {
         let mut scope = Some(from);

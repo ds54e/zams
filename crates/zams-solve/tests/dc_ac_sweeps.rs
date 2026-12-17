@@ -186,11 +186,114 @@ fn nested_dc_continues_from_each_row_start_in_a_switch_deadband() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn nested_dc_rebuilt_switches_continue_from_the_first_column() -> Result<()> {
+    let mut deck = parse_spice_str(
+        "switch grid
+Vinner hi 0 2
+Vouter lo 0 0
+Iload 0 out 1m
+S1 out 0 hi lo gate
+.model gate SW(Vt=1 Vh=0.5 Ron=10 Roff=1000)
+.dc Vinner 2 0 -1 Vouter 0 1.2 0.6",
+        None,
+    )?;
+    let circuit = build_primitives(&deck)?;
+    let inner = deck.dc.clone().unwrap();
+    let outer = deck.dc2.clone().unwrap();
+    let grid = circuit.dc_sweep_nested(&inner, &outer, &Backend::Sparse)?;
+    assert_eq!(grid.len(), 9);
+    // Row starts see 2, 1.4 and 0.8 V. Only the first forces ON. Every
+    // row ends below 0.5 V, so carrying its last state would lose ON.
+    let mut anchor = circuit.switch_state_snapshot();
+    assert_eq!(anchor, [false]);
+    for (row, points) in grid.as_chunks::<3>().0.iter().enumerate() {
+        let mut seed = anchor.clone();
+        for (col, point) in points.iter().enumerate() {
+            deck.set_dc_source(&outer.source, point.outer)?;
+            deck.set_dc_source(&inner.source, point.inner)?;
+            let mut rebuilt = build_primitives(&deck)?;
+            rebuilt.seed_switch_state(&seed)?;
+            let x = rebuilt.operating_point(None, None, &Backend::Sparse)?;
+            seed = rebuilt.switch_state_snapshot();
+            let on = col == 0 || (row == 0 && col == 1);
+            assert_eq!(seed, [on]);
+            let out = rebuilt.node("out").unwrap().0;
+            close(x[out], if on { 0.01 } else { 1. });
+            close(point.x[out], x[out]);
+            if col == 0 {
+                anchor = seed.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_seeds_are_explicit_and_local_to_one_circuit() -> Result<()> {
+    let mut deck = parse_spice_str(
+        "switch isolation
+Vctrl ctl 0 2
+Iload 0 out 1m
+S1 out 0 ctl 0 gate
+.model gate SW(Vt=1 Vh=0.5 Ron=10 Roff=1000)
+.dc Vctrl 1 0 -1 Iload 1m 2m 1m",
+        None,
+    )?;
+    let measure = |c: &Circuit| -> Result<f64> {
+        Ok(c.dc_mismatch_projected(
+            (c.node("out").unwrap(), GROUND),
+            &[DcMismatchParameter::Primitive("iload.dc".into())],
+            &[[(0, 1.)]],
+            None,
+            &Backend::Sparse,
+        )?
+        .output)
+    };
+    let high = build_primitives(&deck)?;
+    close(measure(&high)?, 0.01);
+    assert_eq!(high.switch_state_snapshot(), [false]);
+    // Reuse the very same source cards for an independent deadband solve.
+    deck.set_dc_source("vctrl", 1.)?;
+    let cold = build_primitives(&deck)?;
+    close(measure(&cold)?, 1.);
+    let mut warm = cold.clone();
+    warm.seed_switch_state(&[true])?;
+    assert!(warm.seed_switch_state(&[]).is_err());
+    assert!(warm.seed_switch_state(&[false, false]).is_err());
+    let grid = warm.dc_sweep_nested(
+        deck.dc.as_ref().unwrap(),
+        deck.dc2.as_ref().unwrap(),
+        &Backend::Sparse,
+    )?;
+    let out = warm.node("out").unwrap().0;
+    assert_eq!(grid.len(), 4);
+    for (point, expected) in grid.iter().zip([0.01, 1., 0.02, 2.]) {
+        close(point.x[out], expected);
+    }
+    // The last column turned OFF only in the sweep's private copy.
+    assert_eq!(warm.switch_state_snapshot(), [true]);
+    close(measure(&warm)?, 0.01);
+    close(measure(&cold)?, 1.);
+    close(measure(&build_primitives(&deck)?)?, 1.);
+    Ok(())
+}
+
 fn transfer(src: &str) -> Result<TransferFunction> {
     let deck = parse_spice_str(src, None)?;
+    let analysis = deck.tf.as_ref().unwrap();
+    build_primitives(&deck)?.dc_transfer_function(
+        &analysis.output,
+        &analysis.input,
+        &Backend::Sparse,
+    )
+}
+
+fn build_primitives(deck: &SpiceDeck) -> Result<Circuit> {
+    // No native libraries can be loaded by these test decks.
+    assert!(deck.libraries.is_empty());
     let c = unsafe { deck.build_circuit()? };
-    let analysis = deck.tf.unwrap();
-    c.dc_transfer_function(&analysis.output, &analysis.input, &Backend::Sparse)
+    Ok(c)
 }
 
 #[test]
@@ -381,6 +484,91 @@ X1 local cell
             let sim = Simulator::new(c, Config::default(), vec![], true)?;
             assert_eq!(sim.voltage(out), 3.);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dcmatch_rebuilt_points_follow_dc_switch_hysteresis() -> Result<()> {
+    let run = |workers, list| -> Result<_> {
+        let mut deck = parse_spice_str(
+            "hysteretic divider
+Vdd vdd 0 2
+Vin in 0 0
+Rtop vdd out 1010
+S1 out 0 in 0 swmod
+.model swmod SW(Vt=1 Vh=0.5 Ron=10 Roff=1e9)
+.dc Vin 2 -0 -1",
+            None,
+        )?;
+        let axis = deck.dc.clone().unwrap();
+        let reference = if list {
+            // A caller-owned list can visit 1 V on both branches.
+            deck.dc = None;
+            build_primitives(&deck)?.dc_sweep_values(
+                "vin",
+                &[2., 1., -0., 1., 2., 1.],
+                &Backend::Auto,
+            )?
+        } else {
+            build_primitives(&deck)?.dc_sweep(&axis, &Backend::Auto)?
+        };
+        assert_eq!(reference[2].value.to_bits(), (-0.0_f64).to_bits());
+        // The front end builds the first point before visiting the grid.
+        deck.set_dc_source("vin", axis.start)?;
+        let mut first = Some(build_primitives(&deck)?);
+        let measure = |c: &Circuit| {
+            c.set_osdi_workers(workers);
+            c.dc_mismatch_projected(
+                (c.node("out").unwrap(), GROUND),
+                &["rtop", "vin.dc"].map(|name| DcMismatchParameter::Primitive(name.into())),
+                &[[(0, 10.)]],
+                None,
+                &Backend::Auto,
+            )
+        };
+        let mut bits = Vec::new();
+        let mut on = None;
+        let mut seed = None::<Vec<bool>>;
+        for (index, point) in reference.into_iter().enumerate() {
+            deck.set_dc_source("vin", point.value)?;
+            let mut c = match first.take() {
+                Some(c) => c,
+                None => build_primitives(&deck)?,
+            };
+            if let Some(state) = &seed {
+                c.seed_switch_state(state)?;
+            }
+            let out = c.node("out").unwrap();
+            let result = measure(&c)?;
+            // The projected readout is private. Settle the same bias on
+            // this circuit to obtain the seed for the next rebuild.
+            c.operating_point(None, None, &Backend::Auto)?;
+            seed = Some(c.switch_state_snapshot());
+            if index == 1 {
+                // A different draw starts cold, even at the same file and line.
+                let independent = build_primitives(&deck.clone())?;
+                assert!(measure(&independent)?.output > 1.99);
+                on = Some(c);
+            } else if index == 2 {
+                // Re-reading a retained point after turn-off must not rewind the sweep.
+                assert!(measure(on.as_ref().unwrap())?.output < 0.02);
+            }
+            assert_eq!(result.output.to_bits(), point.x[out.0].to_bits());
+            assert_eq!(
+                result.parameters[1].nominal.to_bits(),
+                point.value.to_bits()
+            );
+            let r = if matches!(index, 2 | 3) { 1e9 } else { 10. };
+            let expected = -20. * r / (1010_f64 + r).powi(2);
+            let s = result.factors[0].sensitivity;
+            assert!((s / expected - 1.).abs() < 1e-9, "{s}");
+            bits.push([point.value, result.output, s, result.variance].map(f64::to_bits));
+        }
+        Ok(bits)
+    };
+    for list in [false, true] {
+        assert_eq!(run(1, list)?, run(20, list)?);
     }
     Ok(())
 }

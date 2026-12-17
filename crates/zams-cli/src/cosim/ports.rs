@@ -507,7 +507,7 @@ fn check_module<'a>(
     let mut found = BTreeSet::new();
     let mut rest = words;
     let mut validate_direction =
-        |name: &str, actual: &str, kind: &[&str], params: &[&str]| -> Result<()> {
+        |name: &str, actual: &str, kind: Option<&[&str]>, params: &[&str]| -> Result<()> {
             let Some(&(mapping, expected, width)) = mapped.get(name) else {
                 return Ok(());
             };
@@ -515,21 +515,29 @@ fn check_module<'a>(
                 Some(leaf) => leaf.directions(name, actual, expected)?,
                 None => (actual, expected),
             };
+            // A non-ANSI select does not inherit the type or packed width
+            // of the whole net. The harness checks its elaborated width.
+            let scalar = kind.is_some_and(logic_kind);
+            let kind = kind.unwrap_or_default();
             if mapping == "acmi" {
+                // A scalar node and a singleton nodes array both carry one
+                // logic bit. EEnet preserves that distinction in its shape.
+                let width = width.max(1);
                 let crossing = match (actual, kind.last().copied()) {
                     ("inout", Some("wire")) if kind == ["wire"] => Crossing::Bidir,
-                    ("inout", Some("EEnet")) | ("interconnect", _) => Crossing::EE2E,
+                    ("inout", Some("EEnet" | "interconnect")) => Crossing::EE2E,
                     ("input" | "output", Some("EEnet")) => {
                         return Err(format!("EEnet requires inout on {top}.{name}").into())
                     }
-                    ("input", Some("real")) => Crossing::E2R,
-                    ("output", Some("real")) => Crossing::R2E,
+                    ("input", Some("real" | "realtime")) => Crossing::E2R,
+                    ("output", Some("real" | "realtime")) => Crossing::R2E,
                     ("input", _) => Crossing::E2L,
                     ("output", _) => Crossing::L2E,
                     _ => return Err(format!("{}: {top}.{name}", super::map::INOUT).into()),
                 };
                 if matches!(crossing, Crossing::L2E | Crossing::E2L)
-                    && packed_width(kind, params, width == 1).is_some_and(|bits| bits != width)
+                    && ((width != 1 && scalar)
+                        || packed_width(kind, params, width == 1).is_some_and(|bits| bits != width))
                 {
                     return Err(format!(
                         "COSIM-WIDTH: {top}.{name} does not match {width} ACMI nodes"
@@ -550,7 +558,7 @@ fn check_module<'a>(
                 )
                 .into());
             }
-            if kind.ends_with(&["real"]) {
+            if matches!(kind.last(), Some(&"real" | &"realtime")) {
                 if !matches!(mapping, "d2a_real" | "a2d_real") {
                     return Err(format!(
                         "COSIM-WIDTH: {top}.{name} is real, incompatible with {mapping}"
@@ -558,6 +566,11 @@ fn check_module<'a>(
                     .into());
                 }
                 checked.real.insert(name.to_owned());
+            } else if scalar && width > 1 {
+                return Err(format!(
+                    "COSIM-WIDTH: {top}.{name} is scalar, expected {width} bits for {mapping}"
+                )
+                .into());
             } else if let Some(bits) =
                 packed_width(kind, params, width == 1).filter(|&bits| bits != width)
             {
@@ -680,12 +693,17 @@ fn check_module<'a>(
                             )
                             .into());
                         }
-                        if mapped[name].2 != 1 && logic_kind(kind) {
-                            return Err(format!("COSIM-WIDTH: {top}.{name} is scalar").into());
-                        }
                         leaf.check_connection(name, position)?;
                     }
                     position += 1;
+                    // Check the same declaration and array bounds for dry-run
+                    // inference and backend lowering. Only the latter edits SV.
+                    let inferred_udn =
+                        mapping == Some("acmi") && (ic || kind.last() == Some(&"EEnet"));
+                    let size = udn
+                        .get(name)
+                        .copied()
+                        .or_else(|| inferred_udn.then(|| mapped[name].2));
                     if mapping == Some("inout")
                         || (mapping == Some("acmi") && direction == "inout" && kind == ["wire"])
                     {
@@ -697,13 +715,13 @@ fn check_module<'a>(
                             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
                         }
                         if mapping == Some("acmi") {
-                            validate_direction(name, direction, kind, parameters)?;
+                            validate_direction(name, direction, Some(kind), parameters)?;
                         } else {
                             let decl = lower::wire(name, body, words, lower, &mut locals)?;
                             lower::replace(lower, port, decl);
                             lowered = true;
                         }
-                    } else if let Some(&size) = udn.get(name) {
+                    } else if let Some(size) = size {
                         if direction != "inout"
                             || !matches_shape(dimension, size, parameters)
                             || tail.get(pos) != Some(&name)
@@ -715,7 +733,9 @@ fn check_module<'a>(
                         {
                             return Err(format!("COSIM-UDN-PORT: {top}.{name} requires matching inout EEnet or interconnect (scalar or [0:N-1])").into());
                         }
-                        if portable || size > 0 {
+                        if inferred_udn {
+                            validate_direction(name, direction, Some(kind), parameters)?;
+                        } else if portable || size > 0 {
                             let inputs = if portable {
                                 lower::eenet(name, size, body, words, lower, &mut locals)?
                             } else {
@@ -732,10 +752,16 @@ fn check_module<'a>(
                             lowered = true;
                         }
                     } else {
+                        if mapping.is_some() && dimension.starts_with(&["["]) {
+                            return Err(format!(
+                                "COSIM-WIDTH: unpacked port {top}.{name} requires EEnet"
+                            )
+                            .into());
+                        }
                         validate_direction(
                             name,
                             if ic { "interconnect" } else { direction },
-                            kind,
+                            Some(kind),
                             parameters,
                         )?;
                         if lowered {
@@ -808,7 +834,7 @@ fn check_module<'a>(
                         .map_or(&[][..], |i| &rest[i + 1..]);
                 }
                 // Ignore block locals, casts and parameter types.
-                "real"
+                "real" | "realtime"
                     if block_depth != 0
                         || !matches!(
                             words.get(words.len() - rest.len() - 2),
@@ -817,17 +843,28 @@ fn check_module<'a>(
                 {
                     continue;
                 }
-                "input" | "output" | "inout" | "interconnect" | "ref" | "real" => {
+                "input" | "output" | "inout" | "interconnect" | "ref" | "real" | "realtime" => {
                     let mut kind = &[][..];
                     loop {
                         let i = boundary(rest, &[",", ";"]);
-                        if let [prefix @ .., _] = &rest[..i] {
-                            if !prefix.is_empty() {
-                                kind = prefix;
+                        let decl = &rest[..i];
+                        if let Some(name) = declared_name(decl) {
+                            // A default initializer or unpacked dimension is
+                            // not part of the type inherited by the next port.
+                            let pos = decl
+                                .iter()
+                                .position(|w| w.trim_start_matches('\\') == name)
+                                .unwrap();
+                            if pos > 0 {
+                                kind = &decl[..pos];
                             }
-                        }
-                        if let Some(name) = declared_name(&rest[..i]) {
-                            if word == "real" {
+                            if internal.contains_key(name) && decl.get(pos + 1) == Some(&"[") {
+                                return Err(format!(
+                                    "COSIM-WIDTH: unsupported unpacked port {top}.{name}"
+                                )
+                                .into());
+                            }
+                            if matches!(word, "real" | "realtime") {
                                 real_data.insert(name);
                             } else if internal.contains_key(name)
                                 && directions.insert(name, (word, kind)).is_some()
@@ -858,15 +895,15 @@ fn check_module<'a>(
             };
             for external in externals {
                 let kind = if !direct.contains(external) {
-                    &[][..] // A select does not inherit the width of the whole net.
+                    None
                 } else if kind.is_empty() && real_data.contains(name) {
-                    &["real"][..]
+                    Some(&["real"][..])
                 } else {
-                    kind
+                    Some(kind)
                 };
                 let mapping = mapped[external].0;
                 if mapping == "inout"
-                    || (mapping == "acmi" && direction == "inout" && kind == ["wire"])
+                    || (mapping == "acmi" && matches!(direction, "inout" | "interconnect"))
                 {
                     return Err(format!(
                         "{}: {top}.{external} requires an ANSI declaration",
@@ -1106,9 +1143,12 @@ pub(super) fn infer<'a>(
     let top = flags.get("--top").ok_or("ACMI requires --top")?;
     let backend = DigitalBackend::from_flags(flags, None)?;
     let (project, args) = super::sv_project(flags, includes, &backend)?;
-    let mapped = names
-        .map(|(name, width)| (name, ("acmi", "", width)))
-        .collect();
+    let mut mapped = Mappings::new();
+    for (name, size) in names {
+        if mapped.insert(name, ("acmi", "", size)).is_some() {
+            return Err(format!("duplicate SV port {name:?}").into());
+        }
+    }
     inspect_sources(&project.sources, &backend, &args, |_, words, _| {
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
     })
