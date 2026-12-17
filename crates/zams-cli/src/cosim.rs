@@ -2392,7 +2392,6 @@ fn exchange(
     profile.switch(Phase::SvWaitIo);
     let limit = session.frame_limit();
     let scalar_only = recording.is_none();
-    #[cfg(unix)]
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
     let handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {

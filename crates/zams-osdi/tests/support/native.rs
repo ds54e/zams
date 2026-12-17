@@ -1,8 +1,10 @@
 //! Shared C fixture builder for the OSDI and solver tests.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn build_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     // DLLs can stay loaded for the whole process. Keep them in Cargo's
     // scratch directory, falling back to the crate target for unit tests.
     let root = option_env!("CARGO_TARGET_TMPDIR")
@@ -10,16 +12,26 @@ pub fn build_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
         .join("osdi-mock-build");
     std::fs::create_dir_all(&root).unwrap();
-    // Reserve a fresh directory even across concurrent runs or recycled PIDs.
-    for suffix in 0.. {
+    // Reserve a fresh directory even across concurrent threads, recycled PIDs,
+    // or Windows NTFS delete-pending collisions (ERROR_ACCESS_DENIED).
+    let mut denied = 0_u32;
+    loop {
+        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = root.join(format!("zams-osdi-{}-{suffix}", std::process::id()));
         match std::fs::create_dir(&dir) {
             Ok(()) => return dir,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && denied < 1024 =>
+            {
+                denied += 1;
+                continue;
+            }
             Err(e) => panic!("fixture directory {}: {e}", dir.display()),
         }
     }
-    unreachable!()
 }
 
 pub fn compile(source: &Path, output: &Path, flags: &[&str]) {
