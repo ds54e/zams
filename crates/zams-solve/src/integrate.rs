@@ -3172,7 +3172,7 @@ impl Simulator {
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
             self.circuit.clear_stage_tangent();
-            self.circuit.native_restore(&self.accepted.native)?;
+            self.circuit.restore_rejected_trial(&self.accepted.native)?;
             if self.stats.rejected > prior_rejected {
                 if let crate::api::AmsError::ProtocolViolation(message) = cause {
                     use std::fmt::Write;
@@ -3461,7 +3461,11 @@ impl Simulator {
             if attempt != 0 || !matches!(method, Method::SpiceTrap | Method::Gear2) {
                 self.circuit.clear_stage_tangent();
             }
-            self.circuit.native_restore(&self.accepted.native)?;
+            if attempt == 0 {
+                self.circuit.native_restore(&self.accepted.native)?;
+            } else {
+                self.circuit.restore_rejected_trial(&self.accepted.native)?;
+            }
             if let Some(config) = self.circuit.tral {
                 let image = self
                     .accepted
@@ -4857,6 +4861,37 @@ R1 zero 0 1k
             }
             b.build()
         }
+    }
+
+    #[test]
+    fn inline_bypass_checks_weak_nodes_between_tral_trials() -> Result<()> {
+        use crate::{CircuitBuilder, TralConfig, GROUND};
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_osdi_bypass(true);
+        b.set_newton_tolerances(1e-4, 1e-12, 1e-6)?;
+        let weak = b.node("weak");
+        let clock = b.node("clock");
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[weak, GROUND], 27.)?;
+        b.resistor(clock, GROUND, 1.);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let mut c = c.worker_clone()?;
+            c.configure_tral(Some(TralConfig::default()));
+            c.set_osdi_workers(workers);
+            // Motion skipped begin_tral. The clock forces a second stamp
+            // at the affine root, whose current error is below abstol.
+            let bias = 2_f64.powi(-24);
+            let g = 2_f64.powi(-26);
+            let rhs = g * bias + bias * bias / 32. + (g + bias / 16.) * 2_f64.powi(-18);
+            let (x, _) = c.stage(1., &[bias, 0.], 32768., &[rhs, 1.], &Backend::Sparse)?;
+            let root = ((16. * g).powi(2) + 32. * rhs).sqrt() - 16. * g;
+            assert!((x[weak.0] - root).abs() <= 1e-6);
+            let stats = c.tral_stats();
+            assert!(stats.latent_hits > 0 && stats.defect_wakes > 0);
+            Ok((x[weak.0].to_bits(), stats))
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
     }
 
     #[test]

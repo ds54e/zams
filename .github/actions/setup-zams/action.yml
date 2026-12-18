@@ -2,7 +2,7 @@ name: Set up Zams
 description: Install a specific Linux or Windows Zams release and verify its SHA-256 checksum
 inputs:
   version:
-    description: Exact release tag, e.g. v0.6.1
+    description: Exact release tag, e.g. v0.6.2
     required: true
   sha256:
     description: Optional trusted SHA-256 digest for the runner's archive
@@ -18,7 +18,7 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-          echo "Expected a release tag such as v0.6.1" >&2
+          echo "Expected a release tag such as v0.6.2" >&2
           exit 1
         fi
         case "$RUNNER_OS-$RUNNER_ARCH" in

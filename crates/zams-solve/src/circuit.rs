@@ -2430,7 +2430,10 @@ impl CircuitBuilder {
         let norton_drives = vec![NortonRamp::default(); self.norton_ports.len()].into();
         let line_history =
             vec![LineHistory::default(); self.tlines.len() + self.delay_taps.len()].into();
+        let fast_solve =
+            std::env::var_os("ZAMS_FAST_SOLVE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let mut core = Core {
+            affine_probe_limits: circuit_probe::affine_probe_limits(fast_solve),
             has_behavioral_sources: !behavioral_sources.is_empty(),
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
@@ -2540,6 +2543,7 @@ impl CircuitBuilder {
             capacitors: self.capacitors,
             temperature: self.temp_c.unwrap_or(27.) + 273.15,
             linear_branches: self.linear_branches,
+            flow_branches: Default::default(),
             q,
             named_sources: self.named_sources,
             has_periodic_source: self
@@ -2594,8 +2598,6 @@ impl CircuitBuilder {
             );
         }
         let core = Arc::new(core);
-        let fast_solve =
-            std::env::var_os("ZAMS_FAST_SOLVE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let workspace = Workspace::new(
             &core,
             &self.switches,
@@ -2687,6 +2689,8 @@ struct PrescribedPlate {
 
 #[derive(Clone, Debug)]
 struct Core {
+    // Inherit the same probe policy in new worker and replay workspaces.
+    affine_probe_limits: Option<(f64, f64)>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     has_behavioral_sources: bool,
@@ -2749,6 +2753,7 @@ struct Core {
     inductors: Vec<(Node, Node, Node, f64)>,
     capacitors: Vec<(Node, Node, f64)>,
     linear_branches: Vec<(Node, Node, Node, Node, f64)>,
+    flow_branches: std::sync::OnceLock<Vec<Vec<usize>>>,
     q: ChargeModel,
     traits: Traits,
     named_sources: BTreeMap<String, NamedSource>,
@@ -2960,7 +2965,7 @@ struct ShortStamp {
 }
 enum FlowRequest<'a> {
     Defect(&'a [bool], &'a mut [f64]),
-    Prepared(&'a [PreparedDevice], &'a mut [f64]),
+    Prepared(&'a [PreparedDevice], &'a mut [f64], usize),
     QpAc(&'a [f64], &'a mut [f64]),
     Jump(&'a [f64]),
 }
@@ -3056,6 +3061,34 @@ impl FlowScratch {
     }
 }
 
+// Each job owns every addition to its rows, including the compensation
+// buffer when floating groups are present. No partial sums cross jobs.
+fn flow_chunks(
+    r: &mut [f64],
+    scale: &mut [f64],
+    tails: &mut InjectionTails,
+    workers: usize,
+    visit: impl Fn(usize, &mut [f64], &mut [f64], &mut [f64]) + Sync,
+) {
+    use crate::linear::{parallel_jobs, workers_for, CHUNK_ROWS};
+    let lanes = workers_for(workers, r.len(), CHUNK_ROWS);
+    if lanes == 1 {
+        visit(0, r, scale, &mut tails.0);
+        return;
+    }
+    let mut low = tails.0.chunks_mut(CHUNK_ROWS);
+    let jobs = r
+        .chunks_mut(CHUNK_ROWS)
+        .zip(scale.chunks_mut(CHUNK_ROWS))
+        .enumerate()
+        .map(|(chunk, (r, scale))| (chunk * CHUNK_ROWS, r, scale, low.next().unwrap_or_default()));
+    parallel_jobs(jobs, lanes, |(start, r, scale, low)| {
+        visit(start, r, scale, low);
+        Ok(())
+    })
+    .expect("infallible physical flow accumulation");
+}
+
 // Accumulate external currents per node before reducing a floating group.
 // Keep the workspace empty for circuits without summed KCL rows.
 #[derive(Debug, Default)]
@@ -3073,13 +3106,17 @@ impl InjectionTails {
         if node == GROUND {
             return;
         }
-        let sum = &mut rhs[node.0];
-        if self.0.is_empty() {
+        Self::add_row(rhs, &mut self.0, node.0, value);
+    }
+
+    fn add_row(rhs: &mut [f64], tails: &mut [f64], i: usize, value: f64) {
+        let sum = &mut rhs[i];
+        if tails.is_empty() {
             *sum += value;
         } else {
             let (next, low) = crate::linear::two_sum(*sum, value);
             *sum = next;
-            self.0[node.0] += low;
+            tails[i] += low;
         }
     }
 
@@ -3528,6 +3565,7 @@ impl Native {
 #[derive(Debug)]
 struct Workspace {
     stage_tangent: Option<StageTangent>,
+    tral_active: bool,
     chord_anchors: Option<TralImage>,
     empty_transient_row: Option<usize>,
     hb_stability: Option<hb::Certificate>,
@@ -3537,6 +3575,7 @@ struct Workspace {
     other_nonlinear: bool,
     direct_csc: bool,
     fast_solve: bool,
+    persist_probes: bool,
     compare_entry_columns: bool,
     // A successful full solve also certifies pivoted factors, for which
     // reuse_stage cannot compare the static input against a later stamp.
@@ -3545,6 +3584,10 @@ struct Workspace {
     probe_cache: Option<Box<circuit_probe::ProbeCache>>,
     jacobian_cache: Option<Box<circuit_probe::ProbeCache>>,
     jacobian_corrected: bool,
+    used_probe_jacobian: bool,
+    used_probe_residual: bool,
+    // Follows the factored tangent through residual-only chord steps.
+    jacobian_displaced: bool,
     delta_plan: Option<osdi::LinearDeltaPlan>,
     fused: Option<osdi::Fused>,
     timing: NewtonTiming,
@@ -3933,14 +3976,19 @@ impl Workspace {
             native,
             direct_csc: false,
             fast_solve,
+            persist_probes: fast_solve,
             compare_entry_columns: false,
             stage_tangent: None,
+            tral_active: false,
             chord_anchors: None,
             full_direct_solved: false,
             condense: None,
             probe_cache: None,
             jacobian_cache: None,
             jacobian_corrected: false,
+            used_probe_jacobian: false,
+            used_probe_residual: false,
+            jacobian_displaced: false,
             delta_plan: None,
             fused: None,
             workers: 1,
@@ -4119,6 +4167,8 @@ impl Workspace {
     ) {
         self.dc_reduced = false;
         self.jacobian_corrected = false;
+        self.used_probe_jacobian = false;
+        self.used_probe_residual = false;
         let delta = form == StampForm::Delta;
         let _assembly = crate::profiling::Stage::Assembly.enter();
         let perturb = eq.perturb();
@@ -4132,6 +4182,18 @@ impl Workspace {
             .iter()
             .all(|r| r.from.0 == r.target.0 || t >= r.end);
         let reusable = fixed_norton_g && self.same_constant_devices(circuit);
+        if !reusable {
+            self.invalidate_probe_jr();
+        }
+        if self.direct_csc {
+            self.persist_probes =
+                self.fast_solve || circuit.condense || circuit.osdi_bypass_config().is_some();
+            // Restoring a snapshot clears the linear identity. Portable
+            // checkpoints also rebuild the driver storage on attachment.
+            if !reusable && self.persist_probes {
+                self.invalidate_probes();
+            }
+        }
         let entries = self.matrix.entries_mut();
 
         // Only an unprojected, absolute linear stage can defer restoring
@@ -4266,6 +4328,7 @@ impl Workspace {
             return;
         }
         self.direct_csc = false;
+        self.invalidate_probe_jr();
         let entries = self.matrix.entries_mut();
         if matches!(eq, Equation::Dc(terms) if terms.g == 0. && !terms.clamp_ic)
             && form != StampForm::Raw
@@ -4620,8 +4683,10 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|n| n.changed_columns().is_none() && !n.has_limit_correction())
             {
+                self.used_probe_jacobian = true;
                 return self.stamp_cached_jacobian(core, arenas.unwrap(), t, x, k, history);
             }
+            self.invalidate_probe_jr();
         }
         // The cache evaluates the native law directly. TRAL probes must
         // instead check anchor regions and select the affine or exact law.
@@ -4636,16 +4701,25 @@ impl Workspace {
             && self.native.as_ref().is_some_and(|n| {
                 n.changed_columns().is_none() && n.generation.is_none() && !n.has_limit_correction()
             });
+        self.used_probe_residual = false;
         if !probe && self.use_fused() {
             return self.stamp_fused::<JACOBIAN>(core, t, x, k, history, arenas);
         }
         let native = self.native.as_mut().unwrap();
         let arenas = arenas.unwrap();
         if probe {
-            let cache = self
-                .probe_cache
-                .get_or_insert_with(|| Box::new(circuit_probe::ProbeCache::new(core, arenas)));
-            if cache.evaluate(core, arenas, native, self.workers, t, x)? {
+            let cache = self.probe_cache.get_or_insert_with(|| {
+                Box::new(circuit_probe::ProbeCache::new(
+                    core,
+                    arenas,
+                    self.fast_solve,
+                ))
+            });
+            let declined = cache.evaluate(core, arenas, native, self.workers, t, x)?;
+            // Capture displacement while the sums are valid. Rollback
+            // invalidates them and the replacement stamp clears this flag.
+            self.used_probe_residual = cache.had_displaced_hits() || declined;
+            if declined {
                 // The caller restores the pre-probe image before restamping.
                 return Ok(true);
             }
@@ -4706,10 +4780,12 @@ impl Workspace {
     }
 
     fn restore_chord(
-        &self,
+        &mut self,
         pool: &mut osdi::Arenas,
         image: Option<&crate::integrate::NativeImage>,
     ) -> Result<()> {
+        // A declined chord wrote only the residual probe's sums.
+        self.invalidate_residual_probe_only();
         match image {
             Some(image) => pool.restore(image),
             None => self.native.as_ref().unwrap().restore_chord_history(pool),
@@ -4767,6 +4843,11 @@ impl Workspace {
             .native
             .as_ref()
             .is_some_and(|n| n.changed_columns().is_some());
+        // With condensation, relaxed rank checks or inline bypass, keep
+        // entry probes inside the endpoint check radius. Standalone strict
+        // sparse chords can still start a longer chain and test contraction.
+        let tight_entry = previous == f64::INFINITY
+            && (circuit.condense || self.fast_solve || circuit.osdi_bypass_config().is_some());
         for (v, &old) in y.iter_mut().zip(x) {
             // A zero TRAL correction must preserve a predictor's -0.0.
             if tral && *v == 0. {
@@ -4774,7 +4855,7 @@ impl Workspace {
             } else {
                 *v += old;
             }
-            if !v.is_finite() {
+            if !v.is_finite() || (tight_entry && (*v - old).abs() > 1e-4) {
                 self.newton_scratch.recycle(y);
                 return Ok(None);
             }
@@ -5617,6 +5698,7 @@ impl Circuit {
         // A static stamp omits the reactive Jacobian. Sample the dynamic
         // charge law at the same bias and history before forming the DC stamp.
         let dynamic_charge = if analysis == Analysis::Dc {
+            w.invalidate_probe_jr();
             if let Some(native) = &mut w.native {
                 let history = native.snapshots();
                 let result = native.eval(t, x, EvalMode::SAMPLE, self.core.gmin, true);
@@ -5727,6 +5809,7 @@ impl Circuit {
                 .cloned();
             if let Some(native) = &mut w.native {
                 native.begin_trial(config, image, end, sync);
+                w.tral_active = true;
             }
         }
     }
@@ -5749,6 +5832,7 @@ impl Circuit {
     pub(crate) fn finish_tral(&self) -> Option<TralImage> {
         self.tral?;
         let mut w = self.workspace.lock().unwrap();
+        w.tral_active = false;
         w.chord_anchors = None;
         w.native.as_mut()?.finish_trial()
     }
@@ -5784,16 +5868,10 @@ impl Circuit {
     }
     pub(crate) fn native_snapshot(&self) -> Option<crate::integrate::NativeImage> {
         self.stateful().then(|| {
-            self.workspace
-                .lock()
-                .unwrap()
-                .native
-                .as_ref()
-                .unwrap()
-                .pool
-                .lock()
-                .unwrap()
-                .native_snapshot()
+            let w = self.workspace.lock().unwrap();
+            let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            pool.workers = w.workers;
+            pool.native_snapshot()
         })
     }
     pub(crate) fn native_restore(
@@ -5810,6 +5888,26 @@ impl Circuit {
                 .restore(image)?;
         }
         Ok(())
+    }
+    pub(crate) fn restore_rejected_trial(
+        &self,
+        image: &Option<crate::integrate::NativeImage>,
+    ) -> Result<()> {
+        self.workspace.lock().unwrap().invalidate_probes();
+        // Stateless devices have no image, but a rejected endpoint may
+        // still own inline tangents. An empty restore invalidates just
+        // that cache without discarding numerical factors or counters.
+        if image.is_none() && self.osdi_bypass_config().is_some() {
+            return self
+                .workspace
+                .lock()
+                .unwrap()
+                .native
+                .as_mut()
+                .unwrap()
+                .restore(&[]);
+        }
+        self.native_restore(image)
     }
     // The quadratic predictor and chord check require history-independent
     // unlimited laws. Built-in diode currents and their optional charge
@@ -6456,6 +6554,7 @@ impl Circuit {
     pub(crate) fn capacitance(&self, t: f64, x: &[f64]) -> Result<Matrix> {
         let mut w = self.workspace.lock().unwrap();
         let w = &mut *w;
+        w.invalidate_probe_jr();
         if let Some(n) = &mut w.native {
             n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, true)?;
         }
@@ -7654,17 +7753,19 @@ impl Circuit {
             local,
             out,
         } = scratch;
+        use crate::linear::{workers_for, CHUNK_ROWS};
+        let mut workers = native.map_or(1, |n| n.workers);
         r.resize(n, 0.);
-        r.fill(0.);
         scale.resize(n, 0.);
-        scale.fill(0.);
-        if !self.core.groups.is_empty() {
+        if self.core.groups.is_empty() {
+            tails.0.clear();
+        } else {
             tails.0.resize(n, 0.);
-            tails.0.fill(0.);
         }
         let mut prepared = None;
         let (mask, mut charge, jump, linear) = match request {
-            Some(FlowRequest::Prepared(devices, q)) => {
+            Some(FlowRequest::Prepared(devices, q, budget)) => {
+                workers = budget;
                 prepared = Some(devices);
                 (None, Some(q), None, x)
             }
@@ -7674,6 +7775,44 @@ impl Circuit {
             None => (None, None, None, x),
         };
         let selected = |row: Node| mask.is_none_or(|m| m.get(row.0) == Some(&true));
+        let parallel = workers_for(workers, n, CHUNK_ROWS) > 1 && self.core.shorts.is_empty();
+        if parallel {
+            // A branch crossing chunks appears once on each side. Visit
+            // both pins in card order, even when they share the same row.
+            let branches = &self.core.linear_branches;
+            let chunks = self.core.flow_branches.get_or_init(|| {
+                let mut chunks = vec![Vec::new(); n.div_ceil(CHUNK_ROWS)];
+                for (index, &(p, neg, ..)) in branches.iter().enumerate() {
+                    if p != GROUND {
+                        chunks[p.0 / CHUNK_ROWS].push(index);
+                    }
+                    if neg != GROUND && neg.0 / CHUNK_ROWS != p.0 / CHUNK_ROWS {
+                        chunks[neg.0 / CHUNK_ROWS].push(index);
+                    }
+                }
+                chunks
+            });
+            flow_chunks(r, scale, tails, workers, |start, r, scale, low| {
+                r.fill(0.);
+                scale.fill(0.);
+                low.fill(0.);
+                for &index in &chunks[start / CHUNK_ROWS] {
+                    let (p, neg, c, d, g) = branches[index];
+                    let current = g * (voltage(linear, c) - voltage(linear, d));
+                    for (pin, value) in [(p, current), (neg, -current)] {
+                        let i = pin.0.wrapping_sub(start);
+                        if i < r.len() && selected(pin) {
+                            InjectionTails::add_row(r, low, i, value);
+                            scale[i] += value.abs();
+                        }
+                    }
+                }
+            });
+        } else {
+            r.fill(0.);
+            scale.fill(0.);
+            tails.0.fill(0.);
+        }
         let mut add = |row: Node, v: f64| {
             let i = self.core.representative(row);
             if !selected(i) {
@@ -7682,10 +7821,12 @@ impl Circuit {
             tails.add(r, i, v);
             inject(scale, i, v.abs());
         };
-        for &(p, n, c, d, g) in &self.core.linear_branches {
-            let current = g * (voltage(linear, c) - voltage(linear, d));
-            add(p, current);
-            add(n, -current);
+        if !parallel {
+            for &(p, n, c, d, g) in &self.core.linear_branches {
+                let current = g * (voltage(linear, c) - voltage(linear, d));
+                add(p, current);
+                add(n, -current);
+            }
         }
         for port in &self.core.ports {
             for (rail, branch) in [port.dd, port.ss].into_iter().zip(port.currents) {
@@ -7858,24 +7999,47 @@ impl Circuit {
                 add(*i, terms.g * x[i.0]);
             }
         }
-        if let Some(native) = native {
-            for (i, (&v, &magnitude)) in native.f.iter().zip(&native.current_scale).enumerate() {
-                let row = self.core.representative(Node(i));
-                tails.add(r, row, v);
-                inject(scale, row, magnitude);
+        // Shorted nodes can inject several native currents into one row.
+        // Keep that projection in pin order before the independent row pass.
+        let native = if self.core.shorts.is_empty() {
+            native
+        } else {
+            if let Some(native) = native {
+                for (i, (&v, &magnitude)) in native.f.iter().zip(&native.current_scale).enumerate()
+                {
+                    let row = self.core.representative(Node(i));
+                    tails.add(r, row, v);
+                    inject(scale, row, magnitude);
+                }
             }
+            None
+        };
+        if native.is_some() || jump.is_some() || !tails.0.is_empty() {
+            flow_chunks(r, scale, tails, workers, |start, r, scale, low| {
+                if let Some(native) = native {
+                    for (i, s) in scale.iter_mut().enumerate() {
+                        InjectionTails::add_row(r, low, i, native.f[start + i]);
+                        *s += native.current_scale[start + i];
+                    }
+                }
+                if let Some(current) = jump {
+                    let values = current.get(start..).unwrap_or_default();
+                    for (i, (s, &value)) in scale.iter_mut().zip(values).enumerate() {
+                        InjectionTails::add_row(r, low, i, -value);
+                        *s += value.abs();
+                    }
+                } else {
+                    for (sum, tail) in r.iter_mut().zip(low) {
+                        *sum += *tail;
+                    }
+                }
+            });
         }
-        if let Some(current) = jump {
-            for (i, (s, &value)) in scale.iter_mut().zip(current).enumerate() {
-                tails.add(r, Node(i), -value);
-                *s += value.abs();
-            }
+        if jump.is_some() {
             tails.project(r, &self.core.groups);
             for group in &self.core.groups {
                 scale[group[0]] = group.iter().map(|&i| scale[i]).sum();
             }
-        } else {
-            tails.finish(r);
         }
         for &(keep, tie) in &self.core.shorts {
             let target = voltage(x, self.core.representative(keep));
@@ -8089,6 +8253,9 @@ impl Circuit {
         stop: &AtomicBool,
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         let mut w = self.workspace.lock().unwrap();
+        let _spin = crate::linear::wide_spin_scope(
+            self.condense || w.fast_solve || self.osdi_bypass_config().is_some(),
+        );
         let carried = w.stage_tangent.take().filter(|c| c.armed);
         if carried.is_some() {
             // A pivoted full solve certifies chords only within its own stage.
@@ -8131,18 +8298,24 @@ impl Circuit {
         }
         let direct = fixed_sparse && matches!(eq, Equation::Transient(..)) && w.shorts.is_empty();
         w.prepare_condense(self, direct);
+        // Rapid motion can skip a configured TRAL trial. In that case
+        // the native evaluator uses the ordinary inline bypass policy.
         let bypass = matches!(eq, Equation::Transient(..))
-            && self.tral.is_none()
+            && !w.tral_active
             && self.osdi_bypass_config().is_some();
-        w.compare_entry_columns = self.condense || self.chord_depth > 1 || w.fast_solve || bypass;
+        let accelerated = self.condense || self.chord_depth > 1 || w.fast_solve || bypass;
+        w.compare_entry_columns = accelerated;
         if direct && w.use_fused() {
             w.prepare_fused(&self.core);
         }
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
         let private_history = arenas
-            .as_ref()
-            .map(|pool| pool.iteration_history())
+            .as_mut()
+            .map(|pool| {
+                pool.workers = w.workers;
+                pool.iteration_history()
+            })
             .unwrap_or_default();
         let mut trust_radius = match eq {
             Equation::Dc(terms) => terms.watchdog.radius(),
@@ -8183,10 +8356,7 @@ impl Circuit {
         // Certified residual-only stamps evaluate the native law, whereas
         // full stamps use the affine law. Never compare their norms. Only
         // try a stage-entry chord that can be certified immediately.
-        let certified = self.tral.is_some_and(|t| t.certify)
-            && w.native
-                .as_ref()
-                .is_some_and(|n| n.changed_columns().is_some());
+        let certified = w.tral_active && self.tral.is_some_and(|t| t.certify);
         #[cfg(test)]
         let prior_entries = w.chords.entries;
         #[cfg(test)]
@@ -8233,8 +8403,13 @@ impl Circuit {
                     analysis: Analysis::from_tran(!matches!(eq, Equation::Dc(_))),
                 };
                 let start = Instant::now();
-                if let Some(pool) = arenas.as_mut() {
-                    pool.restore(&private_history)?;
+                // The first stamp still owns the history captured at entry.
+                // A failed probe can rebuild at the same iteration number.
+                let tangent = std::mem::replace(next, Tangent::Fresh);
+                if iter > 0 || matches!(tangent, Tangent::Retry) {
+                    if let Some(pool) = arenas.as_mut() {
+                        pool.restore(&private_history)?;
+                    }
                 }
                 let sample_history = if trust_radius.is_some() {
                     arenas
@@ -8245,15 +8420,9 @@ impl Circuit {
                     Vec::new()
                 };
                 let delta = nonlinear && source_jump.is_none();
-                // Inline bypass counts affine hits on the limited stamp.
-                // Snapshot before probing so an older hit cannot certify this step.
-                let hits_before = bypass.then(|| w.native.as_ref().unwrap().tral_stats.latent_hits);
-                // A failed probe rebuilds at the same x and iteration.
-                let tangent = std::mem::replace(next, Tangent::Fresh);
                 if self.stateful() && matches!(tangent, Tangent::Retry) {
                     w.restore_chord(arenas.as_deref_mut().unwrap(), followup_image.as_ref())?;
                 }
-                let refresh = !matches!(tangent, Tangent::Fresh);
                 let used_now = match tangent {
                     Tangent::Probe { used, .. } => used,
                     _ => 0,
@@ -8302,10 +8471,23 @@ impl Circuit {
                     }
                     other => other,
                 };
-                if !modified {
+                // A chord replaces the residual but keeps the previous
+                // tangent. Either can require an unlimited defect check.
+                let inline_bypass = if !modified {
+                    let before = bypass.then(|| w.native.as_ref().unwrap().tral_stats.latent_hits);
                     w.direct_csc = direct;
                     w.stamp_newton(self, t, x, stamp, arenas.as_deref_mut(), delta);
-                }
+                    w.jacobian_displaced = w.used_probe_jacobian
+                        && w.jacobian_cache
+                            .as_ref()
+                            .is_some_and(|c| c.had_displaced_hits());
+                    before.is_some_and(|hits| {
+                        w.native.as_ref().unwrap().tral_stats.latent_hits != hits
+                    })
+                } else {
+                    false
+                };
+                let used_bypass = inline_bypass || w.used_probe_residual || w.jacobian_displaced;
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
                 }
@@ -8379,10 +8561,14 @@ impl Circuit {
                         // A singular trial invalidates the numeric factors.
                         // On rollback start a new pivot search, retaining the
                         // Newton iteration number for convergence and limits.
-                        let factor_iter = (!matches!(tangent, Tangent::Retry)).then_some(iter);
-                        // A declined entry probe has not taken a chord step.
-                        let rollback = matches!(tangent, Tangent::Retry) || (refresh && iter != 0);
-                        let mode = if rollback && factor_iter.unwrap_or(0) < 4 {
+                        let rollback = matches!(tangent, Tangent::Retry);
+                        let factor_iter = (!rollback).then_some(iter);
+                        // Preserve the default single-chord pivot order
+                        // when no transient acceleration was requested.
+                        let default_refresh = !accelerated
+                            && (1..4).contains(&iter)
+                            && matches!(tangent, Tangent::Probe { .. } | Tangent::CheckChord(_));
+                        let mode = if rollback || default_refresh {
                             crate::SparseLuMode::FullFactorPerStage
                         } else {
                             self.sparse_lu_mode
@@ -8541,7 +8727,8 @@ impl Circuit {
                                 && self.core.large_limiter_bank()
                                 && !metrics.sparse_fallback))
                         && x.iter().zip(&y).enumerate().all(|(i, (a, b))| {
-                            (a - b).abs() <= 1e-4 && (iter == 0 || small(i, (a - b) * 0.1, *b))
+                            (a - b).abs() <= 1e-4
+                                && ((iter == 0 && !used_bypass) || small(i, (a - b) * 0.1, *b))
                         })
                         && w.native
                             .as_ref()
@@ -8561,24 +8748,24 @@ impl Circuit {
                         return Err(error("certified chord exceeds the update tolerance").into());
                     }
                     if small_update || chord {
+                        let exact = !w.limited && !w.jacobian_corrected;
                         w.jacobian_corrected = false;
                         let native = w.native.as_mut().unwrap();
                         // The unlimited sample can itself wake the last latent device.
                         let used_latent = certified
                             && matches!(eq, Equation::Transient(..))
                             && native.has_latent();
-                        let used_bypass = hits_before
-                            .is_some_and(|before| native.tral_stats.latent_hits != before);
                         let tran = !matches!(eq, Equation::Dc(_));
                         let pool = arenas.as_deref_mut().unwrap();
                         pool.restore(&private_history)?;
                         // The chord radius never authorizes sample reuse. Only
                         // an unchanged, unlimited transient iterate can do so.
-                        let reuse = matches!(eq, Equation::Transient(..))
+                        let reuse = exact
+                            && matches!(eq, Equation::Transient(..))
                             && self.pure_osdi_transient()
                             && native.reuse_newton_residual(t, x, &y, self.core.gmin, pool);
                         if !reuse {
-                            native.eval_locked(
+                            if let Err(e) = native.eval_locked(
                                 t,
                                 &y,
                                 EvalMode {
@@ -8588,12 +8775,16 @@ impl Circuit {
                                 self.core.gmin,
                                 false,
                                 pool,
-                            )?;
+                            ) {
+                                w.invalidate_displaced_probes();
+                                return Err(e.into());
+                            }
                         }
                         if self.stateful()
                             && native.limited
                             && (modified || matches!(tangent, Tangent::CheckChord(_)))
                         {
+                            w.invalidate_displaced_probes();
                             return Err(error("limited chord endpoint").into());
                         }
                         let balanced = match eq {
@@ -8603,17 +8794,24 @@ impl Circuit {
                         // A sub-abstol residual can still imply a large voltage
                         // correction on a weak node. Without a matching direct
                         // tangent, require a fresh stamp at the candidate too.
-                        let check_defect = used_latent || used_bypass;
+                        // An ordinary balance miss continues through Newton
+                        // damping. Certified latent devices must also wake
+                        // on a miss, or the affine law would be used again.
+                        let check_defect = balanced && (used_latent || used_bypass);
                         let failed_defect = check_defect
-                            && !(balanced
-                                && w.check_defect(eq, balance.as_ref().unwrap(), &y, small)
-                                    == Some(true));
-                        if failed_defect && used_latent {
+                            && w.check_defect(eq, balance.as_ref().unwrap(), &y, small)
+                                != Some(true);
+                        if !balanced || failed_defect {
+                            w.invalidate_displaced_probes();
+                        }
+                        let wake = used_latent && (!balanced || failed_defect);
+                        if wake {
                             w.native.as_mut().unwrap().wake_latent();
                         }
                         // Even a small update can cross the trust boundary.
                         // The old affine residual no longer measures contraction.
                         if failed_defect
+                            || wake
                             || (modified && !w.native.as_ref().unwrap().can_check_chord())
                         {
                             if let Some(b) = balance.take() {
@@ -8638,6 +8836,7 @@ impl Circuit {
                                     check_defect,
                                 )
                             {
+                                w.invalidate_displaced_probes();
                                 #[cfg(test)]
                                 if entry {
                                     w.chords.advanced += 1;
@@ -8795,7 +8994,7 @@ impl Circuit {
                                     DcTerms::CLEAN,
                                     true,
                                     None,
-                                    Some(FlowRequest::Prepared(&w.prepared, q)),
+                                    Some(FlowRequest::Prepared(&w.prepared, q, w.workers)),
                                     flow,
                                 );
                                 balance = Some(w.newton_scratch.take_balance(t, bound_step, None));
@@ -9139,12 +9338,28 @@ impl Circuit {
         let residual = &mut scratch.flow.r;
         let scale = &mut scratch.flow.scale;
         let floor = &mut scratch.native_rows;
-        floor.clear();
-        floor.extend((0..y.len()).map(|i| self.residual_atol(i, abstol)));
+        floor.resize(y.len(), 0.);
+        crate::linear::parallel_chunks(
+            floor,
+            crate::linear::CHUNK_ROWS,
+            workspace.workers,
+            |start, rows| {
+                for (i, a) in rows.iter_mut().enumerate() {
+                    *a = self.residual_atol(start + i, abstol);
+                }
+            },
+        )?;
         if let Equation::Jump(target, _) = eq {
-            for (a, b) in q.iter_mut().zip(&native.q) {
-                *a += b;
-            }
+            crate::linear::parallel_chunks(
+                q,
+                crate::linear::CHUNK_ROWS,
+                workspace.workers,
+                |start, rows| {
+                    for (a, b) in rows.iter_mut().zip(&native.q[start..]) {
+                        *a += b;
+                    }
+                },
+            )?;
             for &i in differential {
                 if target.released(i) {
                     // The differentiated solve verifies KCL and supernode charge.
@@ -9156,11 +9371,10 @@ impl Circuit {
                 floor[i] = self.thermal_charge_atol(i).max(1e-26);
             }
         }
-        Ok(residual
-            .iter()
-            .zip(scale.iter())
-            .zip(floor.iter())
-            .all(|((&r, &s), &a)| r.is_finite() && s.is_finite() && r.abs() <= a + reltol * s))
+        all_rows(y.len(), workspace.workers, |i| {
+            let (r, s) = (residual[i], scale[i]);
+            r.is_finite() && s.is_finite() && r.abs() <= floor[i] + reltol * s
+        })
     }
     fn small_update(&self, x: &[f64], y: &[f64]) -> bool {
         x.iter()

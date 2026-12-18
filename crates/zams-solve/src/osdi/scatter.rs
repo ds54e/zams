@@ -188,8 +188,7 @@ pub(super) struct Colors {
     batches: Vec<Batch>,
     order: Arc<[usize]>,
     color_sizes: Arc<[ColorSize]>,
-    // Stable (batch, subtotal) references grouped by destination. Each
-    // parallel merge job owns whole destinations, including the FIRST write.
+    // Stable (batch, subtotal) references in netlist order.
     merge: Arc<[(usize, usize)]>,
     merge_offsets: Arc<[usize]>,
     clear_jr: Arc<[usize]>,
@@ -278,60 +277,53 @@ impl BatchPlan {
         &self,
         offset: usize,
         devs: &mut [Instance],
-        mut native: &'a mut [OsdiArena],
+        native: &'a mut [OsdiArena],
         mut cache: BypassSlice<'a>,
         stamps: &mut Vec<Stamp<'a>>,
         request: &DeviceEvaluation<'_>,
     ) -> Result<(u64, u64)> {
-        let mut hits = 0;
+        let base = stamps.len();
+        let mut misses = [const { None }; EVAL_DEVICES];
+        let mut entries = [const { None }; EVAL_DEVICES];
+        let mut count = 0;
+        // Keep stamps in device order, even when a later color retains
+        // several tiles. Only the native lane list is compacted.
+        for (k, (d, arena)) in devs.iter_mut().zip(native).enumerate() {
+            let entry = cache.take(1);
+            if entry.matches(d, request) {
+                stamps.push(Some(entry.affine(d, arena, request)));
+            } else {
+                stamps.push(None);
+                entries[k] = Some(entry);
+                misses[count] = Some((k, arena));
+                count += 1;
+            }
+        }
+        let hits = (devs.len() - count) as u64;
         let mut checked = 0;
-        let mut start = 0;
-        while !native.is_empty() {
-            // Keep native vector lanes on contiguous misses.
-            let count = if cache.policy.is_some() {
-                devs[start..]
-                    .iter_mut()
-                    .enumerate()
-                    .position(|(i, d)| cache.matches(i, d, request))
-                    .unwrap_or(native.len())
-            } else {
-                native.len()
-            };
-            if count != 0 {
-                let (run, tail) = native.split_at_mut(count);
-                native = tail;
-                let i = offset + start;
-                let bindings = self.device_offsets[i..=i + count]
-                    .windows(2)
-                    .map(|pair| &self.voltage[pair[0][0]..pair[1][0]]);
-                OsdiArena::eval_mapped_batch(
-                    run,
-                    request.x,
-                    bindings,
-                    request.t,
-                    request.flags,
-                    request.gmin,
-                    if request.need_jacobian {
-                        MappedStamp::Newton
-                    } else {
-                        MappedStamp::Residual
-                    },
-                    |out| {
-                        checked += u64::from(cache.take(1).observe(&devs[start], request, &out));
-                        stamps.push(Some(out));
-                        start += 1;
-                    },
-                )
-                .map_err(native_error)?;
-            }
-            if let Some((arena, tail)) = native.split_first_mut() {
-                native = tail;
-                stamps.push(Some(cache.take(1).affine(&devs[start], arena, request)));
-                hits += 1;
-                start += 1;
-            } else {
-                break;
-            }
+        if count != 0 {
+            OsdiArena::eval_mapped_batch_indexed(
+                misses.into_iter().take(count).flatten(),
+                request.x,
+                |k| {
+                    let i = offset + k;
+                    &self.voltage[self.device_offsets[i][0]..self.device_offsets[i + 1][0]]
+                },
+                request.t,
+                request.flags,
+                request.gmin,
+                if request.need_jacobian {
+                    MappedStamp::Newton
+                } else {
+                    MappedStamp::Residual
+                },
+                |k, out| {
+                    let entry = entries[k].as_mut().unwrap();
+                    checked += u64::from(entry.observe(&devs[k], request, &out));
+                    stamps[base + k] = Some(out);
+                },
+            )
+            .map_err(native_error)?;
         }
         Ok((hits, checked))
     }
@@ -537,7 +529,7 @@ impl Batch {
 impl Colors {
     #[cfg(test)]
     fn new(devices: &[Arc<InstanceSlots>], n: usize, nr: usize, nq: usize) -> Option<Self> {
-        Self::build(devices, n, nr, nq, false)
+        Self::build(devices, n, nr, nq)
     }
 
     pub(super) fn grain(&self) -> usize {
@@ -549,7 +541,6 @@ impl Colors {
         n: usize,
         nr: usize,
         nq: usize,
-        bypass: bool,
     ) -> Option<Self> {
         if [n, nr, nq].iter().any(|&len| len >= FIRST as usize)
             || devices.iter().any(|d| {
@@ -739,25 +730,15 @@ impl Colors {
             // The final offset is a sentinel. Count a partial tail exactly.
             size.devices += batch.device_offsets.len() - 1;
         }
-        let mut merge: Vec<_> = batches
+        let merge: Vec<_> = batches
             .iter()
             .enumerate()
             .flat_map(|(b, batch)| (0..batch.shared.len()).map(move |s| (b, s)))
             .collect();
-        let key = |&(b, s): &(usize, usize)| {
-            let (field, slot) = batches[b].shared[s];
-            (field, slot & !FIRST)
-        };
+        // A single lane visits all subtotals in original batch order,
+        // including on bypass passes. No destination sort or worker barrier.
         let mut merge_offsets = vec![0];
-        if bypass {
-            merge.sort_by_key(key);
-            for group in merge.chunk_by(|a, b| key(a) == key(b)) {
-                merge_offsets.push(merge_offsets.last().unwrap() + group.len());
-            }
-        } else {
-            // A single lane visits all subtotals in original batch order.
-            merge_offsets.push(merge.len());
-        }
+        merge_offsets.push(merge.len());
         Some(Self {
             merge: merge.into(),
             merge_offsets: merge_offsets.into(),
@@ -930,7 +911,7 @@ impl Colors {
             .collect();
         result?;
         let _scatter = crate::profiling::Stage::Scatter.enter();
-        self.merge_private(&dst, request, workers)
+        Ok(self.merge_private(&dst, request))
     }
 
     fn targets<'a>(
@@ -970,27 +951,21 @@ impl Colors {
         &self,
         dst: &Targets<'_>,
         request: &DeviceEvaluation<'_>,
-        workers: usize,
-    ) -> Result<(bool, f64, u64, u64)> {
+    ) -> (bool, f64, u64, u64) {
         let jac = request.need_jacobian;
         let combined = request.combined.is_some();
         let fresh = request.trial.is_none();
-        let groups = self.merge_offsets.len() - 1;
-        let lanes = workers_for(workers, self.merge.len(), 256).min(groups);
-        crate::linear::parallel(&mut vec![(); lanes], lanes, 1, |lane, ()| {
-            let start = self.merge_offsets[lane * groups / lanes];
-            let end = self.merge_offsets[(lane + 1) * groups / lanes];
-            for &(b, i) in &self.merge[start..end] {
+        for range in self.merge_offsets.windows(2) {
+            for &(b, i) in &self.merge[range[0]..range[1]] {
                 let batch = &self.batches[b];
                 let (f, s) = batch.plan.shared[i];
                 let v = batch.sums[i];
                 if matches!(f, Flow | Charge) || jac && (f != ChargeJac || !combined) {
-                    // SAFETY: colors have joined and no destination spans two lanes.
+                    // SAFETY: all colors have joined and this is the only writer.
                     unsafe { dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0) }
                 }
             }
-            Ok(())
-        })?;
+        }
         let mut limited = false;
         let mut bound = f64::INFINITY;
         let mut hits = 0;
@@ -1001,7 +976,7 @@ impl Colors {
             hits += batch.hits;
             checked += batch.checked;
         }
-        Ok((limited, bound, hits, checked))
+        (limited, bound, hits, checked)
     }
 }
 
@@ -1307,7 +1282,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         assert!(local.iter().all(|x| x.to_bits() == (-0_f64).to_bits()));
         assert!(batch.sums.iter().all(|sum| sum[0].to_bits() == 0));
     }
-    colors.merge_private(&dst, &request, 20).unwrap();
+    colors.merge_private(&dst, &request);
     assert!(fields.iter().flatten().all(|x| x.to_bits() == 0));
 
     // Mask each batch's planned first writer. A combined trial starts
@@ -1350,7 +1325,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         batch.scatter(0, &stamps, &mut local, &dst, &request);
         assert!(local.iter().all(|x| x.to_bits() == (-0_f64).to_bits()));
     }
-    colors.merge_private(&dst, &request, 20).unwrap();
+    colors.merge_private(&dst, &request);
     assert!(fields[..6].iter().flatten().all(|x| x.to_bits() == 0));
     assert!(fields[6].iter().all(|x| x.is_nan()));
 }

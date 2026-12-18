@@ -267,6 +267,13 @@ fn finish_key(
     // Untagged checkpoints retain the original checked-solve fingerprint.
     if circuit.fast_solve() {
         params.words(&[u64::from_le_bytes(*b"FASTSOLV"), 1]);
+        if let Some((radius, theta)) = circuit.affine_probe_limits() {
+            params.words(&[
+                u64::from_le_bytes(*b"AFFPROBE"),
+                radius.to_bits(),
+                theta.to_bits(),
+            ]);
+        }
     }
     if config.step_ladder {
         params.words(&[u64::from_le_bytes(*b"STEPGRID"), 8]);

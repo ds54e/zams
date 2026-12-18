@@ -2075,10 +2075,49 @@ impl OsdiArena {
         stamp: MappedStamp,
         emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
+        Self::eval_mapped_batch_with_native(
+            arenas,
+            x,
+            bindings,
+            time,
+            flags,
+            gmin,
+            stamp,
+            Self::native_batches(),
+            emit,
+        )
+    }
+
+    fn native_batches() -> bool {
         static NATIVE: LazyLock<bool> =
             LazyLock::new(|| std::env::var("ZAMS_OSDI_BATCH").as_deref() == Ok("1"));
-        Self::eval_mapped_batch_with_native(
-            arenas, x, bindings, time, flags, gmin, stamp, *NATIVE, emit,
+        *NATIVE
+    }
+
+    /// Evaluate selected, disjoint arenas in iterator order. The original
+    /// index selects the voltage binding and identifies the emitted stamp.
+    /// Compatible entries share a native batch even across gaps in indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_mapped_batch_indexed<'a, 'r>(
+        arenas: impl Iterator<Item = (usize, &'a mut Self)>,
+        x: &[f64],
+        bindings: impl Fn(usize) -> &'r [u32],
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        stamp: MappedStamp,
+        emit: impl FnMut(usize, InstanceEvalOutput<'a>),
+    ) -> Result<()> {
+        Self::eval_batch_impl(
+            arenas,
+            x,
+            |i| Ok(bindings(i)),
+            time,
+            flags,
+            gmin,
+            stamp,
+            Self::native_batches(),
+            emit,
         )
     }
 
@@ -2089,7 +2128,7 @@ impl OsdiArena {
     /// successful predecessors are emitted, and the failing callback gets an epoch.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_mapped_batch_with_native<'a, 'r>(
-        mut arenas: &'a mut [Self],
+        arenas: &'a mut [Self],
         x: &[f64],
         mut bindings: impl ExactSizeIterator<Item = &'r [u32]>,
         time: f64,
@@ -2105,18 +2144,48 @@ impl OsdiArena {
         }
         // ExactSizeIterator is a safe trait. Treat premature exhaustion
         // like any other invalid binding, including prefix error ordering.
-        let mut next_rows = || bindings.next().ok_or_else(wrong_count);
+        Self::eval_batch_impl(
+            arenas.iter_mut().enumerate(),
+            x,
+            |_| bindings.next().ok_or_else(wrong_count),
+            time,
+            flags,
+            gmin,
+            stamp,
+            native,
+            |_, out| emit(out),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_batch_impl<'a, 'r>(
+        arenas: impl Iterator<Item = (usize, &'a mut Self)>,
+        x: &[f64],
+        mut rows: impl FnMut(usize) -> Result<&'r [u32]>,
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        stamp: MappedStamp,
+        native: bool,
+        mut emit: impl FnMut(usize, InstanceEvalOutput<'a>),
+    ) -> Result<()> {
         if !native {
-            for a in arenas {
-                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+            for (i, a) in arenas {
+                emit(
+                    i,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                );
             }
             return Ok(());
         }
-        while let Some(first) = arenas.first() {
+        let mut arenas = arenas.peekable();
+        while let Some((_, first)) = arenas.peek() {
             let Some(eval) = first.lib.eval_batch else {
-                let (a, tail) = arenas.split_first_mut().unwrap();
-                arenas = tail;
-                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+                let (i, a) = arenas.next().unwrap();
+                emit(
+                    i,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                );
                 continue;
             };
             let mode = match stamp {
@@ -2129,42 +2198,42 @@ impl OsdiArena {
             let mut status = Ok(());
             // Check compatibility as we gather, without a separate prefix
             // walk. A V1 library has exactly one descriptor and one layout.
-            let mut staged = arenas
-                .iter_mut()
-                .map_while(|a| {
-                    if Arc::as_ptr(&a.lib) != library
-                        || a.tnom.to_bits() != tnom.to_bits()
-                        || a.combine_psp
-                        || a.junctions.is_some()
-                        || a.last_issued_epoch == u64::MAX
-                    {
-                        return None;
-                    }
-                    status = next_rows().and_then(|rows| a.gather(x, rows, |i| i as usize));
-                    // Run the valid prefix before reporting a later binding error.
-                    if status.is_err() {
-                        return None;
-                    }
-                    prepared += 1;
-                    Some(a.prepare_lane(mode))
-                })
-                .fuse();
+            let mut run = [const { None }; Self::BATCH_WIDTH];
+            let mut staged = std::iter::from_fn(|| {
+                let (i, a) = arenas.next_if(|(_, a)| {
+                    Arc::as_ptr(&a.lib) == library
+                        && a.tnom.to_bits() == tnom.to_bits()
+                        && !a.combine_psp
+                        && a.junctions.is_none()
+                        && a.last_issued_epoch != u64::MAX
+                })?;
+                status = rows(i).and_then(|rows| a.gather(x, rows, |i| i as usize));
+                // Run the valid prefix before reporting a later binding error.
+                if status.is_err() {
+                    return None;
+                }
+                let lane = a.prepare_lane(mode);
+                run[prepared] = Some((i, a));
+                prepared += 1;
+                Some(lane)
+            })
+            .fuse();
             // Initialize each lane once. Only a partial tail needs padding.
             let mut lanes: [BatchLane; Self::BATCH_WIDTH] =
                 std::array::from_fn(|_| staged.next().unwrap_or_default());
             if prepared == 0 {
                 status?;
-                let (a, tail) = arenas.split_first_mut().unwrap();
-                arenas = tail;
-                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+                let (i, a) = arenas.next().unwrap();
+                emit(
+                    i,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                );
                 continue;
             }
-            let (run, tail) = arenas.split_at_mut(prepared);
-            arenas = tail;
             // SAFETY: the loaded single descriptor owns this callback.
             // Each lane borrows disjoint, fixed-address arena buffers.
             // Parameters and lane pointers live through this call only.
-            with_paras(gmin, run[0].tnom, |paras| unsafe {
+            with_paras(gmin, tnom, |paras| unsafe {
                 eval(
                     lanes.as_mut_ptr(),
                     prepared as u32,
@@ -2177,7 +2246,7 @@ impl OsdiArena {
             // Commit the executed prefix before handing borrows to caller
             // code. Later scratch was staged but never swapped.
             let mut completed = 0;
-            for (a, lane) in run.iter_mut().zip(&lanes) {
+            for ((_, a), lane) in run.iter_mut().flatten().zip(&lanes) {
                 // Staging excluded exhausted epochs, including on a failed lane.
                 a.last_issued_epoch += 1;
                 a.epoch = a.last_issued_epoch;
@@ -2188,8 +2257,8 @@ impl OsdiArena {
                 a.current = !a.current;
                 completed += 1;
             }
-            for (a, lane) in run.iter().zip(&lanes[..completed]) {
-                emit(a.stamp_output(mode, lane.ret, None));
+            for ((i, a), lane) in run.into_iter().flatten().zip(&lanes[..completed]) {
+                emit(i, a.stamp_output(mode, lane.ret, None));
             }
             status?;
         }

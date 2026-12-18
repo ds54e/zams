@@ -18,20 +18,20 @@
 
 ## Try it in 30 seconds
 
-Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.6.1](https://github.com/ds54e/zams/releases/tag/v0.6.1) (or use [`setup-zams@v0.6.1`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
+Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.6.2](https://github.com/ds54e/zams/releases/tag/v0.6.2) (or use [`setup-zams@v0.6.2`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
 
 ```bash
 set -euo pipefail
-tag=v0.6.1
+tag=v0.6.2
 asset="zams-$tag-linux-$(uname -m).tar.gz"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/SHA256SUMS"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/$asset"
 awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
-zams --version  # zams 0.6.1
+zams --version  # zams 0.6.2
 ```
 
-On Windows x64, download `zams-v0.6.1-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
+On Windows x64, download `zams-v0.6.2-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
 
 Run a self-contained RF mixer conversion-gain check (zero PDK or external tools required; `hb`/`pac` are experimental):
 
@@ -61,7 +61,9 @@ From the SHA-256-sealed `v0.6.0` open-PDK report in [`docs/status.md`](docs/stat
 | **Parallel determinism** | `60/60` corpus + `4/4` subsystems bit-identical (`0 ULP`) across `1` and `20` threads with the same binary. |
 | **Adjoint mismatch** | `5/5` `*match` projections vs `4,096–65,536`-trial Monte Carlo, `405×–1,186×` faster. |
 
-In an unsealed quiet-host check (`20` threads, `--tral off`), the 3,700-transistor SKY130 PEX SAR ADC (`b01_sar`) preserved `0 ULP` byte-identical waveform output (`fa878cc0…`) against `v0.5.2` (`613.21 s` vs `v0.5.2`'s `622.26 s` and `v0.5.1`'s `782.29 s`).
+Historical quiet-host timings for the 3,700-transistor SKY130 PEX SAR ADC (`b01_sar`, four conversions, `20` threads, `--tral off`) were `782.29 s` on `v0.5.1`, `622.26 s` on `v0.5.2` and `613.21 s` on `v0.6.0`. These timings are unsealed.
+
+For `v0.6.2`, the 64-point and 256-point coherent SAR FFT comparisons reported a maximum code difference of `0.0 LSB` against ngspice-47 KLU. To try the opt-in large-PEX speedup, run `zams sim` with `--tral off --condense on` and set `ZAMS_OSDI_BATCH=1` for batch-capable OSDI models.
 
 ## Release scope
 
@@ -81,7 +83,7 @@ See [Simulation limits](docs/limits.md) for benchmark scope, OSDI `0.5` fail-clo
 | [Co-simulation guide](crates/zams-cli/examples/cosim.md) | Pin maps, Verilog-AMS `connectrules`, 1 fs VPI sync, and FST export |
 | [Limits & provenance](docs/limits.md) · [Provenance](docs/provenance.md) | Accuracy limits, OSDI `0.5` boundaries, and `ZAMS_OSDI_DIR` bundle layout |
 | [Benchmarks](docs/status.md) · [Subsystems](docs/subsystems.md) | SHA-256-sealed 60-circuit open-PDK corpus and full-subsystem reports |
-| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Shipped `v0.6.0` changes and planned `v0.6.1–v0.7.0` goals |
+| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Changes through `v0.6.2` and planned milestones from `v0.6.3` through `v1.0.0` |
 | [Discussions](https://github.com/ds54e/zams/discussions) · [Issues](https://github.com/ds54e/zams/issues) · [Contributing](CONTRIBUTING.md) | Design RFCs, bug reports, local checks, and [security reporting](SECURITY.md) |
 
 ## License

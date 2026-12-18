@@ -505,6 +505,34 @@ impl Simulator {
 }
 
 #[test]
+fn disk_restart_binds_affine_probe_limits_before_the_first_stamp() -> Result<()> {
+    let start = |limits| {
+        let bank = Circuit::test_probe_bank(limits)?;
+        Simulator::new(bank.worker_clone()?, Config::default(), vec![], true)
+    };
+    let radius = 1e-5_f64;
+    let theta = 0.1_f64;
+    let policy = Some((radius, theta));
+    let mut bytes = Vec::new();
+    start(policy)?.save_analog(&mut bytes)?;
+    start(policy)?.restart_analog(&bytes[..])?;
+    for other in [
+        None,
+        Some((radius.next_up(), theta)),
+        Some((radius, theta.next_up())),
+    ] {
+        let mut sim = start(other)?;
+        let mut original = Vec::new();
+        sim.save_analog(&mut original)?;
+        assert!(sim.restart_analog(&bytes[..]).is_err());
+        let mut after = Vec::new();
+        sim.save_analog(&mut after)?;
+        assert_eq!(after, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn disk_limiter_replay_uses_the_accepted_anchor_and_checks_every_bit() -> Result<()> {
     use crate::{CircuitBuilder, Source, GROUND};
 

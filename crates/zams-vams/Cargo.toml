@@ -1,7 +1,7 @@
 [package]
 repository.workspace = true
 name = "zams-vams"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "Verilog-AMS subset frontend, auto-connectmodule elaborator, AmsManifest/ams.toml generator, and analog IR lowering for zams."

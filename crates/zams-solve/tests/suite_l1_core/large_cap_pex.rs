@@ -418,7 +418,7 @@ fn fast_condensed_singular_dense_block_is_rejected() -> Result<()> {
     if !in_fast_solver_process() {
         return Ok(());
     }
-    check_singular_dense_block("0x1p-25")
+    check_singular_dense_block(&["-DCOUPLING=0x1p-25"])
 }
 
 #[test]
@@ -428,12 +428,20 @@ fn fast_condensed_cancellation_inside_dense_dot_product_is_rejected() -> Result<
     }
     // With a = 0 there is no outer subtraction to trigger a warning.
     // The entire apparent pivot b = 2^-53 comes from -(49 * (1/49) - 1).
-    check_singular_dense_block("0")
+    check_singular_dense_block(&["-DCOUPLING=0"])
 }
 
-fn check_singular_dense_block(a: &str) -> Result<()> {
-    // The fourth row is row 1 - row 2 + a * row 3. In floating point
-    // 49 * (1 / 49) rounds down, leaving a spurious Schur diagonal (b, b).
+#[test]
+fn fast_condensed_forward_substitution_cancellation_is_rejected() -> Result<()> {
+    if !in_fast_solver_process() {
+        return Ok(());
+    }
+    // L[1,0] = 1/49. Forward substitution leaves 1 - (1/49)*49
+    // in X[1], so a single product creates a false -2^-53 pivot.
+    check_singular_dense_block(&["-DFORWARD"])
+}
+
+fn check_singular_dense_block(flags: &[&str]) -> Result<()> {
     let dir = crate::native::build_dir();
     let source = dir.join("singular.c");
     let library = dir.join("singular.osdi");
@@ -458,7 +466,18 @@ static void *access_param(void *inst, void *model, uint32_t id, uint32_t flags) 
 static void configure(Model *m, OsdiInitInfo *out) {}
 static void initialize(Instance *i, Model *m) {}
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
-    const double a = COUPLING, b = 0x1p-53;
+    const double b = 0x1p-53;
+#ifdef FORWARD
+    const double g[N][N] = {
+        {49,  0, 0, 49, 0},
+        { 1,  1, 0,  1, 0},
+        { 0,  0, 1,  0, 0},
+        { 0,  1, 0,  0, 0},
+        { 0,  0, 0,  0, b},
+    };
+#else
+    // Row 4 = row 1 - row 2 + a * row 3. Rounding leaves (b,b).
+    const double a = COUPLING;
     const double g[N][N] = {
         {49,  0, 0, 1, 0},
         { 0,  1, 0, 1, 0},
@@ -466,6 +485,7 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
         {49, -1, a, a, 0},
         { 0,  0, 0, 0, b},
     };
+#endif
     // OSDI numbers terminals first. Keep p grounded through t = 1.
     const int node[N] = {2, 3, 4, 0, 1};
     for (int r = 0; r < N; r++) {
@@ -482,7 +502,7 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
 "#,
     )
     .unwrap();
-    crate::native::compile(&source, &library, &[&format!("-DCOUPLING={a}")]);
+    crate::native::compile(&source, &library, flags);
     let mut b = CircuitBuilder::new();
     // SAFETY: built above using the in-tree OSDI fixture headers.
     unsafe { b.load_osdi_library(library)? };

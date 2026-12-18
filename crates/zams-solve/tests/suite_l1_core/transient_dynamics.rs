@@ -864,9 +864,9 @@ fn trap_and_gear_entry_chords_skip_refactors_and_restore_the_predictor() -> Resu
                 record_transient_step(&mut sim, STOP, &mut bits)?;
                 let log = visits.lock().unwrap();
                 if chord_depth > 1 {
-                    // At 16 the follow-up probe declines, then a full
-                    // stamp detects divergence. Retry at 12 exactly.
-                    assert_eq!(*log, [12., 16., 16., 12., 13.]);
+                    // The proposed move to 16 exceeds the entry radius.
+                    // Restamp at the predictor without visiting 16.
+                    assert_eq!(*log, [12., 12., 13.]);
                 }
                 assert_eq!(sim.stats.rejected, 0);
                 assert_eq!(sim.voltage(out), 13. * UNIT);
@@ -994,6 +994,43 @@ fn osdi_bypass_rechecks_weak_node_below_current_tolerance() -> Result<()> {
         assert!(stats.latent_hits > 0 && stats.defect_wakes > 0);
         assert_eq!(sim.accepted_charge()[p.0], BYPASS_H * v * v);
         Ok((sim.trajectory_hash, v.to_bits()))
+    })
+}
+
+#[test]
+fn osdi_bypass_discards_stateless_tangents_on_lte_retry() -> Result<()> {
+    deterministic(|osdi_workers| {
+        let mut b = quadratic_builder()?;
+        b.set_osdi_bypass(true);
+        let idle = b.node("idle");
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[idle, GROUND], 27.)?;
+        let out = b.node("out");
+        b.current(GROUND, out, Source::Pwl(vec![(0., 0.), (1., 1.)]));
+        b.resistor(out, GROUND, 1.);
+        b.capacitor(out, GROUND, 1.);
+        let config = Config {
+            method: Method::BackwardEuler,
+            backend: zams_solve::linear::Backend::Sparse,
+            initial_step: 1.,
+            max_step: 1.,
+            osdi_workers,
+            tral: None,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        let before = sim.tral_stats();
+        sim.step(1.)?;
+        let after = sim.tral_stats();
+        assert!(sim.stats.lte_rejected > 0);
+        // The idle instance never moves. Each attempt needs a fresh
+        // first Jacobian plus the two standalone LTE samples (midpoint
+        // flow and endpoint capacitance). Other stamps can reuse it.
+        assert_eq!(
+            after.active_evals - before.active_evals,
+            3 * (sim.stats.lte_rejected + 1)
+        );
+        assert!(after.latent_hits > before.latent_hits);
+        Ok((sim.trajectory_hash, after))
     })
 }
 
@@ -1205,12 +1242,13 @@ Ig 0 g PWL(0 0.6 100p 0.6001)
     let circuit = unsafe { deck.build_circuit()? };
     for chord_depth in 2..=4 {
         for tral in [None, Some(Default::default())] {
-            deterministic(|osdi_workers| {
+            let run = |osdi_workers, condense| -> Result<_> {
                 let config = Config {
                     backend: Backend::Sparse,
                     method: Method::TrBdf2,
                     tral,
                     chord_depth,
+                    condense,
                     step_ladder: true,
                     initial_step: 1e-12,
                     max_step: 2e-12,
@@ -1237,8 +1275,124 @@ Ig 0 g PWL(0 0.6 100p 0.6001)
                 );
                 assert_eq!(sim.tral_stats().latent_hits > 0, tral.is_some());
                 Ok((sim.trajectory_hash, bits))
-            })?;
+            };
+            deterministic(|workers| run(workers, false))?;
+            if tral.is_none() {
+                // With cross-stage replay, the ladder changes k while the
+                // shared device rows still require descriptor-order folding.
+                let serial = run(1, true)?;
+                for workers in [4, 20] {
+                    assert_eq!(serial, run(workers, true)?);
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_bsim4_moving_limiters_reuse_cross_stage_tangents_at_zero_ulp() -> Result<()> {
+    use std::{env, fmt::Write, process::Command};
+
+    // Run with exact probes even if the host opted into affine replay.
+    if env::var("ZAMS_FAST_SOLVE").as_deref() != Ok("1")
+        || env::var_os("ZAMS_OSDI_BYPASS").is_some()
+        || env::var_os("ZAMS_PROBE_RADIUS").is_some()
+    {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("ZAMS_FAST_SOLVE", "1")
+            .env_remove("ZAMS_OSDI_BYPASS")
+            .env_remove("ZAMS_PROBE_RADIUS")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return Ok(());
+    }
+    let Some(path) = super::transient_accuracy::bsim4::library() else {
+        return Ok(());
+    };
+    const N: u64 = 1280;
+    let mut src = String::from(
+        "BSIM4 limiter bank with a microvolt gate step
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vg g 0 PWL(0 0.6 100p 0.600005)
+",
+    );
+    for i in 0..N {
+        writeln!(src, "M{i} d g 0 0 dut w=1u l=0.5u").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    // SAFETY: the only library is built from the pinned BSIM4 sources.
+    let circuit = unsafe { deck.build_circuit()? };
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            backend: zams_solve::linear::Backend::Sparse,
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+        let before = sim.circuit.newton_timing();
+        let initial = sim.tral_stats().active_evals;
+        let mut bits = Vec::new();
+        for _ in 0..5 {
+            let old = sim.accepted_osdi_states(0).unwrap().to_vec();
+            record_transient_step(&mut sim, 100e-12, &mut bits)?;
+            let state = sim.accepted_osdi_states(0).unwrap();
+            let change = old
+                .iter()
+                .zip(state)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f64::max);
+            assert!((1e-9..=5e-6).contains(&change), "limiter movement {change}");
+            bits.extend(state.iter().map(|v| v.to_bits()));
+        }
+        let after = sim.circuit.newton_timing();
+        let newton = after.osdi_newton_evals - before.osdi_newton_evals;
+        let residual = after.osdi_residual_evals - before.osdi_residual_evals;
+        let calls = sim.tral_stats().active_evals - initial;
+        // With no radius override every microvolt movement requires
+        // fresh Newton and endpoint callbacks, even in fast mode.
+        assert!(newton >= 5);
+        assert_eq!(calls, N * (newton + residual));
+
+        // Allow two steps for the extrapolated predictor to settle.
+        // Exact replay should save at least 70% of Newton callbacks
+        // over the entire plateau, including those first two steps.
+        let before = after;
+        let initial = sim.tral_stats().active_evals;
+        for _ in 0..8 {
+            record_transient_step(&mut sim, 260e-12, &mut bits)?;
+            bits.extend(
+                sim.accepted_osdi_states(0)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits()),
+            );
+        }
+        let after = sim.circuit.newton_timing();
+        let newton = after.osdi_newton_evals - before.osdi_newton_evals;
+        let residual = after.osdi_residual_evals - before.osdi_residual_evals;
+        let calls = sim.tral_stats().active_evals - initial;
+        assert!(
+            newton >= 8 && calls * 10 <= N * (10 * residual + 3 * newton),
+            "{calls} calls, {newton} Newton passes, {residual} residual passes"
+        );
+        Ok((calls, bits))
+    };
+    let reference = run(1)?;
+    for workers in [4, 20] {
+        assert_eq!(run(workers)?, reference);
     }
     Ok(())
 }

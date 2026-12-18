@@ -146,7 +146,7 @@ def share_model(src, tmp):
                            r"here->pParam->thermal.\1", code)
 
 
-def build(root, output, tmp, optimize=("-O3", "-fno-math-errno")):
+def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto")):
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,

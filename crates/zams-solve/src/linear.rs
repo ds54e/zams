@@ -3,7 +3,7 @@ use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2139,6 +2139,7 @@ impl Lu {
 // Mailboxes carry only one borrowed operation at a time. All submitted work
 // is joined before the operation or its disjoint slices can go out of scope.
 struct Job {
+    wide_spin: bool,
     data: *mut (),
     len: usize,
     offset: usize,
@@ -2179,7 +2180,7 @@ impl<T> Mailbox<T> {
             self.wake.notify_one();
         }
     }
-    fn take(&self) -> T {
+    fn take(&self, wide: bool) -> T {
         // A hint only. The mutex publishes the job and protects the
         // check-to-park transition even if the spin misses a delivery.
         for _ in 0..4096 {
@@ -2187,6 +2188,12 @@ impl<T> Mailbox<T> {
                 break;
             }
             std::hint::spin_loop();
+        }
+        for _ in 0..if wide { 8 } else { 0 } {
+            if self.ready.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::yield_now();
         }
         let mut state = self.state.lock().unwrap();
         while state.value.is_none() {
@@ -2213,7 +2220,9 @@ impl Worker {
         let done = Mailbox::new();
         let (jobs, reply) = (send.clone(), done.clone());
         std::thread::spawn(move || {
-            while let Some(job) = jobs.take() {
+            let mut wide = false;
+            while let Some(job) = jobs.take(wide) {
+                wide = job.wide_spin;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: the caller keeps both borrows alive until done.
                     unsafe { (job.run)(&job) }
@@ -2227,7 +2236,21 @@ impl Worker {
 }
 thread_local! {
     static WORKERS: std::cell::RefCell<Vec<Worker>> = const {std::cell::RefCell::new(Vec::new())};
+    static WIDE_SPIN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
+
+// The caller owns its pool across circuits. Limit the longer wait to an
+// opted-in solve, including when an error or panic unwinds the stage.
+pub(crate) fn wide_spin_scope(enabled: bool) -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WIDE_SPIN.set(self.0);
+        }
+    }
+    Restore(WIDE_SPIN.replace(enabled))
+}
+
 // Budget lanes from the actual work in this pass. Require two full
 // grains before waking even one helper, regardless of the configured cap.
 pub(crate) fn workers_for(budget: usize, work: usize, grain: usize) -> usize {
@@ -2249,43 +2272,80 @@ pub(crate) fn parallel_chunks<T: Send>(
     })
 }
 
-pub(crate) fn parallel_jobs<I: Iterator + Send>(
+pub(crate) fn parallel_jobs<I: Iterator>(
     jobs: I,
     workers: usize,
     op: impl Fn(I::Item) -> Result<()> + Sync,
-) -> Result<()> {
+) -> Result<()>
+where
+    I::Item: Send,
+{
     parallel_indexed_jobs(jobs, workers, |_, job| op(job))
 }
 
-// Assign indices when claiming disjoint borrows. A worker can stop at its
-// first error because every earlier job has already been claimed.
-pub(crate) fn parallel_indexed_jobs<I: Iterator + Send>(
-    jobs: I,
+// Split borrowed slices on the producer. Only the index counter is shared
+// by claimants. A slot is visited exactly once, so ownership transfer can
+// use a nonblocking try_lock even for items that are Send but not Sync.
+pub(crate) fn parallel_indexed_jobs<I: Iterator>(
+    mut jobs: I,
     workers: usize,
     op: impl Fn(usize, I::Item) -> Result<()> + Sync,
-) -> Result<()> {
+) -> Result<()>
+where
+    I::Item: Send,
+{
+    use std::sync::Mutex;
     let count = workers.min(jobs.size_hint().1.unwrap_or(workers));
     if count <= 1 {
         return jobs.enumerate().try_for_each(|(i, job)| op(i, job));
     }
-    let pending = std::sync::Mutex::new(jobs.enumerate());
-    // Store only failures, keeping successful dispatches allocation-free.
-    let failures = std::sync::Mutex::new(BTreeMap::new());
-    parallel(&mut vec![(); count], count, 1, |_, ()| loop {
-        let Some((i, job)) = pending.lock().unwrap().next() else {
-            return Ok(());
+    let dispatch = |slots: &[Mutex<Option<I::Item>>]| {
+        let next = AtomicUsize::new(0);
+        let count = count.min(slots.len());
+        // One private error record per lane. Every earlier job is already
+        // claimed when a lane stops, regardless of completion order.
+        let mut local = [const { None }; 32];
+        let mut extra;
+        let failures = if count <= local.len() {
+            &mut local[..count]
+        } else {
+            extra = Vec::with_capacity(count);
+            extra.resize_with(count, || None);
+            &mut extra[..]
         };
-        if let Err(err) = op(i, job) {
-            failures.lock().unwrap().insert(i, err);
-            return Ok(());
+        parallel(failures, count, 1, |_, failure| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                let job = slot.try_lock().unwrap().take().unwrap();
+                if let Err(e) = op(i, job) {
+                    *failure = Some((i, e));
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+        failures
+            .iter_mut()
+            .filter_map(Option::take)
+            .min_by_key(|e| e.0)
+            .map_or(Ok(()), |(_, e)| Err(e))
+    };
+    // Keep small repeated assemblies allocation-free, including iterators
+    // whose upper bound includes clean chunks skipped by a filter.
+    const INLINE: usize = 128;
+    if jobs.size_hint().1.is_some_and(|n| n <= INLINE) {
+        let mut slots = [const { Mutex::new(None) }; INLINE];
+        let mut n = 0;
+        for job in jobs.by_ref() {
+            slots[n] = Mutex::new(Some(job));
+            n += 1;
         }
-    })?;
-    failures
-        .into_inner()
-        .unwrap()
-        .into_values()
-        .next()
-        .map_or(Ok(()), Err)
+        dispatch(&slots[..n])
+    } else {
+        let slots: Vec<_> = jobs.map(|job| Mutex::new(Some(job))).collect();
+        dispatch(&slots)
+    }
 }
 
 pub(crate) fn all_rows(
@@ -2336,6 +2396,7 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         }
         // Give every requested worker a nonempty partition, including when
         // the number of parameters (or blocks) is not a multiple of count.
+        let wide_spin = WIDE_SPIN.get();
         let chunk = items.len() / count;
         let extra = items.len() % count;
         let (first, mut tail) = items.split_at_mut(chunk + usize::from(extra > 0));
@@ -2345,6 +2406,7 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
             tail = rest;
             let len = part.len();
             worker.send.put(Some(Job {
+                wide_spin,
                 data: part.as_mut_ptr().cast(),
                 len,
                 offset,
@@ -2363,7 +2425,7 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         let failure = pool[..count - 1]
             .iter()
             .filter_map(|worker| {
-                let (offset, result) = worker.done.take();
+                let (offset, result) = worker.done.take(wide_spin);
                 result.err().map(|err| (offset, err))
             })
             .min_by_key(|&(offset, _)| offset);

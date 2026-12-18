@@ -305,6 +305,7 @@ impl Circuit {
         if self.core.osdi_accept {
             let w = self.workspace.lock().unwrap();
             let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            pool.workers = w.workers;
             // Root isolation and error estimates may have evaluated other
             // biases since the endpoint. Commit only the winning image.
             pool.restore(
@@ -332,8 +333,8 @@ impl Circuit {
             .then(|| bypass_radius(self.core.tolerances[0], 0.))
     }
 
-    /// Zero-bias radius in volts. Each terminal adds a quarter of its
-    /// relative voltage tolerance, up to a total radius of 100 µV.
+    /// Zero-bias radius in volts. Each terminal adds a tenth of its
+    /// relative voltage tolerance, up to a total radius of 35 µV.
     pub fn osdi_bypass_radius(&self) -> Option<f64> {
         self.osdi_bypass_config()
     }
@@ -1835,7 +1836,34 @@ impl NoiseTile<'_> {
     }
 }
 
+const JOB: usize = 256;
+type ArenaImage = (usize, zams_osdi::OsdiStateSnapshot);
+
+// Images are in instance order, but stateless arenas can leave gaps.
+// Split on the last device of each job so even a sparse history has
+// disjoint ownership without requiring OsdiArena to be Sync.
+fn arena_jobs<'a, T: 'a>(
+    mut devices: &'a mut [OsdiArena],
+    chunks: impl Iterator<Item = T> + 'a,
+    last_index: impl Fn(&T) -> usize + 'a,
+) -> impl Iterator<Item = (usize, &'a mut [OsdiArena], T)> + 'a {
+    let mut start = 0;
+    chunks.map(move |chunk| {
+        let last = last_index(&chunk);
+        let len = last
+            .saturating_add(1)
+            .saturating_sub(start)
+            .min(devices.len());
+        let (batch, rest) = std::mem::take(&mut devices).split_at_mut(len);
+        devices = rest;
+        let offset = start;
+        start += len;
+        (offset, batch, chunk)
+    })
+}
+
 pub(super) struct Arenas {
+    pub(super) workers: usize,
     noise: Vec<Mutex<NoiseTile<'static>>>,
     pub(super) devices: Vec<OsdiArena>,
     // Every Newton invocation takes one iteration history, including
@@ -1853,6 +1881,7 @@ impl Arenas {
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
             noise: Vec::new(),
+            workers: 1,
             replayable_limiters: devices.iter().all(|a| a.purity_report().limiter_replays),
             snapshot_devices: devices
                 .iter()
@@ -1914,62 +1943,78 @@ impl Arenas {
             .map(|&i| (i, self.devices[i].snapshot_states()))
             .collect()
     }
-    fn refresh(&self, images: &mut [(usize, zams_osdi::OsdiStateSnapshot)]) {
-        for (i, image) in images {
-            self.devices[*i].snapshot_states_into(image);
-        }
+    fn refresh(&mut self, images: &mut [ArenaImage]) -> Result<()> {
+        let lanes = workers_for(self.workers.min(8), images.len(), JOB);
+        let jobs = arena_jobs(&mut self.devices, images.chunks_mut(JOB), |slots| {
+            slots.last().unwrap().0
+        });
+        parallel_jobs(jobs, lanes, |(offset, devices, slots)| {
+            for (i, image) in slots {
+                devices[*i - offset].snapshot_states_into(image);
+            }
+            Ok(())
+        })
     }
-    // In a bank of BSIM4 instances every device has a limiter image. Give
-    // workers disjoint slices in the same order as the subsequent callbacks.
-    fn save_history(
-        &mut self,
-        images: &mut Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
-        workers: usize,
-    ) -> Result<()> {
-        const CHUNK: usize = 256;
-        let workers = workers_for(workers, images.len(), CHUNK);
-        if images.len() != self.snapshot_devices.len() {
-            *images = self.snapshots();
-        } else if workers == 1 || images.len() != self.devices.len() {
-            self.refresh(images);
-        } else {
-            let jobs = self.devices.chunks_mut(CHUNK).zip(images.chunks_mut(CHUNK));
-            parallel_jobs(jobs, workers, |(devices, slots)| {
-                for (arena, (_, image)) in devices.iter().zip(slots) {
-                    arena.snapshot_states_into(image);
-                }
-                Ok(())
-            })?;
+
+    fn save_history(&mut self, images: &mut Vec<ArenaImage>, workers: usize) -> Result<()> {
+        self.workers = workers;
+        if images.len() == self.snapshot_devices.len() {
+            return self.refresh(images);
         }
+        let lanes = workers_for(workers.min(8), self.snapshot_devices.len(), JOB);
+        if lanes == 1 {
+            *images = self.snapshots();
+            return Ok(());
+        }
+        // Allocate each first image on its writer. Subsequent saves reuse
+        // the flat storage and the arena-owned state buffers via refresh.
+        let mut batches = vec![Vec::new(); self.snapshot_devices.len().div_ceil(JOB)];
+        let chunks = self.snapshot_devices.chunks(JOB).zip(&mut batches);
+        let jobs = arena_jobs(&mut self.devices, chunks, |(ids, _)| *ids.last().unwrap());
+        parallel_jobs(jobs, lanes, |(offset, part, (ids, batch))| {
+            batch.extend(ids.iter().map(|&i| (i, part[i - offset].snapshot_states())));
+            Ok(())
+        })?;
+        images.clear();
+        images.reserve(self.snapshot_devices.len());
+        images.extend(batches.into_iter().flatten());
         Ok(())
     }
+
     pub(super) fn native_snapshot(&mut self) -> NativeImage {
         self.images.swap(0, 1);
         let mut image = self.images[0].take();
         if let Some(slots) = image.as_mut().and_then(Arc::get_mut) {
-            self.refresh(slots);
+            self.refresh(slots)
+                .expect("infallible arena snapshot refresh");
         } else {
-            image = Some(self.snapshots().into());
+            let mut slots = Vec::new();
+            self.save_history(&mut slots, self.workers)
+                .expect("infallible arena snapshot");
+            image = Some(slots.into());
         }
         self.images[0] = image.clone();
         image.unwrap()
     }
-    pub(super) fn restore(
-        &mut self,
-        images: &[(usize, zams_osdi::OsdiStateSnapshot)],
-    ) -> Result<()> {
+    pub(super) fn restore(&mut self, images: &[ArenaImage]) -> Result<()> {
         if images.is_empty() {
             return Ok(());
         }
         self.invalidate()?;
-        for (i, image) in images {
-            self.devices
-                .get_mut(*i)
-                .ok_or_else(|| error("OSDI snapshot instance mismatch"))?
-                .restore(image)
-                .map_err(native_error)?;
-        }
-        Ok(())
+        let lanes = workers_for(self.workers.min(8), images.len(), JOB);
+        let jobs = arena_jobs(&mut self.devices, images.chunks(JOB), |slots| {
+            slots.last().unwrap().0
+        });
+        parallel_jobs(jobs, lanes, |(offset, devices, slots)| {
+            for (i, image) in slots {
+                devices
+                    .get_mut(i.wrapping_sub(offset))
+                    .ok_or_else(|| error("OSDI snapshot instance mismatch"))?
+                    .restore(image)
+                    .map_err(native_error)?;
+            }
+            Ok(())
+        })
     }
     fn invalidate(&mut self) -> Result<()> {
         self.generation = self
@@ -2134,7 +2179,7 @@ struct TrialEvaluation<'a> {
 }
 
 fn bypass_radius(reltol: f64, old: f64) -> f64 {
-    (25e-6 + 0.25 * reltol * old.abs()).min(1e-4)
+    (10e-6 + 0.1 * reltol * old.abs()).min(35e-6)
 }
 
 // Tangents belong to this workspace. Stage identity scopes speculative
@@ -2150,7 +2195,7 @@ struct BypassCache {
     // Hits followed by an exact residual, pending the stage decision.
     checking: u64,
     checked_unlimited: bool,
-    columns: Option<Vec<usize>>,
+    same_stage_declines: u8,
 }
 
 struct BypassSlot {
@@ -2161,7 +2206,10 @@ struct BypassSlot {
     time_bits: u64,
     folded_k: Option<u64>,
     was_hit: bool,
+    displaced_hit: bool,
+    stateful_hit: bool,
     stateful: bool,
+    anchor_limited: bool,
     state_moved: bool,
     slope_floor: f64,
     stationary_only: bool,
@@ -2176,12 +2224,13 @@ struct BypassSlot {
 #[derive(Clone, Copy)]
 enum BypassPolicy {
     Standalone { radius: f64 },
-    Transient { reltol: f64 },
+    Transient,
 }
 
 struct BypassSlice<'a> {
     slots: &'a mut [BypassSlot],
     values: &'a mut [f64],
+    reltol: f64,
     policy: Option<BypassPolicy>,
 }
 
@@ -2206,12 +2255,15 @@ impl BypassCache {
                         && report.charge_conserved
                         && !a.has_accept(),
                     time_independent: report.time_independent
-                        && !a.model_uses_abstime()
+                        && !a.stamp_may_depend_on_time()
                         && report.repeatable,
                     time_bits: 0,
                     folded_k: None,
                     was_hit: false,
+                    displaced_hit: false,
+                    stateful_hit: false,
                     stateful: needs_snapshot(a),
+                    anchor_limited: false,
                     state_moved: false,
                     slope_floor: if layout
                         .rows
@@ -2241,11 +2293,7 @@ impl BypassCache {
             hits: 0,
             checking: 0,
             checked_unlimited: false,
-            // The direct limiter-bank cache only supplies J_r + k*J_q.
-            // Request ordinary mapped assembly with a conservative set of
-            // changed columns so each tile gets both split derivatives.
-            columns: (core.large_limiter_bank() && core.pure_osdi_transient)
-                .then(|| (0..core.g.dim()).collect()),
+            same_stage_declines: 0,
         }
     }
 
@@ -2258,6 +2306,7 @@ impl BypassCache {
         self.hits = 0;
         self.checking = 0;
         self.checked_unlimited = false;
+        self.same_stage_declines = 0;
         self.at_endpoint = false;
     }
 
@@ -2265,6 +2314,7 @@ impl BypassCache {
         BypassSlice {
             slots: &mut self.slots,
             values: &mut self.values,
+            reltol: self.reltol,
             policy,
         }
     }
@@ -2282,23 +2332,33 @@ impl<'a> BypassSlice<'a> {
         Self {
             slots,
             values,
+            reltol: self.reltol,
             policy: self.policy,
         }
     }
 
-    fn matches(&self, i: usize, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
+    fn matches(&self, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
         let Some(policy) = self.policy else {
             return false;
         };
-        let slot = &self.slots[i];
+        let slot = &self.slots[0];
         if !slot.valid
             || slot.gmin != req.gmin.to_bits()
             || (!slot.time_independent && slot.time_bits != req.t.to_bits())
         {
             return false;
         }
-        let v = &self.values[slot.start - self.slots[0].start..];
-        for ((dv, &row), &old) in d.local.iter_mut().zip(d.slots.rows.iter()).zip(v) {
+        // Even at identical bias, SAMPLE can write different limiter
+        // state bits than ENABLE_LIM (including the sign of zero).
+        if slot.stateful && slot.anchor_limited != req.mode.limit {
+            return false;
+        }
+        for ((dv, &row), &old) in d
+            .local
+            .iter_mut()
+            .zip(d.slots.rows.iter())
+            .zip(&*self.values)
+        {
             let x = req.x[row];
             *dv = x - old;
             if !dv.is_finite() || (x == 0. && x.to_bits() != old.to_bits()) {
@@ -2311,12 +2371,10 @@ impl<'a> BypassSlice<'a> {
                 return false;
             }
             let radius = match policy {
-                BypassPolicy::Transient { reltol } => {
-                    if !req.mode.limit {
-                        return false;
-                    }
-                    bypass_radius(reltol, old)
-                }
+                BypassPolicy::Transient if req.mode.limit => bypass_radius(self.reltol, old),
+                // A cold checkpoint has no tangent. Samples may only replay
+                // the exact f0 and q0 at zero displacement (handled above).
+                BypassPolicy::Transient => return false,
                 BypassPolicy::Standalone { radius } => radius,
             };
             if dv.abs() > radius {
@@ -2338,6 +2396,9 @@ impl<'a> BypassSlice<'a> {
     ) -> bool {
         let slot = &mut self.slots[0];
         let was_hit = std::mem::take(&mut slot.was_hit);
+        // Only a native sample after a Newton hit can advance the
+        // limiter history that a declined balance check will rewind.
+        slot.stateful_hit = was_hit && slot.stateful && !req.mode.limit;
         if !slot.eligible
             || out.limited
             || out
@@ -2348,10 +2409,18 @@ impl<'a> BypassSlice<'a> {
         {
             slot.valid = false;
         } else if req.mode.limit && req.need_jacobian {
+            slot.anchor_limited = req.mode.limit;
             self.capture(d, req, out);
         } else {
             slot.valid &= slot.gmin == req.gmin.to_bits();
             slot.state_moved = slot.stateful;
+            // A distant residual may advance the limiter beyond the range
+            // where the stored tangent can safely be replayed.
+            if slot.valid && slot.stateful {
+                slot.valid = d.slots.rows.iter().zip(&*self.values).all(|(&row, &old)| {
+                    (req.x[row] - old).abs() <= bypass_radius(self.reltol, old)
+                });
+            }
         }
         was_hit
     }
@@ -2364,6 +2433,7 @@ impl<'a> BypassSlice<'a> {
     ) {
         let slot = &mut self.slots[0];
         slot.valid = true;
+        slot.displaced_hit = false;
         slot.state_moved = false;
         slot.time_bits = req.t.to_bits();
         slot.folded_k = None;
@@ -2400,6 +2470,7 @@ impl<'a> BypassSlice<'a> {
         let slot = &mut self.slots[0];
         slot.hits += 1;
         slot.was_hit = request.mode.limit;
+        slot.stateful_hit = false;
         let n = d.local.len();
         let (rows, jac) = self.values.split_at_mut(6 * n);
         let (split, folded) = jac.split_at_mut(2 * (jac.len() / 3));
@@ -2407,7 +2478,12 @@ impl<'a> BypassSlice<'a> {
         let (base, scratch) = rows[n..].split_at_mut(2 * n);
         let (work, zero) = scratch.split_at_mut(2 * n);
         let scatter = arena.scatter();
-        let (f, q) = if d.local.iter().all(|&v| v == 0.) {
+        let displaced = d.local.iter().any(|&dv| dv != 0.);
+        // Only transient hits participate in a stage balance decision.
+        // A stationary sample must retain the preceding Newton displacement.
+        slot.displaced_hit = matches!(self.policy, Some(BypassPolicy::Transient))
+            && (displaced || (!request.mode.limit && slot.displaced_hit));
+        let (f, q) = if !displaced {
             base.split_at(n)
         } else {
             work.copy_from_slice(base);
@@ -2703,11 +2779,11 @@ pub(super) struct Native {
     pub(super) generation: Option<u64>,
     has_jacobian: bool,
     sample_affine: bool,
-    residual_history: Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
+    residual_history: Vec<ArenaImage>,
     // The unlimited balance check can replace residual_history while a
     // speculative correction still needs its own rollback point.
-    chord_history: Vec<(usize, zams_osdi::OsdiStateSnapshot)>,
-    workers: usize,
+    chord_history: Vec<ArenaImage>,
+    pub(super) workers: usize,
     newton_evals: u64,
     residual_evals: u64,
     eval_time: Duration,
@@ -2781,9 +2857,7 @@ impl StampPlan {
             })
             .collect();
         let colors = (devices.len() >= 32)
-            .then(|| {
-                scatter::Colors::build(&devices, a.dim(), a.nnz(), jq.nnz(), core.osdi_bypass())
-            })
+            .then(|| scatter::Colors::build(&devices, a.dim(), a.nnz(), jq.nnz()))
             .flatten();
         Self {
             flow_pattern: flow.pattern.clone(),
@@ -3175,7 +3249,7 @@ impl Native {
 
     // A retry or restored stateless snapshot can revisit the same stage
     // time without changing the arena generation.
-    fn reset_bypass(&mut self) {
+    pub(super) fn reset_bypass(&mut self) {
         if let Some(cache) = &mut self.bypass {
             cache.reset();
         }
@@ -3208,6 +3282,9 @@ impl Native {
         self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
     }
 
+    // A clean ENABLE_LIM stamp does not certify SAMPLE state writes, even
+    // at identical bias. In particular, a replayable limiter may write a
+    // different sign of zero. Only full_newton_residual excludes all state.
     pub(super) fn reuse_newton_residual(
         &mut self,
         t: f64,
@@ -3265,6 +3342,7 @@ impl Native {
     ) -> Result<(bool, Option<NativeImage>)> {
         let pool = self.pool.clone();
         let mut arenas = pool.lock().unwrap();
+        arenas.workers = self.workers;
         let same = self.same_sample(t, x, Analysis::Tran, gmin, &arenas);
         let current = same
             && verified == Some(arenas.generation)
@@ -3334,11 +3412,8 @@ impl Native {
     }
 
     pub(super) fn changed_columns(&self) -> Option<&[usize]> {
-        if self.trial.is_some() {
-            Some(&self.active_columns)
-        } else {
-            self.bypass.as_ref()?.columns.as_deref()
-        }
+        // Only TRAL partitions the Jacobian into active and frozen columns.
+        self.trial.as_ref().map(|_| self.active_columns.as_slice())
     }
 
     // Outside TRAL the Newton stamp is already eligible. Within TRAL,
@@ -3476,6 +3551,7 @@ impl Native {
         arenas: &mut Arenas,
         form: StampForm,
     ) -> Result<()> {
+        arenas.workers = self.workers;
         let delta = matches!(form, StampForm::Delta | StampForm::TransientDelta(_));
         let exact = self.certify() && !need_jacobian;
         let bypass =
@@ -3496,27 +3572,42 @@ impl Native {
             }
             cache.at_endpoint = false;
             let same_stage = last == Some((stage, t.to_bits()));
+            if !same_stage {
+                cache.same_stage_declines = 0;
+            }
             let declined = same_stage && mode.limit && cache.checked_unlimited;
+            let mut force_refresh = false;
             if declined {
                 self.generation = None;
                 arenas.restore(&self.residual_history)?;
+                cache.same_stage_declines = cache.same_stage_declines.saturating_add(1);
+                let mut invalidated = false;
+                for slot in &mut cache.slots {
+                    // A replayed stationary sample left the limiter untouched.
+                    if slot.displaced_hit || slot.stateful_hit {
+                        invalidated |= slot.valid;
+                        slot.valid = false;
+                        slot.displaced_hit = false;
+                        slot.stateful_hit = false;
+                    }
+                }
+                // If nothing changed or a selective wake already failed,
+                // give Newton a fresh stamp for this pass.
+                force_refresh = !invalidated || cache.same_stage_declines >= 2;
                 if cache.checking != 0 {
                     self.tral_stats.wake_events += cache.checking;
                     self.tral_stats.defect_wakes += 1;
                 }
             }
             // The next stage may use a clean tangent even at iteration zero.
-            // A declined balance needs a fresh stamp at the retained iterate.
-            if last.is_some() && !declined && !mode.init {
+            if last.is_some() && !mode.init && !force_refresh {
                 policy = match form {
                     StampForm::Standalone => (same_stage && mode.limit && need_jacobian).then_some(
                         BypassPolicy::Standalone {
                             radius: cache.standalone_radius,
                         },
                     ),
-                    _ => Some(BypassPolicy::Transient {
-                        reltol: cache.reltol,
-                    }),
+                    _ => Some(BypassPolicy::Transient),
                 };
             }
             cache.checked_unlimited = !mode.limit && !mode.init;
@@ -3753,7 +3844,7 @@ impl Native {
                     charges = rest;
                     if let Some(slab) = &mut slab {
                         let mut entry = slab.take(1);
-                        if entry.matches(0, d, &request) {
+                        if entry.matches(d, &request) {
                             hits += 1;
                             let out = entry.affine(d, arena, &request);
                             scatter(d, &out, local, &mut buffers);
@@ -4033,6 +4124,7 @@ impl Native {
             }
             cache.reset();
         }
+        arenas.workers = self.workers;
         arenas.restore(s)
     }
 }
@@ -4969,7 +5061,141 @@ mod tests {
     pub(super) fn delayed_resistor(fixture: &str) -> Result<CircuitBuilder> {
         let mut builder = CircuitBuilder::new();
         unsafe { builder.load_osdi_library(mock_fixture::compile_mock(fixture))? };
+        if fixture == "limiter" {
+            // The mapped-tile tests need a mixed nonlinear circuit. A pure
+            // limiter bank uses the direct caches even with bypass enabled.
+            let p = builder.node("p");
+            builder.diode(p, GROUND, 1e-14, 0.026);
+        }
         Ok(builder)
+    }
+
+    #[test]
+    fn osdi_bypass_pure_limiter_bank_keeps_direct_caches_zero_ulp() -> Result<()> {
+        let run = |workers, bypass| -> Result<_> {
+            let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+            b.set_osdi_bypass(bypass);
+            let p = b.node("p");
+            let clock = b.node("clock");
+            b.voltage(clock, GROUND, Source::Dc(1.));
+            for _ in 0..640 {
+                b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+            }
+            let c = b.build()?;
+            c.set_osdi_workers(workers);
+            let (x, _) = c.stage(1., &[0.; 3], 1., &[0.; 3], &Backend::Sparse)?;
+            assert_eq!(x[clock.0], 1.);
+            // The 1 V clock edge needs fresh Jacobians. A smaller step on
+            // the bank also admits a residual-only chord probe.
+            let mut history = [0.; 3];
+            history[p.0] = 640. / 1024.;
+            let (y, _) = c.stage(2., &x, 1., &history, &Backend::Sparse)?;
+            assert_eq!(y[p.0], 1. / 1024.);
+            let w = c.workspace.lock().unwrap();
+            assert!(w.native.as_ref().unwrap().changed_columns().is_none());
+            assert!(w.jacobian_cache.is_some());
+            assert!(w.probe_cache.is_some());
+            assert_eq!(w.chords.modifiable, 2);
+            Ok(x.into_iter().chain(y).map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let reference = run(1, false)?;
+        for workers in [1, 20] {
+            assert_eq!(run(workers, true)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bypass_declines_refresh_rewound_limiters_and_bound_selective_retries() -> Result<()> {
+        for model in ["quadratic", "limiter"] {
+            let stateless = model == "quadratic";
+            let mut b = CircuitBuilder::with_mock_model(model)?;
+            b.set_osdi_bypass(true);
+            let moving = b.node("moving");
+            let fixed = b.node("fixed");
+            for pin in [moving, fixed] {
+                b.resistor(pin, GROUND, 1.);
+                b.add_osdi_instance(model, &[], &[], &[], &[pin, GROUND], 27.)?;
+            }
+            let c = b.build()?;
+            let mut w = c.workspace.lock().unwrap();
+            let native = w.native.as_mut().unwrap();
+            let pool = native.pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            let mut x = c.initial();
+            let newton = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let gmin = c.core.gmin;
+            native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+            for _ in 0..2 {
+                // A new stage at the same time gets its own first retry.
+                arenas.iteration_history();
+                for decline in 1..=2 {
+                    x[moving.0] += 1e-6;
+                    native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+                    assert_eq!(native.bypass_hits(), 2);
+                    native.eval_locked(0., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+                    assert_eq!(native.bypass_hits(), u64::from(stateless));
+                    // Only a stateless fixed device can replay the sample
+                    // and keep its tangent through the first retry.
+                    native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+                    assert_eq!(native.bypass_hits(), u64::from(stateless && decline == 1));
+                }
+            }
+            // No displaced hit to wake at this bias. Even the first retry
+            // must refresh all stamps.
+            arenas.iteration_history();
+            native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+            native.eval_locked(0., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(native.bypass_hits(), if stateless { 2 } else { 0 });
+            native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+            assert_eq!(native.bypass_hits(), 0);
+
+            // Move only at SAMPLE, after an undisplaced Newton hit. Both
+            // limiters ran at SAMPLE, so both must refresh on retry.
+            arenas.iteration_history();
+            native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+            assert_eq!(native.bypass_hits(), 2);
+            x[moving.0] += 1e-6;
+            native.eval_locked(0., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(native.bypass_hits(), u64::from(stateless));
+            native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+            assert_eq!(native.bypass_hits(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateful_bypass_discards_tangent_after_distant_residual() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        b.set_osdi_bypass(true);
+        let p = b.node("p");
+        let n = b.node("n");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[p, n], 27.)?;
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let native = w.native.as_mut().unwrap();
+        let pool = native.pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        let mut x = c.initial();
+        let newton = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        let gmin = c.core.gmin;
+        native.eval_locked(0., &x, newton, gmin, true, &mut arenas)?;
+        // Move only the second terminal, then return just inside the
+        // original radius. Newton must refresh the old limiter tangent.
+        x[n.0] = 11e-6;
+        native.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+        x[n.0] = 9e-6;
+        native.eval_locked(2., &x, newton, gmin, true, &mut arenas)?;
+        assert_eq!(native.bypass_hits(), 0);
+        native.eval_locked(2., &x, newton, gmin, true, &mut arenas)?;
+        assert_eq!(native.bypass_hits(), 1);
+        Ok(())
     }
 
     #[test]
@@ -5056,7 +5282,7 @@ mod tests {
 
     #[test]
     fn declined_and_rolled_back_chords_restore_negative_zero_limiter_state() -> Result<()> {
-        let mut b = delayed_resistor("limiter")?;
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
         let pin = b.node("out");
         for _ in 0..512 {
             b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
@@ -6053,6 +6279,279 @@ mod tests {
         let bits = a.get_opvar("ids").unwrap().to_bits();
         arenas.restore(&[(1, before)]).unwrap();
         bits
+    }
+
+    #[test]
+    fn first_newton_stamp_skips_only_the_entry_restore() -> Result<()> {
+        for workers in [1, 4, 20] {
+            let c = mixed_modes()?;
+            c.set_osdi_workers(workers);
+            let pool = c
+                .workspace
+                .lock()
+                .unwrap()
+                .native
+                .as_ref()
+                .unwrap()
+                .pool
+                .clone();
+            let start = {
+                let arenas = pool.lock().unwrap();
+                assert_eq!(arenas.history_dependent, [1]);
+                arenas.generation
+            };
+            let x = c.initial();
+            c.stage(1e-3, &x, 1e3, &vec![0.; x.len()], &Backend::Sparse)?;
+            let timing = c.newton_timing();
+            assert!(timing.osdi_newton_evals > 1 && timing.osdi_residual_evals > 0);
+            // Every callback pass and every nonempty restore advances the
+            // generation. Only the very first pass has no preceding restore.
+            let passes = timing.osdi_newton_evals + timing.osdi_residual_evals;
+            assert_eq!(pool.lock().unwrap().generation - start, 2 * passes - 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_history_preserves_sparse_indices_epochs_and_signed_zero() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("tnom"))? };
+        let p = b.node("p");
+        for i in 0..(8 * JOB + 3) {
+            if i % 17 == 0 {
+                b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+            }
+            b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+        }
+        let mut pool = Arenas::new(b.arenas);
+        let bits = |images: &[ArenaImage]| {
+            images
+                .iter()
+                .map(|(i, s)| (*i, s.epoch(), s.state_values()[0].to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let set = |pool: &mut Arenas, sign: f64| -> Result<()> {
+            for &i in &pool.snapshot_devices {
+                let v = if i % 3 == 0 {
+                    -0.
+                } else {
+                    sign * i as f64 / 1048576.
+                };
+                pool.devices[i]
+                    .eval(&[v], 0., abi::ANALYSIS_TRAN)
+                    .map_err(native_error)?;
+            }
+            Ok(())
+        };
+        set(&mut pool, 1.)?;
+        let reference = pool.snapshots();
+        let expected = bits(&reference);
+        assert!(expected.iter().any(|s| s.2 == (-0_f64).to_bits()));
+        for workers in [1, 4, 20] {
+            let mut history = Vec::new();
+            pool.save_history(&mut history, workers)?;
+            assert_eq!(bits(&history), expected);
+            let pinned = pool.native_snapshot();
+            set(&mut pool, -1.)?;
+            pool.save_history(&mut history, workers)?;
+            let changed = bits(&pool.snapshots());
+            assert_ne!(expected, changed);
+            assert_eq!(bits(&history), changed);
+            pool.restore(&reference)?;
+            assert_eq!(bits(&pool.snapshots()), expected);
+            pool.restore(&history)?;
+            assert_eq!(bits(&pool.snapshots()), changed);
+            assert_eq!(bits(&pinned), expected);
+            pool.restore(&pinned)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn newton_residual_reuse_matches_unlimited_sample_bitwise() -> Result<()> {
+        // Small banks use inline bypass, large banks use the direct Jacobian cache.
+        for (model, count) in [("quadratic", 1), ("limiter", 1), ("limiter", 1024)] {
+            let build = |bypass| {
+                let mut b = CircuitBuilder::with_mock_model(model)?;
+                b.set_osdi_bypass(bypass);
+                let p = b.node("p");
+                for _ in 0..count {
+                    b.add_osdi_instance(model, &[], &[], &[], &[p, GROUND], 27.)?;
+                }
+                b.build()
+            };
+            let run = |bank: &Circuit, workers, allow_reuse: bool| -> Result<_> {
+                let c = bank.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let mut w = c.workspace.lock().unwrap();
+                let pool = w.native.as_ref().unwrap().pool.clone();
+                let mut arenas = pool.lock().unwrap();
+                let gmin = c.core.gmin;
+                let mut bits = Vec::new();
+                for v in [1. / 1024., 0., -0.] {
+                    let x = [v];
+                    // Prime the exact pin data at the same bias before Newton.
+                    w.native.as_mut().unwrap().eval_locked(
+                        0.,
+                        &x,
+                        EvalMode::SAMPLE,
+                        gmin,
+                        false,
+                        &mut arenas,
+                    )?;
+                    w.direct_csc = c.core.large_limiter_bank();
+                    w.mode = EvalMode {
+                        limit: true,
+                        ..EvalMode::SAMPLE
+                    };
+                    w.stamp_newton(
+                        &c,
+                        1.,
+                        &x,
+                        Equation::Transient(1., &[]),
+                        Some(&mut arenas),
+                        true,
+                    );
+                    if let Some(e) = w.native_error.take() {
+                        return Err(e);
+                    }
+                    assert_eq!(w.used_probe_jacobian, c.core.large_limiter_bank());
+                    if c.stateful() && v == 0. {
+                        // Model an ENABLE_LIM write of the opposite zero
+                        // without changing any of the clean stamp buffers.
+                        arenas.devices[0]
+                            .eval(&[-v], 1., abi::ANALYSIS_TRAN | abi::ENABLE_LIM)
+                            .map_err(native_error)?;
+                        assert_eq!(
+                            arenas.devices[0].snapshot_states().state_values()[0].to_bits(),
+                            (-v).to_bits()
+                        );
+                    }
+                    let n = w.native.as_mut().unwrap();
+                    let reused = allow_reuse && n.reuse_newton_residual(1., &x, &x, gmin, &arenas);
+                    assert_eq!(reused, allow_reuse && !c.stateful() && n.bypass.is_none());
+                    if !reused {
+                        n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+                    }
+                    assert!(n.same_sample(1., &x, Analysis::Tran, gmin, &arenas));
+                    bits.extend(
+                        n.f.iter()
+                            .chain(&n.q)
+                            .chain(&n.local_charge)
+                            .chain(&n.current_scale)
+                            .chain([&n.bound_step])
+                            .map(|v| v.to_bits()),
+                    );
+                    for (_, state) in arenas.snapshots() {
+                        assert!(same_state(state.state_values(), &x));
+                        bits.push(state.state_values()[0].to_bits());
+                    }
+                }
+                Ok(bits)
+            };
+            let off = build(false)?;
+            let on = build(true)?;
+            let reference = run(&off, 1, false)?;
+            for workers in [1, 20] {
+                assert_eq!(run(&off, workers, true)?, reference);
+                assert_eq!(run(&on, workers, true)?, reference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stationary_cached_jacobian_reuses_exact_sample_bits() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        b.set_osdi_bypass(false);
+        let p = b.node("p");
+        for _ in 0..1024 {
+            b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+        }
+        let bank = b.build()?;
+        for fast in [false, true] {
+            for workers in [1, 4, 20] {
+                let c = bank.worker_clone()?;
+                c.set_osdi_workers(workers);
+                c.workspace.lock().unwrap().fast_solve = fast;
+                let v = 1. / 1024.;
+                let flow = c.flow(0., &[v])?;
+                let charge = c.truncation_charges(0., &[v])?;
+                let before = c.newton_timing().osdi_residual_evals;
+                for (pass, t) in [(1, 1.), (2, 2.)] {
+                    let (x, report) = c
+                        .factored_stage(t, &[v], 1., &flow, &Backend::Sparse, &mut None)
+                        .map_err(|e| e.cause)?;
+                    assert_eq!(x[0].to_bits(), v.to_bits());
+                    let sample = c.sample_endpoint(t, &x, report, true)?;
+                    assert!(same_state(&sample.flow, &flow));
+                    assert!(same_state(&sample.native_truncation.unwrap(), &charge));
+                    // One unlimited callback per stage. Only its verified
+                    // SAMPLE may be reused for the endpoint.
+                    assert_eq!(c.newton_timing().osdi_residual_evals, before + pass);
+                }
+                assert_eq!(
+                    c.workspace
+                        .lock()
+                        .unwrap()
+                        .jacobian_cache
+                        .as_ref()
+                        .unwrap()
+                        .passes,
+                    2
+                );
+                // The linear fixture has an exactly balanced affine stamp
+                // even at a displacement. SAMPLE must still move its state.
+                let moved = v + 2f64.powi(-22);
+                c.stage(3., &[moved], 1., &[1024. * moved], &Backend::Sparse)?;
+                assert_eq!(c.newton_timing().osdi_residual_evals, before + 3);
+                assert!(c
+                    .native_snapshot()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, image)| same_state(image.state_values(), &[moved])));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_flow_chunks_keep_card_order_and_compensation() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let rail = b.node("rail");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[rail, GROUND], 27.)?;
+        for i in 0..(4 * CHUNK_ROWS + 3) {
+            let p = b.private_node();
+            b.resistor(p, rail, 1. / (i + 1) as f64);
+            b.resistor(GROUND, p, 1.3);
+            b.resistor(rail, p, 7.);
+            b.capacitor(p, rail, 1e-12);
+        }
+        let c = b.build()?;
+        let x: Vec<_> = (0..c.initial().len())
+            .map(|i| {
+                if i % 7 == 0 {
+                    -0.
+                } else {
+                    (i % 13) as f64 / 17.
+                }
+            })
+            .collect();
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let (r, scale, bound) = c.terminal_balance(1., &x, DcTerms::CLEAN, true)?;
+            Ok(r.into_iter()
+                .chain(scale)
+                .chain([bound])
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        let expected = run(1)?;
+        for workers in [4, 20] {
+            assert_eq!(run(workers)?, expected);
+        }
+        assert!(c.core.flow_branches.get().is_some());
+        Ok(())
     }
 
     #[test]

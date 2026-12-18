@@ -1046,13 +1046,6 @@ impl HelixLu {
                     break;
                 }
                 let (prev, cur) = self.levels.split_at_mut(l);
-                // A few fill-heavy panels near the root can exceed the work
-                // grain but offer little parallelism. Keep them on the caller.
-                let lanes = if cur[0].len() <= 4 {
-                    1
-                } else {
-                    workers_for(workers, self.symbolic.level_work[l], 1024)
-                };
                 let update = |panel: &mut Panel| {
                     panel.update(
                         prev,
@@ -1063,9 +1056,11 @@ impl HelixLu {
                     );
                     Ok(())
                 };
-                if lanes == 1 {
+                // A panel is one schedulable task, even near a fill-heavy root.
+                if cur[0].len() < 4 {
                     cur[0].iter_mut().try_for_each(update)?;
                 } else {
+                    let lanes = workers_for(workers, self.symbolic.level_work[l], 1024);
                     parallel_batches(&mut cur[0], lanes, update)?;
                 }
                 for panel in &cur[0] {
@@ -2442,7 +2437,7 @@ mod tests {
         assert_eq!(plan.levels.last().unwrap().len(), 3);
         assert!(plan.level_work.last().unwrap() >= &(20 * 1024));
         let mut fresh = HelixLu::from_newton_plan(plan.clone(), 1);
-        for workers in [1, 20] {
+        for workers in [1, 4, 20] {
             let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
             let mut values: Vec<_> = (0..n)
                 .flat_map(|j| (0..BLOCK).map(move |i| if j % BLOCK == i { 8. } else { -0.03125 }))

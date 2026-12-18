@@ -54,6 +54,8 @@ mod kt6_g0_profile;
 mod mos1;
 #[path = "suite_l2_devices/mtl_frequency.rs"]
 mod mtl_frequency;
+#[path = "suite_l2_devices/osdi_bypass.rs"]
+mod osdi_bypass;
 #[path = "suite_l2_devices/osdi_mismatch.rs"]
 mod osdi_mismatch;
 #[path = "suite_l2_devices/passive_line_edges.rs"]

@@ -247,9 +247,13 @@ mod osdi_bypass {
         mock_builder(MODEL.get_or_init(|| crate::mock_mos::compile_mock("quadratic")))
     }
 
-    fn limiter_builder() -> Result<CircuitBuilder> {
+    fn limiter_path() -> &'static std::path::Path {
         static MODEL: OnceLock<PathBuf> = OnceLock::new();
-        mock_builder(MODEL.get_or_init(|| crate::mock_mos::compile_mock("limiter")))
+        MODEL.get_or_init(|| crate::mock_mos::compile_mock("limiter"))
+    }
+
+    fn limiter_builder() -> Result<CircuitBuilder> {
+        mock_builder(limiter_path())
     }
 
     fn clocked_builder(h: f64) -> Result<CircuitBuilder> {
@@ -280,12 +284,12 @@ mod osdi_bypass {
     #[test]
     fn newton_tolerances_control_the_certified_radius() -> Result<()> {
         // The zero-bias intercept is fixed. At 1 V the radius grows
-        // from 50 µV to its 100 µV cap as reltol increases.
+        // from 20 µV to its 35 µV cap as reltol increases.
         for (reltol, step, hit) in [
-            (1e-4, 45e-6, true),
-            (1e-4, 55e-6, false),
-            (1e-3, 95e-6, true),
-            (1e-3, 105e-6, false),
+            (1e-4, 19e-6, true),
+            (1e-4, 21e-6, false),
+            (1e-3, 34e-6, true),
+            (1e-3, 36e-6, false),
         ] {
             let mut b = builder()?;
             b.set_newton_tolerances(reltol, 1e-12, 1e-6)?;
@@ -295,7 +299,7 @@ mod osdi_bypass {
             b.set_osdi_bypass(true);
             let circuit = b.build()?;
             assert!(circuit.osdi_bypass_config().is_none());
-            assert_eq!(circuit.osdi_bypass_radius(), Some(25e-6));
+            assert_eq!(circuit.osdi_bypass_radius(), Some(10e-6));
             let mut sim = Simulator::new(circuit, config(1), vec![], true)?;
             sim.step(8. * H)?;
             let affine = G * (1. + step) + 2. * step;
@@ -466,8 +470,7 @@ mod osdi_bypass {
         if let Some(on) = setting {
             b.set_osdi_bypass(on);
         }
-        // Interleave rails so the private merge has enough independent
-        // destinations to run in parallel in both batch configurations.
+        // Interleave rails to check ordered private sums across batches.
         let gates: [Node; 16] = std::array::from_fn(|i| {
             let gate = b.node(&format!("gate{i}"));
             b.voltage(gate, GROUND, Source::Dc(0.75));
@@ -606,9 +609,57 @@ mod osdi_bypass {
     }
 
     #[test]
+    fn delayed_current_and_time_only_charge_refresh_at_unchanged_bias() -> Result<()> {
+        // Neither 0.3 descriptor advertises abstime. Both are quiet during
+        // qualification and change at zero bias only after the second step.
+        for (model, r, expected) in [
+            ("time_resistor", 1024., -512. * H),
+            ("time_charge", 1000., -1e-3),
+        ] {
+            let path = crate::mock_mos::compile_mock(model);
+            let run = |workers, enabled| -> Result<_> {
+                let mut b = mock_builder(&path)?;
+                b.set_osdi_bypass(enabled);
+                let p = b.node("out");
+                b.add_osdi_instance("resistor", &[("r".into(), r)], &[], &[], &[p, GROUND], 27.)?;
+                let cfg = Config {
+                    initial_step: 1.,
+                    max_step: 1.,
+                    ..config(workers)
+                };
+                let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+                for step in 1..=3 {
+                    let before = sim.tral_stats().active_evals;
+                    sim.step(4.)?;
+                    assert_eq!(sim.time, f64::from(step));
+                    assert!(sim.tral_stats().active_evals > before);
+                    let target = if step == 3 { expected } else { 0. };
+                    assert!(
+                        (sim.voltage(p) - target).abs() < 1e-15,
+                        "{model} at step {step}"
+                    );
+                }
+                Ok((
+                    sim.trajectory_hash,
+                    sim.voltage(p).to_bits(),
+                    sim.accepted_charge()[p.0].to_bits(),
+                ))
+            };
+            let reference = run(1, false)?;
+            for workers in [1, 20] {
+                assert_eq!(run(workers, true)?, reference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replayable_limiter_keeps_tangents_only_on_forward_steps() -> Result<()> {
         let mut b = limiter_builder()?;
         b.set_osdi_bypass(true);
+        // Force a second Newton pass while the limiter stays at V.
+        let clock = b.node("clock");
+        b.voltage(clock, GROUND, Source::Pwl(vec![(H, 0.), (2. * H, 1.)]));
         let p = b.node("p");
         b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
         b.current(
@@ -622,13 +673,16 @@ mod osdi_bypass {
         let before = sim.tral_stats();
         let forward = sample(&mut sim)?;
         let after = sim.tral_stats();
-        assert_eq!(after.active_evals, before.active_evals);
-        assert!(after.latent_hits >= before.latent_hits + 2);
+        // The first ENABLE_LIM pass refreshes the tangent after SAMPLE.
+        // The second hits, then the unlimited SAMPLE must run natively.
+        assert_eq!(after.active_evals - before.active_evals, 2);
+        assert_eq!(after.latent_hits - before.latent_hits, 1);
+        assert_eq!(after.certify_evals - before.certify_evals, 1);
         assert_eq!(sim.accepted_osdi_states(0).unwrap(), &[V]);
         sim.restore(&saved)?;
         let restored = sim.tral_stats();
         assert_eq!(sample(&mut sim)?, forward);
-        assert!(sim.tral_stats().active_evals > restored.active_evals);
+        assert_eq!(sim.tral_stats().active_evals - restored.active_evals, 2);
         // A round trip within the voltage radius can return to the original
         // tangent with the limiter still pointing at the intermediate bias.
         for expected in [2. * V, V] {
@@ -636,6 +690,42 @@ mod osdi_bypass {
             assert_eq!(sim.voltage(p), expected);
             assert_eq!(sim.accepted_osdi_states(0).unwrap(), &[expected]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn declined_sample_keeps_stationary_limiter_hits_zero_ulp() -> Result<()> {
+        let run = |workers| -> Result<_> {
+            let mut b = builder()?;
+            // SAFETY: this is the repository's replayable limiter fixture.
+            unsafe { b.load_osdi_library(limiter_path())? };
+            b.set_osdi_bypass(true);
+            // Stay below the direct Jacobian cache threshold so the quiet
+            // limiters and the moving device share the inline bypass path.
+            for i in 0..256 {
+                let p = b.node(&format!("quiet{i}"));
+                b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+            }
+            let p = b.node("moving");
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+            b.voltage(p, GROUND, Source::Pwl(vec![(0., 0.), (H, V)]));
+            let mut sim = Simulator::new(b.build()?, config(workers), vec![], true)?;
+            let before = sim.tral_arena_stats();
+            let bits = sample(&mut sim)?;
+            assert_eq!(sim.tral_stats().defect_wakes, 1);
+            // Each limiter hits once before the decline and once on retry.
+            // Both Newton refreshes and all three SAMPLE calls run natively.
+            let after = sim.tral_arena_stats();
+            for i in 0..256 {
+                assert_eq!(after[i].latent_hits - before[i].latent_hits, 2);
+                assert_eq!(after[i].active_evals - before[i].active_evals, 5);
+                let state = sim.accepted_osdi_states(i).unwrap();
+                assert_eq!(state.len(), 1);
+                assert_eq!(state[0].to_bits(), 0.0_f64.to_bits());
+            }
+            Ok((bits, sim.tral_stats()))
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 
@@ -704,12 +794,12 @@ mod osdi_bypass {
 
     #[test]
     fn chord_residual_reuses_the_tangent_but_samples_the_exact_charge() -> Result<()> {
-        for count in [1, 257] {
+        for (count, drive) in [(1, V / 64.), (257, V / 64.), (1, V / 16.), (257, V / 16.)] {
             let mut b = quadratic_builder()?;
             b.set_osdi_bypass(true);
             let p = b.node("p");
             b.resistor(p, GROUND, 1.);
-            b.current(GROUND, p, Source::Pwl(vec![(0., 0.), (8. * H, V / 64.)]));
+            b.current(GROUND, p, Source::Pwl(vec![(0., 0.), (8. * H, drive)]));
             for _ in 0..count {
                 b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
             }
@@ -725,14 +815,78 @@ mod osdi_bypass {
             sample(&mut sim)?;
             let after = sim.tral_stats();
             let now = sim.circuit.newton_timing();
-            // One residual-only probe hits at the predictor. The displaced
-            // endpoint still needs one native residual per device.
+            // The predictor hits in both cases. Even below 0.1 µV the
+            // displaced endpoint must sample the native quadratic charge.
             assert_eq!(now.chord_solves, timing.chord_solves + 1);
             assert_eq!(now.osdi_newton_evals, timing.osdi_newton_evals);
+            let v = sim.voltage(p);
+            assert!(v > 0.);
+            assert_eq!(v < 1e-7, drive == V / 64.);
             assert_eq!(after.latent_hits - before.latent_hits, count);
             assert_eq!(after.active_evals - before.active_evals, count);
-            let v = sim.voltage(p);
             assert!((sim.accepted_charge()[p.0] / (count as f64 * H * v * v) - 1.).abs() < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn separated_misses_share_one_native_batch_per_tile() -> Result<()> {
+        // The batch switch is latched on first use. Isolate it from other tests.
+        const CHILD: &str = "ZAMS_TEST_INDEXED_BATCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("ZAMS_OSDI_BATCH", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return Ok(());
+        }
+        let source =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_quadratic.c");
+        let path = crate::native::build_dir().join("batch_probe.osdi");
+        crate::native::compile(&source, &path, &["-DMOCK_BATCH", "-DBATCH_PROBE"]);
+        let run = |workers, h, enabled| -> Result<_> {
+            let mut b = mock_builder(&path)?;
+            b.set_osdi_bypass(enabled);
+            let pins: [Node; 16] = std::array::from_fn(|i| {
+                let p = b.node(&format!("p{i}"));
+                let v = if i % 4 == 1 {
+                    (i + 1) as f64 / 1024.
+                } else {
+                    0.
+                };
+                b.voltage(p, GROUND, Source::Pwl(vec![(0., 0.), (h, v)]));
+                p
+            });
+            for p in pins.into_iter().cycle().take(20 * 64) {
+                b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+            }
+            let cfg = Config {
+                initial_step: h,
+                max_step: h,
+                ..config(workers)
+            };
+            let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+            sim.step(2. * h)?;
+            assert_eq!(sim.time, h);
+            Ok((
+                sim.trajectory_hash,
+                sim.x
+                    .iter()
+                    .chain(sim.accepted_charge())
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        // BATCH_PROBE reports STOP only for exactly four lanes at t=42,
+        // and FINISH for a singleton at t=43. The misses are 1, 5, 9, 13.
+        let err = run(1, 42., true).unwrap_err();
+        assert!(err.to_string().contains("EvalFailed { flags: 8 }"), "{err}");
+        let full = run(1, 43., false)?;
+        for workers in [1, 20] {
+            assert_eq!(run(workers, 43., true)?, full);
         }
         Ok(())
     }
@@ -753,7 +907,14 @@ mod osdi_bypass {
         let run = |workers| -> Result<_> {
             // Include a partial color batch with the only moving device.
             let (mut sim, p, branch) = pulse(20 * 64 + 1, workers, Some(true))?;
+            let start = sim.tral_arena_stats();
             let rise = sample(&mut sim)?;
+            // The moving device declines the balance. Every quiet device
+            // should retain its initial tangent through that retry.
+            let rise_stats = sim.tral_arena_stats();
+            for (a, b) in start.iter().zip(&rise_stats).take(20 * 64) {
+                assert_eq!(b.active_evals - a.active_evals, 1);
+            }
             let before = sim.tral_stats();
             let hold = sample(&mut sim)?;
             assert!(sim.tral_stats().latent_hits > before.latent_hits);

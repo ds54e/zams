@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.2] - 2026-12-18
+
+### Verification
+- **Coherent SAR FFT** — The 64-point and 256-point SKY130 SAR ADC runs reported a maximum code difference of `0.0 LSB` against ngspice-47 KLU. This measures the sampled ADC codes. Waveform hashes and spectral metrics are reported separately.
+- **Cross-CPU/OS determinism** — The tested CPU and operating system combinations reproduced the reference results at `0 ULP`.
+- **Four-backend co-simulation** — Continued checkpoint and replay coverage across Icarus Verilog, Xezim, Verilator DPI and the standalone Veryl runner. Windows replay now normalizes CRLF transcript endings.
+
+### Performance
+- **Opt-in large-PEX speedup** — Improved reuse of intermediate solver results during transient analysis. Enable RC condensation with `--condense on` and batched device evaluation with `ZAMS_OSDI_BATCH=1` on supported models. Both remain off by default.
+
+### Benchmark tooling
+- Tier-3 reports record the Zams version and explicit condensation setting. The Qiita pack checks recorded versions and separates historical speedups from paired run timings.
+
 ## [0.6.1] - 2026-12-18
 
 ### Added

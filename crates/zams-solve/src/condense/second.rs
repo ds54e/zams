@@ -56,6 +56,8 @@ pub(super) struct Plan {
     inputs: Vec<usize>,
     transfers: Vec<Vec<(usize, usize)>>,
     kept: Vec<usize>,
+    // First-level row to packed pivot or separator solution.
+    index: Vec<usize>,
     sources: Vec<usize>,
     // Every first-level slot is either a local operand or a direct
     // separator input. Only separator products can span chunks.
@@ -325,6 +327,7 @@ impl Plan {
             inputs,
             transfers,
             kept,
+            index,
             sources,
             matrix,
             symbolic,
@@ -334,7 +337,7 @@ impl Plan {
 
 #[derive(Debug)]
 pub(super) struct State {
-    chunk_dirty: Vec<bool>,
+    chunk_dirty: DirtySlots,
     separator_dirty: DirtySlots,
     factors: Vec<f64>,
     factor_scales: Vec<f64>,
@@ -349,7 +352,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn new(plan: &Plan, workers: usize) -> Result<Self> {
         Ok(Self {
-            chunk_dirty: vec![false; plan.chunks.len()],
+            chunk_dirty: DirtySlots::new(plan.chunks.len()),
             separator_dirty: DirtySlots::new(plan.sources.len()),
             factors: vec![0.; plan.inputs.len()],
             factor_scales: vec![0.; plan.inputs.len()],
@@ -375,14 +378,15 @@ impl State {
     }
 
     fn mark_changes(&mut self, plan: &Plan, changed: &DirtySlots) {
-        self.chunk_dirty.fill(false);
+        self.chunk_dirty.clear();
         self.separator_dirty.clear();
         for s in changed.indices(0, plan.destinations.len()) {
             match plan.destinations[s] {
-                Destination::Separator(dst) => self.separator_dirty.mark(dst),
+                Destination::Separator(dst) => {
+                    self.separator_dirty.mark(dst);
+                }
                 Destination::Chunk(id) => {
-                    if !self.chunk_dirty[id] {
-                        self.chunk_dirty[id] = true;
+                    if self.chunk_dirty.mark(id) {
                         for &dst in &plan.chunks[id].separator_targets {
                             self.separator_dirty.mark(dst);
                         }
@@ -403,21 +407,30 @@ impl State {
         if let Some(changed) = changed {
             self.mark_changes(plan, changed);
         } else {
-            self.chunk_dirty.fill(true);
+            for id in 0..plan.chunks.len() {
+                self.chunk_dirty.mark(id);
+            }
         }
         let limit = schur_warning_threshold(plan.pivots.len() + plan.kept.len());
-        let jobs = plan
-            .chunks
-            .iter()
-            .zip(slices_mut(&mut self.factors, &plan.chunks, |c| &c.factors))
-            .zip(slices_mut(&mut self.factor_scales, &plan.chunks, |c| {
-                &c.factors
-            }))
-            .zip(&self.chunk_dirty)
-            .filter_map(|(job, &dirty)| dirty.then_some(job));
+        // DirtySlots yields ascending IDs. Skip clean factor ranges without
+        // forming jobs for them, including a separator-only update.
+        let mut factors = self.factors.as_mut_slice();
+        let mut scales = self.factor_scales.as_mut_slice();
+        let mut end = 0;
+        let jobs = self.chunk_dirty.indices(0, plan.chunks.len()).map(|id| {
+            let chunk = &plan.chunks[id];
+            let skip = chunk.factors.start - end;
+            end = chunk.factors.end;
+            let (x, rest) = std::mem::take(&mut factors)[skip..].split_at_mut(chunk.factors.len());
+            factors = rest;
+            let (scale, rest) =
+                std::mem::take(&mut scales)[skip..].split_at_mut(chunk.factors.len());
+            scales = rest;
+            (chunk, x, scale)
+        });
         let lanes = workers_for(workers, plan.pivots.len(), PIVOTS_PER_CHUNK)
-            .min(self.chunk_dirty.iter().filter(|&&dirty| dirty).count());
-        parallel_jobs(jobs, lanes, |((chunk, x), scale)| {
+            .min(self.chunk_dirty.indices(0, plan.chunks.len()).count());
+        parallel_jobs(jobs, lanes, |(chunk, x, scale)| {
             let base = chunk.factors.start;
             for (j, &s) in plan.inputs[chunk.factors.clone()].iter().enumerate() {
                 x[j] = values.get(s).copied().unwrap_or(0.);
@@ -458,6 +471,8 @@ impl State {
             Ok(())
         })?;
         let lanes = workers_for(workers, self.values.len(), PAR_MIN_VALUES);
+        let dirty = changed.map(|_| &self.separator_dirty);
+        let lanes = dirty.map_or(lanes, |set| set.cap_lanes(lanes, PAR_MIN_VALUES));
         let jobs = self
             .values
             .chunks_mut(PAR_MIN_VALUES)
@@ -465,7 +480,6 @@ impl State {
             .enumerate();
         parallel_jobs(jobs, lanes, |(chunk, (entries, scales))| {
             let start = chunk * PAR_MIN_VALUES;
-            let dirty = changed.map(|_| &self.separator_dirty);
             gather_slots(dirty, start, entries.len(), |offset| {
                 let v = &mut entries[offset];
                 let dst = start + offset;
@@ -535,12 +549,22 @@ impl State {
         !dominant && self.lu.numeric().schur_rank_warning(&self.rhs, full_dim)
     }
 
+    // Back substitution leaves each chunk in place. The first-level
+    // scatter reads these values directly, including interleaved blocks.
+    pub(super) fn value(&self, plan: &Plan, row: usize) -> f64 {
+        let i = plan.index[row];
+        if i < self.interior.len() {
+            self.interior[i]
+        } else {
+            self.solution[i - self.interior.len()]
+        }
+    }
+
     pub(super) fn solve(
         &mut self,
         first: &super::Plan,
         system: &System<'_>,
         cancelled: &[f64],
-        y: &mut Vec<f64>,
         trial: &mut Trial<'_>,
     ) -> Result<Metrics> {
         let plan = first.second.as_ref().unwrap();
@@ -581,16 +605,25 @@ impl State {
             }
             Ok(())
         })?;
-        for ((b, &i), terms) in self.rhs.iter_mut().zip(&plan.kept).zip(&plan.transfers) {
-            *b = system.rhs[i];
-            for &(k, l) in terms {
-                let term = self.factors[l] * self.interior[k];
-                // A missing or zero transfer cannot change a -0 RHS.
-                if term != 0. {
-                    *b -= term;
+        let transfers = self
+            .rhs
+            .chunks_mut(PAR_MIN_ROWS)
+            .zip(plan.kept.chunks(PAR_MIN_ROWS))
+            .zip(plan.transfers.chunks(PAR_MIN_ROWS));
+        let transfer_lanes = workers_for(system.workers, plan.kept.len(), PAR_MIN_ROWS);
+        parallel_jobs(transfers, transfer_lanes, |((rhs, kept), rows)| {
+            for ((b, &i), terms) in rhs.iter_mut().zip(kept).zip(rows) {
+                *b = system.rhs[i];
+                for &(k, l) in terms {
+                    let term = self.factors[l] * self.interior[k];
+                    // A missing or zero transfer cannot change a -0 RHS.
+                    if term != 0. {
+                        *b -= term;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         trial.timing.condense_reduce_time += start.elapsed();
         let reduced = System {
             matrix: &plan.matrix,
@@ -619,15 +652,9 @@ impl State {
             }
             Ok(())
         })?;
-        y.resize(system.rhs.len(), 0.);
-        for (&i, &x) in plan.kept.iter().zip(&self.solution) {
-            y[i] = x;
-        }
-        for (p, &x) in plan.pivots.iter().zip(&self.interior) {
-            y[p.row] = x;
-        }
         if fast {
-            let result = finite_solution(y);
+            let result =
+                finite_solution(&self.interior).and_then(|()| finite_solution(&self.solution));
             trial.timing.condense_expand_time += start.elapsed();
             return result.map(|()| metrics);
         }
@@ -642,11 +669,13 @@ impl State {
                 let mut residual = system.rhs[i];
                 let mut scale = residual.abs();
                 for s in a.row_slots(i) {
-                    let term = system.values[slots[s]] * y[a.column_at(s)];
+                    let term = system.values[slots[s]] * self.value(plan, a.column_at(s));
                     residual -= term;
                     scale += term.abs();
                 }
-                y[i].is_finite() && scale.is_finite() && residual.abs() <= RESIDUAL_TAU * scale
+                self.value(plan, i).is_finite()
+                    && scale.is_finite()
+                    && residual.abs() <= RESIDUAL_TAU * scale
             },
         )?;
         trial.timing.condense_expand_time += start.elapsed();
@@ -1041,6 +1070,7 @@ mod tests {
         for policy in [RankPolicy::InteriorNewton, RankPolicy::Strict] {
             let mut serial = super::super::State::new(plan.clone(), 1)?;
             let mut parallel = super::super::State::new(plan.clone(), 4)?;
+            let mut wide = super::super::State::new(plan.clone(), 20)?;
             let mut values = initial.clone();
             let mut rhs = vec![1.; a.dim()];
             for step in 0..5 {
@@ -1112,13 +1142,19 @@ mod tests {
                 };
                 let mut fresh = super::super::State::new(plan.clone(), 1)?;
                 let reference = solve(&mut fresh, 1)?;
-                for (state, workers) in [(&mut serial, 1), (&mut parallel, 4)] {
+                for (state, workers) in [(&mut serial, 1), (&mut parallel, 4), (&mut wide, 20)] {
                     assert_eq!(
                         solve(state, workers)?,
                         reference,
                         "step {step}, workers {workers}"
                     );
-                    assert_eq!(state.second.as_ref().unwrap().chunk_dirty, chunks);
+                    assert!(state
+                        .second
+                        .as_ref()
+                        .unwrap()
+                        .chunk_dirty
+                        .indices(0, chunks.len())
+                        .eq((0..chunks.len()).filter(|&i| chunks[i])));
                     if (1..=3).contains(&step) {
                         let dirty = state.dirty.indices(0, state.red.len()).count();
                         assert_eq!(dirty, [8, 1, 4][step - 1]);
