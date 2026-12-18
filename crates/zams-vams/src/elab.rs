@@ -740,9 +740,10 @@ struct NetEndpoint<'a> {
     dir: PortDir,
 }
 
-struct ResolvedConnectModule {
+struct ResolvedConnectModule<'a> {
+    decl: Option<&'a ConnectModuleDecl>,
     name: String,
-    params: BTreeMap<String, f64>,
+    params: crate::ParameterValues,
     rule_span: Option<Span>,
 }
 
@@ -1471,16 +1472,21 @@ impl<'a> ElabContext<'a> {
                 };
 
             let logic_model = if discrete_dom == SignalDomain::Logic {
-                let Some(model) = LogicConnectModule::from_params(&cm.params) else {
-                    self.diagnostics.push(Diagnostic::error(
-                        "VAMS-L004",
-                        cm.rule_span.unwrap_or(m.span),
-                        format!(
-                            "invalid resolved supply, thresholds or resistance on {hier_prefix}.{net_name} \
-                             ({}) for {from_disc} -> {to_disc}", cm.name
-                        ),
-                    ));
-                    continue;
+                let model = match LogicConnectModule::lower(
+                    &cm.params,
+                    cm.decl,
+                    self.disciplines,
+                    cm.rule_span.unwrap_or(m.span),
+                ) {
+                    Ok(model) => model,
+                    Err(mut error) => {
+                        error.message.push_str(&format!(
+                            " on {hier_prefix}.{net_name} ({}) for {from_disc} -> {to_disc}",
+                            cm.name
+                        ));
+                        self.diagnostics.push(error);
+                        continue;
+                    }
                 };
                 Some(model)
             } else {
@@ -1525,7 +1531,12 @@ impl<'a> ElabContext<'a> {
                 from_discipline: from_disc.to_string(),
                 to_discipline: to_disc.to_string(),
                 coupling,
-                params: cm.params,
+                params: cm
+                    .params
+                    .0
+                    .into_iter()
+                    .map(|(name, n)| (name, n.value))
+                    .collect(),
             };
             connections.push((boundary, inserted));
         }
@@ -1543,7 +1554,7 @@ impl<'a> ElabContext<'a> {
         from_disc: &str,
         to_disc: &str,
         matches_discipline: impl Fn(&str, &str) -> bool,
-    ) -> Result<ResolvedConnectModule, Diagnostic> {
+    ) -> Result<ResolvedConnectModule<'a>, Diagnostic> {
         // Check active connectrules first
         if let Some(cr) = self.active_rules {
             for rule in &cr.rules {
@@ -1574,6 +1585,7 @@ impl<'a> ElabContext<'a> {
                     };
                     if matches {
                         return Ok(ResolvedConnectModule {
+                            decl: cm.map(|c| c.decl),
                             name: module_name.clone(),
                             params: crate::connect::parameters(cm, params)?,
                             rule_span: Some(*span),
@@ -1593,17 +1605,24 @@ impl<'a> ElabContext<'a> {
             (Direction::E2l, _) => "E2L_default",
             (Direction::Bidir, _) => "Bidir_default",
         };
-        let mut defaults = BTreeMap::new();
-        defaults.insert("vsup".into(), 1.8);
-        defaults.insert("vthi".into(), 1.2);
-        defaults.insert("vtlo".into(), 0.6);
-        defaults.insert("tr".into(), 100e-12);
-        defaults.insert("tf".into(), 100e-12);
-        defaults.insert("rout".into(), 50.0);
-        defaults.insert("rz".into(), 1e9);
+        let defaults = [
+            ("vsup", 1.8),
+            ("vthi", 1.2),
+            ("vtlo", 0.6),
+            ("tr", 100e-12),
+            ("tf", 100e-12),
+            ("rout", 50.),
+            ("rz", 1e9),
+        ];
         Ok(ResolvedConnectModule {
+            decl: None,
             name: default_name.to_string(),
-            params: defaults,
+            params: crate::ParameterValues(
+                defaults
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), Number::from(v)))
+                    .collect(),
+            ),
             rule_span: None,
         })
     }

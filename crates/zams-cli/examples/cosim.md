@@ -1,4 +1,4 @@
-# Closed-loop analog and SystemVerilog simulation
+# Closed-loop analog simulation with SystemVerilog or Veryl
 
 Run the three-bit SAR fixture from the workspace root. Its SV controller drives a
 weighted DAC, samples a comparator with a 2 ps pole and prints `SAR code 101`.
@@ -9,7 +9,7 @@ zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
   --connect crates/zams-cli/tests/cosim/map.json
 ```
 
-Icarus and Xezim search the directory containing the `--sv` file for included
+Icarus, Xezim and Verilator search the directory containing the `--sv` file for included
 headers during port validation and compilation. Add more directories with
 `--sv-include DIR` or `-I DIR`, for example `-I rtl/common -I vendor/headers`.
 Relative paths use the caller's working directory. The source directory comes
@@ -28,7 +28,7 @@ rtl/pkg.sv
 ```
 
 Nested lists expand in place. Use double quotes for spaces and start comments
-with `#` or `//` at a word boundary. Icarus and Xezim accept `-I` and `-D`
+with `#` or `//` at a word boundary. Icarus, Xezim and Verilator accept `-I` and `-D`
 as well as the plus forms above. Source directories come first in list order,
 then filelist include paths and command-line include paths. Defines apply to
 all sources. The `cmd` backend accepts source paths only.
@@ -48,6 +48,56 @@ For a 1 fs quantum, pass `--tick 1fs --sync auto` or `--tick 1fs --sync vpi`
 with Icarus or Xezim on Unix. The stop must be strictly below 2⁵¹ fs in
 both event and sampled modes to guarantee distinct XWF2 tick timestamps.
 The default `--sync sv` and any `auto` selection that would use SV reject 1 fs.
+
+## SV tops and Verilator DPI
+
+Add `--sv-backend verilator` to the SAR command to build a live DPI peer
+with Verilator, make and a C++ compiler. Use `--sv-bin PATH` to select
+the Verilator executable. In event mode, a timed drive can interrupt the
+analog deadline. The harness settles the DUT after applying the senses
+and samples the outputs in the same time slot. Sampled mode advances to
+the next sample even if the DUT changes in between. Use two-state logic
+and real or packed binary64 ports. VPI and EEnet are unsupported on this path.
+
+A SystemVerilog design can own the hierarchy. Instantiate an empty ANSI
+module for an analog cell and bind its ports relative to `--top`. For
+example, in `module top` with `rc u_rc(.vin(cmd), .vout(sense))`, use
+`module rc(input vin, output vout); endmodule` and this map.
+
+```json
+{"acmi":[{"port":"u_rc.vin","node":"in"},{"port":"u_rc.vout","node":"out"}]}
+```
+
+The stub input drives the SPICE node and its output receives the analog
+result. [The two-island example](../tests/cosim/sv_top.rs) also shows
+nested instances, real ports and feedback.
+
+## Native Veryl controllers
+
+The standalone Rust `zams-veryl-runner` accepts a zero-delay controller.
+Give its executable path explicitly or set `ZAMS_VERYL_RUNNER`. By default
+the CLI looks beside `zams` and then on `PATH`. With absolute executable
+paths the entire run works with an empty `PATH`.
+
+```sh
+zams cosim --netlist plant.sp --connect pins.json --top controller \
+  --veryl controller.veryl --veryl-runner /path/to/zams-veryl-runner
+```
+
+`--veryl` also accepts a project directory or `Veryl.toml`. When a deck
+selects a Veryl adapter through `view="veryl"`, omit the HDL source to
+use its resolved project. Supply `--top` to identify the controller module.
+The usual adapter pin checks and project input hashes still apply. Bind
+each input, including clocks and resets, through `a2d` and each driven
+output through `d2a`, or use `acmi` to infer directions. Bus nodes are
+LSB first. The runner accepts two-state logic and split IO.
+
+For cross-backend checkpoints, use the same deck, view configuration,
+connect map, tick, mode and recording grid with `--sync sv`. The restoring
+peer replays the journal through the saved exchange. A controller that
+produces a different drive before the cut fails replay. Set
+`ZAMS_REQUIRE_VERILATOR=1` and `ZAMS_REQUIRE_VERYL=1` to require both
+tools in the [parity regression](../tests/cosim.rs).
 
 ## Scalar corner sweeps
 
@@ -791,7 +841,7 @@ receiver. Keep the declaration and continuous assignments literal in the
 top source.
 
 The CLI scans the selected top module before launch. For sources with includes, macros, or
-conditional compilation, the Icarus and Xezim backends preprocess with the selected
+conditional compilation, the Icarus, Xezim and Verilator backends preprocess with the selected
 compiler and its harness defines. With `--sv-backend cmd`, pass the source expanded
 by your wrapper's compiler and defines to `--sv`.
 

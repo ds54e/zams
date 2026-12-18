@@ -1032,8 +1032,8 @@ fn load_inputs_with(
             .map_err(|e| format!("--config {file}: {e}"))?;
         let src =
             std::fs::read_to_string(&config_path).map_err(|e| format!("--config {file}: {e}"))?;
-        let config =
-            crate::front::views::parse(&src).map_err(|e| format!("--config {file}: {e}"))?;
+        let config = crate::front::views::parse_file(&src, &config_path)
+            .map_err(|e| format!("--config {file}: {e}"))?;
         let mut cards = crate::spectre::load_with_config(config, load)?;
         cards.inputs.insert(config_path);
         cards

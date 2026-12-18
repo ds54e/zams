@@ -335,9 +335,19 @@ pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pi
             let (dd, ss) = if let Some(zams_cli::cosim_config::Supply::Volts(volts)) =
                 port.electrical.supply
             {
-                // Fixed supplies float with the local return. Share one private
-                // source per domain, including all three slots of a split pad.
                 let ss = rails(groups, group, [None, Some(ss_name)])?[1].unwrap();
+                // Recheck the resolved node before relying on one-ULP trip offsets.
+                let model = &port.electrical.ie.model;
+                if ss != GROUND
+                    && (model.continuous.is_some_and(|c| !c.inclusive)
+                        || port.electrical.mixed_thresholds)
+                {
+                    return Err(format!(
+                        "{}[{bit}] vss={ss_name}: comparator equality requires a grounded local return (vss=0)",
+                        port.name
+                    ).into());
+                }
+                // Share one private source per domain, including all three slots of a split pad.
                 let dd = *fixed
                     .entry((group, ss, volts.to_bits()))
                     .or_insert_with(|| {

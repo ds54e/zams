@@ -65,7 +65,7 @@ pub(super) fn eenet<'a>(
         format!("[0:{}]", size - 1)
     };
     for field in ["V", "G", "J"] {
-        writeln!(locals, "wire real {prefix}{field}{dim};").unwrap();
+        writeln!(locals, "real {prefix}{field}{dim};").unwrap();
     }
     for (i, &word) in body.iter().enumerate() {
         if word != name || body[..i].ends_with(&["."]) {

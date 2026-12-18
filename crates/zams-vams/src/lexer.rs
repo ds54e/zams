@@ -422,6 +422,39 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        // Known scalar logic literals can participate in connectmodule
+        // comparisons and assignments. Never coerce X or Z to a number.
+        if &self.src[start_pos..self.pos] == "1"
+            && self.peek() == Some(b'\'')
+            && matches!(self.peek2(), Some(b'b' | b'B'))
+        {
+            self.bump();
+            self.bump();
+            let start = self.pos;
+            while self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                self.bump();
+            }
+            let span = Span::new(start_line, start_col, start_pos, self.pos);
+            let value = match &self.src[start..self.pos] {
+                "0" => 0.,
+                "1" => 1.,
+                _ => {
+                    self.errors.push(Diagnostic::error(
+                        "VAMS-LEX003",
+                        span,
+                        "expected 1'b0 or 1'b1",
+                    ));
+                    return None;
+                }
+            };
+            return Some(Token {
+                kind: TokenKind::Number(value, NumericKind::Integer),
+                span,
+            });
+        }
         let integer_end = self.pos;
         if self.peek() == Some(b'.') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
             self.bump();

@@ -80,6 +80,33 @@ fn smooth_osdi_chain_saves_a_refactor() -> Result<()> {
 }
 
 #[test]
+fn switching_chord_widens_only_after_the_first_update() -> Result<()> {
+    // Newton first moves to 1/16 V, then takes a second, undamped
+    // step to the root. Only that second step may seed a wider chord.
+    for change in [0.03125, 0.125, 0.15625] {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        let root = 0.0625 + change;
+        b.device(Box::new(Law([out], move |v, _| {
+            if v < 0.0625 {
+                (v - 0.0625, 1.)
+            } else {
+                (v - root, 1.)
+            }
+        })));
+        let c = b.build()?;
+        for depth in [1, 4] {
+            let mut c = c.worker_clone()?;
+            c.chord_depth = depth;
+            let (x, _) = c.stage(1., &[0.], 1., &[0.], &Backend::Sparse)?;
+            assert_eq!(x[0], root);
+            assert_eq!(counts(&c).solves, usize::from(depth > 1 && change <= 0.15));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn divergent_second_chord_retries_from_its_input() -> Result<()> {
     // In units of H the first solve reaches 65536, then chords reach
     // 65280 and 65282. The last update overshoots the root at 65280.5.
@@ -331,6 +358,41 @@ fn entry_requires_live_matching_factor() -> Result<()> {
 }
 
 #[test]
+fn trap_and_gear_builtin_entry_keeps_the_tight_predictor_radius() -> Result<()> {
+    // The unlimited check for a built-in law leaves the row matrix active.
+    // Its saved sparse tangent is still valid for a nearby prediction.
+    for slope in [1. / 128., 1. / 64.] {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.device(Box::new(Law([out], move |v, t| {
+            let offset = if t == 3. { 1. / 1024. } else { 0. };
+            (v - (slope * t + offset), 1.)
+        })));
+        let c = b.build()?;
+        for method in [Method::SpiceTrap, Method::Gear2] {
+            let config = Config {
+                method,
+                adaptive: true,
+                atol: 0.01,
+                ..fixed(4)
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            sim.advance(3.)?;
+            assert_eq!(sim.stats.accepted, 3);
+            assert_eq!(sim.voltage(out), 3. * slope + 1. / 1024.);
+            let work = counts(&sim.circuit);
+            assert_eq!(
+                work.entries,
+                usize::from(slope <= 0.01),
+                "{method:?} {work:?}"
+            );
+            assert_eq!(work.entry_rollbacks, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
     let c = CircuitBuilder::mock_rc_ramp(129, false)?;
     let make = |method, chord_depth, osdi_workers| {
@@ -365,24 +427,40 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
         }
         Ok(bits)
     };
-    for (method, depth) in [
-        (Method::Gear2, 3),
-        (Method::SpiceTrap, 3),
-        (Method::TrBdf2, 1),
-    ] {
-        let mut sim = make(method, depth, 1)?;
+    for method in [Method::Gear2, Method::SpiceTrap, Method::TrBdf2] {
+        let mut sim = make(method, 1, 1)?;
         trace(&mut sim)?;
         let work = counts(&sim.circuit);
         assert_eq!(work.entry_probes, 0);
         assert_eq!(work.entries, 0);
-        if depth == 1 {
-            assert!(sim
-                .circuit
-                .workspace
-                .lock()
-                .unwrap()
-                .stage_tangent
-                .is_none());
+        assert!(sim
+            .circuit
+            .workspace
+            .lock()
+            .unwrap()
+            .stage_tangent
+            .is_none());
+    }
+    // On a new segment Trap and Gear have no matching tangent until
+    // two consecutive second-order steps use the same coefficient.
+    for method in [Method::Gear2, Method::SpiceTrap] {
+        let mut sim = make(method, 3, 1)?;
+        let h = 2_f64.powi(-38);
+        sim.config.max_step = h;
+        for i in 1..=4 {
+            let before = counts(&sim.circuit);
+            sim.step(5. * h)?;
+            assert_eq!(sim.time, f64::from(i) * h);
+            let work = counts(&sim.circuit);
+            // Gear's startup capacitance evaluation overwrites the CSC
+            // until the charge controller has its full history.
+            let eligible = i == 4 || (i == 3 && method == Method::SpiceTrap);
+            assert_eq!(
+                work.entry_probes - before.entry_probes,
+                usize::from(eligible),
+                "{method:?} {work:?}"
+            );
+            assert_eq!(work.entries, work.entry_probes);
         }
     }
     let mut sim = make(Method::TrBdf2, 3, 1)?;

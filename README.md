@@ -12,26 +12,26 @@
 
 - **Unmodified open-PDK foundry models**: Runs IHP SG13G2 (`PSP103`) and SkyWater SKY130 (`BSIM4` low-voltage MOS) model files directly via OSDI `0.3 / 0.4 / 0.5`.
 - **Bit-exact parallel determinism**: `1`-thread and `20`-thread runs produce bit-identical (`0 ULP`) outputs with the same binary across the 60-circuit open-PDK corpus.
-- **One CLI for analog, RF, variation, and co-sim**: SPICE/Spectre front ends, periodic/RF (`hb`, `pac`, `pnoise`, `pss`, `floquet`), `405×–1,186×` faster adjoint `*match`, `gm-id`, SPEF/DSPF RC reduction, and SPICE-top mixed-signal co-simulation (per-instance `spice`/`osdi`/`svrnm`/`rtl` view-swapping, automatic connect-module insertion, scoped IE cards, and Unix-socket lockstep with external Icarus Verilog or Xezim `--sv-backend xezim`).
+- **One CLI for analog, RF, variation, and co-sim**: SPICE/Spectre front ends, periodic/RF (`hb`, `pac`, `pnoise`, `pss`, `floquet`), `405×–1,186×` faster adjoint `*match`, `gm-id`, SPEF/DSPF RC reduction, and SPICE-top or SV-top mixed-signal co-simulation (per-instance `spice`/`osdi`/`svrnm`/`rtl`/`veryl` view-swapping, automatic connect-module insertion, user-authored Verilog-AMS `connectmodule`s, raw single-pin `inout wire`, scoped IE cards, and lockstep with Icarus Verilog, Verilator DPI, Xezim, or standalone pure-Rust `zams-veryl-runner`).
 - **Actionable diagnostics**: Named floating-node errors, `zams why` (experimental), and built-in `--verify-ngspice` differential checks.
 - **Open formats, Apache-2.0**: Offline release checksums, SHA-256-sealed benchmarks, `XWF2`/`FST`/`VCD` waveforms, and zero proprietary lock-in.
 
 ## Try it in 30 seconds
 
-Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.6.0](https://github.com/ds54e/zams/releases/tag/v0.6.0) (or use [`setup-zams@v0.6.0`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
+Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.6.1](https://github.com/ds54e/zams/releases/tag/v0.6.1) (or use [`setup-zams@v0.6.1`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
 
 ```bash
 set -euo pipefail
-tag=v0.6.0
+tag=v0.6.1
 asset="zams-$tag-linux-$(uname -m).tar.gz"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/SHA256SUMS"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/$asset"
 awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
-zams --version  # zams 0.6.0
+zams --version  # zams 0.6.1
 ```
 
-On Windows x64, download `zams-v0.6.0-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
+On Windows x64, download `zams-v0.6.1-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
 
 Run a self-contained RF mixer conversion-gain check (zero PDK or external tools required; `hb`/`pac` are experimental):
 

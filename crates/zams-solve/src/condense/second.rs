@@ -8,6 +8,34 @@ use std::ops::Range;
 // Bound the outer product at each local pivot to sixteen updates.
 const MAX_FRONT: usize = 4;
 const MIN_REDUCED_ROWS: usize = 512;
+const PIVOTS_PER_CHUNK: usize = 128;
+
+// Chunk boundaries never bisect an interior. Each owns consecutive pivot
+// and factor slices. Only the final separator gathers span chunks.
+#[derive(Debug)]
+struct Chunk {
+    pivots: Range<usize>,
+    factors: Range<usize>,
+    separator_targets: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Destination {
+    Chunk(usize),
+    Separator(usize),
+}
+
+fn slices_mut<'a>(
+    mut data: &'a mut [f64],
+    chunks: &'a [Chunk],
+    range: impl Fn(&Chunk) -> &Range<usize> + Send + 'a,
+) -> impl Iterator<Item = &'a mut [f64]> + Send + 'a {
+    chunks.iter().map(move |chunk| {
+        let (part, rest) = std::mem::take(&mut data).split_at_mut(range(chunk).len());
+        data = rest;
+        part
+    })
+}
 
 #[derive(Debug)]
 struct Pivot {
@@ -24,9 +52,15 @@ pub(super) struct Plan {
     // (neighbor, factor slot) in ascending neighbor order.
     edges: Vec<(usize, usize)>,
     targets: Vec<usize>,
-    slots: usize,
+    chunks: Vec<Chunk>,
+    inputs: Vec<usize>,
+    transfers: Vec<Vec<(usize, usize)>>,
     kept: Vec<usize>,
     sources: Vec<usize>,
+    // Every first-level slot is either a local operand or a direct
+    // separator input. Only separator products can span chunks.
+    destinations: Vec<Destination>,
+    products: Vec<Vec<(usize, usize)>>,
     matrix: Matrix,
     symbolic: ReducedPlan,
 }
@@ -144,6 +178,8 @@ impl Plan {
         let mut targets = Vec::new();
         let mut slots = a.nnz();
         let mut eliminated = vec![false; a.dim()];
+        let mut chunks = Vec::new();
+        let mut start_pivot = 0;
         for group in groups {
             // A block's incoming fill can only come from its own earlier
             // pivots. Track those column neighbors locally.
@@ -180,6 +216,14 @@ impl Plan {
                     targets: first,
                 });
             }
+            if pivots.len() - start_pivot >= PIVOTS_PER_CHUNK || pivots.len() == count {
+                chunks.push(Chunk {
+                    pivots: start_pivot..pivots.len(),
+                    factors: 0..0,
+                    separator_targets: Vec::new(),
+                });
+                start_pivot = pivots.len();
+            }
         }
         let kept: Vec<_> = (0..a.dim()).filter(|&i| !eliminated[i]).collect();
         let mut index = vec![0; a.dim()];
@@ -205,11 +249,81 @@ impl Plan {
         for (&s, slot) in symbolic.slots().1.iter().zip(src) {
             sources[s] = slot;
         }
+        // Pack every pivot operand exactly once. Edges now name a pivot
+        // in this chunk or a separator row numbered after all pivots.
+        let mut packed = vec![usize::MAX; slots];
+        let mut inputs = Vec::with_capacity(slots - sources.len());
+        let mut transfers = vec![Vec::new(); kept.len()];
+        for (k, p) in pivots.iter().enumerate() {
+            index[p.row] = k;
+        }
+        for &i in &kept {
+            index[i] += count;
+        }
+        let mut destinations = vec![Destination::Separator(usize::MAX); a.nnz()];
+        for (id, chunk) in chunks.iter_mut().enumerate() {
+            let first = inputs.len();
+            for k in chunk.pivots.clone() {
+                let p = &mut pivots[k];
+                let mut pack = |slot: &mut usize| {
+                    if *slot < a.nnz() {
+                        destinations[*slot] = Destination::Chunk(id);
+                    }
+                    packed[*slot] = inputs.len();
+                    inputs.push(*slot);
+                    *slot = packed[*slot];
+                };
+                pack(&mut p.diagonal);
+                for (i, s) in &mut edges[p.lower.start..p.upper.end] {
+                    pack(s);
+                    *i = index[*i];
+                }
+                for &(i, l) in &edges[p.lower.clone()] {
+                    if i >= count {
+                        transfers[i - count].push((k, l));
+                    }
+                }
+            }
+            chunk.factors = first..inputs.len();
+        }
+        // Separator fill is never a pivot operand. Gather its products
+        // in original pivot order, including targets absent from the CSC.
+        let mut separator = vec![usize::MAX; slots];
+        let mut products = vec![Vec::new(); sources.len()];
+        for (dst, &src) in sources.iter().enumerate() {
+            separator[src] = dst;
+            if src < a.nnz() {
+                destinations[src] = Destination::Separator(dst);
+            }
+        }
+        for chunk in &mut chunks {
+            for p in &pivots[chunk.pivots.clone()] {
+                let mut t = p.targets;
+                for &(_, l) in &edges[p.lower.clone()] {
+                    for &(_, u) in &edges[p.upper.clone()] {
+                        let slot = targets[t];
+                        let dst = separator[slot];
+                        if dst != usize::MAX {
+                            products[dst].push((l, u));
+                            chunk.separator_targets.push(dst);
+                        }
+                        targets[t] = packed[slot];
+                        t += 1;
+                    }
+                }
+            }
+            chunk.separator_targets.sort_unstable();
+            chunk.separator_targets.dedup();
+        }
         Some(Self {
+            destinations,
+            products,
             pivots,
             edges,
             targets,
-            slots,
+            chunks,
+            inputs,
+            transfers,
             kept,
             sources,
             matrix,
@@ -220,7 +334,11 @@ impl Plan {
 
 #[derive(Debug)]
 pub(super) struct State {
+    chunk_dirty: Vec<bool>,
+    separator_dirty: DirtySlots,
     factors: Vec<f64>,
+    factor_scales: Vec<f64>,
+    interior: Vec<f64>,
     scales: Vec<f64>,
     values: Vec<f64>,
     rhs: Vec<f64>,
@@ -231,8 +349,12 @@ pub(super) struct State {
 impl State {
     pub(super) fn new(plan: &Plan, workers: usize) -> Result<Self> {
         Ok(Self {
-            factors: vec![0.; plan.slots],
-            scales: vec![0.; plan.slots],
+            chunk_dirty: vec![false; plan.chunks.len()],
+            separator_dirty: DirtySlots::new(plan.sources.len()),
+            factors: vec![0.; plan.inputs.len()],
+            factor_scales: vec![0.; plan.inputs.len()],
+            interior: vec![0.; plan.pivots.len()],
+            scales: vec![0.; plan.sources.len()],
             values: vec![0.; plan.sources.len()],
             rhs: vec![0.; plan.kept.len()],
             solution: Vec::with_capacity(plan.kept.len()),
@@ -252,53 +374,142 @@ impl State {
         self.lu.matches_chord(k, &self.values)
     }
 
-    fn factor(&mut self, plan: &Plan, values: &[f64], cancelled: &[f64]) -> Result<()> {
-        let x = &mut self.factors;
-        let scale = &mut self.scales;
-        x[..values.len()].copy_from_slice(values);
-        x[values.len()..].fill(0.);
-        for ((dst, v), &bound) in scale.iter_mut().zip(values).zip(cancelled) {
-            *dst = v.abs().max(bound);
+    fn mark_changes(&mut self, plan: &Plan, changed: &DirtySlots) {
+        self.chunk_dirty.fill(false);
+        self.separator_dirty.clear();
+        for s in changed.indices(0, plan.destinations.len()) {
+            match plan.destinations[s] {
+                Destination::Separator(dst) => self.separator_dirty.mark(dst),
+                Destination::Chunk(id) => {
+                    if !self.chunk_dirty[id] {
+                        self.chunk_dirty[id] = true;
+                        for &dst in &plan.chunks[id].separator_targets {
+                            self.separator_dirty.mark(dst);
+                        }
+                    }
+                }
+            }
         }
-        scale[values.len()..].fill(0.);
+    }
+
+    fn factor<const CHECK: bool>(
+        &mut self,
+        plan: &Plan,
+        values: &[f64],
+        cancelled: &[f64],
+        workers: usize,
+        changed: Option<&DirtySlots>,
+    ) -> Result<()> {
+        if let Some(changed) = changed {
+            self.mark_changes(plan, changed);
+        } else {
+            self.chunk_dirty.fill(true);
+        }
         let limit = schur_warning_threshold(plan.pivots.len() + plan.kept.len());
-        for p in &plan.pivots {
-            let d = x[p.diagonal];
-            if !d.is_finite() || d.abs() <= limit * scale[p.diagonal] {
-                return Err(error("unresolved block Schur pivot"));
-            }
-            let mut t = p.targets;
-            for &(_, l) in &plan.edges[p.lower.clone()] {
-                if d.abs() < 0.1 * x[l].abs() {
-                    return Err(error("block Schur requires pivoting"));
+        let jobs = plan
+            .chunks
+            .iter()
+            .zip(slices_mut(&mut self.factors, &plan.chunks, |c| &c.factors))
+            .zip(slices_mut(&mut self.factor_scales, &plan.chunks, |c| {
+                &c.factors
+            }))
+            .zip(&self.chunk_dirty)
+            .filter_map(|(job, &dirty)| dirty.then_some(job));
+        let lanes = workers_for(workers, plan.pivots.len(), PIVOTS_PER_CHUNK)
+            .min(self.chunk_dirty.iter().filter(|&&dirty| dirty).count());
+        parallel_jobs(jobs, lanes, |((chunk, x), scale)| {
+            let base = chunk.factors.start;
+            for (j, &s) in plan.inputs[chunk.factors.clone()].iter().enumerate() {
+                x[j] = values.get(s).copied().unwrap_or(0.);
+                if CHECK {
+                    scale[j] = x[j].abs().max(cancelled.get(s).copied().unwrap_or(0.));
                 }
-                x[l] /= d;
-                scale[l] /= d.abs();
-                for &(_, u) in &plan.edges[p.upper.clone()] {
-                    let s = plan.targets[t];
-                    x[s] -= x[l] * x[u];
-                    scale[s] += scale[l] * scale[u];
-                    t += 1;
+            }
+            for p in &plan.pivots[chunk.pivots.clone()] {
+                let d = x[p.diagonal - base];
+                if !d.is_finite()
+                    || d == 0.
+                    || (CHECK && d.abs() <= limit * scale[p.diagonal - base])
+                {
+                    return Err(error("unresolved block Schur pivot"));
+                }
+                let mut t = p.targets;
+                for &(_, l) in &plan.edges[p.lower.clone()] {
+                    let l = l - base;
+                    if d.abs() < 0.1 * x[l].abs() {
+                        return Err(error("block Schur requires pivoting"));
+                    }
+                    x[l] /= d;
+                    if CHECK {
+                        scale[l] /= d.abs();
+                    }
+                    for &(_, u) in &plan.edges[p.upper.clone()] {
+                        let s = plan.targets[t];
+                        t += 1;
+                        if s != usize::MAX {
+                            x[s - base] -= x[l] * x[u - base];
+                            if CHECK {
+                                scale[s - base] += scale[l] * scale[u - base];
+                            }
+                        }
+                    }
                 }
             }
-        }
-        for (v, &s) in self.values.iter_mut().zip(&plan.sources) {
-            if !x[s].is_finite()
-                || !scale[s].is_finite()
-                || (scale[s] > 0. && x[s].abs() <= limit * scale[s])
-            {
-                return Err(error("cancelled block Schur entry"));
-            }
-            *v = x[s];
-        }
-        Ok(())
+            Ok(())
+        })?;
+        let lanes = workers_for(workers, self.values.len(), PAR_MIN_VALUES);
+        let jobs = self
+            .values
+            .chunks_mut(PAR_MIN_VALUES)
+            .zip(self.scales.chunks_mut(PAR_MIN_VALUES))
+            .enumerate();
+        parallel_jobs(jobs, lanes, |(chunk, (entries, scales))| {
+            let start = chunk * PAR_MIN_VALUES;
+            let dirty = changed.map(|_| &self.separator_dirty);
+            gather_slots(dirty, start, entries.len(), |offset| {
+                let v = &mut entries[offset];
+                let dst = start + offset;
+                let src = plan.sources[dst];
+                *v = values.get(src).copied().unwrap_or(0.);
+                let mut bound = if CHECK {
+                    v.abs().max(cancelled.get(src).copied().unwrap_or(0.))
+                } else {
+                    0.
+                };
+                for &(l, u) in &plan.products[dst] {
+                    *v -= self.factors[l] * self.factors[u];
+                    if CHECK {
+                        bound += self.factor_scales[l] * self.factor_scales[u];
+                    }
+                }
+                if !v.is_finite()
+                    || (CHECK && (!bound.is_finite() || (bound > 0. && v.abs() <= limit * bound)))
+                {
+                    return Err(error("cancelled block Schur entry"));
+                }
+                if CHECK {
+                    scales[offset] = bound;
+                }
+                Ok(())
+            })
+        })
     }
 
     pub(super) fn dimension(&self) -> usize {
         self.rhs.len()
     }
 
-    pub(super) fn rank_warning(&mut self, plan: &Plan, full_dim: usize) -> bool {
+    pub(super) fn rank_warning(
+        &mut self,
+        plan: &Plan,
+        full_dim: usize,
+        policy: RankPolicy,
+    ) -> bool {
+        // The CSC solve already screens weak references and small pivots.
+        // Never read deferred scale bounds on an interior iteration.
+        if policy == RankPolicy::InteriorNewton {
+            return self.lu.numeric().csc_rank_warning();
+        }
         // Individually resolved entries can still form nearly dependent
         // columns. Carry the pre-cancellation row sums into the LU check.
         // The separator RHS is scratch once the solution has been expanded.
@@ -310,7 +521,7 @@ impl State {
             let (mut diagonal, mut off) = (0., 0.);
             for s in plan.matrix.row_slots(i) {
                 let k = slots[s];
-                *scale += self.scales[plan.sources[k]];
+                *scale += self.scales[k];
                 if plan.matrix.column_at(s) == i {
                     diagonal = self.values[k].abs();
                 } else {
@@ -335,24 +546,50 @@ impl State {
         let plan = first.second.as_ref().unwrap();
         let start = Instant::now();
         // A prior one-stage fallback has no reusable second-level factors.
-        if trial.stamp.is_some() && (!trial.same_reduction || !self.active()) {
-            if let Err(e) = self.factor(plan, system.values, cancelled) {
+        let fast = trial.policy == RankPolicy::InteriorNewton;
+        if !trial.same_reduction || !self.active() {
+            let changed = trial.changed_schur.filter(|_| self.active());
+            let result = if fast {
+                self.factor::<false>(plan, system.values, cancelled, system.workers, changed)
+            } else {
+                self.factor::<true>(plan, system.values, cancelled, system.workers, changed)
+            };
+            if let Err(e) = result {
                 trial.timing.condense_reduce_time += start.elapsed();
                 return Err(e);
             }
         }
-        system.rhs.clone_into(y);
-        for p in &plan.pivots {
-            for &(i, l) in &plan.edges[p.lower.clone()] {
-                let term = self.factors[l] * y[p.row];
-                // A missing or zero transfer cannot change a -0 RHS.
-                if term != 0. {
-                    y[i] -= term;
+        let lanes = workers_for(system.workers, plan.pivots.len(), PIVOTS_PER_CHUNK);
+        let jobs = plan
+            .chunks
+            .iter()
+            .zip(slices_mut(&mut self.interior, &plan.chunks, |c| &c.pivots));
+        parallel_jobs(jobs, lanes, |(chunk, local)| {
+            let pivots = &plan.pivots[chunk.pivots.clone()];
+            for (v, p) in local.iter_mut().zip(pivots) {
+                *v = system.rhs[p.row];
+            }
+            for (k, p) in pivots.iter().enumerate() {
+                for &(i, l) in &plan.edges[p.lower.clone()] {
+                    if i < plan.pivots.len() {
+                        let term = self.factors[l] * local[k];
+                        if term != 0. {
+                            local[i - chunk.pivots.start] -= term;
+                        }
+                    }
                 }
             }
-        }
-        for (b, &i) in self.rhs.iter_mut().zip(&plan.kept) {
-            *b = y[i];
+            Ok(())
+        })?;
+        for ((b, &i), terms) in self.rhs.iter_mut().zip(&plan.kept).zip(&plan.transfers) {
+            *b = system.rhs[i];
+            for &(k, l) in terms {
+                let term = self.factors[l] * self.interior[k];
+                // A missing or zero transfer cannot change a -0 RHS.
+                if term != 0. {
+                    *b -= term;
+                }
+            }
         }
         trial.timing.condense_reduce_time += start.elapsed();
         let reduced = System {
@@ -363,15 +600,36 @@ impl State {
         };
         let metrics = self.lu.solve(reduced, &mut self.solution, trial)?;
         let start = Instant::now();
+        let jobs = plan
+            .chunks
+            .iter()
+            .zip(slices_mut(&mut self.interior, &plan.chunks, |c| &c.pivots));
+        parallel_jobs(jobs, lanes, |(chunk, local)| {
+            for (k, p) in plan.pivots[chunk.pivots.clone()].iter().enumerate().rev() {
+                let mut sum = 0.;
+                for &(j, u) in &plan.edges[p.upper.clone()] {
+                    let value = if j < plan.pivots.len() {
+                        local[j - chunk.pivots.start]
+                    } else {
+                        self.solution[j - plan.pivots.len()]
+                    };
+                    sum += self.factors[u] * value;
+                }
+                local[k] = (local[k] - sum) / self.factors[p.diagonal];
+            }
+            Ok(())
+        })?;
+        y.resize(system.rhs.len(), 0.);
         for (&i, &x) in plan.kept.iter().zip(&self.solution) {
             y[i] = x;
         }
-        for p in plan.pivots.iter().rev() {
-            let mut sum = 0.;
-            for &(j, u) in &plan.edges[p.upper.clone()] {
-                sum += self.factors[u] * y[j];
-            }
-            y[p.row] = (y[p.row] - sum) / self.factors[p.diagonal];
+        for (p, &x) in plan.pivots.iter().zip(&self.interior) {
+            y[p.row] = x;
+        }
+        if fast {
+            let result = finite_solution(y);
+            trial.timing.condense_expand_time += start.elapsed();
+            return result.map(|()| metrics);
         }
         // Check both interiors and separators against the unmodified
         // first complement. The final LU only checked the separator system.
@@ -540,7 +798,7 @@ mod tests {
             let second = state.plan.second.as_ref().unwrap();
             assert_eq!(state.plan.blocks.len(), cells.len());
             assert!(first.dim() > PAR_MIN_ROWS && first.nnz() > PAR_MIN_VALUES);
-            assert!(second.slots > first.nnz());
+            assert!(second.inputs.len() + second.sources.len() > first.nnz());
             assert!(state.second.as_ref().unwrap().active());
             assert_eq!(w.timing.condensed_rows, cells.len() + second.pivots.len());
             let calls = w.lu_calls;
@@ -622,6 +880,256 @@ mod tests {
     }
 
     #[test]
+    fn fast_separator_restamp_replays_products_and_rechecks_chord() -> Result<()> {
+        let mut a = Matrix::new(3);
+        for (i, j, v) in [
+            (0, 0, 2.),
+            (0, 1, -1.),
+            (1, 0, -1.),
+            (1, 1, 3.),
+            (1, 2, -1.),
+            (2, 1, -1.),
+            (2, 2, 2.),
+        ] {
+            a.add(i, j, v);
+        }
+        a.freeze();
+        let full = NewtonPlan::analyze(&a)?;
+        let slots = full.slots().1;
+        let mut plan = super::super::Plan::from_blocks(&a, &full, vec![], 0).unwrap();
+        plan.second = Some(Plan::compile(&a, full.slots(), vec![true, false, false]).unwrap());
+        let plan = Arc::new(plan);
+        for workers in [1, 20] {
+            let mut state = super::super::State::new(plan.clone(), workers)?;
+            let mut checked = super::super::State::new(plan.clone(), 1)?;
+            let mut values = vec![0.; a.nnz()];
+            for i in 0..a.dim() {
+                for &(j, v) in a.row(i) {
+                    values[slots[a.slot(i, j)]] = v;
+                }
+            }
+            let mut timing = NewtonTiming::default();
+            let mut y = Vec::new();
+            // Change only a separator diagonal, then a pivot input.
+            for (iter, (pivot, diag)) in [(2., 3.), (2., 5.), (4., 5.)].into_iter().enumerate() {
+                values[slots[a.slot(0, 0)]] = pivot;
+                values[slots[a.slot(1, 1)]] = diag;
+                let rhs = [pivot - 2., 2. * diag - 4., 4.];
+                let solve = |state: &mut super::super::State,
+                             y: &mut Vec<f64>,
+                             policy,
+                             timing: &mut NewtonTiming| {
+                    state.solve(
+                        System {
+                            matrix: &a,
+                            values: &values,
+                            rhs: &rhs,
+                            workers,
+                        },
+                        y,
+                        policy,
+                        timing,
+                        Some(Stamp {
+                            k: 1.,
+                            iter,
+                            mode: SparseLuMode::CrossStageRefactor,
+                            limited: false,
+                            calls: &mut (0, 0),
+                        }),
+                    )
+                };
+                let mut reference = Vec::new();
+                solve(
+                    &mut checked,
+                    &mut reference,
+                    RankPolicy::Strict,
+                    &mut NewtonTiming::default(),
+                )?;
+                solve(&mut state, &mut y, RankPolicy::InteriorNewton, &mut timing)?;
+                assert_eq!(bits(&y), bits(&reference));
+                for (v, target) in y.iter().zip([1., 2., 3.]) {
+                    assert!((v - target).abs() < 1e-14);
+                }
+                assert!(state.same_full_stamp(&values));
+                let second = state.second.as_ref().unwrap();
+                assert!(second.active());
+                assert_eq!(second.values[0], diag - 1. / pivot);
+                assert!(second.scales.iter().all(|&v| v == 0.));
+            }
+            state.solve(
+                System {
+                    matrix: &a,
+                    values: &values,
+                    rhs: &[-0.; 3],
+                    workers,
+                },
+                &mut y,
+                RankPolicy::Strict,
+                &mut timing,
+                None,
+            )?;
+            assert!(state.second.as_ref().unwrap().scales[0] > 0.);
+            assert_eq!(bits(&y), bits(&[-0.; 3]));
+            assert_eq!(timing.condense_fallbacks, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_dense_gathers_and_chunks_match_fresh_reductions_bitwise() -> Result<()> {
+        // Two devices per pivot share all four first-level targets. Every
+        // chunk contributes to the same two hubs and their directed fill.
+        let count = 4 * PIVOTS_PER_CHUNK + 1;
+        let devices = 2 * count;
+        let hub = devices + count;
+        let idle = hub + 2;
+        let mut a = Matrix::new(idle + 1);
+        for i in 0..devices {
+            let p = devices + i / 2;
+            a.add(i, i, 3. + (i % 7) as f64);
+            a.add(i, p, -0.5);
+            a.add(p, i, -0.75);
+            a.add(i, hub, -0.2);
+            a.add(hub, i, -0.3);
+        }
+        for p in devices..hub {
+            a.add(p, p, 4.);
+            a.add(p, hub + 1, -0.25);
+            a.add(hub + 1, p, -0.5);
+        }
+        a.add(hub, hub, 1024.);
+        a.add(hub + 1, hub + 1, 1024.);
+        a.add(hub + 1, idle, 1.);
+        a.add(idle, idle, 1.);
+        a.freeze();
+        let full = NewtonPlan::analyze(&a)?;
+        let slot = |i, j| full.slots().1[a.slot(i, j)];
+        let mut initial = vec![0.; a.nnz()];
+        for i in 0..a.dim() {
+            for &(j, v) in a.row(i) {
+                initial[slot(i, j)] = v;
+            }
+        }
+        initial[slot(hub + 1, idle)] = 0.;
+        let blocks = (0..devices)
+            .map(|i| {
+                let p = devices + i / 2;
+                Block {
+                    kind: Kind::Dense,
+                    interior: vec![i],
+                    boundary: vec![p, hub],
+                    branches: vec![],
+                    order: vec![],
+                    entries: vec![
+                        (0, 0, slot(i, i)),
+                        (0, 1, slot(i, p)),
+                        (1, 0, slot(p, i)),
+                        (0, 2, slot(i, hub)),
+                        (2, 0, slot(hub, i)),
+                    ],
+                }
+            })
+            .collect();
+        let mut first = super::super::Plan::from_blocks(&a, &full, blocks, 1).unwrap();
+        let eligible = first.kept.iter().map(|&i| i < hub).collect();
+        first.second = Plan::compile(&first.matrix, first.symbolic.slots(), eligible);
+        let plan = Arc::new(first);
+        let second = plan.second.as_ref().unwrap();
+        assert_eq!(second.chunks.len(), 5);
+        assert!(second.sources.iter().any(|&s| s >= plan.values.len()));
+        let signed = plan.symbolic.slots().1[plan.matrix.slot(count + 1, count + 2)];
+        for policy in [RankPolicy::InteriorNewton, RankPolicy::Strict] {
+            let mut serial = super::super::State::new(plan.clone(), 1)?;
+            let mut parallel = super::super::State::new(plan.clone(), 4)?;
+            let mut values = initial.clone();
+            let mut rhs = vec![1.; a.dim()];
+            for step in 0..5 {
+                let mut chunks = [false; 5];
+                match step {
+                    0 => chunks.fill(true),
+                    1 => {
+                        // Overlapping original and device targets, including
+                        // the short final chunk and a signed-zero change.
+                        for i in [2, 3, devices - 1] {
+                            values[slot(i, i)] += 0.75;
+                        }
+                        values[slot(devices + 1, devices + 1)] += 1.;
+                        values[slot(hub + 1, idle)] = -0.;
+                        chunks[0] = true;
+                        chunks[4] = true;
+                    }
+                    2 => {
+                        // Only a direct separator input moves.
+                        values[slot(hub, hub)] += 1.;
+                        rhs.fill(-0.);
+                    }
+                    3 => {
+                        let i = 4 * PIVOTS_PER_CHUNK;
+                        values[slot(hub, i)] = -0.125;
+                        chunks[2] = true;
+                    }
+                    _ => chunks.fill(true),
+                }
+                let solve = |state: &mut super::super::State, workers| -> Result<_> {
+                    let mut y = Vec::new();
+                    state.solve(
+                        System {
+                            matrix: &a,
+                            values: &values,
+                            rhs: &rhs,
+                            workers,
+                        },
+                        &mut y,
+                        policy,
+                        &mut NewtonTiming::default(),
+                        Some(Stamp {
+                            k: if step == 4 { 2. } else { 1. },
+                            iter: 0,
+                            mode: SparseLuMode::FullFactorPerStage,
+                            limited: false,
+                            calls: &mut (0, 0),
+                        }),
+                    )?;
+                    let stage = state.second.as_ref().unwrap();
+                    assert!(stage.active());
+                    if step > 0 {
+                        assert_eq!(state.red[signed].to_bits(), (-0_f64).to_bits());
+                    }
+                    if step >= 2 {
+                        assert_eq!(bits(&y), bits(&rhs));
+                    }
+                    Ok([
+                        bits(&state.red),
+                        bits(&state.cancel_scales),
+                        bits(&state.rhs_red),
+                        bits(&stage.factors),
+                        bits(&stage.factor_scales),
+                        bits(&stage.values),
+                        bits(&stage.scales),
+                        bits(&stage.rhs),
+                        bits(&y),
+                    ])
+                };
+                let mut fresh = super::super::State::new(plan.clone(), 1)?;
+                let reference = solve(&mut fresh, 1)?;
+                for (state, workers) in [(&mut serial, 1), (&mut parallel, 4)] {
+                    assert_eq!(
+                        solve(state, workers)?,
+                        reference,
+                        "step {step}, workers {workers}"
+                    );
+                    assert_eq!(state.second.as_ref().unwrap().chunk_dirty, chunks);
+                    if (1..=3).contains(&step) {
+                        let dirty = state.dirty.indices(0, state.red.len()).count();
+                        assert_eq!(dirty, [8, 1, 4][step - 1]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_separator_cannot_supply_a_pivot() -> Result<()> {
         let mut a = Matrix::new(2);
         for i in 0..2 {
@@ -635,9 +1143,11 @@ mod tests {
         let mut state = State::new(&plan, 1)?;
         let mut values = [1.; 4];
         values[3] = 1_f64.next_up();
-        assert!(state.factor(&plan, &values, &[0.; 4]).is_err());
+        assert!(state
+            .factor::<true>(&plan, &values, &[0.; 4], 1, None)
+            .is_err());
         values[3] = 2.;
-        state.factor(&plan, &values, &[0.; 4])?;
+        state.factor::<true>(&plan, &values, &[0.; 4], 1, None)?;
         assert_eq!(state.values, [1.]);
         Ok(())
     }

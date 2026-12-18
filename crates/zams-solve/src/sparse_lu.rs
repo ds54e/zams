@@ -597,7 +597,7 @@ fn check_blocks(
         let rank_loss = !grounded && rcond <= crate::linear::rank_threshold(n);
         let reject_rank = match policy {
             RankPolicy::Strict => rank_loss,
-            RankPolicy::NonlinearNewton => {
+            RankPolicy::NonlinearNewton | RankPolicy::InteriorNewton => {
                 let accurate = !weak_tie && relative <= crate::linear::RELATIVE_LIMIT;
                 !rcond.is_finite() || rcond <= 0. || (rank_loss && !accurate)
             }
@@ -1733,6 +1733,18 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
     }
 
     fn solve(&self, rhs: &mut [T], work: &mut [T]) {
+        self.gather_rhs(rhs, work);
+        self.substitute(work, rhs);
+    }
+
+    fn stats(&self) -> LuStats {
+        self.stats
+    }
+}
+
+impl<T: Scalar> GilbertPeierls<T> {
+    // HELIX can gather a separate Newton RHS directly on a pivoted retry.
+    fn gather_rhs(&self, rhs: &[T], work: &mut [T]) {
         assert!(self.valid, "solve requires a successful factorization");
         let n = self.symbolic.ordered.n;
         assert_eq!(rhs.len(), n);
@@ -1740,6 +1752,10 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
         for (k, &i) in self.row_perm.iter().enumerate() {
             work[k] = rhs[self.symbolic.original_row[i]];
         }
+    }
+
+    fn substitute(&self, work: &mut [T], out: &mut [T]) {
+        let n = work.len();
         for k in 0..n {
             let v = work[k];
             for &(i, l) in self.l.column(k) {
@@ -1748,15 +1764,11 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
         }
         for k in (0..n).rev() {
             let v = work[k] / self.u_diag[k];
-            rhs[self.symbolic.col_perm[k]] = v;
+            out[self.symbolic.col_perm[k]] = v;
             for &(j, u) in self.u.column(k) {
                 work[j] -= u * v;
             }
         }
-    }
-
-    fn stats(&self) -> LuStats {
-        self.stats
     }
 }
 

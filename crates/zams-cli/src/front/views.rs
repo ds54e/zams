@@ -9,6 +9,11 @@
 //! or bridge. Missing adapters are errors unless a binding explicitly permits
 //! SPICE fallback, e.g. `config inst=X1 view=rtl fallback=spice` in amsd or
 //! `{"views":{"X1":{"view":"rtl","fallback":"spice"}}}` in native JSON.
+//!
+//! A Veryl binding can name a project directory or its manifest and an
+//! optional top, e.g. `config inst=X1 project="rtl/Veryl.toml" top=Ctrl`.
+//! An IE card can bind a VAMS library before applying scoped overrides,
+//! e.g. `ie scope=X1 source="io.vams" connectmodule=drive tr=5ps`.
 use crate::Result;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -18,7 +23,9 @@ use zams_cli::cosim_config::{
     IeCard, Supply,
 };
 use zams_vams::{
-    tokenize, Diagnostic, TokenKind, VerylCompilationPlan, VerylProject, VerylRunnerContract,
+    connect::{LogicConnectModule, SenseEvent},
+    tokenize, AnalogEvent, AnalogStmt, Diagnostic, TokenKind, VerylCompilationPlan, VerylProject,
+    VerylRunnerContract,
 };
 
 /// Front-end adapter choices include Veryl independently of the standalone
@@ -33,6 +40,12 @@ pub(crate) enum View {
     Veryl,
 }
 
+#[derive(Clone, Default)]
+struct VerylBinding {
+    project: Option<PathBuf>,
+    top: Option<String>,
+}
+
 /// Keep the IEEE design name for hierarchy matching. Plain netlists have
 /// an anonymous root, conventionally qualified as `top`.
 #[derive(Clone, Default)]
@@ -41,6 +54,8 @@ pub(crate) struct Config {
     // Only present on a deferred Spectre layout after pin lowering.
     pub(crate) ground_alias: Option<String>,
     pub views: BTreeMap<String, View>,
+    veryl: BTreeMap<String, VerylBinding>,
+    default_project: Option<VerylBinding>,
     instance_lists: BTreeMap<String, Vec<View>>,
     cells: BTreeMap<String, Vec<View>>,
     default_list: Vec<View>,
@@ -164,8 +179,25 @@ impl Config {
     }
 
     pub fn with_embedded(self, src: &str) -> Result<Self> {
+        self.with_embedded_in(src, Path::new("."))
+    }
+
+    pub(crate) fn with_embedded_at(self, src: &str, origin_file: &Path) -> Result<Self> {
+        match origin_file.parent() {
+            Some(dir) => self.with_embedded_in(src, dir),
+            None => self.with_embedded(src),
+        }
+    }
+
+    fn with_embedded_in(self, src: &str, dir: &Path) -> Result<Self> {
         let tokens = tokenize(src).map_err(diagnostics)?;
-        crate::spectre::amsd::parse(self, src, &tokens)
+        amsd(self, src, &tokens, dir)
+    }
+
+    pub(crate) fn module_inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.overrides
+            .values()
+            .filter_map(|o| o.module.as_ref().map(|(path, _)| path))
     }
 
     pub(crate) fn set_fallback(&mut self, path: &str, name: &str) -> Result<()> {
@@ -196,15 +228,32 @@ fn diagnostics(errors: Vec<Diagnostic>) -> String {
 }
 
 pub(crate) fn parse(src: &str) -> Result<Config> {
+    parse_at(src, Path::new("."))
+}
+
+pub(crate) fn parse_file(src: &str, file: &Path) -> Result<Config> {
+    if file.file_name().is_some_and(|n| n == "Veryl.toml") {
+        zams_vams::VerylManifest::parse(src)?;
+        return Ok(Config {
+            default_project: Some(VerylBinding {
+                project: Some(file.to_owned()),
+                top: None,
+            }),
+            default_list: vec![View::Veryl, View::Spice],
+            ..Default::default()
+        });
+    }
+    parse_at(src, file.parent().unwrap_or(Path::new(".")))
+}
+
+pub(crate) fn parse_at(src: &str, dir: &Path) -> Result<Config> {
     let start = src.strip_prefix('\u{feff}').unwrap_or(src).trim_start();
     if start.starts_with('{') {
-        return native(src);
+        return native(src, dir);
     }
     let tokens = tokenize(src).map_err(diagnostics)?;
     match &tokens[0].kind {
-        TokenKind::Ident(s) if s == "amsd" => {
-            crate::spectre::amsd::parse(Config::default(), src, &tokens)
-        }
+        TokenKind::Ident(s) if s == "amsd" => amsd(Config::default(), src, &tokens, dir),
         TokenKind::Ident(s) if s == "config" => {
             let decl = zams_vams::parse_config(src).map_err(diagnostics)?;
             let mut config = Config {
@@ -294,6 +343,41 @@ pub(crate) fn bind(config: &mut Config, path: String, name: &str) -> Result<()> 
     config.insert_view(path, view)
 }
 
+fn bind_project(
+    config: &mut Config,
+    path: &str,
+    name: &str,
+    project: Option<&str>,
+    top: Option<&str>,
+    dir: &Path,
+) -> Result<()> {
+    instance_path(path)?;
+    let view = parse_view(path, name)?;
+    if project.is_some() || top.is_some() {
+        if view != View::Veryl {
+            return Err(format!("{path}: project and top require view=veryl").into());
+        }
+        if project.is_some_and(|p| p.trim().is_empty()) {
+            return Err(format!("{path}: empty Veryl project path").into());
+        }
+        if let Some(top) = top {
+            if identifier(top).is_err() || top.contains('$') {
+                return Err(format!("{path}: invalid Veryl top {top:?}").into());
+            }
+        }
+        config.veryl.insert(
+            path.into(),
+            VerylBinding {
+                project: project
+                    .map(|p| dir.join(p))
+                    .or_else(|| config.default_project.as_ref()?.project.clone()),
+                top: top.map(str::to_owned),
+            },
+        );
+    }
+    config.insert_view(path.into(), view)
+}
+
 fn parse_view(path: &str, name: &str) -> Result<View> {
     Ok(match name {
         "spice" => View::Spice,
@@ -318,6 +402,9 @@ pub(crate) struct Overrides {
     pub span: Option<zams_vams::Span>,
     pub vsup: Option<Supply>,
     pub params: IeOverrides,
+    pub module: Option<(PathBuf, LogicConnectModule)>,
+    pub vlo: Option<f64>,
+    pub vhi: Option<f64>,
 }
 
 impl Overrides {
@@ -341,7 +428,280 @@ impl Overrides {
     }
 }
 
-fn native(src: &str) -> Result<Config> {
+// Keep ordinary cards in the Spectre reader. Consume statements with
+// project/library references here, before IE inheritance is resolved.
+fn amsd(mut config: Config, src: &str, tokens: &[zams_vams::Token], dir: &Path) -> Result<Config> {
+    use crate::spectre::amsd::parse;
+    let Some(end) = tokens.iter().position(|t| t.kind == TokenKind::RBrace) else {
+        return parse(config, src, tokens);
+    };
+    if end < 2
+        || tokens[1].kind != TokenKind::LBrace
+        || tokens[2..end].iter().any(|t| t.kind == TokenKind::LBrace)
+    {
+        return parse(config, src, tokens);
+    }
+    let extended = |pair: &[zams_vams::Token]| {
+        pair[1].kind == TokenKind::Eq
+            && matches!(
+                &src[pair[0].span.start..pair[0].span.end],
+                "project"
+                    | "top"
+                    | "source"
+                    | "connectmodule"
+                    | "tr"
+                    | "tf"
+                    | "r_on"
+                    | "r_off"
+                    | "vlo"
+                    | "vhi"
+            )
+    };
+    if !tokens[2..end].windows(2).any(extended) {
+        return parse(config, src, tokens);
+    }
+    let mut ordinary = tokens[..2].to_vec();
+    for line in tokens[2..end].chunk_by(|a, b| a.span.line == b.span.line) {
+        for statement in line.split_inclusive(|t| t.kind == TokenKind::Semi) {
+            let body = if statement.last().unwrap().kind == TokenKind::Semi {
+                &statement[..statement.len() - 1]
+            } else {
+                statement
+            };
+            if body.windows(2).any(extended) {
+                extended_statement(&mut config, src, body, dir)
+                    .map_err(|e| format!("amsd {}: {e}", body[0].span))?;
+            } else {
+                ordinary.extend_from_slice(statement);
+            }
+        }
+    }
+    ordinary.extend_from_slice(&tokens[end..]);
+    parse(config, src, &ordinary)
+}
+
+fn extended_statement(
+    config: &mut Config,
+    src: &str,
+    statement: &[zams_vams::Token],
+    dir: &Path,
+) -> Result<()> {
+    let raw = |t: &zams_vams::Token| &src[t.span.start..t.span.end];
+    let kind = raw(&statement[0]);
+    let mut rest = &statement[1..];
+    let mut fields = BTreeMap::new();
+    while !rest.is_empty() {
+        let [key, eq, value, tail @ ..] = rest else {
+            return Err(format!("expected key=value in {kind}").into());
+        };
+        if eq.kind != TokenKind::Eq || value.kind == TokenKind::Eq {
+            return Err(format!("expected key=value for {}", raw(key)).into());
+        }
+        let key = match raw(key) {
+            "scope" | "instance" => "inst",
+            "use" if kind == "config" => "view",
+            k => k,
+        };
+        rest = tail;
+        let mut end = value.span.end;
+        while let [part, tail @ ..] = rest {
+            if part.span.start != end {
+                break;
+            }
+            if part.kind == TokenKind::Eq {
+                return Err(format!("expected value for {key}").into());
+            }
+            end = part.span.end;
+            rest = tail;
+        }
+        let text = match &value.kind {
+            TokenKind::StringLit(s) if end == value.span.end => s.as_str(),
+            _ => &src[value.span.start..end],
+        };
+        if fields.insert(key, text).is_some() {
+            return Err(format!("duplicate {key}").into());
+        }
+    }
+    let scope = fields.remove("inst");
+    match kind {
+        "config" => {
+            let path = scope.ok_or("config requires inst")?;
+            let project = fields.remove("project");
+            let top = fields.remove("top");
+            let view = fields
+                .remove("view")
+                .or(project.map(|_| "veryl"))
+                .ok_or_else(|| format!("config requires view for {path}"))?;
+            if let Some(fallback) = fields.remove("fallback") {
+                config.set_fallback(path, fallback)?;
+            }
+            if let Some(key) = fields.keys().next() {
+                return Err(format!("unknown config field {key} for {path}").into());
+            }
+            bind_project(config, path, view, project, top, dir)
+        }
+        "ie" => {
+            let path = scope.unwrap_or("*");
+            if path != "*" {
+                instance_path(path)?;
+            }
+            let mut card = Overrides {
+                span: Some(statement[0].span),
+                ..Default::default()
+            };
+            card.library_fields(fields, dir)
+                .map_err(|e| format!("IE card {path}: {e}"))?;
+            config.insert_ie(path, card)
+        }
+        _ => Err(format!("unsupported amsd statement {kind}").into()),
+    }
+}
+
+fn amsd_scalar(key: &str, value: &str) -> Result<f64> {
+    let unit = match key {
+        "vsup" | "vss" | "vdd" | "vlo" | "vhi" | "vtlo" | "vthi" | "min_span_v" => "V",
+        "tr" | "tf" | "tr_ps" | "trise_ps" | "tfall_ps" | "tx_ps" | "tx_x_ps" => "s",
+        "r_on" | "r_off" | "rhi" | "rlo" | "rz" | "rout" => "Ohm",
+        _ => "",
+    };
+    if ["Ohm", "Hz", "V", "A", "F", "H", "s"]
+        .iter()
+        .any(|&u| value.ends_with(u) && u != unit)
+    {
+        return Err(format!("unexpected unit in {value:?} for {key}").into());
+    }
+    crate::spectre::number(value)
+}
+
+// Lowering also uses Cross as a default for drivers and continuous
+// comparisons. Only an explicit cross guard suppresses the initial sample.
+fn has_cross_guard(stmt: &AnalogStmt) -> bool {
+    match stmt {
+        AnalogStmt::Block { stmts, .. } => stmts.iter().any(has_cross_guard),
+        AnalogStmt::Event { event, .. } => matches!(event, AnalogEvent::Cross { .. }),
+        _ => false,
+    }
+}
+
+impl Overrides {
+    fn library_fields(&mut self, mut fields: BTreeMap<&str, &str>, dir: &Path) -> Result<()> {
+        match (fields.remove("source"), fields.remove("connectmodule")) {
+            (None, None) => {}
+            (Some(file), Some(name)) if !file.trim().is_empty() && !name.is_empty() => {
+                let path = dir.join(file);
+                let path = path
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if !path.is_file() {
+                    return Err(format!("{}: expected a regular VAMS file", path.display()).into());
+                }
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let ast = zams_vams::parse_vams(&text)
+                    .map_err(|d| format!("{}: {}", path.display(), diagnostics(d)))?;
+                // Fold declared overrides first, including any dependent defaults.
+                let mut overrides = BTreeMap::new();
+                let mut cross_guard = false;
+                for item in &ast.items {
+                    let zams_vams::TopItem::ConnectModule(cm) = item else {
+                        continue;
+                    };
+                    if cm.name != name {
+                        continue;
+                    }
+                    cross_guard = cm.analog_blocks.iter().any(|b| has_cross_guard(&b.body));
+                    for p in &cm.params {
+                        let key = p.name.as_str();
+                        if key == "vsup" && fields.get(key) == Some(&"auto") {
+                            continue;
+                        }
+                        if let Some(value) = fields.remove(key) {
+                            let v = amsd_scalar(key, value)
+                                .map_err(|e| format!("{name}.{key}: {e}"))?;
+                            overrides.insert(p.name.clone(), v);
+                        }
+                    }
+                }
+                let model = ast
+                    .logic_connectmodule(name, &overrides)
+                    .map_err(|d| format!("{}: {d}", path.display()))?;
+                let unsupported =
+                    |reason: &str| format!("{}: connectmodule {name}: {reason}", path.display());
+                if model.drive_ratios != [0., 1.] {
+                    return Err(
+                        unsupported("amsd IE requires full-rail drive_ratios [0, 1]").into(),
+                    );
+                }
+                if fields.get("vsup") != Some(&"auto") {
+                    check_fixed_supply(&model, None).map_err(unsupported)?;
+                }
+                if model.events.contains(&SenseEvent::Disabled) {
+                    return Err(unsupported(
+                        "amsd IE requires both falling and rising sense events",
+                    )
+                    .into());
+                }
+                if model.events.contains(&SenseEvent::Cross) && cross_guard {
+                    return Err(unsupported(
+                        "amsd IE cannot suppress the initial sample for cross events",
+                    )
+                    .into());
+                }
+                // At either trip voltage neither above guard fires. The IE
+                // receiver would publish Low at vlo and High at vhi.
+                if model.events == [SenseEvent::Above; 2] {
+                    return Err(unsupported(
+                        "amsd IE cannot represent strict above guards at equality with either threshold",
+                    )
+                    .into());
+                }
+                self.module = Some((path, model));
+            }
+            _ => return Err("expected source and connectmodule on IE card".into()),
+        }
+        for (alias, keys) in [
+            ("r_on", &["rhi", "rlo"][..]),
+            ("r_off", &["rz"]),
+            ("vlo", &["low_ratio"]),
+            ("vhi", &["high_ratio"]),
+            ("tr", &["trise_ps"]),
+            ("tf", &["tfall_ps"]),
+        ] {
+            if fields.contains_key(alias) && keys.iter().any(|key| fields.contains_key(key)) {
+                return Err(format!("conflicting IE fields for {alias}").into());
+            }
+        }
+        for (key, value) in fields {
+            if key == "x_policy" || (key == "vsup" && value == "auto") {
+                self.native_field(
+                    key,
+                    &mut Json::new(&zams_cli::quote_json(value), "amsd IE card"),
+                )?;
+                continue;
+            }
+            let v = amsd_scalar(key, value)?;
+            let mut set = |field, number: f64| {
+                self.native_field(field, &mut Json::new(&number.to_string(), "amsd IE card"))
+            };
+            match key {
+                "vlo" => self.vlo = Some(v),
+                "vhi" => self.vhi = Some(v),
+                "r_on" => {
+                    set("rhi", v)?;
+                    set("rlo", v)?;
+                }
+                "r_off" => set("rz", v)?,
+                "tr" => set("trise_ps", v * 1e12)?,
+                "tf" => set("tfall_ps", v * 1e12)?,
+                _ if key.ends_with("_ps") && value.ends_with('s') => set(key, v * 1e12)?,
+                _ => set(key, v)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn native(src: &str, dir: &Path) -> Result<Config> {
     let mut json = Json::new(src, "co-simulation config");
     let mut config = Config::default();
     json.object(|key, j| match key {
@@ -349,19 +709,32 @@ fn native(src: &str) -> Result<Config> {
             if !j.rest().starts_with('{') {
                 return bind(&mut config, path.into(), &j.string()?);
             }
-            let mut view = None;
+            let (mut view, mut project, mut top) = (None, None, None);
             j.object(|field, j| match field {
                 "view" => {
                     view = Some(j.string()?);
                     Ok(())
                 }
+                "project" => {
+                    project = Some(j.string()?);
+                    Ok(())
+                }
+                "top" => {
+                    top = Some(j.string()?);
+                    Ok(())
+                }
                 "fallback" => config.set_fallback(path, &j.string()?),
                 _ => Err(format!("unknown view field {field} for {path}").into()),
             })?;
-            bind(
+            bind_project(
                 &mut config,
-                path.into(),
-                &view.ok_or_else(|| format!("{path}: missing view"))?,
+                path,
+                view.as_deref()
+                    .or(project.as_ref().map(|_| "veryl"))
+                    .ok_or_else(|| format!("{path}: missing view"))?,
+                project.as_deref(),
+                top.as_deref(),
+                dir,
             )
         }),
         "ie_cards" => j.object(|scope, j| {
@@ -388,6 +761,57 @@ pub(crate) fn same_ie_settings(a: Option<&Config>, b: Option<&Config>) -> bool {
     a.map(|c| (c.default_ie, &c.ie_cards)) == b.map(|c| (c.default_ie, &c.ie_cards))
 }
 
+// The card specifies nominal rails. A mapped pin can additionally name a
+// local return. Adding its voltage to adjacent limits can round both to the
+// trip voltage, where the inclusive high guard wins.
+pub(crate) fn check_fixed_supply(
+    model: &LogicConnectModule,
+    local_return: Option<&str>,
+) -> std::result::Result<(), &'static str> {
+    if model.continuous.is_some_and(|cmp| !cmp.inclusive)
+        && (model.vss != 0. || local_return.is_some_and(|ss| !super::is_spice_ground(ss)))
+    {
+        return Err("strict comparator equality requires a grounded local return (vss=0)");
+    }
+    if model.vss != 0. {
+        return Err("fixed supply requires vss=0");
+    }
+    Ok(())
+}
+
+fn order_thresholds(model: &mut LogicConnectModule, supply: Supply, scope: &str) -> Result<()> {
+    let vdd = match supply {
+        Supply::Volts(span) => model.vss + span,
+        Supply::Auto if model.continuous.is_some() => {
+            return Err(
+                format!("IE card {scope}: comparator equality requires a fixed vsup").into(),
+            );
+        }
+        Supply::Auto => model.vsup,
+    };
+    // The receiver switches low at <= low and high at >= high. Keep
+    // the trip point on the side that owns equality.
+    if let Some(cmp) = model.continuous_at(vdd, model.vss) {
+        // Adjacent ratios can round to the same voltage. Split in volts
+        // and require both limits to survive conversion to supply ratios.
+        let span = vdd - model.vss;
+        let limits = if cmp.inclusive {
+            [cmp.level.next_down(), cmp.level]
+        } else {
+            [cmp.level, cmp.level.next_up()]
+        };
+        let ratios = limits.map(|v| (v - model.vss) / span);
+        if ratios[0] < 0. || ratios[1] > 1. || ratios.map(|r| model.vss + r * span) != limits {
+            return Err(format!(
+                "IE card {scope}: cannot represent comparator equality at {} V with ordered supply ratios",
+                cmp.level
+            ).into());
+        }
+        [model.low_ratio, model.high_ratio] = ratios;
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve(mut config: Config) -> Result<Config> {
     // Resolve the global and root cards first, then parents before children
     // even when only one of them includes the root qualifier.
@@ -400,10 +824,42 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
         s => 2 + config.relative(s).unwrap_or(s).matches('.').count(),
     });
     for (scope, fields) in cards {
-        let (parent, base) = config.ie_with_scope(scope);
-        let card = IeCard {
-            vsup: fields.vsup.unwrap_or(base.vsup),
-            params: fields.params.apply(base.params).map_err(|e| {
+        let (parent, mut base) = config.ie_with_scope(scope);
+        if let Some((_, model)) = fields.module {
+            base.vsup = Supply::Volts(model.vsup);
+            // The IE layer owns timing after binding. A descendant may
+            // explicitly reset either edge to zero.
+            base.params.rise = model.tr.unwrap_or(base.params.rise);
+            base.params.fall = model.tf.unwrap_or(base.params.fall);
+            base.params.model = model;
+        }
+        let vsup = fields.vsup.unwrap_or(base.vsup);
+        // A descendant can replace an ancestor's live rails with a fixed supply.
+        if matches!(vsup, Supply::Volts(_)) {
+            check_fixed_supply(&base.params.model, None)
+                .map_err(|e| format!("IE card {scope}: {e} (inherits from {parent})"))?;
+        }
+        order_thresholds(&mut base.params.model, vsup, scope)?;
+        let mut params = fields.params.clone();
+        if fields.vlo.is_some() || fields.vhi.is_some() {
+            let model = &base.params.model;
+            let rail = match vsup {
+                Supply::Volts(v) => v + model.vss,
+                Supply::Auto => model.vsup,
+            };
+            if rail <= model.vss {
+                return Err(format!("IE card {scope}: require vsup above vss").into());
+            }
+            for (key, voltage) in [("low_ratio", fields.vlo), ("high_ratio", fields.vhi)] {
+                if let Some(v) = voltage {
+                    let ratio = (v - model.vss) / (rail - model.vss);
+                    params.field(key, &mut Json::new(&ratio.to_string(), "amsd voltage"))?;
+                }
+            }
+        }
+        let mut card = IeCard {
+            vsup,
+            params: params.apply(base.params).map_err(|e| {
                 let ancestor = config.overrides.get(parent).filter(|_| scope != parent);
                 let location = fields
                     .span
@@ -414,6 +870,13 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
                 format!("{location}IE card {scope}: {e}{inherited}")
             })?,
         };
+        // Explicit IE thresholds replace the comparator for descendant cards.
+        let resolved = &mut card.params.model;
+        if (resolved.low_ratio, resolved.high_ratio)
+            != (base.params.model.low_ratio, base.params.model.high_ratio)
+        {
+            resolved.continuous = None;
+        }
         if scope == "*" {
             config.default_ie = card;
         } else {
@@ -528,6 +991,7 @@ pub(crate) fn check_spectre(
 #[derive(Default)]
 struct VerylProjects {
     dirs: BTreeMap<PathBuf, Option<Arc<VerylCompilationPlan>>>,
+    explicit: BTreeMap<PathBuf, Arc<VerylCompilationPlan>>,
     projects: BTreeMap<PathBuf, Arc<VerylCompilationPlan>>,
 }
 
@@ -538,8 +1002,22 @@ impl VerylProjects {
         master: &str,
         pins: &[String],
         ground_alias: Option<&str>,
+        binding: Option<&VerylBinding>,
     ) -> Result<Option<VerylRunnerContract>> {
-        let Some(inputs) = self.resolve(line)? else {
+        let top = binding.and_then(|b| b.top.as_deref()).unwrap_or(master);
+        let inputs = if let Some(path) = binding.and_then(|b| b.project.as_ref()) {
+            if let Some(plan) = self.explicit.get(path) {
+                plan.clone()
+            } else {
+                let plan = self.plan(VerylProject::open(path)?)?;
+                self.explicit.insert(path.clone(), plan.clone());
+                plan
+            }
+        } else if let Some(inputs) = self.resolve(line)? {
+            inputs
+        } else if binding.is_some() {
+            return Err(format!("no Veryl.toml found for Veryl module {top}").into());
+        } else {
             return Ok(None);
         };
         // The runner binds the public terminal names, even when SPICE
@@ -548,7 +1026,11 @@ impl VerylProjects {
         if let Some(i) = ground_alias.and_then(|alias| pins.iter().position(|pin| pin == alias)) {
             pins.to_mut()[i] = "gnd".into();
         }
-        Ok(Some(inputs.elaborate(master, &pins)?))
+        Ok(Some(if binding.is_some() {
+            inputs.elaborate_native(top, &pins)?
+        } else {
+            inputs.elaborate(top, &pins)?
+        }))
     }
 
     fn resolve(
@@ -566,23 +1048,23 @@ impl VerylProjects {
         if let Some(found) = self.dirs.get(dir) {
             return Ok(found.clone());
         }
-        let found = match VerylProject::discover(dir)? {
-            None => None,
-            Some(project) => {
-                let entry = self.projects.entry(project.manifest_path.clone());
-                Some(match entry {
-                    Entry::Occupied(entry) => entry.get().clone(),
-                    Entry::Vacant(entry) => {
-                        let plan = project
-                            .compilation_plan()
-                            .map_err(|e| format!("{}: {e}", entry.key().display()))?;
-                        entry.insert(Arc::new(plan)).clone()
-                    }
-                })
-            }
-        };
+        let found = VerylProject::discover(dir)?
+            .map(|project| self.plan(project))
+            .transpose()?;
         self.dirs.insert(dir.to_owned(), found.clone());
         Ok(found)
+    }
+
+    fn plan(&mut self, project: VerylProject) -> Result<Arc<VerylCompilationPlan>> {
+        Ok(match self.projects.entry(project.manifest_path.clone()) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let plan = project
+                    .compilation_plan()
+                    .map_err(|e| format!("{}: {e}", entry.key().display()))?;
+                entry.insert(Arc::new(plan)).clone()
+            }
+        })
     }
 }
 
@@ -725,7 +1207,13 @@ impl Resolver {
                 if choice == View::Veryl {
                     if let Some(contract) = self
                         .projects
-                        .elaborate(line, master, &child.ports, config.ground_alias.as_deref())
+                        .elaborate(
+                            line,
+                            master,
+                            &child.ports,
+                            config.ground_alias.as_deref(),
+                            config.veryl.get(path).or(config.default_project.as_ref()),
+                        )
                         .map_err(|e| {
                             super::located(line, format!("{path}: veryl view {target}: {e}"))
                         })?
@@ -1620,6 +2108,32 @@ amsd { config inst=X1 view = "veryl" }"#,
             let err = check_spice(&config, &invalid).unwrap_err().to_string();
             assert!(err.contains("pin mismatch") && err.contains("X1"), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_comparator_needs_ground_even_with_zero_nominal_vss() -> Result<()> {
+        let mut model = zams_vams::parse_vams(
+            "connectmodule rx(input electrical a, output logic q);
+                parameter real vsup=2;
+                assign q = V(a) > 1;
+            endconnectmodule",
+        )
+        .unwrap()
+        .logic_connectmodule("rx", &Default::default())
+        .unwrap();
+        order_thresholds(&mut model, Supply::Volts(2.), "U")?;
+        // A 1 V return collapses both ordered thresholds onto the 2 V trip.
+        assert_eq!(model.initial_event(2., 3., 1.), Some(false));
+        assert_eq!(1. + 2. * model.low_ratio, 2.);
+        assert_eq!(1. + 2. * model.high_ratio, 2.);
+        for ground in ["0", "GND"] {
+            check_fixed_supply(&model, Some(ground))?;
+        }
+        let error = check_fixed_supply(&model, Some("ss")).unwrap_err();
+        assert!(error.contains("grounded local return"), "{error}");
+        model.continuous.as_mut().unwrap().inclusive = true;
+        check_fixed_supply(&model, Some("ss"))?;
         Ok(())
     }
 

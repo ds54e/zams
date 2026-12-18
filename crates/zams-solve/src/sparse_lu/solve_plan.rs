@@ -321,6 +321,10 @@ impl SolvePlan {
         }
     }
 
+    pub(super) fn segment_count(&self) -> usize {
+        self.reductions.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
     pub(super) fn sparse_rhs(&self, lu: &HelixLu, rhs: &[f64]) -> bool {
         let limit = rhs.len() / 16;
         let mut cost = 0;
@@ -338,7 +342,7 @@ impl SolvePlan {
     pub(super) fn dense<'a, I: SolveRow + 'a>(
         &self,
         lu: &HelixLu,
-        rhs: &mut [f64],
+        rhs: &[f64],
         work: &mut [f64],
         column: impl Fn(usize) -> Column<'a, I> + Sync,
     ) {
@@ -354,14 +358,13 @@ impl SolvePlan {
             let reduction_workers = workers_for(lu.workers, segments.len(), 8);
             let sums = if reduction_workers > 1 {
                 storage = lu.segment_sums.lock().unwrap();
-                let sums = &mut *storage;
-                sums.resize(segments.len(), 0.);
+                let sums = &mut storage[..segments.len()];
                 parallel(sums, reduction_workers, 2, |j, sum| {
                     *sum = segment_sum(j);
                     Ok(())
                 })
                 .expect("BTF reduction worker failed");
-                sums.as_slice()
+                &*sums
             } else {
                 &[]
             };
@@ -428,6 +431,9 @@ impl SolvePlan {
                 }
             }
         }
+    }
+
+    pub(super) fn unpermute(&self, lu: &HelixLu, work: &[f64], rhs: &mut [f64]) {
         let unpermute = |start: usize, out: &mut [f64]| {
             for ((v, &src), &scale) in out
                 .iter_mut()
@@ -450,7 +456,8 @@ impl SolvePlan {
     pub(super) fn sparse<'a, I: SolveRow + 'a>(
         &self,
         lu: &HelixLu,
-        rhs: &mut [f64],
+        rhs: &[f64],
+        out: &mut [f64],
         work: &mut [f64],
         scratch: &mut Reach,
         column: impl Fn(usize) -> Column<'a, I>,
@@ -479,7 +486,7 @@ impl SolvePlan {
             } else {
                 let v = work[k] / c.values[c.diagonal];
                 let j = lu.symbolic.perm[k];
-                rhs[j] = v * lu.col_scale[j];
+                out[j] = v * lu.col_scale[j];
                 if v != 0. {
                     for (i, u) in c.upper() {
                         work[i] -= u * v;
@@ -502,7 +509,7 @@ impl SolvePlan {
         for (k, &j) in lu.symbolic.perm.iter().enumerate() {
             if work[k] == 0. {
                 let c = column(k);
-                rhs[j] = (work[k] / c.values[c.diagonal]) * lu.col_scale[j];
+                out[j] = (work[k] / c.values[c.diagonal]) * lu.col_scale[j];
             }
         }
     }
@@ -515,7 +522,9 @@ pub(crate) struct Reach {
 impl Reach {
     pub(crate) fn new(n: usize) -> Self {
         Self {
-            pending: Default::default(),
+            // sparse_rhs bounds the sum of all reachable event costs,
+            // including both sweeps, strictly below n / 16.
+            pending: std::collections::BinaryHeap::with_capacity(n / 16),
             queued: vec![false; 2 * n],
         }
     }

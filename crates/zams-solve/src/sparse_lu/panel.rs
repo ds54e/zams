@@ -74,10 +74,10 @@ impl<I: SolveRow> Column<'_, I> {
     }
 
     pub fn lower(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
-        self.rows[self.diagonal..]
+        let start = self.diagonal + 1;
+        self.rows[start..]
             .iter()
-            .zip(&self.values[self.diagonal..])
-            .skip(1)
+            .zip(&self.values[start..])
             .map(|(&i, &v)| (i.index(), v))
     }
 }

@@ -5,7 +5,7 @@ use super::{
     read_map, Map, Result,
 };
 use crate::front::views::{self, Config, View};
-use std::{collections::BTreeSet, fs, io::Write};
+use std::{collections::BTreeSet, fs, io::Write, path::Path};
 use zams_cli::cosim_config::{IeParams, Supply};
 use zams_cli::{quote_json, JSON_V1_PREFIX};
 use zams_solve::GuardPolicy;
@@ -33,8 +33,9 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                     _ => return Err("--ie-report requires --format table or json".into()),
                 });
             }
-            "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "-f" | "--sv-backend"
-            | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir" | "--sv-include" => {
+            "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl"
+            | "--veryl-runner" | "-f" | "--sv-backend" | "--sv-bin" | "--xezim-bin" | "-I"
+            | "--include-dir" | "--sv-include" => {
                 let value = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.starts_with('-'))
@@ -59,7 +60,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     match config_path {
         Some(path) if flags.is_empty() && includes.is_empty() => {
             let src = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let config = views::parse(&src).map_err(|e| format!("{path}: {e}"))?;
+            let config =
+                views::parse_file(&src, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
             write_config(out, &config, format)
         }
         None if report && flags.contains_key("--connect") => {
@@ -400,6 +402,9 @@ impl Boundary<'_> {
             }
         };
         row.address(port.island(), &port.nodes[bit])?;
+        if let Some(module) = &port.electrical.module {
+            row.word("connectmodule", module)?;
+        }
         let [dd, ss] = port.electrical.rails_for(bit);
         match port.electrical.supply {
             Some(fixed @ Supply::Volts(_)) => {

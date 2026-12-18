@@ -9,6 +9,7 @@
 namespace {
 using Tick = unsigned long long;
 constexpr Tick quantum_fs = @QUANTUM@ULL;
+constexpr Tick period = @PERIOD@ULL;
 constexpr Tick stop = @STOP@ULL;
 constexpr size_t senses = @SENSES@, drives = @DRIVES@;
 constexpr size_t real_in = @REAL_IN@, real_out = @REAL_OUT@;
@@ -26,7 +27,7 @@ std::string reply;
 }
 
 void send_frame(Tick tick, const char *payload) {
-    if (phase == Phase::Start && std::puts("\nZAMS_COSIM_RENEW_V1") < 0)
+    if (!period && phase == Phase::Start && std::puts("\nZAMS_COSIM_RENEW_V1") < 0)
         fail("cannot advertise renewals");
     if (std::printf("\nZAMS_COSIM %llu%s%s\n", tick, payload ? " " : "",
                     payload ? payload : "") < 0 || std::fflush(stdout))
@@ -71,6 +72,13 @@ void validate(const std::string &text, bool output) {
 
 long long grant(Tick tick, const char *payload, bool renewal) {
     exchange(tick, payload, 20);
+    if (period) {
+        if (reply != "0") fail("invalid sampled acknowledgement");
+        deadline = stop - tick < period ? stop : tick + period;
+        earliest = deadline;
+        phase = tick == stop ? Phase::Done : Phase::Open;
+        return 0;
+    }
     private_grant = !reply.empty() && reply.front() == '-';
     size_t first = private_grant ? 1 : 0;
     if (reply.size() == first) fail("empty grant");

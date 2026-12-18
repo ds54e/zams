@@ -676,6 +676,96 @@ mod tests {
     }
 
     #[test]
+    fn declined_followup_retries_with_the_preceding_limiter_image() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        let h = 2_f64.powi(-18);
+        for depth in 2..=4 {
+            for workers in [1, 20] {
+                let mut c = bank.worker_clone()?;
+                c.set_osdi_workers(workers);
+                c.chord_depth = depth;
+                // A probe at 1024 h advances every limiter. The follow-up at
+                // 1020 h declines and fails its full stamp. The fixture raises
+                // a fatal error if the retry at 1024 h sees anything but -0.
+                let history = [1280. * 1024. * h];
+                let (x, _) = c.stage(1., &[-0.], 1., &history, &Backend::Sparse)?;
+                assert_eq!(x[0].to_bits(), (1023.5 * h).to_bits());
+                let work = c.workspace.lock().unwrap().chords;
+                assert_eq!(work.rollbacks, 1);
+                assert_eq!(work.solves, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_limiter_wakes_only_on_the_fresh_stamp() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        let radius = 2_f64.powi(-23);
+        for workers in [1, 20] {
+            for guess in [-0., 2. * radius] {
+                let mut c = bank.worker_clone()?;
+                c.set_osdi_workers(workers);
+                c.chord_depth = 4;
+                c.configure_tral(Some(TralConfig {
+                    rho_v: radius,
+                    ..Default::default()
+                }));
+                c.begin_tral(None, 0., false);
+                c.charges_at(0., &[-0.])?;
+                let anchor = c.finish_tral().unwrap();
+                c.begin_tral(Some(&anchor), 1., false);
+                c.stage(0.5, &[-0.], 1., &[0.], &Backend::Sparse)?;
+                c.arm_stage_tangent();
+                let history = [1280. * 2. * radius];
+                let (end, _) = c.stage(1., &[guess], 1., &history, &Backend::Sparse)?;
+                assert_eq!(end[0].to_bits(), (2. * radius).to_bits());
+                let work = c.workspace.lock().unwrap().chords;
+                assert_eq!(work.entry_probes, 1);
+                assert_eq!(work.entries, usize::from(guess == 0.));
+                assert_eq!(work.accepted, 0);
+                assert_eq!(c.tral_stats().wake_events, 1280);
+                let image = c.native_snapshot().unwrap();
+                assert!(image
+                    .iter()
+                    .all(|(_, state)| state.state_values() == [end[0]]));
+                c.finish_tral();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn certified_tral_entry_keeps_negative_zero_in_each_limiter() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        for workers in [1, 20] {
+            let mut c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.chord_depth = 4;
+            c.configure_tral(Some(TralConfig {
+                certify: true,
+                ..Default::default()
+            }));
+            c.begin_tral(None, 0., false);
+            c.charges_at(0., &[-0.])?;
+            let anchor = c.finish_tral().unwrap();
+            c.begin_tral(Some(&anchor), 1., false);
+            c.stage(0.5, &[-0.], 1., &[0.], &Backend::Sparse)?;
+            c.arm_stage_tangent();
+            let (end, _) = c.stage(1., &[-0.], 1., &[0.], &Backend::Sparse)?;
+            assert_eq!(c.workspace.lock().unwrap().chords.accepted, 1);
+            assert_eq!(end[0].to_bits(), (-0_f64).to_bits());
+            let image = c.native_snapshot().unwrap();
+            assert_eq!(image.len(), 1280);
+            for (_, state) in image.iter() {
+                assert_eq!(state.state_values()[0].to_bits(), (-0_f64).to_bits());
+            }
+            c.finish_tral();
+        }
+        Ok(())
+    }
+
+    #[test]
     fn probe_sums_refresh_only_contributing_devices_across_job_boundaries() {
         let mut pins = Vec::new();
         let mut terms: Vec<_> = (JOB..BATCH).map(|i| (i, i)).collect();

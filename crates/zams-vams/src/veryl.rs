@@ -1,8 +1,14 @@
-//! Project metadata from Veryl.toml. This front end accepts the [project]
-//! table with single-line strings and string arrays. Reject unsupported
-//! sections explicitly so build or dependency settings cannot be lost silently.
+//! Veryl project metadata, module boundaries and native controller execution.
+//!
+//! The manifest reader accepts the `[project]` table with single-line strings
+//! and string arrays. It rejects unsupported sections so build or dependency
+//! settings cannot be lost silently.
+//!
+#![doc = include_str!("veryl/README.md")]
 
+mod native;
 mod runner;
+pub use native::VerylRunner;
 pub use runner::{VerylModule, VerylPort, VerylRunnerContract};
 
 use std::{
@@ -32,6 +38,30 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
 }
 
 impl VerylProject {
+    /// Open exactly this project directory or Veryl.toml. Explicit references
+    /// must never fall through to a containing project.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() {
+            return Err("empty Veryl project path".into());
+        }
+        let manifest = if path.file_name().is_some_and(|n| n == "Veryl.toml") {
+            path.to_owned()
+        } else if fs::metadata(path).map_err(io_error(path))?.is_dir() {
+            path.join("Veryl.toml")
+        } else {
+            return Err(format!(
+                "{}: expected Veryl.toml or a Veryl project directory",
+                path.display()
+            ));
+        };
+        let manifest_path = manifest.canonicalize().map_err(io_error(&manifest))?;
+        Ok(Self {
+            manifest: VerylManifest::read(&manifest_path)?,
+            manifest_path,
+        })
+    }
+
     /// Collect regular .veryl files owned by this manifest. Do not follow
     /// symlinks or descend into hidden directories or other projects.
     pub fn compilation_plan(self) -> Result<VerylCompilationPlan, String> {
@@ -79,6 +109,7 @@ impl VerylProject {
     }
 
     /// Search from a source file or directory up to the filesystem root.
+    /// Use [`Self::open`] for an explicitly named project.
     /// An invalid local manifest must never be masked by a parent project.
     pub fn discover(start: impl AsRef<Path>) -> Result<Option<Self>, String> {
         let start = start.as_ref();
@@ -422,6 +453,43 @@ mod tests {
                 "{err}"
             );
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_project_binding_never_inherits_a_parent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!("zams-veryl-explicit-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let child = root.join("child");
+        fs::create_dir(&child)?;
+        let manifest = root.join("Veryl.toml");
+        fs::write(&manifest, "[project]\nname='ctrl'\nversion='0.6.1'")?;
+        let project = VerylProject::open(&manifest)?;
+        assert_eq!(project, VerylProject::open(&root)?);
+        let missing = child.join("Veryl.toml");
+        for path in [&child, &missing] {
+            let error = VerylProject::open(path).unwrap_err();
+            assert!(error.contains(&missing.display().to_string()), "{error}");
+        }
+        let plan = Arc::new(project.clone().compilation_plan()?);
+        assert!(plan
+            .elaborate_native("Cell", &[])
+            .unwrap_err()
+            .contains("missing Veryl module Cell"));
+        let file = child.join("main.veryl");
+        fs::write(&file, "pub module Cell(p: inout tri bit<3>) {}")?;
+        assert!(VerylProject::open(&file)
+            .unwrap_err()
+            .contains("expected Veryl.toml"));
+        let plan = Arc::new(project.compilation_plan()?);
+        let contract = plan.elaborate_native("cell", &["P".into()])?;
+        let top = contract.top.unwrap();
+        assert_eq!((top.name.as_str(), &top.source), ("Cell", &file));
+        assert_eq!(top.ports[0].direction, crate::PortDir::Inout);
+        assert_eq!(top.ports[0].width, 3);
         fs::remove_dir_all(root)?;
         Ok(())
     }

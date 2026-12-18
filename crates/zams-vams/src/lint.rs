@@ -472,7 +472,7 @@ fn lint_connectmodule<'a>(
 
 fn lint_connectmodule_parameters(
     cm: &ConnectModuleDecl,
-    param_map: &BTreeMap<String, f64>,
+    values: &crate::ParameterValues,
     terminals: &Terminals<'_>,
     disciplines: &Disciplines<'_>,
     diags: &mut Vec<Diagnostic>,
@@ -487,79 +487,29 @@ fn lint_connectmodule_parameters(
         });
     let has_logic = ports.clone().any(|d| disciplines.is_logic(d));
     let has_electrical = ports.any(|d| disciplines.is_electrical(d));
-    let vsup = param_map
-        .get("vsup")
-        .or_else(|| param_map.get("vdd"))
-        .copied();
-    let vss = param_map.get("vss").copied().unwrap_or(0.0);
-    match vsup {
-        None if has_logic
-            && has_electrical
-            && cm.analog_blocks.is_empty()
-            && cm.assignments.is_empty() =>
-        {
-            diags.push(Diagnostic::error(
-                "VAMS-L004",
-                cm.span,
-                format!(
-                    "connectmodule '{}' is missing required supply parameter ('vsup' or 'vdd')",
-                    cm.name
-                ),
-            ));
-        }
-        Some(v) if v <= vss => {
-            diags.push(Diagnostic::error(
-                "VAMS-L004",
-                cm.span,
-                format!(
-                    "connectmodule '{}' has invalid supply: vsup/vdd ({v}) <= vss ({vss})",
-                    cm.name
-                ),
-            ));
-        }
-        _ => {}
+    if has_logic
+        && has_electrical
+        && cm.analog_blocks.is_empty()
+        && cm.assignments.is_empty()
+        && !values.0.contains_key("vsup")
+        && !values.0.contains_key("vdd")
+    {
+        diags.push(Diagnostic::error(
+            "VAMS-L004",
+            cm.span,
+            format!(
+                "connectmodule '{}' is missing required supply parameter ('vsup' or 'vdd')",
+                cm.name
+            ),
+        ));
     }
-
-    if let Some(rail) = vsup.filter(|v| *v > vss) {
-        for name in ["vtlo", "vthi"] {
-            if let Some(&threshold) = param_map.get(name) {
-                if !(vss..=rail).contains(&threshold) {
-                    diags.push(Diagnostic::error(
-                        "VAMS-L004",
-                        cm.span,
-                        format!("connectmodule '{}' threshold {name} ({threshold}) is outside [{vss}, {rail}]", cm.name),
-                    ));
-                }
-            }
-        }
-    }
-    if let (Some(&vthi), Some(&vtlo)) = (param_map.get("vthi"), param_map.get("vtlo")) {
-        if vthi <= vtlo {
-            diags.push(Diagnostic::error(
-                "VAMS-L004",
-                cm.span,
-                format!(
-                    "connectmodule '{}' has invalid hysteresis thresholds: vthi ({vthi}) <= vtlo ({vtlo})",
-                    cm.name
-                ),
-            ));
-        }
-    }
-
-    for imp in ["rout", "rlo", "rhi", "rz"] {
-        if let Some(&r) = param_map.get(imp) {
-            if r <= 0.0 {
-                diags.push(Diagnostic::error(
-                    "VAMS-L004",
-                    cm.span,
-                    format!(
-                        "connectmodule '{}' has non-positive impedance {imp} = {r}",
-                        cm.name
-                    ),
-                ));
-            }
-        }
-    }
+    crate::connect::check_electrical(values, |reason| {
+        diags.push(Diagnostic::error(
+            "VAMS-L004",
+            cm.span,
+            format!("connectmodule '{}' {reason}", cm.name),
+        ));
+    });
 }
 
 fn lint_connectrules(

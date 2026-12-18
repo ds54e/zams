@@ -1,5 +1,7 @@
 //! Conservative event-driven and sampled pipe coupling of ordinary SV ports to the analog solver.
 mod adc;
+mod backend;
+use backend::Backend;
 mod checkpoint;
 mod dpi;
 #[cfg(all(test, unix))]
@@ -21,6 +23,7 @@ pub(crate) use scalar::{check_columns, qualified};
 pub(crate) mod rnm;
 mod tick;
 mod transcript;
+mod veryl;
 mod vpi;
 use crate::{
     deck::{DeckPlan, LoadedDeck},
@@ -56,7 +59,7 @@ use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
 
 const HELP: &str =
-    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] (--sv FILE.sv | -f PROJECT.f) --top MODULE --connect MAP.json
+    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] (--sv FILE.sv | -f PROJECT.f | --veryl FILE.veryl) --top MODULE --connect MAP.json
        zams cosim --ie-report CONFIG             Print resolved views and IE cards (dry run)
        zams cosim --ie-report --connect MAP.json Print the ACMI boundary table (dry run)
   Add --netlist FILE to resolve embedded IE cards and island ownership as in simulation.
@@ -67,11 +70,14 @@ const HELP: &str =
   --mode event|sampled           Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto             Synchronization (default sv, VPI requires Unix and cc)
   --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
-  --sv-backend icarus|xezim|cmd   Digital simulator (default icarus)
+  --sv-backend icarus|xezim|verilator|cmd   Digital simulator (default icarus)
+  --veryl FILE                   Native controller source, Veryl.toml or project directory
+  --veryl-runner PATH            Override zams-veryl-runner. Without HDL sources, use
+                                 the project selected by the deck's veryl view and --top
   --sv-bin PATH                  Simulator executable, required for cmd
   -f PROJECT.f                    Ordered SV sources, nested -f, +incdir+ and +define+
   --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
-                                 Repeat in search order (Icarus and Xezim). Alias --include-dir
+                                 Repeat in search order (Icarus, Xezim and Verilator). Alias --include-dir
   --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
   --wave-grid uniform|adaptive   Event mode defaults to adaptive mesh and exchange rows
                                  Sampled mode uses uniform sample_ps rows (10,000,000 max on any uniform grid)
@@ -110,7 +116,12 @@ Instantiate an empty ANSI module such as module rc(input vin, output vout); endm
 Stub inputs drive analog nodes and stub outputs receive analog values. Use simple
 module instances, logic vectors or real ports. Paths also select the instance IE card.
 Set instance on the map or logic binding to override the --top scope.
-IE fields cascade from * through ancestors to the instance, then map defaults, rule and pin.
+IE fields cascade from * through ancestors to the instance, then module, map defaults, rule and pin.
+List map-relative Verilog-AMS files in connectmodules and select connectmodule by name
+on a logic pin or rule. Nominal vss and vsup (or vdd) default to 0 and 1. Driver
+parameters rout, rhi, rlo and rz use ohms. Transition times use seconds.
+  analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
+  analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
 With vsup=auto, explicit rails win. Missing rails come from the nearest enclosing
 instance domain, then a short instance name, island, or unique compatible domain.
 For ambiguous domains set domain or both rails. Without domains the defaults are vdd and 0.
@@ -120,7 +131,8 @@ Use acmi or io entries with out, oe, in and node for a split bidirectional pad.
 Use d2a_real, a2d_real and split io_real entries for real or packed [63:0] IEEE-754 ports.
 Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256).
 Icarus lowers direct ee_thv and ee_isrc assignments and .V, .G, .J reads.
-Use xezim for native nettype resolution across module boundaries.
+Xezim uses native nettypes across module boundaries by default. Set portable_udn
+to true in the map to use the same lowering as Icarus.
 Use return on real drives for a two-terminal source (default ground).
 Use jitter with node and period_ps for committed-edge period, c2c and TIE RMS and matched floors.
 In event mode, adc_spectrum captures unsigned or signed codes with a coherent odd bin.
@@ -164,6 +176,15 @@ fn width(ports: &[Port]) -> usize {
 enum Mode {
     Event,
     Sampled,
+}
+
+impl Mode {
+    fn template(self) -> &'static str {
+        match self {
+            Self::Sampled => include_str!("cosim/harness.sv.in"),
+            Self::Event => include_str!("cosim/event.sv.in"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -241,7 +262,7 @@ fn harness(
     top: &str,
     real: &BTreeSet<String>,
     stop: SvTick,
-    mode: Mode,
+    template: &str,
     quantum: Tick,
     period: u64,
 ) -> String {
@@ -402,52 +423,57 @@ fn harness(
         "watched"
     };
     let split_only = |sv| if map.io.is_empty() { "" } else { sv };
-    match mode {
-        Mode::Sampled => include_str!("cosim/harness.sv.in"),
-        Mode::Event => include_str!("cosim/event.sv.in"),
-    }
-    .replace(
-        "@PRE_DECL@",
-        split_only("reg [@DRIVE_MSB@:0] before_reply, after_reply; reg pre_nba = 0;"),
-    )
-    // Preserve the split-pad reply's position after the first NBA pass.
-    // Later independent NBAs can still change the postponed drive sample.
-    .replace(
-        "@PRE_CAPTURE@",
-        split_only("pre_nba <= ~pre_nba; @(pre_nba); #0; before_reply = drives;"),
-    )
-    // Keep the peer in this time slot for another NBA pass so DUT processes
-    // awakened by the reply run before the harness advances to read its ACK.
-    .replace(
-        "@POST_CAPTURE@",
-        split_only("#0; after_reply = drives; pre_nba <= ~pre_nba; @(pre_nba);"),
-    )
-    .replace("@CAPTURE_FORMAT@", split_only(" %b %b"))
-    .replace("@CAPTURE_ARGS@", split_only(", before_reply, after_reply"))
-    .replace("@REAL_DECL@", &decl)
-    .replace("@WATCH@", watch)
-    .replace("@WATCH_MSB@", &(watched_width - 1).to_string())
-    .replace("@REAL_FORMAT@", &" %016x".repeat(real_count))
-    .replace("@REAL_ARGS@", &drive_args)
-    .replace(
-        "@ADC_FORMAT@",
-        if map.adc.is_some() { " %b %b" } else { "" },
-    )
-    .replace("@ADC_ARGS@", &adc_args)
-    .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
-    .replace("@READ_ARGS@", &read_args)
-    .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
-    .replace("@REAL_DELIVER@", &deliver)
-    .replace("@TOP@", top)
-    .replace("@CONNECTIONS@", &connections.named.join(", "))
-    .replace("@BINDINGS@", &connections.bindings)
-    .replace("@CHECK_WIDTHS@", &checks)
-    .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
-    .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
-    .replace("@DRIVES@", if d == 0 { "1'b0" } else { "drives" })
-    .replace("@QUANTUM_FS@", &quantum.fs().to_string())
-    .replace("@STOP@", &stop.0.to_string())
-    .replace("@PERIOD@", &period.to_string())
+    template
+        .replace(
+            "@DPI_BEFORE@",
+            split_only("before_reply = drives; pre_nba = ~pre_nba;"),
+        )
+        .replace(
+            "@DPI_AFTER@",
+            split_only("always @(pre_nba) after_reply <= drives;"),
+        )
+        .replace(
+            "@PRE_DECL@",
+            split_only("reg [@DRIVE_MSB@:0] before_reply, after_reply; reg pre_nba = 0;"),
+        )
+        // Preserve the split-pad reply's position after the first NBA pass.
+        // Later independent NBAs can still change the postponed drive sample.
+        .replace(
+            "@PRE_CAPTURE@",
+            split_only("pre_nba <= ~pre_nba; @(pre_nba); #0; before_reply = drives;"),
+        )
+        // Keep the peer in this time slot for another NBA pass so DUT processes
+        // awakened by the reply run before the harness advances to read its ACK.
+        .replace(
+            "@POST_CAPTURE@",
+            split_only("#0; after_reply = drives; pre_nba <= ~pre_nba; @(pre_nba);"),
+        )
+        .replace("@CAPTURE_FORMAT@", split_only(" %b %b"))
+        .replace("@CAPTURE_ARGS@", split_only(", before_reply, after_reply"))
+        .replace("@REAL_DECL@", &decl)
+        .replace("@WATCH@", watch)
+        .replace("@WATCH_MSB@", &(watched_width - 1).to_string())
+        .replace("@REAL_FORMAT@", &" %016x".repeat(real_count))
+        .replace("@REAL_ARGS@", &drive_args)
+        .replace(
+            "@ADC_FORMAT@",
+            if map.adc.is_some() { " %b %b" } else { "" },
+        )
+        .replace("@ADC_ARGS@", &adc_args)
+        .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
+        .replace("@READ_ARGS@", &read_args)
+        .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
+        .replace("@REAL_DELIVER@", &deliver)
+        .replace("@TOP@", top)
+        .replace("@CONNECTIONS@", &connections.named.join(", "))
+        .replace("@BINDINGS@", &connections.bindings)
+        .replace("@CHECK_WIDTHS@", &checks)
+        .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
+        .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
+        .replace("@DRIVES@", if d == 0 { "1'b0" } else { "drives" })
+        .replace("@QUANTUM_FS@", &quantum.fs().to_string())
+        .replace("@STOP@", &stop.0.to_string())
+        .replace("@PERIOD@", &period.to_string())
 }
 
 fn digit(bit: Logic) -> char {
@@ -553,6 +579,7 @@ struct Circuit<'a> {
     noisy: bool,
     voltages: Vec<(String, (usize, [Node; 2]))>,
     labels: Vec<String>,
+    transfers: Vec<map::Transfer>,
     drives: Vec<Option<Logic>>,
     senses: Vec<Logic>,
     io: Vec<Participant>,
@@ -582,6 +609,7 @@ impl<'a> Circuit<'a> {
         let mut labels = Vec::new();
         let mut pads = Vec::new();
         let mut parameters = Vec::new();
+        let mut transfers = Vec::new();
         let mut loads = BTreeMap::new();
         for islands::Pin {
             group,
@@ -592,7 +620,6 @@ impl<'a> Circuit<'a> {
             ss,
         } in islands::pins(&mut groups, map)?
         {
-            let e = &port.electrical.ie;
             let differential = if let Some((name, low, high)) = &port.differential {
                 Some(zams_solve::Threshold::Differential {
                     reference: islands::local_node(&mut groups, group, name)?,
@@ -612,7 +639,8 @@ impl<'a> Circuit<'a> {
                 );
             }
             pads.push((group, pad));
-            parameters.push((e, dd, ss, differential));
+            transfers.push(port.electrical.transfer);
+            parameters.push((&port.electrical, dd, ss, differential));
             labels.push(if port.nodes.len() == 1 {
                 port.name.clone()
             } else {
@@ -664,7 +692,8 @@ impl<'a> Circuit<'a> {
             if groups[group].rails.contains(&pad) {
                 return Err("d2a cannot drive ground or a supply rail".into());
             }
-            let (e, dd, ss, _) = parameters[slot];
+            let (electrical, dd, ss, _) = parameters[slot];
+            let e = &electrical.ie;
             let mut driver = SsL2e::new(dd, pad, ss, e.model.rhi, Coupling::Pin4);
             let domains = &mut domains[group];
             let next = domains.len();
@@ -688,7 +717,8 @@ impl<'a> Circuit<'a> {
                 net: AmsSignalId(slot),
                 ordinal: 0,
             };
-            let (e, dd, ss, differential) = parameters[slot];
+            let (electrical, dd, ss, differential) = parameters[slot];
+            let e = &electrical.ie;
             let mut guard = receiver(
                 e.model,
                 [dd, pad, ss],
@@ -698,6 +728,10 @@ impl<'a> Circuit<'a> {
             );
             if let Some(threshold) = differential {
                 guard.threshold = threshold;
+            } else if electrical.strict_thresholds {
+                // The guard compares pad minus trip voltage against ±epsilon_g.
+                // The smallest positive f64 excludes only zero, even on live rails.
+                guard.epsilon_g = 0.0_f64.next_up();
             }
             guard.policy = e.policy;
             guard.tx = e.tx;
@@ -716,7 +750,8 @@ impl<'a> Circuit<'a> {
                             .position(|label| label == name)
                             .ok_or_else(|| format!("unknown timing check port {name:?}"))?;
                         let (group, pad) = pads[slot];
-                        let (e, dd, ss, differential) = parameters[slot];
+                        let (electrical, dd, ss, differential) = parameters[slot];
+                        let e = &electrical.ie;
                         let (reference, rail, levels) = match differential {
                             Some(zams_solve::Threshold::Differential {
                                 reference,
@@ -870,7 +905,8 @@ impl<'a> Circuit<'a> {
                 TrialCircuitError(detail)
             })?;
             for guard in sim.boundary_guards() {
-                senses[guard.slot as usize - n] = guard.state();
+                senses[guard.slot as usize - n] =
+                    transfers[guard.slot as usize].apply(guard.state());
             }
             if let Some(solver) = &mut solver {
                 solver.add_group(sim)?;
@@ -939,6 +975,7 @@ impl<'a> Circuit<'a> {
             noisy,
             voltages,
             labels,
+            transfers,
             drives: vec![None; n],
             senses,
             io,
@@ -979,7 +1016,7 @@ impl<'a> Circuit<'a> {
                 self.rnm.observe(slot, j, e.at, log)?;
                 continue;
             }
-            let bit = Logic::from_value(&e.drive.value)?;
+            let bit = self.transfers[slot].apply(Logic::from_value(&e.drive.value)?);
             self.senses[slot - self.drives.len()] = bit;
             log.event(e.at, "a2d", &self.labels[slot], bit)?;
         }
@@ -1038,9 +1075,13 @@ impl<'a> Circuit<'a> {
             bits
         };
         let mut changes = drive_changes(&mut self.drives, bits)?;
-        for change in &changes {
+        for change in &mut changes {
             let slot = change.slot as usize;
-            log.event(at, "d2a", &self.labels[slot], self.drives[slot].unwrap())?;
+            let bit = self.drives[slot].unwrap();
+            if let map::Transfer::Invert = self.transfers[slot] {
+                change.value = self.transfers[slot].apply(bit).value();
+            }
+            log.event(at, "d2a", &self.labels[slot], bit)?;
         }
         // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
         // settled outputs of that same exchange, before any analog corrections.
@@ -1469,7 +1510,7 @@ type Flags = BTreeMap<String, String>;
 fn sv_project(
     flags: &Flags,
     include_dirs: &[PathBuf],
-    backend: &DigitalBackend,
+    backend: &Backend,
 ) -> Result<(filelist::FileList, Vec<std::ffi::OsString>)> {
     let mut project = match flags.get("-f") {
         Some(path) => filelist::FileList::read(Path::new(path))?,
@@ -1492,10 +1533,14 @@ fn sv_project(
     }
     let mut include_args = backend.include_args(&project.sources, &project.includes)?;
     for define in std::mem::take(&mut project.defines) {
-        if matches!(backend, DigitalBackend::Cmd(_)) {
-            return Err("filelist defines require the icarus or xezim backend".into());
+        if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+            return Err("filelist defines require icarus, xezim or verilator".into());
         }
-        include_args.extend(["-D".into(), define.into()]);
+        if matches!(backend, Backend::Verilator(_)) {
+            include_args.push(format!("-D{define}").into());
+        } else {
+            include_args.extend(["-D".into(), define.into()]);
+        }
     }
     Ok((project, include_args))
 }
@@ -1518,9 +1563,9 @@ fn read_map(
     load: impl FnOnce(&Map, &Path, bool) -> Result<BTreeMap<String, map::DeckBinding>>,
 ) -> Result<Map> {
     let path = flags.get("--connect").ok_or("missing --connect")?;
-    let config = flags
-        .get("--config")
-        .map(|file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}")))
+    let config_path = flags.get("--config").map(Path::new);
+    let config = config_path
+        .map(|file| fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
         .transpose()?;
     let connect = Path::new(path).canonicalize()?;
     let dir = connect.parent().unwrap();
@@ -1529,6 +1574,7 @@ fn read_map(
         &map_text,
         dir,
         config.as_deref(),
+        config_path,
         flags,
         include_dirs,
         |map, needs_ie| load(map, dir, needs_ie),
@@ -1538,9 +1584,25 @@ fn read_map(
 
 pub(crate) type NodeProbe = Box<dyn Fn(&str) -> Result<bool>>;
 
+pub(crate) trait ProjectInputs {
+    fn inputs(&self) -> &BTreeSet<PathBuf>;
+}
+
+impl ProjectInputs for LoadedDeck {
+    fn inputs(&self) -> &BTreeSet<PathBuf> {
+        &self.inputs
+    }
+}
+
+impl<R> ProjectInputs for (crate::cards::Cards, R) {
+    fn inputs(&self) -> &BTreeSet<PathBuf> {
+        &self.0.inputs
+    }
+}
+
 // Both standalone and batch runs must use the IE cards returned by the
 // same deck load that selected the analog views, including embedded amsd.
-pub(crate) fn read_project<T>(
+pub(crate) fn read_project<T: ProjectInputs>(
     flags: &Flags,
     include_dirs: &[PathBuf],
     deck_flags: &Flags,
@@ -1559,7 +1621,19 @@ pub(crate) fn read_project<T>(
         let needs_probe = needs_ie && paths.len() > 1;
         for (name, path) in paths {
             let (input, config, has_node) = load(&name, &path, map, needs_ie, needs_probe)?;
-            decks.insert(name.clone(), map::DeckBinding { config, has_node });
+            decks.insert(
+                name.clone(),
+                map::DeckBinding {
+                    config,
+                    has_node,
+                    projects: input
+                        .inputs()
+                        .iter()
+                        .filter(|p| p.ends_with("Veryl.toml"))
+                        .cloned()
+                        .collect(),
+                },
+            );
             inputs.push((name, input));
         }
         Ok(decks)
@@ -1638,6 +1712,8 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         "--sync",
         "--netlist",
         "--sv",
+        "--veryl",
+        "--veryl-runner",
         "-f",
         "--top",
         "--connect",
@@ -1739,19 +1815,24 @@ impl Clock {
         let vpi = match flags.get("--sync").map(String::as_str).unwrap_or("sv") {
             "sv" => false,
             sync @ ("auto" | "vpi") => {
-                let cmd = matches!(
-                    DigitalBackend::from_flags(flags, None)?,
-                    DigitalBackend::Cmd(_)
-                );
+                let native = veryl::requested(flags)
+                    || (!flags.contains_key("--sv")
+                        && !flags.contains_key("-f")
+                        && !flags.contains_key("--sv-backend"));
+                let pipe_only = native
+                    || matches!(
+                        Backend::select(flags)?,
+                        Backend::Sv(DigitalBackend::Cmd(_)) | Backend::Verilator(_)
+                    );
                 if sync == "vpi" {
-                    if cmd {
-                        return Err("--sync vpi does not support --sv-backend cmd".into());
+                    if pipe_only {
+                        return Err("--sync vpi does not support --sv-backend cmd, verilator or native Veryl".into());
                     }
                     if !cfg!(unix) {
                         return Err("--sync vpi requires Unix".into());
                     }
                 }
-                let supported = cfg!(unix) && !cmd;
+                let supported = cfg!(unix) && !pipe_only;
                 if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
                     supported
                         && checkpoint::uses_vpi(path)
@@ -1795,9 +1876,9 @@ impl Session {
         };
         let Clock { quantum, mut vpi } = clock;
         if map.udn != 0 {
-            map.portable_udn = matches!(
-                DigitalBackend::from_flags(flags, None)?,
-                DigitalBackend::Icarus(_)
+            map.portable_udn |= matches!(
+                Backend::select(flags)?,
+                Backend::Sv(DigitalBackend::Icarus(_))
             );
             // Xezim 0.11.7's VPI path can silently leave struct nets at zero.
             if !map.portable_udn
@@ -1918,7 +1999,10 @@ impl Session {
             ..
         } = *self;
         let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
-        let backend = DigitalBackend::from_flags(flags, None)?;
+        if let Some(controller) = &map.veryl {
+            return controller.prepare(self, include_dirs);
+        }
+        let backend = Backend::select(flags)?;
         let top = required("--top")?;
         map::identifier(top)?;
         let (mut project, include_args) = sv_project(flags, include_dirs, &backend)?;
@@ -1927,16 +2011,28 @@ impl Session {
             lowered,
             real,
         } = ports::validate(&project.sources, top, map, &backend, &include_args)?;
-        let sv = harness(map, top, &real, stop, mode, quantum, period);
+        let verilator = matches!(backend, Backend::Verilator(_));
+        let template = if verilator {
+            if map.udn != 0 {
+                return Err("Verilator DPI does not support EEnet".into());
+            }
+            include_str!("cosim/dpi_harness.sv.in")
+        } else {
+            mode.template()
+        };
+        let sv = harness(map, top, &real, stop, template, quantum, period);
         let (dir, vpi, sv) = if self.vpi {
             #[cfg(unix)]
             {
                 use crate::digital::vpi;
+                let Backend::Sv(backend) = &backend else {
+                    return Err("--sync vpi does not support Verilator".into());
+                };
                 let dir = vpi::private_dir()?;
                 let schema = self.vpi_schema();
                 let lib = vpi::compile(
                     &dir,
-                    &backend,
+                    backend,
                     &[
                         format!("-DEVENT={}", u8::from(schema.event)),
                         map.adc.as_ref().map_or_else(
@@ -1960,8 +2056,18 @@ impl Session {
         };
         // An SV-top command wrapper can compile these siblings instead of
         // cosim.sv. Keep the existing command argument list unchanged.
-        if matches!(backend, DigitalBackend::Cmd(_)) && mode == Mode::Event && map.udn == 0 {
-            dpi::write(&dir.0, map, stop, quantum)?;
+        if verilator
+            || (matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
+                && mode == Mode::Event
+                && map.udn == 0)
+        {
+            dpi::write(
+                &dir.0,
+                map,
+                stop,
+                quantum,
+                if mode == Mode::Sampled { period } else { 0 },
+            )?;
         }
         let wrapper = dir.0.join("cosim.sv");
         fs::write(&wrapper, sv)?;
@@ -1983,9 +2089,17 @@ impl Session {
         }
         sources.extend(project.sources.iter().map(PathBuf::as_path));
         sources.push(&wrapper);
+        let harness_top = "zams_cosim_harness";
+        let backend = match backend {
+            Backend::Sv(backend) => backend,
+            Backend::Verilator(compiler) => {
+                let program = dpi::build(&compiler, &dir.0, harness_top, &sources, &include_args)?;
+                return backend::peer(dir, program, harness_top, Vec::new(), self.stop_fs());
+            }
+        };
         let prepared = backend.prepare(
             dir,
-            "zams_cosim_harness",
+            harness_top,
             &sources,
             Some(BoundaryRun::Harness {
                 stop_fs: self.stop_fs(),
@@ -2382,9 +2496,28 @@ fn exchange(
     let mut ipc_exchanges = 0_u64;
     let mut pending_blank = false;
     let mut advertised = false;
-    let mut renewable = false;
     // R1 checkpoints witnessed the ACK for a fixed 16-step slice.
     let fixed_slice = replay.as_ref().is_some_and(|p| p.wire.fixed_slice());
+    // A zero-delay controller cannot preempt a grant. Its explicit event
+    // protocol accepts only public deadlines, so service private renewals
+    // locally through the same checked journal path as an SV peer.
+    let native = map.veryl.is_some() && mode == Mode::Event;
+    let mut renewable = native && replay.as_ref().is_none_or(|p| p.wire.renewals());
+    if renewable {
+        if let Some(save) = &mut save {
+            save.wire.enable_renewals(fixed_slice);
+        }
+    }
+    let pending_renewal = std::cell::Cell::new(None);
+    let defer = |ack: &str| -> Result<bool> {
+        if native {
+            if let Some(deadline) = ack.strip_prefix('-') {
+                pending_renewal.set(Some(deadline.parse::<u64>()?));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     let mut slice = STEP_BUDGET;
     let mut grant = Grant::new(SvTick(0), Cause::Startup);
     let mut causes = BTreeMap::<Cause, u64>::new();
@@ -2394,7 +2527,7 @@ fn exchange(
     let scalar_only = recording.is_none();
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
-    let handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
+    let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let raw = match output {
             PeerOutput::Line(raw) => raw,
             PeerOutput::Text(chunk) => {
@@ -2421,7 +2554,7 @@ fn exchange(
             }
             advertised = true;
             renewable = replay.as_ref().is_none_or(|p| p.wire.renewals());
-            if renewable {
+            if renewable && !native {
                 if let Some(save) = &mut save {
                     save.wire.enable_renewals(fixed_slice);
                 }
@@ -2505,12 +2638,14 @@ fn exchange(
         };
         if let (Some(prefix), Some(answer)) = (&replay, &witness) {
             if !prefix.wire.done() {
-                session.send_replay_reply(
-                    reply.as_mut().ok_or("cosim pipe closed")?,
-                    answer,
-                    tick,
-                    awaiting_drives || renewal,
-                )?;
+                if !(awaiting_drives || renewal) || !defer(answer)? {
+                    session.send_replay_reply(
+                        reply.as_mut().ok_or("cosim pipe closed")?,
+                        answer,
+                        tick,
+                        awaiting_drives || renewal,
+                    )?;
+                }
                 if let Some(save) = &mut save {
                     save.wire.record(frame, ending, answer)?;
                 }
@@ -2548,7 +2683,10 @@ fn exchange(
             private_renewals += 1;
             // A drive in a later delta of this same time slot is a public OPEN.
             allowed = Some(tick..=grant.tick);
-            return send_reply(pipe, &ack, tick, quantum);
+            if !defer(&ack)? {
+                send_reply(pipe, &ack, tick, quantum)?;
+            }
+            return Ok(());
         }
         if let Some(bits) = drives {
             if bits == "UNSETTLED" {
@@ -2670,7 +2808,9 @@ fn exchange(
             if mute && replay.is_some() {
                 pipe.write_all(b"!")?;
             }
-            send_reply(pipe, &ack, tick, quantum)?;
+            if !defer(&ack)? {
+                send_reply(pipe, &ack, tick, quantum)?;
+            }
             replay = None;
             ipc_exchanges += 1;
             allowed = deadline.map(|next| {
@@ -2722,7 +2862,16 @@ fn exchange(
         #[cfg(not(unix))]
         return Err("--sync vpi requires Unix".into());
     } else {
-        runner.exchange_wire_lines(scalar_only, false, limit, handle)
+        runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
+            handle(output, reply)?;
+            while let Some(tick) = pending_renewal.take() {
+                handle(
+                    PeerOutput::Line(&format!("ZAMS_COSIM {tick} RENEW\n")),
+                    reply,
+                )?;
+            }
+            Ok(())
+        })
     };
     if need_canary {
         return Err(format!(
@@ -3109,7 +3258,15 @@ mod tests {
         )?;
         let real = BTreeSet::from(["sense".into(), "drive".into()]);
         for mode in [Mode::Sampled, Mode::Event] {
-            let sv = harness(&map, "model", &real, SvTick(10), mode, Tick::Ps, 1);
+            let sv = harness(
+                &map,
+                "model",
+                &real,
+                SvTick(10),
+                mode.template(),
+                Tick::Ps,
+                1,
+            );
             assert!(sv.contains("assign native_sense_0 = $bitstoreal(real_sense_0);"));
             assert!(sv.contains("assign real_drive_0 = $realtobits(native_drive_0);"));
             assert!(sv.contains(".drive(native_drive_0)"));

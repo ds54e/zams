@@ -1,0 +1,48 @@
+// Eleven decisions, MSB first. The comparator is high for Vin >= Vdac.
+pub module Sar11 (
+    clk: input clock,
+    rst: input reset_sync_high,
+    start: input bit,
+    cmp: input logic,
+    dac: output logic<11>,
+    code: output logic<11>,
+    busy: output bit,
+    done: output bit,
+) {
+    const WIDTH: u32 = 11;
+    const MSB: logic<WIDTH> = 11'b100_0000_0000;
+    enum Phase: bit<2> { Idle, Decide, Report }
+    var phase: Phase;
+    var trial_bit: logic<WIDTH>;
+
+    assign dac = code | trial_bit;
+    let accepted: logic<WIDTH> = if cmp { dac } else { code };
+    always_comb {
+        busy = phase == Phase::Decide;
+        done = phase == Phase::Report;
+    }
+
+    always_ff {
+        if_reset {
+            phase = Phase::Idle;
+            code = '0;
+            trial_bit = '0;
+        } else {
+            case phase {
+                Phase::Idle: if start {
+                    code = '0;
+                    trial_bit = MSB;
+                    phase = Phase::Decide;
+                }
+                Phase::Decide: {
+                    code = accepted;
+                    trial_bit = trial_bit >> 1;
+                    if trial_bit[0] {
+                        phase = Phase::Report;
+                    }
+                }
+                default: phase = Phase::Idle;
+            }
+        }
+    }
+}

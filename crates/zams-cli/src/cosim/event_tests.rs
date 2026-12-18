@@ -23,7 +23,7 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
             "dut",
             &BTreeSet::new(),
             stop,
-            Mode::Event,
+            Mode::Event.template(),
             Tick::Ps,
             map.sample_ps,
         ),

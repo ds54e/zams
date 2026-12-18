@@ -447,3 +447,139 @@ fn certified_history_stays_native_through_a_wake() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn osdi_bypass_restores_signed_zero_before_the_fresh_stamp() -> Result<()> {
+    let mut b = tests::delayed_resistor("limiter")?;
+    b.set_osdi_bypass(true);
+    let p = b.node("p");
+    b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+    let c = b.build()?;
+    let mut workspace = c.workspace.lock().unwrap();
+    let n = workspace.native.as_mut().unwrap();
+    let pool = n.pool.clone();
+    let mut arenas = pool.lock().unwrap();
+    assert!(c.tral.is_none());
+    let newton = |n: &mut Native, arenas: &mut Arenas, v| {
+        n.eval_stamp(
+            1.,
+            &[v],
+            EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            },
+            0.,
+            true,
+            arenas,
+            StampForm::TransientDelta(1.),
+        )
+    };
+    newton(n, &mut arenas, 0.)?;
+    newton(n, &mut arenas, -0.)?;
+    assert_eq!(n.tral_stats.latent_hits, 0);
+    newton(n, &mut arenas, -0.)?;
+    assert_eq!(n.tral_stats.latent_hits, 1);
+    let saved = arenas.devices[0].snapshot_states();
+    assert_eq!(saved.state_values()[0].to_bits(), (-0.0_f64).to_bits());
+
+    // The endpoint callback advances the limiter. The mock rejects a
+    // fresh stamp at its kink unless the pre-check state is exactly -0.
+    let h = 2f64.powi(-18);
+    n.eval_locked(1., &[h], EvalMode::SAMPLE, 0., false, &mut arenas)?;
+    assert_eq!(arenas.devices[0].snapshot_states().state_values(), &[h]);
+    newton(n, &mut arenas, 1024. * h)?;
+    assert_eq!(n.tral_stats.defect_wakes, 1);
+    assert_eq!(
+        arenas.devices[0].snapshot_states().state_values(),
+        &[1024. * h]
+    );
+    assert_eq!(n.tral_stats.latent_hits, 1);
+    Ok(())
+}
+
+#[test]
+fn osdi_bypass_mixed_tiles_reuse_only_clean_same_stage_tangents() -> Result<()> {
+    let (mut b, _) = quadratic(65)?;
+    b.set_osdi_bypass(true);
+    let c = b.build()?;
+    let mut w = c.workspace.lock().unwrap();
+    let n = w.native.as_mut().unwrap();
+    n.set_workers(20);
+    let mode = EvalMode {
+        limit: true,
+        ..EvalMode::SAMPLE
+    };
+    let v = 2f64.powi(-18);
+    let h = 2f64.powi(-20);
+    let mut x = [v; 65];
+    n.eval(1., &x, mode, 0., true)?;
+    assert_eq!(n.bypass_hits(), 0);
+    for (i, value) in x.iter_mut().enumerate() {
+        *value += if i % 3 == 0 { 4. * v } else { v };
+    }
+    n.eval(1., &x, mode, 0., true)?;
+    assert_eq!(n.bypass_hits(), 43);
+    for (i, &value) in x.iter().enumerate() {
+        let tangent = if i % 3 == 0 { value } else { v };
+        assert_eq!(n.f[i], value * 2f64.powi(-26));
+        assert_eq!(n.q[i], h * tangent * (2. * value - tangent));
+        assert_eq!(n.jq.get(i, i), 2. * h * tangent);
+    }
+    // Neither an identical unlimited request nor a residual-only chord
+    // is a voltage hit. The unlimited law must include the missed v² term.
+    let before = n.tral_stats.active_evals;
+    for pass in [EvalMode::SAMPLE, EvalMode::SAMPLE, mode] {
+        n.eval(1., &x, pass, 0., false)?;
+        assert_eq!(n.bypass_hits(), 0);
+        for (i, &value) in x.iter().enumerate() {
+            assert_eq!(n.q[i], h * value * value);
+        }
+    }
+    assert_eq!(n.tral_stats.active_evals - before, 3 * 65);
+    n.eval(1., &x, mode, 0., true)?;
+    assert_eq!(n.bypass_hits(), 65);
+    // A retry at identical time and voltage still opens a new stage.
+    assert!(n.pool.lock().unwrap().iteration_history().is_empty());
+    n.eval(1., &x, mode, 0., true)?;
+    assert_eq!(n.bypass_hits(), 0);
+    n.eval(1., &x, mode, -0., true)?;
+    assert_eq!(n.bypass_hits(), 0);
+    n.eval(1., &x, EvalMode { init: true, ..mode }, -0., true)?;
+    assert_eq!(n.bypass_hits(), 0);
+    n.eval(2., &x, mode, -0., true)?;
+    assert_eq!(n.bypass_hits(), 0);
+    Ok(())
+}
+
+#[test]
+fn osdi_bypass_keeps_condensation_and_chords() -> Result<()> {
+    let mut b = tests::delayed_resistor("series2")?;
+    b.set_osdi_bypass(true);
+    super::super::condense::tests::devices(b, 256, 0)
+}
+
+#[test]
+fn osdi_bypass_large_limiter_bank_uses_mapped_tiles() -> Result<()> {
+    let mut b = tests::delayed_resistor("limiter")?;
+    b.set_osdi_bypass(true);
+    let p = b.node("p");
+    let clock = b.node("clock");
+    b.voltage(clock, GROUND, Source::Dc(1.));
+    for _ in 0..640 {
+        b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+    }
+    let c = b.build()?;
+    assert!(c.core.large_limiter_bank() && c.core.pure_osdi_transient);
+    for workers in [1, 20] {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        let (x, _) = c.stage(1., &[0.; 3], 1., &[0.; 3], &Backend::Sparse)?;
+        assert_eq!(x[clock.0], 1.);
+        assert!(c.tral.is_none());
+        assert!(c.tral_stats().latent_hits >= 640);
+        let w = c.workspace.lock().unwrap();
+        assert!(w.jacobian_cache.is_none());
+        assert_eq!(w.chords.modifiable, 1);
+    }
+    Ok(())
+}

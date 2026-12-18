@@ -7,11 +7,13 @@
 //! | X with drive | s1 / (6 Rhi) | s0 / (6 Rlo) |
 //! | Z or undriven X | 0 | 1 / Rz |
 use crate::ast::{
-    ConnectModuleDecl, ConnectRule, ConnectRulesDecl, Diagnostic, Expr, PortDecl, PortDir, Span,
+    AccessKind, AnalogEvent, AnalogStmt, BinaryOp, BranchAccess, ConnectModuleDecl, ConnectRule,
+    ConnectRulesDecl, Diagnostic, Expr, NumericKind, PortDecl, PortDir, Span, UnaryOp,
 };
 use crate::elab::Disciplines;
 use crate::lint::ConnectModuleSymbols;
 use crate::typed::constant::{fold_constant, Parameters};
+use crate::ParameterValues;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use zams_api::AmsValue;
@@ -150,7 +152,7 @@ impl ConnectModuleDecl {
 pub(crate) fn parameters(
     module: Option<&ConnectModuleSymbols<'_>>,
     overrides: &[(String, Expr)],
-) -> Result<BTreeMap<String, f64>, Diagnostic> {
+) -> Result<ParameterValues, Diagnostic> {
     let mut values = Parameters::new();
     let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters| {
         let number = fold_constant(expr, values).map_err(|err| {
@@ -201,7 +203,112 @@ pub(crate) fn parameters(
         let span = explicit.get(p.name.as_str()).copied();
         p.check_constraints(values[&p.name].value, &values, "VAMS-ELAB007", span)?;
     }
-    Ok(values.into_iter().map(|(k, v)| (k, v.value)).collect())
+    Ok(ParameterValues(values))
+}
+
+// Validate all declared fields, even when a more specific setting or
+// behavioral expression takes precedence over one of them.
+pub(crate) fn check_electrical(values: &ParameterValues, mut report: impl FnMut(String)) {
+    let get = |key: &str| values.0.get(key).map(|n| n.value);
+    let vss = get("vss").unwrap_or(0.);
+    if let Some(rail) = get("vsup").or(get("vdd")) {
+        if rail <= vss || !(rail - vss).is_finite() {
+            report(format!(
+                "has invalid supply: vsup/vdd ({rail}), vss ({vss})"
+            ));
+        } else {
+            for name in ["vtlo", "vthi", "vlo", "vhi"] {
+                if let Some(v) = get(name).filter(|v| !(vss..=rail).contains(v)) {
+                    report(format!("threshold {name} ({v}) is outside [{vss}, {rail}]"));
+                }
+            }
+        }
+    }
+    let low = if get("vtlo").is_some() { "vtlo" } else { "vlo" };
+    let high = if get("vthi").is_some() { "vthi" } else { "vhi" };
+    if let (Some(lo), Some(hi)) = (get(low), get(high)) {
+        if hi <= lo {
+            report(format!(
+                "has invalid hysteresis thresholds: {high} ({hi}) <= {low} ({lo})"
+            ));
+        }
+    }
+    for key in ["tr", "tf"] {
+        if get(key).is_some_and(|t| t < 0.) {
+            report(format!("has negative transition time {key}"));
+        }
+    }
+    for key in ["rout", "rlo", "rhi", "rz", "r_on", "r_off"] {
+        if let Some(r) = get(key).filter(|r| *r <= 0. || !r.recip().is_finite()) {
+            report(format!("has invalid impedance {key} = {r}"));
+        }
+    }
+}
+
+impl crate::SourceFile {
+    /// Bind a named logic bridge directly from a library (e.g. an amsd IE
+    /// card), without requiring a synthetic top module or netlist.
+    pub fn logic_connectmodule(
+        &self,
+        name: &str,
+        overrides: &BTreeMap<String, f64>,
+    ) -> Result<LogicConnectModule, Diagnostic> {
+        let lint = crate::lint::lint_source_inner(self, Default::default(), "VAMS-ELAB007", None);
+        if let Some(error) = lint
+            .diagnostics
+            .into_iter()
+            .find(|d| d.severity == crate::Severity::Error)
+        {
+            return Err(error);
+        }
+        let cm = lint.connect_modules.get(name).ok_or_else(|| {
+            Diagnostic::error(
+                "VAMS-L002",
+                Span::new(1, 1, 0, 0),
+                format!("missing connectmodule '{name}'"),
+            )
+        })?;
+        let disciplines = self.disciplines();
+        let span = cm.decl.span;
+        let logic = ("logic", span);
+        let electrical = ("electrical", span);
+        if cm
+            .decl
+            .rule_mismatch(&disciplines, logic, electrical)
+            .is_some()
+            && cm
+                .decl
+                .rule_mismatch(&disciplines, electrical, logic)
+                .is_some()
+        {
+            return Err(Diagnostic::error(
+                "VAMS-L002",
+                span,
+                format!("connectmodule '{name}' requires compatible logic and electrical ports"),
+            ));
+        }
+        let mut params = Vec::new();
+        for (key, &value) in overrides {
+            let Some(param) = cm
+                .params
+                .get(key.as_str())
+                .filter(|p| !p.local && value.is_finite())
+            else {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    span,
+                    format!("invalid parameter override {key} on {name}"),
+                ));
+            };
+            let literal = crate::NumberLiteral {
+                kind: NumericKind::Real,
+                span: param.default.span(),
+            };
+            params.push((key.clone(), Expr::Number(value, literal)));
+        }
+        let values = parameters(Some(cm), &params)?;
+        LogicConnectModule::lower(&values, Some(cm.decl), &disciplines, span)
+    }
 }
 
 /// Resistances in ohms and Schmitt thresholds as fractions of the live rail span.
@@ -212,6 +319,27 @@ pub struct LogicConnectModule {
     pub rz: f64,
     pub low_ratio: f64,
     pub high_ratio: f64,
+    /// Nominal rails used to normalize absolute thresholds.
+    pub vsup: f64,
+    pub vss: f64,
+    /// Low and high target voltages as fractions of the live rail span.
+    pub drive_ratios: [f64; 2],
+    /// Seconds. None leaves the caller's pin template unchanged.
+    pub tr: Option<f64>,
+    pub tf: Option<f64>,
+    /// Event controls for the falling and rising edges respectively.
+    pub events: [SenseEvent; 2],
+    /// A continuous assignment also drives a value before the first crossing.
+    pub continuous: Option<VoltageComparator>,
+}
+
+/// A rising comparator, normalized to put the pad voltage on the left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoltageComparator {
+    /// Original trip voltage on the nominal rails, before ratio conversion.
+    pub level: f64,
+    /// True for `V(pad) >= level`, false for `V(pad) > level`.
+    pub inclusive: bool,
 }
 
 impl Default for LogicConnectModule {
@@ -222,39 +350,392 @@ impl Default for LogicConnectModule {
             rz: 1e9,
             low_ratio: 1. / 3.,
             high_ratio: 2. / 3.,
+            vsup: 1.8,
+            vss: 0.,
+            drive_ratios: [0., 1.],
+            tr: None,
+            tf: None,
+            events: [SenseEvent::Cross; 2],
+            continuous: None,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SenseEvent {
+    Disabled,
+    Cross,
+    Above,
+}
+
+/// A single-ended event expression reduced to sign * (V(pad) - level).
+/// Keep the sign so above(trip - V(pad)) selects a falling edge.
+struct VoltageGuard<'a> {
+    pad: &'a str,
+    sign: i32,
+    level: f64,
+}
+
+fn voltage_guard<'a>(
+    expr: &'a Expr,
+    cm: &ConnectModuleDecl,
+    values: &ParameterValues,
+) -> Result<VoltageGuard<'a>, Diagnostic> {
+    match expr {
+        Expr::Branch(b) if b.kind == AccessKind::Voltage => {
+            sense_port(cm, b)?;
+            if b.n.as_deref().is_some_and(|n| n != "0") {
+                return Err(unsupported(b.span));
+            }
+            Ok(VoltageGuard {
+                pad: &b.p,
+                sign: 1,
+                level: 0.,
+            })
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => {
+            let mut guard = voltage_guard(expr, cm, values)?;
+            guard.sign = -guard.sign;
+            Ok(guard)
+        }
+        Expr::Binary {
+            op: op @ (BinaryOp::Add | BinaryOp::Sub),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let subtract = *op == BinaryOp::Sub;
+            let (mut guard, offset) = if let Ok(value) = values.evaluate(lhs) {
+                let mut guard = voltage_guard(rhs, cm, values)?;
+                if subtract {
+                    guard.sign = -guard.sign;
+                }
+                (guard, value)
+            } else {
+                let value = values.evaluate(rhs)?;
+                (
+                    voltage_guard(lhs, cm, values)?,
+                    if subtract { -value } else { value },
+                )
+            };
+            guard.level -= f64::from(guard.sign) * offset;
+            Ok(guard)
+        }
+        _ => Err(unsupported(expr.span())),
+    }
+}
+
 impl LogicConnectModule {
-    /// Source thresholds are absolute voltages at nominal supply, including VSS.
-    pub(crate) fn from_params(params: &BTreeMap<String, f64>) -> Option<Self> {
-        let get = |name: &str, default| params.get(name).copied().unwrap_or(default);
-        let model = LogicConnectModule::default();
-        let rout = get("rout", model.rhi);
-        let vss = get("vss", 0.);
-        let span = get("vsup", get("vdd", 1.8)) - vss;
-        let ratio = |name: &str, default| params.get(name).map_or(default, |v| (v - vss) / span);
-        let model = LogicConnectModule {
-            rhi: get("rhi", rout),
-            rlo: get("rlo", rout),
-            rz: get("rz", model.rz),
-            low_ratio: ratio("vtlo", model.low_ratio),
-            high_ratio: ratio("vthi", model.high_ratio),
-        };
-        if !span.is_finite()
-            || span <= 0.
-            || ![model.rhi, model.rlo, model.rz]
+    /// Scale the original comparator to the live rails. Keep its exact source
+    /// voltage at nominal supply, even if a ratio round trip would change it.
+    pub fn continuous_at(&self, vdd: f64, vss: f64) -> Option<VoltageComparator> {
+        let mut cmp = self.continuous?;
+        if vdd != self.vsup || vss != self.vss {
+            let ratio = (cmp.level - self.vss) / (self.vsup - self.vss);
+            cmp.level = vss + ratio * (vdd - vss);
+        }
+        Some(cmp)
+    }
+
+    /// Evaluate a continuous assignment or asserted above guard at initialization.
+    /// An explicit cross event requires a change of sign.
+    pub fn initial_event(&self, pad: f64, vdd: f64, vss: f64) -> Option<bool> {
+        if let Some(cmp) = self.continuous_at(vdd, vss) {
+            return Some(if cmp.inclusive {
+                pad >= cmp.level
+            } else {
+                pad > cmp.level
+            });
+        }
+        let span = vdd - vss;
+        if self.events[0] == SenseEvent::Above && pad < vss + self.low_ratio * span {
+            Some(false)
+        } else if self.events[1] == SenseEvent::Above && pad > vss + self.high_ratio * span {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn lower(
+        values: &ParameterValues,
+        decl: Option<&ConnectModuleDecl>,
+        disciplines: &Disciplines<'_>,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let mut invalid = None;
+        check_electrical(values, |reason| {
+            invalid.get_or_insert(reason);
+        });
+        if let Some(reason) = invalid {
+            return Err(Diagnostic::error("VAMS-L004", span, reason));
+        }
+        let get = |name: &str| values.0.get(name).map(|v| v.value);
+        let mut model = Self::default();
+        let rout = get("rout").or(get("r_on")).unwrap_or(model.rhi);
+        model.rhi = get("rhi").unwrap_or(rout);
+        model.rlo = get("rlo").unwrap_or(rout);
+        model.rz = get("rz").or(get("r_off")).unwrap_or(model.rz);
+        model.tr = get("tr");
+        model.tf = get("tf").or(model.tr);
+        model.vss = get("vss").unwrap_or(0.);
+        let supply = get("vsup").or(get("vdd"));
+        model.vsup = supply.unwrap_or(model.vsup);
+        let mut body = Behavior::default();
+        if let Some(cm) = decl {
+            for block in &cm.analog_blocks {
+                body.statement(&block.body, cm, disciplines, values)?;
+            }
+            for assignment in &cm.assignments {
+                let (pad, cmp) = comparison(&assignment.rhs, cm, values)?;
+                body.receiver(pad, &assignment.lhs, assignment.lhs_span)?;
+                for rising in [false, true] {
+                    body.edge(rising, cmp.level, SenseEvent::Cross, assignment.rhs.span())?;
+                }
+                model.continuous = Some(cmp);
+            }
+        }
+        if let Some((low, high, rise, fall)) = body.drive {
+            model.tr = Some(rise);
+            model.tf = Some(fall);
+            model.vsup = supply.unwrap_or(high);
+            if supply.is_none() {
+                model.vss = get("vss").unwrap_or(low);
+            }
+            model.drive_ratios = [low, high].map(|v| (v - model.vss) / (model.vsup - model.vss));
+        }
+        let range = model.vsup - model.vss;
+        let ratio = |v: f64| (v - model.vss) / range;
+        model.low_ratio = get("vtlo").or(get("vlo")).map_or(model.low_ratio, ratio);
+        model.high_ratio = get("vthi").or(get("vhi")).map_or(model.high_ratio, ratio);
+        let [lo, hi] = body.edges;
+        if let Some((level, _)) = lo.or(hi) {
+            // One comparator has one threshold, even when it publishes
+            // only one polarity. Two ordered guards give Schmitt behavior.
+            model.low_ratio = ratio(lo.map_or(level, |e| e.0));
+            model.high_ratio = ratio(hi.map_or(level, |e| e.0));
+            model.events = body.edges.map(|e| e.map_or(SenseEvent::Disabled, |e| e.1));
+        }
+        if !range.is_finite()
+            || range <= 0.
+            || !model
+                .drive_ratios
                 .into_iter()
-                .all(|r| r.is_finite() && r > 0. && r.recip().is_finite())
+                .all(|v| (0.0..=1.0).contains(&v))
             || !(0.0..=1.0).contains(&model.low_ratio)
             || !(0.0..=1.0).contains(&model.high_ratio)
-            || model.low_ratio >= model.high_ratio
+            || model.low_ratio > model.high_ratio
+            || (lo.is_none() && hi.is_none() && model.low_ratio == model.high_ratio)
         {
-            return None;
+            return Err(Diagnostic::error(
+                "VAMS-L004",
+                span,
+                "invalid resolved supply, thresholds or drive levels",
+            ));
         }
-        Some(model)
+        Ok(model)
     }
+}
+
+#[derive(Default)]
+struct Behavior {
+    receiver: Option<(String, String)>,
+    drive: Option<(f64, f64, f64, f64)>,
+    edges: [Option<(f64, SenseEvent)>; 2],
+}
+
+impl Behavior {
+    // A scalar crossing cannot merge guards for different pads or outputs.
+    fn receiver(&mut self, pad: &str, output: &str, span: Span) -> Result<(), Diagnostic> {
+        if let Some((a, q)) = &self.receiver {
+            if pad != a || output != q {
+                return Err(Diagnostic::error(
+                    "VAMS-L002",
+                    span,
+                    "connectmodule guards must use the same input and output",
+                ));
+            }
+        } else {
+            self.receiver = Some((pad.into(), output.into()));
+        }
+        Ok(())
+    }
+
+    fn edge(
+        &mut self,
+        rising: bool,
+        level: f64,
+        kind: SenseEvent,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let edge = &mut self.edges[usize::from(rising)];
+        if edge.replace((level, kind)).is_some() {
+            return Err(Diagnostic::error(
+                "VAMS-L004",
+                span,
+                "multiple connectmodule guards for the same direction",
+            ));
+        }
+        Ok(())
+    }
+
+    fn statement(
+        &mut self,
+        stmt: &AnalogStmt,
+        cm: &ConnectModuleDecl,
+        disciplines: &Disciplines<'_>,
+        values: &ParameterValues,
+    ) -> Result<(), Diagnostic> {
+        match stmt {
+            AnalogStmt::Block { stmts, .. } => {
+                for s in stmts {
+                    self.statement(s, cm, disciplines, values)?;
+                }
+            }
+            AnalogStmt::Contribute {
+                lhs,
+                rhs: Expr::Call { name, args, span },
+                ..
+            } if name == "transition" && lhs.kind == AccessKind::Voltage => {
+                let (delay, rise, fall) = values.transition_timing(args, *span)?;
+                if delay != 0. {
+                    return Err(Diagnostic::error(
+                        "VAMS-L004",
+                        args[1].span(),
+                        "connectmodule transition requires zero delay",
+                    ));
+                }
+                if self.drive.is_some()
+                    || lhs.n.as_deref().is_some_and(|n| n != "0")
+                    || !cm
+                        .ports
+                        .iter()
+                        .any(|p| p.name == lhs.p && p.endpoint_dir() != Some(PortDir::Input))
+                {
+                    return Err(unsupported(*span));
+                }
+                // Evaluate the two logic states with the same numeric kinds
+                // and overrides as parameter folding, including ternaries.
+                let input = cm
+                    .ports
+                    .iter()
+                    .find(|p| {
+                        p.endpoint_dir() != Some(PortDir::Output)
+                            && p.discipline
+                                .as_deref()
+                                .is_some_and(|d| disciplines.is_logic(d))
+                    })
+                    .ok_or_else(|| unsupported(*span))?;
+                let level = |bit| {
+                    values
+                        .with_variable(&input.name, bit, NumericKind::Integer, *span)?
+                        .evaluate(&args[0])
+                };
+                let (low, high) = (level(0.)?, level(1.)?);
+                if high <= low {
+                    return Err(unsupported(args[0].span()));
+                }
+                self.drive = Some((low, high, rise, fall));
+            }
+            AnalogStmt::Event { event, body, span } => {
+                let arguments = event.resolve_arguments(Some(&values.0))?;
+                let (expr, dir, kind) = match event {
+                    AnalogEvent::Above { expr, .. } => (expr, 1, SenseEvent::Above),
+                    AnalogEvent::Cross { expr, .. } => (expr, arguments.dir, SenseEvent::Cross),
+                    _ => return Err(unsupported(*span)),
+                };
+                let VoltageGuard { pad, level, sign } = voltage_guard(expr, cm, values)?;
+                let dir = dir * sign;
+                let mut body = body.as_ref();
+                while let AnalogStmt::Block { stmts, .. } = body {
+                    let [only] = stmts.as_slice() else {
+                        return Err(unsupported(*span));
+                    };
+                    body = only;
+                }
+                match body {
+                    AnalogStmt::Assign { lhs, rhs, span } => {
+                        self.receiver(pad, lhs, *span)?;
+                        if let Ok(value) = values.evaluate(rhs) {
+                            if dir == 0 || value != f64::from(dir > 0) {
+                                return Err(unsupported(rhs.span()));
+                            }
+                        } else {
+                            let (input, cmp) = comparison(rhs, cm, values)?;
+                            if input != pad || cmp.level != level {
+                                return Err(unsupported(rhs.span()));
+                            }
+                            if cmp.inclusive {
+                                return Err(Diagnostic::error(
+                                    "VAMS-L004",
+                                    rhs.span(),
+                                    "inclusive comparison in an event-controlled connectmodule assignment is unsupported",
+                                ));
+                            }
+                        }
+                    }
+                    AnalogStmt::Empty(_) => {}
+                    _ => return Err(unsupported(*span)),
+                }
+                if dir >= 0 {
+                    self.edge(true, level, kind, *span)?;
+                }
+                if dir <= 0 {
+                    self.edge(false, level, kind, *span)?;
+                }
+            }
+            AnalogStmt::Empty(_) => {}
+            _ => return Err(unsupported(cm.span)),
+        }
+        Ok(())
+    }
+}
+
+fn sense_port(cm: &ConnectModuleDecl, b: &BranchAccess) -> Result<(), Diagnostic> {
+    if cm
+        .ports
+        .iter()
+        .any(|p| p.name == b.p && p.endpoint_dir() != Some(PortDir::Output))
+    {
+        Ok(())
+    } else {
+        Err(Diagnostic::error(
+            "VAMS-L002",
+            b.span,
+            "expected a voltage on an electrical input or inout port",
+        ))
+    }
+}
+
+fn comparison<'a>(
+    expr: &'a Expr,
+    cm: &ConnectModuleDecl,
+    values: &ParameterValues,
+) -> Result<(&'a str, VoltageComparator), Diagnostic> {
+    let Expr::Binary { op, lhs, rhs, .. } = expr else {
+        return Err(unsupported(expr.span()));
+    };
+    let (voltage, threshold, inclusive) = match op {
+        BinaryOp::Gt => (lhs, rhs, false),
+        BinaryOp::Ge => (lhs, rhs, true),
+        BinaryOp::Lt => (rhs, lhs, false),
+        BinaryOp::Le => (rhs, lhs, true),
+        _ => return Err(unsupported(expr.span())),
+    };
+    let guard = voltage_guard(voltage, cm, values)?;
+    if guard.sign < 0 {
+        return Err(unsupported(voltage.span()));
+    }
+    let level = guard.level + values.evaluate(threshold)?;
+    Ok((guard.pad, VoltageComparator { level, inclusive }))
+}
+
+fn unsupported(span: Span) -> Diagnostic {
+    Diagnostic::error("VAMS-L004", span, "unsupported connectmodule behavior: expected a logic-driven voltage transition or voltage comparator with above/cross guards")
 }
 
 /// Drive strengths for the two Norton branches. An undriven pin starts released.
@@ -289,10 +770,12 @@ impl RailDrive {
     pub fn conductances(self, model: &LogicConnectModule) -> [f64; 2] {
         match self {
             Self::Released => [0., model.rz.recip()],
-            Self::Driven { up, down } => [
-                f64::from(up) / (6. * model.rhi),
-                f64::from(down) / (6. * model.rlo),
-            ],
+            Self::Driven { up, down } => {
+                let [lo, hi] = model.drive_ratios;
+                let gp = f64::from(up) / (6. * model.rhi);
+                let gn = f64::from(down) / (6. * model.rlo);
+                [hi * gp + lo * gn, (1. - hi) * gp + (1. - lo) * gn]
+            }
         }
     }
 

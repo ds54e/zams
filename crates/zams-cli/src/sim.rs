@@ -776,6 +776,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     latency.certify_evals,
                     latency.defect_wakes,
                 );
+                if stats.condense_reduce_time > Duration::ZERO
+                    || stats.condense_expand_time > Duration::ZERO
+                {
+                    eprintln!(
+                        "profile condense condense_reduce_s={:.9} condense_expand_s={:.9}",
+                        stats.condense_reduce_time.as_secs_f64(),
+                        stats.condense_expand_time.as_secs_f64(),
+                    );
+                }
                 eprintln!(
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
                     sim.stats.accepted - accepted,

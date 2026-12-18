@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.1] - 2026-12-18
+
+### Added
+- **SV-as-Top Mixed-Signal Orchestration & Verilator DPI Backend**: Added SystemVerilog-as-top mixed-signal co-simulation (`--sv-top` / `view="veryl"` / `view="rtl"`), live Verilator `5.020+` DPI backend (`--sv-backend verilator`, gated by `ZAMS_REQUIRE_VERILATOR=1` in verification), and raw single-pin `inout wire` port bridging with deterministic contention handling.
+- **First-Class Veryl Integration & Standalone Pure-Rust `zams-veryl-runner`**: Added native `Veryl.toml` / `view="veryl"` co-simulation binding and an optional SV-free pure-Rust zero-delay evaluator binary (`zams-veryl-runner` in `crates/zams-vams`) supporting bit-exact (`0 ULP`) event-log, trajectory, and bidirectional `--save-at`/`--restore` checkpoint parity across all four digital backends (`Icarus ↔ Xezim ↔ Verilator ↔ Veryl`).
+- **User-Authored Verilog-AMS `connectmodule`s & Portable Neumaier `EEnet` Lowering**: Added user-authored Verilog-AMS `connectmodule` parsing, strict floating-return comparator guards, and portable Neumaier compensated `EEnet` resistance/current lowering with deterministic `{1, 20}`-thread parity.
+- **Opt-In Large-PEX Transient Acceleration Primitives (Default-OFF)**: Landed experimental, default-OFF opt-in large-PEX transient solver paths (`--condense`, `--chord-depth`, `--step-ladder`, `ZAMS_FAST_SOLVE=1`, `ZAMS_OSDI_BATCH=1`, `ZAMS_OSDI_BYPASS=1`) and `--profile` condensation stage timings (`profile condense`) ahead of `v0.6.2` qualification and default promotion, leaving all default `v0.6.1` solver paths bit-identical (`0 ULP`) to `v0.6.0`.
+
+### Changed
+- **Consolidated Integration Test Architecture**: Consolidated top-level Rust integration test binaries from `150` to `44` lane-disjoint suites (`suite_l1_core`, `suite_l2_devices`, `suite_l2_rf_adjoint`, `suite_l3_frontend`, `suite_l4_cli`) while preserving all standalone allocator/memory/release targets and exact test coverage.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

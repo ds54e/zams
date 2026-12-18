@@ -264,6 +264,10 @@ fn finish_key(
             t.enable_incremental_scatter as u64,
         ]);
     }
+    // Untagged checkpoints retain the original checked-solve fingerprint.
+    if circuit.fast_solve() {
+        params.words(&[u64::from_le_bytes(*b"FASTSOLV"), 1]);
+    }
     if config.step_ladder {
         params.words(&[u64::from_le_bytes(*b"STEPGRID"), 8]);
     }
@@ -276,6 +280,10 @@ fn finish_key(
     }
     if config.condense {
         params.words(&[u64::from_le_bytes(*b"CONDENSE"), 1]);
+    }
+    // Explicit certified TRAL can have identical settings without Newton bypass.
+    if circuit.checkpoint_osdi_bypass() {
+        params.words(&[u64::from_le_bytes(*b"OSBYPASS"), 1]);
     }
     Ok((layout.0, params.0))
 }

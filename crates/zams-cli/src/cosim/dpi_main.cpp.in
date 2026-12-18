@@ -1,0 +1,49 @@
+// A Verilator eval runs through quiescence. Stop at every pending DUT time
+// slot, even inside an alignment delay or a fixed sampling interval.
+#include "Vzams_cosim_harness.h"
+#include "zams_dpi.cpp"
+
+int main(int argc, char **argv) {
+    VerilatedContext context;
+    context.commandArgs(argc, argv);
+    context.threads(1);
+    Vzams_cosim_harness model{&context};
+    auto evaluate = [&](unsigned request) {
+        model.request = request;
+        model.eval();
+        if (context.gotFinish()) fail("DUT finished before end of cosimulation");
+    };
+
+    auto advance = [&](Tick target, bool public_arrival) {
+        Tick next = target;
+        if (model.eventsPending() && model.nextTimeSlot() < target)
+            next = model.nextTimeSlot();
+        context.time(next);
+        // OPEN must be part of the first eval at a known arrival. An idle
+        // eval here would already commit a coincident clock's NBA. Split
+        // pads deliberately capture the pre-reply drives after that pass.
+        if (next < target || !public_arrival || split) evaluate(0);
+    };
+
+    evaluate(0);
+    for (;;) {
+        evaluate(1);
+        evaluate(2);
+        if (phase == Phase::Done) break;
+        evaluate(0);
+        for (;;) {
+            const Tick target = deadline * quantum_fs;
+            advance(target, !private_grant);
+            const Tick next = context.time();
+            if (next == target && !private_grant) break;
+            if (!period && model.changed) {
+                const Tick aligned = next + zams_align_delay_fs(next);
+                while (context.time() < aligned) advance(aligned, true);
+                break;
+            }
+            if (next == target) zams_renew(deadline);
+        }
+    }
+    model.final();
+    return 0;
+}

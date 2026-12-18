@@ -38,8 +38,12 @@ impl Circuit {
         Self::worker_arenas(&mut core, !overrides.is_empty(), &mut arenas)?;
         let pool = (!arenas.is_empty())
             .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
-        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool);
-        workspace.workers = self.workspace.lock().unwrap().workers;
+        let (workers, fast_solve) = {
+            let parent = self.workspace.lock().unwrap();
+            (parent.workers, parent.fast_solve)
+        };
+        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool, fast_solve);
+        workspace.workers = workers;
         if let Some(native) = &mut workspace.native {
             native.set_workers(workspace.workers);
         }
@@ -134,18 +138,19 @@ impl Circuit {
     }
 
     pub(super) fn fresh_workspace(&self) -> Arc<std::sync::Mutex<Workspace>> {
-        let pool = self
-            .workspace
-            .lock()
-            .unwrap()
-            .native
-            .as_ref()
-            .map(|n| n.pool.clone());
+        let (pool, fast_solve) = {
+            let parent = self.workspace.lock().unwrap();
+            (
+                parent.native.as_ref().map(|n| n.pool.clone()),
+                parent.fast_solve,
+            )
+        };
         Arc::new(std::sync::Mutex::new(Workspace::new(
             &self.core,
             &self.switches,
             &self.drivers,
             pool,
+            fast_solve,
         )))
     }
 
@@ -206,6 +211,15 @@ impl Circuit {
         if let Some(native) = &mut w.native {
             native.discard_trial();
         }
+    }
+
+    pub(crate) fn fast_solve(&self) -> bool {
+        self.workspace.lock().unwrap().fast_solve
+    }
+
+    pub(crate) fn checkpoint_osdi_bypass(&self) -> bool {
+        // The recipe setting is independent of TRAL and delay history.
+        self.osdi_bypass_config().is_some()
     }
 
     pub(crate) fn dense_promoted(&self) -> [bool; 2] {
@@ -743,4 +757,27 @@ fn loaded_library_paths() -> Vec<PathBuf> {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn loaded_library_paths() -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[test]
+fn fast_solve_follows_the_parent_workspace() -> Result<()> {
+    let circuit = crate::parse_netlist("R1 x 0 1\nC1 x 0 1u")?;
+    let mut sim = crate::Simulator::new(circuit, Default::default(), vec![], true)?;
+    let original = sim.checkpoint(&[])?;
+    // Force a policy different from the environment without changing it for other tests.
+    let fast = !sim.circuit.fast_solve();
+    sim.circuit.workspace.lock().unwrap().fast_solve = fast;
+    let cp = sim.checkpoint(&[])?;
+    assert_eq!(cp.layout_hash(), original.layout_hash());
+    assert_ne!(cp.static_params_hash(), original.static_params_hash());
+    assert!(sim.resume(&original).is_err());
+    let worker = sim.worker_clone(&cp)?;
+    assert_eq!(worker.circuit.fast_solve(), fast);
+    assert_eq!(
+        sim.circuit.fresh_workspace().lock().unwrap().fast_solve,
+        fast
+    );
+    sim.circuit.workspace.lock().unwrap().fast_solve = !fast;
+    assert!(sim.resume(&cp).is_err());
+    sim.resume(&original)
 }

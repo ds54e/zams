@@ -2041,27 +2041,6 @@ impl OsdiArena {
     // Limit temporary lane storage independently of the solver's reduction tree.
     const BATCH_WIDTH: usize = 16;
 
-    fn native_prefix(arenas: &[Self], enabled: bool) -> Option<(EvalBatch, usize)> {
-        if !enabled {
-            return None;
-        }
-        let first = arenas.first()?;
-        let eval = first.lib.eval_batch?;
-        let count = arenas
-            .iter()
-            .take(Self::BATCH_WIDTH)
-            .take_while(|a| {
-                Arc::ptr_eq(&a.lib, &first.lib)
-                    && a.tnom.to_bits() == first.tnom.to_bits()
-                    && !a.combine_psp
-                    && a.junctions.is_none()
-                    && a.last_issued_epoch != u64::MAX
-            })
-            .count();
-        // A singleton (including a one-lane tail) is a valid V1 call.
-        (count != 0).then_some((eval, count))
-    }
-
     fn prepare_lane(&mut self, mode: EvalMode) -> BatchLane {
         let (inst, model) = self.data();
         let (solve, prev, next) = self.prepare_buffers();
@@ -2127,35 +2106,61 @@ impl OsdiArena {
         // ExactSizeIterator is a safe trait. Treat premature exhaustion
         // like any other invalid binding, including prefix error ordering.
         let mut next_rows = || bindings.next().ok_or_else(wrong_count);
-        while !arenas.is_empty() {
-            let Some((eval, count)) = Self::native_prefix(arenas, native) else {
+        if !native {
+            for a in arenas {
+                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+            }
+            return Ok(());
+        }
+        while let Some(first) = arenas.first() {
+            let Some(eval) = first.lib.eval_batch else {
                 let (a, tail) = arenas.split_first_mut().unwrap();
                 arenas = tail;
                 emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
                 continue;
             };
-            let (run, tail) = arenas.split_at_mut(count);
-            arenas = tail;
             let mode = match stamp {
                 MappedStamp::Transient(_) => EvalMode::Newton,
-                _ => run[0].dae_mode(flags, matches!(stamp, MappedStamp::Newton)),
+                _ => first.dae_mode(flags, matches!(stamp, MappedStamp::Newton)),
             };
-            let mut lanes = [BatchLane::default(); Self::BATCH_WIDTH];
+            let library = Arc::as_ptr(&first.lib);
+            let tnom = first.tnom;
             let mut prepared = 0;
             let mut status = Ok(());
-            for (a, lane) in run.iter_mut().zip(&mut lanes) {
-                status = next_rows().and_then(|rows| a.gather(x, rows, |i| i as usize));
-                if status.is_err() {
-                    // Evaluate the valid prefix first. An earlier callback
-                    // error takes precedence over this invalid binding.
-                    break;
-                }
-                *lane = a.prepare_lane(mode);
-                prepared += 1;
-            }
+            // Check compatibility as we gather, without a separate prefix
+            // walk. A V1 library has exactly one descriptor and one layout.
+            let mut staged = arenas
+                .iter_mut()
+                .map_while(|a| {
+                    if Arc::as_ptr(&a.lib) != library
+                        || a.tnom.to_bits() != tnom.to_bits()
+                        || a.combine_psp
+                        || a.junctions.is_some()
+                        || a.last_issued_epoch == u64::MAX
+                    {
+                        return None;
+                    }
+                    status = next_rows().and_then(|rows| a.gather(x, rows, |i| i as usize));
+                    // Run the valid prefix before reporting a later binding error.
+                    if status.is_err() {
+                        return None;
+                    }
+                    prepared += 1;
+                    Some(a.prepare_lane(mode))
+                })
+                .fuse();
+            // Initialize each lane once. Only a partial tail needs padding.
+            let mut lanes: [BatchLane; Self::BATCH_WIDTH] =
+                std::array::from_fn(|_| staged.next().unwrap_or_default());
             if prepared == 0 {
-                return status;
+                status?;
+                let (a, tail) = arenas.split_first_mut().unwrap();
+                arenas = tail;
+                emit(a.eval_mapped_stamp(x, next_rows()?, time, flags, gmin, stamp)?);
+                continue;
             }
+            let (run, tail) = arenas.split_at_mut(prepared);
+            arenas = tail;
             // SAFETY: the loaded single descriptor owns this callback.
             // Each lane borrows disjoint, fixed-address arena buffers.
             // Parameters and lane pointers live through this call only.
@@ -2172,8 +2177,10 @@ impl OsdiArena {
             // Commit the executed prefix before handing borrows to caller
             // code. Later scratch was staged but never swapped.
             let mut completed = 0;
-            for (a, lane) in run.iter_mut().zip(&lanes[..prepared]) {
-                a.issue_epoch()?;
+            for (a, lane) in run.iter_mut().zip(&lanes) {
+                // Staging excluded exhausted epochs, including on a failed lane.
+                a.last_issued_epoch += 1;
+                a.epoch = a.last_issued_epoch;
                 if let Err(e) = Self::check_return(lane.ret) {
                     status = Err(e);
                     break;

@@ -17,6 +17,7 @@ use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC, CHUNK_ROWS};
 use crate::tral::{Anchor, Baseline, Gauge};
 use std::{
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 use zams_osdi::{
@@ -109,6 +110,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 
 #[derive(Default)]
 pub(super) struct Libraries {
+    bypass: Option<bool>,
     loaded: Vec<Arc<OsdiLibrary>>,
     pub(super) recipes: Vec<(ArenaRecipe, PurityReport)>,
     certificates: Arc<QualificationCache>,
@@ -152,6 +154,7 @@ type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTe
 /// this worker's storage. Never copy a live model or instance byte block.
 #[derive(Clone)]
 pub(super) struct ArenaRecipe {
+    bypass: bool,
     certificates: Arc<QualificationCache>,
     pub(super) configured: Option<zams_osdi::InstanceTemplate>,
     pub(super) common_mode: Option<Vec<String>>,
@@ -253,10 +256,40 @@ impl ArenaRecipe {
     }
 }
 
+impl Core {
+    fn osdi_bypass(&self) -> bool {
+        self.recipes.first().is_some_and(|(r, _)| r.bypass)
+    }
+}
+
+/// Read-only transient policy exposed to the integrator and circuit users.
+pub trait TransientPolicy {
+    /// TRAL policy on a bypass-enabled circuit, if explicitly configured.
+    /// Inline Newton bypass does not install a TRAL policy.
+    fn osdi_bypass_config(&self) -> Option<TralConfig>;
+}
+
+impl TransientPolicy for Circuit {
+    fn osdi_bypass_config(&self) -> Option<TralConfig> {
+        self.tral.filter(|_| self.core.osdi_bypass())
+    }
+}
+
+// The checkpoint code and the integrator use the same legacy method name.
+// Keep the recipe lookup private to the circuit module. Outside it, method
+// syntax accesses only the transient policy, without allocating a wrapper.
+impl std::ops::Deref for Circuit {
+    type Target = dyn TransientPolicy;
+
+    fn deref(&self) -> &Self::Target {
+        self
+    }
+}
+
 impl Circuit {
     // A trial may use multiple workspaces for the same arena pool. Invalidate
     // all cached samples when the time origin changes, even at identical bias.
-    pub(crate) fn native_step_origin(&self, origin: Option<f64>) -> Result<()> {
+    pub(crate) fn native_step_origin(&mut self, origin: Option<f64>) -> Result<()> {
         if self.core.osdi05 {
             let w = self.workspace.lock().unwrap();
             let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
@@ -285,6 +318,24 @@ impl Circuit {
             *image = Some(pool.native_snapshot());
         }
         Ok(())
+    }
+
+    /// Whether the simulator has enabled transient device latency.
+    pub fn tral_enabled(&self) -> bool {
+        self.tral.is_some()
+    }
+
+    // Checkpoints bind the recipe even when delay history disables TRAL.
+    pub(super) fn osdi_bypass_config(&self) -> Option<f64> {
+        self.core
+            .osdi_bypass()
+            .then(|| bypass_radius(self.core.tolerances[0], 0.))
+    }
+
+    /// Zero-bias radius in volts. Each terminal adds a quarter of its
+    /// relative voltage tolerance, up to a total radius of 100 µV.
+    pub fn osdi_bypass_radius(&self) -> Option<f64> {
+        self.osdi_bypass_config()
     }
 
     // Frequent anchor rebuilds can cost more than evaluating a small deck.
@@ -484,6 +535,16 @@ impl crate::SpiceDeck {
 }
 
 impl CircuitBuilder {
+    /// Enable voltage bypass during transient Newton solves with exact endpoint checks.
+    /// Overrides ZAMS_OSDI_BYPASS, which defaults to off and is sampled
+    /// when the first OSDI instance is bound.
+    pub fn set_osdi_bypass(&mut self, enabled: bool) {
+        self.libraries.bypass = Some(enabled);
+        for (recipe, _) in &mut self.libraries.recipes {
+            recipe.bypass = enabled;
+        }
+    }
+
     /// Load a native compact-model library.
     ///
     /// # Safety
@@ -749,7 +810,12 @@ impl CircuitBuilder {
             .get_key_value(&key)
             .map(|(key, template)| (key.inputs.clone(), Some(template.clone())))
             .unwrap_or_else(|| (key.inputs.clone(), None));
+        let bypass = *self
+            .libraries
+            .bypass
+            .get_or_insert_with(|| std::env::var_os("ZAMS_OSDI_BYPASS").is_some_and(|v| v == "1"));
         let mut recipe = ArenaRecipe {
+            bypass,
             configured,
             certificates: self.libraries.certificates.clone(),
             common_mode: None,
@@ -1290,24 +1356,12 @@ impl Circuit {
             let mut arenas = native.pool.lock().unwrap();
             // Evaluate in independent arenas, then scatter in netlist order
             // so workers cannot change the order of floating-point additions.
-            let mut jobs: Vec<_> = arenas
-                .devices
+            arenas.sample_white_noise(native.workers, x, t)?;
+            let Arenas { devices, noise, .. } = &mut *arenas;
+            let samples = noise
                 .iter_mut()
-                .map(|arena| (arena, zams_osdi::WhiteNoiseSample::default()))
-                .collect();
-            crate::linear::parallel(&mut jobs, native.workers, 8, |_, (arena, sample)| {
-                let v: Vec<_> = arena
-                    .scatter()
-                    .local_to_external
-                    .iter()
-                    .map(|&n| x[n as usize])
-                    .collect();
-                *sample = arena
-                    .white_noise(&v, t)
-                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?;
-                Ok(())
-            })?;
-            for (i, (arena, sample)) in jobs.into_iter().enumerate() {
+                .flat_map(|slot| slot.get_mut().unwrap().samples.drain(..));
+            for (i, (arena, sample)) in devices.iter_mut().zip(samples).enumerate() {
                 if let Some(laws) = flicker
                     .as_mut()
                     .filter(|_| arena.noise_capability() == zams_osdi::NoiseCapability::Colored)
@@ -1703,8 +1757,90 @@ impl BoundLayout {
         }
     }
 }
+
+// Only tile ownership changes with worker speed. The pool publishes the
+// borrows and joins all workers, so the counter only needs unique indices.
+fn parallel_tiles<T: Send>(
+    tiles: &mut [Mutex<T>],
+    order: Option<&[usize]>,
+    workers: usize,
+    run: impl Fn(usize, &mut T) -> Result<()> + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let count = order.map_or(tiles.len(), <[usize]>::len);
+    let tile_id = |i: usize| order.map_or(i, |ids| ids[i]);
+    let lanes = workers.min(count);
+    if lanes <= 1 {
+        return (0..count)
+            .map(tile_id)
+            .try_for_each(|id| run(id, tiles[id].get_mut().unwrap()));
+    }
+    let next = AtomicUsize::new(0);
+    let failure = Mutex::new(None);
+    // Unit elements let the persistent pool start one loop per lane without
+    // allocating any storage, even when the worker budget changes.
+    crate::linear::parallel(&mut vec![(); lanes], lanes, 1, |_, ()| loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if index >= count {
+            return Ok(());
+        }
+        let id = tile_id(index);
+        if let Err(err) = run(id, &mut tiles[id].lock().unwrap()) {
+            // All lower IDs are already claimed. Report the earliest failing
+            // device in netlist order, even if a later callback failed first.
+            let mut first = failure.lock().unwrap();
+            if first.as_ref().is_none_or(|(index, _)| id < *index) {
+                *first = Some((id, err));
+            }
+            return Ok(());
+        }
+    })?;
+    failure
+        .into_inner()
+        .unwrap()
+        .map_or(Ok(()), |(_, err)| Err(err))
+}
+
+// Keep the original noise grain. These callbacks also snapshot native
+// history and are substantially heavier than ordinary mapped stamps.
+const NOISE_DEVICES: usize = 8;
+
+#[derive(Default)]
+struct NoiseTile<'a> {
+    devices: &'a mut [OsdiArena],
+    samples: Vec<zams_osdi::WhiteNoiseSample>,
+    local: Vec<f64>,
+}
+
+impl NoiseTile<'_> {
+    fn evaluate(&mut self, x: &[f64], t: f64) -> Result<()> {
+        self.samples.clear();
+        for arena in &mut *self.devices {
+            self.local.clear();
+            self.local.extend(
+                arena
+                    .scatter()
+                    .local_to_external
+                    .iter()
+                    .map(|&n| x[n as usize]),
+            );
+            self.samples.push(
+                arena
+                    .white_noise(&self.local, t)
+                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?,
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Arenas {
+    noise: Vec<Mutex<NoiseTile<'static>>>,
     pub(super) devices: Vec<OsdiArena>,
+    // Every Newton invocation takes one iteration history, including
+    // retries at identical time and bias with no state to restore.
+    stage: std::cell::Cell<u64>,
     generation: u64,
     history_dependent: Vec<usize>,
     snapshot_devices: Vec<usize>,
@@ -1716,6 +1852,7 @@ pub(super) struct Arenas {
 impl Arenas {
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
+            noise: Vec::new(),
             replayable_limiters: devices.iter().all(|a| a.purity_report().limiter_replays),
             snapshot_devices: devices
                 .iter()
@@ -1728,13 +1865,44 @@ impl Arenas {
                 .filter_map(|(i, a)| (!a.purity_report().repeatable).then_some(i))
                 .collect(),
             devices,
+            stage: Default::default(),
             generation: 0,
             images: [None, None],
         }
     }
+    fn sample_white_noise(&mut self, workers: usize, x: &[f64], t: f64) -> Result<()> {
+        let mut chunks = self.devices.chunks_mut(NOISE_DEVICES);
+        self.noise.resize_with(chunks.len(), Mutex::default);
+        let mut tiles: Vec<_> = std::mem::take(&mut self.noise)
+            .into_iter()
+            .map(|slot| {
+                Mutex::new(NoiseTile {
+                    devices: chunks.next().unwrap(),
+                    ..slot.into_inner().unwrap()
+                })
+            })
+            .collect();
+        let result = parallel_tiles(&mut tiles, None, workers, |_, tile| tile.evaluate(x, t));
+        self.noise = tiles
+            .into_iter()
+            .map(|tile| {
+                let NoiseTile { samples, local, .. } = tile
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Mutex::new(NoiseTile {
+                    samples,
+                    local,
+                    devices: &mut [],
+                })
+            })
+            .collect();
+        result
+    }
+
     // Outputs from a non-repeatable callback depend on its private bytes.
     // Compare Newton candidates starting from the same device history.
     pub(super) fn iteration_history(&self) -> Vec<(usize, zams_osdi::OsdiStateSnapshot)> {
+        self.stage.set(self.stage.get().wrapping_add(1));
         self.history_dependent
             .iter()
             .map(|&i| (i, self.devices[i].snapshot_states()))
@@ -1828,6 +1996,7 @@ struct TralTrial {
     end: f64,
     checked_time_bits: Option<u64>,
 }
+
 #[derive(Debug)]
 struct InstanceSlots {
     rows: Arc<[usize]>,
@@ -1964,6 +2133,327 @@ struct TrialEvaluation<'a> {
     exact: bool,
 }
 
+fn bypass_radius(reltol: f64, old: f64) -> f64 {
+    (25e-6 + 0.25 * reltol * old.abs()).min(1e-4)
+}
+
+// Tangents belong to this workspace. Stage identity scopes speculative
+// limiter history, while each device determines its tangent's lifetime.
+struct BypassCache {
+    slots: Vec<BypassSlot>,
+    values: Vec<f64>,
+    reltol: f64,
+    standalone_radius: f64,
+    last: Option<(u64, u64)>,
+    at_endpoint: bool,
+    hits: u64,
+    // Hits followed by an exact residual, pending the stage decision.
+    checking: u64,
+    checked_unlimited: bool,
+    columns: Option<Vec<usize>>,
+}
+
+struct BypassSlot {
+    start: usize,
+    end: usize,
+    eligible: bool,
+    time_independent: bool,
+    time_bits: u64,
+    folded_k: Option<u64>,
+    was_hit: bool,
+    stateful: bool,
+    state_moved: bool,
+    slope_floor: f64,
+    stationary_only: bool,
+    valid: bool,
+    gmin: u64,
+    bound: Option<f64>,
+    hits: u64,
+}
+
+// Standalone absolute stamps have no enclosing transient solve to check
+// the voltage update. Keep their original same-stage Newton contract.
+#[derive(Clone, Copy)]
+enum BypassPolicy {
+    Standalone { radius: f64 },
+    Transient { reltol: f64 },
+}
+
+struct BypassSlice<'a> {
+    slots: &'a mut [BypassSlot],
+    values: &'a mut [f64],
+    policy: Option<BypassPolicy>,
+}
+
+impl BypassCache {
+    fn new(core: &Core, arenas: &[OsdiArena]) -> Self {
+        let mut end = 0;
+        let [reltol, abstol, vntol] = core.tolerances;
+        let floor = abstol / vntol;
+        let slots = arenas
+            .iter()
+            .zip(core.layouts.iter())
+            .map(|(a, layout)| {
+                let start = end;
+                // v, f, q, two affine outputs, zero limiter RHS, JR, JQ and JR+k*JQ.
+                end += 6 * a.active_nodes() + 3 * a.scatter().jacobian.len();
+                let report = a.purity_report();
+                BypassSlot {
+                    start,
+                    end,
+                    eligible: report.periodic_memoryless()
+                        && report.limiter_replays
+                        && report.charge_conserved
+                        && !a.has_accept(),
+                    time_independent: report.time_independent
+                        && !a.model_uses_abstime()
+                        && report.repeatable,
+                    time_bits: 0,
+                    folded_k: None,
+                    was_hit: false,
+                    stateful: needs_snapshot(a),
+                    state_moved: false,
+                    slope_floor: if layout
+                        .rows
+                        .iter()
+                        .any(|&i| core.g.row(i).iter().all(|&(_, g)| g.abs() < floor))
+                    {
+                        floor
+                    } else {
+                        0.
+                    },
+                    stationary_only: false,
+                    valid: false,
+                    gmin: 0,
+                    bound: None,
+                    hits: 0,
+                }
+            })
+            .collect();
+        Self {
+            slots,
+            values: vec![0.; end],
+            reltol,
+            standalone_radius: (8e-6 * (abstol / 1e-12).sqrt() * (vntol / 1e-6).sqrt())
+                .clamp(4e-6, 25e-6),
+            last: None,
+            at_endpoint: false,
+            hits: 0,
+            checking: 0,
+            checked_unlimited: false,
+            // The direct limiter-bank cache only supplies J_r + k*J_q.
+            // Request ordinary mapped assembly with a conservative set of
+            // changed columns so each tile gets both split derivatives.
+            columns: (core.large_limiter_bank() && core.pure_osdi_transient)
+                .then(|| (0..core.g.dim()).collect()),
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.last.take().is_some() {
+            for slot in &mut self.slots {
+                slot.valid = false;
+            }
+        }
+        self.hits = 0;
+        self.checking = 0;
+        self.checked_unlimited = false;
+        self.at_endpoint = false;
+    }
+
+    fn prepare(&mut self, policy: Option<BypassPolicy>) -> BypassSlice<'_> {
+        BypassSlice {
+            slots: &mut self.slots,
+            values: &mut self.values,
+            policy,
+        }
+    }
+}
+
+impl<'a> BypassSlice<'a> {
+    // Split the descriptor and numeric slabs together. Returned stamps may
+    // borrow this prefix until their scatter color has finished.
+    fn take(&mut self, n: usize) -> Self {
+        let len = self.slots[n - 1].end - self.slots[0].start;
+        let (slots, rest) = std::mem::take(&mut self.slots).split_at_mut(n);
+        self.slots = rest;
+        let (values, rest) = std::mem::take(&mut self.values).split_at_mut(len);
+        self.values = rest;
+        Self {
+            slots,
+            values,
+            policy: self.policy,
+        }
+    }
+
+    fn matches(&self, i: usize, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
+        let Some(policy) = self.policy else {
+            return false;
+        };
+        let slot = &self.slots[i];
+        if !slot.valid
+            || slot.gmin != req.gmin.to_bits()
+            || (!slot.time_independent && slot.time_bits != req.t.to_bits())
+        {
+            return false;
+        }
+        let v = &self.values[slot.start - self.slots[0].start..];
+        for ((dv, &row), &old) in d.local.iter_mut().zip(d.slots.rows.iter()).zip(v) {
+            let x = req.x[row];
+            *dv = x - old;
+            if !dv.is_finite() || (x == 0. && x.to_bits() != old.to_bits()) {
+                return false;
+            }
+            if *dv == 0. {
+                continue;
+            }
+            if slot.stationary_only {
+                return false;
+            }
+            let radius = match policy {
+                BypassPolicy::Transient { reltol } => {
+                    if !req.mode.limit {
+                        return false;
+                    }
+                    bypass_radius(reltol, old)
+                }
+                BypassPolicy::Standalone { radius } => radius,
+            };
+            if dv.abs() > radius {
+                return false;
+            }
+        }
+        // A native residual at a different bias can advance the limiter.
+        // On return to the anchor, replay it before reusing exact samples.
+        !slot.state_moved || d.local.iter().any(|&dv| dv != 0.)
+    }
+
+    // Residual probes can invalidate a tangent but never supply derivatives.
+    // Only a native miss after a hit counts as a certification callback.
+    fn observe(
+        &mut self,
+        d: &Instance,
+        req: &DeviceEvaluation<'_>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) -> bool {
+        let slot = &mut self.slots[0];
+        let was_hit = std::mem::take(&mut slot.was_hit);
+        if !slot.eligible
+            || out.limited
+            || out
+                .lim_rhs_resist
+                .iter()
+                .chain(out.lim_rhs_react)
+                .any(|&v| v != 0.)
+        {
+            slot.valid = false;
+        } else if req.mode.limit && req.need_jacobian {
+            self.capture(d, req, out);
+        } else {
+            slot.valid &= slot.gmin == req.gmin.to_bits();
+            slot.state_moved = slot.stateful;
+        }
+        was_hit
+    }
+
+    fn capture(
+        &mut self,
+        d: &Instance,
+        req: &DeviceEvaluation<'_>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) {
+        let slot = &mut self.slots[0];
+        slot.valid = true;
+        slot.state_moved = false;
+        slot.time_bits = req.t.to_bits();
+        slot.folded_k = None;
+        // Refresh weak, flat-charge tangents on any displacement. With
+        // nonzero charge slope the transient endpoint checks the defect.
+        slot.stationary_only = slot.slope_floor > 0.
+            && d.slots
+                .static_slots
+                .iter()
+                .all(|&(k, _)| out.jr[k].abs() < slot.slope_floor && out.jq[k] == 0.);
+        slot.gmin = req.gmin.to_bits();
+        slot.bound = out.bound_step;
+        let n = out.f.len();
+        let (rows, jac) = self.values.split_at_mut(6 * n);
+        let (v, rest) = rows.split_at_mut(n);
+        for (v, &row) in v.iter_mut().zip(d.slots.rows.iter()) {
+            *v = req.x[row];
+        }
+        // Slice copies preserve the native bit patterns, including -0.
+        rest[..n].copy_from_slice(out.f);
+        rest[n..2 * n].copy_from_slice(out.q);
+        let (jr, rest) = jac.split_at_mut(out.jr.len());
+        let jq = &mut rest[..out.jq.len()];
+        jr.copy_from_slice(out.jr);
+        jq.copy_from_slice(out.jq);
+    }
+
+    fn affine(
+        self,
+        d: &Instance,
+        arena: &'a OsdiArena,
+        request: &DeviceEvaluation<'_>,
+    ) -> zams_osdi::InstanceEvalOutput<'a> {
+        let slot = &mut self.slots[0];
+        slot.hits += 1;
+        slot.was_hit = request.mode.limit;
+        let n = d.local.len();
+        let (rows, jac) = self.values.split_at_mut(6 * n);
+        let (split, folded) = jac.split_at_mut(2 * (jac.len() / 3));
+        let (jr, jq) = split.split_at(split.len() / 2);
+        let (base, scratch) = rows[n..].split_at_mut(2 * n);
+        let (work, zero) = scratch.split_at_mut(2 * n);
+        let scatter = arena.scatter();
+        let (f, q) = if d.local.iter().all(|&v| v == 0.) {
+            base.split_at(n)
+        } else {
+            work.copy_from_slice(base);
+            let (f, q) = work.split_at_mut(n);
+            for &(k, _) in &d.slots.static_slots {
+                let (r, c) = scatter.jacobian[k];
+                let dv = d.local[c as usize];
+                if dv != 0. {
+                    if jr[k] != 0. {
+                        f[r as usize] += jr[k] * dv;
+                    }
+                    if jq[k] != 0. {
+                        q[r as usize] += jq[k] * dv;
+                    }
+                }
+            }
+            (&*f, &*q)
+        };
+        // Keep the split derivatives for affine residuals. Reuse the folded
+        // stamp until the integration coefficient or the tangent changes.
+        let (jr, jq) = if let Some(k) = request.combined {
+            if slot.folded_k != Some(k.to_bits()) {
+                folded.copy_from_slice(jr);
+                for &(src, _) in &d.slots.charge_slots {
+                    folded[src] += k * jq[src];
+                }
+                slot.folded_k = Some(k.to_bits());
+            }
+            (&*folded, &[][..])
+        } else {
+            (jr, jq)
+        };
+        zams_osdi::InstanceEvalOutput {
+            scatter,
+            f,
+            q,
+            jr,
+            jq,
+            lim_rhs_resist: zero,
+            lim_rhs_react: zero,
+            limited: false,
+            bound_step: slot.bound,
+        }
+    }
+}
+
 struct DeviceEvaluation<'a> {
     trial: Option<TrialEvaluation<'a>>,
     x: &'a [f64],
@@ -2006,14 +2496,26 @@ impl DeviceEvaluation<'_> {
     fn mapped<'a>(
         &self,
         arena: &'a mut OsdiArena,
-        d: &Instance,
+        d: &mut Instance,
         batch_rows: Option<&[u32]>,
         flags: u32,
     ) -> Result<zams_osdi::InstanceEvalOutput<'a>> {
-        let out = if let Some(rows) = batch_rows {
-            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, self.mapped_stamp())
+        // A stateless arena has no rollback image to invalidate a local
+        // PSP chord. Fuse its derivatives at scatter during a trial so a
+        // wake or retry always evaluates the current bias.
+        let stamp = if self.trial.is_some() && self.combined.is_some() && arena.num_states() == 0 {
+            MappedStamp::Newton
         } else {
-            debug_assert!(self.combined.is_none());
+            self.mapped_stamp()
+        };
+        let out = if let Some(rows) = batch_rows {
+            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, stamp)
+        } else if let MappedStamp::Transient(k) = stamp {
+            for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
+                *v = self.x[i];
+            }
+            arena.eval_transient_stamp(&d.local, self.t, flags, self.gmin, k)
+        } else {
             arena.eval_dae_mapped(
                 self.x,
                 &d.slots.rows,
@@ -2043,12 +2545,11 @@ impl DeviceEvaluation<'_> {
             return Ok(None);
         }
         let capture = self.trial.filter(|s| {
-            d.latency == Latency::Active
-                && d.eligible
-                && !d.limit_changed
-                && self.t == s.state.end
-                && self.mode.analysis == Analysis::Tran
-                && !self.mode.limit
+            if !d.eligible || d.limit_changed || self.mode.analysis != Analysis::Tran {
+                return false;
+            }
+            let endpoint = !self.mode.limit && self.t == s.state.end;
+            d.latency == Latency::Active && endpoint
         });
         // Keep the limiter warm on a small excursion from a latent anchor.
         // INIT_LIM would forward-bias even a reverse-biased bulk junction.
@@ -2109,6 +2610,7 @@ impl DeviceEvaluation<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum StampForm {
+    Standalone,
     Absolute,
     Delta,
     TransientDelta(f64),
@@ -2166,6 +2668,7 @@ pub(super) struct Native {
     // snapshot to avoid a serial device walk when TRAL is disabled.
     non_trial_passes: u64,
     arena_stats: Vec<TralArenaStats>,
+    bypass: Option<BypassCache>,
     trial: Option<TralTrial>,
     baseline: Baseline,
     baseline_image: Option<TralImage>,
@@ -2177,11 +2680,15 @@ pub(super) struct Native {
     pub(super) q: Vec<f64>,
     lr: Vec<f64>,
     lq: Vec<f64>,
+    limiter_dirty: bool,
     pub(super) jr: Vec<f64>,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
     resist_csc: Vec<usize>,
     charge_csc: Vec<usize>,
+    // Scalar evaluation still needs the immutable reduction boundaries
+    // when parallel scatter is disabled on a batched layout.
+    plan: Arc<StampPlan>,
     colors: Option<scatter::Colors>,
     // Only empty job buffers survive between colored passes. The borrowed
     // numeric outputs stay in each arena's own scratch.
@@ -2274,7 +2781,9 @@ impl StampPlan {
             })
             .collect();
         let colors = (devices.len() >= 32)
-            .then(|| scatter::Colors::new(&devices, a.dim(), a.nnz(), jq.nnz()))
+            .then(|| {
+                scatter::Colors::build(&devices, a.dim(), a.nnz(), jq.nnz(), core.osdi_bypass())
+            })
             .flatten();
         Self {
             flow_pattern: flow.pattern.clone(),
@@ -2333,6 +2842,9 @@ impl Native {
                 Instance::new(l, slots, &arenas.devices, i, vec![0.; l.rows.len()])
             })
             .collect();
+        let bypass = core
+            .osdi_bypass()
+            .then(|| BypassCache::new(core, &arenas.devices));
         drop(arenas);
         let linear_charge = jq_slots
             .iter()
@@ -2345,6 +2857,7 @@ impl Native {
         }
         Self {
             pool,
+            bypass,
             trial: None,
             baseline: Baseline::default(),
             baseline_image: None,
@@ -2362,6 +2875,7 @@ impl Native {
                 .colors
                 .as_ref()
                 .map_or_else(Vec::new, scatter::Colors::stamps),
+            plan,
             devices,
             resist_csc,
             charge_csc,
@@ -2371,6 +2885,7 @@ impl Native {
             q: vec![0.; n],
             lr: vec![0.; n],
             lq: vec![0.; n],
+            limiter_dirty: false,
             jr: vec![0.; a.nnz()],
             jq,
             jq_slots,
@@ -2403,31 +2918,44 @@ impl Native {
             local.fill(0.);
             *device = Instance::new(layout, &device.slots, &arenas, i, local);
         }
+        self.bypass = core.osdi_bypass().then(|| BypassCache::new(core, &arenas));
         *self.pool.lock().unwrap() = Arenas::new(arenas);
     }
 
     pub(super) fn reset_tral_stats(&mut self, totals: TralStats) {
         self.tral_stats = totals;
         self.non_trial_passes = 0;
+        self.reset_bypass();
+        if let Some(cache) = &mut self.bypass {
+            for slot in &mut cache.slots {
+                slot.hits = 0;
+            }
+        }
         self.arena_stats.fill(TralArenaStats::default());
     }
 
     pub(super) fn tral_arena_stats(&self) -> Vec<TralArenaStats> {
         self.arena_stats
             .iter()
-            .map(|s| TralArenaStats {
-                active_evals: s.active_evals + self.non_trial_passes,
-                latent_hits: s.latent_hits,
+            .enumerate()
+            .map(|(i, s)| {
+                let hits = self.bypass.as_ref().map_or(0, |b| b.slots[i].hits);
+                TralArenaStats {
+                    active_evals: s.active_evals + self.non_trial_passes - hits,
+                    latent_hits: s.latent_hits + hits,
+                }
             })
             .collect()
     }
 
     pub(super) fn discard_trial(&mut self) {
+        self.reset_bypass();
         self.generation = None;
         self.sample_affine = false;
         self.trial = None;
         self.baseline_image = None;
         self.affine_stamp = false;
+        self.combined_jacobian = false;
         self.baseline.valid = false;
     }
 
@@ -2626,12 +3154,36 @@ impl Native {
     ) -> Result<()> {
         let pool = self.pool.clone();
         let mut arenas = pool.lock().unwrap();
-        self.eval_locked(t, x, mode, gmin, need_jacobian, &mut arenas)
+        self.eval_stamp(
+            t,
+            x,
+            mode,
+            gmin,
+            need_jacobian,
+            &mut arenas,
+            StampForm::Standalone,
+        )
     }
     // Combined stamps may contain a local chord correction. Only a fresh
     // device evaluation without limiter history can supply an exact sample.
     fn full_newton_residual(&self, arenas: &Arenas) -> bool {
-        self.trial.is_none() && !self.combined_jacobian && arenas.snapshot_devices.is_empty()
+        self.bypass.is_none()
+            && self.trial.is_none()
+            && !self.combined_jacobian
+            && arenas.snapshot_devices.is_empty()
+    }
+
+    // A retry or restored stateless snapshot can revisit the same stage
+    // time without changing the arena generation.
+    fn reset_bypass(&mut self) {
+        if let Some(cache) = &mut self.bypass {
+            cache.reset();
+        }
+    }
+
+    #[cfg(test)]
+    fn bypass_hits(&self) -> u64 {
+        self.bypass.as_ref().map_or(0, |cache| cache.hits)
     }
 
     pub(super) fn can_modify_newton(&self, arenas: &Arenas, pure_transient: bool) -> bool {
@@ -2653,7 +3205,7 @@ impl Native {
     }
 
     pub(super) fn has_limit_correction(&self) -> bool {
-        self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
+        self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
     }
 
     pub(super) fn reuse_newton_residual(
@@ -2729,6 +3281,10 @@ impl Native {
             }
             self.eval_locked(t, x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
         }
+        if let Some(cache) = &mut self.bypass {
+            cache.at_endpoint = self.trial.is_none();
+            cache.checked_unlimited = false;
+        }
         Ok((current, stateful.then(|| arenas.native_snapshot())))
     }
     pub(super) fn capacitance(&self) -> Matrix {
@@ -2778,13 +3334,17 @@ impl Native {
     }
 
     pub(super) fn changed_columns(&self) -> Option<&[usize]> {
-        self.trial.as_ref().map(|_| self.active_columns.as_slice())
+        if self.trial.is_some() {
+            Some(&self.active_columns)
+        } else {
+            self.bypass.as_ref()?.columns.as_deref()
+        }
     }
 
     // Outside TRAL the Newton stamp is already eligible. Within TRAL,
     // require a frozen affine network with no active Jacobian columns.
     pub(super) fn can_check_chord(&self) -> bool {
-        self.changed_columns().is_none_or(<[usize]>::is_empty)
+        self.trial.is_none() || self.active_columns.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2797,107 +3357,102 @@ impl Native {
         affine_stamp: bool,
         exact: bool,
         arenas: &mut Arenas,
-    ) -> Result<()> {
-        let trial = self.trial.as_mut();
+    ) -> Result<bool> {
+        let trial = self.trial.as_mut().unwrap();
         self.tral_stats.total_device_evals += self.devices.len() as u64;
-        if let Some(trial) = trial {
-            if let Some(image) = &trial.image {
-                let new_time = trial.checked_time_bits != Some(t.to_bits());
-                let mut checked: Option<(&Anchor, zams_osdi::InstanceEvalOutput<'_>)> = None;
-                for (i, ((d, anchor), arena)) in self
-                    .devices
-                    .iter_mut()
-                    .zip(image.anchors.iter())
-                    .zip(&mut arenas.devices)
-                    .enumerate()
-                {
-                    if d.latency == Latency::Active {
-                        checked = None;
-                        continue;
-                    }
-                    let anchor = anchor.as_ref().unwrap();
-                    let mut inside =
-                        mode.analysis == Analysis::Tran && !mode.init && anchor.gmin == gmin;
-                    let scatter = if inside && d.check_time && new_time {
-                        // F or Q can change after the purity probes. At zero
-                        // bias only a slope may change. Check the complete
-                        // stamp once per distinct stage time.
-                        // Parallel copies with identical setup and anchor bias
-                        // can use the same probe. Validate each stamp separately.
-                        if !d.same_as_previous
-                            || !checked.as_ref().is_some_and(|(prev, _)| {
-                                prev.rows
-                                    .iter()
-                                    .zip(&anchor.rows)
-                                    .all(|(a, b)| a[0].to_bits() == b[0].to_bits())
-                            })
-                        {
-                            for (v, row) in d.local.iter_mut().zip(&anchor.rows) {
-                                *v = row[0];
-                            }
-                            let out = arena
-                                .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, true)
-                                .map_err(native_error)?;
-                            self.arena_stats[i].active_evals += 1;
-                            self.tral_stats.active_evals += 1;
-                            self.tral_stats.total_device_evals += 1;
-                            checked = Some((anchor, out));
-                        }
-                        let (_, out) = checked.as_ref().unwrap();
-                        inside = anchor.matches_stamp(&d.slots.static_slots, out);
-                        out.scatter
-                    } else {
-                        checked = None;
-                        arena.scatter()
-                    };
-                    if inside
-                        && anchor.in_region(
-                            x,
-                            &d.slots.rows,
-                            &scatter.local_is_flow,
-                            &mut d.local,
-                            !affine_stamp && !exact,
-                            trial.config.rho_v,
-                        )
-                    {
-                        d.used_anchor |= !exact;
-                    } else {
-                        d.wake(&mut self.tral_stats);
-                        self.baseline.valid = false;
-                    }
-                }
-                trial.checked_time_bits = Some(t.to_bits());
-            }
-            for j in self.active_columns.drain(..) {
-                self.marked_columns[j] = false;
-            }
-            let mut hits = 0;
-            for (d, stats) in self.devices.iter().zip(&mut self.arena_stats) {
-                if d.latency != Latency::Active {
-                    if exact {
-                        stats.active_evals += 1;
-                        self.tral_stats.certify_evals += 1;
-                    } else {
-                        stats.latent_hits += 1;
-                        hits += 1;
-                    }
+        if let Some(image) = &trial.image {
+            let new_time = trial.checked_time_bits != Some(t.to_bits());
+            let mut checked: Option<(&Anchor, zams_osdi::InstanceEvalOutput<'_>)> = None;
+            for (i, ((d, anchor), arena)) in self
+                .devices
+                .iter_mut()
+                .zip(image.anchors.iter())
+                .zip(&mut arenas.devices)
+                .enumerate()
+            {
+                if d.latency == Latency::Active {
+                    checked = None;
                     continue;
                 }
-                stats.active_evals += 1;
-                for &j in &d.slots.columns {
-                    if !self.marked_columns[j] {
-                        self.marked_columns[j] = true;
-                        self.active_columns.push(j);
+                let anchor = anchor.as_ref().unwrap();
+                let mut inside =
+                    mode.analysis == Analysis::Tran && !mode.init && anchor.gmin == gmin;
+                let scatter = if inside && d.check_time && new_time {
+                    // F or Q can change after the purity probes. At zero
+                    // bias only a slope may change. Check the complete
+                    // stamp once per distinct stage time.
+                    // Parallel copies with identical setup and anchor bias
+                    // can use the same probe. Validate each stamp separately.
+                    if !d.same_as_previous
+                        || !checked.as_ref().is_some_and(|(prev, _)| {
+                            prev.rows
+                                .iter()
+                                .zip(&anchor.rows)
+                                .all(|(a, b)| a[0].to_bits() == b[0].to_bits())
+                        })
+                    {
+                        for (v, row) in d.local.iter_mut().zip(&anchor.rows) {
+                            *v = row[0];
+                        }
+                        let out = arena
+                            .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, true)
+                            .map_err(native_error)?;
+                        self.arena_stats[i].active_evals += 1;
+                        self.tral_stats.active_evals += 1;
+                        self.tral_stats.total_device_evals += 1;
+                        checked = Some((anchor, out));
                     }
+                    let (_, out) = checked.as_ref().unwrap();
+                    inside = anchor.matches_stamp(&d.slots.static_slots, out);
+                    out.scatter
+                } else {
+                    checked = None;
+                    arena.scatter()
+                };
+                if inside
+                    && anchor.in_region(
+                        x,
+                        &d.slots.rows,
+                        &scatter.local_is_flow,
+                        &mut d.local,
+                        !affine_stamp && !exact,
+                        trial.config.rho_v,
+                    )
+                {
+                    d.used_anchor |= !exact;
+                } else {
+                    d.wake(&mut self.tral_stats);
+                    self.baseline.valid = false;
                 }
             }
-            self.tral_stats.latent_hits += hits;
-            self.tral_stats.active_evals += self.devices.len() as u64 - hits;
-        } else {
-            self.non_trial_passes += 1;
-            self.tral_stats.active_evals += self.devices.len() as u64;
+            trial.checked_time_bits = Some(t.to_bits());
         }
-        Ok(())
+        for j in self.active_columns.drain(..) {
+            self.marked_columns[j] = false;
+        }
+        let mut hits = 0;
+        for (d, stats) in self.devices.iter().zip(&mut self.arena_stats) {
+            if d.latency != Latency::Active {
+                if exact {
+                    stats.active_evals += 1;
+                    self.tral_stats.certify_evals += 1;
+                } else {
+                    stats.latent_hits += 1;
+                    hits += 1;
+                }
+                continue;
+            }
+            stats.active_evals += 1;
+            for &j in &d.slots.columns {
+                if !self.marked_columns[j] {
+                    self.marked_columns[j] = true;
+                    self.active_columns.push(j);
+                }
+            }
+        }
+        self.tral_stats.latent_hits += hits;
+        self.tral_stats.active_evals += self.devices.len() as u64 - hits;
+        Ok(hits != 0)
     }
     pub(super) fn eval_locked(
         &mut self,
@@ -2921,15 +3476,63 @@ impl Native {
         arenas: &mut Arenas,
         form: StampForm,
     ) -> Result<()> {
-        let delta = !matches!(form, StampForm::Absolute);
+        let delta = matches!(form, StampForm::Delta | StampForm::TransientDelta(_));
         let exact = self.certify() && !need_jacobian;
+        let bypass =
+            self.bypass.is_some() && self.trial.is_none() && mode.analysis == Analysis::Tran;
+        let stage = arenas.stage.get();
+        if mode.analysis != Analysis::Tran {
+            self.reset_bypass();
+        }
+        let mut policy = None;
+        if let Some(cache) = self.bypass.as_mut().filter(|_| bypass) {
+            // Consume the key before callbacks. Discard partial writes on
+            // the next pass if an error prevents publishing a new key.
+            let last = cache.last.take();
+            if last.is_none() {
+                for slot in &mut cache.slots {
+                    slot.valid = false;
+                }
+            }
+            cache.at_endpoint = false;
+            let same_stage = last == Some((stage, t.to_bits()));
+            let declined = same_stage && mode.limit && cache.checked_unlimited;
+            if declined {
+                self.generation = None;
+                arenas.restore(&self.residual_history)?;
+                if cache.checking != 0 {
+                    self.tral_stats.wake_events += cache.checking;
+                    self.tral_stats.defect_wakes += 1;
+                }
+            }
+            // The next stage may use a clean tangent even at iteration zero.
+            // A declined balance needs a fresh stamp at the retained iterate.
+            if last.is_some() && !declined && !mode.init {
+                policy = match form {
+                    StampForm::Standalone => (same_stage && mode.limit && need_jacobian).then_some(
+                        BypassPolicy::Standalone {
+                            radius: cache.standalone_radius,
+                        },
+                    ),
+                    _ => Some(BypassPolicy::Transient {
+                        reltol: cache.reltol,
+                    }),
+                };
+            }
+            cache.checked_unlimited = !mode.limit && !mode.init;
+            cache.checking = if same_stage && cache.checked_unlimited {
+                cache.hits
+            } else {
+                0
+            };
+        }
         if !mode.limit
             && !mode.init
             && !self.limited
             && self.same_sample(t, x, mode.analysis, gmin, arenas)
         {
             let stale = exact && self.sample_affine;
-            if !stale && (!need_jacobian || self.has_jacobian) {
+            if !bypass && !stale && (!need_jacobian || self.has_jacobian) {
                 return Ok(());
             }
             // A Jacobian upgrade replaces the residual callback at this point.
@@ -2942,12 +3545,18 @@ impl Native {
         let start = Instant::now();
         arenas.invalidate()?;
         // Replay these inputs for a Jacobian upgrade or endpoint recheck.
-        if !need_jacobian && !mode.limit {
+        if !mode.limit && (!need_jacobian || bypass) {
             arenas.save_history(&mut self.residual_history, self.workers)?;
         }
-        let fresh = self.colors.is_some() && self.trial.is_none();
+        // FIRST writes are valid only when no anchor can mask a device.
+        // Combining derivatives is independent of that optimization. Use
+        // the same per-descriptor rounding in scalar and colored trials.
+        let colored = self.colors.is_some();
+        let fresh = colored && self.trial.is_none();
         let combined = match form {
-            StampForm::TransientDelta(k) if k != 0. && fresh && mode.limit && need_jacobian => {
+            StampForm::TransientDelta(k)
+                if k != 0. && (colored || self.trial.is_some()) && mode.limit && need_jacobian =>
+            {
                 Some(k)
             }
             _ => None,
@@ -2960,19 +3569,43 @@ impl Native {
             self.current_scale.fill(0.);
             self.f.fill(0.);
             self.q.fill(0.);
+        }
+        // Only limited passes write corrections. A fresh limited pass
+        // overwrites every owned slot, even after a partial callback failure.
+        if self.limiter_dirty && !(fresh && mode.limit) {
             self.lr.fill(0.);
             self.lq.fill(0.);
         }
-        let incremental = self
-            .trial
-            .as_ref()
-            .is_some_and(|s| s.config.enable_incremental_scatter);
+        self.limiter_dirty = mode.limit;
+        let incremental = !exact
+            && self
+                .trial
+                .as_ref()
+                .is_some_and(|s| s.config.enable_incremental_scatter);
         let affine_stamp = incremental && mode.limit && need_jacobian && !delta;
-        self.select_latent(t, x, mode, gmin, affine_stamp, exact, arenas)?;
+        let latent = if self.trial.is_some() {
+            self.select_latent(t, x, mode, gmin, affine_stamp, exact, arenas)?
+        } else {
+            self.non_trial_passes += 1;
+            self.tral_stats.total_device_evals += self.devices.len() as u64;
+            self.tral_stats.active_evals += self.devices.len() as u64;
+            false
+        };
+        let grain = if self.bypass.is_some() {
+            self.colors.as_ref().map_or(64, scatter::Colors::grain)
+        } else {
+            64
+        };
+        let mut cache = self.bypass.as_mut().filter(|_| bypass);
+        let mut slab = cache.as_mut().map(|cache| cache.prepare(policy));
+        let mut hits = 0;
+        let mut checked = 0;
+        let affine_stamp = affine_stamp && latent;
         let trial = self.trial.as_ref();
+        let incremental = incremental && latent;
         let jq = &mut self.jq_csc;
         // For a Newton stamp J*x - (f0 + J*(x-v0)) equals J*v0 - f0.
-        // Certified candidate checks always evaluate native flow and charge.
+        // Candidate checks require exact flow and charge at the sampled bias.
         self.affine_stamp = affine_stamp;
         let rebuild = incremental && !self.baseline.valid && need_jacobian;
         if need_jacobian {
@@ -2981,7 +3614,9 @@ impl Native {
             }
             if !fresh {
                 self.jr.fill(0.);
-                jq.fill(0.);
+                if combined.is_none() {
+                    jq.fill(0.);
+                }
             }
         }
         let flags = match mode.analysis {
@@ -3003,69 +3638,33 @@ impl Native {
             affine_stamp,
             combined,
         };
-        let colored = self.colors.is_some();
+        let mut buffers = scatter::Buffers {
+            flow: &mut self.f,
+            lim: &mut self.lr,
+            scale: &mut self.current_scale,
+            charge: &mut self.q,
+            qlim: &mut self.lq,
+            jr: &mut self.jr,
+            jq,
+        };
         if let Some(colors) = &mut self.colors {
-            let buffers = scatter::Buffers {
-                flow: &mut self.f,
-                lim: &mut self.lr,
-                scale: &mut self.current_scale,
-                charge: &mut self.q,
-                qlim: &mut self.lq,
-                jr: &mut self.jr,
-                jq,
-            };
-            let workers = workers_for(self.workers, self.devices.len(), 64);
-            (self.limited, self.bound_step) = colors.run(
+            let workers = workers_for(self.workers, self.devices.len(), grain);
+            (self.limited, self.bound_step, hits, checked) = colors.run(
                 &mut self.devices,
                 &mut arenas.devices,
                 &mut self.stamps,
+                slab.take(),
                 charges,
                 buffers,
                 workers,
                 endpoint,
                 &request,
             )?;
-        }
-        if !colored || trial.is_some() {
-            let mut scatter = |i: usize,
-                               d: &Instance,
-                               out: Option<zams_osdi::InstanceEvalOutput<'_>>,
-                               local: &mut [f64]| {
-                let Some(out) = out else {
-                    let anchor = trial.unwrap().image.as_ref().unwrap().anchors[i]
-                        .as_ref()
-                        .unwrap();
-                    if let Some(h) = anchor.bound {
-                        self.bound_step = self.bound_step.min(h);
-                    }
-                    if !affine_stamp {
-                        for (((&r, &qr), &[f, q]), lq) in d
-                            .slots
-                            .rows
-                            .iter()
-                            .zip(&d.slots.charge_rows)
-                            .zip(&d.affine)
-                            .zip(local)
-                        {
-                            self.f[r] += f;
-                            self.current_scale[r] += f.abs();
-                            inject(&mut self.q, qr, q);
-                            *lq = q;
-                        }
-                    }
-                    if rebuild {
-                        self.baseline
-                            .add(anchor, &d.slots.rows, &d.slots.charge_rows);
-                    } else if need_jacobian && !incremental {
-                        for term in &anchor.terms {
-                            self.jr[term.static_slot] += term.jr;
-                            if let Some(slot) = term.charge_slot {
-                                jq[slot] += term.jq;
-                            }
-                        }
-                    }
-                    return;
-                };
+        } else {
+            let mut scatter = |d: &Instance,
+                               out: &zams_osdi::InstanceEvalOutput<'_>,
+                               local: &mut [f64],
+                               dst: &mut scatter::Buffers<'_>| {
                 let _scatter = eval
                     .as_ref()
                     .and_then(|_| crate::profiling::Stage::Scatter.enter());
@@ -3079,25 +3678,36 @@ impl Native {
                 if !endpoint && matches!(form, StampForm::TransientDelta(_)) && mode.limit {
                     for (k, &i) in d.slots.rows.iter().enumerate() {
                         debug_assert_eq!(d.slots.charge_rows[k], Node(i));
-                        self.f[i] += out.f[k];
-                        self.lr[i] += out.lim_rhs_resist[k];
-                        self.q[i] += out.q[k];
-                        self.lq[i] += out.lim_rhs_react[k];
+                        dst.flow[i] += out.f[k];
+                        dst.lim[i] += out.lim_rhs_resist[k];
+                        dst.charge[i] += out.q[k];
+                        dst.qlim[i] += out.lim_rhs_react[k];
                     }
                 } else {
                     local.copy_from_slice(out.q);
                     for (k, &i) in d.slots.rows.iter().enumerate() {
-                        self.f[i] += out.f[k];
-                        self.current_scale[i] += out.f[k].abs();
+                        dst.flow[i] += out.f[k];
+                        dst.scale[i] += out.f[k].abs();
                         let row = d.slots.charge_rows[k];
-                        inject(&mut self.q, row, out.q[k]);
+                        inject(dst.charge, row, out.q[k]);
                         if mode.limit {
-                            self.lr[i] += out.lim_rhs_resist[k];
-                            inject(&mut self.lq, row, out.lim_rhs_react[k]);
+                            dst.lim[i] += out.lim_rhs_resist[k];
+                            inject(dst.qlim, row, out.lim_rhs_react[k]);
                         }
                     }
                 }
                 if !need_jacobian {
+                    return;
+                }
+                if let Some(k) = combined {
+                    let mut reactive = d.slots.charge_slots.iter().peekable();
+                    for &(src, slot) in &d.slots.static_slots {
+                        let mut v = out.jr[src];
+                        if !out.jq.is_empty() && reactive.next_if(|&&(j, _)| j == src).is_some() {
+                            v += k * out.jq[src];
+                        }
+                        dst.jr[slot] += v;
+                    }
                     return;
                 }
                 // Reactive slots are a descriptor-ordered subset. When
@@ -3106,26 +3716,129 @@ impl Native {
                 if d.slots.static_slots.len() == d.slots.charge_slots.len() {
                     for (&(k, r), &(_, q)) in d.slots.static_slots.iter().zip(&d.slots.charge_slots)
                     {
-                        self.jr[r] += out.jr[k];
-                        jq[q] += out.jq[k];
+                        dst.jr[r] += out.jr[k];
+                        dst.jq[q] += out.jq[k];
                     }
                 } else {
                     for &(k, slot) in &d.slots.static_slots {
-                        self.jr[slot] += out.jr[k];
+                        dst.jr[slot] += out.jr[k];
                     }
                     for &(k, slot) in &d.slots.charge_slots {
-                        jq[slot] += out.jq[k];
+                        dst.jq[slot] += out.jq[k];
                     }
                 }
             };
-            for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate() {
+            if let Some(order) = self.plan.colors.as_ref().filter(|_| trial.is_some()) {
+                // Evaluate serially in netlist order, including error precedence.
+                let mut outputs = Vec::with_capacity(self.devices.len());
+                for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate()
+                {
+                    outputs.push(request.evaluate(i, arena, d, None)?);
+                }
+                order.scalar_order(&mut buffers, &request, |range, local, dst| {
+                    let mut local = &mut charges[local];
+                    for i in range {
+                        let d = &self.devices[i];
+                        let (q, rest) = local.split_at_mut(d.slots.rows.len());
+                        local = rest;
+                        if let Some(out) = &outputs[i] {
+                            scatter(d, out, q, dst);
+                        }
+                    }
+                });
+            } else {
+                for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate()
+                {
+                    let (local, rest) = charges.split_at_mut(d.slots.rows.len());
+                    charges = rest;
+                    if let Some(slab) = &mut slab {
+                        let mut entry = slab.take(1);
+                        if entry.matches(0, d, &request) {
+                            hits += 1;
+                            let out = entry.affine(d, arena, &request);
+                            scatter(d, &out, local, &mut buffers);
+                        } else {
+                            let out = arena
+                                .eval_dae_mapped(
+                                    x,
+                                    &d.slots.rows,
+                                    t,
+                                    flags,
+                                    gmin,
+                                    request.need_jacobian,
+                                )
+                                .map_err(native_error)?;
+                            checked += u64::from(entry.observe(d, &request, &out));
+                            scatter(d, &out, local, &mut buffers);
+                        }
+                    } else if let Some(out) = request.evaluate(i, arena, d, None)? {
+                        scatter(d, &out, local, &mut buffers);
+                    }
+                }
+            }
+        }
+        if let Some(cache) = cache {
+            self.tral_stats.active_evals -= hits;
+            self.tral_stats.latent_hits += hits;
+            if cache.checking != 0 {
+                cache.checking = checked;
+                self.tral_stats.certify_evals += checked;
+            }
+            if self.limited && !mode.limit {
+                return Err(error("limited OSDI bypass endpoint"));
+            }
+            cache.last = Some((stage, t.to_bits()));
+            cache.hits = hits;
+        }
+        // Both paths add anchors in instance order after the active
+        // reduction, including the ordered private sums for shared rails.
+        if latent {
+            let mut charges = self.local_charge.as_mut_slice();
+            for (i, d) in self.devices.iter().enumerate() {
                 let (local, rest) = charges.split_at_mut(d.slots.rows.len());
                 charges = rest;
-                if !colored {
-                    let out = request.evaluate(i, arena, d, None)?;
-                    scatter(i, d, out, local);
-                } else if request.use_affine(d) {
-                    scatter(i, d, None, local);
+                if !request.use_affine(d) {
+                    continue;
+                }
+                let anchor = trial.unwrap().image.as_ref().unwrap().anchors[i]
+                    .as_ref()
+                    .unwrap();
+                if let Some(h) = anchor.bound {
+                    self.bound_step = self.bound_step.min(h);
+                }
+                if !affine_stamp {
+                    for (((&r, &qr), &[f, q]), lq) in d
+                        .slots
+                        .rows
+                        .iter()
+                        .zip(&d.slots.charge_rows)
+                        .zip(&d.affine)
+                        .zip(local)
+                    {
+                        self.f[r] += f;
+                        self.current_scale[r] += f.abs();
+                        inject(&mut self.q, qr, q);
+                        *lq = q;
+                    }
+                }
+                if rebuild {
+                    self.baseline
+                        .add(anchor, &d.slots.rows, &d.slots.charge_rows);
+                } else if let Some(k) = combined.filter(|_| !incremental) {
+                    for term in &anchor.terms {
+                        let mut v = term.jr;
+                        if term.charge_slot.is_some() {
+                            v += k * term.jq;
+                        }
+                        self.jr[term.static_slot] += v;
+                    }
+                } else if need_jacobian && !incremental {
+                    for term in &anchor.terms {
+                        self.jr[term.static_slot] += term.jr;
+                        if let Some(slot) = term.charge_slot {
+                            jq[slot] += term.jq;
+                        }
+                    }
                 }
             }
         }
@@ -3133,11 +3846,20 @@ impl Native {
             self.baseline.valid = true;
         }
         if incremental && need_jacobian && !affine_stamp {
-            for (v, base) in self.jr.iter_mut().zip(&self.baseline.jr) {
-                *v += base;
-            }
-            for (v, base) in jq.iter_mut().zip(&self.baseline.jq) {
-                *v += base;
+            let resist = self.jr.iter_mut().zip(&self.baseline.jr);
+            if let Some(k) = combined {
+                // Keep the reusable baseline split. A retry or a later
+                // stage may use the same anchors with a different k.
+                for ((v, &g), &slot) in resist.zip(&self.charge_at_resist) {
+                    *v += g + k * self.baseline.jq[slot];
+                }
+            } else {
+                for (v, base) in resist {
+                    *v += base;
+                }
+                for (v, base) in jq.iter_mut().zip(&self.baseline.jq) {
+                    *v += base;
+                }
             }
         }
         if need_jacobian && !delta {
@@ -3295,7 +4017,23 @@ impl Native {
         self.pool.lock().unwrap().snapshots()
     }
     pub(super) fn restore(&mut self, s: &[(usize, zams_osdi::OsdiStateSnapshot)]) -> Result<()> {
-        self.pool.lock().unwrap().restore(s)
+        let mut arenas = self.pool.lock().unwrap();
+        if let Some(cache) = &mut self.bypass {
+            // The integrator hands back the just-sampled image even on
+            // ordinary forward steps. No limiter history changes in that
+            // case. Every actual restore discards the cached tangents.
+            if cache.at_endpoint
+                && self.generation == Some(arenas.generation)
+                && arenas.images[0]
+                    .as_deref()
+                    .is_some_and(|image| std::ptr::eq(image, s))
+            {
+                cache.at_endpoint = false;
+                return Ok(());
+            }
+            cache.reset();
+        }
+        arenas.restore(s)
     }
 }
 
@@ -4072,6 +4810,84 @@ mod tests {
     }
 
     #[test]
+    fn tral_colors_combined_matches_scalar_after_partial_wake() -> Result<()> {
+        let mut b = delayed_resistor("quadratic")?;
+        let quiet = b.node("quiet");
+        let ramp = b.node("ramp");
+        let common = b.node("common");
+        // The first writer to the shared diagonal stays latent. The
+        // following writer wakes, then a rejected trial is retried at
+        // the old bias. The final coefficient stresses rail rounding.
+        for i in 0..1280 {
+            let pin = if i % 2 == 0 { quiet } else { ramp };
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, common], 27.)?;
+        }
+        let c = b.build()?;
+        let mut x = c.initial();
+        x[quiet.0] = 0.125;
+        x[ramp.0] = 0.25;
+        x[common.0] = -0.;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        n.begin_trial(Default::default(), None, 0., false);
+        n.eval(0., &x, EvalMode::SAMPLE, 0., false)?;
+        let image = n.finish_trial().unwrap();
+        let pool = n.pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        let mut run = |n: &mut Native, workers, incremental| -> Result<_> {
+            n.set_workers(workers);
+            let cfg = TralConfig {
+                enable_incremental_scatter: incremental,
+                ..Default::default()
+            };
+            let mut bits = Vec::new();
+            for retry in [false, true] {
+                n.begin_trial(cfg, Some(&image), 1., false);
+                let mut bias = x.clone();
+                for k in [4., 8., 16., 17.3] {
+                    if !retry && k == 8. {
+                        bias[ramp.0] += 0.125;
+                    }
+                    n.eval_stamp(
+                        1.,
+                        &bias,
+                        EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                        0.,
+                        true,
+                        &mut arenas,
+                        StampForm::TransientDelta(k),
+                    )?;
+                    assert!(n.combined_jacobian);
+                    assert!(n.has_latent());
+                    assert_eq!(n.active_columns.is_empty(), retry || k == 4.);
+                    let slope = |v| 2f64.powi(-26) + k * 2f64.powi(-19) * v;
+                    let diag = n.devices[0].slots.static_slots.last().unwrap().1;
+                    if k <= 16. {
+                        assert_eq!(n.jr[diag], 640. * (slope(x[quiet.0]) + slope(bias[ramp.0])));
+                    }
+                    for values in [&n.f, &n.q, &n.lr, &n.lq, &n.jr] {
+                        bits.extend(values.iter().map(|v| v.to_bits()));
+                    }
+                }
+                n.discard_trial();
+            }
+            Ok(bits)
+        };
+        for incremental in [false, true] {
+            let colors = n.colors.take().unwrap();
+            let expected = run(n, 1, incremental)?;
+            n.colors = Some(colors);
+            for workers in [1, 20] {
+                assert_eq!(run(n, workers, incremental)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tral_arena_stats_follow_instance_order_and_match_across_workers() -> Result<()> {
         let mut b = CircuitBuilder::new();
         unsafe { b.load_osdi_library(mock_fixture::compile_mock("tnom"))? };
@@ -4720,13 +5536,25 @@ mod tests {
 
     #[test]
     fn steady_state_scatter_reuses_storage_on_every_worker() -> Result<()> {
+        check_scatter_allocations(false)
+    }
+
+    #[test]
+    fn osdi_bypass_reuses_storage_on_every_worker() -> Result<()> {
+        check_scatter_allocations(true)
+    }
+
+    fn check_scatter_allocations(bypass: bool) -> Result<()> {
         use crate::circuit::workspace_tests::ALLOCATIONS;
 
         let mut b = mock_mos_builder()?;
+        b.set_osdi_bypass(bypass);
         let rail = b.node("rail");
         // Shared rail, repeated coordinates, conflicting adjacent batches
         // and a final partial evaluation job.
-        let nodes: Vec<_> = (0..=643).map(|i| b.node(&format!("g{i}"))).collect();
+        let nodes: Vec<_> = (0..=20 * 64 + 3)
+            .map(|i| b.node(&format!("g{i}")))
+            .collect();
         for pins in nodes.windows(2) {
             b.add_osdi_instance(
                 "mos4",
@@ -4779,7 +5607,10 @@ mod tests {
                 Ok(())
             })?;
             assert!(counts.iter().all(|&v| v == 0), "{workers}T {counts:?}");
-            assert!(n.stamps.iter().all(Vec::is_empty));
+            assert!(n
+                .stamps
+                .iter_mut()
+                .all(|slot| slot.get_mut().unwrap().is_idle()));
             assert!(n.lr.iter().chain(&n.lq).all(|v| v.to_bits() == 0));
         }
         Ok(())

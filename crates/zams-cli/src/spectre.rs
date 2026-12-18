@@ -57,7 +57,9 @@ fn merge_config(
     let Some((block, origin)) = embedded else {
         return Ok(external);
     };
-    let config = external.unwrap_or_default().with_embedded(&block);
+    let config = external
+        .unwrap_or_default()
+        .with_embedded_at(&block, &origin.file);
     Ok(Some(config.map_err(|e| located(Some(&origin), e))?))
 }
 

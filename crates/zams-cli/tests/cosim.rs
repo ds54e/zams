@@ -12,6 +12,9 @@ mod executable;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
+#[path = "cosim/verilator.rs"]
+mod verilator;
+
 #[path = "support/xezim.rs"]
 mod xezim;
 
@@ -24,8 +27,17 @@ impl Bench {
         fs::write(self.0.join(name), text).unwrap()
     }
     fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(&self.0).args(args);
+        if args
+            .windows(2)
+            .any(|pair| pair == ["--sv-backend", "verilator"])
+        {
+            verilator::configure(&mut cmd);
+        }
         for key in [
             "ZAMS_SV_BACKEND",
             "XEZIM_SV_BACKEND",
@@ -35,7 +47,7 @@ impl Bench {
         ] {
             cmd.env_remove(key);
         }
-        cmd.output().unwrap()
+        cmd
     }
     fn cosim(&self, circuit: &str, extra: &[&str]) -> Output {
         self.cosim_top(circuit, "sar", extra)
@@ -359,7 +371,7 @@ fn rejects_bad_maps_unsupported_backends_and_incomplete_sessions() {
         assert!(!b.cosim("sar.cir", &[]).status.success());
     }
     b.put("map.json", map);
-    for backend in ["auto", "verilator"] {
+    for backend in ["auto", "unknown"] {
         let out = b.cosim("sar.cir", &["--sv-backend", backend]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported SV backend"));
@@ -1103,27 +1115,38 @@ module sar(input sense, output reg q = 0);
     always @(posedge clk) q <= sense;
 endmodule",
     );
-    let mut baseline = None;
-    for mode in ["sampled", "event"] {
-        let wave = format!("{mode}.xwf2");
-        let log = format!("{mode}.events");
-        success(b.cosim(
-            "ramp.sp",
-            &[
-                "--mode",
-                mode,
-                "--wave-grid",
-                "uniform",
-                "--wave",
-                &wave,
-                "--event-log",
-                &log,
-            ],
-        ));
-        let q = column(&mut b.wave(&wave), "d(q)");
-        assert_eq!(&q[9..=10], &[0., 1.], "{mode}");
-        let trace = (b.bytes(&wave), b.bytes(&log));
-        assert_eq!(baseline.get_or_insert_with(|| trace.clone()), &trace);
+    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+    peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
+    if verilator::available() {
+        peers.push(("verilator", "verilator".into()));
+    }
+    for (backend, bin) in peers {
+        for mode in ["sampled", "event"] {
+            let id = format!("{backend}-{mode}");
+            b.recording(
+                "ramp.sp",
+                "sar",
+                &id,
+                &[
+                    "--sv-backend",
+                    backend,
+                    "--sv-bin",
+                    bin.to_str().unwrap(),
+                    "--mode",
+                    mode,
+                    "--wave-grid",
+                    "uniform",
+                ],
+            );
+            let q = column(&mut b.wave(&format!("{id}.xwf2")), "d(q)");
+            assert_eq!(&q[9..=10], &[0., 1.], "{id}");
+            for ext in ["events", "xwf2"] {
+                assert!(
+                    b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus-sampled.{ext}")),
+                    "{id} {ext}"
+                );
+            }
+        }
     }
 }
 
@@ -1551,6 +1574,51 @@ mod spice_top;
 mod open_pdk;
 
 #[test]
+fn ie_report_resolves_manifest_and_library_relative_to_config() {
+    let b = Bench::new();
+    fs::create_dir(b.0.join("sub")).unwrap();
+    b.put("sub/Veryl.toml", "[project]\nname='ctrl'\nversion='0.1.0'");
+    b.put(
+        "sub/io.vams",
+        "connectmodule tx(input logic d, output electrical a);
+        parameter real vsup=1.8, rhi=73;
+    endconnectmodule",
+    );
+    b.put(
+        "sub/views.cfg",
+        r#"amsd {
+        config inst=U project="Veryl.toml" top=Ctrl
+        ie scope=U source="io.vams" connectmodule=tx
+    }"#,
+    );
+    b.put(
+        "map.json",
+        r#"{"d2a":[{"port":"drive","node":"pad","instance":"U"}]}"#,
+    );
+
+    let manifest = success(b.run(&["cosim", "--ie-report", "sub/Veryl.toml"]));
+    assert!(manifest.contains("instance=*"), "{manifest}");
+    let report = success(b.run(&["cosim", "--ie-report", "--format", "json", "sub/views.cfg"]));
+    let doc = json::parse(&report);
+    let instance = &doc["instances"].array()[1];
+    assert_eq!(instance["instance"].string(), "U");
+    assert_eq!(instance["view"].string(), "veryl");
+    assert_eq!(instance["rhi"].number(), 73.);
+    let mapped = success(b.run(&[
+        "cosim",
+        "--ie-report",
+        "--config",
+        "sub/views.cfg",
+        "--connect",
+        "map.json",
+    ]));
+    assert!(
+        mapped.contains("L2E port=drive ") && mapped.contains(" rhi=73 "),
+        "{mapped}"
+    );
+}
+
+#[test]
 fn solver_overrides_match_deck_settings_and_preserve_default_tran() {
     let b = Bench::new();
     b.put(
@@ -1915,3 +1983,582 @@ mod vams;
 #[cfg(unix)]
 #[path = "cosim/vpi.rs"]
 mod vpi;
+
+fn fixed_receiver_report(b: &Bench) -> Output {
+    b.run(&[
+        "cosim",
+        "--ie-report",
+        "--config",
+        "fixed.cfg",
+        "--connect",
+        "map.json",
+    ])
+}
+
+#[test]
+fn strict_continuous_receiver_checks_the_mapped_return() {
+    let b = Bench::new();
+    b.put(
+        "fixed.cfg",
+        r#"amsd { ie source="rx.vams" connectmodule=rx }"#,
+    );
+    let rx = "connectmodule rx(input electrical a, output logic q);
+        parameter real vsup=2, vss=0;
+        assign q = V(a) > 1;
+    endconnectmodule";
+    b.put("rx.vams", rx);
+    let map = r#"{"islands":{"die":"die.sp"},
+        "a2d":[{"port":"sense","nodes":["die.lo","die.hi"],"vss":"ss"}]}"#;
+    for ss in ["ss", "die.ss", "unknown.gnd"] {
+        b.put("map.json", &map.replace(r#""ss""#, &format!(r#""{ss}""#)));
+        let out = fixed_receiver_report(&b);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("strict comparator equality requires a grounded local return"),
+            "{out:?}"
+        );
+    }
+    b.put("map.json", &map.replace(r#""ss""#, r#""die.GnD""#));
+    success(fixed_receiver_report(&b));
+    b.put("rx.vams", &rx.replace(" > ", " >= "));
+    b.put("map.json", map);
+    success(fixed_receiver_report(&b));
+}
+
+#[test]
+fn mixed_behavioral_receiver_checks_nominal_and_mapped_returns() {
+    let b = Bench::new();
+    b.put("fixed.cfg", "amsd { ie vsup=2 }");
+    let map = r#"{"connectmodules":["rx.vams"],"rules":{"input":{"vss":"ss"}},
+        "a2d":[{"port":"sense","node":"a","rule":"input","connectmodule":"rx"}]}"#;
+    let rx = "connectmodule rx(input electrical a, output logic q);
+        parameter real vsup=2, vss=0;
+        analog begin
+            if (V(a) <= 0.5) q = 0;
+            if (V(a) > 1) q = 1;
+        end
+    endconnectmodule";
+    b.put("rx.vams", rx);
+    b.put("map.json", map);
+    let out = fixed_receiver_report(&b);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("mixed comparator equality requires a grounded local return"),
+        "{out:?}"
+    );
+    // The pin override takes precedence over the rule's floating return.
+    b.put(
+        "map.json",
+        &map.replace(r#""node":"a""#, r#""node":"a","vss":"0""#),
+    );
+    success(fixed_receiver_report(&b));
+    b.put("rx.vams", &rx.replace("vss=0", "vss=0.25"));
+    let out = fixed_receiver_report(&b);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("fixed supply requires vss=0"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn behavioral_receiver_respects_equality_at_both_thresholds() {
+    let b = Bench::new();
+    b.put(
+        "levels.sp",
+        "thresholds\nVdd vdd 0 1\nVlo lo 0 0.25\nVhi hi 0 0.75\n.tran 1p 2p",
+    );
+    b.put("dut.sv", "module sar(input [1:0] sense); endmodule");
+    b.put(
+        "map.json",
+        r#"{"connectmodules":["rx.vams"],
+        "a2d":[{"port":"sense","nodes":["lo","hi"],"connectmodule":"rx"}]}"#,
+    );
+    b.put("fixed.cfg", "amsd { ie vsup=1 }");
+    // A strict guard holds the initial unknown (wave code 2) at equality.
+    let fixed = &["--config", "fixed.cfg"][..];
+    for (id, lo, hi, options, expected) in [
+        ("strict", "<", ">", &[][..], [2., 2.]),
+        ("inclusive", "<=", ">=", &[][..], [0., 1.]),
+        ("strict-low", "<", ">=", fixed, [2., 1.]),
+        ("strict-high", "<=", ">", fixed, [0., 2.]),
+    ] {
+        b.put(
+            "rx.vams",
+            &format!(
+                "connectmodule rx(input electrical a, output logic q);
+            analog begin
+                if (V(a) {lo} 0.25) q = 0;
+                if (V(a) {hi} 0.75) q = 1;
+            end
+        endconnectmodule"
+            ),
+        );
+        b.recording("levels.sp", "sar", id, options);
+        let mut wave = b.wave(&format!("{id}.xwf2"));
+        for (i, code) in expected.into_iter().enumerate() {
+            let samples = column(&mut wave, &format!("d(sense[{i}])"));
+            assert_eq!(samples[0], code, "{lo} {hi} bit {i}");
+        }
+    }
+    let out = b.run(&["cosim", "--ie-report", "--connect", "map.json"]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("requires a fixed vsup"),
+        "{out:?}"
+    );
+    // 0.92 / 1.8 * 1.8 rounds down, which would make > true at equality.
+    b.put(
+        "rx.vams",
+        "connectmodule rx(input electrical a, output logic q);
+        parameter real vsup=1.8;
+        analog begin
+            if (V(a) < 0.25) q = 0;
+            if (V(a) > 0.92) q = 1;
+        end
+    endconnectmodule",
+    );
+    let out = b.run(&["cosim", "--ie-report", "--connect", "map.json"]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("cannot represent comparator equality at 0.92 V"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn behavioral_connectmodules_dispatch_at_startup_and_on_crossings() {
+    let b = Bench::new();
+    inverter(&b);
+    // Cross the upper threshold before the checkpoint. After replay, hold
+    // inside the hysteresis band and then cross the lower threshold.
+    b.put(
+        "inverter.cir",
+        "inverter\nVdd vdd 0 1\nVin input 0 PWL(0 0 1p 0 2p 1 3p 0.4 4p 0.4 5p 0)\nRload pad 0 1k\n.tran 1p 6p\n.end",
+    );
+    b.put(
+        "custom.vams",
+        r#"
+        connectmodule tx(input logic d, output electrical a);
+            parameter real slew = 1e-12;
+            parameter real vsup = 1.8;
+            parameter real rout = 80;
+            analog V(a) <+ transition(d ? 0 : vsup, 0, slew);
+        endconnectmodule
+        connectmodule rx(input electrical a, output logic q);
+            analog begin
+                if (V(a) < 0.2) q = 1;
+                if (V(a) > 0.8) q = 0;
+            end
+        endconnectmodule
+    "#,
+    );
+    b.put(
+        "map.json",
+        r#"{
+        "connectmodules":["custom.vams"],
+        "rules":{"send":{"connectmodule":"tx","rhi":500}},
+        "a2d":[{"port":"cmp","node":"input","connectmodule":"rx"},
+               {"port":"rail","node":"VDD"},{"port":"zero","node":"gnd"}],
+        "d2a":[{"port":"drv","node":"pad","rule":"send","rhi":1000,"tr_ps":0}]
+    }"#,
+    );
+    let report = success(b.run(&["cosim", "--ie-report", "--connect", "map.json"]));
+    let tx = report
+        .lines()
+        .find(|line| line.contains("connectmodule=tx"))
+        .unwrap();
+    assert!(
+        tx.contains("rhi=1000 rlo=80") && tx.contains("trise_s=0e0 tfall_s=0e0"),
+        "{tx}"
+    );
+    let rx = report
+        .lines()
+        .find(|line| line.contains("connectmodule=rx"))
+        .unwrap();
+    assert!(rx.contains("low_ratio=0.2 high_ratio=0.8"), "{rx}");
+    assert_boundary_parity(&b, "inverter.cir", "2");
+    let mut wave = b.wave("icarus-1-cold.xwf2");
+    assert_eq!(column(&mut wave, "d(cmp)"), [1., 1., 0., 0., 0., 1., 1.]);
+    assert_eq!(column(&mut wave, "d(drv)"), [0., 0., 1., 1., 1., 0., 0.]);
+    let pad = column(&mut wave, "v(pad)");
+    assert!(
+        (pad[0] - 0.5).abs() < 1e-6 && pad[3].abs() < 1e-6 && pad[6] == pad[0],
+        "{pad:?}"
+    );
+    let src = String::from_utf8(b.bytes("custom.vams")).unwrap();
+    b.put("custom.vams", &src.replace("0.2", "0.3"));
+    let out = b.cosim(
+        "inverter.cir",
+        &[
+            "--threads",
+            "1",
+            "--wave-grid",
+            "uniform",
+            "--restore",
+            "icarus-1.ckpt",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("COSIM-RESTORE-DIVERGED"),
+        "{err}"
+    );
+}
+
+// Compare every recorded bit, including timestamps and X/Z codes. Checkpoint
+// identity includes the worker budget, so replay each image at its own budget.
+fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
+    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+    peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
+    let mut baseline = None;
+    for (backend, bin) in &peers {
+        for threads in ["1", "20"] {
+            let id = format!("{backend}-{threads}");
+            let state = format!("{id}.ckpt");
+            let common = [
+                "--sv-backend",
+                backend,
+                "--sv-bin",
+                bin.to_str().unwrap(),
+                "--threads",
+                threads,
+                "--wave-grid",
+                "uniform",
+            ];
+            let mut run = |kind: &str, extra: &[&str]| {
+                let name = format!("{id}-{kind}");
+                b.recording(deck, "sar", &name, &[&common[..], extra].concat());
+                let files = ["events", "xwf2"].map(|ext| b.bytes(&format!("{name}.{ext}")));
+                if let Some(expected) = &baseline {
+                    assert!(&files == expected, "{name} differs from Icarus 1T");
+                } else {
+                    baseline = Some(files);
+                }
+            };
+            run("cold", &[]);
+            run("save", &["--save-at", cut, &state]);
+            run("resume", &["--restore", &state]);
+            if *backend == "xezim" {
+                run("cross", &["--restore", &format!("icarus-{threads}.ckpt")]);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_wire_and_portable_eenet_are_bit_exact_across_backends_and_checkpoints() {
+    use zams_solve::{EEDriver, EEnet};
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "mixed pads\nVdd vdd 0 1\nRpull vdd p 1k\nRload q 0 4\n.tran 1p 10p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"portable_udn":true,"acmi":[{"port":"pad","node":"p","rlo":5,"tr_ps":0},
+                                        {"port":"bias","node":"q"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_ee_pkg::*;
+module sar(inout wire pad, inout EEnet bias);
+    reg pull_low = 0;
+    assign pad = pull_low ? 1'b0 : 1'bz;
+    initial begin #2 pull_low = 1; #4 pull_low = 0; end
+    assign bias = ee_thv(pad, 4.0, 4.0);
+    assign bias = ee_isrc(1, 1e16);
+    assign bias = ee_thv(pad, 4.0, 4e16);
+    assign bias = ee_isrc(1, -1e16);
+    assign bias = ee_thv(pad, 4.0, 4e16);
+    // Check the DUT's own field reads after the host has returned the voltage.
+    initial begin
+        #9 if ($realtobits(bias.V) !== 64'h4000000000000001 ||
+               $realtobits(bias.G) !== 64'h3fd0000000000001 ||
+               $realtobits(bias.J) !== 64'h3ff0000000000001)
+            $fatal(1, "incorrect EEnet readback");
+    end
+endmodule"#,
+    );
+    assert_boundary_parity(&b, "dut.sp", "2");
+    let mut wave = b.wave("icarus-1-cold.xwf2");
+    // Each weak leg rounds away on its own. Together they raise both G and J
+    // by one ULP, even with the large opposing currents in the J sum.
+    let weak_leg = EEDriver::Thevenin { v: 4., r: 4e16 };
+    let expected = EEnet::resolve(&[
+        EEDriver::Host(2.0),
+        EEDriver::Thevenin { v: 4., r: 4. },
+        EEDriver::Current(1e16),
+        weak_leg,
+        EEDriver::Current(-1e16),
+        weak_leg,
+    ])
+    .unwrap();
+    assert_eq!(expected.g.to_bits(), 0.25_f64.to_bits() + 1);
+    assert_eq!(expected.j.to_bits(), 1.0_f64.to_bits() + 1);
+    let drive = column(&mut wave, "d(pad__out)");
+    let enable = column(&mut wave, "d(pad__oe)");
+    let sense = column(&mut wave, "d(pad)");
+    let voltage = column(&mut wave, "v(p)");
+    let g = column(&mut wave, "r(bias__g)");
+    let j = column(&mut wave, "r(bias__j)");
+    let bias = column(&mut wave, "r(bias)");
+    for ps in [1, 4, 8] {
+        if ps == 4 {
+            assert_eq!((drive[ps], enable[ps], sense[ps]), (0., 1., 0.));
+            assert!(voltage[ps] < 0.01);
+            assert_eq!((g[ps], j[ps], bias[ps]), (0., 0., 0.));
+        } else {
+            assert_eq!((drive[ps], enable[ps], sense[ps]), (3., 0., 1.));
+            assert!(voltage[ps] > 0.99);
+            assert_eq!(g[ps].to_bits(), expected.g.to_bits());
+            assert_eq!(j[ps].to_bits(), expected.j.to_bits());
+            assert_eq!(bias[ps], expected.j / (expected.g + 0.25));
+        }
+    }
+}
+
+#[test]
+fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
+    if !verilator::available() {
+        return;
+    }
+    let b = Bench::new();
+    b.put("sar.cir", include_str!("cosim/sar.cir"));
+    b.put("map.json", include_str!("cosim/map.json"));
+    b.put("dut.sv", include_str!("cosim/sar.sv"));
+    for backend in ["icarus", "verilator"] {
+        let output = b.recording("sar.cir", "sar", backend, &["--sv-backend", backend]);
+        assert!(output.contains("SAR code 101"), "{output}");
+    }
+    assert_eq!(b.bytes("verilator.events"), b.bytes("icarus.events"));
+    assert!(b.bytes("verilator.xwf2") == b.bytes("icarus.xwf2"));
+}
+
+// The runner is packaged by zams-vams, so Cargo does not set a
+// CARGO_BIN_EXE variable for it when testing zams-cli alone.
+fn veryl_runner() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ZAMS_VERYL_RUNNER") {
+        return Some(
+            PathBuf::from(path)
+                .canonicalize()
+                .expect("ZAMS_VERYL_RUNNER"),
+        );
+    }
+    let binary = zams_cli::env_compat::executable_path(
+        PathBuf::from(env!("CARGO_BIN_EXE_zams")).with_file_name("zams-veryl-runner"),
+    );
+    if !binary.exists() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-vams");
+        if !manifest.join("src/bin/zams-veryl-runner.rs").is_file() {
+            assert!(
+                std::env::var("ZAMS_REQUIRE_VERYL").as_deref() != Ok("1"),
+                "set ZAMS_VERYL_RUNNER to the native runner executable"
+            );
+            eprintln!("Native Veryl runner not installed. Set ZAMS_VERYL_RUNNER to test it.");
+            return None;
+        }
+        let mut build = Command::new(env!("CARGO"));
+        build.current_dir(manifest).args([
+            "build",
+            "--offline",
+            "--locked",
+            "--bin",
+            "zams-veryl-runner",
+        ]);
+        if !cfg!(debug_assertions) {
+            build.arg("--release");
+        }
+        success(build.output().unwrap());
+    }
+    Some(binary.canonicalize().expect("native Veryl runner"))
+}
+
+#[test]
+fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
+    let b = Bench::new();
+    // A SPICE clock drives four rising edges at 10, 20, 30 and 40 ps.
+    // Each decision closes the DAC -> comparator -> controller loop.
+    b.put(
+        "sar.cir",
+        &include_str!("cosim/sar.cir").replace(
+            ".tran",
+            "
+Vclk clk 0 pulse(0 1 9p 1p 1p 4p 10p)
+.subckt sar clk cmp trial
+.ends
+.subckt sar__veryl clk cmp trial
+.ends
+Xctrl clk cmp b0 sar
+.tran",
+        ),
+    );
+    b.put("views.json", r#"{"views":{"Xctrl":{"view":"veryl"}}}"#);
+    b.put("Veryl.toml", "[project]\nname='feedback'\nversion='0.1.0'");
+    b.put(
+        "map.json",
+        r#"{"low_ratio":0.48,"high_ratio":0.52,"acmi":[
+        {"port":"cmp","node":"cmp"},{"port":"clk","node":"clk"},
+        {"port":"trial","nodes":["b0","b1","b2"]}]}"#,
+    );
+    b.put(
+        "sar.sv",
+        r#"module sar(input wire clk, cmp, output reg [2:0] trial);
+        reg [1:0] step_idx;
+        initial begin step_idx = 0; trial = 0; end
+        always @(posedge clk) begin
+            case (step_idx)
+                0: trial <= 3'b100;
+                1: trial <= {cmp, 2'b10};
+                2: trial <= {trial[2], cmp, 1'b1};
+                3: trial[0] <= cmp;
+            endcase
+            step_idx <= step_idx + 1'b1;
+        end
+    endmodule"#,
+    );
+    b.put(
+        "sar.veryl",
+        r#"pub module sar (
+        clk: input clock, cmp: input logic, trial: output logic<3>,
+    ) {
+        var step_idx: logic<2>;
+        always_ff {
+            case step_idx {
+                0: trial = 3'b100;
+                1: trial = {cmp, 2'b10};
+                2: trial = {trial[2], cmp, 1'b1};
+                default: trial[0] = cmp;
+            }
+            step_idx = step_idx + 1;
+        }
+    }"#,
+    );
+    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+    if let Some(path) = xezim::binary() {
+        peers.push(("xezim", path));
+    }
+    if verilator::available() {
+        peers.push(("verilator", "verilator".into()));
+    }
+    if let Some(path) = veryl_runner() {
+        peers.push(("veryl", path));
+    }
+    let empty = b.0.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let run = |name: &str, bin: &std::path::Path, from: Option<&str>| {
+        let id = match from {
+            Some(src) => format!("{src}-to-{name}"),
+            None => name.to_owned(),
+        };
+        let mut cmd = b.command(&[
+            "cosim",
+            "--netlist",
+            "sar.cir",
+            "--config",
+            "views.json",
+            "--top",
+            "sar",
+            "--connect",
+            "map.json",
+            "--wave",
+            &format!("{id}.xwf2"),
+            "--event-log",
+            &format!("{id}.events"),
+        ]);
+        if name == "veryl" {
+            cmd.env("PATH", &empty).env_remove("ZAMS_VERYL_RUNNER");
+            if from.is_some() {
+                cmd.arg("--veryl-runner").arg(bin);
+            } else {
+                cmd.env("ZAMS_VERYL_RUNNER", bin);
+            }
+        } else {
+            if name == "verilator" {
+                verilator::configure(&mut cmd);
+            }
+            cmd.args(["--sv", "sar.sv", "--sv-backend", name, "--sv-bin"])
+                .arg(bin);
+        }
+        if let Some(src) = from {
+            cmd.args(["--restore", &format!("{src}.ckp")]);
+        } else {
+            cmd.args(["--save-at", "20", &format!("{name}.ckp")]);
+        }
+        let output = cmd.output().unwrap();
+        if from.is_none() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                err.contains("saved cosim checkpoint at 20 ps"),
+                "{id}: {err}"
+            );
+        }
+        let out = success(output);
+        // XWF2 bytes cover every adaptive-mesh time, voltage and pin at 0 ULP.
+        for ext in ["events", "xwf2"] {
+            assert!(
+                b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
+                "{id} {ext}"
+            );
+        }
+        out.lines()
+            .filter(|line| {
+                line.starts_with("committed_trajectory_hash=")
+                    || line.starts_with("event_log_hash=")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let reference = run("icarus", &peers[0].1, None);
+    assert_eq!(reference.len(), 2);
+    assert!(edges(&b.bytes("icarus.events"), "cmp").len() >= 2);
+    assert_eq!(
+        code(
+            &mut b.wave("icarus.xwf2"),
+            ["d(trial[0])", "d(trial[1])", "d(trial[2])"]
+        ),
+        5
+    );
+    for (name, bin) in &peers[1..] {
+        assert_eq!(run(name, bin, None), reference, "{name}");
+        assert!(
+            b.bytes(&format!("{name}.ckp")) == b.bytes("icarus.ckp"),
+            "{name} checkpoint"
+        );
+    }
+    // The same native source also works without a view or SV declarations.
+    if let Some((_, bin)) = peers.iter().find(|(name, _)| *name == "veryl") {
+        success(
+            b.command(&[
+                "cosim",
+                "--netlist",
+                "sar.cir",
+                "--veryl",
+                "sar.veryl",
+                "--top",
+                "sar",
+                "--connect",
+                "map.json",
+                "--veryl-runner",
+            ])
+            .arg(bin)
+            .env_remove("ZAMS_VERYL_RUNNER")
+            .env("PATH", &empty)
+            .output()
+            .unwrap(),
+        );
+        assert!(b.bytes("cosim.xwf2") == b.bytes("icarus.xwf2"));
+        assert_eq!(b.bytes("cosim.events"), b.bytes("icarus.events"));
+    }
+    for (name, bin) in &peers {
+        for (src, _) in &peers {
+            if src != name {
+                assert_eq!(run(name, bin, Some(src)), reference, "{src} -> {name}");
+            }
+        }
+    }
+}

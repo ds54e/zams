@@ -344,6 +344,9 @@ pub(crate) enum RankPolicy {
     Strict,
     // The nonlinear solver independently checks KCL at the accepted state.
     NonlinearNewton,
+    // Same rank rules, but allow a finite CSC correction to go straight
+    // to the nonlinear loop after the matrix-dependent checks.
+    InteriorNewton,
 }
 
 pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
@@ -1323,6 +1326,52 @@ struct SparseSlots {
 }
 
 impl SparseSlots {
+    // The CSC walk starts roots in index order. A positive diagonal
+    // reached by a strong edge from any earlier positive column cannot
+    // start a component, even for directed device stamps. For each
+    // remaining possible root, prove its shunt alone exceeds the limit
+    // for the entire matrix. Recheck both facts on every numeric stamp:
+    // frozen slots may open, reverse direction or lose their ground.
+    fn rooted_columns(&self, flat: &FlatRows, csc: &[f64], diagonal: &[f64], peak: f64) -> bool {
+        let limit = weak_shunt_limit(peak);
+        let threshold = rank_threshold(diagonal.len()) * peak;
+        for (i, &d) in diagonal.iter().enumerate() {
+            // Missing MNA constraint diagonals are outside the positive
+            // graph. A stored diagonal that becomes tiny needs the full walk.
+            if !d.is_finite() || (d.abs() <= threshold && self.diagonal[i] != usize::MAX) {
+                return false;
+            }
+            if d <= 0. {
+                continue;
+            }
+            let incoming = flat.offsets[i]..flat.offsets[i + 1];
+            if flat.entries[incoming.clone()]
+                .iter()
+                .zip(&self.csr_to_csc[incoming])
+                .take_while(|&(&(j, _), _)| j < i)
+                .any(|(&(j, _), &s)| diagonal[j] > 0. && strong_branch(csc[s], d, diagonal[j]))
+            {
+                continue;
+            }
+            let mut branches = 0.;
+            let mut positive = false;
+            let column = self.pattern.col_ptr[i]..self.pattern.col_ptr[i + 1];
+            for (&j, &v) in self.pattern.row_idx[column.clone()]
+                .iter()
+                .zip(&csc[column])
+            {
+                if i != j {
+                    positive |= v > 0.;
+                    branches -= v;
+                }
+            }
+            if !positive && (d - branches).abs() <= limit {
+                return false;
+            }
+        }
+        true
+    }
+
     fn analyze(a: &Matrix) -> Result<Arc<Self>> {
         #[cfg(test)]
         SPARSE_ANALYSES.set(SPARSE_ANALYSES.get() + 1);
@@ -1511,7 +1560,14 @@ impl SparseFactor {
             row_warnings: None,
             csc_warning: None,
             reach: crate::sparse_lu::Reach::new(a.dim()),
-            refinement: Refinement::default(),
+            refinement: if numeric_matching {
+                Refinement::default()
+            } else {
+                Refinement {
+                    residual: Vec::with_capacity(a.dim()),
+                    candidate: Vec::with_capacity(a.dim()),
+                }
+            },
             work: vec![0.; a.dim()],
             chunk_errors: vec![ResidualCheck::default(); a.dim().div_ceil(512)],
             // Both panel and compact schedules accept certified BDF changes.
@@ -1590,13 +1646,14 @@ impl SparseFactor {
     }
 
     pub(crate) fn update_jacobian(&mut self, k: f64, values: &[f64], iter: usize) -> Result<()> {
-        let sparse = self.stage_k == Some(k.to_bits())
-            && self
-                .backend
-                .changed_jacobian_columns(values, iter, &mut self.changed_columns);
+        let same_k = self.stage_k == Some(k.to_bits());
         self.invalidate_warnings();
-        let columns = sparse.then_some(self.changed_columns.as_slice());
-        self.backend.update(iter, columns, |s| values[s])
+        if same_k {
+            self.backend
+                .update_jacobian(values, iter, &mut self.changed_columns)
+        } else {
+            self.backend.update(iter, None, |s| values[s])
+        }
     }
 
     pub(crate) fn matches_chord(&self, k: f64, values: &[f64]) -> bool {
@@ -1750,27 +1807,37 @@ impl SparseFactor {
         policy: RankPolicy,
     ) -> Result<()> {
         x.resize(b.len(), 0.);
+        let flat = a.flat.as_ref().unwrap();
         // The caller keeps the CSC stamp fixed until the next numeric
         // update. In particular an unlimited residual pass changes only b.
         let warning = *self.csc_warning.get_or_insert_with(|| {
-            let p = &self.slots.pattern;
+            // Successful LU already requires finite coefficients and pivots.
+            if self.backend.rank_warning(a.dim()) {
+                return true;
+            }
+            let mut peak = 0_f64;
             for (d, &s) in self.work.iter_mut().zip(&self.slots.diagonal) {
                 *d = csc.get(s).copied().unwrap_or(0.);
+                peak = peak.max(*d);
             }
-            self.backend.rank_warning(a.dim())
-                || visit_components(
-                    |j| (p.col_ptr[j]..p.col_ptr[j + 1]).map(|s| (p.row_idx[s], csc[s])),
-                    &mut self.work,
-                    x,
-                    |_| true,
-                )
+            if self.slots.rooted_columns(flat, csc, &self.work, peak) {
+                return false;
+            }
+            let p = &self.slots.pattern;
+            visit_components(
+                |j| (p.col_ptr[j]..p.col_ptr[j + 1]).map(|s| (p.row_idx[s], csc[s])),
+                &mut self.work,
+                x,
+                |_| true,
+            )
         });
-        x.copy_from_slice(b);
         self.backend
-            .solve_activity(x, &mut self.work, &mut self.reach);
+            .solve_activity(b, x, &mut self.work, &mut self.reach);
+        if policy == RankPolicy::InteriorNewton && !warning && x.iter().all(|v| v.is_finite()) {
+            return Ok(());
+        }
         #[cfg(any(test, feature = "profiling-counters"))]
         let residual = crate::profiling::Phase::Residual.enter();
-        let flat = a.flat.as_ref().unwrap();
         let map = &self.slots.csr_to_csc;
         let sum = |slots: std::ops::Range<usize>, scale: f64| {
             csc_row_sum(&map[slots.clone()], &flat.entries[slots], csc, x, scale)
@@ -1817,10 +1884,9 @@ impl SparseFactor {
                 }
             }
             let mut solve = |r: &[f64], mut d: Vec<f64>| {
-                d.clear();
-                d.extend_from_slice(r);
+                d.resize(r.len(), 0.);
                 self.backend
-                    .solve_activity(&mut d, &mut self.work, &mut self.reach);
+                    .solve_activity(r, &mut d, &mut self.work, &mut self.reach);
                 Ok(d)
             };
             let (refined, alternate) = refine_solution(
@@ -2116,7 +2182,7 @@ impl<T> Mailbox<T> {
     fn take(&self) -> T {
         // A hint only. The mutex publishes the job and protects the
         // check-to-park transition even if the spin misses a delivery.
-        for _ in 0..128 {
+        for _ in 0..4096 {
             if self.ready.load(Ordering::Relaxed) {
                 break;
             }
@@ -2835,8 +2901,8 @@ impl Factorization {
                         );
                     f.row_warnings = Some((rank, weak));
                 }
-                x.copy_from_slice(b);
-                f.backend.solve_activity(&mut x, &mut f.work, &mut f.reach);
+                f.backend
+                    .solve_activity(b, &mut x, &mut f.work, &mut f.reach);
                 Ok(x)
             }
             Factors::Direct(Lu::Dense(f)) => Ok(f.solve_into(b, x)),
@@ -5406,6 +5472,60 @@ mod worker_tests {
         a.replace_row(1, vec![(0, -1001.), (1, 1001.)]);
         a.freeze();
         (a, [1., -1.001])
+    }
+
+    #[test]
+    fn interior_csc_rechecks_open_edges_and_rejects_nonfinite_results() -> Result<()> {
+        // Column zero reaches the weak pair in one direction only. Opening
+        // that slot isolates it without tripping the LU pivot threshold.
+        let mut a = Matrix::new(3);
+        a.add(0, 0, 2.);
+        a.add(1, 0, -1.);
+        a.add(1, 1, 1. + 2_f64.powi(-30));
+        a.add(2, 1, -1.);
+        a.add(1, 2, -1.);
+        a.add(2, 2, 1.);
+        a.freeze();
+        for workers in [1, 20] {
+            let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+            let lu = f.sparse_numeric().unwrap();
+            let mut values = Csc::from(&a).values;
+            let mut x = Vec::new();
+            for (i, edge) in [-1., -0., -1.].into_iter().enumerate() {
+                values[1] = edge;
+                lu.update_stage(&a, Some(&values), i, None)?;
+                assert!(!lu.backend.rank_warning(3));
+                lu.refinement.residual.clear();
+                lu.solve_csc_into(
+                    &a,
+                    &values,
+                    &[0.; 3],
+                    workers,
+                    &mut x,
+                    RankPolicy::InteriorNewton,
+                )?;
+                assert_eq!(lu.csc_rank_warning(), edge == 0.);
+                // Even an exact homogeneous solution must go through
+                // compensated verification on the weak stamp.
+                assert_eq!(lu.refinement.residual.is_empty(), edge != 0.);
+            }
+            // A finite RHS can still overflow during substitution.
+            let err = lu
+                .solve_csc_into(
+                    &a,
+                    &values,
+                    &[0., f64::MAX, 0.],
+                    workers,
+                    &mut x,
+                    RankPolicy::InteriorNewton,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("non-finite CSC residual"), "{err}");
+            values[1] = 0.;
+            values[2] = 1.;
+            assert!(lu.refactor_csc(&values).is_err());
+        }
+        Ok(())
     }
 
     #[test]

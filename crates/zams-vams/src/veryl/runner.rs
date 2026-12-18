@@ -28,66 +28,80 @@ pub struct VerylRunnerContract {
 }
 
 impl VerylCompilationPlan {
-    /// Netlist names are ASCII case folded. Preserve the original Veryl
-    /// spelling for the runner and bind one formal per port, including buses.
+    /// Preserve metadata-only projects for pre-existing netlist adapters.
     pub fn elaborate(
         self: &Arc<Self>,
         master: &str,
         pins: &[String],
     ) -> Result<VerylRunnerContract, String> {
-        let top = if self.sources.is_empty() {
-            None
-        } else {
-            let module = self
-                .modules
-                .get(&master.to_ascii_lowercase())
-                .ok_or_else(|| {
-                    format!(
-                        "{}: missing Veryl module {master}",
-                        self.project.manifest_path.display()
-                    )
-                })?;
-            if module.ports.len() != pins.len()
-                || !module
-                    .ports
-                    .iter()
-                    .zip(pins)
-                    .all(|(port, pin)| port.name.eq_ignore_ascii_case(pin))
-            {
-                let names: Vec<_> = module.ports.iter().map(|p| &p.name).collect();
-                return Err(format!(
-                    "{}: {}:{}: Veryl module {} pin mismatch: expected {pins:?}, got {names:?}",
-                    self.project.manifest_path.display(),
-                    module.source.display(),
-                    module.line,
-                    module.name
-                ));
-            }
-            Some(module.clone())
-        };
+        if self.sources.is_empty() {
+            return Ok(VerylRunnerContract {
+                inputs: self.clone(),
+                top: None,
+            });
+        }
+        self.elaborate_native(master, pins)
+    }
+
+    /// Explicit projects require a native top. Netlist names are ASCII case
+    /// folded. Preserve source spelling and bind one formal per port or bus.
+    pub fn elaborate_native(
+        self: &Arc<Self>,
+        master: &str,
+        pins: &[String],
+    ) -> Result<VerylRunnerContract, String> {
+        let manifest = self.project.manifest_path.display();
+        let module = self
+            .modules
+            .get(&master.to_ascii_lowercase())
+            .ok_or_else(|| {
+                let available = self
+                    .modules
+                    .values()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>();
+                format!(
+                    "{manifest}: missing Veryl module {master}, available modules: {available:?}"
+                )
+            })?;
+        if module.ports.len() != pins.len()
+            || !module
+                .ports
+                .iter()
+                .zip(pins)
+                .all(|(port, pin)| port.name.eq_ignore_ascii_case(pin))
+        {
+            let names: Vec<_> = module.ports.iter().map(|p| &p.name).collect();
+            return Err(format!(
+                "{manifest}: {}:{}: Veryl module {} pin mismatch: expected {pins:?}, got {names:?}",
+                module.source.display(),
+                module.line,
+                module.name
+            ));
+        }
         Ok(VerylRunnerContract {
             inputs: self.clone(),
-            top,
+            top: Some(module.clone()),
         })
     }
 }
 
 // A small scanner keeps Veryl literals and operators in opaque bodies out of
 // the Verilog-AMS lexer. Tokens borrow the source, including punctuation.
-struct Scanner<'a> {
-    rest: &'a str,
-    line: usize,
+pub(super) struct Scanner<'a> {
+    pub(super) rest: &'a str,
+    pub(super) line: usize,
 }
 
 impl<'a> Scanner<'a> {
-    fn advance(&mut self, n: usize) -> &'a str {
+    pub(super) fn advance(&mut self, n: usize) -> &'a str {
         let (token, rest) = self.rest.split_at(n);
         self.line += token.bytes().filter(|&b| b == b'\n').count();
         self.rest = rest;
         token
     }
 
-    fn next(&mut self) -> Result<&'a str, String> {
+    pub(super) fn next(&mut self) -> Result<&'a str, String> {
         loop {
             let s = self.rest;
             let Some(c) = s.chars().next() else {
@@ -129,7 +143,7 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    fn body(&mut self) -> Result<(), String> {
+    pub(super) fn body(&mut self) -> Result<(), String> {
         let mut depth = 1;
         while depth > 0 {
             match self.next()? {
@@ -142,7 +156,7 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    fn ports(&mut self) -> Result<Vec<VerylPort>, String> {
+    fn ports(&mut self, native: bool) -> Result<Vec<VerylPort>, String> {
         let mut ports = Vec::new();
         let mut seen = BTreeSet::new();
         loop {
@@ -161,8 +175,14 @@ impl<'a> Scanner<'a> {
                 "inout" => PortDir::Inout,
                 other => return Err(format!("unsupported direction {other:?} for port {name}")),
             };
+            if native && direction == PortDir::Inout {
+                return Err(format!("unsupported native inout port {name}"));
+            }
             let mut ty = self.next()?;
             let tri = ty == "tri";
+            if native && tri {
+                return Err(format!("unsupported native tri port {name}"));
+            }
             if tri {
                 ty = self.next()?;
                 if !matches!(ty, "logic" | "bit") {
@@ -176,6 +196,9 @@ impl<'a> Scanner<'a> {
                     let width = size.parse::<u32>().ok().filter(|&w| w > 0).ok_or_else(|| {
                         format!("expected positive literal width for {name}, got {size:?}")
                     })?;
+                    if native && width > 64 {
+                        return Err(format!("width {width} for {name} exceeds 64 bits"));
+                    }
                     self.expect(">")?;
                     end = self.next()?;
                     width
@@ -205,6 +228,22 @@ impl<'a> Scanner<'a> {
         Ok(ports)
     }
 
+    pub(super) fn header(&mut self, name: &str, native: bool) -> Result<Vec<VerylPort>, String> {
+        Ok(match self.next()? {
+            "(" => {
+                let ports = self.ports(native)?;
+                self.expect("{")?;
+                ports
+            }
+            "{" => Vec::new(),
+            token => {
+                return Err(format!(
+                    "expected '(' or '{{' after module {name}, got {token:?}"
+                ))
+            }
+        })
+    }
+
     fn module(
         &mut self,
         path: &Path,
@@ -222,19 +261,7 @@ impl<'a> Scanner<'a> {
                 first.line
             ));
         }
-        let ports = match self.next()? {
-            "(" => {
-                let ports = self.ports()?;
-                self.expect("{")?;
-                ports
-            }
-            "{" => Vec::new(),
-            token => {
-                return Err(format!(
-                    "expected '(' or '{{' after module {name}, got {token:?}"
-                ))
-            }
-        };
+        let ports = self.header(name, false)?;
         self.body()?;
         modules.insert(
             key,
@@ -249,7 +276,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-fn identifier(token: &str) -> Result<(), String> {
+pub(super) fn identifier(token: &str) -> Result<(), String> {
     if token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
         Ok(())
     } else {

@@ -1,15 +1,75 @@
-//! Event-mode sidecars for an SV top compiled by a Verilator cmd wrapper.
+//! Verilator DPI peer and sidecars for user-supplied command wrappers.
 //! Compile zams_dpi.sv before the top and link zams_dpi.cpp. The top owns
 //! settling and scheduling. One process serves one host session on stdio.
 use super::{fs, width, Map, Path, SvTick, Tick};
 
-pub(super) fn write(dir: &Path, map: &Map, stop: SvTick, quantum: Tick) -> std::io::Result<()> {
+use std::{ffi::OsString, path::PathBuf, process::Command};
+
+// Verilator puts user CFLAGS after its makefile optimization defaults.
+const BUILD: &[&str] = &[
+    "--verilate-jobs",
+    "1",
+    "--build-jobs",
+    "6",
+    "-CFLAGS",
+    "-O1",
+];
+
+pub(super) fn build(
+    compiler: &Path,
+    dir: &Path,
+    top: &str,
+    sources: &[&Path],
+    includes: &[OsString],
+) -> crate::Result<PathBuf> {
+    fs::write(dir.join("main.cpp"), include_str!("dpi_main.cpp.in"))?;
+    // Inlining a delayed DUT into the 1 fs harness can rescale its delays
+    // to the harness time unit (Verilator 5.020).
+    let build = Command::new(compiler)
+        .args([
+            "--cc",
+            "--exe",
+            "--build",
+            "--timing",
+            "-fno-inline",
+            "--relative-includes",
+            "--top-module",
+            top,
+            "-Wno-fatal",
+            "--Mdir",
+        ])
+        .arg(dir.join("obj_dir"))
+        .args(BUILD)
+        .args(includes)
+        .arg(dir.join("zams_dpi.sv"))
+        .args(sources)
+        .arg(dir.join("main.cpp"))
+        .output()
+        .map_err(|e| format!("starting {}: {e}", compiler.display()))?;
+    if !build.status.success() {
+        return Err(format!(
+            "Verilator DPI compilation failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        )
+        .into());
+    }
+    Ok(dir.join("obj_dir").join(format!("V{top}")))
+}
+
+pub(super) fn write(
+    dir: &Path,
+    map: &Map,
+    stop: SvTick,
+    quantum: Tick,
+    period: u64,
+) -> std::io::Result<()> {
     let sv = include_str!("dpi.sv.in")
         .replace("@QUANTUM@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string());
     let cpp = include_str!("dpi.cpp.in")
         .replace("@QUANTUM@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string())
+        .replace("@PERIOD@", &period.to_string())
         .replace("@DRIVES@", &width(&map.d2a).to_string())
         .replace("@SENSES@", &width(&map.a2d).to_string())
         .replace("@SPLIT@", &(!map.io.is_empty()).to_string())
@@ -19,6 +79,10 @@ pub(super) fn write(dir: &Path, map: &Map, stop: SvTick, quantum: Tick) -> std::
     fs::write(dir.join("zams_dpi.sv"), sv)?;
     fs::write(dir.join("zams_dpi.cpp"), cpp)
 }
+
+#[cfg(all(test, unix))]
+#[path = "../../tests/cosim/verilator.rs"]
+mod verilator;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -32,7 +96,7 @@ mod tests {
         let map = Map::parse(
             r#"{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}"#,
         )?;
-        write(&dir.0, &map, SvTick(4), Tick::Fs100)?;
+        write(&dir.0, &map, SvTick(4), Tick::Fs100, 0)?;
         Ok(dir)
     }
 
@@ -50,7 +114,7 @@ mod tests {
                 "adc_spectrum":{"code":"code","strobe":"ready","samples":64,"bin":15}
             }"#,
         )?;
-        write(&mixed, &map, SvTick(4), Tick::Fs10)?;
+        write(&mixed, &map, SvTick(4), Tick::Fs10, 0)?;
         let status = Command::new("python3")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -64,15 +128,15 @@ mod tests {
 
     #[test]
     fn verilator_sv_top_replays_event_transcript() -> Result<()> {
-        if let Err(e) = Command::new("verilator").arg("--version").output() {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(());
-            }
-            return Err(e.into());
+        if !verilator::available() {
+            return Ok(());
         }
         let dir = fixture()?;
-        let build = Command::new("verilator")
+        let mut compiler = Command::new("verilator");
+        verilator::configure(&mut compiler);
+        let build = compiler
             .current_dir(&dir.0)
+            .args(BUILD)
             .args(["--binary", "--top-module", "dpi_top", "zams_dpi.sv"])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),

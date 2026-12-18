@@ -1,6 +1,5 @@
-#[path = "../support/test_dir.rs"]
-mod test_dir;
 use super::{json, success};
+use crate::test_dir;
 use std::{fs, path::PathBuf, process::Command};
 
 struct Deck(PathBuf);

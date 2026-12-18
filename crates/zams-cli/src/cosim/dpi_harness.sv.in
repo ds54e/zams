@@ -1,0 +1,41 @@
+`line 2 "cosim.sv" 0
+`timescale 1fs/1fs
+module zams_cosim_harness(input bit [1:0] request, output bit changed);
+    import zams_dpi::*;
+    wire [@DRIVE_MSB@:0] drives;
+    reg [@WATCH_MSB@:0] previous;
+    @REAL_DECL@
+    @PRE_DECL@
+    reg [@SENSE_MSB@:0] senses, reply;
+    string frame;
+    longint grant;
+    @TOP@ dut(@CONNECTIONS@);
+    @BINDINGS@
+    assign changed = @WATCH@ != previous;
+    initial begin
+        @CHECK_WIDTHS@
+    end
+
+    // Resume in the active region so a coincident clock NBA sees the reply.
+    // DRIVE runs in a separate eval after all same-time NBAs have settled.
+    initial forever begin
+        @(request);
+        if (request == 1) begin
+            frame = zams_open(zams_tick($time));
+            // Reject four-state inputs before Verilator coerces them to zero.
+            for (int i = 0; i < $bits(reply); i++)
+                if (frame[i] != "0" && frame[i] != "1")
+                    $fatal(1, "Verilator DPI requires two-state senses");
+            if ($sscanf(frame, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
+                $fatal(1, "invalid DPI sense frame");
+            @DPI_BEFORE@
+            senses = reply;
+            @REAL_DELIVER@
+        end else if (request == 2) begin
+            previous = @WATCH@;
+            grant = zams_drive(zams_tick($time),
+                $sformatf("%b@CAPTURE_FORMAT@@REAL_FORMAT@@ADC_FORMAT@", @DRIVES@@CAPTURE_ARGS@@REAL_ARGS@@ADC_ARGS@));
+        end
+    end
+    @DPI_AFTER@
+endmodule

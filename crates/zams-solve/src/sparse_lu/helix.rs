@@ -523,7 +523,7 @@ impl HelixLu {
         };
         Self {
             compact,
-            segment_sums: Default::default(),
+            segment_sums: std::sync::Mutex::new(vec![0.; symbolic.solve_plan.segment_count()]),
             scale,
             unit_scaling,
             matching: None,
@@ -674,7 +674,7 @@ impl HelixLu {
     // At fixed k, compare the *assembled* Jacobian with the exact CSC that
     // produced L/U. Skip whole unchanged runs before inspecting individual
     // columns. A broad change is cheaper to load on the ordinary parallel path.
-    pub(crate) fn changed_jacobian_columns(
+    fn changed_jacobian_columns(
         &self,
         values: &[f64],
         iter: usize,
@@ -683,8 +683,7 @@ impl HelixLu {
         changed.clear();
         let pattern = &self.symbolic.pattern;
         let limit = pattern.n / 4;
-        if iter == 0
-            || self.force_factor(iter)
+        if self.force_factor(iter)
             || !self.has_unscaled_input()
             || values.len() + 1 != self.input.len()
             || limit <= 1
@@ -1126,6 +1125,21 @@ impl HelixLu {
         !self.valid || iter == super::REPIVOT_ITER
     }
 
+    // The caller has matched k. Only the complete bit comparison against
+    // the static LU input can certify a partial update at stage entry.
+    pub(crate) fn update_jacobian(
+        &mut self,
+        values: &[f64],
+        iter: usize,
+        changed: &mut Vec<usize>,
+    ) -> Result<()> {
+        if !self.changed_jacobian_columns(values, iter, changed) {
+            return self.update(iter, None, |s| values[s]);
+        }
+        self.column_maxima = false;
+        self.numeric(|s| values[s], true, false, Some(changed), iter == 0)
+    }
+
     pub(crate) fn update(
         &mut self,
         iter: usize,
@@ -1148,6 +1162,13 @@ impl HelixLu {
             self.pivoted.as_ref().unwrap().0.solve(rhs, work);
             return;
         }
+        self.substitute(rhs, work);
+        self.unpermute(work, rhs);
+    }
+
+    // Keep the input separate until both sweeps finish. Newton can gather
+    // from its original RHS without first copying it into the output buffer.
+    fn substitute(&self, rhs: &[f64], work: &mut [f64]) {
         if let Some(plan) = &self.compact {
             plan.solve(self, &self.symbolic.block_ends, rhs, work);
         } else if let Some(flat) = &self.symbolic.flat {
@@ -1160,6 +1181,17 @@ impl HelixLu {
                 .dense(self, rhs, work, |k| self.column(k));
         }
     }
+
+    fn unpermute(&self, work: &[f64], out: &mut [f64]) {
+        if self.compact.is_some() {
+            for (&j, &v) in self.symbolic.perm.iter().zip(work) {
+                out[j] = v * self.col_scale[j];
+            }
+        } else {
+            self.symbolic.solve_plan.unpermute(self, work, out);
+        }
+    }
+
     /// Solve Aᵀ x = b in the original coordinates using the current factors.
     pub fn solve_transpose(&self, rhs: &mut [f64], work: &mut [f64]) {
         assert!(self.valid);
@@ -1259,20 +1291,31 @@ impl HelixLu {
     }
     pub(crate) fn solve_activity(
         &self,
-        rhs: &mut [f64],
+        rhs: &[f64],
+        out: &mut [f64],
         work: &mut [f64],
         reach: &mut super::Reach,
     ) {
-        if !self.fallback && rhs.len() >= 256 && self.symbolic.solve_plan.sparse_rhs(self, rhs) {
-            assert!(self.valid);
+        assert!(self.valid);
+        assert_eq!(rhs.len(), self.symbolic.perm.len());
+        assert_eq!(work.len(), rhs.len());
+        assert_eq!(out.len(), rhs.len());
+        if self.fallback {
+            let lu = &self.pivoted.as_ref().unwrap().0;
+            lu.gather_rhs(rhs, work);
+            lu.substitute(work, out);
+        } else if rhs.len() >= 256 && self.symbolic.solve_plan.sparse_rhs(self, rhs) {
             let plan = &self.symbolic.solve_plan;
             if let Some(flat) = &self.symbolic.flat {
-                plan.sparse(self, rhs, work, reach, |k| flat.column(&self.levels, k));
+                plan.sparse(self, rhs, out, work, reach, |k| {
+                    flat.column(&self.levels, k)
+                });
             } else {
-                plan.sparse(self, rhs, work, reach, |k| self.column(k));
+                plan.sparse(self, rhs, out, work, reach, |k| self.column(k));
             }
         } else {
-            self.solve(rhs, work);
+            self.substitute(rhs, work);
+            self.unpermute(work, out);
         }
     }
     pub fn stats(&self) -> LuStats {
@@ -1358,7 +1401,7 @@ mod tests {
                 rhs[n - 10] = f64::from_bits(0x7ff8_0000_0000_0456);
                 rhs[n - 6] = f64::INFINITY;
                 assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
-                lu.solve_activity(&mut rhs, &mut work, &mut reach);
+                lu.solve_activity(&rhs.clone(), &mut rhs, &mut work, &mut reach);
                 assert_ne!(rhs[n - 4], 0.);
                 bits.extend(rhs.into_iter().map(f64::to_bits));
             }
@@ -2353,7 +2396,7 @@ mod tests {
         rhs[1] = 8.;
         assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
         let mut reach = super::super::Reach::new(n);
-        lu.solve_activity(&mut rhs, &mut vec![0.; n], &mut reach);
+        lu.solve_activity(&rhs.clone(), &mut rhs, &mut vec![0.; n], &mut reach);
         assert_eq!(&rhs[..2], &[1., 4.]);
         assert!(rhs[2..].iter().all(|&v| v == 0.));
 
@@ -2367,7 +2410,7 @@ mod tests {
         assert!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs));
         let mut dense = rhs.clone();
         lu.solve(&mut dense, &mut vec![0.; n]);
-        lu.solve_activity(&mut rhs, &mut vec![0.; n], &mut reach);
+        lu.solve_activity(&rhs.clone(), &mut rhs, &mut vec![0.; n], &mut reach);
         for (i, (x, y)) in rhs.iter().zip(dense).enumerate() {
             assert_eq!(x.to_bits(), y.to_bits(), "row {i}");
         }
@@ -2409,14 +2452,16 @@ mod tests {
             values[lower] = 0.;
             lu.factor(&values)?;
             let mut changed = Vec::new();
-            assert!(!lu.changed_jacobian_columns(&values, 0, &mut changed));
+            assert!(lu.changed_jacobian_columns(&values, 0, &mut changed));
+            assert!(changed.is_empty());
             assert!(!lu.changed_jacobian_columns(
                 &values,
                 super::super::REPIVOT_ITER,
                 &mut changed
             ));
             for (iter, slot, v) in [
-                (1, lower, -0.),
+                (0, lower, -0.),
+                (1, lower, 0.),
                 (2, values.len() - 1, 8_f64.next_up()),
                 (3, lower, -0.125),
             ] {
@@ -2424,7 +2469,7 @@ mod tests {
                 assert!(lu.changed_jacobian_columns(&values, iter, &mut changed));
                 assert_eq!(changed, [slot / BLOCK]);
                 let before = lu.stats.updated_columns;
-                lu.update(iter, Some(&changed), |s| values[s])?;
+                lu.update_jacobian(&values, iter, &mut changed)?;
                 assert!((1..=BLOCK as u64).contains(&(lu.stats.updated_columns - before)));
                 fresh.factor(&values)?;
                 assert!(!lu.fallback && !fresh.fallback);
@@ -2714,7 +2759,12 @@ mod tests {
                 let mut x = b.clone();
                 let mut y = b.clone();
                 serial.solve(&mut x, &mut vec![0.; n]);
-                parallel.solve_activity(&mut y, &mut vec![0.; n], &mut super::super::Reach::new(n));
+                parallel.solve_activity(
+                    &b,
+                    &mut y,
+                    &mut vec![0.; n],
+                    &mut super::super::Reach::new(n),
+                );
                 assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
                 let mut ax = vec![0.; n];
                 for (j, &xj) in x.iter().enumerate() {

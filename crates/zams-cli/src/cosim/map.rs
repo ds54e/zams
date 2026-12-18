@@ -1,5 +1,7 @@
 //! Schema-directed JSON reader for the pin map. The schema has bounded nesting.
 mod acmi;
+mod behavior;
+pub(super) use behavior::Transfer;
 mod vams;
 use super::io::{DriveMode, IoModel, XEnable};
 use crate::{
@@ -30,6 +32,10 @@ pub(super) struct Electrical {
     // An explicit "vdd" or "0" must survive auto inference just like any other name.
     mapped: [bool; 2],
     pub ie: IeParams,
+    pub strict_thresholds: bool,
+    pub mixed_thresholds: bool,
+    pub transfer: Transfer,
+    pub module: Option<String>,
     pub supply: Option<Supply>,
     differential: Differential,
 }
@@ -41,6 +47,10 @@ impl Default for Electrical {
             bit_rails: Vec::new(),
             mapped: [false; 2],
             ie: IeParams::default(),
+            strict_thresholds: false,
+            mixed_thresholds: false,
+            transfer: Transfer::default(),
+            module: None,
             supply: None,
             differential: Differential::default(),
         }
@@ -66,6 +76,7 @@ struct Differential {
 
 #[derive(Default, Clone)]
 struct Settings {
+    module: Option<String>,
     domain: Option<String>,
     vdd: Option<String>,
     vss: Option<String>,
@@ -76,6 +87,7 @@ struct Settings {
 impl Settings {
     fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
         match key {
+            "connectmodule" => self.module = Some(j.string()?),
             "ref_node" => self.differential.reference = Some(j.string()?),
             "vdiff_low" => self.differential.low = Some(j.finite()?),
             "vdiff_high" => self.differential.high = Some(j.finite()?),
@@ -157,6 +169,7 @@ impl Binding {
 
 pub(super) struct DeckBinding {
     pub config: Option<Config>,
+    pub projects: Vec<std::path::PathBuf>,
     pub has_node: Option<super::NodeProbe>,
 }
 
@@ -170,6 +183,24 @@ pub(super) struct Port {
 }
 
 impl Port {
+    fn check_fixed_returns(&self, islands: &BTreeMap<String, String>) -> Result<()> {
+        if matches!(self.electrical.supply, Some(Supply::Volts(_))) {
+            for bit in 0..self.nodes.len() {
+                let ss = &self.electrical.rails_for(bit)[1];
+                let local_ss = acmi::qualified_rail(ss, islands).map_or(ss.as_str(), |(_, s)| s);
+                views::check_fixed_supply(&self.electrical.ie.model, Some(local_ss))
+                    .map_err(|err| format!("{}[{bit}] vss={ss}: {err}", self.name))?;
+                if self.electrical.mixed_thresholds && !crate::front::is_spice_ground(local_ss) {
+                    return Err(format!(
+                        "{}[{bit}] vss={ss}: mixed comparator equality requires a grounded local return (vss=0)",
+                        self.name
+                    ).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn island(&self) -> Option<&str> {
         self.binding.island.as_deref()
     }
@@ -444,6 +475,7 @@ fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDriv
 }
 
 pub(crate) struct Map {
+    pub(super) veryl: Option<super::veryl::Controller>,
     vams: Vec<vams::Binding>,
     pub(super) source: String,
     pub(super) islands: BTreeMap<String, String>,
@@ -590,7 +622,7 @@ impl Map {
         flags: &super::Flags,
         includes: &[std::path::PathBuf],
     ) -> Result<Self> {
-        Self::elaborate_with(src, dir, config_src, flags, includes, |_, _| {
+        Self::elaborate_with(src, dir, config_src, None, flags, includes, |_, _| {
             Ok(BTreeMap::new())
         })
     }
@@ -599,6 +631,7 @@ impl Map {
         src: &str,
         dir: &std::path::Path,
         config_src: Option<&str>,
+        config_path: Option<&std::path::Path>,
         flags: &super::Flags,
         includes: &[std::path::PathBuf],
         load: impl FnOnce(&Map, bool) -> Result<BTreeMap<String, DeckBinding>>,
@@ -606,7 +639,9 @@ impl Map {
         let mut instance = None;
         let mut automatic = Vec::new();
         let mut declarations = Vec::new();
+        let mut files = Vec::new();
         let mut map = Self {
+            veryl: None,
             source: src.into(),
             vams: vec![],
             islands: BTreeMap::new(),
@@ -647,6 +682,7 @@ impl Map {
                 }
                 "instance" => instance = Some(acmi::instance(j)?),
                 "acmi" => automatic = j.array(acmi::Pin::parse)?,
+                "connectmodules" => files = j.array(Json::string)?,
                 "vams" => declarations = j.array(vams::Declaration::parse)?,
                 "islands" => {
                     j.object(|name, j| {
@@ -698,6 +734,7 @@ impl Map {
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
                 "io_real" => real_pairs = parse_pairs(j, false)?,
+                "portable_udn" => map.portable_udn = j.boolean()?,
                 "io_udn" => udn_pairs = parse_pairs(j, true)?,
                 "io" => split = j.array(|j| Split::parse(j, false))?,
                 "inout" => wires = j.array(|j| Split::parse(j, true))?,
@@ -723,17 +760,34 @@ impl Map {
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
         let decks = load(&map, needs_ie)?;
-        let external;
-        let config = if decks.len() == 1 && needs_ie {
-            decks.first_key_value().unwrap().1.config.as_ref()
-        } else {
-            external = config_src.map(views::parse).transpose()?;
-            external.as_ref()
-        };
+        map.veryl = super::veryl::resolve(flags, decks.values().flat_map(|deck| &deck.projects))?;
         if let Some(source) = config_src {
             map.source.push('\0');
             map.source.push_str(source);
         }
+        let external;
+        let config = if decks.len() == 1 && needs_ie {
+            decks.first_key_value().unwrap().1.config.as_ref()
+        } else if let Some(src) = config_src {
+            external = match config_path {
+                Some(path) => {
+                    views::parse_file(src, path).map_err(|e| format!("{}: {e}", path.display()))?
+                }
+                None => views::parse(src)?,
+            };
+            // The single-deck loader already tracks these as deck inputs.
+            for path in external.module_inputs() {
+                let hash = std::fs::File::open(path)
+                    .map(std::io::BufReader::new)
+                    .and_then(crate::compile::digest)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                map.source.push('\0');
+                map.source.push_str(&hash);
+            }
+            Some(&external)
+        } else {
+            None
+        };
         let scope = instance
             .as_deref()
             .or_else(|| flags.get("--top").map(String::as_str))
@@ -743,7 +797,9 @@ impl Map {
             map.source.push('\0');
             map.source.push_str(scope);
         }
+        let modules = behavior::load(dir, files, &mut map.source)?;
         let cards = acmi::Cards {
+            modules: &modules,
             config,
             decks: &decks,
             scope,
@@ -752,8 +808,8 @@ impl Map {
             domains: &domains,
         };
         if !automatic.is_empty() {
-            let inferred =
-                super::ports::infer(flags, includes, automatic.iter().flat_map(acmi::Pin::ports))?;
+            let pins = automatic.iter().flat_map(acmi::Pin::ports);
+            let inferred = super::ports::infer(flags, includes, map.veryl.as_ref(), pins)?;
             for pin in automatic {
                 pin.insert(&inferred, &mut split, &cards, &mut map, &mut udn_pairs)?;
             }
@@ -796,6 +852,7 @@ impl Map {
             }
         }
         map.udn = udn_pairs.len();
+        map.portable_udn &= map.udn != 0;
         for (drive, sense) in real_pairs.into_iter().chain(udn_pairs) {
             map.d2a_real.push(drive);
             map.a2d_real.push(sense);
@@ -828,9 +885,10 @@ impl Map {
         {
             check_island(&map.islands, port.island())?;
             port.binding.scope_pin(scope, &port.name);
-            let (electrical, ie_owners) = cards.resolve_logic(port, &map.islands)?;
+            let (electrical, ie_owners) = cards.resolve_logic(port, sense, &map.islands)?;
             port.electrical = electrical;
             port.ie_owners = ie_owners;
+            port.check_fixed_returns(&map.islands)?;
             let diff = &port.electrical.differential;
             port.differential = match (&diff.reference, diff.low, diff.high) {
                 (None, None, None) => None,
@@ -1183,6 +1241,41 @@ impl Split {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_library_contents_contribute_to_map_identity() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("views.cfg");
+        let module = dir.0.join("io.vams");
+        let src = "connectmodule tx(input logic d, output electrical a);
+                   parameter real vsup=1.8; endconnectmodule";
+        let config = r#"amsd { ie source="io.vams" connectmodule=tx }"#;
+        let map = r#"{"islands":{"a":"a.sp","b":"b.sp"},
+                      "d2a":[{"port":"d","node":"pad","island":"a"}]}"#;
+        std::fs::write(module, src)?;
+        let digest = crate::compile::digest(src.as_bytes())?;
+        let flags = crate::cosim::Flags::new();
+        for loaded in [false, true] {
+            let load = |map: &Map, _: bool| {
+                let mut decks = BTreeMap::new();
+                if loaded {
+                    for name in map.islands.keys() {
+                        let deck = DeckBinding {
+                            config: None,
+                            projects: vec![],
+                            has_node: None,
+                        };
+                        decks.insert(name.clone(), deck);
+                    }
+                }
+                Ok(decks)
+            };
+            let result =
+                Map::elaborate_with(map, &dir.0, Some(config), Some(&path), &flags, &[], load)?;
+            assert!(result.source.contains(&digest));
+        }
+        Ok(())
+    }
 
     #[test]
     fn connect_map_keeps_legacy_defaults_and_rule_priority() -> Result<()> {

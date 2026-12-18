@@ -1,7 +1,7 @@
 //! Inspect the selected DUT and analog sub-instance ports before connecting them.
 mod hierarchy;
 mod lower;
-use super::{DigitalBackend, Map, Result};
+use super::{Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1049,7 +1049,7 @@ pub(super) struct Validated {
 
 fn inspect_sources<T>(
     sources: &[PathBuf],
-    backend: &DigitalBackend,
+    backend: &Backend,
     include_args: &[std::ffi::OsString],
     inspect: impl FnOnce(&[String], &[&str], bool) -> Result<T>,
 ) -> Result<T> {
@@ -1077,13 +1077,18 @@ fn inspect_sources<T>(
         let scratch = crate::Scratch::new()?;
         let preprocessed = scratch.0.join("preprocessed.sv");
         let mut cpp = match backend {
-            DigitalBackend::Icarus(bin) => {
+            Backend::Sv(DigitalBackend::Icarus(bin)) => {
                 let mut cmd = Command::new(bin);
                 cmd.args(["-g2012", "-E", "-o"])
                     .arg(crate::compile::tool_path(&preprocessed).as_os_str());
                 cmd
             }
-            DigitalBackend::Xezim(bin) => {
+            Backend::Verilator(bin) => {
+                let mut cmd = Command::new(bin);
+                cmd.args(["-E", "-P", "--relative-includes"]);
+                cmd
+            }
+            Backend::Sv(DigitalBackend::Xezim(bin)) => {
                 // --preprocess consumes active timescale directives, including
                 // those from includes. Confirm ambiguous cases with this backend.
                 if words
@@ -1097,11 +1102,11 @@ fn inspect_sources<T>(
                     .args(crate::digital::XEZIM_HARNESS_DEFINES);
                 cmd
             }
-            DigitalBackend::Cmd(_) => {
+            Backend::Sv(DigitalBackend::Cmd(_)) => {
                 return Err("SV port validation under --sv-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
             }
         };
-        let is_icarus = matches!(backend, DigitalBackend::Icarus(_));
+        let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
         zams_cli::env_compat::set_child_temp_dir(
             &mut cpp,
             crate::compile::tool_path(&scratch.0).as_ref(),
@@ -1138,19 +1143,26 @@ fn inspect_sources<T>(
 pub(super) fn infer<'a>(
     flags: &super::Flags,
     includes: &[PathBuf],
+    native: Option<&super::veryl::Controller>,
     names: impl Iterator<Item = (&'a str, usize)>,
 ) -> Result<BTreeMap<String, Crossing>> {
     let top = flags.get("--top").ok_or("ACMI requires --top")?;
-    let backend = DigitalBackend::from_flags(flags, None)?;
-    let (project, args) = super::sv_project(flags, includes, &backend)?;
     let mut mapped = Mappings::new();
     for (name, size) in names {
         if mapped.insert(name, ("acmi", "", size)).is_some() {
             return Err(format!("duplicate SV port {name:?}").into());
         }
     }
-    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+    let infer = |words: &[&str]| -> Result<_> {
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
+    };
+    if let Some(controller) = native {
+        return infer(&tokens(&controller.interface()?));
+    }
+    let backend = Backend::select(flags)?;
+    let (project, args) = super::sv_project(flags, includes, &backend)?;
+    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+        infer(words)
     })
 }
 
@@ -1158,7 +1170,7 @@ pub(super) fn validate(
     sources: &[PathBuf],
     top: &str,
     map: &Map,
-    backend: &DigitalBackend,
+    backend: &Backend,
     include_args: &[std::ffi::OsString],
 ) -> Result<Validated> {
     inspect_sources(
@@ -1332,7 +1344,15 @@ mod tests {
                                 output [63:0] g, input [63:0] raw); endmodule";
         let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
         for mode in [Mode::Event, Mode::Sampled] {
-            let sv = harness(&map, "model", &ports.real, SvTick(10), mode, Tick::Ps, 1);
+            let sv = harness(
+                &map,
+                "model",
+                &ports.real,
+                SvTick(10),
+                mode.template(),
+                Tick::Ps,
+                1,
+            );
             assert!(sv.contains(".raw(real_sense_0), .feedback(native_sense_1)"));
             assert!(sv.contains(".g(real_drive_0), .j(native_drive_1)"));
             assert!(sv.contains("real native_sense_1;"));
@@ -1367,7 +1387,7 @@ mod tests {
             "model",
             &ports.real,
             SvTick(10),
-            Mode::Event,
+            Mode::Event.template(),
             Tick::Ps,
             1,
         );

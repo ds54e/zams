@@ -27,6 +27,11 @@ module __zams_ee_resolve #(parameter integer N = 1)
     (input wire [128*N-1:0] drivers, output wire [63:0] g, j);
   // Match EEnet::resolve independently for G and J. Sort by descending
   // magnitude, negative first on ties, then use Neumaier compensation.
+  // Xezim 0.11.7 ignores $abs. Keep the comparison in real arithmetic.
+  function automatic real magnitude(input real x);
+    return x < 0.0 ? -x : x;
+  endfunction
+
   function automatic [63:0] total(input [128*N-1:0] d, input integer offset);
     real terms [0:N-1];
     real x, s, c, t;
@@ -37,8 +42,8 @@ module __zams_ee_resolve #(parameter integer N = 1)
       if (^bits === 1'bx || bits[62:52] == 11'h7ff) return zams_ee_pkg::INVALID;
       x = $bitstoreal(bits);
       i = k;
-      while (i > 0 && ($abs(terms[i-1]) < $abs(x) ||
-             ($abs(terms[i-1]) == $abs(x) && terms[i-1] > x))) begin
+      while (i > 0 && (magnitude(terms[i-1]) < magnitude(x) ||
+             (magnitude(terms[i-1]) == magnitude(x) && terms[i-1] > x))) begin
         terms[i] = terms[i-1];
         i = i - 1;
       end
@@ -49,7 +54,7 @@ module __zams_ee_resolve #(parameter integer N = 1)
     for (k = 0; k < N; k = k + 1) begin
       x = terms[k];
       t = s + x;
-      if ($abs(s) >= $abs(x)) c = c + ((s - t) + x);
+      if (magnitude(s) >= magnitude(x)) c = c + ((s - t) + x);
       else c = c + ((x - t) + s);
       s = t;
     end

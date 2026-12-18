@@ -10,7 +10,16 @@ pub(super) fn instance(j: &mut Json<'_>) -> Result<String> {
     Ok(path)
 }
 
+pub(super) fn qualified_rail<'a>(
+    rail: &'a str,
+    islands: &BTreeMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    rail.split_once('.')
+        .filter(|(prefix, _)| islands.contains_key(*prefix))
+}
+
 pub(super) struct Cards<'a> {
+    pub modules: &'a BTreeMap<String, behavior::Behavior>,
     pub config: Option<&'a Config>,
     pub decks: &'a BTreeMap<String, DeckBinding>,
     pub scope: &'a str,
@@ -21,16 +30,17 @@ pub(super) struct Cards<'a> {
 
 impl Cards<'_> {
     pub fn base(&self, scope: &str) -> Result<Electrical> {
-        self.apply_defaults(self.config.map(|config| ie_for_scope(config, scope)))
+        let card = self.config.map(|config| ie_for_scope(config, scope));
+        self.defaults.apply(Self::scoped(card), self.domains)
     }
 
-    fn apply_defaults(&self, card: Option<IeCard>) -> Result<Electrical> {
+    fn scoped(card: Option<IeCard>) -> Electrical {
         let mut base = Electrical::default();
         if let Some(card) = card {
             base.ie = card.params;
             base.supply = Some(card.vsup);
         }
-        self.defaults.apply(base, self.domains)
+        base
     }
 
     fn owner_of<'a>(
@@ -70,11 +80,24 @@ impl Cards<'_> {
         }
     }
 
+    fn rule(&self, binding: &Binding, name: &str) -> Result<Option<&Settings>> {
+        binding
+            .rule
+            .as_ref()
+            .map(|rule| {
+                self.rules
+                    .get(rule)
+                    .ok_or_else(|| format!("unknown rule {rule:?} on {name}").into())
+            })
+            .transpose()
+    }
+
     fn resolve(
         &self,
         binding: &Binding,
         name: &str,
         nodes: &[String],
+        sense: Option<bool>,
         islands: &BTreeMap<String, String>,
     ) -> Result<(Electrical, Vec<String>)> {
         let scope = binding.instance.as_deref().unwrap_or(self.scope);
@@ -96,13 +119,26 @@ impl Cards<'_> {
                 owners.push(owner.unwrap_or("").to_owned());
             }
         }
-        let mut e = self.apply_defaults(first.flatten())?;
-        if let Some(rule) = &binding.rule {
-            e = self
-                .rules
-                .get(rule)
-                .ok_or_else(|| format!("unknown rule {rule:?} on {name}"))?
-                .apply(e, self.domains)?;
+        let rule = self.rule(binding, name)?;
+        let mut e = Self::scoped(first.flatten());
+        // Select once, so replacing a rule's module cannot leak its defaults.
+        if let Some(module) = binding
+            .settings
+            .module
+            .as_ref()
+            .or_else(|| rule.and_then(|r| r.module.as_ref()))
+            .or(self.defaults.module.as_ref())
+        {
+            self.modules
+                .get(module)
+                .ok_or_else(|| format!("unknown connectmodule {module:?} on {name}"))?
+                .bind(&mut e, sense)
+                .map_err(|err| format!("connectmodule {module:?} on {name}: {err}"))?;
+            e.module = Some(module.clone());
+        }
+        e = self.defaults.apply(e, self.domains)?;
+        if let Some(rule) = rule {
+            e = rule.apply(e, self.domains)?;
         }
         Ok((binding.settings.apply(e, self.domains)?, owners))
     }
@@ -111,9 +147,11 @@ impl Cards<'_> {
     pub fn resolve_logic(
         &self,
         port: &Port,
+        sense: bool,
         islands: &BTreeMap<String, String>,
     ) -> Result<(Electrical, Vec<String>)> {
-        let (mut e, owners) = self.resolve(&port.binding, &port.name, &port.nodes, islands)?;
+        let (mut e, owners) =
+            self.resolve(&port.binding, &port.name, &port.nodes, Some(sense), islands)?;
         if e.supply == Some(Supply::Auto) && e.mapped != [true; 2] && !self.domains.is_empty() {
             // Select once per owning deck. Preserve the LSB-first pin order
             // even if a bus visits a deck more than once.
@@ -171,10 +209,7 @@ impl Cards<'_> {
                     return Ok(None);
                 }
                 (names[i], local)
-            } else if let Some((prefix, local)) = rail
-                .split_once('.')
-                .filter(|(prefix, _)| islands.contains_key(*prefix))
-            {
+            } else if let Some((prefix, local)) = qualified_rail(rail, islands) {
                 if island.is_some_and(|owner| owner != prefix) {
                     return Ok(None);
                 }
@@ -399,10 +434,15 @@ impl Pin {
         // array elements have independent Norton stamps, so differing cards
         // on their owning decks cannot make the array ambiguous.
         let node = nodes[0].clone();
-        if let Some(rule) = &binding.rule {
-            if !cards.rules.contains_key(rule) {
-                return Err(format!("unknown rule {rule:?} on {name}").into());
-            }
+        if let Some(module) = cards
+            .rule(&binding, &name)?
+            .and_then(|rule| rule.module.as_ref())
+            .or(cards.defaults.module.as_ref())
+        {
+            return Err(format!(
+                "connectmodule {module:?} on {name}: direction or discipline mismatch"
+            )
+            .into());
         }
         if kind == Crossing::E2R {
             map.a2d_real.push(
@@ -420,7 +460,8 @@ impl Pin {
             let resistance = if let Some(r) = resistance {
                 r
             } else {
-                let (resolved, owners) = cards.resolve(&binding, &name, &nodes, &map.islands)?;
+                let (resolved, owners) =
+                    cards.resolve(&binding, &name, &nodes, None, &map.islands)?;
                 ie_owner = owners.into_iter().next();
                 resolved.ie.model.rhi
             };

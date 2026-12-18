@@ -88,3 +88,10 @@ fn nested_instances_exchange_logic_and_real_on_xezim() {
         run("xezim", bin.to_str().unwrap());
     }
 }
+
+#[test]
+fn nested_instances_exchange_logic_and_real_on_verilator_dpi() {
+    if super::verilator::available() {
+        run("verilator", "verilator");
+    }
+}

@@ -185,7 +185,7 @@ impl Compact {
             .any(|(c, state)| self.values[c.diag].abs() <= limit * state.upper_max)
     }
 
-    pub fn solve(&self, lu: &HelixLu, ends: &[usize], rhs: &mut [f64], work: &mut [f64]) {
+    pub fn solve(&self, lu: &HelixLu, ends: &[usize], rhs: &[f64], work: &mut [f64]) {
         for (v, &i) in work.iter_mut().zip(&lu.symbolic.row_perm) {
             *v = rhs[i] * lu.row_scale[i];
         }
@@ -197,8 +197,12 @@ impl Compact {
                 let v = work[k];
                 if v != 0. {
                     let c = &self.pattern.cols[k];
-                    for s in c.diag + 1..c.end {
-                        work[self.pattern.rows[s]] -= self.values[s] * v;
+                    let lower = c.diag + 1..c.end;
+                    for (&i, &l) in self.pattern.rows[lower.clone()]
+                        .iter()
+                        .zip(&self.values[lower])
+                    {
+                        work[i] -= l * v;
                     }
                 }
             }
@@ -207,17 +211,18 @@ impl Compact {
                 let v = work[k] / self.values[c.diag];
                 work[k] = v;
                 if v != 0. {
-                    for s in c.start..c.diag {
-                        work[self.pattern.rows[s]] -= self.values[s] * v;
+                    let upper = c.start..c.diag;
+                    for (&i, &u) in self.pattern.rows[upper.clone()]
+                        .iter()
+                        .zip(&self.values[upper])
+                    {
+                        work[i] -= u * v;
                     }
                     for &(i, s) in &lu.symbolic.off_block[k] {
                         work[i] -= lu.input[s] * v;
                     }
                 }
             }
-        }
-        for (&j, &v) in lu.symbolic.perm.iter().zip(work.iter()) {
-            rhs[j] = v * lu.col_scale[j];
         }
     }
 }

@@ -162,32 +162,31 @@ static void rebind(Instance *x,const BSIM4model *model) {
     x->bound_self=(uintptr_t)x;
 }
 
-static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
-    Instance *x=inst;
-    const Card *a=card;
+static uint32_t evaluate(Instance *x,const Card *a,const OsdiSimInfo *info,double conductance) {
     const BSIM4model *model=&a->model;
     if (x->bound_self != (uintptr_t)x) rebind(x,model);
     BSIM4instance *h=&x->work;
     double saved_von=h->BSIM4von;
     int saved_mode=h->BSIM4mode;
-    double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N]={0};
+    double v[N], rhs[N]={0}, s[BSIM4numStates]={0}, delta[N];
     for (int j=0;j<N;j++) v[j]=info->prev_solve[x->map[j]];
     uint32_t flags=info->flags;
     CKTcircuit c={.CKTtemp=x->temp,.CKTomega=1,.CKTmode=MODEDCTRANCURVE,
-        .instance=h,.CKTgmin=gmin(x,&info->paras),.CKTstates={s},
+        .instance=h,.CKTgmin=conductance,.CKTstates={s},
         .CKTrhsOld=v,.CKTrhs=rhs,.limit=flags&ENABLE_LIM,.init=flags&INIT_LIM};
     // DC, AC and noise can request the same quasi-static tangent. BSIM4load
-    // writes only real cells. Preserve the imaginary cells only for an exact
-    // repeat without limiting, where no prior state enters the equations.
+    // writes only real cells. Invalidate the cache on a residual pass,
+    // but leave unused imaginary cells alone until their next load.
     bool cache_ac=!c.limit && (flags&CALC_REACT_JACOBIAN);
     bool reuse_ac=cache_ac && x->ac_valid &&
         !memcmp(&x->ac_gmin,&c.CKTgmin,sizeof(double)) && !memcmp(x->ac_bias,v,sizeof v);
     x->ac_valid=false;
+    bool clear_imag=!reuse_ac && (flags&(CALC_REACT_JACOBIAN|CALC_REACT_LIM_RHS|CALC_OP));
     for (int i=0;i<x->count;i++) {
         Entry e=x->active[i];
         double *cell=x->mat.v[e.row][e.col];
         cell[0]=0;
-        if (!reuse_ac) cell[1]=0;
+        if (clear_imag) cell[1]=0;
     }
     if (c.limit && !c.init) {
         for (int j=0;j<11;j++) s[j]=info->prev_state[x->state[j]];
@@ -203,6 +202,7 @@ static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
         info->next_state[x->state[11]]=h->BSIM4von;
     }
     if (c.limited) {
+        memset(delta,0,sizeof delta);
         // State voltages are polarity-normalized and referenced to intrinsic S.
         int nodes[]={0,b,g,d,h->BSIM4dbNode,0,h->BSIM4sbNode,1,h->BSIM4gNodeMid,2,0};
         for (int j=10;j>0;j--) if (j!=5)
@@ -295,6 +295,10 @@ done:
     return c.limited ? EVAL_RET_FLAG_LIM : 0;
 }
 
+static uint32_t eval(void *handle,void *inst,void *card,OsdiSimInfo *info) {
+    return evaluate(inst,card,info,gmin(inst,&info->paras));
+}
+
 static void noise(void *inst,void *model,double hz,double *out) {
     Instance *x=inst;
     memcpy(out,x->power,sizeof x->power);
@@ -347,21 +351,36 @@ void ZAMS_OSDI_EVAL_BATCH_V1(BatchLane *lanes, uint32_t count, OsdiSimParas *par
                              double time, uint32_t flags, uint32_t jacobians) {
     if (count == 0 || !lanes || !paras) return;
     OsdiSimInfo info = {.paras=*paras, .abstime=time, .flags=flags};
+    // V1 shares one read-only parameter list for the entire call.
+    double conductance=gmin(lanes[0].inst,paras);
     for (uint32_t i=0; i<count; ++i) {
         BatchLane *lane=&lanes[i];
-        void *x=lane->inst, *m=lane->model;
+        Instance *x=lane->inst;
         info.prev_solve=lane->solve;
         info.prev_state=lane->prev;
         info.next_state=lane->next;
-        lane->ret=eval(NULL,x,m,&info);
+        lane->ret=evaluate(x,lane->model,&info,conductance);
         if (lane->ret & (EVAL_RET_FLAG_FATAL|EVAL_RET_FLAG_FINISH|EVAL_RET_FLAG_STOP)) return;
-        load_f(x,m,lane->f);
-        if (flags&ENABLE_LIM) load_lr(x,m,lane->lr);
-        load_q(x,m,lane->q);
-        if (flags&ENABLE_LIM) load_lq(x,m,lane->lq);
-        if (jacobians) {
-            resist(x,m);
-            if (flags&CALC_REACT_JACOBIAN) react(x,m,1.0);
+        // V1 targets are disjoint and start at +0. Preserve node order
+        // within each field, including aliases after collapse.
+        for (int j=0;j<N;j++) {
+            uint32_t row=x->map[j];
+            lane->f[row]+=x->f[j];
+            lane->q[row]+=x->q[j];
+        }
+        if ((flags&ENABLE_LIM) && (lane->ret&EVAL_RET_FLAG_LIM)) {
+            load_lr(x,lane->model,lane->lr);
+            load_lq(x,lane->model,lane->lq);
+        }
+        if (!jacobians) continue;
+        if (flags&CALC_REACT_JACOBIAN) {
+            for (int j=0;j<x->count;j++) {
+                Entry e=x->active[j];
+                *x->jr[e.slot]+=x->g[j];
+                *x->jq[e.slot]+=x->mat.v[e.row][e.col][1];
+            }
+        } else {
+            resist(x,lane->model);
         }
     }
 }

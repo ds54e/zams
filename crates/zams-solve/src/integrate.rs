@@ -132,8 +132,8 @@ pub struct Config {
     /// Pivot selection and numeric column reuse in sparse transient Newton solves.
     pub sparse_lu_mode: crate::SparseLuMode,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
-    /// also start its second stage with the first stage's tangent. With
-    /// TRAL, reuse requires a fully latent, stateless native network.
+    /// reuse its first stage's tangent, and SpiceTrap and Gear2 may probe
+    /// the previous step's tangent at a matching integration coefficient.
     pub chord_depth: u8,
     /// Eliminate short passive RC chains and private OSDI rows in direct sparse
     /// transient Newton solves. Large complements also eliminate sparse
@@ -1259,7 +1259,9 @@ impl Simulator {
         if !(1..=4).contains(&config.chord_depth) {
             return Err(error("invalid chord depth"));
         }
-        circuit.configure_tral(config.tral);
+        // Latch the transient policy before a checkpoint or even a rejected
+        // first trial can observe a different TRAL configuration.
+        circuit.configure_tral(config.tral.or_else(|| circuit.osdi_bypass_config()));
         circuit.set_osdi_workers(config.osdi_workers);
         if !circuit.line_history.is_empty() {
             Arc::make_mut(&mut circuit.line_history).fill_with(Default::default);
@@ -2404,7 +2406,7 @@ impl Simulator {
                     .filter(|_| predict && charge_control)
                     .map(|old| self.predict(old, GAMMA * h, &mut scratch.bias));
                 let (mid, report) = stage(tm, &first, guess, k, history, 2., &mut factors)?;
-                if factors.is_some() && !c.factor_reusable(tm, end) {
+                if factors.is_some() && (c.traits().nonlinear() || !c.factor_reusable(tm, end)) {
                     factors = None;
                 }
                 let weight = 1. / (GAMMA * (2. - GAMMA));
@@ -2509,6 +2511,21 @@ impl Simulator {
                                 let k = 2. / h;
                                 (k, refill(&mut scratch.history, trap_history(k)))
                             };
+                        // With no extrapolation the accepted bias is the seed.
+                        // Newton still checks k and the complete saved CSC stamp.
+                        if c.chord_depth > 1
+                            && predict
+                            && !restart
+                            && !release_ic
+                            && c.factor_reusable(t, end)
+                            && guess.is_none_or(|x| {
+                                x.iter()
+                                    .zip(self.x.iter())
+                                    .all(|(a, b)| (a - b).abs() <= 0.01)
+                            })
+                        {
+                            c.arm_stage_tangent();
+                        }
                         stage(
                             end,
                             if release_ic { &first } else { &self.x },
@@ -3440,7 +3457,10 @@ impl Simulator {
             if h <= 0. {
                 return Err(error("time step below floating point resolution"));
             }
-            self.circuit.clear_stage_tangent();
+            // Only the first attempt can inherit the accepted step's tangent.
+            if attempt != 0 || !matches!(method, Method::SpiceTrap | Method::Gear2) {
+                self.circuit.clear_stage_tangent();
+            }
             self.circuit.native_restore(&self.accepted.native)?;
             if let Some(config) = self.circuit.tral {
                 let image = self

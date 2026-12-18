@@ -1,4 +1,4 @@
-#[allow(dead_code)] // Other test reports use the numeric and array accessors.
+#[allow(dead_code, clippy::duplicate_mod)] // Other test reports use the numeric and array accessors.
 #[path = "../json.rs"]
 pub(super) mod json;
 

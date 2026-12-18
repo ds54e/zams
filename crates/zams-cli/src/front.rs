@@ -1456,6 +1456,9 @@ impl<'a> Template<'a> {
             coordinates.insert("alter".into(), alter as f64);
             return Ok((deck, coordinates));
         }
+        if let Some(config) = &self.cards.cosim_config {
+            inputs.extend(config.module_inputs().cloned());
+        }
         let (sampled, mut coordinates, trial_temperature) = match sampled {
             Some((template, coordinates)) => (Some(template), coordinates, None),
             None => {

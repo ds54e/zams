@@ -586,7 +586,7 @@ pub(crate) fn lower_stmt(
 
 #[derive(Default)]
 pub(crate) struct EventValues {
-    dir: i32,
+    pub(crate) dir: i32,
     time_tol: Option<f64>,
     expr_tol: Option<f64>,
 }
