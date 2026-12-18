@@ -992,7 +992,7 @@ Vdd vdd 0 1
     let out = run("cfg/views.cfg");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success() && err.contains("rtl/missing/Veryl.toml"),
+        !out.status.success() && err.replace('\\', "/").contains("rtl/missing/Veryl.toml"),
         "{err}"
     );
 }
