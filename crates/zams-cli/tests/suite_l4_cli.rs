@@ -1,5 +1,6 @@
 //! Consolidated integration test suite `suite_l4_cli` (CI Stage 2).
 
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "support/executable.rs"]
 mod executable;
