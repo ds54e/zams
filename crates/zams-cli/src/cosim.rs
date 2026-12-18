@@ -2542,7 +2542,11 @@ fn exchange(
             }
         };
         let line = crate::digital::line_body(raw);
-        let ending = raw.len() - line.len();
+        let ending = if cfg!(windows) && raw.ends_with('\n') {
+            1
+        } else {
+            raw.len() - line.len()
+        };
         if need_canary && line == "ZAMS_COSIM_UDN_V1" {
             need_canary = false;
             pending_blank = false;
