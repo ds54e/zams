@@ -5,7 +5,9 @@ mod expr;
 mod parser;
 mod schedule;
 
-use super::{io_error, VerylPort, VerylProject, VerylRunnerContract};
+use crate::{VerylPort, VerylProject};
+#[path = "../../../src/veryl/scanner.rs"]
+mod scanner;
 use crate::PortDir;
 use expr::Expr;
 use std::{collections::BTreeMap, fs, path::Path};
@@ -83,22 +85,6 @@ pub struct VerylRunner {
     started: bool,
 }
 
-impl VerylRunnerContract {
-    /// Compile the selected top, checking the boundary against elaboration.
-    pub fn instantiate(&self) -> Result<VerylRunner> {
-        let top = self.top.as_ref().ok_or("Veryl project has no native top")?;
-        let runner = VerylRunner::load(&top.source, &top.name)?;
-        if runner.ports != top.ports {
-            return Err(format!(
-                "{}:{}: Veryl ports changed since elaboration",
-                top.source.display(),
-                top.line
-            ));
-        }
-        Ok(runner)
-    }
-}
-
 impl VerylRunner {
     /// Read a .veryl file, Veryl.toml or project directory.
     pub fn load(path: impl AsRef<Path>, top: &str) -> Result<Self> {
@@ -106,12 +92,11 @@ impl VerylRunner {
         if path.is_dir() || path.ends_with("Veryl.toml") {
             let plan = VerylProject::open(path)?.compilation_plan()?;
             let module = plan
-                .modules
-                .get(&top.to_ascii_lowercase())
+                .module(top)
                 .ok_or_else(|| format!("{}:1: missing Veryl module {top}", path.display()))?;
             return Self::load(&module.source, top);
         }
-        let source = fs::read_to_string(path).map_err(io_error(path))?;
+        let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::parse(path, &source, top)
     }
 

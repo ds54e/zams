@@ -7,6 +7,7 @@ module zams_cosim_harness;
     wire [@DRIVE_MSB@:0] drives;
     @REAL_DECL@
     @PRE_DECL@
+    // Start at X so the first OPEN wakes negedge resets and always @* even for zero inputs.
     reg [@SENSE_MSB@:0] senses, reply;
     integer drive_changes;
     time tick;

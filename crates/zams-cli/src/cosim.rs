@@ -20,10 +20,10 @@ mod recording;
 mod scalar;
 use scalar::ScalarSink;
 pub(crate) use scalar::{check_columns, qualified};
+mod controller;
 pub(crate) mod rnm;
 mod tick;
 mod transcript;
-mod veryl;
 mod vpi;
 use crate::{
     deck::{DeckPlan, LoadedDeck},
@@ -70,11 +70,11 @@ const HELP: &str =
   --mode event|sampled           Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto             Synchronization (default sv, VPI requires Unix and cc)
   --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
-  --sv-backend icarus|xezim|verilator|cmd   Digital simulator (default icarus)
-  --veryl FILE                   Native controller source, Veryl.toml or project directory
-  --veryl-runner PATH            Override zams-veryl-runner. Without HDL sources, use
-                                 the project selected by the deck's veryl view and --top
-  --sv-bin PATH                  Simulator executable, required for cmd
+  --digital-backend icarus|xezim|veryl|celox|cmd
+                                 Defaults to icarus for SV and veryl for Veryl
+  --digital-bin PATH             Simulator or runner executable (also ZAMS_DIGITAL_BIN)
+  --veryl FILE                   Controller source, Veryl.toml or project directory
+                                 Omit sources to use the deck's Veryl view and --top
   -f PROJECT.f                    Ordered SV sources, nested -f, +incdir+ and +define+
   --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
                                  Repeat in search order (Icarus, Xezim and Verilator). Alias --include-dir
@@ -1811,22 +1811,27 @@ pub(crate) struct Clock {
 
 impl Clock {
     pub(crate) fn from_flags(flags: &Flags) -> Result<Self> {
+        controller::validate(flags)?;
         let quantum = Tick::parse(flags.get("--tick").map_or("1ps", String::as_str))?;
         let vpi = match flags.get("--sync").map(String::as_str).unwrap_or("sv") {
             "sv" => false,
             sync @ ("auto" | "vpi") => {
-                let native = veryl::requested(flags)
+                let controller = controller::requested(flags)
                     || (!flags.contains_key("--sv")
                         && !flags.contains_key("-f")
-                        && !flags.contains_key("--sv-backend"));
-                let pipe_only = native
+                        && !flags.contains_key("--sv-backend")
+                        && !flags.contains_key("--digital-backend"));
+                let pipe_only = controller
                     || matches!(
                         Backend::select(flags)?,
                         Backend::Sv(DigitalBackend::Cmd(_)) | Backend::Verilator(_)
                     );
                 if sync == "vpi" {
                     if pipe_only {
-                        return Err("--sync vpi does not support --sv-backend cmd, verilator or native Veryl".into());
+                        return Err(
+                            "--sync vpi does not support cmd, Verilator or external controllers"
+                                .into(),
+                        );
                     }
                     if !cfg!(unix) {
                         return Err("--sync vpi requires Unix".into());
@@ -1875,7 +1880,7 @@ impl Session {
             }
         };
         let Clock { quantum, mut vpi } = clock;
-        if map.udn != 0 {
+        if map.udn != 0 && map.controller.is_none() {
             map.portable_udn |= matches!(
                 Backend::select(flags)?,
                 Backend::Sv(DigitalBackend::Icarus(_))
@@ -1999,7 +2004,7 @@ impl Session {
             ..
         } = *self;
         let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
-        if let Some(controller) = &map.veryl {
+        if let Some(controller) = &map.controller {
             return controller.prepare(self, include_dirs);
         }
         let backend = Backend::select(flags)?;
@@ -2501,8 +2506,9 @@ fn exchange(
     // A zero-delay controller cannot preempt a grant. Its explicit event
     // protocol accepts only public deadlines, so service private renewals
     // locally through the same checked journal path as an SV peer.
-    let native = map.veryl.is_some() && mode == Mode::Event;
-    let mut renewable = native && replay.as_ref().is_none_or(|p| p.wire.renewals());
+    let external = map.controller.is_some();
+    let zero_delay = external && mode == Mode::Event;
+    let mut renewable = zero_delay && replay.as_ref().is_none_or(|p| p.wire.renewals());
     if renewable {
         if let Some(save) = &mut save {
             save.wire.enable_renewals(fixed_slice);
@@ -2510,7 +2516,7 @@ fn exchange(
     }
     let pending_renewal = std::cell::Cell::new(None);
     let defer = |ack: &str| -> Result<bool> {
-        if native {
+        if zero_delay {
             if let Some(deadline) = ack.strip_prefix('-') {
                 pending_renewal.set(Some(deadline.parse::<u64>()?));
                 return Ok(true);
@@ -2558,7 +2564,7 @@ fn exchange(
             }
             advertised = true;
             renewable = replay.as_ref().is_none_or(|p| p.wire.renewals());
-            if renewable && !native {
+            if renewable && !zero_delay {
                 if let Some(save) = &mut save {
                     save.wire.enable_renewals(fixed_slice);
                 }
@@ -2642,6 +2648,9 @@ fn exchange(
         };
         if let (Some(prefix), Some(answer)) = (&replay, &witness) {
             if !prefix.wire.done() {
+                if external && !awaiting_drives && !renewal {
+                    controller::validate_senses(answer, circuit.senses.len())?;
+                }
                 if !(awaiting_drives || renewal) || !defer(answer)? {
                     session.send_replay_reply(
                         reply.as_mut().ok_or("cosim pipe closed")?,
@@ -2846,6 +2855,9 @@ fn exchange(
             interval = row.map(|row| (row, events));
             profile.switch(Phase::SvWaitIo);
             let senses = circuit.sense_bits()?;
+            if external {
+                controller::validate_senses(&senses, circuit.senses.len())?;
+            }
             if let Some(save) = &mut save {
                 save.wire.record(frame, ending, &senses)?;
             }
@@ -2866,7 +2878,16 @@ fn exchange(
         #[cfg(not(unix))]
         return Err("--sync vpi requires Unix".into());
     } else {
+        let drive_width = width(&map.d2a);
         runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
+            if external {
+                controller::validate_frame(
+                    output.controller_frame()?,
+                    drive_width,
+                    !map.io.is_empty(),
+                    map.adc.is_some(),
+                )?;
+            }
             handle(output, reply)?;
             while let Some(tick) = pending_renewal.take() {
                 handle(

@@ -1,0 +1,15 @@
+module Divider (
+    vco: input clock,
+    rst_n: input reset_async_low,
+    feedback: output logic,
+) {
+    var phase: logic<2>;
+    always_ff (vco, rst_n) {
+        if_reset {
+            phase = 0;
+        } else {
+            phase = phase + 1;
+        }
+    }
+    assign feedback = phase[1];
+}

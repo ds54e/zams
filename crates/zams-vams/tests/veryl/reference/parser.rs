@@ -1,6 +1,6 @@
 //! Parser for the executable subset. Reuse the project scanner and port
 //! grammar, then resolve names to slots and constants as the body is read.
-use super::super::runner::{identifier, Scanner};
+use super::scanner::{identifier, Scanner};
 use super::{
     expr::{binary, Kind},
     mask, schedule, Block, Choice, Expr, FlipFlops, Result, Signal, Statement, Target, VerylRunner,

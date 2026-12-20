@@ -46,6 +46,19 @@ counts before quoting a result. An unavailable simulator provides no comparison.
   narrow spikes between saved grid points are not reconstructed. See the
   [co-simulation guide](../crates/zams-cli/examples/cosim.md).
 
+## External digital controllers
+
+The experimental [Veryl and Celox runners](cosim.md) execute zero-delay RTL.
+Drive clocks and asynchronous resets through scalar top-level inputs. Use
+packed ports of 1–64 bits and initialize outputs before the first sample.
+A sampled X or Z stops the run, including a sample taken before a split I/O
+update. Use two-state logic or split I/O at the boundary. Raw bidirectional
+wires, real ports, EEnet and VPI synchronization are unsupported on this path.
+
+Celox accepts ordered SystemVerilog source paths. Expand includes, macros
+and conditional compilation before running it. Use local Veryl sources
+without external project dependencies.
+
 ## Platform notes (Windows x64)
 
 - Prebuilt native `windows-x86_64` binaries statically link the MSVC C runtime

@@ -116,15 +116,96 @@ pub(super) enum BoundaryRun {
     },
 }
 
-pub(super) const SV_FLAGS: &[&str] = &["--sv-backend", "--sv-bin", "--xezim-bin"];
+pub(super) const SV_FLAGS: &[&str] = &[
+    "--digital-backend",
+    "--digital-bin",
+    "--sv-backend",
+    "--sv-bin",
+    "--xezim-bin",
+];
+
+pub(super) fn unified(flags: &BTreeMap<String, String>) -> Result<bool> {
+    let Some(new) = ["--digital-backend", "--digital-bin"]
+        .into_iter()
+        .find(|k| flags.contains_key(*k))
+    else {
+        return Ok(false);
+    };
+    if let Some(old) = ["--sv-backend", "--sv-bin", "--xezim-bin", "--veryl-runner"]
+        .into_iter()
+        .find(|k| flags.contains_key(*k))
+    {
+        return Err(format!("{new} conflicts with legacy {old}").into());
+    }
+    Ok(true)
+}
+
+// Leave bare names to Command for platform-specific PATH lookup. An explicit
+// override must never silently fall through to another installed simulator.
+pub(super) fn program(
+    flags: &BTreeMap<String, String>,
+    legacy_env: Option<OsString>,
+    default: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(path) = ["--digital-bin", "--veryl-runner", "--sv-bin", "--xezim-bin"]
+        .iter()
+        .find_map(|key| flags.get(*key))
+    {
+        return Ok(path.into());
+    }
+    if let Some(path) = env_compat::DIGITAL_BIN.get().or(legacy_env) {
+        return Ok(path.into());
+    }
+    let name = default.ok_or_else(|| {
+        if flags.contains_key("--sv-backend") {
+            "COSIM-RUNNER-MISSING: cmd backend requires --sv-bin or ZAMS_DIGITAL_BIN"
+        } else {
+            "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN"
+        }
+    })?;
+    let name = env_compat::executable_path(name);
+    Ok(std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(&name))
+        .filter(|path| {
+            let Ok(metadata) = path.metadata() else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return false;
+                }
+            }
+            metadata.is_file()
+        })
+        .unwrap_or(name))
+}
+
+pub(super) fn start_error(program: &Path, error: std::io::Error) -> String {
+    let starting = format!("starting {}: {error}", program.display());
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) {
+        format!("COSIM-RUNNER-MISSING: {starting}. Install the executable beside zams or on PATH, or set --digital-bin PATH or ZAMS_DIGITAL_BIN")
+    } else {
+        starting
+    }
+}
 
 impl DigitalBackend {
     pub(super) fn from_flags(
         flags: &BTreeMap<String, String>,
         icarus_only: Option<&str>,
     ) -> Result<Self> {
+        let unified = unified(flags)?;
         let legacy = flags.get("--xezim-bin");
-        let explicit = flags.get("--sv-backend").map(String::as_str);
+        let explicit = flags
+            .get("--digital-backend")
+            .or_else(|| flags.get("--sv-backend"))
+            .map(String::as_str);
         if legacy.is_some()
             && (flags.contains_key("--sv-bin") || explicit.is_some_and(|s| s != "xezim"))
         {
@@ -132,11 +213,15 @@ impl DigitalBackend {
                 "--xezim-bin selects xezim and conflicts with the supplied SV options".into(),
             );
         }
-        let env_backend = env_compat::SV_BACKEND.get();
-        let env_bin = env_compat::SV_BIN.selected().filter(|(name, _)| {
-            icarus_only.is_none()
-                || (*name != "XEZIM_BIN" && env_backend.as_deref().is_none_or(|v| v == "icarus"))
-        });
+        let env_backend = env_compat::SV_BACKEND.get().filter(|_| !unified);
+        let env_bin = env_compat::SV_BIN
+            .selected()
+            .filter(|_| !unified)
+            .filter(|(name, _)| {
+                icarus_only.is_none()
+                    || (*name != "XEZIM_BIN"
+                        && env_backend.as_deref().is_none_or(|v| v == "icarus"))
+            });
         let backend = match (explicit, legacy, env_backend.as_deref()) {
             (Some(name), _, _) => name,
             (_, Some(_), _) => "xezim",
@@ -144,7 +229,10 @@ impl DigitalBackend {
             (_, _, Some(name)) => name
                 .to_str()
                 .ok_or("SV backend must be icarus, xezim or cmd")?,
-            _ if matches!(env_bin, Some(("XEZIM_BIN", _))) && !flags.contains_key("--sv-bin") => {
+            _ if matches!(env_bin, Some(("XEZIM_BIN", _)))
+                && !flags.contains_key("--sv-bin")
+                && env_compat::DIGITAL_BIN.get().is_none() =>
+            {
                 "xezim"
             }
             _ => "icarus",
@@ -163,19 +251,13 @@ impl DigitalBackend {
                 .into());
             }
         }
-        let bin = flags
-            .get("--sv-bin")
-            .or(legacy)
-            .map(PathBuf::from)
-            .or_else(|| {
-                env_bin
-                    .filter(|(name, _)| *name != "XEZIM_BIN" || backend == "xezim")
-                    .map(|(_, value)| value.into())
-            });
+        let legacy_env = env_bin
+            .filter(|(name, _)| *name != "XEZIM_BIN" || backend == "xezim")
+            .map(|(_, value)| value);
         Ok(match backend {
-            "icarus" => Self::Icarus(bin.unwrap_or_else(|| "iverilog".into())),
-            "xezim" => Self::Xezim(bin.unwrap_or_else(|| "xezim".into())),
-            _ => Self::Cmd(bin.ok_or("cmd backend requires --sv-bin or ZAMS_SV_BIN")?),
+            "icarus" => Self::Icarus(program(flags, legacy_env, Some("iverilog"))?),
+            "xezim" => Self::Xezim(program(flags, legacy_env, Some("xezim"))?),
+            _ => Self::Cmd(program(flags, legacy_env, None)?),
         })
     }
 
@@ -295,7 +377,7 @@ impl DigitalBackend {
                     .arg(&image)
                     .args(&args)
                     .output()
-                    .map_err(|e| format!("starting {}: {e}", compiler.display()))?;
+                    .map_err(|e| start_error(compiler, e))?;
                 if !build.status.success() {
                     return Err(format!(
                         "Icarus compilation failed: {}",
@@ -327,7 +409,7 @@ impl DigitalBackend {
                     .args(&args)
                     .env("XEZIM_COV_DB", dir.0.join("compile-coverage.json"))
                     .output()
-                    .map_err(|e| format!("starting {}: {e}", bin.display()))?;
+                    .map_err(|e| start_error(bin, e))?;
                 if !build.status.success() {
                     return Err(format!(
                         "Xezim compilation failed: {}",
@@ -385,6 +467,23 @@ pub(super) enum PeerOutput<'a> {
     // Ordinary DUT output too long to buffer as a line. All chunks, including
     // the last, stay on this path so their contents cannot impersonate a frame.
     Text(&'a [u8]),
+}
+
+impl PeerOutput<'_> {
+    // Controller stdout carries only protocol frames. Check the original
+    // bytes before the SV path normalizes CRLF or forwards DUT messages.
+    pub(super) fn controller_frame(&self) -> Result<&str> {
+        let Self::Line(raw) = self else {
+            return Err("controller frame exceeds size limit".into());
+        };
+        let line = raw
+            .strip_suffix('\n')
+            .filter(|s| s.bytes().all(|b| matches!(b, b' '..=b'~')))
+            .ok_or("expected a printable ASCII controller frame ending in LF")?;
+        Ok(line
+            .strip_prefix("ZAMS_COSIM ")
+            .ok_or("invalid controller frame header")?)
+    }
 }
 
 fn read_peer_output(
@@ -510,7 +609,7 @@ impl PreparedSv {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("starting {}: {e}", self.program.display()))?;
+            .map_err(|e| start_error(&self.program, e))?;
         Ok((dir, child))
     }
 }

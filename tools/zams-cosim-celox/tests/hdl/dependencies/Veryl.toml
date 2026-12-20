@@ -1,0 +1,6 @@
+[project]
+name = "consumer"
+version = "0.1.0"
+
+[dependencies]
+pll = { path = "../pll" }

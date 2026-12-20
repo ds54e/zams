@@ -34,8 +34,8 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 });
             }
             "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl"
-            | "--veryl-runner" | "-f" | "--sv-backend" | "--sv-bin" | "--xezim-bin" | "-I"
-            | "--include-dir" | "--sv-include" => {
+            | "--digital-backend" | "--digital-bin" | "--veryl-runner" | "-f" | "--sv-backend"
+            | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir" | "--sv-include" => {
                 let value = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.starts_with('-'))
@@ -56,6 +56,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             _ => return Err(format!("unexpected --ie-report argument {key}").into()),
         }
     }
+    super::controller::validate(&flags)?;
     let format = format.unwrap_or(Format::Table);
     match config_path {
         Some(path) if flags.is_empty() && includes.is_empty() => {

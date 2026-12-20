@@ -64,6 +64,14 @@ The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL
 - **`libloading` (`0.8.9`)** — ISC License (used exclusively by `crates/zams-osdi` to load `.osdi` shared libraries).
 - **`zams-api`**, **`zams-solve`** — zero external runtime crates beyond the Rust standard library and workspace crates.
 
+### Optional co-simulation runners
+
+The separately built runners fetch their dependencies from crates.io. Their source
+and binaries are separate from the prebuilt Zams CLI.
+
+- [Veryl](https://github.com/veryl-lang/veryl) 0.23.0 (simulator, analyzer, metadata, parser and path) and [Celox](https://github.com/celox-sim/celox) 0.16.1 (interpreter and SystemVerilog syntax) use MIT OR Apache-2.0.
+- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.9, used for Celox design identity, uses CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception.
+
 ### libloading ISC License
 
 ```text

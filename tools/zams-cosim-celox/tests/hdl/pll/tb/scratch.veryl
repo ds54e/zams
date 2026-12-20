@@ -1,0 +1,3 @@
+module Scratch (data: input logic, result: output logic) {
+    assign result = data;
+}

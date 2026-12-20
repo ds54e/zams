@@ -1,0 +1,687 @@
+use super::*;
+
+// A small stateful backend for the reference Sar11 transcripts. The trial
+// bit is hidden state, so restoring the last output alone cannot pass.
+#[derive(Default)]
+struct Sar {
+    ports: Vec<Port>,
+    trial: u64,
+    code: u64,
+    done: bool,
+}
+
+impl Sar {
+    fn load(_: &Design) -> Result<Self> {
+        Ok(Self {
+            ports: vec![
+                Port::input("clk", 1),
+                Port::input("rst", 1),
+                Port::input("start", 1),
+                Port::input("cmp", 1),
+                Port::output("dac", 11),
+                Port::output("code", 11),
+                Port::output("busy", 1),
+                Port::output("done", 1),
+            ],
+            ..Self::default()
+        })
+    }
+}
+
+impl DigitalBackend for Sar {
+    fn design_id(&self) -> &str {
+        "sar11-v1"
+    }
+    fn ports(&self) -> &[Port] {
+        &self.ports
+    }
+    fn settle(&mut self, _: &[u64]) -> Result<()> {
+        Ok(())
+    }
+
+    fn commit(&mut self, e: &Edges<'_>) -> Result<()> {
+        if e.rising(0) {
+            if e.current[1] != 0 {
+                self.trial = 0;
+                self.code = 0;
+                self.done = false;
+            } else if self.trial != 0 {
+                if e.current[3] != 0 {
+                    self.code |= self.trial;
+                }
+                self.trial >>= 1;
+                self.done = self.trial == 0;
+            } else if self.done {
+                self.done = false;
+            } else if e.current[2] != 0 {
+                self.code = 0;
+                self.trial = 1024;
+            }
+        }
+        Ok(())
+    }
+
+    fn output(&self, id: usize) -> Result<Logic> {
+        Ok(Logic::Value(match id {
+            4 => self.code | self.trial,
+            5 => self.code,
+            6 => u64::from(self.trial != 0),
+            7 => u64::from(self.done),
+            _ => panic!("unexpected read of input {id}"),
+        }))
+    }
+}
+
+const EVENT: &str = "-s Sar11 --event --stop 17 --a2d start:1 --a2d clk:1 --a2d cmp:1 --a2d rst:1 --d2a dac:11 --d2a busy:1 --adc done code sar.veryl";
+const PIPE: &str = "--top Sar11 --stdio sar.veryl";
+
+fn sar(args: &str, input: &str) -> Result<String> {
+    let mut out = Vec::new();
+    run(
+        args.split_whitespace(),
+        input.as_bytes(),
+        &mut out,
+        Sar::load,
+    )?;
+    Ok(String::from_utf8(out)?)
+}
+
+#[test]
+fn protocol_probe_skips_loader_and_emit_ports_preserves_declaration_order() {
+    let mut out = Vec::new();
+    run(["--protocol"], &b""[..], &mut out, |_| -> Result<Sar> {
+        panic!("probe loaded design")
+    })
+    .unwrap();
+    assert_eq!(out, b"ZAMS_COSIM_RUNNER_V1\n");
+    for (args, lang) in [
+        ("--lang sv --top Sar11", Language::Sv),
+        ("--lang veryl -s Sar11", Language::Veryl),
+        ("-s Sar11", Language::Veryl),
+    ] {
+        let mut out = Vec::new();
+        run(
+            format!("{args} --emit-ports sar.veryl").split_whitespace(),
+            &b""[..],
+            &mut out,
+            |design| {
+                assert_eq!(design.lang, lang);
+                assert_eq!(design.top, "Sar11");
+                assert_eq!(design.sources, [std::path::Path::new("sar.veryl")]);
+                Sar::load(design)
+            },
+        )
+        .unwrap();
+        assert_eq!(out, b"module Sar11(input [0:0] clk, input [0:0] rst, input [0:0] start, input [0:0] cmp, output [10:0] dac, output [10:0] code, output [0:0] busy, output [0:0] done); endmodule\n");
+    }
+}
+
+#[test]
+fn event_bridge_bus_order_deadlines_and_adc() {
+    let peer = "1010\n3\n0001\n7\n0011\n10\n0100\n17\n0110\n17\n";
+    assert_eq!(
+        sar(EVENT, peer).unwrap(),
+        "ZAMS_COSIM 0
+ZAMS_COSIM 0 000000000000 0 00000000000
+ZAMS_COSIM 3
+ZAMS_COSIM 3 000000000000 0 00000000000
+ZAMS_COSIM 7
+ZAMS_COSIM 7 110000000000 0 00000000000
+ZAMS_COSIM 10
+ZAMS_COSIM 10 110000000000 0 00000000000
+ZAMS_COSIM 17
+ZAMS_COSIM 17 111000000000 0 10000000000
+"
+    );
+}
+
+#[test]
+fn sampled_split_pads_clip_to_stop_and_require_zero_ack() {
+    let args = "-s Sar11 --event --stop 3 --period 2 --split --a2d clk:1 --a2d start:1 --a2d cmp:1 --a2d rst:1 --d2a busy:1 sar.veryl";
+    assert_eq!(
+        sar(args, "1000\n0\n0011\n0\n0000\n0\n").unwrap(),
+        "ZAMS_COSIM 0
+ZAMS_COSIM 0 0 0 0
+ZAMS_COSIM 2
+ZAMS_COSIM 2 1 0 0
+ZAMS_COSIM 3
+ZAMS_COSIM 3 1 1 1
+"
+    );
+    for peer in ["1000\n2\n", "0000\n0\n0000\n0\n0000\n3\n"] {
+        assert!(sar(args, peer).is_err());
+    }
+}
+
+#[test]
+fn private_deadlines_do_not_open_or_sample() {
+    let args = format!("{EVENT} --renew");
+    assert_eq!(
+        sar(&args, "0001\n-2\n-5\n17\n0011\n17\n").unwrap(),
+        "ZAMS_COSIM_RENEW_V1
+ZAMS_COSIM 0
+ZAMS_COSIM 0 000000000000 0 00000000000
+ZAMS_COSIM 2 RENEW
+ZAMS_COSIM 5 RENEW
+ZAMS_COSIM 17
+ZAMS_COSIM 17 110000000000 0 00000000000
+"
+    );
+    for ack in ["-0", "-17", "-18", "-2\n-2", "-2\n1", "-2\n-1", "-+2"] {
+        assert!(sar(&args, &format!("0000\n{ack}\n")).is_err(), "{ack}");
+    }
+}
+
+#[test]
+fn malformed_peer_rejected_at_offending_frame() {
+    for peer in [
+        "",
+        "1000",
+        "1000\r\n",
+        "000\n",
+        "00000\n",
+        " 000\n",
+        "0x00\n",
+        "X000\n",
+        "00z0\n",
+        "000Z\n",
+        "0é0\n",
+        "00\x000\n",
+    ] {
+        let mut out = Vec::new();
+        assert!(
+            run(
+                EVENT.split_whitespace(),
+                peer.as_bytes(),
+                &mut out,
+                Sar::load
+            )
+            .is_err(),
+            "{peer:?}"
+        );
+        assert_eq!(out, b"ZAMS_COSIM 0\n");
+    }
+    for ack in [
+        "",
+        "17",
+        "0\n",
+        "18\n",
+        "-1\n",
+        "+1\n",
+        " 1\n",
+        "1 \n",
+        "1\r\n",
+        "ACK 1\n",
+        "18446744073709551616\n",
+        "9999999999999999999999\n",
+        "1\n0000\n1\n",
+        "17\n0000\n0\n",
+    ] {
+        let mut out = Vec::new();
+        let peer = format!("0000\n{ack}");
+        assert!(
+            run(
+                EVENT.split_whitespace(),
+                peer.as_bytes(),
+                &mut out,
+                Sar::load
+            )
+            .is_err(),
+            "{ack:?}"
+        );
+        let transcript = String::from_utf8(out).unwrap();
+        assert_eq!(
+            transcript.lines().count(),
+            if ack.contains("0000\n") { 4 } else { 2 },
+            "{ack:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_cli_and_layout_fail_before_open() {
+    for args in [
+        "--protocol --event",
+        "--lang vhdl -s T",
+        "-s T --top T",
+        "-s T --period 2",
+        "-s T --stdio --event",
+        "-s T --stop 1",
+        "-s T --event",
+        "-s T --bad",
+        "-s T --event --stop 1 --a2d clk:1",
+        "-s T --event --stop 0 --a2d busy:1",
+        "-s T --event --stop -1",
+        "-s T --emit-ports --event",
+        "--top 1bad",
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain(
+        [
+            "--a2d start:1",
+            "--d2a busy:1",
+            "--d2a clk:1",
+            "--d2a done:2",
+            "--d2a q:1",
+            "--d2a code:+11",
+            "--d2a code",
+            "--period 0",
+            "--period 2 --renew",
+            "--stop 12",
+        ]
+        .map(|suffix| format!("{EVENT} {suffix}")),
+    )
+    .chain([
+        EVENT.replace("done code", "code done"),
+        EVENT.replace("done code", "done clk"),
+        EVENT.replace("start:1", "start:2"),
+    ]) {
+        let mut out = Vec::new();
+        assert!(
+            run(args.split_whitespace(), &b""[..], &mut out, Sar::load).is_err(),
+            "{args}"
+        );
+        assert!(out.is_empty(), "{args}");
+    }
+}
+
+#[test]
+fn standalone_pipe_checkpoint_replays_hidden_state_and_held_clock() {
+    let setup = "step rst=1 clk=1\nstep rst=0 clk=0 start=1\nstep clk=1\n";
+    let transcript = sar(PIPE, &format!("{setup}save_state\nquit\n")).unwrap();
+    let image = transcript
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("state ")
+        .unwrap();
+    let first = "outputs dac=1024 code=0 busy=1 done=0\n";
+    let tail = "step clk=1\nstep clk=0 cmp=1\nstep clk=1\n";
+    let replay = sar(PIPE, &format!("restore_state {image}\nsave_state\n{tail}")).unwrap();
+    assert_eq!(
+        replay,
+        format!("{first}state {image}\n{first}{first}outputs dac=1536 code=1024 busy=1 done=0\n")
+    );
+    let equivalent = setup.replace("rst=1 clk=1", "clk=1 rst=1");
+    assert_eq!(
+        sar(PIPE, &format!("{equivalent}save_state\n")).unwrap(),
+        transcript
+    );
+    let continued = sar(PIPE, &format!("{setup}{tail}save_state\n")).unwrap();
+    let rewound = sar(
+        PIPE,
+        &format!("{setup}step clk=0\nrestore_state {image}\n{tail}save_state\n"),
+    )
+    .unwrap();
+    assert_eq!(continued.lines().last(), rewound.lines().last());
+}
+
+#[test]
+fn standalone_rejects_malformed_commands_and_incompatible_images() {
+    for cmd in [
+        "",
+        "step bad=1",
+        "step done=1",
+        "step clk=1 clk=0",
+        "step clk=2",
+        "step clk=+1",
+        "step  clk=1",
+        "step clk=x",
+        "step clk=z",
+        "step\tclk=1",
+        "outputs extra",
+        "restore_state",
+        "restore_state 0",
+        "restore_state xx",
+        "restore_state ff",
+        "quit x",
+    ] {
+        assert!(sar(PIPE, &format!("{cmd}\n")).is_err(), "{cmd}");
+    }
+    let saved = sar(PIPE, "step start=1 clk=1\nsave_state\n").unwrap();
+    let hex = saved
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("state ")
+        .unwrap();
+    for bad in [
+        &hex[2..],
+        &hex[..hex.len() - 2],
+        &format!("00{}", &hex[2..]),
+    ] {
+        assert!(sar(PIPE, &format!("restore_state {bad}\n")).is_err());
+    }
+    let cmd = format!("restore_state {hex}\n");
+    for args in ["-s Other sar.veryl", "-s Sar11 --lang sv sar.veryl"] {
+        assert!(sar(args, &cmd)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible"));
+    }
+    // An incorrectly versioned backend still has to reproduce every DRIVE.
+    let mut out = Vec::new();
+    let error = run(
+        PIPE.split_whitespace(),
+        cmd.as_bytes(),
+        &mut out,
+        |design| {
+            let mut sar = Sar::load(design)?;
+            sar.trial = 8;
+            Ok(sar)
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("DRIVE mismatch"));
+    assert!(out.is_empty());
+}
+
+// The pad echoes data immediately and captures the same data on the rising
+// clock. Its active-low asynchronous reset captures inverted data, making
+// spurious retriggers on a held reset observable.
+struct Pad {
+    ports: Vec<Port>,
+    data: u64,
+    q: u64,
+}
+
+impl Pad {
+    fn load(_: &Design) -> Result<Self> {
+        Ok(Self {
+            ports: vec![
+                Port::input("d", 2),
+                Port::output("echo", 2),
+                Port::input("rst_n", 1),
+                Port::input("clk", 1),
+                Port::output("q", 2),
+            ],
+            data: 0,
+            q: 0,
+        })
+    }
+}
+
+impl DigitalBackend for Pad {
+    fn design_id(&self) -> &str {
+        "pad"
+    }
+    fn ports(&self) -> &[Port] {
+        &self.ports
+    }
+    fn settle(&mut self, inputs: &[u64]) -> Result<()> {
+        self.data = inputs[0];
+        Ok(())
+    }
+    fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
+        if edges.rising(3) || edges.async_reset(2, false) {
+            self.q = if edges.current[2] == 0 {
+                self.data ^ 3
+            } else {
+                self.data
+            };
+        }
+        Ok(())
+    }
+    fn output(&self, id: usize) -> Result<Logic> {
+        Ok(Logic::Value(match id {
+            1 => self.data,
+            4 => self.q,
+            _ => unreachable!(),
+        }))
+    }
+}
+
+#[test]
+fn three_phases_distinguish_immediate_and_registered_feedback() {
+    let args = "-s Pad --event --stop 2 --period 1 --split --a2d clk:1 --a2d d:2 --a2d rst_n:1 --d2a q:2 --d2a echo:2";
+    let mut out = Vec::new();
+    run(
+        args.split_whitespace(),
+        &b"1101\n0\n1011\n0\n0011\n0\n"[..],
+        &mut out,
+        Pad::load,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        b"ZAMS_COSIM 0
+ZAMS_COSIM 0 1010 0000 1000
+ZAMS_COSIM 1
+ZAMS_COSIM 1 0110 1010 0110
+ZAMS_COSIM 2
+ZAMS_COSIM 2 0110 0110 0110
+"
+    );
+}
+
+#[test]
+fn clockless_async_reset_first_delivery_hold_reassertion_and_replay() {
+    let mut out = Vec::new();
+    run(
+        ["-s", "Pad"],
+        &b"step d=1\nstep d=0\nsave_state\n"[..],
+        &mut out,
+        Pad::load,
+    )
+    .unwrap();
+    let saved = String::from_utf8(out).unwrap();
+    let image = saved
+        .strip_prefix("outputs echo=1 q=2\noutputs echo=0 q=2\nstate ")
+        .unwrap()
+        .trim_end();
+    let cmds = format!(
+        "restore_state {image}\nstep d=2\nstep rst_n=1\nstep rst_n=0 d=0\nstep clk=1 d=3\n"
+    );
+    let mut out = Vec::new();
+    run(["-s", "Pad"], cmds.as_bytes(), &mut out, Pad::load).unwrap();
+    assert_eq!(
+        out,
+        b"outputs echo=0 q=2
+outputs echo=2 q=2
+outputs echo=2 q=2
+outputs echo=0 q=3
+outputs echo=3 q=0
+"
+    );
+}
+
+#[test]
+fn packed_clock_and_reset_are_rejected_even_for_scalar_levels() {
+    for (pin, name) in [(3, "pulse"), (2, "clear_n")] {
+        for level in [0, 1, 2] {
+            let mut out = Vec::new();
+            let command = format!("step {name}={level}\n");
+            let result = run(["-s", "Pad"], command.as_bytes(), &mut out, |design| {
+                let mut pad = Pad::load(design)?;
+                pad.ports[pin] = Port::input(name, 2);
+                Ok(pad)
+            });
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("scalar") && error.contains(name), "{error}");
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn simultaneous_falling_clock_and_active_high_reset() {
+    let ports = [Port::input("clk", 1), Port::input("rst", 1)];
+    let edges = Edges::new(&ports, &[1, 0], &[0, 1], false);
+    assert!(edges.falling(0));
+    assert!(!edges.rising(0));
+    assert!(edges.async_reset(1, true));
+    assert!(!edges.async_reset(1, false));
+    assert!(edges.trigger_error.get().is_none());
+}
+
+#[test]
+fn falling_clock_rejects_packed_inputs_even_on_one_to_zero() {
+    let ports = [Port::input("pulse", 2)];
+    let edges = Edges::new(&ports, &[1], &[0], false);
+    assert!(!edges.falling(0));
+    assert!(edges.trigger_error.get().unwrap().contains("pulse"));
+}
+
+struct Fixed(Vec<Port>, Logic);
+
+impl DigitalBackend for Fixed {
+    fn design_id(&self) -> &str {
+        "fixed"
+    }
+    fn ports(&self) -> &[Port] {
+        &self.0
+    }
+    fn settle(&mut self, _: &[u64]) -> Result<()> {
+        Ok(())
+    }
+    fn commit(&mut self, _: &Edges<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn output(&self, _: usize) -> Result<Logic> {
+        Ok(self.1)
+    }
+}
+
+#[test]
+fn empty_bus_uses_only_zero_and_sampled_ticks_saturate() {
+    let args = "-s Empty --event --stop 18446744073709551615 --period 18446744073709551614";
+    let mut out = Vec::new();
+    run(
+        args.split_whitespace(),
+        &b"0\n0\n0\n0\n0\n0\n"[..],
+        &mut out,
+        |_| Ok(Fixed(vec![], Logic::X)),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        b"ZAMS_COSIM 0
+ZAMS_COSIM 0 0
+ZAMS_COSIM 18446744073709551614
+ZAMS_COSIM 18446744073709551614 0
+ZAMS_COSIM 18446744073709551615
+ZAMS_COSIM 18446744073709551615 0
+"
+    );
+    assert!(
+        run(args.split_whitespace(), &b"1\n0\n"[..], Vec::new(), |_| Ok(
+            Fixed(vec![], Logic::X)
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn adc_without_drive_pins_supports_53_bits_and_true_strobe() {
+    let mut out = Vec::new();
+    let args = "-s A --event --stop 0 --adc strobe code";
+    run(args.split_whitespace(), &b"0\n0\n"[..], &mut out, |_| {
+        Ok(Fixed(
+            vec![Port::output("strobe", 1), Port::output("code", 53)],
+            Logic::Value(1),
+        ))
+    })
+    .unwrap();
+    assert_eq!(
+        out,
+        format!("ZAMS_COSIM 0\nZAMS_COSIM 0 0 1 {}1\n", "0".repeat(52)).as_bytes()
+    );
+    let mut out = Vec::new();
+    let result = run(args.split_whitespace(), &b""[..], &mut out, |_| {
+        Ok(Fixed(
+            vec![Port::output("strobe", 1), Port::output("code", 54)],
+            Logic::Value(1),
+        ))
+    });
+    assert!(result.unwrap_err().to_string().contains("1..53"));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn invalid_backend_ports_never_emit_a_declaration() {
+    for ports in [
+        vec![Port::output("strobe", 0)],
+        vec![Port::input("bad-name", 1)],
+        vec![Port::output("code", 65)],
+        vec![Port::input("a", 1), Port::output("a", 1)],
+    ] {
+        let mut out = Vec::new();
+        let result = run(["-s", "A", "--emit-ports"], &b""[..], &mut out, |_| {
+            Ok(Fixed(ports.clone(), Logic::Value(1)))
+        });
+        assert!(result.is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn known_initial_checkpoint_restores_before_the_first_delivery() {
+    let mut out = Vec::new();
+    run(["-s", "Pad"], &b"save_state\n"[..], &mut out, Pad::load).unwrap();
+    let saved = String::from_utf8(out).unwrap();
+    let image = saved.strip_prefix("state ").unwrap().trim_end();
+    let commands = format!("step d=2\nrestore_state {image}\nstep d=1\n");
+    let mut out = Vec::new();
+    run(["-s", "Pad"], commands.as_bytes(), &mut out, Pad::load).unwrap();
+    // The restored first delivery still fires the initially asserted reset.
+    assert_eq!(
+        out,
+        b"outputs echo=2 q=1\noutputs echo=0 q=0\noutputs echo=1 q=2\n"
+    );
+}
+
+#[test]
+fn unknown_or_overflowing_outputs_never_publish_partial_frames() {
+    for value in [Logic::X, Logic::Z, Logic::Value(2)] {
+        for flags in ["--d2a q:1", "--d2a q:1 --split", "--adc q q"] {
+            let mut out = Vec::new();
+            let args = format!("-s Bad --event --stop 0 {flags}");
+            let result = run(args.split_whitespace(), &b"0\n0\n"[..], &mut out, |_| {
+                Ok(Fixed(vec![Port::output("q", 1)], value))
+            });
+            assert!(result.is_err());
+            assert_eq!(out, b"ZAMS_COSIM 0\n");
+        }
+        for command in ["outputs\n", "save_state\n"] {
+            let mut out = Vec::new();
+            let result = run(["-s", "Bad"], command.as_bytes(), &mut out, |_| {
+                Ok(Fixed(vec![Port::output("q", 1)], value))
+            });
+            assert!(result.is_err(), "{command:?} with {value:?}");
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn individual_words_reach_64_bits_and_bus_can_be_wider() {
+    let layout = Layout::new(&[Port::input("lo", 64), Port::input("hi", 3)]).unwrap();
+    let bits = format!("101{}", "1".repeat(64));
+    let levels = layout.unpack(&layout.inputs, &bits).unwrap();
+    assert_eq!(levels, [u64::MAX, 5]);
+    assert_eq!(
+        layout.pack(&layout.inputs, |id| Ok(levels[id])).unwrap(),
+        bits
+    );
+}
+
+#[test]
+fn ascending_and_descending_64_bit_ranges_put_the_left_bound_first() {
+    // Set the same HDL indices in both declarations. Backends hand the core
+    // normalized words, so the right bound always has numeric weight one.
+    let bit = |index| match index {
+        0 | 2 | 11 | 47 => '1',
+        _ => '0',
+    };
+    let ascending: String = (0..64).map(bit).collect(); // [0:63]
+    let descending: String = (0..64).rev().map(bit).collect(); // [63:0]
+    let layout = Layout::new(&[Port::input("d", 64), Port::output("q", 64)]).unwrap();
+    for (bits, word) in [
+        (ascending, 0xa010_0000_0001_0000),
+        (descending, 0x0000_8000_0000_0805),
+    ] {
+        assert_eq!(layout.unpack(&layout.inputs, &bits).unwrap(), [word, 0]);
+        assert_eq!(layout.pack(&layout.outputs, |_| Ok(word)).unwrap(), bits);
+    }
+}

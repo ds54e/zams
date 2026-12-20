@@ -1,11 +1,17 @@
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
 };
-use zams_vams::veryl::{VerylProject, VerylRunner};
+// Keep the old interpreter as a private reference for the controller regressions.
+mod veryl {
+    #[path = "reference/mod.rs"]
+    pub mod native;
+}
+use veryl::native::VerylRunner;
+use zams_vams::{PortDir, VerylPort, VerylProject};
 
 const SAR: &str = include_str!("veryl/sar.veryl");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/veryl");
@@ -62,11 +68,9 @@ fn restore_during_conversion_from_elaborated_project() {
     let project = VerylProject::discover(FIXTURES).unwrap().unwrap();
     let plan = Arc::new(project.compilation_plan().unwrap());
     let pins = ["clk", "rst", "start", "cmp", "dac", "code", "busy", "done"].map(String::from);
-    let mut dut = plan
-        .elaborate("sar11", &pins)
-        .unwrap()
-        .instantiate()
-        .unwrap();
+    let top = plan.elaborate("sar11", &pins).unwrap().top.unwrap();
+    let mut dut = VerylRunner::load(&top.source, &top.name).unwrap();
+    assert_eq!(dut.ports(), top.ports);
     start(&mut dut);
     let vin = 0x5b6;
     for bit in (6..11).rev() {
@@ -266,27 +270,68 @@ fn rejects_unsupported_or_stateful_logic_at_compile_time() {
     }
 }
 
-fn process(args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zams-veryl-runner"))
-        .env("PATH", "")
-        .current_dir(FIXTURES)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+struct ReferencePeer(PathBuf);
+
+impl Drop for ReferencePeer {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl ReferencePeer {
+    fn build() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "veryl-reference-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let peer = Self(dir);
+        let output = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(Path::new(FIXTURES).join("peer.rs"))
+            .arg("-o")
+            .arg(peer.executable())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        peer
+    }
+
+    fn executable(&self) -> PathBuf {
+        self.0.join(format!("peer{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(self.executable())
+            .env("PATH", "")
+            .current_dir(FIXTURES)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
 }
 
 #[test]
 fn explicit_project_never_runs_a_parent_controller() {
+    let peer = ReferencePeer::build();
     let parent = std::env::temp_dir().join(format!("veryl-parent-{}", std::process::id()));
     let child = parent.join("child");
     fs::create_dir(&parent).unwrap();
@@ -296,7 +341,7 @@ fn explicit_project_never_runs_a_parent_controller() {
     fs::write(parent.join("sar.veryl"), SAR).unwrap();
 
     let run = |path: &Path| {
-        process(
+        peer.run(
             &["--top", "Sar11", "--emit-ports", path.to_str().unwrap()],
             "",
         )
@@ -317,8 +362,9 @@ fn explicit_project_never_runs_a_parent_controller() {
 
 #[test]
 fn standalone_pipe_checkpoint_continues_in_another_process() {
+    let peer = ReferencePeer::build();
     let args = ["--top", "Sar11", "--stdio", "sar.veryl"];
-    let result = process(
+    let result = peer.run(
         &args,
         "step rst=1 clk=1\nstep rst=0 clk=0 start=1\nstep clk=1\nsave_state\nquit\n",
     );
@@ -330,7 +376,7 @@ fn standalone_pipe_checkpoint_continues_in_another_process() {
         .unwrap()
         .strip_prefix("state ")
         .unwrap();
-    let output = process(
+    let output = peer.run(
         &args,
         &format!("restore_state {image}\nstep clk=1\nstep clk=0 cmp=1\nstep clk=1\n"),
     );
@@ -344,6 +390,7 @@ fn standalone_pipe_checkpoint_continues_in_another_process() {
 
 #[test]
 fn event_bridge_bus_order_deadlines_and_adc() {
+    let peer = ReferencePeer::build();
     let args = [
         "-s",
         "Sar11",
@@ -367,7 +414,7 @@ fn event_bridge_bus_order_deadlines_and_adc() {
         "code",
         "sar.veryl",
     ];
-    let result = process(&args, "1010\n3\n0001\n7\n0011\n10\n0100\n17\n0110\n17\n");
+    let result = peer.run(&args, "1010\n3\n0001\n7\n0011\n10\n0100\n17\n0110\n17\n");
     assert!(result.status.success(), "{:?}", result);
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
@@ -384,7 +431,7 @@ ZAMS_COSIM 17 111000000000 0 10000000000
 "
     );
     for input in ["0x00\n", "1000\n0\n", "1000\n18\n", "1000\n"] {
-        assert!(!process(&args, input).status.success());
+        assert!(!peer.run(&args, input).status.success());
     }
 }
 
@@ -425,6 +472,7 @@ fn selection_expressions_short_circuit_and_checked_arithmetic() {
 
 #[test]
 fn sampled_split_pads_capture_immediate_and_registered_drives() {
+    let peer = ReferencePeer::build();
     let args = [
         "-s",
         "Sar11",
@@ -446,7 +494,7 @@ fn sampled_split_pads_capture_immediate_and_registered_drives() {
         "busy:1",
         "sar.veryl",
     ];
-    let result = process(&args, "1000\n0\n0011\n0\n0000\n0\n");
+    let result = peer.run(&args, "1000\n0\n0011\n0\n0000\n0\n");
     assert!(result.status.success(), "{:?}", result);
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
@@ -524,11 +572,12 @@ fn simultaneous_clocks_swap_old_values_and_restore_both_edge_histories() {
 
 #[test]
 fn command_backend_checks_interface_and_renews_without_resampling() {
+    let peer = ReferencePeer::build();
     let dir = std::env::temp_dir().join(format!("veryl-command-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let ports = dir.join("sar.ports");
     let harness = dir.join("cosim.sv");
-    let result = process(&["--emit-ports", "--top", "Sar11", "sar.veryl"], "");
+    let result = peer.run(&["--emit-ports", "--top", "Sar11", "sar.veryl"], "");
     assert!(result.status.success(), "{result:?}");
     let interface = String::from_utf8(result.stdout).unwrap();
     assert!(interface.contains("output [10:0] dac"));
@@ -550,7 +599,7 @@ fn command_backend_checks_interface_and_renews_without_resampling() {
         ports.to_str().unwrap(),
         harness.to_str().unwrap(),
     ];
-    let result = process(&args, "0100\n-2\n-5\n8\n1001\n8\n");
+    let result = peer.run(&args, "0100\n-2\n-5\n8\n1001\n8\n");
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
@@ -564,10 +613,13 @@ ZAMS_COSIM 8 1 0 00000000000
 "
     );
     for grant in ["-8", "-9", "-2\n-2"] {
-        assert!(!process(&args, &format!("0100\n{grant}\n")).status.success());
+        assert!(!peer
+            .run(&args, &format!("0100\n{grant}\n"))
+            .status
+            .success());
     }
     std::fs::write(&ports, "module Sar11(); endmodule").unwrap();
-    let stale = process(&args, "");
+    let stale = peer.run(&args, "");
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("stale interface"));
     std::fs::remove_dir_all(dir).unwrap();

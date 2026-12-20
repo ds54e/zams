@@ -1,0 +1,235 @@
+use super::{Input, Trigger, VerylBackend};
+use std::collections::HashSet;
+use std::fmt::Write;
+use std::fs;
+use std::path::{Path, PathBuf};
+use veryl_analyzer::ir::{Component, Ir, TypeKind, VarKind};
+use veryl_analyzer::{Analyzer, AnalyzerError, Context};
+use veryl_metadata::{ClockType, Metadata, ResetType};
+use veryl_parser::{resource_table, Parser, ParserError};
+use veryl_simulator::ir::{build_ir, Event};
+use veryl_simulator::{Config, Simulator};
+use zams_cosim_runner_core::{Design, Language, Logic, Port, Result};
+
+fn read(path: &Path, identity: &mut String) -> Result<String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The runner core hashes this length-framed identity into each journal.
+    write!(identity, "{}:{text}", text.len())?;
+    Ok(text)
+}
+
+fn sources(path: &Path, identity: &mut String) -> Result<(Metadata, Vec<PathBuf>)> {
+    if path.is_file() && path.extension().is_some_and(|ext| ext == "veryl") {
+        return Ok((Metadata::create_default("zams")?, vec![path.to_owned()]));
+    }
+    let manifest = if path.is_dir() {
+        path.join("Veryl.toml")
+    } else if path.ends_with("Veryl.toml") {
+        path.to_owned()
+    } else {
+        return Err(format!(
+            "expected a .veryl file or Veryl project at {}",
+            path.display()
+        )
+        .into());
+    };
+    // Metadata::load and Metadata::paths create build directories. Only
+    // read local sources, without changing the project or resolving packages.
+    let metadata: Metadata = read(&manifest, identity)?.parse()?;
+    metadata.check()?;
+    if !metadata.dependencies.is_empty() {
+        return Err("external Veryl dependencies are unsupported".into());
+    }
+    let manifest = manifest.canonicalize()?;
+    let root = manifest.parent().ok_or("missing Veryl project directory")?;
+    let dirs = if metadata.build.source.as_os_str().is_empty() {
+        metadata.build.sources.as_slice()
+    } else {
+        std::slice::from_ref(&metadata.build.source)
+    };
+    let mut files = Vec::new();
+    for dir in dirs {
+        files.extend(veryl_path::gather_files_with_extension(
+            root.join(dir),
+            "veryl",
+            false,
+        )?);
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("no Veryl sources in project".into());
+    }
+    Ok((metadata, files))
+}
+
+fn check(errors: Vec<AnalyzerError>) -> Result<()> {
+    if let Some(error) = errors.into_iter().find(AnalyzerError::is_error) {
+        return Err(format!("Veryl analysis failed: {error}").into());
+    }
+    Ok(())
+}
+
+fn analyze(
+    analyzer: &Analyzer,
+    project: &str,
+    files: &[PathBuf],
+    identity: &mut String,
+) -> Result<Ir> {
+    let mut parsers = Vec::new();
+    for file in files {
+        let text = read(file, identity)?;
+        let parser = Parser::parse(&text, file).map_err(|e| {
+            let path = file.display();
+            if let ParserError::SyntaxError(err) = &e {
+                let line = 1 + text
+                    .bytes()
+                    .take(err.error_location.offset())
+                    .filter(|b| *b == b'\n')
+                    .count();
+                format!("{path}:{line}: {e}")
+            } else {
+                format!("{path}: {e}")
+            }
+        })?;
+        check(analyzer.analyze_pass1(project, &parser.veryl))?;
+        parsers.push(parser);
+    }
+    check(Analyzer::analyze_post_pass1())?;
+    let mut context = Context::default();
+    let mut ir = Ir::default();
+    for parser in &parsers {
+        check(analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)))?;
+    }
+    check(Analyzer::analyze_post_pass2(&ir))?;
+    Ok(ir)
+}
+
+pub fn load(design: &Design) -> Result<VerylBackend> {
+    if design.lang != Language::Veryl {
+        return Err("zams-cosim-veryl requires --lang veryl".into());
+    }
+    let [path] = design.sources.as_slice() else {
+        return Err("expected one .veryl file, Veryl.toml or project directory".into());
+    };
+    let mut identity = format!(
+        "zams-cosim-veryl/{} simulator/0.23.0 {}\n",
+        env!("CARGO_PKG_VERSION"),
+        design.top
+    );
+    let (metadata, files) = sources(path, &mut identity)?;
+    let analyzer = Analyzer::new_without_components(&metadata);
+    let air = analyze(&analyzer, &metadata.project.name, &files, &mut identity)?;
+    let top = design.top.as_str().into();
+    let module = air
+        .components
+        .iter()
+        .find_map(|c| match c {
+            Component::Module(m) if m.name == top => Some(m),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing Veryl top {}", design.top))?;
+    let reset = metadata.build.reset_type;
+    let config = Config {
+        use_4state: true,
+        use_jit: false,
+        abstract_reset_active_high: matches!(reset, ResetType::AsyncHigh | ResetType::SyncHigh),
+        abstract_reset_sync: matches!(reset, ResetType::SyncHigh | ResetType::SyncLow),
+        ..Default::default()
+    };
+    let ir = build_ir(&air, top, &config)?;
+    // A restore loads the design again on this thread. Release both the
+    // per-file parse trees and the analyzer's symbol registrations.
+    for file in &files {
+        if let Some(path) = resource_table::get_path_id(file) {
+            Analyzer::drop_file(path, None);
+        }
+    }
+    analyzer.clear();
+    if !ir.external_components.is_empty()
+        || ir
+            .event_statements
+            .keys()
+            .any(|event| event.is_initial() || *event == Event::Final)
+    {
+        return Err("expected RTL without external components or testbench processes".into());
+    }
+
+    // Both IR port tables are maps. Source offsets give the wire order,
+    // including outputs interleaved with clock, reset and data inputs.
+    let mut vars = module
+        .ports
+        .values()
+        .map(|id| module.variables.get(id).ok_or("unsupported Veryl port"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    vars.sort_by_key(|v| v.token.beg.pos);
+    let mut ports = Vec::new();
+    let mut inputs = Vec::new();
+    for var in vars {
+        let name = var.path.to_string();
+        let ty = &var.r#type;
+        if var.path.0.len() != 1 || !ty.array.is_empty() || !ty.kind.is_bit_sized() {
+            return Err(format!("expected a packed bit-vector port: {name}").into());
+        }
+        let width = ty
+            .total_width()
+            .filter(|w| (1..=64).contains(w))
+            .ok_or_else(|| format!("port {name} requires 1..=64 bits"))? as u32;
+        let id = *ir
+            .ports
+            .get(&var.path)
+            .ok_or_else(|| format!("missing simulator port {name}"))?;
+        match var.kind {
+            VarKind::Input => {
+                let trigger = match ty.kind {
+                    TypeKind::ClockNegedge => Some(Trigger::Falling),
+                    TypeKind::Clock if metadata.build.clock_type == ClockType::NegEdge => {
+                        Some(Trigger::Falling)
+                    }
+                    TypeKind::Clock | TypeKind::ClockPosedge => Some(Trigger::Rising),
+                    _ if ty.is_reset() && ir.event_statements.contains_key(&Event::reset(id)) => {
+                        Some(Trigger::AsyncReset {
+                            active_high: !ir.reset_active_low(&id),
+                        })
+                    }
+                    _ => None,
+                };
+                if trigger.is_some() && width != 1 {
+                    return Err(format!(
+                        "clock/reset trigger port {name} must be scalar (1 bit), got {width} bits"
+                    )
+                    .into());
+                }
+                inputs.push(Input {
+                    index: ports.len(),
+                    id,
+                    trigger,
+                });
+                ports.push(Port::input(name, width));
+            }
+            VarKind::Output => ports.push(Port::output(name, width)),
+            _ => return Err(format!("unsupported Veryl port direction for {name}").into()),
+        }
+    }
+
+    // Commit can only dispatch these exact events, including kind and element.
+    let triggers: HashSet<_> = inputs.iter().filter_map(Input::event).collect();
+    if !ir.derived_clock_schedule.is_empty()
+        || ir
+            .event_statements
+            .keys()
+            .any(|event| !triggers.contains(event))
+    {
+        return Err("unsupported internal/derived clock or reset domain. \
+                    Use explicit top-level clock/reset input ports or --digital-backend celox"
+            .into());
+    }
+    Ok(VerylBackend {
+        identity,
+        outputs: vec![Logic::X; ports.len()],
+        ports,
+        inputs,
+        simulator: Simulator::new(ir, None),
+        events: Vec::new(),
+    })
+}

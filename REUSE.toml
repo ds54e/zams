@@ -4,9 +4,10 @@ version = 1
 # including Apache-2.0 OR MIT on the Berkeley adapter and its tests.
 [[annotations]]
 path = [
-    ".github/workflows/public-ci.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
+    ".github/actions/setup-zams/action.yml", ".github/workflows/public-ci.yml",
+    ".github/workflows/release.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
     "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
-    "crates/**", "docs/**", "scripts/**", "tests_icarus_vpi/**",
+    "crates/**", "docs/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "zams contributors"

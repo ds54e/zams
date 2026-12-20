@@ -45,7 +45,7 @@ pub(super) fn build(
         .args(sources)
         .arg(dir.join("main.cpp"))
         .output()
-        .map_err(|e| format!("starting {}: {e}", compiler.display()))?;
+        .map_err(|e| crate::digital::start_error(compiler, e))?;
     if !build.status.success() {
         return Err(format!(
             "Verilator DPI compilation failed: {}",

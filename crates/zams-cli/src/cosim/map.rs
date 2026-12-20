@@ -475,7 +475,7 @@ fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDriv
 }
 
 pub(crate) struct Map {
-    pub(super) veryl: Option<super::veryl::Controller>,
+    pub(super) controller: Option<super::controller::Controller>,
     vams: Vec<vams::Binding>,
     pub(super) source: String,
     pub(super) islands: BTreeMap<String, String>,
@@ -641,7 +641,7 @@ impl Map {
         let mut declarations = Vec::new();
         let mut files = Vec::new();
         let mut map = Self {
-            veryl: None,
+            controller: None,
             source: src.into(),
             vams: vec![],
             islands: BTreeMap::new(),
@@ -760,7 +760,8 @@ impl Map {
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
         let decks = load(&map, needs_ie)?;
-        map.veryl = super::veryl::resolve(flags, decks.values().flat_map(|deck| &deck.projects))?;
+        map.controller =
+            super::controller::resolve(flags, decks.values().flat_map(|deck| &deck.projects))?;
         if let Some(source) = config_src {
             map.source.push('\0');
             map.source.push_str(source);
@@ -809,7 +810,7 @@ impl Map {
         };
         if !automatic.is_empty() {
             let pins = automatic.iter().flat_map(acmi::Pin::ports);
-            let inferred = super::ports::infer(flags, includes, map.veryl.as_ref(), pins)?;
+            let inferred = super::ports::infer(flags, includes, map.controller.as_ref(), pins)?;
             for pin in automatic {
                 pin.insert(&inferred, &mut split, &cards, &mut map, &mut udn_pairs)?;
             }

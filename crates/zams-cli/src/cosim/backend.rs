@@ -1,6 +1,6 @@
 //! Additional live peers use the same process and stdio handling as command wrappers.
 use super::{BoundaryRun, DigitalBackend, Flags, PreparedSv, Result, Scratch};
-use crate::env_compat;
+use crate::{digital, env_compat};
 use std::{ffi::OsString, path::PathBuf};
 
 pub(super) enum Backend {
@@ -10,6 +10,25 @@ pub(super) enum Backend {
 
 impl Backend {
     pub(super) fn select(flags: &Flags) -> Result<Self> {
+        if digital::unified(flags)? {
+            return DigitalBackend::from_flags(flags, None).map(Self::Sv);
+        }
+        // An installed Xezim (XEZIM_BIN) must not change the default for --sv.
+        let legacy = env_compat::SV_BIN
+            .selected()
+            .filter(|(key, _)| *key != "XEZIM_BIN")
+            .map(|(_, path)| path);
+        if !flags.contains_key("--sv-backend")
+            && !flags.contains_key("--sv-bin")
+            && !flags.contains_key("--xezim-bin")
+            && env_compat::SV_BACKEND.get().is_none()
+        {
+            return Ok(Self::Sv(DigitalBackend::Icarus(digital::program(
+                flags,
+                legacy,
+                Some("iverilog"),
+            )?)));
+        }
         let verilator = match flags.get("--sv-backend") {
             Some(name) => name == "verilator",
             None => {
@@ -25,16 +44,7 @@ impl Backend {
         if flags.contains_key("--xezim-bin") {
             return Err("--xezim-bin conflicts with --sv-backend verilator".into());
         }
-        let bin = flags
-            .get("--sv-bin")
-            .map(PathBuf::from)
-            .or_else(|| {
-                env_compat::SV_BIN
-                    .selected()
-                    .filter(|(key, _)| *key != "XEZIM_BIN")
-                    .map(|(_, path)| path.into())
-            })
-            .unwrap_or_else(|| "verilator".into());
+        let bin = digital::program(flags, legacy, Some("verilator"))?;
         Ok(Self::Verilator(bin))
     }
 
@@ -61,7 +71,7 @@ impl Backend {
     }
 }
 
-// Cmd supplies "-s TOP" before the harness options. Both the native runner
+// Cmd supplies "-s TOP" before the harness options. Both the external controller
 // and the compiled DPI executable accept this command-line convention.
 pub(super) fn peer(
     dir: Scratch,

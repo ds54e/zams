@@ -120,10 +120,10 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
-Cosim requires --sv FILE --top MODULE --connect MAP. Select v(node[,ref]), d(port), r(port) with
+Cosim requires (--sv FILE | --veryl FILE) --top MODULE --connect MAP. Select v(node[,ref]), d(port), r(port) with
 --probe. Each row includes .meas tran values, optional connect-map adc_spectrum and jitter metrics,
 and the committed trajectory and event log hashes.
-Use --sv-backend, --sv-bin, --mode, --tick, --max-step and --errpreset as in cosim.
+Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
 Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
@@ -346,6 +346,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         if mc_cosim {
             &[
                 "--sv",
+                "--veryl",
+                "--veryl-runner",
                 "--top",
                 "--connect",
                 "--config",

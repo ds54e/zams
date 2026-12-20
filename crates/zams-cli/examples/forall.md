@@ -3,8 +3,8 @@
 `zams forall` (also `symbolic-x`) runs a fresh SV controller for every
 configuration, A2D tick policy and reachable ambiguous sample outcome. It
 enumerates up to 16 configuration bits. Icarus compiles the controller once and starts a fresh simulation
-for each assignment. Select Xezim with `--sv-backend xezim` or a wrapper
-with `--sv-backend cmd --sv-bin PATH`. The wrapper receives the same arguments
+for each assignment. Select Xezim with `--digital-backend xezim` or a wrapper
+with `--digital-backend cmd --digital-bin PATH`. The wrapper receives the same arguments
 and uses the same stdin/stdout convention as in [rerun](rerun.md).
 
 This example samples a comparator that crosses at 10.75 ps. Run it from the workspace root.

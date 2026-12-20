@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Exercise the unmodified command backend with both executables built locally.
+# Exercise the unmodified command backend with an external runner.
 set -euo pipefail
 bin="${CARGO_TARGET_DIR:-target}/debug"
 host="$(realpath "${1:-$bin/zams}")"
-runner="$(realpath "${2:-$bin/zams-veryl-runner}")"
+runner="$(realpath "${2:?"supply the external runner path as argument 2"}")"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$(dirname "$0")"/{sar.veryl,pins.json,plant.sp} "$work/"
@@ -14,7 +14,7 @@ run_sar() {
     local name="$1"
     shift
     PATH="" "$host" cosim --netlist plant.sp --connect pins.json --top Sar11 \
-        --sv sar.ports --sv-backend cmd --sv-bin "$runner" --wave-grid uniform \
+        --sv sar.ports --digital-backend cmd --digital-bin "$runner" --wave-grid uniform \
         --wave "$name.xwf2" --event-log "$name.events" "$@" > "$name.log"
     grep -E '^(event_log_hash|committed_trajectory_hash)=' "$name.log" > "$name.hash"
 }

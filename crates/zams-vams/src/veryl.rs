@@ -1,4 +1,4 @@
-//! Veryl project metadata, module boundaries and native controller execution.
+//! Veryl project metadata, module boundaries and external controller contracts.
 //!
 //! The manifest reader accepts the `[project]` table with single-line strings
 //! and string arrays. It rejects unsupported sections so build or dependency
@@ -6,9 +6,8 @@
 //!
 #![doc = include_str!("veryl/README.md")]
 
-mod native;
+#[path = "veryl/runner.rs"]
 mod runner;
-pub use native::VerylRunner;
 pub use runner::{VerylModule, VerylPort, VerylRunnerContract};
 
 use std::{

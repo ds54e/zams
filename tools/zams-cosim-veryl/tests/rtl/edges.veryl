@@ -1,0 +1,89 @@
+module Falling (
+    clk: input clock_negedge,
+    rst: input reset_sync_high,
+    d: input logic<4>,
+    valid: input bit,
+    q: output logic<4>,
+) {
+    var held: logic<4>;
+    assign q = if valid ? held : 0;
+    always_ff {
+        if_reset { held = 4'd9; }
+        else { held = d; }
+    }
+}
+
+module TwoClocks (
+    a: input 'd clock,
+    b: input 'd clock,
+    rst: input 'd reset_async_high,
+    x: output 'd logic<4>,
+    y: output 'd logic<4>,
+) {
+    always_ff (a, rst) {
+        if_reset { x = 4'd1; }
+        else { x = y; }
+    }
+    always_ff (b, rst) {
+        if_reset { y = 4'd2; }
+        else { y = x; }
+    }
+}
+
+module WideClock (
+    clk: input clock<2>,
+    q: output logic,
+) {
+    always_ff (clk[0]) { q = !q; }
+}
+
+module WideReset (
+    clk: input clock,
+    rst: input reset_async_high<2>,
+    q: output logic,
+) {
+    always_ff (clk, rst[0]) {
+        if_reset { q = 0; }
+        else { q = !q; }
+    }
+}
+
+module GatedClock (
+    clk: input '_ clock,
+    enable: input '_ logic,
+    q: output logic,
+) {
+    let gated: '_ clock = clk & enable;
+    always_ff (gated) { q = !q; }
+}
+
+module ScheduledClock (
+    clk: input '_ clock,
+    enable: input '_ logic,
+    q: output logic,
+) {
+    let gated: '_ clock = clk & enable;
+    assign q = gated;
+}
+
+module OutputClock (
+    clk: input '_ clock,
+    gated: output '_ clock,
+    enable: input '_ logic,
+    q: output logic,
+) {
+    assign gated = clk & enable;
+    always_ff (gated) { q = !q; }
+}
+
+module InternalReset (
+    clk: input '_ clock,
+    clear: input '_ logic,
+    q: output logic,
+) {
+    let rst: '_ reset_async_high = clear as reset_async_high;
+    always_ff (clk, rst) {
+        if_reset { q = 0; }
+        else { q = !q; }
+    }
+}

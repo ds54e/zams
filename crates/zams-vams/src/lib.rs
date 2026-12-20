@@ -13,8 +13,7 @@ mod range;
 pub mod typed;
 pub mod veryl;
 pub use veryl::{
-    VerylCompilationPlan, VerylManifest, VerylModule, VerylPort, VerylProject, VerylRunner,
-    VerylRunnerContract,
+    VerylCompilationPlan, VerylManifest, VerylModule, VerylPort, VerylProject, VerylRunnerContract,
 };
 
 pub use ast::{

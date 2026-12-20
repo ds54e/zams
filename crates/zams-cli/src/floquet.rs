@@ -35,7 +35,7 @@ Rates are ln(|multiplier|)/period in 1/s, k is in radians per cell.
 ring checks four PSP103 tiles against a sixteen-tile ngspice-47 transient.
 cp-pll and dll sweep charge-pump current in microamps (default 50,250)
 and compare the Floquet crossing with an independent multi-cycle SV transient.
-Select --sv-backend icarus (default) and --sv-bin PATH to override iverilog. The runtime is vvp beside the compiler or on PATH. --demo runs all three benchmarks.";
+Select --digital-backend icarus (default) and --digital-bin PATH to override iverilog. The runtime is vvp beside the compiler or on PATH. --demo runs all three benchmarks.";
 
 struct Sector {
     k: f64,

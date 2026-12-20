@@ -95,6 +95,48 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo test --offline --locked --workspace
 
+  cosim-runners:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install both Rust toolchains and Icarus Verilog
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iverilog
+      - name: Check standalone runner workspaces
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          # Run inside each workspace so rustup picks up the Celox toolchain pin.
+          for tool in tools/zams-cosim-{runner-core,veryl,celox}; do
+            (
+              cd "$tool"
+              cargo fetch --locked
+              CARGO_NET_OFFLINE=true cargo fmt --all -- --check
+              cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+              cargo test --offline --locked --workspace
+            )
+          done
+      - name: Check SAR parity and checkpoint restore with real runners
+        env:
+          ZAMS_REQUIRE_VERYL: "1"
+          ZAMS_REQUIRE_CELOX: "1"
+          ZAMS_VERYL_RUNNER: ${{ github.workspace }}/tools/zams-cosim-veryl/target/debug/veryl-cosim
+          ZAMS_CELOX_RUNNER: ${{ github.workspace }}/tools/zams-cosim-celox/target/debug/celox-cosim
+        run: |
+          set -euo pipefail
+          cargo build --offline --locked -p zams-cli --bin zams
+          test "$(./target/debug/zams --version)" = "zams 0.9.0"
+          (cd tools/zams-cosim-veryl && cargo build --offline --locked --bin veryl-cosim)
+          (cd tools/zams-cosim-celox && cargo build --offline --locked --bin celox-cosim)
+          cargo test --offline --locked -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact
+
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
     needs: [docs]
@@ -167,7 +209,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.8.0"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.9.0"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
             --period 1n --seam x3,x0 --cells 4 > floquet.csv
@@ -201,7 +243,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.8.0"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.9.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -224,7 +266,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.8.0"
+        run: test "$(./target/release/zams --version)" = "zams 0.9.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench
@@ -253,7 +295,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, test, test-windows, release]
+    needs: [docs, lint, test, test-windows, cosim-runners, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -264,6 +306,7 @@ jobs:
           LINT_RES: ${{ needs.lint.result }}
           TEST_RES: ${{ needs.test.result }}
           WIN_RES: ${{ needs.test-windows.result }}
+          COSIM_RES: ${{ needs.cosim-runners.result }}
           REL_RES: ${{ needs.release.result }}
         run: |
           set -euo pipefail
@@ -272,10 +315,12 @@ jobs:
             test "$LINT_RES" = "skipped"
             test "$TEST_RES" = "skipped"
             test "$WIN_RES" = "skipped"
+            test "$COSIM_RES" = "skipped"
             test "$REL_RES" = "skipped"
           else
             test "$LINT_RES" = "success"
             test "$TEST_RES" = "success"
             test "$WIN_RES" = "success"
+            test "$COSIM_RES" = "success"
             test "$REL_RES" = "success"
           fi

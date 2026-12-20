@@ -34,11 +34,11 @@ then enter the path to the current SV file after each edit. EOF ends the session
 Changes to the analog deck, timebase or bindings require a new recording.
 
 Icarus is the default. It compiles with `iverilog` and runs the image with
-`vvp -n`. Select `--sv-backend xezim` for Xezim, including concurrent SVA.
-`--sv-bin PATH` overrides the compiler or Xezim executable. The legacy
+`vvp -n`. Select `--digital-backend xezim` for Xezim, including concurrent SVA.
+`--digital-bin PATH` overrides the compiler or Xezim executable. The legacy
 `--xezim-bin PATH` and `XEZIM_BIN` also select Xezim.
 
-For another simulator, pass `--sv-backend cmd --sv-bin PATH`. The CLI launches
+For another simulator, pass `--digital-backend cmd --digital-bin PATH`. The CLI launches
 the wrapper directly for each fresh simulation with these arguments in order:
 
 ```text
@@ -49,7 +49,8 @@ The wrapper must run the design, forward stdin and stdout, and return the
 simulator's exit status. The supplied harness emits `ZAMS_PINS` and reads
 comparator replies from stdin. A wrapper can define `AMS_STDIN_FOPEN` for a
 simulator that requires opening `/dev/stdin`. Both `rerun` and `forall` accept
-`ZAMS_SV_BACKEND` and `ZAMS_SV_BIN` as defaults for their command-line options.
+`ZAMS_DIGITAL_BIN` as the executable default. Legacy invocations still accept
+`ZAMS_SV_BACKEND` and `ZAMS_SV_BIN`.
 
 The bridge matches the time and ordered bytes of each physical drive batch,
 including four-state values, strengths and force masks.

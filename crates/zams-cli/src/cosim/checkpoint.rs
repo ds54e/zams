@@ -69,6 +69,8 @@ pub(super) fn identity(
         })
         .collect::<io::Result<Vec<_>>>()?;
     files.sort(); // Identity follows the inputs when they move to another machine.
+                  // Bind only simulation inputs. The wire journal checks the digital peer's
+                  // behavior, so backend names, HDL paths and executable overrides stay out.
     let mut key = format!(
         "cosim-2\ntick_fs={tick_fs}\nmax_step={:016x}\nerrpreset={:?}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         config.max_step.to_bits(),
@@ -638,6 +640,19 @@ mod tests {
         let config = deck.transient_config()?;
         let key = |tick_fs| identity(&deck, "{}", Mode::Event, false, &config, tick_fs, &flags);
         assert_ne!(key(1)?, key(1000)?);
+        for (option, value) in [
+            ("--digital-backend", "celox"),
+            ("--digital-bin", "/other/runner"),
+            ("--sv-backend", "xezim"),
+            ("--sv-bin", "iverilog"),
+            ("--veryl-runner", "custom"),
+        ] {
+            let overrides = BTreeMap::from([(option.into(), value.into())]);
+            assert_eq!(
+                key(1000)?,
+                identity(&deck, "{}", Mode::Event, false, &config, 1000, &overrides)?
+            );
+        }
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
   export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 
-version=0.8.0
+version=0.9.0
 
 # The public export checks the same pinned version without a live bundle.
 release_target() {
@@ -91,6 +91,12 @@ target_dir=$(release_target)
 
 cargo fmt --all -- --check
 ./scripts/check_docs.sh
+
+core=tools/zams-cosim-runner-core/Cargo.toml
+CARGO_NET_OFFLINE=true cargo fmt --manifest-path "$core" --all -- --check
+cargo clippy --offline --locked --manifest-path "$core" --workspace --all-targets -- -D warnings
+cargo test --offline --locked --manifest-path "$core" --workspace
+
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
 cargo build --offline --locked --workspace --release

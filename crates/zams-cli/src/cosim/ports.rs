@@ -1103,7 +1103,7 @@ fn inspect_sources<T>(
                 cmd
             }
             Backend::Sv(DigitalBackend::Cmd(_)) => {
-                return Err("SV port validation under --sv-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
+                return Err("SV port validation under --digital-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
             }
         };
         let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
@@ -1122,7 +1122,7 @@ fn inspect_sources<T>(
                 }
             }))
             .output()
-            .map_err(|e| format!("preprocessing SV port declarations: {e}"))?;
+            .map_err(|e| crate::digital::start_error(std::path::Path::new(cpp.get_program()), e))?;
         if !output.status.success() {
             return Err(format!(
                 "preprocessing SV port declarations: {}",
@@ -1143,7 +1143,7 @@ fn inspect_sources<T>(
 pub(super) fn infer<'a>(
     flags: &super::Flags,
     includes: &[PathBuf],
-    native: Option<&super::veryl::Controller>,
+    controller: Option<&super::controller::Controller>,
     names: impl Iterator<Item = (&'a str, usize)>,
 ) -> Result<BTreeMap<String, Crossing>> {
     let top = flags.get("--top").ok_or("ACMI requires --top")?;
@@ -1156,7 +1156,7 @@ pub(super) fn infer<'a>(
     let infer = |words: &[&str]| -> Result<_> {
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
     };
-    if let Some(controller) = native {
+    if let Some(controller) = controller {
         return infer(&tokens(&controller.interface()?));
     }
     let backend = Backend::select(flags)?;

@@ -3,8 +3,8 @@
 //! harness as its last argument. Only read the pin layout and timing metadata
 //! from that file. All executable logic comes from the sibling Veryl source.
 use super::{Bridge, Result};
+use crate::VerylRunner;
 use std::{fmt::Write, fs, path::Path};
-use zams_vams::VerylRunner;
 
 pub(crate) fn interface(top: &str, runner: &VerylRunner) -> String {
     let mut text = format!("module {top}(");

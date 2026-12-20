@@ -1,0 +1,12 @@
+module PllDivider (
+    osc: input clock_posedge,
+    rst_n: input reset_async_low,
+    feedback: output logic,
+) {
+    var count: logic<2>;
+    always_ff {
+        if_reset { count = 2'd0; }
+        else { count = count + 2'd1; }
+    }
+    assign feedback = count[1];
+}

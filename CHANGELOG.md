@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0] - 2026-12-20
+
+### External co-simulation runners
+
+- Migrate from `zams-veryl-runner` to the external `veryl-cosim` or `celox-cosim` runner and replace `--sv foo.veryl` with `--veryl foo.veryl`.
+- Run Veryl controllers with `veryl-cosim` or select `celox-cosim` for SystemVerilog and Veryl. Use `--digital-backend` to choose the engine and `--digital-bin` to select its executable.
+- Build the [runners and shared protocol library](docs/cosim.md) from independent, locked Rust workspaces. The CLI retains its existing dependency set.
+- The three-bit SAR regression compares event logs, XWF2 recordings and checkpoint bytes against Icarus in event and sampled modes. It also checks that each backend can resume the others’ checkpoints.
+
 ## [0.8.0] - 2026-12-20
 
 ### Pure-SPICE transient performance

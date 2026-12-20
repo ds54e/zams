@@ -28,8 +28,8 @@ latency on the input grid. Ties select the smallest breadth-first policy word.
   --inputs V,...         Training input voltages (required with --netlist)
   --validation-inputs V,...  Additional proof inputs, excluded from search
   --out-rtl FILE         Write verified synthesizable module zams_rescue
-  --sv-backend icarus    Only supported digital replay backend (default icarus)
-  --sv-bin PATH          Icarus compiler (default iverilog)
+  --digital-backend icarus    Only supported digital replay backend (default icarus)
+  --digital-bin PATH          Icarus compiler (default iverilog)
   --osdi-dir DIR         Toolchain bundle for ngspice-47
 
 Provide a transient plant with undriven vin and dac pins. The command drives vin

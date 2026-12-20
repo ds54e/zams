@@ -28,8 +28,8 @@ Ordinary SV output is printed. --verify-cold compares every boundary transaction
 SV output, final voltage bit pattern and trajectory digest with a fresh run.
 --initial BITS sets the DC input levels, MSB first (default all zero).
 Use BASE.sv - to read one edited source path per line after recording.
-Select --sv-backend icarus|xezim|cmd (default icarus) and --sv-bin PATH.
-Use --xezim-bin FILE or XEZIM_BIN to run the Xezim SV kernel (including concurrent SVA).
+Select --digital-backend icarus|xezim|cmd (default icarus) and --digital-bin PATH.
+Use --digital-backend xezim to run the Xezim SV kernel (including concurrent SVA).
 The default runner uses iverilog and vvp. Native deck libraries must be trusted.";
 
 #[derive(Default, PartialEq, Eq)]

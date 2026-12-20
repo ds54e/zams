@@ -42,6 +42,8 @@ fn cli(mode: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
     cmd.current_dir(env!("CARGO_MANIFEST_DIR")).arg(mode);
     for key in [
+        "ZAMS_DIGITAL_BIN",
+        "SV_BIN",
         "ZAMS_SV_BACKEND",
         "XEZIM_SV_BACKEND",
         "ZAMS_SV_BIN",

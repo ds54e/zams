@@ -1,0 +1,25 @@
+pub module Sar (
+    clk: input clock,
+    rst_n: input reset_async_low,
+    cmp: input logic,
+    trial: output logic<3>,
+    done: output logic,
+) {
+    var phase: logic<2>;
+    always_ff (clk, rst_n) {
+        if_reset {
+            phase = 0;
+            trial = 0;
+            done = 0;
+        } else {
+            case phase {
+                0: trial = 3'b100;
+                1: trial = {cmp, 2'b10};
+                2: trial = {trial[2], cmp, 1'b1};
+                default: trial[0] = cmp;
+            }
+            phase = phase + 1;
+            done = phase == 3;
+        }
+    }
+}

@@ -39,6 +39,9 @@ impl Bench {
             verilator::configure(&mut cmd);
         }
         for key in [
+            "ZAMS_DIGITAL_BIN",
+            "ZAMS_VERYL_RUNNER",
+            "SV_BIN",
             "ZAMS_SV_BACKEND",
             "XEZIM_SV_BACKEND",
             "ZAMS_SV_BIN",
@@ -398,6 +401,96 @@ fn inverter(b: &Bench) {
 
 #[cfg(unix)]
 #[test]
+fn default_icarus_honors_env_only_override_even_for_veryl_named_sv_sources() {
+    let b = Bench::new();
+    inverter(&b);
+    executable::write(
+        &b.0.join("compiler"),
+        "#!/bin/sh\necho invoked > marker\nexec iverilog \"$@\"\n",
+    )
+    .unwrap();
+    for source in ["dut.sv", "dut.veryl", "Veryl.toml"] {
+        if source != "dut.sv" {
+            fs::copy(b.0.join("dut.sv"), b.0.join(source)).unwrap();
+        }
+        let output = b
+            .command(&[
+                "cosim",
+                "--netlist",
+                "inverter.cir",
+                "--connect",
+                "map.json",
+                "--sv",
+                source,
+                "--top",
+                "sar",
+                "--wave",
+                &format!("{source}.xwf2"),
+                "--event-log",
+                &format!("{source}.events"),
+            ])
+            .env("ZAMS_SV_BIN", b.0.join("compiler"))
+            .env("XEZIM_BIN", "wrong-xezim")
+            .env("ZAMS_VERYL_RUNNER", "wrong-runner")
+            .output()
+            .unwrap();
+        assert!(success(output).contains("DUT startup"));
+        assert_eq!(b.bytes("marker"), b"invoked\n");
+        fs::remove_file(b.0.join("marker")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_controller_rejects_unterminated_crlf_and_four_state_frames() {
+    let b = Bench::new();
+    inverter(&b);
+    b.put("controller.veryl", "module sar {}");
+    executable::write(
+        &b.0.join("peer"),
+        "#!/bin/sh\nprintf 'ZAMS_COSIM 0\\n'\nread -r senses\nprintf '%s' \"$DRIVE\"\n",
+    )
+    .unwrap();
+    for mode in ["event", "sampled"] {
+        for (frame, reason) in [
+            ("ZAMS_COSIM 0 0", "ending in LF"),
+            ("ZAMS_COSIM 0 0\r\n", "ending in LF"),
+            ("ZAMS_COSIM 0 x\n", "two-state"),
+            ("ZAMS_COSIM 0 z\n", "two-state"),
+        ] {
+            let out = b
+                .command(&[
+                    "cosim",
+                    "--netlist",
+                    "inverter.cir",
+                    "--connect",
+                    "map.json",
+                    "--veryl",
+                    "controller.veryl",
+                    "--top",
+                    "sar",
+                    "--mode",
+                    mode,
+                    "--digital-backend",
+                    "cmd",
+                    "--digital-bin",
+                    "./peer",
+                ])
+                .env("DRIVE", frame)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains(reason),
+                "{frame:?}: {err}"
+            );
+            assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn closed_reply_pipe_reports_the_unfinished_exchange() {
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new();
@@ -637,6 +730,47 @@ fn combinational_drive_uses_this_ticks_senses_including_at_startup() {
         4
     );
     assert!(column(&mut wave, "v(pad)")[0] > 0.9);
+}
+
+#[cfg(unix)]
+#[test]
+fn initial_low_sense_does_not_trigger_a_falling_edge() {
+    let b = Bench::new();
+    inverter(&b);
+    // The initial X -> 0 fires once. Holding the input low must not fire again.
+    b.put(
+        "dut.sv",
+        r#"module sar(input cmp, rail, zero, output reg drv = 0);
+        always @(negedge cmp) drv <= ~drv;
+    endmodule"#,
+    );
+    for (backend, bin) in vpi::peers() {
+        for mode in ["event", "sampled"] {
+            for sync in ["sv", "vpi"] {
+                let id = format!("{backend}-{mode}-{sync}");
+                b.recording(
+                    "inverter.cir",
+                    "sar",
+                    &id,
+                    &[
+                        "--mode",
+                        mode,
+                        "--sync",
+                        sync,
+                        "--wave-grid",
+                        "uniform",
+                        "--sv-backend",
+                        backend,
+                        "--sv-bin",
+                        bin.to_str().unwrap(),
+                    ],
+                );
+                let mut wave = b.wave(&format!("{id}.xwf2"));
+                assert_eq!(column(&mut wave, "d(cmp)"), [0., 0., 1., 1.], "{id}");
+                assert_eq!(column(&mut wave, "d(drv)"), [1.; 4], "{id}");
+            }
+        }
+    }
 }
 
 fn check_nba_drive_at_sense_tick(stages: &str) {
@@ -2339,47 +2473,173 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     assert!(b.bytes("verilator.xwf2") == b.bytes("icarus.xwf2"));
 }
 
-// The runner is packaged by zams-vams, so Cargo does not set a
-// CARGO_BIN_EXE variable for it when testing zams-cli alone.
-fn veryl_runner() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("ZAMS_VERYL_RUNNER") {
-        return Some(
-            PathBuf::from(path)
-                .canonicalize()
-                .expect("ZAMS_VERYL_RUNNER"),
-        );
-    }
-    let binary = zams_cli::env_compat::executable_path(
-        PathBuf::from(env!("CARGO_BIN_EXE_zams")).with_file_name("zams-veryl-runner"),
+fn mock_cosim(b: &Bench) -> PathBuf {
+    let binary =
+        b.0.join(zams_cli::env_compat::executable_path("mock_cosim"));
+    success(
+        Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/mock_cosim.rs"
+            ))
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap(),
     );
-    if !binary.exists() {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-vams");
-        if !manifest.join("src/bin/zams-veryl-runner.rs").is_file() {
-            assert!(
-                std::env::var("ZAMS_REQUIRE_VERYL").as_deref() != Ok("1"),
-                "set ZAMS_VERYL_RUNNER to the native runner executable"
-            );
-            eprintln!("Native Veryl runner not installed. Set ZAMS_VERYL_RUNNER to test it.");
-            return None;
-        }
-        let mut build = Command::new(env!("CARGO"));
-        build.current_dir(manifest).args([
-            "build",
-            "--offline",
-            "--locked",
-            "--bin",
-            "zams-veryl-runner",
-        ]);
-        if !cfg!(debug_assertions) {
-            build.arg("--release");
-        }
-        success(build.output().unwrap());
+    binary
+}
+
+fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
+    let (backend, language, runner) = match name {
+        "icarus" => ("icarus", "sv", None),
+        "veryl" => ("veryl", "veryl", Some("ZAMS_VERYL_RUNNER")),
+        "celox-sv" => ("celox", "sv", Some("ZAMS_CELOX_RUNNER")),
+        "celox-veryl" => ("celox", "veryl", Some("ZAMS_CELOX_RUNNER")),
+        _ => unreachable!(),
+    };
+    cmd.args(["--digital-backend", backend])
+        .arg(format!("--{language}"))
+        .arg(format!("{design}.{language}"));
+    // Without an override, exercise actual sibling/PATH discovery.
+    if let Some(path) = runner.and_then(std::env::var_os).filter(|v| !v.is_empty()) {
+        cmd.arg("--digital-bin")
+            .arg(PathBuf::from(path).canonicalize().unwrap());
     }
-    Some(binary.canonicalize().expect("native Veryl runner"))
+}
+
+fn startup_bench() -> Bench {
+    let b = Bench::new();
+    b.put(
+        "startup.cir",
+        "Active-low startup
+Vdd vdd 0 1
+Vrst rst_n 0 PWL(0 0 1p 0 2p 1)
+Vclk clk 0 PWL(0 0 3p 0 4p 1)
+Rq q 0 1k
+Ry y 0 1k
+.tran 1p 5p
+.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"a2d":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
+                   {"port":"din","node":"rst_n"}],
+            "d2a":[{"port":"q","node":"q"},{"port":"y","node":"y"}]}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"module startup(input wire clk, rst_n, din, output reg q, y);
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) q <= 1'b1;
+            else q <= 1'b0;
+        end
+        always @* y = !din;
+    endmodule"#,
+    );
+    b.put(
+        "Veryl.toml",
+        "[project]\nname='startup_test'\nversion='0.1.0'",
+    );
+    b.put(
+        "dut.veryl",
+        r#"pub module startup (
+        clk: input clock, rst_n: input reset_async_low, din: input logic,
+        q: output logic, y: output logic,
+    ) {
+        always_ff (clk, rst_n) {
+            if_reset { q = 1; }
+            else { q = 0; }
+        }
+        always_comb { y = !din; }
+    }"#,
+    );
+    b
+}
+
+fn check_startup_wave(b: &Bench, id: &str) {
+    let mut wave = b.wave(&format!("{id}.xwf2"));
+    let reset_n = [0., 0., 1., 1., 1., 1.];
+    assert_eq!(
+        column(&mut wave, "d(clk)"),
+        [0., 0., 0., 0., 1., 1.],
+        "{id}"
+    );
+    assert_eq!(column(&mut wave, "d(rst_n)"), reset_n, "{id}");
+    assert_eq!(column(&mut wave, "d(din)"), reset_n, "{id}");
+    // Reset takes effect before any clock edge. Only din can wake always @*.
+    assert_eq!(column(&mut wave, "d(q)"), [1., 1., 1., 1., 0., 0.], "{id}");
+    assert_eq!(column(&mut wave, "d(y)"), [1., 1., 0., 0., 0., 0.], "{id}");
 }
 
 #[test]
-fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
+fn active_low_reset_and_always_star_at_time_zero() {
+    let b = startup_bench();
+    let xezim = xezim::binary();
+    for mode in ["event", "sampled"] {
+        let options = ["--mode", mode, "--wave-grid", "uniform"];
+        b.recording("startup.cir", "startup", mode, &options);
+        check_startup_wave(&b, mode);
+        if let Some(bin) = &xezim {
+            let id = format!("xezim-{mode}");
+            let backend = ["--sv-backend", "xezim", "--sv-bin", bin.to_str().unwrap()];
+            b.recording("startup.cir", "startup", &id, &[options, backend].concat());
+            check_startup_wave(&b, &id);
+        }
+    }
+}
+
+#[test]
+fn real_runner_sar_parity_and_cross_backend_restore() {
+    let mut peers = vec!["icarus"];
+    if std::env::var("ZAMS_REQUIRE_VERYL").as_deref() == Ok("1") {
+        peers.push("veryl");
+    }
+    if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() == Ok("1") {
+        peers.extend(["celox-sv", "celox-veryl"]);
+    }
+    if peers.len() == 1 {
+        return;
+    }
+    for mode in ["event", "sampled"] {
+        check_sar_peers(&resettable_sar(), mode, &peers, |cmd, name, _| {
+            configure_real_runner(cmd, name, "sar");
+        });
+        // CI selects this test by exact name for the real runner comparison.
+        let b = startup_bench();
+        for &name in &peers {
+            let mut cmd = b.command(&[
+                "cosim",
+                "--netlist",
+                "startup.cir",
+                "--top",
+                "startup",
+                "--connect",
+                "map.json",
+                "--mode",
+                mode,
+                "--wave-grid",
+                "uniform",
+                "--wave",
+                &format!("{name}.xwf2"),
+                "--event-log",
+                &format!("{name}.events"),
+            ]);
+            configure_real_runner(&mut cmd, name, "dut");
+            success(cmd.output().unwrap());
+            check_startup_wave(&b, name);
+            for ext in ["events", "xwf2"] {
+                assert!(
+                    b.bytes(&format!("{name}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
+                    "{mode} {name} {ext}"
+                );
+            }
+        }
+    }
+}
+
+fn resettable_sar() -> Bench {
     let b = Bench::new();
     // A SPICE clock drives four rising edges at 10, 20, 30 and 40 ps.
     // Each decision closes the DAC -> comparator -> controller loop.
@@ -2389,11 +2649,12 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
             ".tran",
             "
 Vclk clk 0 pulse(0 1 9p 1p 1p 4p 10p)
-.subckt sar clk cmp trial
+Vrst rst 0 pwl(0 1 3p 1 4p 0)
+.subckt sar clk rst cmp trial
 .ends
-.subckt sar__veryl clk cmp trial
+.subckt sar__veryl clk rst cmp trial
 .ends
-Xctrl clk cmp b0 sar
+Xctrl clk rst cmp b0 sar
 .tran",
         ),
     );
@@ -2403,54 +2664,61 @@ Xctrl clk cmp b0 sar
         "map.json",
         r#"{"low_ratio":0.48,"high_ratio":0.52,"acmi":[
         {"port":"cmp","node":"cmp"},{"port":"clk","node":"clk"},
-        {"port":"trial","nodes":["b0","b1","b2"]}]}"#,
+        {"port":"rst","node":"rst"},{"port":"trial","nodes":["b0","b1","b2"]}]}"#,
     );
     b.put(
         "sar.sv",
-        r#"module sar(input wire clk, cmp, output reg [2:0] trial);
+        r#"module sar(input wire clk, rst, cmp, output reg [2:0] trial);
         reg [1:0] step_idx;
-        initial begin step_idx = 0; trial = 0; end
-        always @(posedge clk) begin
-            case (step_idx)
-                0: trial <= 3'b100;
-                1: trial <= {cmp, 2'b10};
-                2: trial <= {trial[2], cmp, 1'b1};
-                3: trial[0] <= cmp;
-            endcase
-            step_idx <= step_idx + 1'b1;
+        always @(posedge clk or posedge rst) begin
+            if (rst) begin
+                step_idx <= 0;
+                trial <= 0;
+            end else begin
+                case (step_idx)
+                    0: trial <= 3'b100;
+                    1: trial <= {cmp, 2'b10};
+                    2: trial <= {trial[2], cmp, 1'b1};
+                    3: trial[0] <= cmp;
+                endcase
+                step_idx <= step_idx + 1'b1;
+            end
         end
     endmodule"#,
     );
     b.put(
         "sar.veryl",
         r#"pub module sar (
-        clk: input clock, cmp: input logic, trial: output logic<3>,
+        clk: input clock, rst: input reset_async_high,
+        cmp: input logic, trial: output logic<3>,
     ) {
         var step_idx: logic<2>;
-        always_ff {
-            case step_idx {
-                0: trial = 3'b100;
-                1: trial = {cmp, 2'b10};
-                2: trial = {trial[2], cmp, 1'b1};
-                default: trial[0] = cmp;
+        always_ff (clk, rst) {
+            if_reset {
+                step_idx = 0;
+                trial = 0;
+            } else {
+                case step_idx {
+                    0: trial = 3'b100;
+                    1: trial = {cmp, 2'b10};
+                    2: trial = {trial[2], cmp, 1'b1};
+                    default: trial[0] = cmp;
+                }
+                step_idx = step_idx + 1;
             }
-            step_idx = step_idx + 1;
         }
     }"#,
     );
-    let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
-    if let Some(path) = xezim::binary() {
-        peers.push(("xezim", path));
-    }
-    if verilator::available() {
-        peers.push(("verilator", "verilator".into()));
-    }
-    if let Some(path) = veryl_runner() {
-        peers.push(("veryl", path));
-    }
-    let empty = b.0.join("empty");
-    fs::create_dir(&empty).unwrap();
-    let run = |name: &str, bin: &std::path::Path, from: Option<&str>| {
+    b
+}
+
+fn check_sar_peers(
+    b: &Bench,
+    mode: &str,
+    peers: &[&str],
+    configure: impl Fn(&mut Command, &str, bool),
+) {
+    let run = |name: &str, from: Option<&str>| {
         let id = match from {
             Some(src) => format!("{src}-to-{name}"),
             None => name.to_owned(),
@@ -2459,6 +2727,8 @@ Xctrl clk cmp b0 sar
             "cosim",
             "--netlist",
             "sar.cir",
+            "--mode",
+            mode,
             "--config",
             "views.json",
             "--top",
@@ -2470,20 +2740,7 @@ Xctrl clk cmp b0 sar
             "--event-log",
             &format!("{id}.events"),
         ]);
-        if name == "veryl" {
-            cmd.env("PATH", &empty).env_remove("ZAMS_VERYL_RUNNER");
-            if from.is_some() {
-                cmd.arg("--veryl-runner").arg(bin);
-            } else {
-                cmd.env("ZAMS_VERYL_RUNNER", bin);
-            }
-        } else {
-            if name == "verilator" {
-                verilator::configure(&mut cmd);
-            }
-            cmd.args(["--sv", "sar.sv", "--sv-backend", name, "--sv-bin"])
-                .arg(bin);
-        }
+        configure(&mut cmd, name, from.is_some());
         if let Some(src) = from {
             cmd.args(["--restore", &format!("{src}.ckp")]);
         } else {
@@ -2494,7 +2751,7 @@ Xctrl clk cmp b0 sar
             let err = String::from_utf8_lossy(&output.stderr);
             assert!(
                 err.contains("saved cosim checkpoint at 20 ps"),
-                "{id}: {err}"
+                "{mode} {id}: {err}"
             );
         }
         let out = success(output);
@@ -2502,7 +2759,7 @@ Xctrl clk cmp b0 sar
         for ext in ["events", "xwf2"] {
             assert!(
                 b.bytes(&format!("{id}.{ext}")) == b.bytes(&format!("icarus.{ext}")),
-                "{id} {ext}"
+                "{mode} {id} {ext}"
             );
         }
         out.lines()
@@ -2513,8 +2770,9 @@ Xctrl clk cmp b0 sar
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let reference = run("icarus", &peers[0].1, None);
+    let reference = run("icarus", None);
     assert_eq!(reference.len(), 2);
+    assert_eq!(column(&mut b.wave("icarus.xwf2"), "d(rst)")[0], 1.);
     assert!(edges(&b.bytes("icarus.events"), "cmp").len() >= 2);
     assert_eq!(
         code(
@@ -2523,15 +2781,99 @@ Xctrl clk cmp b0 sar
         ),
         5
     );
-    for (name, bin) in &peers[1..] {
-        assert_eq!(run(name, bin, None), reference, "{name}");
+    for &name in &peers[1..] {
+        assert_eq!(run(name, None), reference, "{name}");
         assert!(
             b.bytes(&format!("{name}.ckp")) == b.bytes("icarus.ckp"),
             "{name} checkpoint"
         );
     }
-    // The same native source also works without a view or SV declarations.
-    if let Some((_, bin)) = peers.iter().find(|(name, _)| *name == "veryl") {
+    for &name in peers {
+        for &src in peers {
+            if src != name {
+                assert_eq!(run(name, Some(src)), reference, "{mode} {src} -> {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
+    let b = resettable_sar();
+    let mock = mock_cosim(&b);
+    let xezim = xezim::binary();
+    let mut peers = vec!["icarus"];
+    if xezim.is_some() {
+        peers.push("xezim");
+    }
+    if verilator::available() {
+        peers.push("verilator");
+    }
+    peers.extend(["veryl", "celox", "legacy-cmd"]);
+    let empty = b.0.join("empty");
+    fs::create_dir(&empty).unwrap();
+    check_sar_peers(&b, "event", &peers, |cmd, name, restoring| {
+        match name {
+            "veryl" => {
+                cmd.env("PATH", &empty);
+                if restoring {
+                    cmd.args([
+                        "--veryl",
+                        "sar.veryl",
+                        "--digital-backend",
+                        name,
+                        "--digital-bin",
+                    ])
+                    .arg(&mock);
+                } else {
+                    // Infer the project from the deck and use the legacy environment override.
+                    cmd.env("ZAMS_VERYL_RUNNER", &mock);
+                }
+            }
+            "celox" => {
+                cmd.env("PATH", &empty)
+                    .env("MOCK_LANGUAGE", "sv")
+                    .env("ZAMS_VERYL_RUNNER", "wrong-runner")
+                    .args(["--sv", "sar.sv", "--digital-backend", name, "--digital-bin"])
+                    .arg(&mock);
+            }
+            "legacy-cmd" => {
+                cmd.env("PATH", &empty)
+                    .env("MOCK_LANGUAGE", "veryl")
+                    .args(["--veryl", "sar.veryl", "--sv-backend", "cmd", "--sv-bin"])
+                    .arg(&mock);
+            }
+            "verilator" => {
+                verilator::configure(cmd);
+                cmd.args([
+                    "--sv",
+                    "sar.sv",
+                    "--sv-backend",
+                    name,
+                    "--sv-bin",
+                    "verilator",
+                ]);
+            }
+            "icarus" => {
+                cmd.args([
+                    "--sv",
+                    "sar.sv",
+                    "--digital-backend",
+                    name,
+                    "--digital-bin",
+                    "iverilog",
+                ]);
+            }
+            "xezim" => {
+                cmd.args(["--sv", "sar.sv", "--digital-backend", name, "--digital-bin"])
+                    .arg(xezim.as_ref().unwrap());
+            }
+            _ => unreachable!(),
+        }
+    });
+    // The legacy flag also works without a view or SV declarations.
+    {
+        let bin = &mock;
         success(
             b.command(&[
                 "cosim",
@@ -2554,11 +2896,208 @@ Xctrl clk cmp b0 sar
         assert!(b.bytes("cosim.xwf2") == b.bytes("icarus.xwf2"));
         assert_eq!(b.bytes("cosim.events"), b.bytes("icarus.events"));
     }
-    for (name, bin) in &peers {
-        for (src, _) in &peers {
-            if src != name {
-                assert_eq!(run(name, bin, Some(src)), reference, "{src} -> {name}");
-            }
+    let mismatch = b
+        .command(&[
+            "cosim",
+            "--netlist",
+            "sar.cir",
+            "--config",
+            "views.json",
+            "--top",
+            "sar",
+            "--connect",
+            "map.json",
+            "--veryl",
+            "sar.veryl",
+            "--digital-backend",
+            "celox",
+            "--restore",
+            "icarus.ckp",
+            "--wave",
+            "bad.xwf2",
+            "--event-log",
+            "bad.events",
+        ])
+        .env("ZAMS_DIGITAL_BIN", &mock)
+        .env("MOCK_LANGUAGE", "veryl")
+        .env("MOCK_BAD_DRIVE", "1")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        !mismatch.status.success()
+            && error.contains("COSIM-RESTORE-DIVERGED")
+            && error.contains("expected drives"),
+        "{error}"
+    );
+    assert!(!b.0.join("bad.xwf2").exists() && !b.0.join("bad.events").exists());
+}
+
+#[test]
+fn digital_options_validate_before_loading_the_deck() {
+    let b = Bench::new();
+    let help = success(b.run(&["cosim", "--help"]));
+    assert!(help.contains("--digital-backend icarus|xezim|veryl|celox|cmd"));
+    assert!(help.contains("--digital-bin PATH"));
+    for old in ["--sv-backend", "--sv-bin", "--veryl-runner", "--xezim-bin"] {
+        assert!(!help.contains(old));
+        for new in ["--digital-backend", "--digital-bin"] {
+            let out = b.run(&["cosim", old, "cmd", new, "cmd"]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains(old) && err.contains(new),
+                "{err}"
+            );
         }
+    }
+    for (source, backend) in [
+        ("--sv", "veryl"),
+        ("-f", "veryl"),
+        ("--veryl", "icarus"),
+        ("--veryl", "xezim"),
+        ("--sv", "verilator"),
+        ("--veryl", "unknown"),
+    ] {
+        let out = b.run(&["cosim", source, "missing", "--digital-backend", backend]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(backend), "{err}");
+    }
+}
+
+#[test]
+fn external_runner_precedence_and_missing_diagnostic() {
+    let b = Bench::new();
+    b.put("sar.veryl", "module sar {}");
+    b.put("map.json", r#"{"acmi":[{"port":"cmp","node":"cmp"}]}"#);
+    let args = [
+        "cosim",
+        "--ie-report",
+        "--connect",
+        "map.json",
+        "--top",
+        "sar",
+        "--veryl",
+        "sar.veryl",
+    ];
+    // Keep installed sibling runners out of the missing-executable check.
+    let bin = b.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let zams = bin.join(zams_cli::env_compat::executable_path("zams"));
+    fs::copy(env!("CARGO_BIN_EXE_zams"), &zams).unwrap();
+    let mock = &mock_cosim(&b);
+    let report = || {
+        let mut cmd = Command::new(&zams);
+        cmd.current_dir(&b.0)
+            .args(args)
+            .env_remove("ZAMS_DIGITAL_BIN")
+            .env_remove("ZAMS_VERYL_RUNNER")
+            .env("PATH", &b.0)
+            .env("ZAMS_SV_BIN", "bad-sv")
+            .env("XEZIM_BIN", "bad-xezim");
+        cmd
+    };
+    for flag in ["--digital-bin", "--veryl-runner"] {
+        success(
+            report()
+                .arg(flag)
+                .arg(mock)
+                .env("ZAMS_DIGITAL_BIN", "bad-bin")
+                .env("ZAMS_VERYL_RUNNER", "bad-legacy")
+                .output()
+                .unwrap(),
+        );
+    }
+    success(
+        report()
+            .env("ZAMS_DIGITAL_BIN", mock)
+            .env("ZAMS_VERYL_RUNNER", "bad-legacy")
+            .output()
+            .unwrap(),
+    );
+    success(report().env("ZAMS_VERYL_RUNNER", mock).output().unwrap());
+    success(
+        report()
+            .args(["--sv-backend", "cmd", "--sv-bin"])
+            .arg(mock)
+            .env("MOCK_LANGUAGE", "veryl")
+            .output()
+            .unwrap(),
+    );
+    let missing = report()
+        .args(["--sv-backend", "cmd"])
+        .env("ZAMS_VERYL_RUNNER", mock)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cmd backend requires --sv-bin"));
+    let missing = report()
+        .args(["--digital-backend", "celox"])
+        .env("ZAMS_VERYL_RUNNER", mock)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        !missing.status.success()
+            && error.contains("COSIM-RUNNER-MISSING")
+            && error.contains("celox-cosim")
+            && error.contains("--digital-bin")
+            && error.contains("ZAMS_DIGITAL_BIN"),
+        "{error}"
+    );
+
+    let name = zams_cli::env_compat::executable_path("veryl-cosim");
+    fs::copy(mock, b.0.join(&name)).unwrap();
+    success(report().output().unwrap());
+    fs::copy(mock, bin.join(&name)).unwrap();
+    fs::remove_file(b.0.join(&name)).unwrap();
+    success(report().output().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_sv_cmd_keeps_the_dpi_wrapper_argv_for_source_and_filelist() {
+    let b = Bench::new();
+    b.put("sar.cir", include_str!("cosim/sar.cir"));
+    b.put("dut.sv", include_str!("cosim/sar.sv"));
+    b.put("sources.f", "dut.sv");
+    b.put("map.json", include_str!("cosim/map.json"));
+    executable::write(
+        &b.0.join("wrapper"),
+        r#"#!/bin/sh
+set -eu
+test "$#" = 4
+test "$1" = -s
+test "$2" = zams_cosim_harness
+test "${3##*/}" = dut.sv
+test "${4##*/}" = cosim.sv
+test -f "${4%/*}/zams_dpi.sv"
+iverilog -g2012 -o image "$@"
+exec vvp -n image
+"#,
+    )
+    .unwrap();
+    for source in [["--sv", "dut.sv"], ["-f", "sources.f"]] {
+        let out = b
+            .command(&[
+                "cosim",
+                "--netlist",
+                "sar.cir",
+                "--top",
+                "sar",
+                "--connect",
+                "map.json",
+            ])
+            .args(source)
+            .args([
+                "--wave",
+                &format!("{}.xwf2", source[1]),
+                "--event-log",
+                &format!("{}.events", source[1]),
+            ])
+            .args(["--digital-backend", "cmd", "--digital-bin", "./wrapper"])
+            .env("ZAMS_DIGITAL_BIN", "bad-bin")
+            .output()
+            .unwrap();
+        assert!(success(out).contains("SAR code 101"));
     }
 }

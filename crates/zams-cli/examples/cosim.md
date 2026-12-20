@@ -72,17 +72,29 @@ The stub input drives the SPICE node and its output receives the analog
 result. [The two-island example](../tests/cosim/sv_top.rs) also shows
 nested instances, real ports and feedback.
 
-## Native Veryl controllers
+## Choosing a digital backend
 
-The standalone Rust `zams-veryl-runner` accepts a zero-delay controller.
-Give its executable path explicitly or set `ZAMS_VERYL_RUNNER`. By default
-the CLI looks beside `zams` and then on `PATH`. With absolute executable
-paths the entire run works with an empty `PATH`.
+Use `--digital-backend icarus|xezim|veryl|celox|cmd`. SystemVerilog
+(`--sv` or `-f`) defaults to Icarus and also supports Xezim, Celox and
+command wrappers. Veryl (`--veryl`) defaults to the external Veryl runner
+and also supports Celox and command wrappers.
+
+Set `--digital-bin PATH` to override `ZAMS_DIGITAL_BIN`. For the Veryl
+backend, `ZAMS_VERYL_RUNNER` is a fallback. Otherwise the CLI looks for
+`iverilog`, `xezim`, `veryl-cosim` or `celox-cosim` beside `zams` and then
+on `PATH`. Supply an executable explicitly for `cmd`. Keep legacy options
+separate from the new flags.
 
 ```sh
 zams cosim --netlist plant.sp --connect pins.json --top controller \
-  --veryl controller.veryl --veryl-runner /path/to/zams-veryl-runner
+  --veryl controller.veryl --digital-bin /path/to/veryl-cosim
 ```
+
+External controllers implement `--emit-ports --top MODULE` for ACMI and
+`-s MODULE --event --stop TICK` for the OPEN/DRIVE protocol. Celox receives
+`--lang sv` or `--lang veryl` before the source paths. A Veryl `cmd` peer
+receives `--lang veryl`. An SV `cmd` wrapper receives the existing
+`-s zams_cosim_harness SOURCES... cosim.sv` argument list.
 
 `--veryl` also accepts a project directory or `Veryl.toml`. When a deck
 selects a Veryl adapter through `view="veryl"`, omit the HDL source to
@@ -95,9 +107,9 @@ LSB first. The runner accepts two-state logic and split IO.
 For cross-backend checkpoints, use the same deck, view configuration,
 connect map, tick, mode and recording grid with `--sync sv`. The restoring
 peer replays the journal through the saved exchange. A controller that
-produces a different drive before the cut fails replay. Set
-`ZAMS_REQUIRE_VERILATOR=1` and `ZAMS_REQUIRE_VERYL=1` to require both
-tools in the [parity regression](../tests/cosim.rs).
+produces a different drive before the cut fails with `COSIM-RESTORE-DIVERGED`.
+The [parity regression](../tests/cosim.rs) builds its Veryl and Celox test
+peer offline with rustc.
 
 ## Scalar corner sweeps
 
@@ -423,7 +435,7 @@ before the checkpoint.
 zams cosim --netlist sar.cir --sv sar.sv --top sar --connect map.json \
   --save-at 19 sar.ckpt --wave-out cold.xwf2 --event-log cold.events
 zams cosim --netlist sar.cir --sv sar.sv --top sar --connect map.json \
-  --restore sar.ckpt --sv-backend xezim --wave-out resumed.xwf2 --event-log resumed.events
+  --restore sar.ckpt --digital-backend xezim --wave-out resumed.xwf2 --event-log resumed.events
 ```
 
 `--save-at T FILE` takes a whole-picosecond target and a new file path. The
@@ -737,7 +749,7 @@ ex=crates/zams-cli/examples/dual_ldo
 sed "s|@MODELS@|$ZAMS_OSDI_DIR/decks/ihp_sg13g2_lv_flat.mod|" "$ex/cmos.sp.in" > mux.sp
 run_mux() {
   zams cosim --netlist mux.sp --osdi "$ZAMS_OSDI_DIR/osdi/psp103.osdi" \
-    --sv "$ex/mux.sv" --top mux --connect "$ex/mux.json" --xezim-bin "$XEZIM_BIN" \
+    --sv "$ex/mux.sv" --top mux --connect "$ex/mux.json" --digital-backend xezim --digital-bin "$XEZIM_BIN" \
     --wave-grid uniform "$@"
 }
 run_mux --save-at 80 overlap.ckp
@@ -842,7 +854,7 @@ top source.
 
 The CLI scans the selected top module before launch. For sources with includes, macros, or
 conditional compilation, the Icarus, Xezim and Verilator backends preprocess with the selected
-compiler and its harness defines. With `--sv-backend cmd`, pass the source expanded
+compiler and its harness defines. With `--digital-backend cmd`, pass the source expanded
 by your wrapper's compiler and defines to `--sv`.
 
 For split maps, the postponed drive frame includes two extra drive samples taken
@@ -1117,7 +1129,7 @@ retain measurements accumulated before the saved exchange.
 | `grid_seal_record_ms` | Sealing ticks, recording rows, finishing, optional export and publishing files |
 
 Icarus is the default (`iverilog -g2012` followed by `vvp -n`). Select Xezim
-with `--sv-backend xezim`. Use `--sv-backend cmd --sv-bin PATH` to launch a
+with `--digital-backend xezim`. Use `--digital-backend cmd --digital-bin PATH` to launch a
 simulator wrapper directly. It receives the following argument vector and owns
 the simulation's stdin, stdout and exit status.
 

@@ -2,11 +2,11 @@
 pub(crate) mod harness;
 
 use super::Result;
+use crate::{PortDir, VerylPort, VerylRunner};
 use std::{
     fmt::Write as _,
     io::{self, BufRead, Write},
 };
-use zams_vams::{PortDir, VerylPort, VerylRunner};
 
 #[derive(Default)]
 pub(crate) struct Bridge {

@@ -1,0 +1,56 @@
+module Words (
+    data: input logic<64>,
+    word: output logic<64>,
+    unknown: output logic<4>,
+    floating: output logic<4>,
+) {
+    assign word = data;
+    assign unknown = 4'b1x01;
+    assign floating = 4'b1z01;
+}
+
+module WordOrder (
+    data: input logic<64>,
+    descending: output logic<64>,
+    ascending: output logic<64>,
+    bit_zero: output logic,
+) {
+    // Veryl declares packed widths. Map [63:0] and [0:63] explicitly.
+    assign descending = data;
+    assign bit_zero = data[0];
+    always_comb {
+        for i in 0..64 {
+            ascending[i] = data[63 - i];
+        }
+    }
+}
+
+module Split (
+    clk: input clock,
+    rst: input reset_async_high,
+    d: input bit,
+    q: output bit,
+    direct: output bit,
+) {
+    assign direct = d;
+    var held: bit;
+    assign q = if d ? held : 0;
+    always_ff {
+        if_reset { held = 0; }
+        else { held = direct; }
+    }
+}
+
+module TooWide (
+    data: input logic<65>,
+    word: output logic<65>,
+) {
+    assign word = data;
+}
+
+module Unpacked (
+    data: input logic<4> [2],
+    word: output logic<4>,
+) {
+    assign word = data[0];
+}

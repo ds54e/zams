@@ -1,25 +1,22 @@
-//! Standalone native controller and Zams OPEN/DRIVE peer.
+//! Private subprocess fixture for the interpreter and wire regressions.
+#[path = "../../src/ast.rs"]
+pub mod ast;
+pub mod reference;
+#[path = "../../src/veryl.rs"]
+pub mod veryl;
+use ast::PortDir;
 use std::{
     env,
     io::{self, BufRead, Write},
     path::PathBuf,
     process::ExitCode,
 };
+use veryl::{VerylPort, VerylProject};
 mod bridge;
 use bridge::{harness, Bridge};
-use zams_vams::VerylRunner;
+use reference::VerylRunner;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-const HELP: &str = "Usage: zams-veryl-runner --top MODULE [--stdio] FILE.veryl|Veryl.toml|DIR
-  step [INPUT=UINT ...]    Deliver simultaneous inputs and print outputs
-  outputs                  Print settled outputs as name=value pairs
-  save_state               Print a hex-encoded binary checkpoint
-  restore_state HEX        Restore a checkpoint and print outputs
-  quit                     Exit
-  --emit-ports             Print the port declaration for zams cosim --sv FILE.ports
-Zams bridge: -s MODULE --event --stop TICK [--period TICKS]
-  [--a2d INPUT:WIDTH ...] [--d2a OUTPUT:WIDTH ...] [--split] [--adc STROBE CODE] FILE.veryl";
 
 fn stdio(runner: &mut VerylRunner) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -56,7 +53,7 @@ fn stdio(runner: &mut VerylRunner) -> Result<()> {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 runner.restore_state(&bytes)?;
             }
-            _ => return Err("invalid command (see --help)".into()),
+            _ => return Err("invalid command".into()),
         }
         write!(out, "outputs")?;
         for (name, value) in runner.outputs() {
@@ -82,10 +79,6 @@ fn run() -> Result<()> {
                 .ok_or("missing or invalid option value")
         };
         match arg.to_str() {
-            Some("-h" | "--help") => {
-                println!("{HELP}");
-                return Ok(());
-            }
             Some("-s" | "--top") => top = Some(next()?),
             Some("--event") => event = true,
             Some("--stdio") => (),
@@ -126,7 +119,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("zams-veryl-runner: {e}");
+            eprintln!("reference peer: {e}");
             ExitCode::FAILURE
         }
     }

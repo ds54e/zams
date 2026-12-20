@@ -17,7 +17,7 @@ use zams_cli::replay::quotient::{World, WorldTree};
 use zams_solve::Logic;
 
 const HELP: &str = "Usage: zams forall --sv TOP.sv --bits N --netlist DECK --inputs NODE,...
-  --rail NODE --output CMP --threshold VOLTS [--initial BITS] [--sv-backend icarus|xezim|cmd] [--sv-bin PATH]
+  --rail NODE --output CMP --threshold VOLTS [--initial BITS] [--digital-backend icarus|xezim|cmd] [--digital-bin PATH]
   [--independent-mask HEX] [--a2d-tick both|nearest|floor] [--window LOW,HIGH]
   [--por NODE --por-window LOW,HIGH] [--max-worlds N] [--max-forks N]
 The POR input accepts a bare node, V(node) or V(node,ref).

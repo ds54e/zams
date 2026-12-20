@@ -1,0 +1,19 @@
+module Falling (
+    c: input clock_negedge,
+    clear: input reset_sync_high,
+    data: input logic<4>,
+    valid: input logic,
+    out_data: output logic<4>,
+) {
+    var q: logic<4>;
+    always_comb {
+        if valid { out_data = q; } else { out_data = 0; }
+    }
+    always_ff (c, clear) {
+        if_reset {
+            q = 9;
+        } else {
+            q = data;
+        }
+    }
+}
