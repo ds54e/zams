@@ -11,7 +11,9 @@ const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
 const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
+const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
+const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
 
 impl Encoder {
     fn sample(&mut self, s: &ChargeSample) {
@@ -182,11 +184,28 @@ impl Simulator {
             w.word(LIMITER_STATES);
             w.floats(states);
         }
+        if self
+            .circuit
+            .affine_probe_limits(self.config.condense)
+            .is_some()
+        {
+            w.word(PROBE_BIASES);
+            for group in self.circuit.probe_biases() {
+                w.word(group.len() as u64);
+                for (index, bias) in group {
+                    w.word(index as u64);
+                    w.floats(&bias);
+                }
+            }
+        }
         if cp.dense_promoted != [false; 2] {
             w.0.extend_from_slice(DENSE_PROMOTION);
             for flag in cp.dense_promoted {
                 w.flag(flag);
             }
+        }
+        if self.reduced_step_control() {
+            w.0.extend_from_slice(REDUCED_STEPS);
         }
         w.word(context.len() as u64);
         w.0.extend_from_slice(context);
@@ -402,6 +421,9 @@ impl Simulator {
         c.delta = r.floats(n)?;
         c.alternating = (0..n).map(|_| r.size()).collect::<Result<_>>()?;
         c.damp = r.size()?;
+        if c.governor().0 > DefectGovernor::MAX_STATE {
+            return Err(invalid());
+        }
         c.previous = r.flag()?.then(|| r.sample(n, n)).transpose()?;
         let history = r.size()?;
         if history > 2 {
@@ -473,6 +495,14 @@ impl Simulator {
             }
             *states = r.floats(states.len())?;
         }
+        let biases = if circuit.affine_probe_limits(self.config.condense).is_some() {
+            if r.word()? != PROBE_BIASES {
+                return Err(invalid());
+            }
+            circuit.decode_probe_biases(&mut r)?
+        } else {
+            Default::default()
+        };
         // Untagged images start with the context length, even when the
         // destination has already promoted one of its Newton patterns.
         cp.dense_promoted = if let Some(rest) = r.0.strip_prefix(DENSE_PROMOTION) {
@@ -481,6 +511,15 @@ impl Simulator {
         } else {
             [false; 2]
         };
+        // A manual Newton override can have the same solver settings as
+        // ax but use different LTE cutbacks. Keep legacy images untagged.
+        let reduced = r.0.strip_prefix(REDUCED_STEPS);
+        if reduced.is_some() != self.reduced_step_control() {
+            return Err(error("analog checkpoint step configuration mismatch"));
+        }
+        if let Some(rest) = reduced {
+            r.0 = rest;
+        }
         let context_len = r.size()?;
         if r.0.len() != context_len
             || !cp.time.is_finite()
@@ -490,6 +529,7 @@ impl Simulator {
             return Err(invalid());
         }
         let result = context(&mut cp, r.0)?;
+        let replay = circuit.replay_probe_biases(cp.time, self.config.condense, &biases)?;
         let native = cp
             .limiter_states
             .as_ref()
@@ -498,6 +538,8 @@ impl Simulator {
             })
             .transpose()?;
         self.install_checkpoint(&cp, circuit, tral);
+        self.circuit
+            .install_probe_replay(self.config.condense, replay);
         self.accepted.native = native;
         self.circuit.restore_tral_stats(tral_stats);
         Ok(result)
@@ -1098,6 +1140,19 @@ fn invalid_disk_controller_and_counters_do_not_rewind_live_state() -> Result<()>
         bad.controller.next_h = h;
         reject(&mut sim, &bad)?;
     }
+    for damp in [(DefectGovernor::MAX_STATE + 1) << 2, usize::MAX] {
+        let mut bad = cp.clone();
+        bad.controller.damp = damp;
+        reject(&mut sim, &bad)?;
+    }
+    // The last valid countdown still permits all four damping values.
+    let mut limit = cp.clone();
+    limit.controller.damp = (DefectGovernor::MAX_STATE << 2) | 3;
+    let mut bytes = Vec::new();
+    sim.write_disk(&mut bytes, &[], &limit, tral.as_ref())?;
+    sim.restart_analog(&bytes[..])?;
+    assert_eq!(sim.controller.damp, limit.controller.damp);
+    sim.restart_analog(&before[..])?;
     // Each reason fits separately, but their sum exceeds the rejection count.
     let mut bad = cp.clone();
     bad.stats.rejected = 1;

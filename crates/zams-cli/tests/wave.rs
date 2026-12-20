@@ -1284,6 +1284,8 @@ mod cdr;
 mod eye;
 #[path = "wave/fst.rs"]
 mod fst;
+#[path = "wave/raw.rs"]
+mod raw;
 
 #[test]
 fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {

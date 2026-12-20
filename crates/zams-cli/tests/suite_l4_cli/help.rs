@@ -43,6 +43,30 @@ fn sar_help_describes_the_public_demos_and_integration_methods() {
 }
 
 #[test]
+fn raw_output_help_explains_the_default_and_ascii_switch() {
+    let overview = success(&["--help"]);
+    assert!(overview.contains("--raw-out FILE.raw") && overview.contains("--raw-ascii"));
+    for command in ["sim", "dc", "ac"] {
+        let help = success(&[command, "--help"]);
+        assert!(
+            help.contains("SPICE3") && help.contains("one plot per run"),
+            "{help}"
+        );
+        assert!(
+            help.contains("--raw-out FILE.raw") && help.contains("binary by default"),
+            "{help}"
+        );
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with("--raw-ascii")
+                    && line.contains("ASCII")
+                    && line.contains("Requires --raw-out")),
+            "{help}"
+        );
+    }
+}
+
+#[test]
 fn unknown_commands_suggest_only_within_two_edits() {
     for (typo, expected) in [
         ("floqet", Some("floquet")),

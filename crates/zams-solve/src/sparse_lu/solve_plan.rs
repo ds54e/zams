@@ -4,6 +4,66 @@ use super::panel::{Column, SolveRow};
 use super::NONE;
 use crate::linear::{parallel, parallel_chunks, parallel_jobs, workers_for};
 
+// Budget branch and block solves in rows, and cheaper coupling sums in
+// terms. The 512-row batches and 256-term segments retain their layout.
+const ROWS_PER_LANE: usize = 4096;
+const BATCH_ROWS: usize = 512;
+const SEGMENT_TERMS: usize = 256;
+// A single batch needs neither parallel scheduling nor segmented sums.
+// Keep smaller startup factors on the serial path without building events.
+pub(super) const SPARSE_MIN: usize = BATCH_ROWS;
+
+// Compact factors and small startup solves use pivot-order storage. With
+// no segmented rows, scattering couplings in descending column order gives
+// each destination precisely the incoming order of the level schedule.
+pub(super) fn serial<'a, I: SolveRow + 'a>(
+    lu: &HelixLu,
+    ends: &[usize],
+    rhs: &[f64],
+    work: &mut [f64],
+    column: impl Fn(usize) -> Column<'a, I>,
+) {
+    let coupled = lu.symbolic.off_count != 0;
+    let rows = &lu.symbolic.row_perm;
+    if !coupled && ends.len() == rows.len() {
+        // Independent singletons need just a gather and division.
+        for (k, (v, &i)) in work.iter_mut().zip(rows).enumerate() {
+            *v = (rhs[i] * lu.row_scale[i]) / column(k).values[0];
+        }
+        return;
+    }
+    for (v, &i) in work.iter_mut().zip(rows) {
+        *v = rhs[i] * lu.row_scale[i];
+    }
+    for (id, &end) in ends.iter().enumerate().rev() {
+        let first = if id == 0 { 0 } else { ends[id - 1] };
+        // The final pivot has no lower entries, including in a singleton.
+        for k in first..end - 1 {
+            let v = work[k];
+            if v != 0. {
+                for (i, l) in column(k).lower() {
+                    work[i] -= l * v;
+                }
+            }
+        }
+        for k in (first..end).rev() {
+            let c = column(k);
+            let v = work[k] / c.values[c.diagonal];
+            work[k] = v;
+            if v != 0. {
+                for (i, u) in c.upper() {
+                    work[i] -= u * v;
+                }
+                if coupled {
+                    for &(i, s) in &lu.symbolic.off_block[k] {
+                        work[i] -= lu.input[s] * v;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Only storage is permuted. Each branch traverses its pivots in the
 // original order, and contributions to shared ancestors are replayed from
 // the solved prefix in ascending pivot order, without partial sums.
@@ -44,7 +104,7 @@ impl Subtrees {
         column: &(impl Fn(usize) -> Column<'a, I> + Sync),
     ) {
         let cut = self.first + self.order.len();
-        let workers = workers_for(workers, self.order.len(), 512);
+        let workers = workers_for(workers, self.order.len(), ROWS_PER_LANE);
         let branches = |x: &mut [f64], forward: bool| {
             let mut offset = 0;
             let mut rest = x;
@@ -140,10 +200,12 @@ struct Batch {
     size: usize,
 }
 
+#[derive(Default)]
 pub(super) struct SolvePlan {
     levels: Vec<Vec<Batch>>,
     tree: Option<Subtrees>,
     reductions: Vec<Vec<Vec<(usize, usize)>>>,
+    segment_count: usize,
     solution_slot: Vec<usize>,
     forward: Vec<usize>,
     backward: Vec<usize>,
@@ -160,6 +222,11 @@ impl SolvePlan {
         column: impl Fn(usize) -> super::panel::ColumnPattern<'a>,
     ) -> Self {
         let n = off.len();
+        // Below the sparse RHS crossover neither the event queue nor
+        // segmented rows (at least 2048 source columns) can be used.
+        if n < SPARSE_MIN {
+            return Self::default();
+        }
         let mut ids = vec![0; n];
         let mut forward = vec![0; n];
         let mut backward = vec![0; n];
@@ -200,7 +267,7 @@ impl SolvePlan {
                 groups.resize_with(level + 1, Vec::new);
             }
             let batches = &mut groups[level];
-            if batches.last().is_none_or(|b| b.size >= 512) {
+            if batches.last().is_none_or(|b| b.size >= BATCH_ROWS) {
                 batches.push(Batch {
                     blocks: Vec::new(),
                     size: 0,
@@ -259,7 +326,7 @@ impl SolvePlan {
                         .unwrap_or(block.first + i)] = true;
                     let start = segments.len();
                     segments.extend(
-                        row.chunks(256)
+                        row.chunks(SEGMENT_TERMS)
                             .map(|part| part.iter().map(|&(_, j, s)| (j, s)).collect()),
                     );
                     block.reductions.push((row[0].0, start..segments.len()));
@@ -269,9 +336,9 @@ impl SolvePlan {
         }
         // A single nonzero on a supply can reach the entire circuit.
         // Bound triangular work from each starting row, saturating at the
-        // dense crossover. This avoids building a huge priority queue for
-        // a sparse RHS on a globally coupled rail.
-        let limit = n.max(1) / 16 + 1;
+        // larger compact crossover. A segmented row must always exceed
+        // either budget so its dense sum retains the same rounding.
+        let limit = n / 8 + 1;
         let mut cost = vec![0usize; 2 * n];
         for (event, &k) in events.iter().enumerate().rev() {
             let c = column(k);
@@ -313,6 +380,7 @@ impl SolvePlan {
             tree,
             forward_work,
             levels: groups,
+            segment_count: reductions.iter().map(Vec::len).max().unwrap_or(0),
             reductions,
             solution_slot,
             forward,
@@ -322,18 +390,51 @@ impl SolvePlan {
     }
 
     pub(super) fn segment_count(&self) -> usize {
-        self.reductions.iter().map(Vec::len).max().unwrap_or(0)
+        self.segment_count
     }
 
+    #[cfg(test)]
     pub(super) fn sparse_rhs(&self, lu: &HelixLu, rhs: &[f64]) -> bool {
-        let limit = rhs.len() / 16;
+        self.prepare(
+            lu,
+            rhs,
+            &mut vec![0.; rhs.len()],
+            &mut Reach::new(rhs.len()),
+        )
+    }
+
+    // Gather and seed in the crossover pass. Only +0 with a finite
+    // positive scale is inert. Keep -0 and evaluate 0 * Inf normally.
+    pub(super) fn prepare(
+        &self,
+        lu: &HelixLu,
+        rhs: &[f64],
+        work: &mut [f64],
+        reach: &mut Reach,
+    ) -> bool {
+        // Compact has a contiguous zero solution, so it avoids the
+        // final diagonal walk and can afford more reachable events.
+        let limit = rhs.len() / if lu.is_compact() { 8 } else { 16 };
         let mut cost = 0;
-        for (k, &i) in lu.symbolic.row_perm.iter().enumerate() {
-            if rhs[i] != 0. {
+        for (k, (&i, dst)) in lu.symbolic.row_perm.iter().zip(work).enumerate() {
+            let scale = lu.row_scale[i];
+            if rhs[i].to_bits() == 0 && scale.is_finite() && scale > 0. {
+                *dst = 0.;
+                continue;
+            }
+            *dst = rhs[i] * scale;
+            if *dst != 0. {
                 cost += self.forward_work[k];
                 if cost >= limit {
+                    // The dense gather overwrites the partial work vector.
+                    reach.pending.fill(0);
                     return false;
                 }
+                reach.schedule(self.forward[k]);
+            } else if dst.is_sign_negative() {
+                // No L updates, but the final sign depends on the pivot
+                // and on any incoming contributions before this U event.
+                reach.schedule(self.backward[k]);
             }
         }
         true
@@ -346,8 +447,18 @@ impl SolvePlan {
         work: &mut [f64],
         column: impl Fn(usize) -> Column<'a, I> + Sync,
     ) {
+        let budget = lu.solve_workers();
         let mut offset = 0;
         for (level, segments) in self.levels.iter().zip(&self.reductions) {
+            // All but the last batch contain at least 512 rows. Keep small
+            // levels on the caller even with high fan-in or a subtree.
+            let workers = if budget == 1
+                || (level.len() <= 2 && level.iter().map(|b| b.size).sum::<usize>() <= 1024)
+            {
+                1
+            } else {
+                budget
+            };
             let (prev, mut rest) = work.split_at_mut(offset);
             let segment_sum = |j: usize| {
                 segments[j]
@@ -355,7 +466,7 @@ impl SolvePlan {
                     .fold(0., |sum, &(i, s)| sum + prev[i] * lu.input[s])
             };
             let mut storage;
-            let reduction_workers = workers_for(lu.workers, segments.len(), 8);
+            let reduction_workers = workers_for(workers, segments.len(), 8192 / SEGMENT_TERMS);
             let sums = if reduction_workers > 1 {
                 storage = lu.segment_sums.lock().unwrap();
                 let sums = &mut storage[..segments.len()];
@@ -368,8 +479,7 @@ impl SolvePlan {
             } else {
                 &[]
             };
-            // Ordinary batches contain at least 512 rows except for the tail.
-            let lanes = workers_for(lu.workers, level.len(), 2);
+            let lanes = workers_for(workers, level.len(), ROWS_PER_LANE / BATCH_ROWS);
             let parallel_blocks = lanes > 1;
             let run = |batch: &Batch, mut out: &mut [f64]| {
                 for b in &batch.blocks {
@@ -404,7 +514,7 @@ impl SolvePlan {
                     }
                     if let Some(t) = branch {
                         // Never recursively borrow the caller's worker pool.
-                        t.solve(x, if parallel_blocks { 1 } else { lu.workers }, &column);
+                        t.solve(x, if parallel_blocks { 1 } else { workers }, &column);
                     } else {
                         solve_tail(x, b.first, b.first, &column, |i| i - b.first);
                     }
@@ -443,10 +553,11 @@ impl SolvePlan {
                 *v = work[src] * scale;
             }
         };
-        if lu.workers == 1 || rhs.len() < 4 * 4096 {
+        let workers = lu.solve_workers();
+        if workers == 1 || rhs.len() < 4 * 4096 {
             unpermute(0, rhs);
         } else {
-            parallel_chunks(rhs, 4096, lu.workers, unpermute)
+            parallel_chunks(rhs, 4096, workers, unpermute)
                 .expect("BTF solution permutation failed");
         }
     }
@@ -456,20 +567,13 @@ impl SolvePlan {
     pub(super) fn sparse<'a, I: SolveRow + 'a>(
         &self,
         lu: &HelixLu,
-        rhs: &[f64],
         out: &mut [f64],
         work: &mut [f64],
         scratch: &mut Reach,
         column: impl Fn(usize) -> Column<'a, I>,
     ) {
-        for (k, &i) in lu.symbolic.row_perm.iter().enumerate() {
-            work[k] = rhs[i] * lu.row_scale[i];
-            if work[k] != 0. {
-                scratch.schedule(self.forward[k]);
-            }
-        }
-        while let Some(std::cmp::Reverse(event)) = scratch.pending.pop() {
-            scratch.queued[event] = false;
+        let mut word = 0;
+        while let Some(event) = scratch.pop(&mut word) {
             let k = self.events[event];
             let c = column(k);
             if event == self.forward[k] {
@@ -503,6 +607,11 @@ impl SolvePlan {
                 }
             }
         }
+        if lu.is_compact() {
+            // The caller seeded every untouched pivot with its signed
+            // zero. All -0 inputs were explicitly scheduled above.
+            return;
+        }
         // Unreached pivots have no backward event. Match the dense
         // diagonal solve even for signed zero and a negative pivot.
         // Use the final work value since updates can cancel to zero.
@@ -515,23 +624,33 @@ impl SolvePlan {
     }
 }
 
+// Every edge goes to a later event (ascending L, descending U, then
+// the preceding BTF block). A forward-only bit scan both deduplicates
+// arrivals and preserves the dense arithmetic order without a heap.
 pub(crate) struct Reach {
-    pending: std::collections::BinaryHeap<std::cmp::Reverse<usize>>,
-    queued: Vec<bool>,
+    pending: Vec<u64>,
 }
 impl Reach {
     pub(crate) fn new(n: usize) -> Self {
+        let n = if n < SPARSE_MIN { 0 } else { n };
         Self {
-            // sparse_rhs bounds the sum of all reachable event costs,
-            // including both sweeps, strictly below n / 16.
-            pending: std::collections::BinaryHeap::with_capacity(n / 16),
-            queued: vec![false; 2 * n],
+            pending: vec![0; (2 * n).div_ceil(64)],
         }
     }
-    fn schedule(&mut self, i: usize) {
-        if !self.queued[i] {
-            self.queued[i] = true;
-            self.pending.push(std::cmp::Reverse(i));
+
+    fn schedule(&mut self, event: usize) {
+        self.pending[event / 64] |= 1 << (event % 64);
+    }
+
+    fn pop(&mut self, word: &mut usize) -> Option<usize> {
+        while let Some(bits) = self.pending.get_mut(*word) {
+            if *bits != 0 {
+                let event = *word * 64 + bits.trailing_zeros() as usize;
+                *bits &= *bits - 1;
+                return Some(event);
+            }
+            *word += 1;
         }
+        None
     }
 }

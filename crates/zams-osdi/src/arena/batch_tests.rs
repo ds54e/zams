@@ -488,3 +488,198 @@ fn zams_osdi_eval_batch_v1_singleton_failure_after_full_chunks() {
     }
     assert_eq!(run(&mut batch[..1], 1, false), (Ok(()), vec![expected]));
 }
+
+#[test]
+fn bsim4_replays_only_identical_fingers_in_each_original_chunk() -> Result<()> {
+    let Some(dir) = bsim4_tests::fixtures() else {
+        return Ok(());
+    };
+    // Isolate the instrumented library from the other tests using this fixture.
+    let path = mock::build_dir().join("bsim4_ecl.osdi");
+    std::fs::copy(dir.join("bsim4_ecl.osdi"), &path).unwrap();
+    // SAFETY: locally built from the pinned Berkeley sources.
+    let mut lib = Arc::into_inner(unsafe { OsdiLibrary::load(path)? }).unwrap();
+
+    // Observe actual V1 lane counts while forwarding to the unmodified adapter.
+    static NATIVE: OnceLock<EvalBatch> = OnceLock::new();
+    static COUNTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn count(
+        lanes: *mut BatchLane,
+        n: u32,
+        paras: *mut OsdiSimParas,
+        time: f64,
+        flags: u32,
+        jac: u32,
+    ) {
+        COUNTS.lock().unwrap().push(n);
+        // SAFETY: forward the original arguments with the library still live.
+        unsafe { NATIVE.get().unwrap()(lanes, n, paras, time, flags, jac) }
+    }
+    NATIVE.set(lib.eval_batch.replace(count).unwrap()).unwrap();
+    let lib = Arc::new(lib);
+    check_finger_replay(&lib, &COUNTS, false)?;
+    check_finger_replay(&lib, &COUNTS, true)?;
+    check_mixed_fingers(&lib, &COUNTS)
+}
+
+fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: bool) -> Result<()> {
+    let private = if body { 3 } else { 0 };
+    let n = 18 + private;
+    let setup = |i: usize| {
+        let mut b = lib.instance("bsim4_ecl")?;
+        if body {
+            b.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+        }
+        // Give each finger its own circuit rows for BI, SB and DB.
+        let mut a = b.setup(300., &[0, 1, 2, 3], (5 + private * i) as u32)?;
+        let mut prev = [0.; 12];
+        if (1..=12).contains(&i) {
+            prev[i - 1] = -0.;
+        }
+        a.restore_state_values(&prev);
+        Ok(a)
+    };
+    let mut batch = (0..n).map(setup).collect::<Result<Vec<_>>>()?;
+    let mut scalar = (0..n).map(setup).collect::<Result<Vec<_>>>()?;
+    assert!(batch[0].replayable_finger());
+    assert_eq!(batch[0].active_nodes(), 4 + private);
+    let mut bindings: Vec<_> = batch
+        .iter()
+        .map(|a| a.scatter.local_to_external.clone())
+        .collect();
+    bindings[13][2] = 4;
+    let rows = |i: usize| bindings[i].as_slice();
+    let mut x = vec![0.; 5 + private * n];
+    x[4] = -0.;
+    // In the second chunk only 16 and 17 are twins. Distinguish each
+    // private voltage independently, even when only its zero sign differs.
+    for j in 0..private {
+        x[rows(18 + j)[4 + j] as usize] = -0.;
+    }
+    let bits = |a: &OsdiArena| {
+        let s = a.snapshot();
+        s.prev_solve()
+            .iter()
+            .chain(s.state_values())
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let start: Vec<_> = batch.iter().map(OsdiArena::snapshot).collect();
+    for (k, (flags, stamp)) in [
+        (
+            ANALYSIS_TRAN | ENABLE_LIM | INIT_LIM,
+            MappedStamp::Transient(1e9),
+        ),
+        (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Residual),
+        (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Newton),
+        (ANALYSIS_DC | ANALYSIS_STATIC, MappedStamp::Newton),
+        (ANALYSIS_NOISE, MappedStamp::Newton),
+        (ANALYSIS_TRAN | CALC_OP, MappedStamp::Newton),
+        (ANALYSIS_TRAN | CALC_NOISE, MappedStamp::Residual),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        x[..4].copy_from_slice(&[1.5, 4.5 - k as f64, 0., -0.1]);
+        let gmin = (k + 1) as f64 * 1e-12;
+        let expected = scalar
+            .iter_mut()
+            .enumerate()
+            .map(|(i, a)| {
+                a.eval_mapped_stamp(&x, rows(i), 1e-9, flags, gmin, stamp)
+                    .map(fingerprint)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut actual = Vec::new();
+        OsdiArena::eval_batch_impl(
+            batch.iter_mut().enumerate(),
+            &x,
+            |i| Ok(rows(i)),
+            1e-9,
+            flags,
+            gmin,
+            stamp,
+            BatchPolicy::Berkeley,
+            |i, out| {
+                assert_eq!(i, actual.len());
+                actual.push(out);
+            },
+        )?;
+        assert!(actual.into_iter().map(fingerprint).eq(expected));
+        assert!(batch.iter().map(bits).eq(scalar.iter().map(bits)));
+        let lanes = std::mem::take(&mut *counts.lock().unwrap());
+        if k == 0 {
+            // Even INIT_LIM must distinguish all twelve signed-zero histories.
+            assert_eq!(lanes, [14, 1 + private as u32]);
+        } else if flags & (ANALYSIS_NOISE | CALC_NOISE | CALC_OP) != 0 {
+            assert_eq!(lanes, [16, 2 + private as u32]);
+        } else {
+            assert_eq!(lanes, [2, 1 + private as u32]);
+        }
+    }
+    for (a, s) in batch.iter_mut().zip(&start).rev() {
+        assert!(a.epoch > s.epoch());
+        a.restore(s)?;
+        assert!(
+            a.state_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(s.state_values().iter().map(|v| v.to_bits()))
+        );
+    }
+
+    // A partial indexed run straddles the original boundary. All four
+    // inputs match, but the two chunks must each evaluate their own leader.
+    let mut emitted = Vec::new();
+    OsdiArena::eval_batch_impl(
+        batch.iter_mut().enumerate().skip(14).take(4),
+        &x,
+        |i| Ok(rows(i)),
+        1e-9,
+        ANALYSIS_TRAN | ENABLE_LIM,
+        1e-12,
+        MappedStamp::Newton,
+        BatchPolicy::Berkeley,
+        |i, _| emitted.push(i),
+    )?;
+    assert_eq!(emitted, [14, 15, 16, 17]);
+    assert_eq!(std::mem::take(&mut *counts.lock().unwrap()), [1, 1]);
+    Ok(())
+}
+
+fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Result<()> {
+    // Identical bias alone is insufficient. Include an explicit default,
+    // a different card, a separate terminal and two private access networks.
+    let mut mixed = Vec::new();
+    for i in 0..8 {
+        let mut b = lib.instance("bsim4_ecl")?;
+        let mut pins = [0, 1, 2, 3];
+        match i {
+            1 => b.set_real_param(ParamScope::Instance, "m", 1.)?,
+            2 => b.set_int_param(ParamScope::Model, "tnoimod", 1)?,
+            3 => pins[1] = 6,
+            4 | 5 => b.set_int_param(ParamScope::Model, "rdsmod", 1)?,
+            _ => {}
+        }
+        mixed.push(b.setup(if i == 6 { 301. } else { 300. }, &pins, 4)?);
+    }
+    assert!(mixed[4].active_nodes() > 4);
+    let bindings: Vec<_> = mixed
+        .iter()
+        .map(|a| a.scatter.local_to_external.clone())
+        .collect();
+    OsdiArena::eval_mapped_batch_with_native(
+        &mut mixed,
+        &[0.; 7],
+        bindings.iter().map(Vec::as_slice),
+        0.,
+        ANALYSIS_TRAN,
+        1e-12,
+        MappedStamp::Newton,
+        true,
+        |_| {},
+    )?;
+    // The two access networks also match on every private voltage.
+    assert_eq!(*counts.lock().unwrap(), [6]);
+    Ok(())
+}

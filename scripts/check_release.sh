@@ -6,7 +6,7 @@ if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
   export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 
-version=0.6.2
+version=0.8.0
 
 # The public export checks the same pinned version without a live bundle.
 release_target() {
@@ -86,7 +86,7 @@ if (( missing )); then
 fi
 
 # Keep the ordinary workspace run independent of the live model bundle.
-unset ZAMS_OSDI_DIR
+unset ZAMS_OSDI_DIR XEZIM_AMS_OSDI_DIR
 target_dir=$(release_target)
 
 cargo fmt --all -- --check

@@ -61,7 +61,10 @@ jobs:
         run: |
           set -euo pipefail
           tag=$GITHUB_REF_NAME
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.8.0 or v0.8.0-rc.1" >&2
+            exit 1
+          fi
           mkdir -p dist
           if [[ "$TARGET_OS" == "linux" ]]; then
             asset="zams-$tag-linux-$ARCH.tar.gz"

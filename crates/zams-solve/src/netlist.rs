@@ -2,8 +2,8 @@
 //! model. W senses a branch current with a CSW model.
 //! Linear E/G sources sense a voltage difference. F/H sense a named branch current.
 //! D accepts IS and thermal voltage inline or a named junction model
-//! with area and sidewall geometry. A named semiconductor C model combines
-//! area and perimeter capacitance at the deck temperature.
+//! with area and sidewall geometry. A named C model supplies a nominal CAP
+//! or area and perimeter capacitance, adjusted at the instance temperature.
 //! T accepts four differential terminals and Z0 with TD or F and optional NL.
 //! O accepts four terminals and a named LTRA model. LEN, L and C are
 //! required. R and G default to zero. RS and GD specify optional loss slopes.
@@ -526,6 +526,54 @@ fn instance_values<const N: usize>(
     Ok(InstanceValues { keys, values })
 }
 
+fn passive_factor<const N: usize>(
+    v: &InstanceValues<N>,
+    model: Option<&ModelCard>,
+    temp: f64,
+    tnom: f64,
+) -> Result<f64> {
+    let tc = |key| {
+        v.get(key)
+            .copied()
+            .or_else(|| model?.value(key))
+            .unwrap_or(0.)
+    };
+    let dt = instance_temperature(v, temp)? - model.map_or(tnom, |card| card.get("tnom", tnom));
+    Ok(1. + dt * (tc("tc1") + dt * tc("tc2")))
+}
+
+fn scalar_passive(
+    kind: u8,
+    pos: &[&str],
+    fields: &[&str],
+    temp: f64,
+    tnom: f64,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<f64> {
+    let keys = if kind == b'r' {
+        &["r", "tc1", "tc2", "dtemp", "m"]
+    } else {
+        &["c", "tc1", "tc2", "dtemp", "m"]
+    };
+    let v = instance_values(fields, keys)?;
+    let key = keys[0];
+    let nominal = match (pos, v.get(key)) {
+        ([s], None) => stamp_number(s).or_else(|_| eval(s))?,
+        ([], Some(x)) => *x,
+        _ => return Err(error(format!("expected one {key} value"))),
+    };
+    let factor = passive_factor(&v, None, temp, tnom)?;
+    let m = v.get("m").copied().unwrap_or(1.);
+    crate::device::positive_parameter(key, "temperature factor", factor)?;
+    crate::device::positive_parameter(key, "m", m)?;
+    let value = if kind == b'r' {
+        nominal / m
+    } else {
+        nominal * m
+    };
+    Ok(value * factor)
+}
+
 fn semiconductor_cap(
     card: &ModelCard,
     args: &[&str],
@@ -537,22 +585,33 @@ fn semiconductor_cap(
         return Err(error("expected semiconductor capacitor model"));
     }
     // IC is a UIC-start voltage. These deck entry points start from the operating point.
-    let v = instance_values(args, &["l", "w", "m", "scale", "tc1", "tc2", "ic"])?;
+    let v = instance_values(
+        args,
+        &[
+            "l", "w", "m", "scale", "tc1", "tc2", "ic", "dtemp", "c", "cap",
+        ],
+    )?;
     let get = |k, d| v.get(k).copied().unwrap_or(d);
+    if v.contains_key("c") && v.contains_key("cap") {
+        return Err(error("duplicate instance capacitance"));
+    }
+    let fixed = v
+        .get("c")
+        .or_else(|| v.get("cap"))
+        .copied()
+        .or_else(|| card.value("cap"));
     let length = get("l", 0.);
     let l = length * scale - card.get("short", 0.);
     let default_width = card.get("defw", 10e-6);
     let w = v.get("w").map_or(default_width, |w| w * scale) - card.get("narrow", 0.);
-    let dt = temp - card.get("tnom", tnom);
-    let factor = 1. + dt * (get("tc1", card.get("tc1", 0.)) + dt * get("tc2", card.get("tc2", 0.)));
+    let factor = passive_factor(&v, Some(card), temp, tnom)?;
     let cj = card.get("cj", 0.);
     let cjsw = card.get("cjsw", 0.);
     let m = get("m", 1.);
     let instance_scale = get("scale", 1.);
     for (name, x) in [
         ("l", length),
-        ("effective length", l),
-        ("effective width", w),
+        ("cap", fixed.unwrap_or(0.)),
         ("cj", cj),
         ("cjsw", cjsw),
         ("m", m),
@@ -575,7 +634,19 @@ fn semiconductor_cap(
             )));
         }
     }
-    let c = (cj * l * w + 2. * cjsw * (l + w)) * factor * instance_scale * m;
+    let nominal = if let Some(cap) = fixed {
+        cap
+    } else {
+        for (name, x) in [("effective length", l), ("effective width", w)] {
+            if !x.is_finite() || x < 0. {
+                return Err(error(format!(
+                    "capacitor {name} must be finite and nonnegative"
+                )));
+            }
+        }
+        cj * l * w + 2. * cjsw * (l + w)
+    };
+    let c = nominal * factor * instance_scale * m;
     if !c.is_finite() {
         return Err(error(
             "invalid semiconductor capacitor geometry or capacitance",
@@ -916,7 +987,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
-    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'l', 'e', 'g', 'f', 'h'];
+    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h'];
     let mut control = false;
     let lines: Vec<_> = input
         .lines()
@@ -1138,41 +1209,68 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
                 (b'r', [r]) => b.resistor(p, n, stamp_number(r)?),
-                (b'c' | b'd', [model, rest @ ..])
+                (b'd', [model, rest @ ..])
                     if models.contains_key(model) && rest.first() != Some(&"=") =>
                 {
-                    let kind = w[0].as_bytes()[0];
                     let mut values = vec![(*model).to_owned()];
-                    hierarchy::model_instance_args(kind, rest, &mut values, |s| {
+                    hierarchy::model_instance_args(b'd', rest, &mut values, |s| {
                         expr::definition_value(s, &params)
                     })?;
                     let fields: Vec<_> = values.iter().map(String::as_str).collect();
-                    if kind == b'd' {
-                        stamp_diode(
-                            &mut b,
-                            (p, n),
-                            w[0],
-                            &fields,
-                            1.,
-                            |k| models.get(k),
-                            temperatures,
-                        )?;
-                    } else {
-                        let c = semiconductor_cap(
-                            &models[model],
-                            &fields[1..],
-                            temp,
-                            tnom,
-                            geometry_scale,
-                        )?;
+                    stamp_diode(
+                        &mut b,
+                        (p, n),
+                        w[0],
+                        &fields,
+                        1.,
+                        |k| models.get(k),
+                        temperatures,
+                    )?;
+                }
+                (b'c', [c]) if !models.contains_key(c) => {
+                    if !b.stamp_capacitor(p, n, stamp_number(c)?) {
+                        return Ok(());
+                    }
+                }
+                (kind @ (b'r' | b'c'), args) => {
+                    let end = args
+                        .windows(2)
+                        .position(|w| w[1] == "=")
+                        .unwrap_or(args.len());
+                    let (pos, rest) = args.split_at(end);
+                    let eval = |s: &str| expr::definition_value(s, &params);
+                    let mut values = Vec::new();
+                    hierarchy::model_instance_args(kind, rest, &mut values, eval)?;
+                    let model = match (kind, pos) {
+                        (b'c', [name]) => models.get(name),
+                        (b'c', [a, b]) => {
+                            let (name, cap) = if models.contains_key(a) {
+                                (a, b)
+                            } else {
+                                (b, a)
+                            };
+                            values.extend(["c".into(), eval(cap)?.to_string()]);
+                            Some(
+                                models
+                                    .get(name)
+                                    .ok_or_else(|| error(format!("unknown model {name}")))?,
+                            )
+                        }
+                        _ => None,
+                    };
+                    let fields: Vec<_> = values.iter().map(String::as_str).collect();
+                    if let Some(card) = model {
+                        let c = semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?;
                         if !b.semiconductor_capacitor(p, n, c) {
                             return Ok(());
                         }
-                    }
-                }
-                (b'c', [c]) => {
-                    if !b.stamp_capacitor(p, n, stamp_number(c)?) {
-                        return Ok(());
+                    } else {
+                        let value = scalar_passive(kind, pos, &fields, temp, tnom, eval)?;
+                        if kind == b'r' {
+                            b.resistor(p, n, value);
+                        } else if !b.stamp_capacitor(p, n, value) {
+                            return Ok(());
+                        }
                     }
                 }
                 (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, |s| {
@@ -1455,7 +1553,7 @@ impl ModelCard {
             "c" => {
                 if !matches!(
                     key,
-                    "cj" | "cjsw" | "tc1" | "tc2" | "tnom" | "defw" | "short" | "narrow"
+                    "cap" | "cj" | "cjsw" | "tc1" | "tc2" | "tnom" | "defw" | "short" | "narrow"
                 ) {
                     return Err(error(format!(
                         "unsupported capacitor model parameter {key}"
@@ -2971,6 +3069,64 @@ mod capacitor_tests {
     }
 
     #[test]
+    fn model_cap_and_instance_override_use_local_temperature() -> Result<()> {
+        let cards = ".temp 35
+.model plate C(cap=2p cj=1 tc1=.003 tc2=.00004 tnom=25)
+C1 a 0 plate l=2 w=4 dtemp=7
+C2 a 0 plate c=3p dtemp=-7
+C3 a 0 plate cap=-0.0
+C4 a 0 plate dtemp=-0.0";
+        let factor = |dt: f64| 1. + dt * (0.003 + dt * 0.00004);
+        let expected = [
+            2e-12 * factor(17.),
+            3e-12 * factor(3.),
+            -0.,
+            2e-12 * factor(10.),
+        ];
+        for circuit in [parse_netlist(cards)?, build_deck(cards)?] {
+            let caps = circuit.history_capacitors();
+            assert_eq!(caps.len(), expected.len());
+            for ((_, _, c), value) in caps.iter().zip(expected) {
+                assert_eq!(c.to_bits(), value.to_bits());
+            }
+        }
+        for bad in ["dtemp=-301", "c=-1p", "cap=1p c=2p", "dtemp=1 dtemp=2"] {
+            let cards = format!(".model plate C(cap=1p)\nC1 a 0 plate {bad}");
+            assert!(parse_netlist(&cards).is_err(), "{bad}");
+            assert!(build_deck(&cards).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_passive_dtemp_and_positional_capacitance() -> Result<()> {
+        let circuit = parse_netlist(
+            ".temp 35
+.options tnom=25
+.model plate C(cap=2p)
+R1 a 0 100 tc1=.003 tc2=.00004 dtemp=7
+C1 a 0 1p tc1=.003 tc2=.00004 dtemp=-7
+C2 a 0 3p plate
+C3 a 0 plate 4p",
+        )?;
+        let factor = |dt: f64| 1. + dt * (0.003 + dt * 0.00004);
+        let table = circuit.dc_sensitivity(
+            (circuit.node("a").unwrap(), GROUND),
+            &crate::linear::Backend::Auto,
+        )?;
+        assert_eq!(table.parameters.len(), 4);
+        for ((_, value), expected) in
+            table
+                .parameters
+                .iter()
+                .zip([100. * factor(17.), 1e-12 * factor(3.), 3e-12, 4e-12])
+        {
+            assert_eq!(value.to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn open_capacitors_keep_their_nodes_without_storage() -> Result<()> {
         let cards = "C1 a b 0\nC2 vss vss 10f";
         for c in [parse_netlist(cards)?, build_deck(cards)?] {
@@ -3009,7 +3165,8 @@ mod capacitor_tests {
         let rc = "V1 a 0 PULSE(0 1 1n 100p 100p 3n 8n)\nR1 a b 1k\nCload b 0 1p";
         let extra = "C1 a b 0\nC2 b b 10f\nC3 b 0 0";
         let mut reference = None;
-        for parasitics in ["", extra] {
+        let modeled = "V1 a 0 PULSE(0 1 1n 100p 100p 3n 8n)\nR1 a b 1k\n.model plate C(cap=0.5p tc1=.05 tc2=.005)\nCload b 0 plate dtemp=10";
+        for (rc, parasitics) in [(rc, ""), (rc, extra), (modeled, "")] {
             for osdi_workers in [1, 20] {
                 let circuit = build_deck(&format!("{rc}\n{parasitics}"))?;
                 let out = circuit.node("b").unwrap();

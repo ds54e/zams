@@ -3,8 +3,8 @@ use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const CHUNK_ROWS: usize = 2048;
@@ -25,6 +25,9 @@ pub struct Matrix {
 }
 #[derive(Clone, Debug)]
 struct FlatRows {
+    // Allocated only on full rank verification. Clones can share this
+    // identity until either copy grants mutable access to its entries.
+    rank_stamp: OnceLock<Arc<()>>,
     offsets: std::sync::Arc<[usize]>,
     entries: Vec<(usize, f64)>,
 }
@@ -62,6 +65,7 @@ impl Matrix {
             return Self {
                 rows: Vec::new(),
                 flat: Some(FlatRows {
+                    rank_stamp: OnceLock::new(),
                     offsets: pattern.col_ptr.into(),
                     entries: entries.collect(),
                 }),
@@ -88,6 +92,7 @@ impl Matrix {
         Self {
             rows: Vec::new(),
             flat: Some(FlatRows {
+                rank_stamp: OnceLock::new(),
                 offsets: offsets.into(),
                 entries,
             }),
@@ -104,6 +109,7 @@ impl Matrix {
             entries.extend(row);
         }
         self.flat = Some(FlatRows {
+            rank_stamp: OnceLock::new(),
             offsets: offsets.into(),
             entries,
         });
@@ -113,6 +119,7 @@ impl Matrix {
     }
     pub(crate) fn checked_entry_mut(&mut self, i: usize, j: usize) -> Option<&mut f64> {
         let flat = self.flat.as_mut()?;
+        flat.rank_stamp.take();
         let row = flat
             .entries
             .get_mut(*flat.offsets.get(i)?..*flat.offsets.get(i + 1)?)?;
@@ -135,7 +142,9 @@ impl Matrix {
             .map(|(_, v)| v.to_bits())
     }
     pub(crate) fn entries_mut(&mut self) -> &mut [(usize, f64)] {
-        &mut self.flat.as_mut().unwrap().entries
+        let flat = self.flat.as_mut().unwrap();
+        flat.rank_stamp.take();
+        &mut flat.entries
     }
     // A packed capacitance matrix can acquire new coordinates when a
     // device is stamped into a copy or an ideal short merges two rows.
@@ -664,10 +673,137 @@ fn verify_live_with_policy(
     check_reference(live, b, x, &mut vec![0.; live.dim()], &refs, false, policy)
 }
 
+// A full Newton solve validates the complete CSC on update or reuse.
+// Carry that validation through the immutable slot map to the immediately
+// following rank check. The address identifies the borrowed argument only
+// within that call sequence. It must never serve as a generation key.
+pub(crate) struct FactorMap {
+    plan: Arc<SparseSlots>,
+    factor_gen: Option<u64>,
+    validated: AtomicUsize,
+    rank: OnceLock<(Arc<()>, Result<()>)>,
+}
+
+impl FactorMap {
+    fn update(&mut self, generation: Option<u64>, values: Option<&[f64]>) {
+        if self.factor_gen != generation || generation.is_none() {
+            self.rank.take();
+        }
+        self.factor_gen = generation;
+        *self.validated.get_mut() = values.map_or(0, |v| v.as_ptr() as usize);
+    }
+}
+
+impl std::ops::Deref for FactorMap {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        &self.plan.csr_to_csc
+    }
+}
+
+impl<'a> IntoIterator for &'a FactorMap {
+    type Item = &'a usize;
+    type IntoIter = std::slice::Iter<'a, usize>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) trait RankSlots {
+    fn slots(&self) -> &[usize];
+    fn validated_factor(&self, _values: &[f64]) -> Option<&FactorMap> {
+        None
+    }
+}
+
+impl<T: AsRef<[usize]> + ?Sized> RankSlots for T {
+    fn slots(&self) -> &[usize] {
+        self.as_ref()
+    }
+}
+
+impl RankSlots for FactorMap {
+    fn slots(&self) -> &[usize] {
+        self
+    }
+    fn validated_factor(&self, values: &[f64]) -> Option<&FactorMap> {
+        let source = self.validated.swap(0, Ordering::Relaxed);
+        (self.factor_gen.is_some()
+            && values.len() == self.len()
+            && source == values.as_ptr() as usize)
+            .then_some(self)
+    }
+}
+
+// Reduction failures can arrive with only raw slices. Keep at most one
+// exact mapped stamp per caller, with a hard limit on retained storage.
+const MAX_RANK_SLOTS: usize = 131_072;
+struct CscRankCertificate {
+    lengths: Vec<usize>,
+    entries: Vec<(usize, u64)>,
+    result: Result<()>,
+}
+
+thread_local! {
+    static CSC_RANK: std::cell::Cell<Option<CscRankCertificate>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static CSC_RANK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Check uniqueness independently of the Newton RHS. As for adjoints,
 // retain the exemption for reciprocal islands with a resolved shunt.
 #[cold]
-pub(crate) fn verify_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
+pub(crate) fn verify_csc_rank(
+    a: &Matrix,
+    map: &(impl RankSlots + ?Sized),
+    values: &[f64],
+) -> Result<()> {
+    let slots = map.slots();
+    if let (Some(factor), Some(flat)) = (map.validated_factor(values), &a.flat) {
+        let stamp = flat.rank_stamp.get_or_init(|| Arc::new(()));
+        let (owner, result) = factor
+            .rank
+            .get_or_init(|| (stamp.clone(), check_csc_rank(a, slots, values)));
+        if Arc::ptr_eq(stamp, owner) {
+            return result.clone();
+        }
+    }
+    if a.dim() > MAX_RANK_SLOTS || slots.len() > MAX_RANK_SLOTS {
+        return check_csc_rank(a, slots, values);
+    }
+    let lengths = || a.rows().map(<[_]>::len);
+    let entries = || {
+        a.rows()
+            .flatten()
+            .enumerate()
+            .map(|(s, &(j, _))| (j, values[slots[s]].to_bits()))
+    };
+    let previous = CSC_RANK.take();
+    if let Some(cert) = &previous {
+        if lengths().eq(cert.lengths.iter().copied()) && entries().eq(cert.entries.iter().copied())
+        {
+            let result = cert.result.clone();
+            CSC_RANK.set(previous);
+            return result;
+        }
+    }
+    let result = check_csc_rank(a, slots, values);
+    let (mut rows, mut stamp) = previous.map(|c| (c.lengths, c.entries)).unwrap_or_default();
+    rows.clear();
+    rows.extend(lengths());
+    stamp.clear();
+    stamp.extend(entries());
+    CSC_RANK.set(Some(CscRankCertificate {
+        lengths: rows,
+        entries: stamp,
+        result: result.clone(),
+    }));
+    result
+}
+
+fn check_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
+    #[cfg(test)]
+    CSC_RANK_CHECKS.set(CSC_RANK_CHECKS.get() + 1);
     let live = live_matrix(a, |s, _| values[slots[s]]);
     let zero = vec![0.; a.dim()];
     let refs = restore_reference(&live, &zero, &mut vec![0.; a.dim()]);
@@ -1475,11 +1611,18 @@ pub struct SparseFactor {
     // they trigger different refinement policies.
     row_warnings: Option<(bool, bool)>,
     csc_warning: Option<bool>,
+    // The same Schur factor can be checked with different cancellation
+    // bounds on a chord. Keep the exact scales with its inverse norm.
+    schur_scales: Vec<f64>,
+    schur_inverse: Option<f64>,
+    // Interior Newton can swap its output buffer before strict endpoint
+    // verification. Retain the exact RHS and unrefined correction together.
+    csc_candidate: Vec<f64>,
     reach: crate::sparse_lu::Reach,
     refinement: Refinement,
     work: Vec<f64>,
     chunk_errors: Vec<ResidualCheck>,
-    slots: Arc<SparseSlots>,
+    map: FactorMap,
     changed_columns: Vec<usize>,
     long_rows: Vec<(usize, std::ops::Range<usize>)>,
     residual_segments: Vec<(std::ops::Range<usize>, [f64; 3])>,
@@ -1559,6 +1702,9 @@ impl SparseFactor {
         Self {
             row_warnings: None,
             csc_warning: None,
+            schur_scales: Vec::new(),
+            schur_inverse: None,
+            csc_candidate: Vec::with_capacity(if numeric_matching { 0 } else { 2 * a.dim() }),
             reach: crate::sparse_lu::Reach::new(a.dim()),
             refinement: if numeric_matching {
                 Refinement::default()
@@ -1580,13 +1726,18 @@ impl SparseFactor {
             residual_segments,
             backend,
             stage_k: None,
-            slots,
+            map: FactorMap {
+                plan: slots,
+                factor_gen: None,
+                validated: AtomicUsize::new(0),
+                rank: OnceLock::new(),
+            },
             values,
         }
     }
 
-    pub(crate) fn csr_to_csc(&self) -> &[usize] {
-        &self.slots.csr_to_csc
+    pub(crate) fn csr_to_csc(&self) -> &FactorMap {
+        &self.map
     }
 
     // A reduced CSC solve can satisfy its own residual after roundoff
@@ -1602,6 +1753,13 @@ impl SparseFactor {
         if self.backend.rank_warning(full_dim) {
             return true;
         }
+        // The pivot test and threshold depend on full_dim. Only the
+        // estimate of ||D S^-T||_1 is independent of that dimension.
+        if let Some(estimate) = self.schur_inverse {
+            if crate::sparse_lu::same_stamp(&self.schur_scales, scales) {
+                return estimate.recip() <= schur_warning_threshold(full_dim);
+            }
+        }
         let probe = &mut self.refinement.residual;
         probe.resize(scales.len(), 0.);
         let estimate = crate::sparse_lu::inverse_norm_1(probe, |x, transpose| {
@@ -1615,20 +1773,23 @@ impl SparseFactor {
                 self.backend.solve(x, &mut self.work);
             }
         });
+        self.schur_scales.clear();
+        self.schur_scales.extend_from_slice(scales);
+        self.schur_inverse = Some(estimate);
         estimate.recip() <= schur_warning_threshold(full_dim)
     }
 
     // Only for a numeric factor of this workspace's frozen pattern.
     pub(crate) fn same_values(&self, a: &Matrix) -> bool {
         self.backend.is_valid()
-            && a.dim() == self.slots.pattern.n
+            && a.dim() == self.map.plan.pattern.n
             && a.nnz() == self.values.len()
             && a.flat
                 .as_ref()
                 .unwrap()
                 .entries
                 .iter()
-                .zip(&self.slots.csr_to_csc)
+                .zip(&self.map.plan.csr_to_csc)
                 .all(|((_, v), &s)| v.to_bits() == self.values[s].to_bits())
     }
 
@@ -1642,23 +1803,30 @@ impl SparseFactor {
     }
 
     pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
-        self.stage_k == Some(k.to_bits()) && self.backend.matches_unscaled(values, iter)
+        let matched =
+            self.stage_k == Some(k.to_bits()) && self.backend.matches_unscaled(values, iter);
+        self.map.validated.store(
+            if matched { values.as_ptr() as usize } else { 0 },
+            Ordering::Relaxed,
+        );
+        matched
     }
 
     pub(crate) fn update_jacobian(&mut self, k: f64, values: &[f64], iter: usize) -> Result<()> {
         let same_k = self.stage_k == Some(k.to_bits());
-        self.invalidate_warnings();
-        if same_k {
+        let result = if same_k {
             self.backend
                 .update_jacobian(values, iter, &mut self.changed_columns)
         } else {
             self.backend.update(iter, None, |s| values[s])
-        }
+        };
+        self.finish_csc_update(result, Some(values))
     }
 
     pub(crate) fn matches_chord(&self, k: f64, values: &[f64]) -> bool {
         if self.backend.has_unscaled_input() {
-            return self.reuse_stage(k, values, 0);
+            // A chord uses the current locked pivots within a stage.
+            return self.reuse_stage(k, values, 1);
         }
         self.stage_k == Some(k.to_bits())
             && self.backend.is_valid()
@@ -1680,18 +1848,36 @@ impl SparseFactor {
     }
 
     fn invalidate_warnings(&mut self) {
+        self.map.update(None, None);
+        self.clear_solve_cache();
+    }
+
+    fn clear_solve_cache(&mut self) {
         self.stage_k = None;
         self.row_warnings = None;
         self.csc_warning = None;
+        self.schur_inverse = None;
+        self.csc_candidate.clear();
+    }
+
+    fn finish_csc_update<T>(&mut self, result: Result<T>, values: Option<&[f64]>) -> Result<T> {
+        let previous = (self.csc_warning, self.schur_inverse);
+        self.clear_solve_cache();
+        let generation = result.is_ok().then(|| self.backend.factor_gen()).flatten();
+        self.map.update(generation, values);
+        if result.is_ok() && self.backend.same_static_input() {
+            (self.csc_warning, self.schur_inverse) = previous;
+        }
+        result
     }
 
     fn load(&mut self, a: &Matrix) -> Result<()> {
         self.invalidate_warnings();
-        let pattern = &self.slots.pattern;
+        let pattern = &self.map.plan.pattern;
         if a.dim() != pattern.n || a.nnz() != self.values.len() {
             return Err(error("sparse matrix structure changed"));
         }
-        let mut slots = self.slots.csr_to_csc.iter();
+        let mut slots = self.map.plan.csr_to_csc.iter();
         for (i, row) in a.rows().enumerate() {
             for &(j, v) in row {
                 let dst = *slots.next().unwrap();
@@ -1720,10 +1906,10 @@ impl SparseFactor {
             // Gear order and step-size changes often touch just the storage
             // columns. Compare every raw slot, even for a replay at equal k.
             self.changed_columns.clear();
-            for (j, range) in self.slots.pattern.col_ptr.windows(2).enumerate() {
+            for (j, range) in self.map.plan.pattern.col_ptr.windows(2).enumerate() {
                 let mut changed = false;
                 for s in range[0]..range[1] {
-                    let v = entries[self.slots.csc_to_csr[s]].1;
+                    let v = entries[self.map.plan.csc_to_csr[s]].1;
                     changed |= self.values[s].to_bits() != v.to_bits();
                     self.values[s] = v;
                 }
@@ -1744,7 +1930,7 @@ impl SparseFactor {
         }
         for (dst, &src) in self.values[start..]
             .iter_mut()
-            .zip(&self.slots.csc_to_csr[start..])
+            .zip(&self.map.plan.csc_to_csr[start..])
         {
             *dst = entries[src].1;
         }
@@ -1764,22 +1950,24 @@ impl SparseFactor {
         iter: usize,
         columns: Option<&[usize]>,
     ) -> Result<()> {
-        self.invalidate_warnings();
         if let Some(v) = csc {
-            return self.backend.update(iter, columns, |s| v[s]);
+            let result = self.backend.update(iter, columns, |s| v[s]);
+            return self.finish_csc_update(result, columns.is_none().then_some(v));
         }
+        self.invalidate_warnings();
         let entries = &a.flat.as_ref().unwrap().entries;
         self.backend
-            .update(iter, columns, |s| entries[self.slots.csc_to_csr[s]].1)
+            .update(iter, columns, |s| entries[self.map.plan.csc_to_csr[s]].1)
     }
 
     pub(crate) fn factor_csc(&mut self, v: &[f64]) -> Result<()> {
         self.invalidate_warnings();
-        self.backend.factor(v)
+        let result = self.backend.factor(v);
+        self.finish_csc_update(result, Some(v))
     }
     pub(crate) fn refactor_csc(&mut self, v: &[f64]) -> Result<RefactorStatus> {
-        self.invalidate_warnings();
-        self.backend.refactor(v)
+        let result = self.backend.refactor(v);
+        self.finish_csc_update(result, Some(v))
     }
 
     #[cfg(test)]
@@ -1807,38 +1995,85 @@ impl SparseFactor {
         policy: RankPolicy,
     ) -> Result<()> {
         x.resize(b.len(), 0.);
+        if policy != RankPolicy::InteriorNewton
+            && self.csc_candidate.len() == 2 * b.len()
+            && crate::sparse_lu::same_stamp(&self.csc_candidate[..b.len()], b)
+        {
+            x.copy_from_slice(&self.csc_candidate[b.len()..]);
+        } else {
+            self.backend
+                .solve_activity(b, x, &mut self.work, &mut self.reach);
+        }
+        self.csc_candidate.clear();
+        if policy == RankPolicy::InteriorNewton
+            && !self.check_csc_warning(a, csc)
+            && x.iter().all(|v| v.is_finite())
+        {
+            self.csc_candidate.extend_from_slice(b);
+            self.csc_candidate.extend_from_slice(x);
+            return Ok(());
+        }
+        self.certify_csc_existing(a, csc, b, workers, x, policy)
+    }
+
+    fn check_csc_warning(&mut self, a: &Matrix, csc: &[f64]) -> bool {
         let flat = a.flat.as_ref().unwrap();
         // The caller keeps the CSC stamp fixed until the next numeric
         // update. In particular an unlimited residual pass changes only b.
-        let warning = *self.csc_warning.get_or_insert_with(|| {
+        *self.csc_warning.get_or_insert_with(|| {
             // Successful LU already requires finite coefficients and pivots.
             if self.backend.rank_warning(a.dim()) {
                 return true;
             }
             let mut peak = 0_f64;
-            for (d, &s) in self.work.iter_mut().zip(&self.slots.diagonal) {
+            for (d, &s) in self.work.iter_mut().zip(&self.map.plan.diagonal) {
                 *d = csc.get(s).copied().unwrap_or(0.);
                 peak = peak.max(*d);
             }
-            if self.slots.rooted_columns(flat, csc, &self.work, peak) {
+            if self.map.plan.rooted_columns(flat, csc, &self.work, peak) {
                 return false;
             }
-            let p = &self.slots.pattern;
+            let p = &self.map.plan.pattern;
+            // The candidate is live now. Borrow the unused refinement
+            // buffer for the component queue instead.
+            self.refinement.candidate.resize(a.dim(), 0.);
             visit_components(
                 |j| (p.col_ptr[j]..p.col_ptr[j + 1]).map(|s| (p.row_idx[s], csc[s])),
                 &mut self.work,
-                x,
+                &mut self.refinement.candidate,
                 |_| true,
             )
-        });
-        self.backend
-            .solve_activity(b, x, &mut self.work, &mut self.reach);
-        if policy == RankPolicy::InteriorNewton && !warning && x.iter().all(|v| v.is_finite()) {
-            return Ok(());
+        })
+    }
+
+    // Check an existing correction in original units. Only a failed residual
+    // or rank screen can require additional triangular solves for refinement.
+    pub(crate) fn certify_csc_existing(
+        &mut self,
+        a: &Matrix,
+        csc: &[f64],
+        b: &[f64],
+        workers: usize,
+        x: &mut Vec<f64>,
+        policy: RankPolicy,
+    ) -> Result<()> {
+        if !self.backend.is_valid() {
+            return Err(error(
+                "CSC certification requires a successful factorization",
+            ));
         }
+        if b.len() != a.dim()
+            || a.dim() != self.map.plan.pattern.n
+            || x.len() != b.len()
+            || csc.len() != self.map.plan.pattern.row_idx.len()
+        {
+            return Err(error("wrong CSC correction dimensions"));
+        }
+        let flat = a.flat.as_ref().unwrap();
+        let warning = self.check_csc_warning(a, csc);
         #[cfg(any(test, feature = "profiling-counters"))]
         let residual = crate::profiling::Phase::Residual.enter();
-        let map = &self.slots.csr_to_csc;
+        let map = &self.map.plan.csr_to_csc;
         let sum = |slots: std::ops::Range<usize>, scale: f64| {
             csc_row_sum(&map[slots.clone()], &flat.entries[slots], csc, x, scale)
         };
@@ -1868,7 +2103,7 @@ impl SparseFactor {
         #[cfg(any(test, feature = "profiling-counters"))]
         drop(residual);
         if check.refine() || warning {
-            let map = &self.slots.csr_to_csc;
+            let map = &self.map.plan.csr_to_csc;
             let value = |s: usize, _| csc[map[s]];
             // A homogeneous constraint may have just one nonzero term
             // after pivoting through a driven row. Its componentwise error
@@ -1923,6 +2158,13 @@ impl SparseFactor {
         errors: &mut [ResidualCheck],
         long_rows: &[(usize, std::ops::Range<usize>)],
     ) -> Result<ResidualCheck> {
+        // Keep the same segments and fold order even when both passes fit
+        // on the caller.
+        let workers = if b.len() <= 4096 && flat.entries.len() < 65_536 {
+            1
+        } else {
+            workers
+        };
         parallel(segments, workers, 2, |_, (range, v)| {
             *v = sum(range.clone(), 0.);
             Ok(())
@@ -2129,118 +2371,274 @@ impl Lu {
             Self::Dense(f) => f.lu.iter().filter(|&&v| v != 0.).count(),
             Self::Sparse(f) => {
                 let stats = f.stats();
-                stats.nnz_l + stats.nnz_u + stats.nnz_off_block - f.slots.pattern.n
+                stats.nnz_l + stats.nnz_u + stats.nnz_off_block - f.map.plan.pattern.n
             }
         }
     }
 }
 
 // Solves on a caller thread share its helpers for their entire lifetime.
-// Mailboxes carry only one borrowed operation at a time. All submitted work
-// is joined before the operation or its disjoint slices can go out of scope.
+// The caller builds all disjoint jobs before publishing a generation and
+// joins every helper before releasing the borrowed closure and slices.
 struct Job {
-    wide_spin: bool,
     data: *mut (),
     len: usize,
     offset: usize,
     op: *const (),
     run: unsafe fn(&Job) -> Result<()>,
-}
-// SAFETY: parallel constructs Job only for Send elements and a Sync closure,
-// splits exclusive slices, and waits for every completion, including panics.
-unsafe impl Send for Job {}
-// One producer and one consumer, alternating strictly. A condvar avoids
-// allocating channel waiter records when a worker (or its caller) parks.
-struct MailboxState<T> {
-    value: Option<T>,
-    parked: bool,
-}
-struct Mailbox<T> {
-    state: std::sync::Mutex<MailboxState<T>>,
-    wake: std::sync::Condvar,
-    ready: AtomicBool,
+    failure: Option<JobFailure>,
 }
 
-impl<T> Mailbox<T> {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: std::sync::Mutex::new(MailboxState {
-                value: None,
-                parked: false,
-            }),
-            wake: Default::default(),
-            ready: AtomicBool::new(false),
-        })
+enum JobFailure {
+    Error(crate::api::AmsError),
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
+    // Drop user code behind its own unwind boundary. Even the
+    // replacement payload could panic on drop, so never drop it.
+    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
     }
-    fn put(&self, value: T) {
-        let mut state = self.state.lock().unwrap();
-        state.value = Some(value);
-        self.ready.store(true, Ordering::Relaxed);
-        if state.parked {
-            self.wake.notify_one();
+}
+
+// Publish generation and participating prefix together. An idle helper can
+// miss any number of smaller dispatches without reading their job storage.
+const GENERATION: u64 = 1 << 32;
+const STOP: u64 = u64::MAX;
+
+#[derive(Default)]
+struct Dispatch {
+    epoch: AtomicU64,
+    jobs: AtomicPtr<Job>,
+    indexed_len: AtomicUsize,
+    seeded: AtomicUsize,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+    caller_asleep: AtomicBool,
+    caller_lock: Mutex<()>,
+    caller_wake: Condvar,
+}
+
+struct HelperCompletion<'a>(&'a Dispatch);
+
+impl Drop for HelperCompletion<'_> {
+    fn drop(&mut self) {
+        // The release sequence publishes every result to the caller.
+        let shared = self.0;
+        if shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && shared.caller_asleep.load(Ordering::SeqCst)
+        {
+            let _guard = shared.caller_lock.lock().unwrap();
+            shared.caller_asleep.store(false, Ordering::Relaxed);
+            shared.caller_wake.notify_one();
         }
     }
-    fn take(&self, wide: bool) -> T {
-        // A hint only. The mutex publishes the job and protects the
-        // check-to-park transition even if the spin misses a delivery.
-        for _ in 0..4096 {
-            if self.ready.load(Ordering::Relaxed) {
-                break;
+}
+
+// Only the caller can opt into a longer join. Helpers poll briefly after
+// completing a job, then park indefinitely until selected again or stopped.
+const BURST_GAP: Duration = Duration::from_micros(100);
+const HELPER_SPIN: Duration = Duration::from_micros(20);
+
+impl Dispatch {
+    fn join(&self, burst_start: Option<Instant>) {
+        let spins = if burst_start.is_some() { 32_768 } else { 128 };
+        for i in 0..spins {
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
             }
             std::hint::spin_loop();
-        }
-        for _ in 0..if wide { 8 } else { 0 } {
-            if self.ready.load(Ordering::Relaxed) {
+            if i % 128 == 127 && burst_start.is_some_and(|t| t.elapsed() >= BURST_GAP) {
                 break;
             }
-            std::thread::yield_now();
         }
-        let mut state = self.state.lock().unwrap();
-        while state.value.is_none() {
-            state.parked = true;
-            state = self.wake.wait(state).unwrap();
-            state.parked = false;
-        }
-        self.ready.store(false, Ordering::Relaxed);
-        state.value.take().unwrap()
-    }
-}
-struct Worker {
-    send: std::sync::Arc<Mailbox<Option<Job>>>,
-    done: std::sync::Arc<Mailbox<(usize, Result<()>)>>,
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.send.put(None);
-    }
-}
-impl Worker {
-    fn new() -> Self {
-        let send = Mailbox::<Option<Job>>::new();
-        let done = Mailbox::new();
-        let (jobs, reply) = (send.clone(), done.clone());
-        std::thread::spawn(move || {
-            let mut wide = false;
-            while let Some(job) = jobs.take(wide) {
-                wide = job.wide_spin;
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // SAFETY: the caller keeps both borrows alive until done.
-                    unsafe { (job.run)(&job) }
-                }))
-                .unwrap_or_else(|_| Err(error("local block worker panicked")));
-                reply.put((job.offset, outcome));
+        // Register and recheck against the final HelperCompletion. A late
+        // notification from an earlier join can wake us too.
+        let mut guard = self.caller_lock.lock().unwrap();
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            self.caller_asleep.store(true, Ordering::SeqCst);
+            if self.remaining.load(Ordering::SeqCst) == 0 {
+                break;
             }
-        });
-        Self { send, done }
+            guard = self.caller_wake.wait(guard).unwrap();
+        }
     }
-}
-thread_local! {
-    static WORKERS: std::cell::RefCell<Vec<Worker>> = const {std::cell::RefCell::new(Vec::new())};
-    static WIDE_SPIN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+
+    fn worker(&self, index: usize, mut seen: u64, helper: &Helper) {
+        let parked = &helper.parked;
+        let mut start: Option<Instant> = None;
+        loop {
+            let ready = |order| {
+                let epoch = self.epoch.load(order);
+                epoch == STOP || (epoch != seen && index < epoch as u32 as usize)
+            };
+            if let Some(t) = start {
+                // Poll each pause for new work, but sample the clock only
+                // once per batch while the helper is idle.
+                'spin: loop {
+                    for _ in 0..64 {
+                        if ready(Ordering::Acquire) {
+                            break 'spin;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if t.elapsed() >= HELPER_SPIN {
+                        break;
+                    }
+                }
+            }
+            if !ready(Ordering::Acquire) {
+                // The parent acquires the published epoch before checking
+                // this flag. An unpark before park leaves a token.
+                // Neither a stale token nor a spurious wake authorizes work.
+                parked.store(true, Ordering::SeqCst);
+                while !ready(Ordering::SeqCst) {
+                    std::thread::park();
+                }
+                parked.store(false, Ordering::Relaxed);
+            }
+            seen = self.epoch.load(Ordering::SeqCst);
+            // Lane zero is the caller. Even a spinning helper or a helper
+            // that claims no jobs must pass the wake on before completing.
+            // STOP has all count bits set, including previously idle lanes.
+            let first = 2 * (index + 1) + 1;
+            let count = seen as u32 as usize;
+            if first <= count {
+                for child in helper.children.iter().take(count - first + 1) {
+                    if let Some(child) = child.get() {
+                        child.wake();
+                    }
+                }
+            }
+            if seen == STOP {
+                return;
+            }
+            let completion = HelperCompletion(self);
+            self.run_jobs(index + 1);
+            drop(completion);
+            start = Some(Instant::now());
+        }
+    }
+
+    // Lane zero is the caller. Some passes require each participating
+    // lane to start one job. The remaining queue is open to all lanes.
+    fn run_jobs(&self, lane: usize) {
+        let n = self.indexed_len.load(Ordering::Relaxed);
+        let seeded = self.seeded.load(Ordering::Relaxed);
+        let mut first = (lane < seeded).then_some(lane);
+        loop {
+            let index = if let Some(index) = first.take() {
+                index
+            } else {
+                let job_id = self.next.fetch_add(1, Ordering::Relaxed);
+                if job_id >= n {
+                    break;
+                }
+                job_id
+            };
+            // SAFETY: the epoch publishes the vector and disjoint Send slices
+            // until all helpers join. Distinct lanes own the seeded prefix.
+            // The counter starts after it, so all other claims are unique too.
+            let job = unsafe { &mut *self.jobs.load(Ordering::Relaxed).add(index) };
+            job.failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: run_partitions paired the erased pointers with this invoke.
+                unsafe { (job.run)(job) }
+            })) {
+                Ok(result) => result.err().map(JobFailure::Error),
+                // Only seeded schedules convert helper panics to errors.
+                // Indexed jobs preserve the payload regardless of the lane.
+                Err(payload) if seeded != 0 && lane != 0 => {
+                    discard_panic(payload);
+                    Some(JobFailure::Error(error("local block worker panicked")))
+                }
+                Err(payload) => Some(JobFailure::Panic(payload)),
+            };
+            if job.failure.is_some() || n == seeded {
+                break;
+            }
+            // A single trailing batch belongs to the caller's first job.
+            // If that job failed, its partial work must not be extended.
+            if lane != 0 && n == seeded + 1 {
+                break;
+            }
+        }
+    }
 }
 
-// The caller owns its pool across circuits. Limit the longer wait to an
-// opted-in solve, including when an error or panic unwinds the stage.
+#[derive(Default)]
+struct Helper {
+    thread: OnceLock<std::thread::Thread>,
+    parked: AtomicBool,
+    // The pool grows between dispatches. Publish each edge once, keeping
+    // children alive through shutdown without a back edge to the parent.
+    children: [OnceLock<Arc<Helper>>; 2],
+}
+
+impl Helper {
+    fn wake(&self) {
+        if self.parked.load(Ordering::SeqCst) {
+            self.thread.get().unwrap().unpark();
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkerPool {
+    shared: Arc<Dispatch>,
+    helpers: Vec<Arc<Helper>>,
+    jobs: Vec<Job>,
+    last_wide_join: Option<Instant>,
+}
+
+impl WorkerPool {
+    fn prepare(&mut self, helpers: usize) -> u64 {
+        let count = u32::try_from(helpers).expect("too many helpers");
+        let mut previous = self.shared.epoch.load(Ordering::Relaxed);
+        // Never reuse a generation that an unscheduled helper could remember.
+        if previous / GENERATION == u64::from(u32::MAX - 1) {
+            *self = Self::default();
+            previous = 0;
+        }
+        while self.helpers.len() < helpers {
+            let index = self.helpers.len();
+            let shared = self.shared.clone();
+            let helper = Arc::new(Helper::default());
+            let node = helper.clone();
+            let handle = std::thread::spawn(move || shared.worker(index, previous, &node));
+            helper.thread.set(handle.thread().clone()).unwrap();
+            // Helper index i represents lane i + 1, with parent lane i / 2.
+            if index >= 2 {
+                self.helpers[index / 2 - 1].children[index % 2]
+                    .set(helper.clone())
+                    .unwrap_or_else(|_| unreachable!());
+            }
+            self.helpers.push(helper);
+        }
+        self.jobs.clear();
+        (previous & !(GENERATION - 1)) + GENERATION + u64::from(count)
+    }
+
+    fn publish(&self, epoch: u64, count: usize) {
+        self.shared.epoch.store(epoch, Ordering::SeqCst);
+        for helper in &self.helpers[..count.min(2)] {
+            helper.wake();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.publish(STOP, self.helpers.len());
+    }
+}
+
+thread_local! {
+    static WORKERS: std::cell::RefCell<WorkerPool> = std::cell::RefCell::new(WorkerPool::default());
+    static WIDE_SPIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Restore the enclosing scope even when an error or panic unwinds the stage.
 pub(crate) fn wide_spin_scope(enabled: bool) -> impl Drop {
     struct Restore(bool);
     impl Drop for Restore {
@@ -2280,72 +2678,66 @@ pub(crate) fn parallel_jobs<I: Iterator>(
 where
     I::Item: Send,
 {
-    parallel_indexed_jobs(jobs, workers, |_, job| op(job))
+    dispatch_jobs(jobs, workers, Schedule::Batches, |_, job| op(job))
 }
 
-// Split borrowed slices on the producer. Only the index counter is shared
-// by claimants. A slot is visited exactly once, so ownership transfer can
-// use a nonblocking try_lock even for items that are Send but not Sync.
+// Build slots in iterator order, including for Send-only items such as
+// disjoint mutable output slices. A claim moves just its own item into op.
 pub(crate) fn parallel_indexed_jobs<I: Iterator>(
-    mut jobs: I,
+    jobs: I,
     workers: usize,
     op: impl Fn(usize, I::Item) -> Result<()> + Sync,
 ) -> Result<()>
 where
     I::Item: Send,
 {
-    use std::sync::Mutex;
-    let count = workers.min(jobs.size_hint().1.unwrap_or(workers));
-    if count <= 1 {
+    dispatch_jobs(jobs, workers, Schedule::Indexed, op)
+}
+
+const INLINE_JOBS: usize = 128;
+
+#[derive(Clone, Copy)]
+enum Schedule {
+    Tiles,
+    Indexed,
+    Batches,
+}
+
+fn dispatch_jobs<I: Iterator>(
+    jobs: I,
+    workers: usize,
+    schedule: Schedule,
+    op: impl Fn(usize, I::Item) -> Result<()> + Sync,
+) -> Result<()>
+where
+    I::Item: Send,
+{
+    let upper = jobs.size_hint().1;
+    if workers <= 1 || upper.is_some_and(|n| n <= 1) {
         return jobs.enumerate().try_for_each(|(i, job)| op(i, job));
     }
-    let dispatch = |slots: &[Mutex<Option<I::Item>>]| {
-        let next = AtomicUsize::new(0);
-        let count = count.min(slots.len());
-        // One private error record per lane. Every earlier job is already
-        // claimed when a lane stops, regardless of completion order.
-        let mut local = [const { None }; 32];
-        let mut extra;
-        let failures = if count <= local.len() {
-            &mut local[..count]
-        } else {
-            extra = Vec::with_capacity(count);
-            extra.resize_with(count, || None);
-            &mut extra[..]
-        };
-        parallel(failures, count, 1, |_, failure| {
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(slot) = slots.get(i) else { break };
-                let job = slot.try_lock().unwrap().take().unwrap();
-                if let Err(e) = op(i, job) {
-                    *failure = Some((i, e));
-                    break;
-                }
-            }
-            Ok(())
-        })?;
-        failures
-            .iter_mut()
-            .filter_map(Option::take)
-            .min_by_key(|e| e.0)
-            .map_or(Ok(()), |(_, e)| Err(e))
-    };
-    // Keep small repeated assemblies allocation-free, including iterators
-    // whose upper bound includes clean chunks skipped by a filter.
-    const INLINE: usize = 128;
-    if jobs.size_hint().1.is_some_and(|n| n <= INLINE) {
-        let mut slots = [const { Mutex::new(None) }; INLINE];
+
+    // Keep small filtered assemblies allocation-free and wake only as many
+    // lanes as there are actual jobs.
+    let mut inline;
+    let mut heap;
+    let slots = if upper.is_some_and(|n| n <= INLINE_JOBS) {
+        inline = [const { None }; INLINE_JOBS];
         let mut n = 0;
-        for job in jobs.by_ref() {
-            slots[n] = Mutex::new(Some(job));
+        for job in jobs {
+            inline[n] = Some(job);
             n += 1;
         }
-        dispatch(&slots[..n])
+        &mut inline[..n]
     } else {
-        let slots: Vec<_> = jobs.map(|job| Mutex::new(Some(job))).collect();
-        dispatch(&slots)
-    }
+        heap = jobs.map(Some).collect::<Vec<_>>();
+        &mut heap[..]
+    };
+    let count = workers.min(slots.len());
+    run_partitions(slots, count, schedule, |job_id, slot| {
+        op(job_id, slot.take().unwrap())
+    })?;
+    Ok(())
 }
 
 pub(crate) fn all_rows(
@@ -2353,13 +2745,15 @@ pub(crate) fn all_rows(
     workers: usize,
     predicate: impl Fn(usize) -> bool + Sync,
 ) -> Result<bool> {
-    let workers = workers_for(workers, rows, CHUNK_ROWS);
+    const GRAIN: usize = 8192;
+    // Each row keeps its own arithmetic order. Only booleans cross chunks.
+    let workers = workers_for(workers, rows, GRAIN);
     if workers == 1 {
         return Ok((0..rows).all(predicate));
     }
     let passed = AtomicBool::new(true);
-    parallel_jobs((0..rows).step_by(CHUNK_ROWS), workers, |start| {
-        if !(start..rows.min(start + CHUNK_ROWS)).all(&predicate) {
+    parallel_jobs((0..rows).step_by(GRAIN), workers, |start| {
+        if !(start..rows.min(start + GRAIN)).all(&predicate) {
             passed.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -2373,16 +2767,29 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
     min_chunk: usize,
     op: F,
 ) -> Result<Duration> {
+    let count = workers_for(workers, items.len(), min_chunk);
+    run_partitions(items, count, Schedule::Tiles, op)
+}
+
+fn run_partitions<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
+    items: &mut [T],
+    count: usize,
+    schedule: Schedule,
+    op: F,
+) -> Result<Duration> {
     unsafe fn invoke<T, F: Fn(usize, &mut T) -> Result<()>>(job: &Job) -> Result<()> {
         // SAFETY: constructed below with these exact T and F types.
-        let slice = unsafe { std::slice::from_raw_parts_mut(job.data.cast::<T>(), job.len) };
-        let op = unsafe { &*job.op.cast::<F>() };
+        let (slice, op) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(job.data.cast::<T>(), job.len),
+                &*job.op.cast::<F>(),
+            )
+        };
         slice
             .iter_mut()
             .enumerate()
             .try_for_each(|(i, v)| op(job.offset + i, v))
     }
-    let count = workers_for(workers, items.len(), min_chunk);
     if count <= 1 {
         items
             .iter_mut()
@@ -2391,51 +2798,82 @@ pub(crate) fn parallel<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         return Ok(Duration::ZERO);
     }
     WORKERS.with_borrow_mut(|pool| {
-        while pool.len() < count - 1 {
-            pool.push(Worker::new());
-        }
-        // Give every requested worker a nonempty partition, including when
-        // the number of parameters (or blocks) is not a multiple of count.
-        let wide_spin = WIDE_SPIN.get();
-        let chunk = items.len() / count;
-        let extra = items.len() % count;
-        let (first, mut tail) = items.split_at_mut(chunk + usize::from(extra > 0));
-        let mut offset = first.len();
-        for (i, worker) in pool[..count - 1].iter().enumerate() {
-            let (part, rest) = tail.split_at_mut(chunk + usize::from(i + 1 < extra));
+        let epoch = pool.prepare(count - 1);
+        let opted_in = WIDE_SPIN.get();
+        // Offsets are fixed before publication. Seed one tile per lane for
+        // guaranteed participation, then claim the rest via Dispatch::next.
+        // Only ownership varies, never the destination or reduction order.
+        let (partitions, seeded) = match schedule {
+            Schedule::Tiles => (items.len().min(count.saturating_mul(4)), count),
+            Schedule::Indexed => (items.len(), 0),
+            // Batched solver passes rely on actual helper participation.
+            Schedule::Batches => (items.len(), count),
+        };
+        // Warm the descriptor storage alongside the threads so subsequent
+        // inline assemblies need no allocation, even when wider than count.
+        pool.jobs.reserve(partitions.max(INLINE_JOBS));
+        let chunk = items.len() / partitions;
+        let extra = items.len() % partitions;
+        let mut tail = items;
+        let mut offset = 0;
+        for i in 0..partitions {
+            let (part, rest) = tail.split_at_mut(chunk + usize::from(i < extra));
             tail = rest;
             let len = part.len();
-            worker.send.put(Some(Job {
-                wide_spin,
+            pool.jobs.push(Job {
                 data: part.as_mut_ptr().cast(),
                 len,
                 offset,
                 op: (&op as *const F).cast(),
                 run: invoke::<T, F>,
-            }));
+                failure: None,
+            });
             offset += len;
         }
-        let main = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            first.iter_mut().enumerate().try_for_each(|(i, v)| op(i, v))
-        }));
+        let shared = &pool.shared;
+        shared.jobs.store(pool.jobs.as_mut_ptr(), Ordering::Relaxed);
+        shared.indexed_len.store(partitions, Ordering::Relaxed);
+        shared.seeded.store(seeded, Ordering::Relaxed);
+        shared.next.store(seeded, Ordering::Relaxed);
+        shared.remaining.store(count - 1, Ordering::Relaxed);
+        // Charge caller work and the join to the same budget. A long
+        // dispatch with a short tail must not prime the next wide spin.
+        let started = opted_in.then(Instant::now);
+        let burst = started.filter(|now| {
+            pool.last_wide_join
+                .is_some_and(|last| now.duration_since(last) <= HELPER_SPIN)
+        });
+        pool.publish(epoch, count - 1);
+        // Job panics stay in their slots. Guard the join against an unwind
+        // in the dispatcher itself while helpers still borrow the slices.
+        let main = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.run_jobs(0)));
         let wait = Instant::now();
-        // Each contiguous partition visits items in order. Drain every
-        // mailbox before propagating any error, prioritizing the first
-        // partition (the caller) and then the lowest failing offset.
-        let failure = pool[..count - 1]
-            .iter()
-            .filter_map(|worker| {
-                let (offset, result) = worker.done.take(wide_spin);
-                result.err().map(|err| (offset, err))
-            })
-            .min_by_key(|&(offset, _)| offset);
-        main.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
-        failure.map_or_else(|| Ok(wait.elapsed()), |(_, err)| Err(err))
+        shared.join(burst.filter(|&start| wait.duration_since(start) < BURST_GAP));
+        pool.last_wide_join = started.and_then(|start| {
+            let joined = Instant::now();
+            (joined.duration_since(start) <= BURST_GAP).then_some(joined)
+        });
+        main.unwrap_or_else(|p| std::panic::resume_unwind(p));
+        // Every earlier index was already claimed before a lane failed.
+        // Slots are in ascending job ID order. Dispose of later panics
+        // before propagating the first failure, even if it is a panic too.
+        let mut failures = pool.jobs.drain(..).filter_map(|job| job.failure);
+        if let Some(first) = failures.next() {
+            for failure in failures {
+                if let JobFailure::Panic(payload) = failure {
+                    discard_panic(payload);
+                }
+            }
+            match first {
+                JobFailure::Error(err) => return Err(err),
+                JobFailure::Panic(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        Ok(wait.elapsed())
     })
 }
 
-// Batch costs vary with limiter branches and with heterogeneous CPU cores.
-// Hand out another exclusive batch as soon as a worker finishes its last.
+// Claim short batches to spread variable limiter costs across lanes.
 pub(crate) fn parallel_batches<T: Send>(
     items: &mut [T],
     workers: usize,
@@ -2445,8 +2883,8 @@ pub(crate) fn parallel_batches<T: Send>(
         return items.iter_mut().try_for_each(op);
     }
     // Retain spatial locality across adjacent panels.
-    let per_claim = (items.len() / workers / 8).max(1);
-    parallel_jobs(items.chunks_mut(per_claim), workers, |chunk| {
+    let per_batch = (items.len() / workers / 8).max(1);
+    parallel_jobs(items.chunks_mut(per_batch), workers, |chunk| {
         chunk.iter_mut().try_for_each(&op)
     })
 }
@@ -2949,7 +3387,7 @@ impl Factorization {
     fn apply_into(&mut self, a: &Matrix, b: &[f64], mut x: Vec<f64>) -> Result<Vec<f64>> {
         match &mut self.factors {
             Factors::Direct(Lu::Sparse(f)) => {
-                // As in solve_csc, borrow the solution as the component queue
+                // Borrow the solution as the component queue
                 // before loading the RHS. Only the first solve of a stamp
                 // needs the weak-reference check.
                 x.resize(b.len(), 0.);
@@ -4788,7 +5226,7 @@ mod worker_tests {
         // Enough independent two-column blocks for parallel panel updates.
         // Vary G + kC in one column, including two successive stamps that
         // need weighted matching and a return to independent column maxima.
-        let n = 4096;
+        let n = 33 * 1024;
         let mut base = Matrix::new(n);
         for j in (0..n).step_by(2) {
             base.add(j, j, 4.);
@@ -5360,13 +5798,14 @@ mod worker_tests {
                 }
                 let mut f = SparseFactor::analyze(&a)?;
                 let values = Csc::from(&a).values;
-                assert!(f
-                    .slots
-                    .pattern
-                    .weak_reference_warning(&values, &mut f.work, &mut [0.; 4]));
+                assert!(f.map.plan.pattern.weak_reference_warning(
+                    &values,
+                    &mut f.work,
+                    &mut [0.; 4]
+                ));
                 f.factor_csc(&values)?;
                 results.push(f.solve_csc(&a, &values, b, workers)?);
-                let pattern = &f.slots.pattern;
+                let pattern = &f.map.plan.pattern;
                 let mut gp = GpLu::analyze(pattern)?;
                 gp.factor(&values)?;
                 let mut x = vec![0.; a.dim()];
@@ -5534,6 +5973,190 @@ mod worker_tests {
         a.replace_row(1, vec![(0, -1001.), (1, 1001.)]);
         a.freeze();
         (a, [1., -1.001])
+    }
+
+    #[test]
+    fn certify_csc_existing_preserves_candidate_and_skips_repeat_substitution() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 2.);
+        a.add(1, 1, -4.);
+        a.freeze();
+        let mut f = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        let values = [2., -4.];
+        let b = [2., 0.];
+        lu.factor_csc(&values)?;
+        // A one-ULP perturbation within the gate proves this checks the
+        // supplied vector rather than replacing it with a fresh solution.
+        let mut x = vec![1_f64.next_up(), -0.];
+        lu.certify_csc_existing(&a, &values, &b, 1, &mut x, RankPolicy::Strict)?;
+        assert!(crate::sparse_lu::same_stamp(&x, &[1_f64.next_up(), -0.]));
+        x[0] = f64::NAN;
+        assert!(lu
+            .certify_csc_existing(&a, &values, &b, 1, &mut x, RankPolicy::Strict)
+            .is_err());
+
+        lu.solve_csc_into(&a, &values, &b, 1, &mut x, RankPolicy::InteriorNewton)?;
+        lu.work.fill(f64::NAN);
+        let strict = lu.solve_csc(&a, &values, &b, 20)?;
+        assert!(crate::sparse_lu::same_stamp(&strict, &x));
+        // A second substitution would have overwritten the solve workspace.
+        assert!(lu.work.iter().all(|v| v.is_nan()));
+        lu.solve_csc_into(&a, &values, &b, 1, &mut x, RankPolicy::InteriorNewton)?;
+        let changed = lu.solve_csc(&a, &values, &[2., -0.], 1)?;
+        assert!(crate::sparse_lu::same_stamp(&changed, &[1., 0.]));
+        Ok(())
+    }
+
+    #[test]
+    fn csc_rank_certificate_requires_exact_mapped_stamp() -> Result<()> {
+        let mut a = Matrix::new(2);
+        for i in 0..2 {
+            for j in 0..2 {
+                a.add(i, j, 1.);
+            }
+        }
+        a.freeze();
+        CSC_RANK.set(None);
+        let before = CSC_RANK_CHECKS.get();
+        let slots = [0, 2, 1, 3];
+        let mut values = [1., 2., 0., 4.];
+        verify_csc_rank(&a, &slots, &values)?;
+        verify_csc_rank(&a, &slots, &values)?;
+        assert_eq!(CSC_RANK_CHECKS.get(), before + 1);
+        values[2] = -0.;
+        verify_csc_rank(&a, &slots, &values)?;
+        assert_eq!(CSC_RANK_CHECKS.get(), before + 2);
+        values[2] = 2.;
+        let failure = verify_csc_rank(&a, &slots, &values).unwrap_err();
+        assert_eq!(verify_csc_rank(&a, &slots, &values), Err(failure));
+        assert_eq!(CSC_RANK_CHECKS.get(), before + 3);
+        verify_csc_rank(&a, &[0, 3, 1, 2], &values)?;
+        assert_eq!(CSC_RANK_CHECKS.get(), before + 4);
+
+        // Same flattened columns and values, different row boundaries.
+        let mut b = Matrix::new(3);
+        for i in 0..3 {
+            b.add(i, i, 1.);
+        }
+        verify_csc_rank(&b, &[0, 1, 2], &[1.; 3])?;
+        b.replace_row(0, vec![(0, 1.), (1, 1.)]);
+        b.replace_row(1, vec![]);
+        assert!(verify_csc_rank(&b, &[0, 1, 2], &[1.; 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn csc_factor_generation_requires_fresh_validation_and_current_matrix() -> Result<()> {
+        let mut a = Matrix::new(2);
+        for i in 0..2 {
+            for j in 0..2 {
+                a.add(i, j, 1.);
+            }
+        }
+        a.freeze();
+        let mut f = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        let mut values = [4., 1., 1., 4.];
+        CSC_RANK.set(None);
+        let before = CSC_RANK_CHECKS.get();
+        lu.factor_csc(&values)?;
+        let generation = lu.backend.factor_gen().unwrap();
+        verify_csc_rank(&a, lu.csr_to_csc(), &values)?;
+        lu.refactor_csc(&values)?;
+        verify_csc_rank(&a, lu.csr_to_csc(), &values)?;
+        lu.record_stage(1., &values);
+        assert!(lu.reuse_stage(1., &values, 1));
+        verify_csc_rank(&a, lu.csr_to_csc(), &values)?;
+        assert_eq!(CSC_RANK_CHECKS.get(), before + 1);
+        assert!(CSC_RANK.take().is_none());
+
+        // The same buffer without a new validation requires the exact path.
+        values.fill(1.);
+        assert!(verify_csc_rank(&a, lu.csr_to_csc(), &values).is_err());
+        values[0] = 3.;
+        lu.update_jacobian(1., &values, 1)?;
+        assert_ne!(lu.backend.factor_gen(), Some(generation));
+        verify_csc_rank(&a, lu.csr_to_csc(), &values)?;
+        let mut changed = a.clone();
+        changed.entries_mut()[0].0 = 1;
+        changed.entries_mut()[2].0 = 1;
+        lu.refactor_csc(&values)?;
+        assert!(verify_csc_rank(&changed, lu.csr_to_csc(), &values).is_err());
+
+        // A zero static pivot forces GP. Neither the pivoted solve nor a
+        // failed refresh may inherit the fixed-order certificate.
+        values = [0., 1., 1., 0.];
+        lu.refactor_csc(&values)?;
+        assert!(lu.backend.factor_gen().is_none());
+        assert!(lu.map.rank.get().is_none());
+        values.fill(0.);
+        assert!(lu.refactor_csc(&values).is_err());
+        assert!(lu.map.factor_gen.is_none());
+        assert!(verify_csc_rank(&a, lu.csr_to_csc(), &values).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn schur_inverse_reuses_only_current_factor_and_scale_bits() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(1, 1, 1.);
+        a.freeze();
+        let mut f = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        lu.factor_csc(&[1., 1.])?;
+        let scales = [4e7, 4e7];
+        assert!(!lu.schur_rank_warning(&scales, 2));
+        lu.work.fill(f64::NAN);
+        lu.refactor_csc(&[1., 1.])?;
+        assert!(lu.schur_rank_warning(&scales, 2_000_000));
+        assert!(lu.work.iter().all(|v| v.is_nan()));
+        assert!(lu.schur_rank_warning(&[1e8; 2], 2));
+        assert!(lu.work.iter().all(|v| v.is_finite()));
+        lu.refactor_csc(&[4., 4.])?;
+        assert!(lu.schur_inverse.is_none());
+        assert!(!lu.schur_rank_warning(&[1e8; 2], 2));
+        assert!(lu.refactor_csc(&[0., 4.]).is_err());
+        assert!(lu.schur_inverse.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn csc_warning_survives_identical_refactors_but_not_dirty_or_failed_updates() -> Result<()> {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 2.);
+        a.add(1, 0, -1.);
+        a.add(1, 1, 4.);
+        a.freeze();
+        let mut f = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        let mut values = [2., 0., 4.];
+        let b = [2., 8.];
+        lu.factor_csc(&values)?;
+        let mut x = Vec::new();
+        lu.solve_csc_into(&a, &values, &b, 1, &mut x, RankPolicy::InteriorNewton)?;
+        assert_eq!(lu.csc_warning, Some(false));
+        lu.refactor_csc(&values)?;
+        assert_eq!(lu.csc_warning, Some(false));
+        assert!(lu.csc_candidate.is_empty());
+        lu.update_stage(&a, Some(&values), 1, Some(&[]))?;
+        assert_eq!(lu.csc_warning, Some(false));
+        values[1] = -0.;
+        lu.update_stage(&a, Some(&values), 2, Some(&[0]))?;
+        assert_eq!(lu.csc_warning, None);
+        lu.solve_csc_into(&a, &values, &b, 1, &mut x, RankPolicy::InteriorNewton)?;
+        values[0] = 4.;
+        lu.refactor_csc(&values)?;
+        assert_eq!(lu.csc_warning, None);
+        assert_eq!(lu.solve_csc(&a, &values, &b, 1)?, [0.5, 2.]);
+        values[0] = 0.;
+        assert!(lu.refactor_csc(&values).is_err());
+        assert_eq!(lu.csc_warning, None);
+        assert!(lu
+            .certify_csc_existing(&a, &values, &b, 1, &mut x, RankPolicy::Strict)
+            .is_err());
+        Ok(())
     }
 
     #[test]
@@ -6340,6 +6963,95 @@ mod worker_tests {
     }
 
     #[test]
+    fn small_segmented_solve_matches_serial_bits_without_dispatch() -> Result<()> {
+        // A 3072-row source level feeds a 1024-row level. Four long
+        // rows give both the solve and residual enough segments to fan out.
+        let mut a = Matrix::new(4096);
+        for i in 0..4096 {
+            a.add(i, i, 3.);
+        }
+        for i in 0..1024 {
+            a.add(i, 1024 + i, -0.25);
+        }
+        for i in 0..4 {
+            for j in 1024..4096 {
+                a.add(i, j, -0.0001);
+            }
+        }
+        a.freeze();
+        let mut factor = SparseFactor::analyze(&a)?;
+        let csc = factor.values.clone();
+        factor.factor_csc(&csc)?;
+        let rhs = [0.7, -0., 1.1, -0.2].repeat(1024);
+        let expected = factor.solve_csc(&a, &csc, &rhs, 1)?;
+        let epoch = || WORKERS.with_borrow(|pool| pool.shared.epoch.load(Ordering::Relaxed));
+        let before = epoch();
+        factor.set_workers(20);
+        let actual = factor.solve_csc(&a, &csc, &rhs, 20)?;
+        assert!(all_rows(8192, 20, |i| i < 8192)?);
+        assert_eq!(epoch(), before);
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn small_sparse_solve_keeps_batches_and_permutation_on_caller() -> Result<()> {
+        // Enough rows for both passes to dispatch without the solve work gate.
+        let n = 16_384;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).collect(),
+            row_idx: (0..n).collect(),
+        };
+        let values = vec![3.; n];
+        let mut lu = HelixLu::analyze(&pattern, &values, 1)?;
+        lu.factor(&values)?;
+        let rhs = [0.7, -0., 1.1, -0.2].repeat(n / 4);
+        let mut work = vec![0.; n];
+        let mut expected = rhs.clone();
+        lu.solve(&mut expected, &mut work);
+        let epoch = || WORKERS.with_borrow(|pool| pool.shared.epoch.load(Ordering::Relaxed));
+        let before = epoch();
+        for workers in [6, 12, 20] {
+            lu.set_workers(workers);
+            let mut actual = rhs.clone();
+            lu.solve(&mut actual, &mut work);
+            assert_eq!(epoch(), before);
+            assert!(actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn balance_scan_uses_helpers_and_matches_serial_at_chunk_boundaries() -> Result<()> {
+        let caller = std::thread::current().id();
+        for rows in [2 * CHUNK_ROWS, 7_743, 8192, 16_383, 16_384, 16_385] {
+            let helper_ran = AtomicBool::new(false);
+            assert!(all_rows(rows, 20, |i| {
+                if std::thread::current().id() != caller {
+                    helper_ran.store(true, Ordering::Relaxed);
+                }
+                i < rows
+            })?);
+            assert_eq!(helper_ran.into_inner(), rows >= 16_384);
+            for failed in [0, CHUNK_ROWS - 1, CHUNK_ROWS, 8191, 8192, rows - 1, rows] {
+                let failed = failed.min(rows);
+                let balanced = |i| i != failed;
+                let serial = all_rows(rows, 1, balanced)?;
+                assert_eq!(serial, failed == rows);
+                assert_eq!(all_rows(rows, 20, balanced)?, serial);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn residual_retains_product_and_sum_roundoff() {
         let delta = 2_f64.powi(-27);
         let mut a = Matrix::new(3);
@@ -6715,6 +7427,338 @@ mod worker_tests {
     }
 
     #[test]
+    fn epoch_pool_joins_panics_and_reuses_helpers_after_errors() {
+        let mut touched = [false; 8];
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = wide_spin_scope(true);
+            parallel(&mut touched, 8, 1, |i, flag| {
+                *flag = true;
+                match i {
+                    0 => std::panic::panic_any(73usize),
+                    1 => panic!("helper panic"),
+                    2 => Err(error("later error")),
+                    _ => Ok(()),
+                }
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<usize>(), Some(&73));
+        assert!(touched.iter().all(|&v| v));
+        assert!(!WIDE_SPIN.get());
+
+        for first in [1, 0, 2] {
+            touched.fill(false);
+            let result = parallel(&mut touched, 8, 1, |i, flag| {
+                *flag = true;
+                if i == 1 && first == 1 {
+                    panic!("helper panic");
+                }
+                if i >= first {
+                    return Err(error(format!("offset {i}")));
+                }
+                Ok(())
+            });
+            let expected = if first == 1 {
+                error("local block worker panicked")
+            } else {
+                error(format!("offset {first}"))
+            };
+            assert_eq!(result, Err(expected));
+            assert!(touched.iter().all(|&v| v));
+        }
+    }
+
+    #[test]
+    fn epoch_pool_joins_and_reuses_helper_when_panic_payload_drop_panics() {
+        struct Payload(Arc<AtomicUsize>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::panic::panic_any(Payload(self.0.clone()));
+            }
+        }
+
+        // Bound both joins so a lost completion or a dead helper fails the test.
+        let (done, joined) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut ids = [None; 2];
+            let result = parallel(&mut ids, 2, 1, |i, id| {
+                *id = Some(std::thread::current().id());
+                if i == 1 {
+                    std::panic::panic_any(Payload(drops.clone()));
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(error("local block worker panicked")));
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            let mut reused = [None; 2];
+            parallel(&mut reused, 2, 1, |_, id| {
+                *id = Some(std::thread::current().id());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ids, reused);
+            done.send(()).unwrap();
+        });
+        joined.recv_timeout(Duration::from_secs(10)).unwrap();
+        caller.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_pool_rolls_over_before_stop_and_rebuilds_helpers() -> Result<()> {
+        // Seed a fresh pool just before its last usable generation.
+        let last = u64::from(u32::MAX - 1) * GENERATION;
+        let old = WORKERS.with_borrow_mut(|pool| {
+            *pool = WorkerPool::default();
+            pool.shared
+                .epoch
+                .store(last - GENERATION, Ordering::Relaxed);
+            pool.shared.clone()
+        });
+        let mut visits = [0; 20];
+        for (workers, generation) in [(20, last), (2, GENERATION), (20, 2 * GENERATION)] {
+            parallel(&mut visits, workers, 1, |_, n| {
+                *n += 1;
+                Ok(())
+            })?;
+            WORKERS.with_borrow(|pool| {
+                assert_eq!(
+                    pool.shared.epoch.load(Ordering::Acquire),
+                    generation + (workers - 1) as u64
+                );
+                assert_eq!(Arc::ptr_eq(&old, &pool.shared), generation == last);
+            });
+        }
+        assert_eq!(old.epoch.load(Ordering::Acquire), STOP);
+        assert_eq!(visits, [3; 20]);
+        Ok(())
+    }
+
+    #[test]
+    fn hot_spin_covers_serial_work_and_cancels_on_scope_exit() {
+        // The old hot scope now changes only the caller's join policy.
+        assert!(!WIDE_SPIN.get());
+        let scope = wide_spin_scope(true);
+        assert!(WIDE_SPIN.get());
+        assert!(HELPER_SPIN <= Duration::from_micros(20));
+        {
+            let _nested = wide_spin_scope(false);
+            assert!(!WIDE_SPIN.get());
+        }
+        assert!(WIDE_SPIN.get());
+        drop(scope);
+        assert!(!WIDE_SPIN.get());
+    }
+
+    fn wait_for_parked_helpers(count: usize) {
+        WORKERS.with_borrow(|pool| {
+            assert_eq!(pool.helpers.len(), count);
+            while !pool.helpers.iter().all(|h| h.parked.load(Ordering::SeqCst)) {
+                std::thread::sleep(BURST_GAP);
+            }
+        });
+    }
+
+    #[test]
+    fn epoch_pool_hot_helper_parks_resumes_and_stops() {
+        let (done, joined) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let shared = WORKERS.with_borrow(|pool| pool.shared.clone());
+            let run = || {
+                let mut ids = [None; 2];
+                parallel(&mut ids, 2, 1, |_, id| {
+                    *id = Some(std::thread::current().id());
+                    Ok(())
+                })
+                .unwrap();
+                ids[1].unwrap()
+            };
+            let scope = wide_spin_scope(true);
+            let helper = run();
+            // Long gaps still park, even within a transient stage.
+            wait_for_parked_helpers(1);
+            assert_eq!(run(), helper);
+            drop(scope);
+            wait_for_parked_helpers(1);
+            let _scope = wide_spin_scope(true);
+            assert_eq!(run(), helper);
+            // STOP must also reach a helper that may still be spinning.
+            WORKERS.with_borrow_mut(|pool| *pool = WorkerPool::default());
+            while Arc::strong_count(&shared) != 1 {
+                std::thread::sleep(BURST_GAP);
+            }
+            assert_eq!(shared.epoch.load(Ordering::Acquire), STOP);
+            done.send(()).unwrap();
+        });
+        joined.recv_timeout(Duration::from_secs(10)).unwrap();
+        caller.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_pool_parks_after_burst_resumes_and_stops() {
+        let (done, joined) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let shared = WORKERS.with_borrow(|pool| pool.shared.clone());
+            let mut visits = [0; 20];
+            for _ in 0..2 {
+                for _ in 0..32 {
+                    parallel_indexed_jobs(visits.iter_mut(), 20, |_, n| {
+                        *n += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                wait_for_parked_helpers(19);
+            }
+            assert_eq!(visits, [64; 20]);
+            // Drop the pool with helpers parked. Each helper releases its
+            // reference only after leaving the worker loop.
+            WORKERS.with_borrow_mut(|pool| *pool = WorkerPool::default());
+            while Arc::strong_count(&shared) != 1 {
+                std::thread::sleep(BURST_GAP);
+            }
+            done.send(()).unwrap();
+        });
+        joined.recv_timeout(Duration::from_secs(10)).unwrap();
+        caller.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_pool_repeated_mixed_width_dispatches_match_serial_bits() -> Result<()> {
+        let mut expected = [-0_f64; 103];
+        let mut actual = expected;
+        for step in 0..96 {
+            let workers = [1, 4, 8, 20, 6, 12, 2, 20][step % 8];
+            let _scope = wide_spin_scope(step % 2 == 0);
+            let update = |i: usize, value: &mut f64| {
+                if !i.is_multiple_of(11) {
+                    *value = *value * -0.71 + (i + step) as f64 / 13.;
+                }
+                Ok(())
+            };
+            parallel(&mut expected, 1, 1, update)?;
+            parallel(&mut actual, workers, 1, update)?;
+            assert_eq!(
+                actual.map(f64::to_bits),
+                expected.map(f64::to_bits),
+                "step {step}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_jobs_skewed_work_matches_serial_slots_and_reduction_bits() -> Result<()> {
+        fn run(len: usize, workers: usize) -> Result<(Vec<u64>, u64)> {
+            let mut out = vec![f64::NAN; len];
+            parallel_indexed_jobs(out.iter_mut().enumerate(), workers, |job_id, (i, slot)| {
+                assert_eq!(i, job_id);
+                // Concentrate expensive work on a few indices. Cancellation
+                // makes the final sum sensitive to the order of the merge.
+                let steps = if i % 20 == 0 { 8192 } else { i % 7 + 1 };
+                let mut value = (i + 1) as f64 / 13.;
+                for k in 0..steps {
+                    value = value * -0.71 + k as f64 / 17.;
+                }
+                *slot = match i % 4 {
+                    1 => 1e16,
+                    3 => -1e16,
+                    _ => value,
+                };
+                Ok(())
+            })?;
+            let total = out.iter().fold(0., |sum, &value| sum + value);
+            Ok((out.into_iter().map(f64::to_bits).collect(), total.to_bits()))
+        }
+
+        let _scope = wide_spin_scope(true);
+        for len in [97, 401] {
+            let serial = run(len, 1)?;
+            for workers in [4, 7, 20] {
+                assert_eq!(run(len, workers)?, serial, "{len} jobs, {workers} workers");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_jobs_steal_past_a_stalled_failure_and_report_lowest_id() {
+        for workers in [1, 4, 7, 20] {
+            let (release, stalled) = std::sync::mpsc::channel();
+            let mut gate = Some(stalled);
+            // Under round-robin assignment job 3 + workers would be stuck
+            // behind job 3. Pass the receiver only to the stalled job.
+            let jobs = (0..64).map(|i| if i == 3 { gate.take() } else { None });
+            let result = parallel_indexed_jobs(jobs, workers, |job_id, gate| {
+                if let Some(gate) = gate {
+                    if workers > 1 {
+                        gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                } else if job_id == 3 + workers {
+                    release.send(()).unwrap();
+                } else {
+                    return Ok(());
+                }
+                Err(error(format!("failure {job_id}")))
+            });
+            assert_eq!(result, Err(error("failure 3")), "{workers} workers");
+        }
+    }
+
+    #[test]
+    fn indexed_jobs_choose_the_lowest_id_across_errors_and_panics() {
+        let caller = std::thread::current().id();
+        for workers in [1, 7, 20] {
+            for panic_first in [false, true] {
+                let barrier = std::sync::Barrier::new(workers);
+                let mut failed = vec![false; workers + 1];
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    parallel_indexed_jobs(failed.iter_mut(), workers, |job_id, flag| {
+                        // Give every lane one claim. Only the caller succeeds
+                        // in the first wave, so it must take the last job.
+                        if workers > 1 && job_id < workers {
+                            barrier.wait();
+                            if std::thread::current().id() == caller {
+                                return Ok(());
+                            }
+                        }
+                        *flag = true;
+                        if (job_id < workers) == panic_first {
+                            std::panic::panic_any(job_id);
+                        }
+                        Err(error(format!("failure {job_id}")))
+                    })
+                }));
+                assert_eq!(failed[workers], workers > 1);
+                let first = failed.iter().position(|&v| v).unwrap();
+                assert!(first < workers);
+                if panic_first {
+                    assert_eq!(outcome.unwrap_err().downcast_ref::<usize>(), Some(&first));
+                } else {
+                    assert_eq!(outcome.unwrap(), Err(error(format!("failure {first}"))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn epoch_pool_selects_the_earliest_failing_claim_after_resizing() {
+        for workers in [4, 20, 8, 4] {
+            let barrier = std::sync::Barrier::new(workers);
+            // Give every lane a failing claim after a successful prefix.
+            let result = parallel_indexed_jobs(0..160, workers, |i, _| {
+                if i < 131 {
+                    return Ok(());
+                }
+                barrier.wait();
+                Err(error(format!("claim {i}")))
+            });
+            assert_eq!(result, Err(error("claim 131")));
+        }
+    }
+
+    #[test]
     fn parallel_jobs_select_errors_by_claim_index_even_when_the_caller_fails() {
         let caller = std::thread::current().id();
         let barrier = std::sync::Barrier::new(20);
@@ -6734,6 +7778,33 @@ mod worker_tests {
         assert!(failed[20]);
         let first = failed.iter().position(|&v| v).unwrap();
         assert_eq!(result, Err(error(format!("job {first}"))));
+    }
+
+    #[test]
+    fn indexed_jobs_preserve_filtered_indices_for_send_only_items() -> Result<()> {
+        use std::cell::Cell;
+
+        // Exercise empty and partially filled inline slices, then heap storage
+        // for both jobs and lanes. Cell is Send but cannot be shared.
+        for (len, stride) in [(30, 31), (128, 19), (128, 3), (401, 2)] {
+            let run = |workers| -> Result<Vec<u64>> {
+                let mut values = vec![Cell::new(-0.0_f64); len];
+                let jobs = values
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| (i + 1) % stride == 0);
+                parallel_indexed_jobs(jobs, workers, |i, (original, value)| {
+                    assert_eq!(original + 1, (i + 1) * stride);
+                    value.set(value.get() + (i + 1) as f64 / 13.);
+                    Ok(())
+                })?;
+                Ok(values.iter().map(|v| v.get().to_bits()).collect())
+            };
+            let serial = run(1)?;
+            assert_eq!(run(20)?, serial);
+            assert_eq!(run(33)?, serial);
+        }
+        Ok(())
     }
 
     #[test]
@@ -6762,6 +7833,33 @@ mod worker_tests {
     }
 
     #[test]
+    fn parallel_tiles_drain_while_the_caller_is_stalled() -> Result<()> {
+        for workers in [2, 12, 20] {
+            let (release, stalled) = std::sync::mpsc::channel();
+            let len = 4 * workers * 3 + 1;
+            let mut slots: Vec<_> = (0..len).map(|_| (None, None)).collect();
+            slots[0].0 = Some(stalled);
+            parallel(&mut slots, workers, 3, |i, (gate, result)| {
+                if let Some(rx) = gate {
+                    for _ in 0..2 {
+                        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                }
+                // Index 7 would be stuck behind 0 in a static slice. With
+                // two lanes it also starts the first unseeded tile, so a
+                // round-robin assignment would block here too.
+                if i == 7 || i == len - 1 {
+                    release.send(()).unwrap();
+                }
+                assert!(result.replace(i).is_none());
+                Ok(())
+            })?;
+            assert!(slots.iter().enumerate().all(|(i, s)| s.1 == Some(i)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workers_keep_their_partitions_and_threads_between_dispatches() {
         let run = |workers| {
             let mut ids = [None; 20];
@@ -6774,11 +7872,27 @@ mod worker_tests {
         };
         let all = run(20);
         for workers in [1, 4, 8, 20] {
-            let ids = run(workers);
-            assert_eq!(ids, run(workers));
-            let mut distinct = ids.to_vec();
-            distinct.dedup();
-            assert_eq!(distinct, all[..workers]);
+            // Initial tiles stay on their lanes across dispatches. Later
+            // tiles can migrate as a unit among the same helper threads.
+            let tiles = if workers == 1 {
+                1
+            } else {
+                (4 * workers).min(20)
+            };
+            for ids in [run(workers), run(workers)] {
+                let mut offset = 0;
+                for tile in 0..tiles {
+                    let len = 20 / tiles + usize::from(tile < 20 % tiles);
+                    let owner = ids[offset];
+                    if tile < workers {
+                        assert_eq!(owner, all[tile]);
+                    }
+                    assert!(all[..workers].contains(&owner));
+                    assert!(ids[offset..offset + len].iter().all(|&id| id == owner));
+                    offset += len;
+                }
+                assert_eq!(offset, ids.len());
+            }
         }
         assert_eq!(
             all.into_iter()

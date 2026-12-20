@@ -440,3 +440,468 @@ fn screening_exports_are_bit_exact_at_one_and_twenty_threads() {
         .unwrap();
     success(out);
 }
+
+#[test]
+fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
+    let dir = crate::test_dir::create("raw cli");
+    let path = dir.join("result.raw");
+    let raw = path.to_str().unwrap();
+    for (cmd, deck, extra) in [
+        ("dc", "divider.sp", &[][..]),
+        ("ac", "rc.sp", &["--source", "Vin", "--start", "100"][..]),
+    ] {
+        let args = [&["--format", "json"][..], extra].concat();
+        let expected = success(run(cmd, deck, "v(out)", &args));
+        let actual = success(run(
+            cmd,
+            deck,
+            "v(out)",
+            &[&args[..], &["--raw-out", raw]].concat(),
+        ));
+        assert_eq!(actual, expected);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"Title: "));
+    }
+    let input = dir.join("input.sp");
+    let deck = "test\nVin in 0 1 ac 1\nR1 in out 1k\nR2 out 0 1k\n.dc Vin 0 1 1\n.ac lin 3 10 100\n.tran 1u 3u\n.end\n";
+    std::fs::write(&input, deck).unwrap();
+    let name = input.to_str().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for cmd in ["sim", "ac", "dc"] {
+        for args in [
+            &["--raw-ascii"][..],
+            &["--raw-out", name],
+            &["--raw-out", raw, "--raw-out", raw],
+        ] {
+            let output = run(cmd, name, "v(out)", args);
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&input).unwrap(), deck);
+        }
+        let output = run(cmd, name, "v(out),V(OUT)", &["--raw-out", raw]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous RAW"));
+    }
+    let output = run(
+        "sim",
+        name,
+        "v(out)",
+        &["--raw-out", raw, "--wave-out", raw],
+    );
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_wrdata_without_raw_repeats_scales_and_preserves_vector_order() {
+    let dir = crate::test_dir::create("control wrdata");
+    let invoke = |cmd: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([cmd, "--netlist", "input.sp"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (cmd, analysis) in [
+        ("sim", "tran 1u 4u"),
+        ("dc", "dc Vin 0 1 0.25"),
+        ("ac", "ac lin 5 10 1000"),
+    ] {
+        let deck = format!(
+            "test
+Vin in 0 1 ac 1
+R1 in out 1k
+R2 out 0 2k
+C1 out 0 1n
+.control
+{analysis}
+wrdata out.dat v(out) i(Vin) v(in,out)
+quit
+.endc
+.end"
+        );
+        std::fs::write(dir.join("input.sp"), deck).unwrap();
+        let file = dir.join("out.dat");
+        success(invoke(cmd, &["--probe", "v(out)"]));
+        assert!(!file.exists());
+        let mut reference = None;
+        for threads in ["1", "20"] {
+            success(invoke(cmd, &["--threads", threads]));
+            let data = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(reference.get_or_insert_with(|| data.clone()), &data);
+            assert_eq!(data.lines().count(), if cmd == "sim" { 4 } else { 5 });
+            for line in data.lines() {
+                let row: Vec<f64> = line
+                    .split_whitespace()
+                    .map(|v| v.parse().unwrap())
+                    .collect();
+                let width = if cmd == "ac" { 3 } else { 2 };
+                assert_eq!(row.len(), 3 * width);
+                assert_eq!(row[0].to_bits(), row[width].to_bits());
+                assert_eq!(row[0].to_bits(), row[2 * width].to_bits());
+                close(row[width + 1], -row[2 * width + 1] / 1000., 1e-12);
+                close(
+                    row[1] + row[2 * width + 1],
+                    if cmd == "dc" { row[0] } else { 1. },
+                    1e-12,
+                );
+                if cmd == "ac" {
+                    close(row[2], -row[8], 1e-12);
+                    assert!(row[2] < 0.);
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_outputs_are_staged_and_protect_inputs_on_all_three_commands() {
+    let dir = crate::test_dir::create("control staging");
+    let raw = dir.join("prior.raw");
+    let path = dir.join("deck.sp");
+    std::fs::write(&raw, "old result").unwrap();
+    for cmd in ["sim", "dc", "ac"] {
+        for bad in [
+            "wrdata deck.sp v(out)",
+            "wrdata ./prior.raw v(out)",
+            "wrdata bad.dat v(missing)",
+        ] {
+            let deck = format!(
+                "test
+Vin out 0 1 ac 1
+R1 out 0 1k
+.dc Vin 0 1 1
+.ac lin 3 10 100
+.tran 1u 3u
+.control
+run
+write prior.raw
+{bad}
+.endc
+.end"
+            );
+            std::fs::write(&path, &deck).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args([cmd, "--netlist", "deck.sp"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), deck);
+            assert_eq!(std::fs::read_to_string(&raw).unwrap(), "old result");
+            assert!(!dir.join("bad.dat").exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_op_wrdata_uses_the_circuit_scale_even_for_a_single_current() {
+    let dir = crate::test_dir::create("control op");
+    std::fs::write(
+        dir.join("bias.sp"),
+        "bias
+Vin in 0 2
+R1 in 0 1k
+.control
+set wr_vecnames
+op
+wrdata bias.dat i(Vin)
+.endc
+.end",
+    )
+    .unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["dc", "--netlist", "bias.sp"])
+            .output()
+            .unwrap(),
+    );
+    let text = std::fs::read_to_string(dir.join("bias.dat")).unwrap();
+    let mut rows = text.lines();
+    assert_eq!(rows.next(), Some("in i(Vin)"));
+    let row = rows
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .map(|v| v.parse::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(row[0], 2.);
+    close(row[1], -0.002, 1e-14);
+    assert!(rows.next().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() {
+    use std::fs;
+    let dir = crate::test_dir::create("control outputs");
+    let root = dir.join("deck");
+    fs::create_dir_all(root.join("results")).unwrap();
+    let input = root.join("input.sp");
+    let include = root.join("load.raw");
+    let load = "R1 out 0 1k\n";
+    fs::write(&include, load).unwrap();
+    let report = dir.join("cli.raw");
+    let invoke = |cmd: &str, overridden: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        command
+            .current_dir(&root)
+            .args([cmd, "--netlist"])
+            .arg(&input);
+        if overridden {
+            command
+                .current_dir(&dir)
+                .args(["--probe", "v(out)", "--raw-out", "cli.raw"]);
+        }
+        command.output().unwrap()
+    };
+    let deck = |header: &str, request: &str| {
+        format!("{header}\nV1 out 0 1 ac 1\n.include load.raw\n.tran 1n 2n\n.ac lin 2 1 2\n.control\nrun\n{request}\n.endc\n.end\n")
+    };
+    let absolute = format!("write \"{}\"", report.display());
+    let invalid = "(expected a relative output path without parent traversal)";
+    let overwrite = "output would overwrite input";
+    let mut requests = vec![
+        (absolute.as_str(), invalid),
+        ("write ../escape.raw", invalid),
+        ("write /* before path */ ../escape.raw", invalid),
+        ("wrdata \"../escape file\" v(out)", invalid),
+        ("write results/../load.raw", invalid),
+        ("wrdata input.sp v(out)", overwrite),
+        ("write ./load.raw", overwrite),
+        ("WrDaTa \\\n+ load.raw v(out)", overwrite),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&dir, root.join("results/link")).unwrap();
+        symlink(&input, root.join("alias.raw")).unwrap();
+        symlink(&report, root.join("external.raw")).unwrap();
+        symlink(dir.join("missing"), root.join("dangling")).unwrap();
+        fs::hard_link(&include, root.join("hardlink.raw")).unwrap();
+        let outside = "output outside the allowed directory";
+        requests.extend([
+            ("write results/link/new.raw", outside),
+            ("wrdata results/link/escape v(out)", outside),
+            ("write alias.raw", overwrite),
+            ("write external.raw", outside),
+            ("wrdata dangling v(out)", "output must be a regular file"),
+            (
+                "write hardlink.raw",
+                "hard-linked output could overwrite input",
+            ),
+        ]);
+    }
+    for (header, overridden) in [
+        ("test", true),
+        ("simulator lang=spice", true),
+        ("test", false),
+    ] {
+        for cmd in ["sim", "dc", "ac"] {
+            fs::write(&report, "previous").unwrap();
+            for &(request, reason) in &requests {
+                let source = deck(header, request);
+                fs::write(&input, &source).unwrap();
+                let output = invoke(cmd, overridden);
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success() && error.trim_end().ends_with(reason),
+                    "{cmd} {request}: {error}"
+                );
+                assert_eq!(fs::read_to_string(&input).unwrap(), source);
+                assert_eq!(fs::read_to_string(&include).unwrap(), load);
+                assert_eq!(fs::read_to_string(&report).unwrap(), "previous");
+            }
+            let mut valid =
+                String::from("write\nwrite \"results/ok file.raw\"\nwrdata results/ok.dat v(out)");
+            if overridden {
+                #[cfg(unix)]
+                {
+                    fs::write(&input, deck(header, "write results/link/missing/out.raw")).unwrap();
+                    let output = invoke(cmd, true);
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        !output.status.success()
+                            && error
+                                .trim_end()
+                                .ends_with("output outside the allowed directory"),
+                        "{cmd}: {error}"
+                    );
+                }
+                valid.push_str("\nwrite missing/subdir/out.raw");
+            }
+            fs::write(&input, deck(header, &valid)).unwrap();
+            success(invoke(cmd, overridden));
+            let raw = root.join("results/ok file.raw");
+            let data = root.join("results/ok.dat");
+            if overridden {
+                assert!(fs::read(&report).unwrap().starts_with(b"Title: "));
+                assert!(!raw.exists() && !data.exists() && !root.join("missing").exists());
+            } else {
+                assert!(fs::read(&raw).unwrap().starts_with(b"Title: "));
+                assert!(!fs::read(&data).unwrap().is_empty());
+                fs::remove_file(raw).unwrap();
+                fs::remove_file(data).unwrap();
+            }
+        }
+    }
+    for file in ["escape.raw", "escape file", "new.raw", "escape", "missing"] {
+        assert!(!dir.join(file).exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_destination_cannot_replace_an_input_selected_at_a_later_point() {
+    use std::fs;
+    let dir = crate::test_dir::create("control deferred input");
+    let input = dir.join("input.sp");
+    let late = dir.join("late.raw");
+    let load = "R2 out 0 2k\n";
+    fs::write(&late, load).unwrap();
+    fs::write(
+        dir.join("commands.inc"),
+        ".control\nrun\nwrite late.raw v(out)\n.endc",
+    )
+    .unwrap();
+    fs::write(
+        &input,
+        "delayed input\nV1 out 0 1 ac 1\nR1 out 0 1k\n.tran 1n 2n\n.ac lin 2 1 2\n.step param enabled list 0 1\n.if enabled\n.include late.raw\n.endif\n.include commands.inc\n.end",
+    )
+    .unwrap();
+    for cmd in ["sim", "dc", "ac"] {
+        for args in [&[][..], &["--probe", "v(out)"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args([cmd, "--netlist", "input.sp"])
+                .args(args)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let expected = format!(
+                "output would overwrite input {}",
+                late.canonicalize().unwrap().display()
+            );
+            assert!(
+                !out.status.success() && err.trim_end().ends_with(&expected),
+                "{cmd} {args:?}: {err}"
+            );
+            assert_eq!(fs::read_to_string(&late).unwrap(), load);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn control_transient_runs_with_alter_fail_before_replacing_any_output() {
+    use std::fs;
+    let dir = crate::test_dir::create("control transient alter");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["sim", "--netlist", "deck.sp"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(dir.join("first.raw"), "prior result").unwrap();
+    fs::write(
+        dir.join("deck.sp"),
+        "transient cases
+V1 out 0 1
+R1 out 0 1k
+.tran 1u 2u
+.control
+run
+write first.raw
+tran 1u 3u
+wrdata second.dat v(out)
+tran 1u 4u
+write third.raw
+.endc
+.ALTER changed
+V1 out 0 2
+.end",
+    )
+    .unwrap();
+    let output = run(&[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert!(
+        error.contains(".control") && error.contains(".alter"),
+        "{error}"
+    );
+    // An explicit destination doesn't route by control run.
+    success(run(&["--raw-out", "all.raw"]));
+    assert!(fs::metadata(dir.join("all.raw")).unwrap().len() > 0);
+    assert_eq!(
+        fs::read_to_string(dir.join("first.raw")).unwrap(),
+        "prior result"
+    );
+    assert!(!dir.join("second.dat").exists());
+    assert!(!dir.join("third.raw").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ac_default_raw_keeps_json_phasors_aligned_when_a_branch_appears() {
+    use std::fs;
+    let dir = crate::test_dir::create("ac raw branches");
+    fs::write(
+        dir.join("deck.sp"),
+        "branch currents
+.option savecurrents
+V1 a 0 ac 1
+R1 a 0 1k
+.ac lin 1 10 10
+.alter expanded
+V2 b 0 ac 2
+R2 b 0 1k
+.end",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "ac",
+                "--netlist",
+                "deck.sp",
+                "--format",
+                "json",
+                "--raw-out",
+                "ac.raw",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = success(run(&[]));
+    assert!(
+        report.contains(r#""magnitude(i(v1))","phase_deg(i(v1))""#),
+        "{report}"
+    );
+    assert!(!report.contains(r#""magnitude""#), "{report}");
+    assert!(report.contains(",null,null,null,null]"), "{report}");
+    let path = dir.join("ac.raw");
+    let prior = fs::read(&path).unwrap();
+    assert!(!prior.is_empty());
+    // Explicit probes must still resolve at every point.
+    let output = run(&["--probe", "i(v2)"]);
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(path).unwrap(), prior);
+    fs::remove_dir_all(dir).unwrap();
+}

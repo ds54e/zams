@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.8.0] - 2026-12-20
+
+### Pure-SPICE transient performance
+
+On EX44 `b01_4conv`, ngspice-47 took **591.49 s**. The Zams presets produced the following wall times and speedups against that run.
+
+| Zams preset | Threads | Wall time | Speedup |
+| --- | ---: | ---: | ---: |
+| `ax` | 1T | 397.13 s | 1.49x |
+| `ax` | 12T | 143.66 s | 4.12x |
+| `ax` | 20T | 148.61 s | 3.98x |
+| `mx` | 20T | 122.97 s | 4.81x |
+
+All four configurations passed 5/5 checks with a maximum ADC code error of `0.0 LSB` against ngspice-47. The `ax` waveforms matched at `0 ULP` across `{1T, 12T}`.
+
+The `mx` preset treats MOS channels as connected when selecting small coupling capacitors to replace with shunts. A pass-gate hold node can float when the gate turns off. Probe that node to exclude it from lumping, or use `ax` to check charge retention.
+
+### Verification
+
+- Verified GF180 `GNSS-00`, `GNSS-01`, `GNSS-04` and ISHI-kai `IK-01` across five process, voltage and temperature corners (5-PVT).
+
+### Fixed
+
+- The reduced Newton solver now checks only the omitted off-diagonal coupling terms when deciding whether to reuse a factorization. Equal voltage corrections at both terminals can no longer hide a large defect.
+
+## [0.7.0] - 2026-12-19
+
+### Zero-Edit SPICE/Spectre Drop-In
+- SPICE and Spectre decks can use `$PDK_ROOT` and `$PDK` in include and library paths. Install GF180MCU model cards from a local bundle with `zams pdk install gf180mcu` and select the typical corner with `.lib gf180mcu typical`.
+- `zams sim` supports a safe subset of ngspice `.control` commands. With no explicit CLI probe or waveform destination, `write` exports a SPICE3 raw file and `wrdata` writes a whitespace-separated table. Missing libraries and unsupported commands report the source `file:line`, including inside nested files.
+- `zams sim`, `zams dc` and `zams ac` export SPICE3 `.raw` files with `--raw-out FILE.raw`. Output is binary by default. Add `--raw-ascii` for ASCII. Stepped analyses write one plot per run in `.step` order.
+
+### Large-PEX/RC Speedup
+- Large sparse blocks use the Amestoy-Davis-Duff approximate minimum degree (AMD) algorithm. Its quotient graph avoids expanding dense cliques during ordering.
+- DC operating point (DCOP) initialization identifies long series RC chains in a linear pass. The solver first applies Gmin at the chain endpoints and restores the full set of shunts if that attempt fails.
+- Hardened passive RC stamping and TICER reduction for 2D power delivery networks (PDNs). Regression tests compare DC voltages and pulsed IR drop against unreduced grids and check that 100,000-node mesh stamps match with 1 and 20 workers.
+
 ## [0.6.2] - 2026-12-18
 
 ### Verification

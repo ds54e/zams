@@ -3,14 +3,20 @@ use super::*;
 
 fn candidate(args: &str) -> bool {
     let (kind, params) = model_parts(args);
-    kind.eq_ignore_ascii_case("d") && has_model_level(params)
+    kind.eq_ignore_ascii_case("d")
+        && (has_model_level(params)
+            || params
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word.eq_ignore_ascii_case("jtun")))
 }
 
 pub(super) struct Model {
     pub text: String,
     pub has_tnom: bool,
     has_perim: bool,
+    level3: bool,
     xw: f64,
+    unsupported_jtun: Option<String>,
 }
 
 impl Model {
@@ -38,12 +44,14 @@ impl Model {
                 .map(|(_, expr)| value(expr, env, seed.named(key)))
                 .transpose()
         };
-        if numeric("level")? != Some(3.) {
+        let level3 = numeric("level")? == Some(3.);
+        let jtun = if ngspice { None } else { numeric("jtun")? };
+        if !level3 && jtun.is_none() {
             return Ok(None);
         }
 
-        let variable_gap = numeric("tlev")? == Some(2.);
-        if !ngspice {
+        let variable_gap = level3 && numeric("tlev")? == Some(2.);
+        if level3 && !ngspice {
             // ngspice adds the mask offset to BOTH scaled dimensions.
             // Even a zero-by-zero drawing then has an offset-squared area.
             for (layer, width, length, mask) in [
@@ -60,13 +68,30 @@ impl Model {
                 }
             }
         }
-        let mut text = format!(".model {} d", split(args).0);
+        let model = split(args).0;
+        let unsupported_jtun = jtun.filter(|&x| x != 0.).map(|x| {
+            let kind = if level3 { "Level-3 diode" } else { "diode" };
+            located(
+                line,
+                format!("unsupported {kind} jtun={x} on {model} (only 0 is supported)"),
+            )
+        });
+        // Bare D cards bypass geometry(). Keep the declaration in its lexical
+        // scope, but never give the native D stamp a usable model for JTUN.
+        // The solver checks the model type when it stamps the instance.
+        let mut text = if unsupported_jtun.is_some() {
+            format!(".model {model} __cli_unsupported_d_jtun")
+        } else {
+            format!(".model {model} d")
+        };
         let tnom = fields.iter().any(|(k, _)| k == "tnom");
         let has_tnom = tnom || fields.iter().any(|(k, _)| k == "tref");
         let has_perim = fields.iter().any(|(k, _)| k == "perim");
         let mut xw = 0.;
         for (name, expr) in fields {
             let key = match name.as_str() {
+                "jtun" if !ngspice && unsupported_jtun.is_none() => continue,
+                key if !level3 => key,
                 // IS and CJO are densities here. The native D stamp sums
                 // JS*AREA + JSW*PJ and CJ*AREA + CJSW*PJ, applying M once
                 // and retaining independent temperature and depletion laws.
@@ -80,8 +105,8 @@ impl Model {
                     xw = value(&expr, env, seed.named(&name))?;
                     continue;
                 }
-                "shrink" | "gap1" | "gap2" | "jt" | "jtsw" | "jtun" | "jtunsw" | "ikr"
-                | "trise" | "ttt1" | "ttt2" | "tm1" | "tm2"
+                "shrink" | "gap1" | "gap2" | "jt" | "jtsw" | "jtunsw" | "ikr" | "trise"
+                | "ttt1" | "ttt2" | "tm1" | "tm2"
                     if !ngspice =>
                 {
                     let x = value(&expr, env, seed.named(&name))?;
@@ -119,7 +144,9 @@ impl Model {
             text,
             has_tnom,
             has_perim,
+            level3,
             xw,
+            unsupported_jtun,
         }))
     }
 }
@@ -137,6 +164,12 @@ impl Model {
         env: &ScopedEnv,
         seed: DrawKey,
     ) -> Result<Option<Rectangle>> {
+        if let Some(error) = &self.unsupported_jtun {
+            return Err(error.clone().into());
+        }
+        if !self.level3 {
+            return Ok(None);
+        }
         let (mut w, mut l) = (None, None);
         for (key, expr) in &mut *params {
             let dim = match key.as_str() {
@@ -291,6 +324,55 @@ mod tests {
         deck(".model j d(level=3 shrink=1 gap1=.000702 gap2=1108 tlev=2)\nD1 a 0 j")?;
         // With TLEV=1 these PDK coefficients do not enter either junction law.
         deck(".model j d(level=3 tlev=1 gap1=.00047 gap2=1110)\nD1 a 0 j")?;
+        Ok(())
+    }
+
+    #[test]
+    fn library_jtun_is_rejected_only_for_a_bound_diode() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("test.sp");
+        std::fs::write(
+            dir.0.join("process.lib"),
+            ".lib tt
+.param tunnel=1p
+.model well D(level=3 JS=1p JTUN={tunnel})
+.model ordinary D(level=3 JS=1p JTUN={tunnel-tunnel})
+.model other D(IS=1p JTUN=-1p)
+.endl tt",
+        )?;
+        let build = |body: &str| -> Result<()> {
+            std::fs::write(
+                &path,
+                format!("library diodes\n.lib process.lib tt\nV1 a 0 0\n{body}\n.end"),
+            )?;
+            crate::deck::load_deck(&path, &Default::default())?.circuit()?;
+            Ok(())
+        };
+        build(
+            "D1 a 0 ordinary area=1
+.subckt cell p
+.model well D(level=3 JS=2p)
+D2 p 0 well
+.ends
+X1 a cell",
+        )?;
+        for instance in ["D1 a 0 WELL area=1", "D1 a 0 well w=2 l=3"] {
+            let err = build(instance).unwrap_err().to_string();
+            assert!(
+                err.contains("process.lib:3:") && err.contains("jtun="),
+                "{err}"
+            );
+        }
+        for instance in [
+            "D1 a 0 well",
+            "D1 a 0 well 2",
+            "D1 a 0 other",
+            ".subckt cell p\nD1 p 0 well\n.ends\nX1 a cell",
+        ] {
+            // Plain D cards resolve their model in the native stamp.
+            let err = build(instance).unwrap_err();
+            assert!(err.to_string().contains("expected diode model"), "{err}");
+        }
         Ok(())
     }
 

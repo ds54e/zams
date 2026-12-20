@@ -1,6 +1,13 @@
 //! Top-level command help and spelling suggestions.
 use std::fmt::Write;
 
+pub(crate) const RAW_HELP: &str = "SPICE3 raw output
+  --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
+  --raw-ascii           Write an ASCII Values section. Requires --raw-out.
+By default, record named node voltages and branch currents, or just branch
+currents with .option savecurrents. Select signals with a comma-separated
+list such as --probe 'v(out),i(Vin)'.";
+
 struct Domain {
     name: &'static str,
     commands: &'static [(&'static str, &'static str)],
@@ -209,7 +216,8 @@ Zams circuit and mixed-signal simulator
             writeln!(text, "  {name:<10} {description}").unwrap();
         }
     }
-    text.push_str("\nRun zams COMMAND --help for arguments.");
+    text.push_str("\nRun zams COMMAND --help for arguments.\n\
+        Use --raw-out FILE.raw with sim, dc or ac for SPICE3 binary output. Add --raw-ascii for text.");
     text
 }
 

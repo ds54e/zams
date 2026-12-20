@@ -1,3 +1,5 @@
+//! [`RcStamp`] assembles extracted RC networks and power grids for sparse solves.
+//!
 //! Power-wave scattering macromodels with explicit reference-plane delays.
 //! Matrices are row-major (outgoing port, incident port). Frequencies are Hz,
 //! delays seconds, and continuous-time poles radians/second.
@@ -24,6 +26,8 @@ pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
 mod noise;
 mod passivity;
 pub(crate) use passivity::sigma;
+mod rc;
+pub use rc::RcStamp;
 mod rlgc;
 mod segmented;
 pub(crate) use rlgc::LegacyLines;

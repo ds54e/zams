@@ -1,6 +1,8 @@
 mod checkpoint;
+pub(crate) mod control;
 pub(crate) mod noise;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
+use crate::wave::raw;
 use crate::{ngspice_binary, number, output_path, Result, Scratch};
 
 use std::fmt::Write as _;
@@ -32,6 +34,7 @@ With .option savecurrents, omitting --probe selects all available named branch c
                        Both grids retain the two limits of delayed AM and SFFM jumps
   --wave-format FORMAT Select xwf1 or xwf2 (default)
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
+                       Use --profile to retain the trajectory hash for a profiled restart.
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
@@ -67,9 +70,19 @@ With .option savecurrents, omitting --probe selects all available named branch c
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
+  --preset cx|ax|mx        cx preserves defaults. ax and mx fold parallel devices,
+                           prune floating capacitor stubs and enable reduced Newton.
+                           ax disables TRAL. mx enables TRAL with a 250 uV radius
+                           and TICER at 10 GHz. With reduced Newton, reltol <= 1e-4
+                           and no noise, adaptive mx scales tmax (default tstep)
+                           by 4 when tmax <= tstop/4096, otherwise by 2 when
+                           tmax <= tstop/2048. Explicit flags take precedence.
+  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
-  --step-ladder [on|off]   Round adaptive steps to eight levels per octave (default off)
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1)
+  --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
+                           (default off, ax/mx on)
+  --step-ladder [on|off]   Round adaptive steps to eight levels per octave (defaults to --reduced-newton)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax/mx 3)
   --tral [on|off]          Enable transient device latency (default on where supported)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
@@ -78,7 +91,7 @@ Use the same solver options when restarting a checkpoint.";
 pub(super) fn is_switch(flag: &str) -> bool {
     matches!(
         flag,
-        "--condense" | "--step-ladder" | "--tral" | "--tral-certify"
+        "--condense" | "--reduced-newton" | "--step-ladder" | "--tral" | "--tral-certify"
     )
 }
 
@@ -141,14 +154,18 @@ impl TransientStart {
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<()> {
-    let Some(mut flags) = crate::parse_flags(
+fn parse_sim_flags(
+    args: Vec<String>,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    crate::parse_flags(
         args,
         &[
             "--netlist",
             "--probe",
             "--uic",
             "--wave-out",
+            "--raw-out",
+            "--raw-ascii",
             "--wave-format",
             "--wave-grid",
             "--save-state",
@@ -169,7 +186,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--openvaf-bin",
             "--osdi-dir",
             "--errpreset",
+            "--preset",
+            "--rc-fmax",
             "--condense",
+            "--reduced-newton",
             "--step-ladder",
             "--chord-depth",
             "--tral",
@@ -182,11 +202,95 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--atol",
             "--rtol",
         ],
-    )?
-    else {
-        println!("{HELP}");
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preset {
+    Cx,
+    Ax,
+    Mx,
+}
+
+impl Preset {
+    fn configure_steps(self, config: &mut zams_solve::Config, stop: f64) {
+        config.reduced_step_control = self != Self::Cx && config.reduced_newton;
+        // Leave at least 1024 intervals even on a flat trajectory. Apply
+        // this before the measurement and Fourier sampling limits.
+        if self == Self::Mx
+            && config.reduced_step_control
+            && config.adaptive
+            && config.noise_fmax.is_none()
+            && config.white_noise_seed.is_none()
+            && config.rtol <= 1e-4
+            && config.max_step <= stop / 2048.
+        {
+            config.max_step *= if config.max_step <= stop / 4096. {
+                4.
+            } else {
+                2.
+            };
+        }
+    }
+}
+
+fn apply_preset(
+    flags: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(Preset, Option<f64>, TralConfig)> {
+    let preset = match flags.remove("--preset").as_deref() {
+        None | Some("cx") => Preset::Cx,
+        Some("ax") => Preset::Ax,
+        Some("mx") => Preset::Mx,
+        _ => return Err("--preset requires cx, ax or mx".into()),
+    };
+    let mx = preset == Preset::Mx;
+    let mut tral = TralConfig::default();
+    if preset != Preset::Cx {
+        flags
+            .entry("--chord-depth".into())
+            .or_insert_with(|| "3".into());
+        if mx {
+            tral.rho_v = 2.5e-4;
+            flags
+                .entry("--tral-certify".into())
+                .or_insert_with(|| "off".into());
+        }
+        flags
+            .entry("--reduced-newton".into())
+            .or_insert_with(|| "on".into());
+        flags
+            .entry("--tral".into())
+            .or_insert_with(|| if mx { "on" } else { "off" }.into());
+    }
+    let fmax = flags
+        .get("--rc-fmax")
+        .map(|s| number("--rc-fmax", s))
+        .transpose()?
+        .or(mx.then_some(1e10));
+    if fmax.is_some_and(|f| f * 0.001 <= 0. || !(std::f64::consts::TAU * f).is_finite()) {
+        return Err("--rc-fmax requires a positive finite band edge".into());
+    }
+    Ok((preset, fmax, tral))
+}
+
+fn newton_and_step_ladder(
+    flags: &std::collections::BTreeMap<String, String>,
+) -> Result<(bool, bool)> {
+    let reduced_newton = crate::on_off(flags, "--reduced-newton")?.unwrap_or(false);
+    let step_ladder = crate::on_off(flags, "--step-ladder")?.unwrap_or(reduced_newton);
+    Ok((reduced_newton, step_ladder))
+}
+
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let Some(mut flags) = parse_sim_flags(args)? else {
+        println!("{HELP}\n\n{}", crate::help::RAW_HELP);
+        println!("{}", control::HELP);
+        println!("--wave-grid selects the samples for both --raw-out and --wave-out.");
         return Ok(());
     };
+    let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
+    let fold = preset != Preset::Cx;
+    raw::validate_flags(&flags)?;
     if let Some(path) = flags.remove("--restore") {
         if flags.insert("--restart".into(), path).is_some() {
             return Err("specify only one of --restart and --restore".into());
@@ -200,7 +304,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     // Validate explicit options before loading any deck or native model.
     let condense = crate::on_off(&flags, "--condense")?;
-    let step_ladder = crate::on_off(&flags, "--step-ladder")?;
+    let (reduced_newton, step_ladder) = newton_and_step_ladder(&flags)?;
     let chord_depth = flags
         .get("--chord-depth")
         .map(|s| {
@@ -248,7 +352,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let profile = flags.contains_key("--profile");
     let load_start = profile.then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
-    let plan = DeckPlan::new(&cards, &flags, parasitics)?;
+    // DeckPlan only passes annotated extractions to the pin binder.
+    // Inline TICER also needs the ordinary DSPF/SPEF branches.
+    let optimizations = (fold || fmax.is_some())
+        .then(|| crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone()));
+    let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let mut shared_parse = load_start.map(|start| start.elapsed());
     let supports_tral = plan
         .typed_ir()
@@ -263,7 +371,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .unwrap_or(supports_tral)
         .then_some(TralConfig {
             certify,
-            ..TralConfig::default()
+            ..tral_defaults
         });
     if plan
         .typed_ir()
@@ -285,9 +393,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if (flags.contains_key("--save-state") || flags.contains_key("--restart")) && !axes.is_empty() {
         return Err("analog disk restart requires a single sweep point".into());
     }
+    let control::Outputs {
+        requests,
+        declared: mut destinations,
+    } = control::requests(&cards, &flags)?;
+    if let Some(mut options) = optimizations {
+        options.protect_outputs(&probes, !requests.is_empty() && !explicit_probes);
+        if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
+            options.preserve_all();
+        }
+        plan.template.enable_optimizations(options)?;
+    }
     let accepted_grid = match flags.get("--wave-grid").map(String::as_str) {
-        Some(_) if !flags.contains_key("--wave-out") => {
-            return Err("--wave-grid requires --wave-out".into())
+        Some(_) if !flags.contains_key("--wave-out") && requests.is_empty() => {
+            return Err("--wave-grid requires --wave-out or --raw-out".into())
         }
         None | Some("print") => false,
         Some("accepted") => true,
@@ -298,7 +417,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if let Some(path) = flags.get("--restart") {
         outputs.insert(fs::canonicalize(path)?);
     }
-    let mut destinations = Vec::new();
     for src in flags
         .get("--vams")
         .into_iter()
@@ -306,8 +424,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     {
         outputs.insert(fs::canonicalize(src)?);
     }
-    let mut dest = |s: &str| -> Result<std::path::PathBuf> {
-        let p = output_path(Path::new(s))?;
+    let mut dest = |s: &Path| -> Result<std::path::PathBuf> {
+        let p = output_path(s)?;
         if !outputs.insert(p.clone()) {
             return Err(format!(
                 "output would overwrite input or other output {}",
@@ -319,11 +437,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Ok(p)
     };
     if let Some(json) = json.filter(|&s| s != "-") {
-        dest(json)?;
+        dest(Path::new(json))?;
     }
-    let checkpoint = flags.get("--save-state").map(|s| dest(s)).transpose()?;
+    let save_state = flags
+        .get("--save-state")
+        .map(|s| dest(Path::new(s)))
+        .transpose()?;
+    let mut raw = requests
+        .iter()
+        .map(|request| raw::Destination::new(dest(&request.file)?))
+        .collect::<Result<Vec<_>>>()?;
     let mut destination = if let Some(output) = flags.get("--wave-out") {
-        let path = dest(output)?;
+        let path = dest(Path::new(output))?;
         let stage = Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
         let file = fs::File::create(stage.0.join("wave"))?;
         let format = flags
@@ -335,8 +460,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         None
     };
     let mut recording = None;
-    let mut csv =
-        (json != Some("-") && destination.is_none()).then(|| TransientCsv::new(&mut result));
+    let mut csv = (json != Some("-") && destination.is_none() && raw.is_empty())
+        .then(|| TransientCsv::new(&mut result));
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
     let mut osdi_warnings = std::collections::BTreeSet::new();
@@ -345,7 +470,30 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     for point in 0..plan.template.point_count() {
         let mut timings = StartupTimings::default();
         let point_start = profile.then(Instant::now);
-        let deck = plan.point(point, &plan.models)?;
+        let mut deck = plan.point(point, &plan.models)?;
+        if fold || fmax.is_some() {
+            let stats = plan.template.take_optimizations(point)?;
+            if fold {
+                eprintln!(
+                    "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
+                    stats.caps + stats.mos + stats.parallel_caps,
+                    stats.cap_count,
+                    stats.cap_count - stats.caps,
+                    stats.mos,
+                    stats.parallel_caps,
+                    stats.floating_stubs
+                );
+            }
+            if let Some(hz) = fmax {
+                if let Some(rc) = stats.network {
+                    deck.parasitics = Some(std::sync::Arc::new(rc));
+                }
+                eprintln!(
+                    "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
+                    stats.eliminated, stats.branches.0, stats.branches.1
+                );
+            }
+        }
         for warning in deck.osdi_warnings(true) {
             if osdi_warnings.insert(warning.clone()) {
                 eprintln!("{warning}");
@@ -372,7 +520,34 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(start) = build_start {
             timings.build = start.elapsed();
         }
-        let nodes = if explicit_probes {
+        let stage = raw.first().map(|dest| dest.stage.0.clone());
+        let mut plot = if raw.is_empty() {
+            None
+        } else {
+            let (plots, signals) = raw::Plots::start(
+                &requests,
+                raw.iter_mut().map(|dest| &mut dest.file),
+                point,
+                &deck,
+                &circuit,
+                raw::Analysis::Tran,
+                // An empty selection lets Plots::start compute raw::defaults
+                // from this point's circuit, including newly added branches.
+                if explicit_probes {
+                    std::mem::take(&mut probes)
+                } else {
+                    Vec::new()
+                },
+            )?;
+            // RAW has a header per plot. A simultaneous XWF recording has
+            // one header, even when two sets of signals have equal width.
+            if recording.is_some() && !explicit_probes && probes != signals {
+                return Err("inconsistent sweep output columns".into());
+            }
+            probes = signals;
+            Some(plots)
+        };
+        let nodes = if explicit_probes || plot.is_some() {
             probes
                 .iter()
                 .map(|p| deck.resolve(p, &circuit))
@@ -430,10 +605,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             && ((!plan.template.has_control_output()
                 && !deck.measures.iter().any(|m| m.analysis == "tran")
                 && deck.four.is_empty()
-                && checkpoint.is_none()
+                && save_state.is_none()
                 && !flags.contains_key("--restart"))
                 || verify
-                || flags.contains_key("--wave-out"))
+                || flags.contains_key("--wave-out")
+                || plot.is_some())
         {
             if deck.save_currents() {
                 return Err(".option savecurrents: no named branch currents available".into());
@@ -444,7 +620,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if !stop.is_finite() || !dt.is_finite() {
             return Err("expected a finite .tran interval and stop time".into());
         }
-        let (mut config, mut four) = measurement_config(&deck, &circuit, &flags, stop)?;
+        let mut config = deck.noise_config(&circuit, &flags, stop)?;
+        config.reduced_newton = reduced_newton;
+        preset.configure_steps(&mut config, stop);
+        let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
             let kind = if flicker { "white + flicker" } else { "white" };
@@ -463,14 +642,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .reference_lines(point, &cards, &mut Default::default())
             })
             .transpose()?;
-        if let Some(preset) = flags.get("--errpreset") {
-            config.errpreset = preset.parse()?;
+        if let Some(errpreset) = flags.get("--errpreset") {
+            config.errpreset = errpreset.parse()?;
         }
         config.condense = condense.unwrap_or(config.condense);
-        config.step_ladder = step_ladder.unwrap_or(config.step_ladder);
+        config.step_ladder = step_ladder;
         config.chord_depth = chord_depth.unwrap_or(config.chord_depth);
         config.tral = tral;
         config.osdi_workers = workers;
+        // Checkpoints already mark an unobserved prefix as incomplete.
+        config.observe_trajectory_hash = profile || verify;
         let resistances = deck.resistances(&circuit)?;
         if point == 0 {
             if let Some(start) = load_start {
@@ -515,7 +696,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut pending = checkpoint::Pending::new(
             &deck,
-            checkpoint.as_deref(),
+            save_state.as_deref(),
             flags.get("--save-at").map(String::as_str),
             sim.time,
             stop,
@@ -560,8 +741,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut reference = None;
         if let Some(lines) = &reference_lines {
             if accepted_grid {
-                let (_, stage, _) = recording.as_ref().unwrap();
-                let path = stage.0.join("accepted");
+                let stage = recording
+                    .as_ref()
+                    .map(|(_, stage, _)| &stage.0)
+                    .or(stage.as_ref())
+                    .ok_or("missing waveform destination")?;
+                let path = stage.join("accepted");
                 staged = Some((io::BufWriter::new(fs::File::create(&path)?), path));
             } else {
                 reference = Some(run_reference(&sim, lines, &[])?);
@@ -572,12 +757,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut drive_inputs = Vec::new();
         let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
-        let mut row = vec![0.; labels.len()];
+        let mut row = vec![0.; coords.len() + 1 + probes.len()];
         row[..coords.len()].copy_from_slice(&coords);
         if let Some((writer, _, _)) = &mut recording {
             writer.start_run();
         }
-        let recording_wave = recording.is_some();
+        let recording_wave = recording.is_some() || plot.is_some();
         let mut emit = |row: &[f64], incoming: bool| -> Result<()> {
             let time = row[coords.len()];
             let values = &row[coords.len() + 1..];
@@ -606,6 +791,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             if let Some((writer, _, _)) = &mut recording {
                 writer.row(row)?;
+            }
+            if let Some(plot) = &mut plot {
+                plot.row(&row[coords.len()..])?;
             }
             Ok(())
         };
@@ -666,8 +854,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 TransientStart::capture(&sim),
                 sim.stats.accepted,
                 sim.stats.rejected,
+                sim.stats.rejection_reasons,
             )
         });
+        let start_time = sim.time;
+        let mut previous_time = start_time;
+        let (mut dt_min, mut dt_max, mut lte_peak) = (f64::INFINITY, 0_f64, 0_f64);
+        let mut dt_hit_max_step = 0_u64;
         let ((), transient) = timed(profile, "transient", || {
             advance(
                 &mut sim,
@@ -680,6 +873,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         r.observe(step);
                     }
                     if landing != Landing::Replay {
+                        if profile {
+                            // A modulation landing can replace the observed
+                            // dense segment with the tail of a replay.
+                            let h = sim.time - previous_time;
+                            dt_hit_max_step += u64::from(hit_max_step(
+                                previous_time,
+                                sim.time,
+                                sim.config.max_step,
+                            ));
+                            previous_time = sim.time;
+                            dt_min = dt_min.min(h);
+                            dt_max = dt_max.max(h);
+                            lte_peak = lte_peak.max(sim.stats.last_lte);
+                        }
                         pending.save(sim, measurements)?;
                     }
                     if accepted_grid {
@@ -746,8 +953,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 },
             )
         })?;
+        if let Some(plot) = plot {
+            plot.finish()?;
+        }
         let mut diagnostics = String::new();
-        if let Some((init, accepted, rejected)) = initial_counts {
+        if let Some((init, accepted, rejected, initial_reasons)) = initial_counts {
             let counts = init.counts(&sim);
             if export_counters {
                 if json.is_some() {
@@ -765,8 +975,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 }
                 let stats = sim.circuit.newton_timing();
                 let latency = sim.tral_stats();
+                let reduced = if sim.config.reduced_newton {
+                    " reduced_newton=true"
+                } else {
+                    ""
+                };
                 eprintln!(
-                    "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}",
+                    "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
                     sim.config.condense,
                     sim.config.step_ladder,
                     sim.config.chord_depth,
@@ -795,10 +1010,26 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     counts.lu_factorizations,
                     counts.lu_refactorizations,
                 );
+                // Match the rejected count above even when resuming a checkpoint.
+                let mut reasons = sim.stats.rejection_reasons;
+                reasons.newton -= initial_reasons.newton;
+                reasons.lte -= initial_reasons.lte;
+                reasons.bound_step -= initial_reasons.bound_step;
+                reasons.ringing -= initial_reasons.ringing;
+                reasons.other -= initial_reasons.other;
+                eprintln!("profile rejection_reasons {reasons}");
+                let steps = sim.stats.accepted - accepted;
+                let dt_mean = (sim.time - start_time) / steps.max(1) as f64;
                 eprintln!(
-                    "sim threads={workers} transient_s={:.9} trajectory_hash={:016x}",
-                    elapsed.as_secs_f64(),
-                    sim.trajectory_hash
+                    "profile dt_min={:.6e} dt_mean={dt_mean:.6e} dt_max={dt_max:.6e} max_step={:.6e} dt_hit_max_step={dt_hit_max_step} lte_peak={lte_peak:.6e} lte_rejected={} reltol={:e}",
+                    dt_min.min(dt_max), sim.config.max_step, reasons.lte, sim.config.rtol,
+                );
+                let digest = sim
+                    .trajectory_digest()
+                    .map_or_else(|| "unavailable".to_owned(), |hash| format!("{hash:016x}"));
+                eprintln!(
+                    "sim threads={workers} transient_s={:.9} trajectory_hash={digest}",
+                    elapsed.as_secs_f64()
                 );
             }
         }
@@ -894,6 +1125,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         writer.finish()?;
         fs::rename(stage.0.join("wave"), path)?;
     }
+    raw::Destination::publish_all(raw)?;
     if let Some(dest) = json {
         let report = if axes.is_empty() {
             format!("{}\n", reports[0])
@@ -1012,12 +1244,21 @@ pub(super) fn measurement_config(
     stop: f64,
 ) -> Result<(zams_solve::Config, Vec<crate::four::Reading>)> {
     let mut config = deck.noise_config(circuit, flags, stop)?;
+    let four = configure_measurements(deck, circuit, stop, &mut config)?;
+    Ok((config, four))
+}
+
+fn configure_measurements(
+    deck: &LoadedDeck,
+    circuit: &zams_solve::Circuit,
+    stop: f64,
+    config: &mut zams_solve::Config,
+) -> Result<Vec<crate::four::Reading>> {
     config.tral = Some(TralConfig::default());
     if deck.measures.iter().any(|m| m.analysis == "tran") {
-        limit_measurement_step(&mut config, circuit);
+        limit_measurement_step(config, circuit);
     }
-    let four = deck
-        .four
+    deck.four
         .iter()
         .map(|r| {
             crate::four::Reading::start(
@@ -1027,11 +1268,10 @@ pub(super) fn measurement_config(
                 deck,
                 stop,
                 circuit,
-                &mut config,
+                config,
             )
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((config, four))
+        .collect()
 }
 
 #[derive(PartialEq)]
@@ -1106,12 +1346,23 @@ pub(super) fn advance(
     Ok(())
 }
 
+// Match Simulator::trial_target when adding the ceiling rounds up and
+// the last legal endpoint is one representable instant earlier.
+fn hit_max_step(start: f64, end: f64, max_step: f64) -> bool {
+    let horizon = start + max_step;
+    end == if horizon - start > max_step {
+        horizon.next_down()
+    } else {
+        horizon
+    }
+}
+
 fn timed<T>(
     enabled: bool,
     phase: &str,
     run: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<Duration>)> {
-    use zams_solve::profiling::{Stage, StageTimings};
+    use zams_solve::profiling::{Integrate, Other, Stage, StageTimings};
     if !enabled {
         return Ok((run()?, None));
     }
@@ -1139,6 +1390,34 @@ fn timed<T>(
         "profile phase={phase} wall_s={:.9}{fields} closure_error_s={:.9}",
         wall.as_secs_f64(),
         wall.abs_diff(accounted).as_secs_f64()
+    );
+    // These sub-timers partition Other and are already included in the sum.
+    let [inverse, snapshot, flow, copy, sample, hash, misc] = [
+        Other::InverseNorm1,
+        Other::SnapshotRestore,
+        Other::PhysicalFlow,
+        Other::EndpointCopy,
+        Other::EndpointSample,
+        Other::TrajectoryHash,
+        Other::IntegrateMisc,
+    ]
+    .map(|other| timings.other_elapsed(other).as_secs_f64());
+    eprintln!(
+        "profile stage=Other inverse_norm_1_s={inverse:.9} snapshot_restore_s={snapshot:.9} physical_flow_s={flow:.9} endpoint_copy_s={copy:.9} endpoint_sample_s={sample:.9} trajectory_hash_s={hash:.9} integrate_misc_s={misc:.9}"
+    );
+    let [setup, history, newton, crossings, ringing, events, commit, unscoped] = [
+        Integrate::TrialSetup,
+        Integrate::StageHistory,
+        Integrate::Newton,
+        Integrate::ChargeCrossings,
+        Integrate::Ringing,
+        Integrate::Events,
+        Integrate::Commit,
+        Integrate::Unscoped,
+    ]
+    .map(|part| timings.integrate_elapsed(part).as_secs_f64());
+    eprintln!(
+        "profile stage=IntegrateMisc trial_setup_s={setup:.9} stage_history_s={history:.9} newton_s={newton:.9} charge_crossings_s={crossings:.9} ringing_s={ringing:.9} events_s={events:.9} commit_s={commit:.9} unscoped_s={unscoped:.9}"
     );
     Ok((result, Some(wall)))
 }
@@ -1457,6 +1736,299 @@ impl<R: BufRead> Reference<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reduced_mx_relaxes_tight_deck_step_limits() -> Result<()> {
+        for tran in ["1p 4n", "10p 4n 0 1p", "1p 4n 0 10p"] {
+            let deck = zams_solve::parse_spice_str(
+                &format!("step policy\nR1 a 0 1k\n.option reltol=1e-4\n.tran {tran}\n.end\n"),
+                None,
+            )?;
+            let (_, stop) = deck.tran.unwrap();
+            let base = deck.transient_config()?;
+            for args in [
+                "",
+                "--preset cx",
+                "--preset cx --reduced-newton on",
+                "--preset ax",
+                "--preset ax --tral on --rc-fmax 10G",
+                "--preset mx --reduced-newton off",
+                "--preset mx --tral off",
+                "--preset mx",
+            ] {
+                let mut flags =
+                    parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+                let (preset, _, _) = apply_preset(&mut flags)?;
+                let mut config = base.clone();
+                config.reduced_newton = newton_and_step_ladder(&flags)?.0;
+                preset.configure_steps(&mut config, stop);
+                assert_eq!(
+                    config.reduced_step_control,
+                    config.reduced_newton
+                        && (args.contains("--preset ax") || args.contains("--preset mx"))
+                );
+                let relax = matches!(args, "--preset mx" | "--preset mx --tral off")
+                    && !tran.ends_with("0 10p");
+                let expected = if relax {
+                    2. * base.max_step
+                } else {
+                    base.max_step
+                };
+                assert_eq!(config.max_step, expected, "{args} .tran {tran}");
+                assert_eq!(config.initial_step.to_bits(), base.initial_step.to_bits());
+                assert_eq!(config.rtol.to_bits(), 1e-4_f64.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_fourfold_ceiling_keeps_at_least_1024_intervals() {
+        use zams_solve::Config;
+        let base = Config {
+            max_step: 1.,
+            reduced_newton: true,
+            ..Default::default()
+        };
+        for (stop, mx) in [
+            (8192., 4.),
+            (4096., 4.),
+            (4096_f64.next_down(), 2.),
+            (2048., 2.),
+            (2047., 1.),
+        ] {
+            for preset in [Preset::Cx, Preset::Ax, Preset::Mx] {
+                let mut config = base.clone();
+                preset.configure_steps(&mut config, stop);
+                assert_eq!(config.max_step, if preset == Preset::Mx { mx } else { 1. });
+            }
+        }
+        for mut config in [
+            Config {
+                adaptive: false,
+                ..base.clone()
+            },
+            Config {
+                reduced_newton: false,
+                ..base.clone()
+            },
+            Config {
+                rtol: 1e-3,
+                ..base.clone()
+            },
+            Config {
+                white_noise_seed: Some(42),
+                ..base.clone()
+            },
+            Config {
+                noise_fmax: Some(1.),
+                ..base
+            },
+        ] {
+            Preset::Mx.configure_steps(&mut config, 8192.);
+            assert_eq!(config.max_step, 1.);
+        }
+    }
+
+    #[test]
+    fn profile_counts_rounded_ceiling_but_excludes_shortened_steps() {
+        assert!(hit_max_step(0., 1., 1.));
+        assert!(!hit_max_step(0., 1_f64.next_down(), 1.));
+        let start = 2f64.powi(38);
+        let ceiling = 0.9999847412109375;
+        let horizon = start + ceiling;
+        assert!(horizon - start > ceiling);
+        assert!(hit_max_step(start, horizon.next_down(), ceiling));
+        assert!(!hit_max_step(
+            start,
+            horizon.next_down().next_down(),
+            ceiling
+        ));
+        assert!(!hit_max_step(start, horizon, ceiling));
+    }
+
+    #[test]
+    fn transient_preset_defaults_and_explicit_overrides() -> Result<()> {
+        let parse = |args: &str| -> Result<_> {
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            let (preset, fmax, _) = apply_preset(&mut flags)?;
+            Ok((
+                (preset != Preset::Cx, fmax),
+                newton_and_step_ladder(&flags)?,
+                crate::on_off(&flags, "--tral")?,
+            ))
+        };
+        assert_eq!(parse("")?, ((false, None), (false, false), None));
+        assert_eq!(parse("--preset cx")?, parse("")?);
+        assert_eq!(
+            parse("--preset ax")?,
+            ((true, None), (true, true), Some(false))
+        );
+        assert_eq!(
+            parse("--preset mx")?,
+            ((true, Some(1e10)), (true, true), Some(true))
+        );
+        assert_eq!(
+            parse("--tral off --rc-fmax 3G --preset mx --reduced-newton off")?,
+            ((true, Some(3e9)), (false, false), Some(false))
+        );
+        assert_eq!(
+            parse("--step-ladder off --preset ax --tral on")?,
+            ((true, None), (true, false), Some(true))
+        );
+        assert_eq!(parse("--rc-fmax 1e8")?.0, (false, Some(1e8)));
+        for invalid in [
+            "--preset other",
+            "--rc-fmax 0",
+            "--rc-fmax -1",
+            "--preset mx --rc-fmax NaN",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_cx_and_reduced_newton_off_preserve_transient_zero_ulp() -> Result<()> {
+        use zams_solve::{CircuitBuilder, Config, Source, GROUND};
+        let run = |args: &str, workers| -> Result<Vec<u64>> {
+            let args = format!("{args} --threads {workers}");
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            let (preset, fmax, _) = apply_preset(&mut flags)?;
+            assert!(preset == Preset::Cx && fmax.is_none() && !flags.contains_key("--chord-depth"));
+            let (reduced_newton, step_ladder) = newton_and_step_ladder(&flags)?;
+            assert!(!reduced_newton && !step_ladder);
+            let h = 2f64.powi(-30);
+            let mut b = CircuitBuilder::new();
+            let pin = b.node("pin");
+            let mid = b.node("mid");
+            b.current(GROUND, pin, Source::Pwl(vec![(0., 0.), (8. * h, 1e-4)]));
+            b.diode(pin, GROUND, 1e-6, 0.026);
+            b.resistor(pin, mid, 100.);
+            b.resistor(mid, GROUND, 100.);
+            b.capacitor(mid, GROUND, 1e-12);
+            let config = Config {
+                reduced_newton,
+                step_ladder,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                osdi_workers: crate::analysis::threads(&flags)?,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            while sim.time < 8. * h {
+                let step = sim.step(8. * h)?.0;
+                trace.push(step.end.to_bits());
+                trace.extend(
+                    step.stage
+                        .iter()
+                        .chain(step.last.iter())
+                        .map(|v| v.to_bits()),
+                );
+            }
+            Ok(trace)
+        };
+        let baseline = run("", 1)?;
+        for workers in [1, 12, 20] {
+            for args in ["", "--preset cx", "--reduced-newton off"] {
+                assert_eq!(run(args, workers)?, baseline, "{args} --threads {workers}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn osdi_bypass_preset_defaults_respect_explicit_switches() -> Result<()> {
+        let parse = |args: &str| -> Result<_> {
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            apply_preset(&mut flags)?;
+            crate::on_off(&flags, "--osdi-bypass")
+        };
+        assert_eq!(parse("")?, None);
+        // Reduced Newton must not implicitly opt the circuit into OSDI bypass.
+        for preset in ["cx", "ax", "mx"] {
+            assert_eq!(parse(&format!("--preset {preset}"))?, None);
+            assert_eq!(parse(&format!("--preset {preset} --reduced-newton"))?, None);
+            assert_eq!(
+                parse(&format!("--reduced-newton off --preset {preset}"))?,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_chord_depth_and_tral_radius_respect_overrides() -> Result<()> {
+        let parse = |args: &str| -> Result<_> {
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            let (_, _, tral) = apply_preset(&mut flags)?;
+            Ok((
+                flags.remove("--chord-depth"),
+                tral.rho_v,
+                crate::on_off(&flags, "--tral-certify")?,
+            ))
+        };
+        let radius = TralConfig::default().rho_v;
+        assert_eq!(parse("")?, (None, radius, None));
+        assert_eq!(parse("--preset cx")?, parse("")?);
+        assert_eq!(parse("--preset ax")?, (Some("3".into()), radius, None));
+        assert_eq!(
+            parse("--preset mx")?,
+            (Some("3".into()), 2.5e-4, Some(false))
+        );
+        assert_eq!(
+            parse("--chord-depth 1 --preset mx --tral-certify on")?,
+            (Some("1".into()), 2.5e-4, Some(true))
+        );
+        assert_eq!(
+            parse("--preset ax --chord-depth 4")?.0.as_deref(),
+            Some("4")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_newton_switch_defaults_off_and_accepts_bare_or_explicit_values() -> Result<()> {
+        let parse = |args: &[&str]| -> Result<bool> {
+            let flags = parse_sim_flags(args.iter().map(|&s| s.to_owned()).collect())?.unwrap();
+            Ok(newton_and_step_ladder(&flags)?.0)
+        };
+        assert!(!parse(&[])?);
+        assert!(parse(&["--reduced-newton", "--profile"])?);
+        assert!(parse(&["--reduced-newton", "on"])?);
+        assert!(!parse(&["--reduced-newton", "off"])?);
+        assert!(parse(&["--reduced-newton", "yes"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn step_ladder_follows_reduced_newton_unless_explicitly_set() -> Result<()> {
+        let parse = |args: &[&str]| {
+            let flags = parse_sim_flags(args.iter().map(|&s| s.to_owned()).collect())?.unwrap();
+            newton_and_step_ladder(&flags)
+        };
+        assert_eq!(parse(&[])?, (false, false));
+        assert_eq!(parse(&["--reduced-newton", "off"])?, (false, false));
+        assert_eq!(parse(&["--reduced-newton"])?, (true, true));
+        assert_eq!(parse(&["--reduced-newton", "on"])?, (true, true));
+        assert_eq!(
+            parse(&["--reduced-newton", "on", "--step-ladder", "off"])?,
+            (true, false)
+        );
+        assert_eq!(
+            parse(&["--step-ladder", "on", "--reduced-newton", "off"])?,
+            (false, true)
+        );
+        assert_eq!(parse(&["--step-ladder"])?, (false, true));
+        assert!(parse(&["--reduced-newton", "--step-ladder", "yes"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn startup_timings_preserve_integer_nanoseconds() {

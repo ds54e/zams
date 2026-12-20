@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// change and each ground-referenced or flow unknown independently. Age is measured in accepted integration steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TralConfig {
+    /// Maximum radius. Reduced Newton may tighten it for charge curvature.
     pub rho_v: f64,
     pub max_latent_steps: u32,
     pub enable_incremental_scatter: bool,
@@ -25,6 +26,61 @@ impl Default for TralConfig {
             enable_incremental_scatter: true,
             certify: false,
         }
+    }
+}
+
+// Presets are expanded before entering the solver. Only mx requests this
+// radius with reduced Newton. Leave the default TRAL calibration unchanged.
+pub(crate) const MX_RADIUS: f64 = 2.5e-4;
+
+/// Rolling defect count per eight accepted steps. Seven two-bit counts
+/// plus the current sample suffice. Four wakes in any one sample already
+/// reach the threshold, even if all other samples were zero. A disjoint
+/// range of values holds the countdown while exact steps are cheaper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DefectGovernor(pub(crate) usize);
+
+impl DefectGovernor {
+    const WINDOW: usize = 8;
+    const PAUSED: usize = 1 << (2 * (Self::WINDOW - 1));
+    const PROBE_INTERVAL: usize = 256;
+    pub(crate) const MAX_STATE: usize = Self::PAUSED + Self::PROBE_INTERVAL - 2;
+
+    pub(crate) fn paused(self) -> bool {
+        self.0 >= Self::PAUSED
+    }
+
+    // The last exact step must capture fresh anchors for the probe.
+    pub(crate) fn seed_probe(self) -> bool {
+        self.0 == Self::PAUSED
+    }
+
+    pub(crate) fn accepted(self, wakes: u64) -> Self {
+        if self.seed_probe() {
+            return Self::default();
+        }
+        if self.paused() {
+            return Self(self.0 - 1);
+        }
+        let mut history = self.0;
+        if wakes >= (Self::WINDOW / 2) as u64 {
+            return Self::pause();
+        }
+        let mut total = wakes as usize;
+        while history != 0 {
+            total += history & 3;
+            history >>= 2;
+        }
+        if total >= Self::WINDOW / 2 {
+            Self::pause()
+        } else {
+            Self(((self.0 << 2) | wakes as usize) & (Self::PAUSED - 1))
+        }
+    }
+
+    fn pause() -> Self {
+        // Probe on the 256th acceptance following the threshold.
+        Self(Self::MAX_STATE)
     }
 }
 
@@ -134,6 +190,64 @@ impl Anchor {
                     (g != 0. || c != 0.).then_some((slot, g.to_bits(), c.to_bits()))
                 })
             )
+    }
+
+    // For a quadratic law through zero, J*v - f is exactly its
+    // quadratic component. Use that as a curvature estimate, scaling
+    // current and charge independently. This is a wake heuristic only.
+    // Recompute from immutable checkpoint data so a retry cannot train it.
+    pub(crate) fn calibrated_radius(&self, ceiling: f64, tolerances: [f64; 3], k: f64) -> f64 {
+        let [reltol, abstol, vntol] = tolerances;
+        let mut scale = 0.0_f64;
+        let mut magnitude = [0.0_f64; 2];
+        let mut offset = [0.0_f64; 2];
+        let mut stage_ratio = 1.0_f64;
+        for (i, (&[mut v, f, q], intercept)) in self.rows.iter().zip(&self.intercept).enumerate() {
+            if let Some(g) = self.gauge.as_ref().filter(|g| g.potential[i]) {
+                v -= self.rows[g.reference][0];
+            }
+            scale = scale.max(v.abs());
+            if ceiling == MX_RADIUS {
+                // Form the signed stage defect on each row before reducing.
+                // A large current elsewhere must not hide a weak KCL row.
+                let defect = (intercept[0] + k * intercept[1]).abs();
+                let budget = abstol + reltol * f.abs();
+                if defect > budget {
+                    stage_ratio = stage_ratio.min(budget / defect);
+                }
+            }
+            for (j, value) in [f, q].into_iter().enumerate() {
+                magnitude[j] = magnitude[j].max(value.abs());
+                offset[j] = offset[j].max(intercept[j].abs());
+            }
+        }
+        // Below one trust radius the anchor cannot resolve curvature
+        // over the requested excursion. Keep the configured small-signal
+        // region and its normal endpoint checks.
+        if scale <= ceiling {
+            return ceiling;
+        }
+        let mut radius = ceiling;
+        for (value, intercept) in magnitude.into_iter().zip(offset) {
+            if intercept > reltol * value {
+                let estimate = scale * (reltol * value / intercept).sqrt();
+                radius = radius.min(estimate.max(vntol));
+            }
+        }
+        // Preserve the static calibration. In a transient, the curvature
+        // defect in Q contributes |k| * |dQ| to KCL. Compare that estimate
+        // with the current budget, excluding any common DC charge in history.
+        radius = radius.max(0.5 * ceiling);
+        if stage_ratio < 1. {
+            radius = radius.min((scale * stage_ratio.sqrt()).max(vntol));
+        }
+        let dynamic = k.abs() * offset[1];
+        let budget = abstol + reltol * magnitude[0];
+        if dynamic > budget {
+            let estimate = scale * (budget / dynamic).sqrt();
+            radius = radius.min(estimate.max(vntol));
+        }
+        radius
     }
 
     pub(crate) fn in_region(
@@ -276,11 +390,58 @@ impl Baseline {
 pub(crate) struct TralImage {
     pub(crate) step: u64,
     pub(crate) anchors: Arc<[Option<Arc<Anchor>>]>,
+    // Last accepted step to keep each woken instance active. The trial
+    // copies this array only on a defect, so rejection cannot age a wake.
+    pub(crate) cooldown_until: Option<Arc<[u64]>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mx_stage_radius_combines_signed_defects_on_the_same_row() {
+        let anchor = Anchor {
+            step: 1,
+            gmin: 0.,
+            bound: None,
+            gauge: None,
+            rows: vec![[1., 0., 0.], [0., 1., 0.]],
+            terms: vec![],
+            intercept: vec![[1., 0.5], [0., 0.]],
+        };
+        let tolerances = [1e-4, 1e-10, 1e-6];
+        let radius = |k| anchor.calibrated_radius(MX_RADIUS, tolerances, k);
+        assert_eq!(radius(0.), 1e-5);
+        assert_eq!(radius(2.), (1e-10_f64 / 2.).sqrt());
+        // Cancellation may relax the stage check only within the existing
+        // separate static and charge bounds.
+        assert_eq!(radius(-2.), 0.5 * MX_RADIUS);
+        assert_eq!(radius(2e4), tolerances[2]);
+        assert_eq!(anchor.calibrated_radius(1e-3, tolerances, 2.), 0.5e-3);
+    }
+
+    #[test]
+    fn mx_defect_window_counts_multiple_wakes_and_expires_old_samples() {
+        let mut g = DefectGovernor::default();
+        for wakes in [2, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0] {
+            g = g.accepted(wakes);
+            assert!(!g.paused());
+        }
+        // Only the two recent wakes remain in the eight-step window.
+        g = g.accepted(2);
+        for i in 1..256 {
+            assert!(g.paused());
+            assert_eq!(g.seed_probe(), i == 255);
+            g = g.accepted(0);
+        }
+        assert_eq!(g, DefectGovernor::default());
+        for _ in 0..1024 {
+            g = g.accepted(0);
+        }
+        assert!(!g.paused());
+        assert!(g.accepted(u64::MAX).paused());
+    }
 
     #[test]
     fn projected_voltage_span_and_flow_have_independent_limits() {

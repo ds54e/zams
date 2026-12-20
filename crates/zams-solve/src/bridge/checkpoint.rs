@@ -441,8 +441,8 @@ impl Timeline {
         let left = &self.anchor;
         w.time(left.at);
         w.word(self.committed_hash());
-        // Capture the anchor's LU promotion flags, even if lookahead has
-        // since promoted another pattern. Leave the live caches intact.
+        // Both LU promotion and affine probe anchors belong to the sealed
+        // mark. Leave the live lookahead caches intact.
         let disk = self.sim.disk_replay(&left.state)?.save_bridge_group()?;
         w.blob(&disk);
         // A tag distinct from either legacy successor flag introduces the
@@ -722,3 +722,77 @@ impl Queued {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn affine_probe_rollback_and_checkpoint_lookahead_are_bit_exact() -> Result<()> {
+    use crate::{linear::Backend, Circuit, Config, Method};
+
+    let bank = Circuit::driven_probe_bank()?;
+    let run = |osdi_workers| -> Result<_> {
+        let start = || {
+            let sim = Simulator::new(
+                bank.worker_clone()?,
+                Config {
+                    backend: Backend::Sparse,
+                    method: Method::Gear2,
+                    chord_depth: 2,
+                    adaptive: false,
+                    initial_step: 1.,
+                    max_step: 1.,
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            AnalogSolverBridge::new(sim, 1., 8)
+        };
+        let bits = |sim: &Simulator| {
+            let mut bits = vec![sim.time.to_bits(), sim.trajectory_hash];
+            bits.extend(sim.x.iter().map(|v| v.to_bits()));
+            for group in sim.circuit.probe_biases() {
+                bits.push(group.len() as u64);
+                for (id, bias) in group {
+                    bits.push(id as u64);
+                    bits.extend(bias.iter().map(|v| v.to_bits()));
+                }
+            }
+            bits
+        };
+        let mut live = start()?;
+        live.seal(SvTick(2), PhysTime::at(SvTick(2)))?;
+        let g = &mut live.groups[0];
+        let mark = g.anchor.state.clone();
+        let saved = bits(&g.sim);
+        let biases = g.sim.circuit.probe_biases();
+        assert!(!biases[1].is_empty());
+        let mut warm = Vec::new();
+        for _ in 0..4 {
+            g.step()?;
+            warm.push(bits(&g.sim));
+        }
+        assert_ne!(g.sim.circuit.probe_biases()[1], biases[1]);
+        assert_eq!(bits(&g.sim.replay(&mark)?), saved);
+        assert_eq!(bits(&g.sim.disk_replay(&mark)?), saved);
+        assert_eq!(&bits(&g.sim), warm.last().unwrap());
+
+        let image = live.checkpoint()?;
+        let mut resumed = start()?;
+        resumed.restore_checkpoint(&image)?;
+        assert!(live.lookahead_frontier().eq(resumed.lookahead_frontier()));
+        let restored = &resumed.groups[0];
+        assert_eq!(bits(&restored.sim.replay(&restored.anchor.state)?), saved);
+        assert_eq!(&bits(&restored.sim), warm.last().unwrap());
+
+        let sim = &mut live.groups[0].sim;
+        sim.restore(&mark)?;
+        assert_eq!(bits(sim), saved);
+        for expected in &warm {
+            sim.step(8.)?;
+            assert_eq!(&bits(sim), expected);
+        }
+        Ok(warm)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}

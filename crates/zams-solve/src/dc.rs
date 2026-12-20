@@ -187,6 +187,10 @@ impl Leaf {
                 }
             }
         }
+        // Reuse the DC graph before peeling changes the degrees. Capacitive
+        // taps are open, and source, control and device pins are protected.
+        core.series_gmin
+            .get_or_init(|| series_shunts(core, &protected, &degree, &edge_xor));
         let mut ready: BinaryHeap<_> = (0..pattern.dim())
             .filter(|&i| !protected[i] && degree[i] == 1)
             .map(Reverse)
@@ -237,6 +241,56 @@ impl Leaf {
         entries[self.diagonal].1 += self.conductance;
         entries[self.coupling].1 = -self.conductance;
     }
+}
+
+// Shunting every interior of a long series run turns it into an attenuator.
+// For equal sections the decaying mode is exp(-k * acosh(1 + gR/2)).
+// At 1 mS and 50 ohms it reaches subnormal voltages in ~3200 sections.
+// A failed backward-error check then sends DC through the other portfolio
+// lanes and their native-history replays. Regularize the endpoints instead
+// on the first Gmin path. Keep all physical rows and the clean polish.
+fn series_shunts(
+    core: &Core,
+    protected: &[bool],
+    degree: &[usize],
+    edge_xor: &[usize],
+) -> Option<Arc<[Node]>> {
+    // Leave short local access networks on the ordinary continuation path.
+    const MIN_RUN: usize = 128;
+    if core.gmin_nodes.len() < MIN_RUN {
+        return None;
+    }
+    let interior = |i: usize| !protected[i] && degree[i] == 2;
+    let mut omit = vec![false; degree.len()];
+    let mut run = Vec::new();
+    // Enter only from a boundary. Each edge is visited at most twice,
+    // and isolated cycles retain their shunts. XOR selects the other edge.
+    for (edge, &(p, n, ..)) in core.linear_branches.iter().enumerate() {
+        if p == GROUND || n == GROUND || interior(p.0) == interior(n.0) {
+            continue;
+        }
+        let mut node = if interior(p.0) { p } else { n };
+        let mut incoming = edge;
+        run.clear();
+        while interior(node.0) && !omit[node.0] {
+            run.push(node);
+            incoming ^= edge_xor[node.0];
+            let (a, b, ..) = core.linear_branches[incoming];
+            node = if a == node { b } else { a };
+        }
+        if run.len() >= MIN_RUN {
+            for i in &run {
+                omit[i.0] = true;
+            }
+        }
+    }
+    omit.contains(&true).then(|| {
+        core.gmin_nodes
+            .iter()
+            .copied()
+            .filter(|i| !omit[i.0])
+            .collect()
+    })
 }
 
 // Stiff access resistances can dominate both the intrinsic and terminal
@@ -559,6 +613,22 @@ impl StiffIslands {
 }
 
 impl Circuit {
+    // Test the rounded update, just as Newton does after adding the
+    // correction. This is a conservative screen for the unlimited DC
+    // check, including native voltage jitter. The late plateau probe can
+    // accept a larger update, so certify all of its solves.
+    pub(super) fn dc_candidate(&self, x: &[f64], delta: &[f64], eq: Equation, iter: usize) -> bool {
+        if !self.traits().osdi && iter >= 12 {
+            return true;
+        }
+        x.iter().zip(delta).enumerate().all(|(i, (&old, &step))| {
+            let y = old + step;
+            let change = (y - old).abs();
+            change <= self.state_atol(i, 1e-12) + 1e-10 * y.abs()
+                || self.dc_voltage_jitter(eq, iter, i, change)
+        })
+    }
+
     // These intermediate solves only produce Newton seeds. Requiring the
     // final ABSTOL on every continuation step can stall a path before it
     // reaches full bias. Every candidate must still pass dc_converged.
@@ -808,6 +878,16 @@ impl Circuit {
             pool.restore(&history)?;
         }
         result
+    }
+
+    fn use_series_gmin(&self) -> bool {
+        self.core.series_gmin.get().is_some_and(Option::is_some)
+            && self.core.shorts.is_empty()
+            && self.switches.is_empty()
+            && self.drivers.is_empty()
+            && self.core.norton_ports.is_empty()
+            && !self.has_delay_history()
+            && self.channels.is_empty()
     }
 
     fn dc_blocks(&self) -> Result<&Blocks> {
@@ -1371,7 +1451,7 @@ impl Circuit {
             _ => (1, workers),
         };
         let plan = backend.limited_workers(inner_workers);
-        let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant| {
+        let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant, terms| {
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
             let root = search.lane(guess, index, deferred_cold_scc);
             let elapsed = start.elapsed();
@@ -1384,8 +1464,19 @@ impl Circuit {
         };
         let result = (|| {
             let mut next = 0;
+            let mut series_gmin = terms.clean() && self.use_series_gmin();
             while next < LANES {
-                let count = outer_lanes.min(LANES - next);
+                let terms = DcTerms {
+                    series_gmin,
+                    ..terms
+                };
+                // Give the endpoint-shunted solve one pass before launching
+                // speculative whole-network continuations on long RC runs.
+                let count = if series_gmin {
+                    1
+                } else {
+                    outer_lanes.min(LANES - next)
+                };
                 let stops = [const { AtomicBool::new(false) }; LANES];
                 let mut candidates = vec![None; count];
                 crate::linear::parallel(&mut candidates, count, 1, |offset, slot| {
@@ -1393,7 +1484,7 @@ impl Circuit {
                         let start = Instant::now();
                         let result = self.worker_clone().and_then(|worker| {
                             worker.set_osdi_workers(inner_workers);
-                            run(&worker, next + offset, &stops[offset], start)
+                            run(&worker, next + offset, &stops[offset], start, terms)
                                 .map(|(root, steps)| (root, steps, worker.dc_stats().iterations))
                         });
                         if result.is_ok() || result.as_ref().is_err_and(is_fatal_osdi_error) {
@@ -1435,7 +1526,7 @@ impl Circuit {
                         }
                         _ if self.stateful() => {
                             self.native_restore(history)?;
-                            match run(self, index, stop, Instant::now()) {
+                            match run(self, index, stop, Instant::now(), terms) {
                                 Ok((root, steps)) => {
                                     self.native_restore(history)?;
                                     self.dc_balanced(t, &root, terms)?
@@ -1455,6 +1546,12 @@ impl Circuit {
                         w.dc_stats.iterations += iterations;
                         return Ok(root);
                     }
+                }
+                if series_gmin {
+                    // On a miss (including failed verification), retry from
+                    // the original seed with the full set of shunts.
+                    series_gmin = false;
+                    next = 0;
                 }
             }
             if let AmsError::ProtocolViolation(message) = &mut cause {
@@ -2390,6 +2487,59 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn reduced_dc_continuation_checks_the_released_bias() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("out");
+        b.resistor(p, GROUND, 1000.);
+        b.current(GROUND, p, Source::Dc(1e-3));
+        b.diode(p, GROUND, 1e-10, 0.026);
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        let mut reference = None;
+        for enabled in [false, true] {
+            let mut c = c.worker_clone()?;
+            c.reduced_newton = enabled;
+            let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+            let warm = path.sources(&[0.], 0.125, 1e-3)?;
+            assert!(path.steps.sources > 1);
+            let x = path.newton(&warm, DcTerms::CLEAN)?;
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            let w = c.workspace.lock().unwrap();
+            assert_eq!(!w.newton_scratch.dc_csc.is_empty(), enabled);
+            assert_eq!(*reference.get_or_insert(x[0].to_bits()), x[0].to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_gmin_keeps_terminals_injections_and_short_runs() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let nodes: Vec<_> = (0..=520).map(|_| b.private_node()).collect();
+        for pair in nodes.windows(2) {
+            b.resistor(pair[0], pair[1], 50.);
+        }
+        b.capacitor(nodes[64], nodes[320], 1e-15);
+        b.current(GROUND, nodes[256], Source::Dc(1e-6));
+        b.mos1(Mos1::new(
+            crate::MosType::Nmos,
+            nodes[0],
+            nodes[512],
+            GROUND,
+            GROUND,
+        ));
+        let c = b.build()?;
+        let terms = DcTerms {
+            series_gmin: true,
+            ..DcTerms::CLEAN
+        };
+        let mut expected = vec![nodes[0], nodes[256]];
+        expected.extend_from_slice(&nodes[512..]);
+        assert_eq!(terms.shunts(&c.core), expected);
+        assert_eq!(DcTerms::CLEAN.shunts(&c.core), nodes);
+        Ok(())
+    }
 
     #[test]
     fn gmin_floor_releases_to_the_original_weak_conductance() -> Result<()> {

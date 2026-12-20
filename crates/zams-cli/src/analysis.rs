@@ -1,4 +1,5 @@
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
+use crate::wave::raw;
 use crate::{number, parse_flags, Result};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -38,6 +39,9 @@ fn mismatch(command: &str) -> bool {
 
 type Flags = BTreeMap<String, String>;
 
+// Sweep workers receive the CLI flags. This private prefix cannot be a CLI flag.
+const CONTROL_DESTINATION: &str = "control destination ";
+
 const COMMON_HELP: &str =
     "  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --param-seed N       Seed for Gaussian deck parameters (default 0)
@@ -52,8 +56,8 @@ const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point i
   --source NAME --start X --stop Y --step D   Override the deck sweep.
   --probe EXPR          Select v(node) or i(branch).
   --instance NAME       Select one flattened device for the operating-point table.
-Choose either --probe or --instance. With neither flag, .op and .dc decks default
-to the device table unless .option savecurrents selects named branch currents.
+Choose either --probe or --instance. Without --probe or --raw-out, .op and .dc
+decks default to the device table unless .option savecurrents selects branch currents.
 Sweep values are volts or amperes. Stepped sweeps stop on the step grid.
 For .dc SRC LIST VALUE ..., points run in the order given, including repeats.
 DC AVG, RMS and INTEG weight each segment by the absolute change in source value.
@@ -70,7 +74,7 @@ const GM_ID_HELP: &str = "Tabulate gm/|Id| and operating-point variables over th
   --instance NAME       Select one flattened instance (default all)
   --source NAME --start X --stop Y --step D   Override the deck sweep.";
 const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its AC phasors.
-  --probe EXPR          Required v(node) or i(branch)
+  --probe EXPR          Select v(node) or i(branch) (required unless using --raw-out)
   --source NAME         Apply a unit AC phasor (1 V or 1 A, zero phase)
   --start HZ            First frequency (alone for a single frequency)
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
@@ -372,6 +376,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
+        if matches!(command, "dc" | "ac") {
+            &["--raw-out", "--raw-ascii"][..]
+        } else {
+            &[]
+        },
         specific,
         typed_flags,
     ]
@@ -411,8 +420,23 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
   --top MODULE          Select the top module in the typed VAMS source"
             );
         }
+        if matches!(command, "dc" | "ac") {
+            println!("\n{}", crate::help::RAW_HELP);
+            println!("{}", crate::sim::control::HELP);
+            if command == "dc" {
+                println!("--raw-out cannot be combined with --instance or --op-info.");
+            } else {
+                println!("AC plots store real and imaginary pairs, including the frequency scale.");
+            }
+        }
         return Ok(());
     };
+    raw::validate_flags(&flags)?;
+    if flags.contains_key("--raw-out")
+        && (flags.contains_key("--instance") || flags.contains_key("--op-info"))
+    {
+        return Err("--raw-out cannot be combined with --instance or --op-info".into());
+    }
     if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--instance") {
         return Err("dc cannot combine --probe and --instance".into());
     }
@@ -515,13 +539,30 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             template.continue_dc_source();
         }
     }
+    let mc_transient = mc_analysis == Some("tran");
+    let requests = if matches!(command, "dc" | "ac") {
+        let outputs = crate::sim::control::requests(&cards, &flags)?;
+        // Active destinations are already checked by sweep::run. Carry
+        // existing, overridden declarations through guarded includes too.
+        for (i, path) in outputs.declared.iter().enumerate() {
+            if path.try_exists()? {
+                flags.insert(
+                    format!("{CONTROL_DESTINATION}{i}"),
+                    path.to_str().ok_or("invalid .control output path")?.into(),
+                );
+            }
+        }
+        outputs.requests
+    } else {
+        Vec::new()
+    };
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
     if !matches!(command, "four" | "fft" | "tranmatch")
         && !shooting
         && !flags.contains_key("--periodic")
-        && mc_analysis != Some("tran")
+        && !mc_transient
     {
         plan.line_domain = crate::mtline::Domain::Frequency;
     }
@@ -538,7 +579,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         1
     };
-    sweep::run(&plan, command, &flags, json, budget)
+    sweep::run(&plan, command, &flags, json, budget, requests)
 }
 
 /// Use the shooting card's scoped probe and frequency grid for the HB engine.
@@ -573,6 +614,11 @@ fn run_point(
     table: &mut Table,
     frequency_workers: usize,
 ) -> Result<()> {
+    for (key, path) in flags {
+        if key.starts_with(CONTROL_DESTINATION) && deck.inputs.contains(Path::new(path)) {
+            return Err(format!(".control output would overwrite input {path}").into());
+        }
+    }
     if matches!(command, "four" | "fft") {
         return four_table(deck, flags, table, command == "fft");
     }
@@ -603,7 +649,10 @@ fn run_point(
     if matches!(command, "ac" | "noise" | "stb") {
         return lti::run(command, &deck, flags, table, frequency_workers);
     }
-    if matches!(command, "op" | "gm-id") || (command == "dc" && !flags.contains_key("--probe")) {
+    if command == "dc" && (flags.contains_key("--probe") || !table.requests.is_empty()) {
+        return dc(deck, flags, table, frequency_workers);
+    }
+    if matches!(command, "op" | "gm-id" | "dc") {
         let sweep = if command == "op" {
             None
         } else {
@@ -634,11 +683,7 @@ fn run_point(
             },
         );
     }
-    let probe = Probe::parse(required(flags, "--probe")?)?;
-    match command {
-        "dc" => dc(deck, &probe, flags, table, frequency_workers),
-        _ => unreachable!(),
-    }
+    unreachable!()
 }
 
 fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> Result<()> {
@@ -840,9 +885,50 @@ pub(crate) struct Table {
     prefix: String,
     columns: Vec<String>,
     rows: String,
+    waveform_rows: Option<Vec<Option<f64>>>,
+    run: usize,
+    requests: std::sync::Arc<[raw::Request]>,
+    raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
+    op_requests: std::sync::Arc<[raw::Request]>,
+    op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,
 }
 impl Table {
+    fn waveform_probes(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        flags: &Flags,
+        analysis: raw::Analysis<'_>,
+    ) -> Result<(Vec<Probe>, Vec<zams_solve::Node>)> {
+        let probes = if self.requests.is_empty() {
+            vec![Probe::parse(required(flags, "--probe")?)?]
+        } else {
+            let explicit = flags
+                .get("--probe")
+                .into_iter()
+                .flat_map(|list| crate::deck::probe::list(list))
+                .map(Probe::parse)
+                .collect::<Result<Vec<_>>>()?;
+            let (plots, probes) = raw::Plots::start(
+                &self.requests,
+                std::iter::repeat_with(|| std::io::Cursor::new(Vec::new())),
+                self.run,
+                deck,
+                c,
+                analysis,
+                explicit,
+            )?;
+            self.raw = Some(plots);
+            probes
+        };
+        let nodes = probes
+            .iter()
+            .map(|probe| deck.resolve(probe, c))
+            .collect::<Result<_>>()?;
+        Ok((probes, nodes))
+    }
+
     pub(crate) fn phase_spectrum(
         &mut self,
         f0: f64,
@@ -911,6 +997,10 @@ impl Table {
         self.row_with(|out| out.write_fmt(fields).unwrap());
     }
     fn numeric_row(&mut self, values: impl IntoIterator<Item = Option<f64>>) {
+        if let Some(rows) = &mut self.waveform_rows {
+            rows.extend(values);
+            return;
+        }
         let missing = self.missing();
         self.row_with(|out| write_numbers(out, values, missing));
     }
@@ -1289,76 +1379,132 @@ fn dc_circuit(deck: &LoadedDeck, workers: usize) -> Result<Circuit> {
     Ok(c)
 }
 
-fn dc(
-    mut deck: LoadedDeck,
-    probe: &Probe,
-    flags: &Flags,
-    table: &mut Table,
-    workers: usize,
-) -> Result<()> {
-    let Some(sweep) = dc_sweep(&deck, flags)? else {
-        let mut c = dc_circuit(&deck, workers)?;
-        let resistances = deck.resistances(&c)?;
-        let x = counted_dc(&mut c, &mut table.counters, |c| {
-            resistances.operating_point(c, 0., None, None)
-        })?;
-        let node = deck.resolve(probe, &c)?;
-        measure_dc_bias(&deck.measures, &c, &x, table)?;
-        return table.numeric([probe.to_string()], &[[voltage(&x, node)]]);
+fn dc_bias(
+    deck: &LoadedDeck,
+    c: &mut Circuit,
+    counters: &mut Option<PhaseCounters>,
+) -> Result<Vec<f64>> {
+    let resistances = deck.resistances(c)?;
+    counted_dc(c, counters, |c| {
+        resistances.operating_point(c, 0., None, None)
+    })
+}
+
+fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
+    let sweep = if table
+        .requests
+        .first()
+        .is_some_and(|r| r.target == raw::Target::Op)
+    {
+        None
+    } else {
+        dc_sweep(&deck, flags)?
     };
-    sweep.set_start(&mut deck)?;
+    // An explicit control OP uses the original source biases. Keep its
+    // probes and files separate from the sweep and its stdout table.
+    if !table.op_requests.is_empty() {
+        let mut op = Table {
+            run: table.run,
+            requests: table.op_requests.clone(),
+            ..Default::default()
+        };
+        let mut c = dc_circuit(&deck, workers)?;
+        let (_, nodes) = op.waveform_probes(&deck, &c, flags, raw::Analysis::Op)?;
+        let x = dc_bias(&deck, &mut c, &mut table.counters)?;
+        let row: Vec<_> = nodes.iter().map(|&n| voltage(&x, n)).collect();
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite analysis result".into());
+        }
+        let mut plots = op.raw.ok_or("missing OP plot")?;
+        plots.row(&row)?;
+        table.op_raw = Some(plots);
+    }
+    if let Some(sweep) = &sweep {
+        sweep.set_start(&mut deck)?;
+    }
     let mut c = dc_circuit(&deck, workers)?;
-    let node = deck.resolve(probe, &c)?;
-    let (source, label, values) = match sweep {
-        SourceSweep::Single {
-            source,
-            label,
-            values,
-        } => (source, label, values),
-        SourceSweep::Nested { inner, outer } => {
-            table.columns(
-                NESTED_COLUMNS
-                    .map(String::from)
-                    .into_iter()
-                    .chain([probe.to_string()]),
-            )?;
-            return nested_dc(
+    let (axes, analysis): (&[&str], _) = match &sweep {
+        None => (&[], raw::Analysis::Op),
+        Some(SourceSweep::Single { label, source, .. }) => {
+            (&[label], raw::Analysis::Dc(source, None))
+        }
+        Some(SourceSweep::Nested { inner, outer }) => (
+            &NESTED_COLUMNS,
+            raw::Analysis::Dc(&inner.source, Some(&outer.source)),
+        ),
+    };
+    let (probes, nodes) = table.waveform_probes(&deck, &c, flags, analysis)?;
+    table.columns(
+        axes.iter()
+            .copied()
+            .map(str::to_owned)
+            .chain(probes.iter().map(ToString::to_string)),
+    )?;
+    let emit = |table: &mut Table, row: &mut [f64]| -> Result<()> {
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite analysis result".into());
+        }
+        table.numeric_row(row.iter().copied().map(Some));
+        if let Some(plot) = &mut table.raw {
+            // The fast axis is the RAW scale, while CSV lists the outer bias first.
+            if axes.len() == 2 {
+                row.swap(0, 1);
+            }
+            plot.row(row)?;
+        }
+        Ok(())
+    };
+    match &sweep {
+        None => {
+            let x = dc_bias(&deck, &mut c, &mut table.counters)?;
+            measure_dc_bias(&deck.measures, &c, &x, table)?;
+            let mut row = nodes.iter().map(|&n| voltage(&x, n)).collect::<Vec<_>>();
+            emit(table, &mut row)
+        }
+        Some(SourceSweep::Nested { inner, outer }) => {
+            let mut row = Vec::with_capacity(2 + nodes.len());
+            nested_dc(
                 &deck,
                 &c,
                 &deck.measures,
-                &inner,
-                &outer,
+                inner,
+                outer,
                 table,
                 |table, point| {
-                    let value = voltage(&point.x, node);
-                    if !value.is_finite() {
-                        return Err("non-finite analysis result".into());
-                    }
-                    table.row_fmt(format_args!("{},{},{value}", point.outer, point.inner));
-                    Ok(())
+                    row.clear();
+                    row.extend([point.outer, point.inner]);
+                    row.extend(nodes.iter().map(|&n| voltage(&point.x, n)));
+                    emit(table, &mut row)
                 },
-            );
+            )
         }
-    };
-    let mut rows = Vec::with_capacity(values.len());
-    let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
-    let resistances = deck.resistances(&c)?;
-    single_dc(
-        &deck,
-        &mut c,
-        &resistances,
-        &source,
-        &values,
-        &mut table.counters,
-        |value, x| {
-            rows.push([value, voltage(x, node)]);
-            for m in &mut measurements {
-                m.sample(value, |n| voltage(x, n));
+        Some(SourceSweep::Single { source, values, .. }) => {
+            let width = 1 + nodes.len();
+            let mut rows = Vec::with_capacity(values.len() * width);
+            let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
+            let resistances = deck.resistances(&c)?;
+            single_dc(
+                &deck,
+                &mut c,
+                &resistances,
+                source,
+                values,
+                &mut table.counters,
+                |value, x| {
+                    rows.push(value);
+                    rows.extend(nodes.iter().map(|&n| voltage(x, n)));
+                    for m in &mut measurements {
+                        m.sample(value, |n| voltage(x, n));
+                    }
+                },
+            )?;
+            crate::measure::report(&measurements, &mut table.diagnostics)?;
+            for row in rows.chunks_exact_mut(width) {
+                emit(table, row)?;
             }
-        },
-    )?;
-    crate::measure::report(&measurements, &mut table.diagnostics)?;
-    table.numeric([label, probe.to_string()], &rows)
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn single_dc(
@@ -1592,11 +1738,11 @@ mod dc_tests {
         let cards = sweep_cards(
             "I1 0 out 0\nR1 out 0 2\nB1 out 0 I=max(v(out)-0.5,0)-3*max(0,v(out)-1.8)\n.dc I1 0 2 1",
         );
-        let flags = Flags::new();
+        let flags = Flags::from([("--probe".into(), "v(out)".into())]);
         let deck = DeckPlan::new(&cards, &flags, None)?.point(0, &Default::default())?;
         assert_eq!(dc_prediction_damping(&deck.circuit()?), 0.);
         let mut table = Table::default();
-        dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, 1)?;
+        dc(deck, &flags, &mut table, 1)?;
         let last = table
             .rows
             .lines()
@@ -1642,7 +1788,7 @@ mod dc_tests {
     #[test]
     fn phase_counters_cover_every_dc_bias_without_changing_rows() -> Result<()> {
         let cards = sweep_cards("V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n.dc V1 LIST 0 1 1 2");
-        let flags = Flags::new();
+        let flags = Flags::from([("--probe".into(), "v(out)".into())]);
         let plan = DeckPlan::new(&cards, &flags, None)?;
         let run = |counters| -> Result<Table> {
             let deck = plan.point(0, &Default::default())?;
@@ -1650,7 +1796,7 @@ mod dc_tests {
                 counters,
                 ..Table::default()
             };
-            dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, 1)?;
+            dc(deck, &flags, &mut table, 1)?;
             Ok(table)
         };
         let plain = run(None)?;
@@ -1671,12 +1817,12 @@ mod dc_tests {
     #[test]
     fn nonlinear_dc_sweep_agrees_bit_for_bit_across_worker_counts() -> Result<()> {
         let cards = diode_sweep();
-        let flags = Flags::new();
+        let flags = Flags::from([("--probe".into(), "v(out)".into())]);
         let plan = DeckPlan::new(&cards, &flags, None)?;
         let run = |workers| -> Result<_> {
             let deck = plan.point(0, &Default::default())?;
             let mut table = Table::default();
-            dc(deck, &Probe::parse("v(out)")?, &flags, &mut table, workers)?;
+            dc(deck, &flags, &mut table, workers)?;
             Ok(table.rows)
         };
         let rows = run(1)?;

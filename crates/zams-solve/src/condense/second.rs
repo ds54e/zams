@@ -9,6 +9,10 @@ use std::ops::Range;
 const MAX_FRONT: usize = 4;
 const MIN_REDUCED_ROWS: usize = 512;
 const PIVOTS_PER_CHUNK: usize = 128;
+// Charge each packed operand and each directed update, so a wide
+// front can justify dispatch with fewer pivots than a short chain.
+const FACTOR_WORK: usize = 8_192;
+const SOLVE_WORK: usize = 8_192;
 
 // Chunk boundaries never bisect an interior. Each owns consecutive pivot
 // and factor slices. Only the final separator gathers span chunks.
@@ -16,7 +20,27 @@ const PIVOTS_PER_CHUNK: usize = 128;
 struct Chunk {
     pivots: Range<usize>,
     factors: Range<usize>,
+    updates: usize,
     separator_targets: Vec<usize>,
+}
+
+impl Chunk {
+    fn forward(&self, plan: &Plan, rhs: &[f64], factors: &[f64], local: &mut [f64]) {
+        let pivots = &plan.pivots[self.pivots.clone()];
+        for (v, p) in local.iter_mut().zip(pivots) {
+            *v = rhs[p.row];
+        }
+        for (k, p) in pivots.iter().enumerate() {
+            for &(i, l) in &plan.edges[p.lower.clone()] {
+                if i < plan.pivots.len() {
+                    let term = factors[l - self.factors.start] * local[k];
+                    if term != 0. {
+                        local[i - self.pivots.start] -= term;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +79,8 @@ pub(super) struct Plan {
     chunks: Vec<Chunk>,
     inputs: Vec<usize>,
     transfers: Vec<Vec<(usize, usize)>>,
+    transfer_terms: usize,
+    product_terms: usize,
     kept: Vec<usize>,
     // First-level row to packed pivot or separator solution.
     index: Vec<usize>,
@@ -128,11 +154,6 @@ impl Plan {
         for layout in core.layouts.iter() {
             for i in layout.internal_rows().chain(layout.absolute_storage_rows()) {
                 eligible[i] = false;
-            }
-            if circuit.tral.is_some() {
-                for &i in layout.rows() {
-                    eligible[i] = false;
-                }
             }
         }
         for &node in &core.ic_nodes {
@@ -222,6 +243,7 @@ impl Plan {
                 chunks.push(Chunk {
                     pivots: start_pivot..pivots.len(),
                     factors: 0..0,
+                    updates: targets.len() - pivots[start_pivot].targets,
                     separator_targets: Vec::new(),
                 });
                 start_pivot = pivots.len();
@@ -318,6 +340,8 @@ impl Plan {
             chunk.separator_targets.dedup();
         }
         Some(Self {
+            transfer_terms: transfers.iter().map(Vec::len).sum(),
+            product_terms: products.iter().map(Vec::len).sum(),
             destinations,
             products,
             pivots,
@@ -337,6 +361,10 @@ impl Plan {
 
 #[derive(Debug)]
 pub(super) struct State {
+    cancellation_warning: AtomicBool,
+    // First-level inputs changed since the last checked factorization.
+    // A later checked pass must cover every intervening fast iteration.
+    deferred: DirtySlots,
     chunk_dirty: DirtySlots,
     separator_dirty: DirtySlots,
     factors: Vec<f64>,
@@ -352,6 +380,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn new(plan: &Plan, workers: usize) -> Result<Self> {
         Ok(Self {
+            cancellation_warning: AtomicBool::new(false),
+            deferred: DirtySlots::new(plan.destinations.len()),
             chunk_dirty: DirtySlots::new(plan.chunks.len()),
             separator_dirty: DirtySlots::new(plan.sources.len()),
             factors: vec![0.; plan.inputs.len()],
@@ -371,6 +401,10 @@ impl State {
 
     pub(super) fn active(&self) -> bool {
         self.lu.valid
+    }
+
+    pub(super) fn cancellation_warning(&self) -> bool {
+        self.cancellation_warning.load(Ordering::Relaxed)
     }
 
     pub(super) fn matches_chord(&mut self, k: f64) -> bool {
@@ -403,19 +437,20 @@ impl State {
         cancelled: &[f64],
         workers: usize,
         changed: Option<&DirtySlots>,
+        forward_rhs: Option<&[f64]>,
     ) -> Result<()> {
+        debug_assert!(forward_rhs.is_none() || changed.is_none());
         if let Some(changed) = changed {
             self.mark_changes(plan, changed);
         } else {
-            for id in 0..plan.chunks.len() {
-                self.chunk_dirty.mark(id);
-            }
+            self.chunk_dirty.mark_all(plan.chunks.len());
         }
         let limit = schur_warning_threshold(plan.pivots.len() + plan.kept.len());
         // DirtySlots yields ascending IDs. Skip clean factor ranges without
         // forming jobs for them, including a separator-only update.
         let mut factors = self.factors.as_mut_slice();
         let mut scales = self.factor_scales.as_mut_slice();
+        let mut interior = self.interior.as_mut_slice();
         let mut end = 0;
         let jobs = self.chunk_dirty.indices(0, plan.chunks.len()).map(|id| {
             let chunk = &plan.chunks[id];
@@ -426,11 +461,23 @@ impl State {
             let (scale, rest) =
                 std::mem::take(&mut scales)[skip..].split_at_mut(chunk.factors.len());
             scales = rest;
-            (chunk, x, scale)
+            let forward =
+                forward_rhs.map(|rhs| (rhs, take_prefix(&mut interior, chunk.pivots.len())));
+            (chunk, x, scale, forward)
         });
-        let lanes = workers_for(workers, plan.pivots.len(), PIVOTS_PER_CHUNK)
-            .min(self.chunk_dirty.indices(0, plan.chunks.len()).count());
-        parallel_jobs(jobs, lanes, |(chunk, x, scale)| {
+        let work = if changed.is_none() {
+            plan.inputs.len() + plan.targets.len()
+        } else {
+            self.chunk_dirty
+                .indices(0, plan.chunks.len())
+                .map(|id| {
+                    let chunk = &plan.chunks[id];
+                    chunk.factors.len() + chunk.updates
+                })
+                .sum()
+        };
+        let lanes = workers_for(workers, work, FACTOR_WORK);
+        parallel_jobs(jobs, lanes, |(chunk, x, scale, forward)| {
             let base = chunk.factors.start;
             for (j, &s) in plan.inputs[chunk.factors.clone()].iter().enumerate() {
                 x[j] = values.get(s).copied().unwrap_or(0.);
@@ -440,11 +487,12 @@ impl State {
             }
             for p in &plan.pivots[chunk.pivots.clone()] {
                 let d = x[p.diagonal - base];
-                if !d.is_finite()
-                    || d == 0.
-                    || (CHECK && d.abs() <= limit * scale[p.diagonal - base])
-                {
+                if !d.is_finite() || d == 0. {
                     return Err(error("unresolved block Schur pivot"));
+                }
+                if CHECK && d.abs() <= limit * scale[p.diagonal - base] {
+                    self.cancellation_warning.store(true, Ordering::Relaxed);
+                    return Err(error("cancelled block Schur pivot"));
                 }
                 let mut t = p.targets;
                 for &(_, l) in &plan.edges[p.lower.clone()] {
@@ -468,18 +516,24 @@ impl State {
                     }
                 }
             }
+            // Full stamps can start substitution while this chunk's
+            // factors are hot. No other chunk reads its interior until join.
+            if let Some((rhs, local)) = forward {
+                chunk.forward(plan, rhs, x, local);
+            }
             Ok(())
         })?;
-        let lanes = workers_for(workers, self.values.len(), PAR_MIN_VALUES);
         let dirty = changed.map(|_| &self.separator_dirty);
-        let lanes = dirty.map_or(lanes, |set| set.cap_lanes(lanes, PAR_MIN_VALUES));
+        let work = dirty.map_or(self.values.len() + plan.product_terms, DirtySlots::count);
+        let lanes = workers_for(workers, work, PAR_MIN_VALUES);
+        let lanes = dirty.map_or(lanes, |set| set.cap_lanes(lanes, VALUE_JOB));
         let jobs = self
             .values
-            .chunks_mut(PAR_MIN_VALUES)
-            .zip(self.scales.chunks_mut(PAR_MIN_VALUES))
+            .chunks_mut(VALUE_JOB)
+            .zip(self.scales.chunks_mut(VALUE_JOB))
             .enumerate();
         parallel_jobs(jobs, lanes, |(chunk, (entries, scales))| {
-            let start = chunk * PAR_MIN_VALUES;
+            let start = chunk * VALUE_JOB;
             gather_slots(dirty, start, entries.len(), |offset| {
                 let v = &mut entries[offset];
                 let dst = start + offset;
@@ -496,9 +550,11 @@ impl State {
                         bound += self.factor_scales[l] * self.factor_scales[u];
                     }
                 }
-                if !v.is_finite()
-                    || (CHECK && (!bound.is_finite() || (bound > 0. && v.abs() <= limit * bound)))
-                {
+                if !v.is_finite() {
+                    return Err(error("nonfinite block Schur entry"));
+                }
+                if CHECK && (!bound.is_finite() || (bound > 0. && v.abs() <= limit * bound)) {
+                    self.cancellation_warning.store(true, Ordering::Relaxed);
                     return Err(error("cancelled block Schur entry"));
                 }
                 if CHECK {
@@ -507,6 +563,26 @@ impl State {
                 Ok(())
             })
         })
+    }
+
+    // Refresh only the factors and products whose bounds were deferred.
+    // Keep the pending set intact on a warning for the checked replay.
+    pub(super) fn check_deferred(
+        &mut self,
+        plan: &Plan,
+        values: &[f64],
+        cancelled: &[f64],
+        workers: usize,
+    ) -> Result<()> {
+        *self.cancellation_warning.get_mut() = false;
+        let mut pending = std::mem::take(&mut self.deferred);
+        let changed = (pending.count() != plan.destinations.len()).then_some(&pending);
+        let result = self.factor::<true>(plan, values, cancelled, workers, changed, None);
+        if result.is_ok() {
+            pending.clear();
+        }
+        self.deferred = pending;
+        result
     }
 
     pub(super) fn dimension(&self) -> usize {
@@ -569,48 +645,78 @@ impl State {
     ) -> Result<Metrics> {
         let plan = first.second.as_ref().unwrap();
         let start = Instant::now();
+        *self.cancellation_warning.get_mut() = false;
         // A prior one-stage fallback has no reusable second-level factors.
         let fast = trial.policy == RankPolicy::InteriorNewton;
-        if !trial.same_reduction || !self.active() {
+        let mut forward_done = false;
+        if trial.same_reduction && self.active() {
+            self.chunk_dirty.clear();
+            self.separator_dirty.clear();
+        } else {
             let changed = trial.changed_schur.filter(|_| self.active());
+            forward_done = changed.is_none();
+            let forward_rhs = forward_done.then_some(system.rhs);
             let result = if fast {
-                self.factor::<false>(plan, system.values, cancelled, system.workers, changed)
+                if let Some(changed) = changed {
+                    self.deferred.union_with(changed);
+                } else {
+                    self.deferred.mark_all(plan.destinations.len());
+                }
+                self.factor::<false>(
+                    plan,
+                    system.values,
+                    cancelled,
+                    system.workers,
+                    changed,
+                    forward_rhs,
+                )
+            } else if let Some(changed) = changed {
+                self.deferred.union_with(changed);
+                self.check_deferred(plan, system.values, cancelled, system.workers)
             } else {
-                self.factor::<true>(plan, system.values, cancelled, system.workers, changed)
+                self.deferred.clear();
+                self.factor::<true>(
+                    plan,
+                    system.values,
+                    cancelled,
+                    system.workers,
+                    None,
+                    forward_rhs,
+                )
             };
             if let Err(e) = result {
                 trial.timing.condense_reduce_time += start.elapsed();
                 return Err(e);
             }
         }
-        let lanes = workers_for(system.workers, plan.pivots.len(), PIVOTS_PER_CHUNK);
-        let jobs = plan
-            .chunks
-            .iter()
-            .zip(slices_mut(&mut self.interior, &plan.chunks, |c| &c.pivots));
-        parallel_jobs(jobs, lanes, |(chunk, local)| {
-            let pivots = &plan.pivots[chunk.pivots.clone()];
-            for (v, p) in local.iter_mut().zip(pivots) {
-                *v = system.rhs[p.row];
-            }
-            for (k, p) in pivots.iter().enumerate() {
-                for &(i, l) in &plan.edges[p.lower.clone()] {
-                    if i < plan.pivots.len() {
-                        let term = self.factors[l] * local[k];
-                        if term != 0. {
-                            local[i - chunk.pivots.start] -= term;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
+        let lanes = workers_for(system.workers, plan.inputs.len(), SOLVE_WORK);
+        if !forward_done {
+            let jobs = plan
+                .chunks
+                .iter()
+                .zip(slices_mut(&mut self.interior, &plan.chunks, |c| &c.pivots));
+            parallel_jobs(jobs, lanes, |(chunk, local)| {
+                chunk.forward(
+                    plan,
+                    system.rhs,
+                    &self.factors[chunk.factors.clone()],
+                    local,
+                );
+                Ok(())
+            })?;
+        }
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let forward = start.elapsed();
         let transfers = self
             .rhs
             .chunks_mut(PAR_MIN_ROWS)
             .zip(plan.kept.chunks(PAR_MIN_ROWS))
             .zip(plan.transfers.chunks(PAR_MIN_ROWS));
-        let transfer_lanes = workers_for(system.workers, plan.kept.len(), PAR_MIN_ROWS);
+        let transfer_lanes = workers_for(
+            system.workers,
+            plan.kept.len() + plan.transfer_terms,
+            2 * PAR_MIN_ROWS,
+        );
         parallel_jobs(transfers, transfer_lanes, |((rhs, kept), rows)| {
             for ((b, &i), terms) in rhs.iter_mut().zip(kept).zip(rows) {
                 *b = system.rhs[i];
@@ -624,7 +730,15 @@ impl State {
             }
             Ok(())
         })?;
-        trial.timing.condense_reduce_time += start.elapsed();
+        let elapsed = start.elapsed();
+        trial.timing.condense_reduce_time += elapsed;
+        #[cfg(any(test, feature = "profiling-counters"))]
+        {
+            // A fresh factor may perform forward substitution in the same
+            // pass. The separator transfers are always a separate assembly.
+            record_ns(&mut trial.phase_stats.rhs_solve_ns, forward);
+            record_ns(&mut trial.phase_stats.assemble_red_ns, elapsed - forward);
+        }
         let reduced = System {
             matrix: &plan.matrix,
             values: &self.values,
@@ -655,7 +769,10 @@ impl State {
         if fast {
             let result =
                 finite_solution(&self.interior).and_then(|()| finite_solution(&self.solution));
-            trial.timing.condense_expand_time += start.elapsed();
+            let elapsed = start.elapsed();
+            trial.timing.condense_expand_time += elapsed;
+            #[cfg(any(test, feature = "profiling-counters"))]
+            record_ns(&mut trial.phase_stats.expand_ns, elapsed);
             return result.map(|()| metrics);
         }
         // Check both interiors and separators against the unmodified
@@ -664,7 +781,11 @@ impl State {
         let a = system.matrix;
         let ok = all_rows(
             a.dim(),
-            phase_workers(a.dim(), PAR_MIN_ROWS, system.workers),
+            phase_workers(
+                a.nnz(),
+                2 * PAR_MIN_VALUES,
+                workers_for(system.workers, a.dim(), PAR_MIN_ROWS),
+            ),
             |i| {
                 let mut residual = system.rhs[i];
                 let mut scale = residual.abs();
@@ -678,7 +799,10 @@ impl State {
                     && residual.abs() <= RESIDUAL_TAU * scale
             },
         )?;
-        trial.timing.condense_expand_time += start.elapsed();
+        let elapsed = start.elapsed();
+        trial.timing.condense_expand_time += elapsed;
+        #[cfg(any(test, feature = "profiling-counters"))]
+        record_ns(&mut trial.phase_stats.expand_ns, elapsed);
         if !ok {
             return Err(error("block Schur residual failed"));
         }
@@ -843,6 +967,13 @@ mod tests {
             w.direct_solve(1., &mut y, RankPolicy::Strict).unwrap()?;
             assert_eq!(w.lu_calls, calls);
             assert_eq!(w.timing.condense_fallbacks, 0);
+            let stats = w.condense.as_ref().unwrap().phase_stats;
+            assert!(stats.gather_b_ns > 0 && stats.rhs_solve_ns > 0);
+            assert!(stats.assemble_red_ns > 0 && stats.schur_solve_ns > 0);
+            assert_eq!(
+                stats.expand_ns as u128,
+                w.timing.condense_expand_time.as_nanos()
+            );
             check(&y);
             Ok((bits(&x), bits(&y)))
         };
@@ -1049,13 +1180,17 @@ mod tests {
                     boundary: vec![p, hub],
                     branches: vec![],
                     order: vec![],
-                    entries: vec![
-                        (0, 0, slot(i, i)),
-                        (0, 1, slot(i, p)),
-                        (1, 0, slot(p, i)),
-                        (0, 2, slot(i, hub)),
-                        (2, 0, slot(hub, i)),
-                    ],
+                    entries: Block::dense_slots(
+                        1,
+                        2,
+                        [
+                            (0, 0, slot(i, i)),
+                            (0, 1, slot(i, p)),
+                            (1, 0, slot(p, i)),
+                            (0, 2, slot(i, hub)),
+                            (2, 0, slot(hub, i)),
+                        ],
+                    ),
                 }
             })
             .collect();
@@ -1073,7 +1208,7 @@ mod tests {
             let mut wide = super::super::State::new(plan.clone(), 20)?;
             let mut values = initial.clone();
             let mut rhs = vec![1.; a.dim()];
-            for step in 0..5 {
+            for step in 0..6 {
                 let mut chunks = [false; 5];
                 match step {
                     0 => chunks.fill(true),
@@ -1098,7 +1233,15 @@ mod tests {
                         values[slot(hub, i)] = -0.125;
                         chunks[2] = true;
                     }
-                    _ => chunks.fill(true),
+                    4 => chunks.fill(true),
+                    _ => {
+                        // A widespread change at fixed k must refresh even
+                        // clean tail blocks without walking reverse edges.
+                        for i in 0..3 * devices / 4 {
+                            values[slot(i, i)] += 0.5;
+                        }
+                        chunks.fill(true);
+                    }
                 }
                 let solve = |state: &mut super::super::State, workers| -> Result<_> {
                     let mut y = Vec::new();
@@ -1113,13 +1256,14 @@ mod tests {
                         policy,
                         &mut NewtonTiming::default(),
                         Some(Stamp {
-                            k: if step == 4 { 2. } else { 1. },
+                            k: if step >= 4 { 2. } else { 1. },
                             iter: 0,
                             mode: SparseLuMode::FullFactorPerStage,
                             limited: false,
                             calls: &mut (0, 0),
                         }),
                     )?;
+                    assert!(state.same_full_stamp(&values));
                     let stage = state.second.as_ref().unwrap();
                     assert!(stage.active());
                     if step > 0 {
@@ -1155,6 +1299,15 @@ mod tests {
                         .chunk_dirty
                         .indices(0, chunks.len())
                         .eq((0..chunks.len()).filter(|&i| chunks[i])));
+                    if step == 5 {
+                        assert_eq!(state.dirty.count(), 0);
+                        if policy == RankPolicy::InteriorNewton {
+                            assert_eq!(state.deferred.count(), devices);
+                            assert!(!state.suspect_rank(workers)?);
+                            assert_eq!(state.deferred.count(), 0);
+                            assert!(state.outputs.iter().all(|out| out.checked_scales));
+                        }
+                    }
                     if (1..=3).contains(&step) {
                         let dirty = state.dirty.indices(0, state.red.len()).count();
                         assert_eq!(dirty, [8, 1, 4][step - 1]);
@@ -1162,6 +1315,306 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tr_bdf2_alternating_k_updates_only_dirty_schur_entries_and_chunks() -> Result<()> {
+        // One private block per pivot. A passive spur in the middle chunk
+        // changes with h, while the two outer chunks take turns restamping.
+        let count = 40 * PIVOTS_PER_CHUNK + 1;
+        let mesh = count / 2;
+        // Keep separator sums bounded as the test grows to twenty lanes.
+        let first_hub = 2 * count;
+        let mut a = Matrix::new(first_hub + count.div_ceil(PIVOTS_PER_CHUNK));
+        for i in 0..count {
+            let p = count + i;
+            let hub = first_hub + i / PIVOTS_PER_CHUNK;
+            a.add(i, i, 2.);
+            a.add(i, p, -1.);
+            a.add(p, i, -1.);
+            a.add(p, p, 4.);
+            a.add(p, hub, -0.25);
+            a.add(hub, p, -0.25);
+        }
+        for hub in first_hub..a.dim() {
+            a.add(hub, hub, PIVOTS_PER_CHUNK as f64);
+        }
+        a.freeze();
+        let full = NewtonPlan::analyze(&a)?;
+        let slot = |i, j| full.slots().1[a.slot(i, j)];
+        let mut values = vec![0.; a.nnz()];
+        for i in 0..a.dim() {
+            for &(j, v) in a.row(i) {
+                values[slot(i, j)] = v;
+            }
+        }
+        let mut blocks: Vec<_> = (0..count)
+            .map(|i| {
+                let p = count + i;
+                Block {
+                    kind: Kind::Dense,
+                    interior: vec![i],
+                    boundary: vec![p],
+                    branches: vec![],
+                    order: vec![],
+                    entries: Block::dense_slots(
+                        1,
+                        1,
+                        [(0, 0, slot(i, i)), (0, 1, slot(i, p)), (1, 0, slot(p, i))],
+                    ),
+                }
+            })
+            .collect();
+        let spur = &mut blocks[mesh];
+        spur.kind = Kind::Mesh;
+        spur.entries.clear();
+        spur.branch(Node(mesh), GROUND).c = 1.;
+        spur.branch(Node(mesh), Node(count + mesh)).g = 1.;
+        spur.order();
+        let mut first = super::super::Plan::from_blocks(&a, &full, blocks, 1).unwrap();
+        let eligible = first.kept.iter().map(|&i| i < first_hub).collect();
+        first.second = Plan::compile(&first.matrix, first.symbolic.slots(), eligible);
+        let plan = Arc::new(first);
+        let mut serial = super::super::State::new(plan.clone(), 1)?;
+        let mut wide = super::super::State::new(plan.clone(), 20)?;
+        // Each coefficient switch restores only passive factors. Within
+        // each stage, change one device and then repeat the exact stamp.
+        for step in 0..12 {
+            let h = if step / 3 % 2 == 0 { 1. } else { 0.5 };
+            let k = 2. / (crate::GAMMA * h);
+            let device = if step / 3 % 2 == 0 { 0 } else { count - 1 };
+            for i in 0..count {
+                values[slot(i, i)] = if i == mesh { 1. + k } else { 2. + k };
+            }
+            if step % 3 != 0 {
+                values[slot(device, device)] += 1.;
+            }
+            let mut rhs = vec![-0.; a.dim()];
+            if step != 4 {
+                rhs[mesh] = step as f64 + 1.;
+                rhs[device] = 0.5;
+            }
+            let solve = |state: &mut super::super::State, workers| -> Result<_> {
+                let mut y = Vec::new();
+                let repeated = state.reduction.is_some() && step % 3 == 2;
+                let metrics = state.solve(
+                    System {
+                        matrix: &a,
+                        values: &values,
+                        rhs: &rhs,
+                        workers,
+                    },
+                    &mut y,
+                    RankPolicy::Strict,
+                    &mut NewtonTiming::default(),
+                    Some(Stamp {
+                        k,
+                        iter: 0,
+                        mode: SparseLuMode::CrossStageRefactor,
+                        limited: false,
+                        calls: &mut (0, 0),
+                    }),
+                )?;
+                assert_eq!(metrics.reused_factor, repeated);
+                assert!(state.same_full_stamp(&values));
+                let second = state.second.as_ref().unwrap();
+                assert!(second.active());
+                if step == 4 {
+                    assert_eq!(bits(&y), bits(&rhs));
+                }
+                Ok([
+                    bits(&state.red),
+                    bits(&state.cancel_scales),
+                    bits(&second.factors),
+                    bits(&second.factor_scales),
+                    bits(&second.values),
+                    bits(&second.scales),
+                    bits(&y),
+                ])
+            };
+            let expected = solve(&mut super::super::State::new(plan.clone(), 1)?, 1)?;
+            for (state, workers) in [(&mut serial, 1), (&mut wide, 20)] {
+                assert_eq!(solve(state, workers)?, expected, "step {step}, {workers}T");
+                let second = state.second.as_ref().unwrap();
+                if step % 3 == 0 {
+                    assert_eq!(
+                        second.chunk_dirty.count(),
+                        plan.second.as_ref().unwrap().chunks.len()
+                    );
+                } else {
+                    let changed = usize::from(step % 3 == 1);
+                    assert_eq!(state.dense_dirty.count(), changed);
+                    assert_eq!(state.dirty.count(), changed);
+                    assert_eq!(second.chunk_dirty.count(), changed);
+                    assert_eq!(second.separator_dirty.count(), changed);
+                    if changed != 0 {
+                        assert!(state.dense_dirty.contains(device));
+                        assert!(state.dirty.contains(plan.block_schur_targets[device][0]));
+                        assert!(second.chunk_dirty.contains(device / PIVOTS_PER_CHUNK));
+                    }
+                }
+            }
+        }
+        for state in [&mut serial, &mut wide] {
+            assert_eq!(state.mesh_cache.keys.iter().flatten().count(), 2);
+            state.reset();
+            assert!(state.reduction.is_none());
+            assert!(!state.second.as_ref().unwrap().active());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn converged_newton_checks_deferred_separator_rank() -> Result<()> {
+        const TARGET: f64 = 1. / 32.;
+        struct Kink([Node; 2], f64);
+        impl DeviceEval for Kink {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                let sum = p.x[0] + p.x[1];
+                let d = p.x[1] - TARGET;
+                let floor = -2_f64.powi(-100);
+                s.f[0] = 49. * sum;
+                s.f[1] = sum + self.1 * d + d.min(floor);
+                s.jf.copy_from_slice(&[49., 49., 1., 1. + self.1 + f64::from(d < floor)]);
+                Default::default()
+            }
+        }
+
+        for shunt in [0., 1.] {
+            let mut b = CircuitBuilder::new();
+            let nodes = [b.node("a"), b.node("b")];
+            b.device(Box::new(Kink(nodes, shunt)));
+            let mut c = b.build()?;
+            c.condense = true;
+            // Force the second pass on just two rows. At the kink the
+            // unshunted Jacobian is [[49,49],[1,1]]. Its rounded separator
+            // 1 - (1/49)*49 gives a tiny correction that passes balance.
+            let w = c.workspace.lock().unwrap();
+            let full = NewtonPlan::analyze(&w.matrix)?;
+            let mut first = super::super::Plan::from_blocks(&w.matrix, &full, vec![], 0).unwrap();
+            first.second = Some(
+                Plan::compile(&first.matrix, first.symbolic.slots(), vec![true, false]).unwrap(),
+            );
+            c.core.condense_plan.set(Some(Arc::new(first))).unwrap();
+            drop(w);
+            for workers in [1, 20] {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let result = c.stage(1., &[0.; 2], 1., &[], &Backend::Sparse);
+                let mut w = c.workspace.lock().unwrap();
+                let state = w.condense.as_ref().unwrap();
+                if shunt == 0. {
+                    assert!(result.is_err());
+                    assert!(!state.valid);
+                    assert!(!w.direct_factor_current(1.));
+                } else {
+                    let (x, _) = result?;
+                    assert_eq!(bits(&x), bits(&[-TARGET, TARGET]));
+                    assert_eq!(state.rhs_solves, 0, "clean separator should skip replay");
+                    assert_eq!(state.reduction.unwrap().1, RankPolicy::NonlinearNewton);
+                    assert!(w.direct_factor_current(1.));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn converged_newton_keeps_full_rank_tangent_with_cancelled_separator_entries() -> Result<()> {
+        const TARGET: f64 = 1. / 32.;
+        struct Kink([Node; 3]);
+        impl DeviceEval for Kink {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                let sum = p.x[0] + p.x[1] + p.x[2];
+                let d = p.x[0] - TARGET;
+                let floor = -2_f64.powi(-100);
+                s.f[0] = sum + d.min(floor);
+                s.f[1] = sum + p.x[1] + TARGET / 2.;
+                s.f[2] = sum + p.x[2] + TARGET / 2.;
+                let diagonal = 1. + f64::from(d < floor);
+                s.jf.copy_from_slice(&[diagonal, 1., 1., 1., 2., 1., 1., 1., 2.]);
+                Default::default()
+            }
+        }
+
+        let mut b = CircuitBuilder::new();
+        let nodes = [b.node("a"), b.node("b"), b.node("c")];
+        b.device(Box::new(Kink(nodes)));
+        let mut c = b.build()?;
+        c.condense = true;
+        let w = c.workspace.lock().unwrap();
+        let full = NewtonPlan::analyze(&w.matrix)?;
+        let mut first = super::super::Plan::from_blocks(&w.matrix, &full, vec![], 0).unwrap();
+        first.second = Some(
+            Plan::compile(
+                &first.matrix,
+                first.symbolic.slots(),
+                vec![true, false, false],
+            )
+            .unwrap(),
+        );
+        c.core.condense_plan.set(Some(Arc::new(first))).unwrap();
+        drop(w);
+
+        for workers in [1, 20] {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let (x, _) = c.stage(1., &[0.; 3], 1., &[], &Backend::Sparse)?;
+            assert_eq!(bits(&x), bits(&[TARGET, -TARGET / 2., -TARGET / 2.]));
+            let mut w = c.workspace.lock().unwrap();
+            let state = w.condense.as_ref().unwrap();
+            // This SPD tangent reduces to I. Both off-diagonals cancel exactly.
+            let rows = [[1., 1., 1.], [1., 2., 1.], [1., 1., 2.]];
+            assert_eq!(state.full_values, rows.concat());
+            assert_eq!(state.rank_verifications, 1);
+            assert_eq!(state.rhs_solves, 1, "cancelled separator needs replay");
+            assert!(!state.valid && state.reduction.is_none());
+            assert!(!state.second.as_ref().unwrap().active());
+            assert!(!w.direct_factor_current(1.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_warning_describes_only_the_current_check() -> Result<()> {
+        let mut a = Matrix::new(2);
+        for i in 0..2 {
+            for j in 0..2 {
+                a.add(i, j, 1.);
+            }
+        }
+        a.freeze();
+        let full = NewtonPlan::analyze(&a)?;
+        let plan = Plan::compile(&a, full.slots(), vec![true, false]).unwrap();
+        let mut state = State::new(&plan, 1)?;
+        state.deferred.mark_all(4);
+        assert!(state.check_deferred(&plan, &[1.; 4], &[0.; 4], 1).is_err());
+        assert!(state.cancellation_warning());
+        // The zero pivot is an independent failure, with no cancellation.
+        assert!(state.check_deferred(&plan, &[0.; 4], &[0.; 4], 1).is_err());
+        assert!(!state.cancellation_warning());
+        assert_eq!(state.deferred.count(), 4);
+        state.check_deferred(&plan, &[1., 1., 1., 2.], &[0.; 4], 1)?;
+        assert_eq!(state.deferred.count(), 0);
         Ok(())
     }
 
@@ -1180,10 +1633,10 @@ mod tests {
         let mut values = [1.; 4];
         values[3] = 1_f64.next_up();
         assert!(state
-            .factor::<true>(&plan, &values, &[0.; 4], 1, None)
+            .factor::<true>(&plan, &values, &[0.; 4], 1, None, None)
             .is_err());
         values[3] = 2.;
-        state.factor::<true>(&plan, &values, &[0.; 4], 1, None)?;
+        state.factor::<true>(&plan, &values, &[0.; 4], 1, None, None)?;
         assert_eq!(state.values, [1.]);
         Ok(())
     }

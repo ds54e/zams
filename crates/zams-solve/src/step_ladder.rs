@@ -1,6 +1,144 @@
 use super::*;
 
 #[test]
+fn history_abort_uses_first_strict_crossing_in_stencil_order() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let n = 7743;
+    let boundary = 0.25;
+    let visits = AtomicUsize::new(0);
+    let scores = |range: Range<usize>| {
+        range.map(|i| {
+            visits.fetch_add(1, Relaxed);
+            let score = match i % CHUNK_ROWS {
+                0 => 4. * boundary,
+                1 => 2. + (i / CHUNK_ROWS) as f64,
+                _ => 0.,
+            };
+            (LteKind::Charge, i, score)
+        })
+    };
+    let mut scratch = LteScratch::default();
+    for workers in [1, 12, 20] {
+        let (peak, failure) = measure_lte(
+            &mut scratch,
+            n,
+            workers,
+            scores,
+            std::iter::empty(),
+            boundary,
+            true,
+        )?;
+        assert_eq!(peak, 2.);
+        assert_eq!(failure.unwrap()[LteKind::Charge as usize].peak(), peak);
+        assert!(visits.swap(0, Relaxed) <= 2 * n.div_ceil(CHUNK_ROWS));
+        assert!(scratch.rankings.is_empty());
+    }
+    for track_tral in [false, true] {
+        scratch.track_tral = track_tral;
+        let (peak, _) = measure_lte(
+            &mut scratch,
+            n,
+            12,
+            scores,
+            std::iter::empty(),
+            boundary,
+            track_tral,
+        )?;
+        assert_eq!(peak, 5.);
+        assert_eq!(visits.swap(0, Relaxed), 2 * n);
+        if track_tral {
+            assert_eq!(
+                scratch
+                    .rankings
+                    .iter()
+                    .flat_map(|r| &r.failed_charge)
+                    .count(),
+                2 * n.div_ceil(CHUNK_ROWS)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_replay_distinguishes_reduced_newton_from_reduced_step_control() -> Result<()> {
+    let mut sim = simulator(Config {
+        reduced_newton: true,
+        ..Default::default()
+    })?;
+    let mut legacy = Vec::new();
+    sim.save_analog(&mut legacy)?;
+    sim.config.reduced_step_control = true;
+    let mut reduced = Vec::new();
+    sim.save_analog(&mut reduced)?;
+    assert!(sim.restart_analog(&legacy[..]).is_err());
+    sim.restart_analog(&reduced[..])?;
+    sim.config.reduced_step_control = false;
+    assert!(sim.restart_analog(&reduced[..]).is_err());
+    sim.restart_analog(&legacy[..])?;
+    Ok(())
+}
+
+#[test]
+fn reduced_charge_growth_is_cubic_and_worker_exact() -> Result<()> {
+    let circuit = crate::parse_netlist("I1 0 a PWL(0 0 1n 1m)\nR1 a 0 1k\nC1 a 0 1p")?;
+    for method in [Method::Gear2, Method::SpiceTrap] {
+        let run = |osdi_workers, reduced_newton| -> Result<_> {
+            let config = Config {
+                method,
+                osdi_workers,
+                reduced_newton,
+                reduced_step_control: true,
+                step_ladder: true,
+                initial_step: 2e-12,
+                max_step: 1e-10,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            let mut checked = false;
+            while sim.time < 1e-9 {
+                let rejected = sim.stats.rejected;
+                let (step, _) = sim.step(1e-9)?;
+                let err = sim.stats.last_lte;
+                let next = sim.controller.next_h;
+                if sim.stats.accepted >= 3
+                    && step.method == method
+                    && step.end < 1e-9
+                    && sim.stats.rejected == rejected
+                    && err > 0.25
+                    && next < sim.config.max_step
+                {
+                    let growth = if reduced_newton {
+                        0.9 / err.cbrt()
+                    } else {
+                        err.sqrt().recip()
+                    };
+                    assert_eq!(next.to_bits(), ((step.end - step.start) * growth).to_bits());
+                    checked = true;
+                }
+                trace.push((
+                    sim.trajectory_hash,
+                    next.to_bits(),
+                    err.to_bits(),
+                    sim.stats.rejected,
+                ));
+            }
+            assert!(checked, "{method:?}, reduced={reduced_newton}");
+            Ok(trace)
+        };
+        for reduced in [false, true] {
+            let serial = run(1, reduced)?;
+            for workers in [12, 20] {
+                assert_eq!(run(workers, reduced)?, serial);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rounded_eighth_roots_and_extremes() {
     // Independently rounded decimal expansions of the eighth roots of 2^i.
     let roots = [
@@ -66,6 +204,128 @@ fn floor_bounds_and_idempotence() {
 
 fn simulator(config: Config) -> Result<Simulator> {
     Simulator::new(crate::parse_netlist("V1 in 0 1")?, config, vec![], true)
+}
+
+#[test]
+fn quadratic_predictor_stops_at_first_veto_and_reuses_seed() -> Result<()> {
+    let mut sim = simulator(Config::default())?;
+    let base = vec![0.; 15_000];
+    let mut old = base.clone();
+    let mut pred = vec![f64::NAN; base.len()];
+    let buffer = pred.as_ptr();
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        sim.config.method = method;
+        for veto in [0.05_f64.next_up(), f64::NAN, f64::INFINITY] {
+            old[0] = veto;
+            assert!(!sim.quadratic_predictor([&base, &base, &old], 1., 1., 1., &mut pred));
+            assert!(pred.is_empty());
+        }
+        old[0] = 0.;
+        assert!(sim.quadratic_predictor([&base, &base, &old], 1., 1., 1., &mut pred));
+        assert_eq!(pred.as_ptr(), buffer);
+        assert_eq!(pred, base);
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_linear_charge_matches_full_stage_and_endpoint_bits() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::new();
+    let nodes: Vec<_> = (0..97).map(|_| b.private_node()).collect();
+    for &p in &nodes {
+        b.resistor(p, GROUND, 1024.);
+    }
+    b.current(GROUND, nodes[2], Source::Pwl(vec![(0., 0.), (1e-9, 1e-4)]));
+    b.capacitor(nodes[2], nodes[96], 1e-12);
+    b.capacitor(nodes[96], GROUND, 2e-12);
+    let c = b.build()?;
+    let run = |method, osdi_workers, sparse: bool| -> Result<_> {
+        let config = Config {
+            method,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        if !sparse {
+            sim.scratch.linear_charge = Some((sim.circuit.topology.clone(), None));
+        }
+        let mut trace = Vec::new();
+        for _ in 0..6 {
+            sim.scratch.endpoint.charge.fill(f64::NAN);
+            let (step, _) = sim.step(1e-9)?;
+            assert_eq!(sim.accepted_charge()[0].to_bits(), (-0_f64).to_bits());
+            trace.extend([
+                step.end.to_bits(),
+                sim.stats.last_lte.to_bits(),
+                sim.trajectory_hash,
+            ]);
+            for values in [
+                &step.stage[..],
+                &step.last,
+                sim.accepted_charge(),
+                sim.accepted_qdot(),
+            ] {
+                trace.extend(values.iter().map(|x| x.to_bits()));
+            }
+        }
+        if sparse {
+            let plan = sim.scratch.linear_charge.unwrap().1.unwrap();
+            assert_eq!(plan.rows, [2, 96]);
+        }
+        Ok(trace)
+    };
+    for method in [Method::TrBdf2, Method::SpiceTrap, Method::Gear2] {
+        let dense = run(method, 1, false)?;
+        for workers in [1, 12, 20] {
+            assert_eq!(run(method, workers, true)?, dense);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_native_charge_survives_empty_linear_rows() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+    for _ in 0..64 {
+        let idle = b.private_node();
+        b.resistor(idle, GROUND, 1.);
+    }
+    let p = b.private_node();
+    b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+    b.voltage(p, GROUND, Source::Pwl(vec![(0., 0.), (1e-6, 0.01)]));
+    let c = b.build()?;
+    assert!(c.differential(p.0));
+    assert!(c.passive_linear_decomposition().c_lin.is_empty());
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::SpiceTrap,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        let mut trace = Vec::new();
+        for _ in 0..8 {
+            let (step, _) = sim.step(1e-6)?;
+            let v = sim.x[p.0];
+            let q = sim.accepted_charge()[p.0];
+            assert_ne!(q, 0.);
+            assert_eq!(q.to_bits(), (2f64.powi(-20) * v * v).to_bits());
+            trace.extend([
+                step.stage[p.0].to_bits(),
+                sim.accepted_qdot()[p.0].to_bits(),
+                sim.stats.last_lte.to_bits(),
+                sim.trajectory_hash,
+            ]);
+        }
+        Ok(trace)
+    };
+    let serial = run(1)?;
+    for workers in [12, 20] {
+        assert_eq!(run(workers)?, serial);
+    }
+    Ok(())
 }
 
 #[test]
@@ -449,5 +709,134 @@ fn ladder_lands_directly_on_reachable_stops_and_source_breaks() -> Result<()> {
         assert_eq!(sim.step(limit)?.0.end.to_bits(), expected.to_bits());
         assert_eq!(sim.stats.rejected, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn mx_defect_pause_and_probe_replay_at_one_and_twenty_workers() -> Result<()> {
+    use crate::{CircuitBuilder, Source, TralConfig, GROUND};
+
+    // At k = 1/h the missed quadratic charge contributes delta_v^2
+    // to KCL. Keep each edge inside the trust radius, then go quiet.
+    let h = 2f64.powi(-20);
+    let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+    b.set_osdi_bypass(false);
+    let p = b.node("driven");
+    let idle = b.node("idle");
+    for row in [p, idle] {
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[row, GROUND], 27.)?;
+        b.resistor(row, GROUND, 1024.);
+    }
+    let mid = b.node("passive");
+    b.resistor(mid, GROUND, 1024.);
+    b.capacitor(mid, GROUND, 1e-9);
+    b.current(
+        GROUND,
+        p,
+        Source::Pwl(
+            (0..=12)
+                .map(|i| (f64::from(i) * h, f64::from(i % 2) * 2f64.powi(-24)))
+                .collect(),
+        ),
+    );
+    let circuit = b.build()?;
+    let make = |osdi_workers, mx: bool| {
+        Simulator::new(
+            circuit.worker_clone()?,
+            Config {
+                osdi_workers,
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                backend: Backend::Sparse,
+                reduced_newton: true,
+                step_ladder: true,
+                chord_depth: 3,
+                tral: mx.then_some(TralConfig {
+                    rho_v: MX_RADIUS,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let trace = |sim: &mut Simulator, n| -> Result<_> {
+        let mut bits = Vec::new();
+        for _ in 0..n {
+            let before = sim.tral_stats();
+            let s = sim.step(512. * h)?.0;
+            let after = sim.tral_stats();
+            bits.extend([
+                sim.trajectory_hash,
+                sim.controller.governor().0 as u64,
+                after.defect_wakes - before.defect_wakes,
+                after.latent_hits - before.latent_hits,
+            ]);
+            bits.extend(
+                s.stage
+                    .iter()
+                    .chain(&*s.last)
+                    .chain(sim.accepted_charge())
+                    .chain(sim.accepted_qdot())
+                    .map(|v| v.to_bits()),
+            );
+        }
+        Ok(bits)
+    };
+    let run = |workers, other_workers| -> Result<_> {
+        let mut warm = make(workers, true)?;
+        let mut bits = trace(&mut warm, 3)?;
+        assert_eq!(warm.tral_stats().defect_wakes, 2);
+        let snapshot = warm.snapshot()?;
+        // Compare device work on switching edges after the one-time
+        // history repair. Wall time varies with the worker scheduler.
+        let edge_work = |mut sim: Simulator| -> Result<_> {
+            trace(&mut sim, 8)?;
+            let before = sim.tral_stats();
+            trace(&mut sim, 4)?;
+            let after = sim.tral_stats();
+            assert_eq!(after.latent_hits, before.latent_hits);
+            assert_eq!(after.defect_wakes, before.defect_wakes);
+            Ok(after.active_evals - before.active_evals)
+        };
+        assert_eq!(
+            edge_work(make(workers, true)?)?,
+            edge_work(make(workers, false)?)?
+        );
+        for steps in [2, 128, 128] {
+            let portable = warm.checkpoint(&[])?;
+            let mut bytes = Vec::new();
+            warm.save_analog(&mut bytes)?;
+            let expected = trace(&mut warm, steps)?;
+            let mut cold = make(other_workers, true)?;
+            cold.resume(&portable)?;
+            assert_eq!(trace(&mut cold, steps)?, expected);
+            // Disk images bind the worker count. Portable images can cross it.
+            let mut disk = make(workers, true)?;
+            disk.restart_analog(&bytes[..])?;
+            assert_eq!(trace(&mut disk, steps)?, expected);
+            if steps == 2 {
+                assert!(warm.controller.governor().paused());
+                warm.restore(&snapshot)?;
+                assert_eq!(trace(&mut warm, steps)?, expected);
+            } else if warm.stats.accepted == 133 {
+                assert!(warm.controller.governor().paused());
+                assert!(warm.accepted.tral.is_none());
+            }
+            bits.extend(expected);
+        }
+        assert!(!warm.controller.governor().paused());
+        assert!(warm.accepted.tral.is_some());
+        assert!(warm.active_tral_rows().is_empty());
+        let before = warm.tral_stats();
+        bits.extend(trace(&mut warm, 8)?);
+        assert!(warm.tral_stats().latent_hits > before.latent_hits);
+        assert_eq!(warm.tral_stats().defect_wakes, before.defect_wakes);
+        Ok(bits)
+    };
+    assert_eq!(run(1, 20)?, run(20, 1)?);
     Ok(())
 }

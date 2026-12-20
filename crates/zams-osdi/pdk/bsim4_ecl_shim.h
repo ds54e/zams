@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Local C99 simulator services for the UC Berkeley 4.8.3 equations.
+#ifndef BSIM4_ECL_SHIM_H
+#define BSIM4_ECL_SHIM_H
 #include "osdi.h"
 #include <string.h>
 #include <stddef.h>
 #include <math.h>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define BSIM4_AVX2 1
+#endif
 #define N 11
 #define OK 0
 #define E_BADPARM 1
@@ -32,7 +38,7 @@
 #define NIintegrate(...) 0
 #define CKTstate0 CKTstates[0]
 #define CKTstate1 CKTstates[1]
-#define SMPmakeElt(m,r,c) ((m)->v[r][c])
+#define SMPmakeElt(m,r,c) ((m)->cells[(m)->index[r][c]])
 enum { MODEDCTRANCURVE=1, MODEAC=2, MODETRAN=4, MODEINITSMSIG=8,
     MODETRANOP=16, MODEUIC=32, MODEINITTRAN=64, MODEINITJCT=128, MODEINITFIX=256, MODEDCOP=512 };
 typedef struct GENinstance { void *GENmodPtr,*GENnextInstance; char *GENname; int GENstate; } GENinstance;
@@ -52,7 +58,8 @@ typedef struct {
     bool limit, init, limited;
 } CKTcircuit;
 typedef struct { double real,imag; } SPcomplex;
-typedef struct { double v[N][N][2]; } SMPmatrix;
+// The dense lookup exists only while binding the compact matrix.
+typedef struct { uint8_t index[N][N]; double (*cells)[2]; } SMPmatrix;
 static int CKTmkVolt(CKTcircuit *c, CKTnode **node, char *name, char *key) {
     const char *labels[] = {"drain","source","gate","midgate","body","sbody","dbody"};
     for (int i=0;i<7;i++) if (!strcmp(key,labels[i])) {
@@ -135,6 +142,7 @@ static inline double pnjlim(bool init,bool *check,double v,double old,double vt,
 #define DEVlimvds(v,o) (ckt->limit ? limvds(ckt->init,&ckt->limited,v,o) : (v))
 #define DEVpnjlim(v,o,t,k,p) (*(p)=0, ckt->limit ? pnjlim(ckt->init,&ckt->limited,v,o,t,k) : (v))
 
+#define NONOISE // Integrated noise history is unused by the spectral density shim.
 #define NSTATVARS 3
 #define N_MINLOG 1e-38
 #define M_PI 3.141592653589793
@@ -169,7 +177,6 @@ static void NevalSrc(double *out,double *ln,CKTcircuit *c,int kind,int a,int b,d
 #undef fprintf
 #undef DEXP
 #include "b4ld.c"
-#include "b4acld.c"
 #include "b4noi.c"
 #include "b4ask.c"
 #include "b4mask.c"
@@ -180,3 +187,4 @@ static void NevalSrc(double *out,double *ln,CKTcircuit *c,int kind,int a,int b,d
 #include "b4mdel.c"
 #undef printf
 #include "params.h"
+#endif

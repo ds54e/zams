@@ -1,0 +1,339 @@
+//! Bind the front end's ordered .control requests to waveform destinations.
+use crate::cards::{self, Cards, ControlBlock, ControlState};
+use crate::wave::raw::{Format, Request, Target, Wrdata};
+use crate::Result;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use zams_solve::SourceLine;
+
+pub(crate) const HELP: &str =
+    "With no explicit probe or waveform destination, .control write FILE.raw uses
+binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
+writes a whitespace-separated table. Deck commands write only within the working
+directory and cannot replace input files.";
+
+// ControlState exposes order, origin and equality, but not a nameable Output
+// type. Recover the operands at those sites only. Use L3's own command folding
+// so quotes, comments and continuations have identical meaning on cache hits.
+struct Command {
+    text: String,
+    analysis: Option<(String, cards::IncludeSite)>,
+}
+
+fn commands(cards: &Cards) -> Result<BTreeMap<cards::IncludeSite, Command>> {
+    let mut sites = BTreeMap::new();
+    for (_, origin, _) in &cards.control.outputs {
+        sites
+            .entry(&origin.file)
+            .or_insert_with(BTreeSet::new)
+            .insert(origin.line);
+    }
+    let mut commands = BTreeMap::new();
+    for (file, wanted) in sites {
+        let source = source_text(file)?;
+        let lines: Vec<_> = source.lines().collect();
+        for &line in &wanted {
+            if commands.contains_key(&(file.clone(), line)) {
+                continue;
+            }
+            let start = lines
+                .get(..line - 1)
+                .and_then(|prefix| {
+                    prefix
+                        .iter()
+                        .rposition(|raw| cards::split(raw).0.eq_ignore_ascii_case(".control"))
+                })
+                .ok_or_else(|| format!("{}:{line}: missing .control", file.display()))?;
+            let opening = SourceLine {
+                file: file.clone(),
+                line: start + 1,
+            };
+            let (_, args) = cards::split(lines[start]);
+            let mut input = lines.iter().copied().enumerate().skip(start + 1);
+            let mut analysis = None;
+            ControlBlock::commands(&mut input, opening, args, |origin, text| {
+                let site = (origin.file, origin.line);
+                if wanted.contains(&site.1) {
+                    commands.insert(
+                        site,
+                        Command {
+                            text,
+                            analysis: analysis.clone(),
+                        },
+                    );
+                } else {
+                    let cmd = cards::lowercase(cards::split(&text).0);
+                    match cmd.as_ref() {
+                        "run" | "op" | "dc" | "tran" | "ac" | "tf" | "xf" | "pz" | "sens"
+                        | "noise" | "stb" | "sp" | "hb" => {
+                            analysis = Some((cmd.into_owned(), site))
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(commands)
+}
+
+fn source_text(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(fs::read(path)?)
+        .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect()))
+}
+
+// Resolve the parent even when the leaf does not exist. Keep the resolved
+// path for staging and for the input checks at every sweep point.
+fn destination(
+    root: &Path,
+    file: &str,
+    inputs: &BTreeSet<PathBuf>,
+    suppressed: bool,
+) -> Result<PathBuf> {
+    let path = root.join(file);
+    path.file_name().ok_or("missing output filename")?;
+    let mut dir = path.parent().ok_or("missing output directory")?;
+    // An overridden command need not have an output directory. Check the
+    // nearest existing ancestor, including any symlink before the missing tail.
+    if suppressed {
+        while let Err(e) = dir.symlink_metadata() {
+            if dir == root || e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+            dir = dir.parent().ok_or(e)?;
+        }
+    }
+    let parent = dir.canonicalize()?;
+    if !parent.starts_with(root) {
+        return Err("output outside the allowed directory".into());
+    }
+    let dest = parent.join(path.strip_prefix(dir)?);
+    match dest.symlink_metadata() {
+        Ok(meta) => {
+            let target = match dest.canonicalize() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta.is_symlink() => {
+                    return Err("output must be a regular file".into());
+                }
+                result => result?,
+            };
+            if !target.starts_with(root) {
+                return Err("output outside the allowed directory".into());
+            }
+            if inputs.contains(&target) {
+                return Err("output would overwrite input".into());
+            }
+            // Never follow a final link, including a dangling one. A second
+            // hard link could name an input selected by a later .step.
+            if !meta.is_file() {
+                return Err("output must be a regular file".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err("hard-linked output could overwrite input".into());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(dest)
+}
+
+#[derive(Default)]
+pub(crate) struct Outputs {
+    pub requests: Vec<Request>,
+    // Declarations suppressed by CLI selection are checked against the
+    // top-level deck directory, but never staged or published.
+    pub declared: Vec<PathBuf>,
+}
+
+// Mixed-language lowering retains the presence flag but drops the output
+// sites. Use the front end's command reader for validation only.
+fn mixed_destinations(cards: &Cards, root: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    for path in &cards.inputs {
+        let source = source_text(path)?;
+        let mut lines = source.lines().enumerate();
+        while let Some((i, line)) = lines.next() {
+            let (cmd, args) = cards::split(line);
+            if cmd.eq_ignore_ascii_case(".end") {
+                break;
+            }
+            if cmd.eq_ignore_ascii_case(".control") {
+                let opening = SourceLine {
+                    file: path.as_path().into(),
+                    line: i + 1,
+                };
+                ControlBlock::commands(&mut lines, opening, args, |origin, text| {
+                    let (cmd, args) = cards::split(&text);
+                    // A bare write is a batch-mode no-op in the front end.
+                    if (cmd.eq_ignore_ascii_case("write") && !args.is_empty())
+                        || cmd.eq_ignore_ascii_case("wrdata")
+                    {
+                        let (file, _) = cards::file_arg(args)?;
+                        paths.push(
+                            destination(root, file, &cards.inputs, true)
+                                .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Result<Outputs> {
+    let mut outputs = Outputs::default();
+    if let Some(path) = flags.get("--raw-out") {
+        outputs.requests.push(Request {
+            file: path.into(),
+            format: Format::Raw(flags.contains_key("--raw-ascii")),
+            vectors: Vec::new(),
+            target: Target::Analysis,
+        });
+    }
+    if !cards.control.present {
+        return Ok(outputs);
+    }
+    let overridden = !outputs.requests.is_empty()
+        || ["--probe", "--wave-out", "--instance", "--op-info"]
+            .iter()
+            .any(|k| flags.contains_key(*k));
+    let root = if overridden || !cards.spectre.is_empty() {
+        let netlist =
+            Path::new(flags.get("--netlist").ok_or("missing --netlist")?).canonicalize()?;
+        netlist.parent().ok_or("missing deck directory")?.to_owned()
+    } else {
+        std::env::current_dir()?.canonicalize()?
+    };
+    if !cards.spectre.is_empty() {
+        mixed_destinations(cards, &root, &mut outputs.declared)?;
+        return Ok(outputs);
+    }
+    let commands = commands(cards)?;
+    let mut ascii = false;
+    let mut data = Wrdata::default();
+    let runs = cards::take_control_runs(cards.lines.iter().enumerate().filter_map(|(i, line)| {
+        let site = line.source.as_ref()?;
+        cards
+            .control_sites
+            .contains(&(site.file.clone(), site.line))
+            .then_some((i, line.text.as_str()))
+    }));
+    let multiple_runs = cards.analysis.as_deref() == Some("tran") && runs.len() > 1;
+    // The front end exposes the transient run ordinal as "alter" only
+    // when no section epoch replaces it.
+    let ambiguous_runs = multiple_runs
+        && cards
+            .lines
+            .iter()
+            .any(|line| cards::split(&line.text).0.eq_ignore_ascii_case(".alter"));
+    let mut active = None;
+    for (_, origin, output) in &cards.control.outputs {
+        let Command { text, analysis } = commands
+            .get(&(origin.file.clone(), origin.line))
+            .ok_or_else(|| format!("{origin}: missing .control output"))?;
+        if analysis.is_some() {
+            active = analysis.as_ref();
+        }
+        // Reject any stale or changed command before it can select a file.
+        let mut replay = ControlState::default();
+        let mut input = [(origin.line - 1, text.as_str()), (origin.line, ".endc")].into_iter();
+        replay.accept(&ControlBlock::read(
+            &mut input,
+            origin.clone(),
+            "",
+            origin.file.parent().ok_or("missing deck directory")?,
+        )?)?;
+        if !matches!(replay.outputs.as_slice(), [(_, _, parsed)] if parsed == output) {
+            return Err(format!("{origin}: .control output changed after parsing").into());
+        }
+        let (cmd, args) = cards::split(text);
+        match cards::lowercase(cmd).as_ref() {
+            "quit" => break,
+            "set" if !overridden => {
+                let fields = crate::front::comma_fields(args)?;
+                let mut fields = fields.iter().copied().peekable();
+                while let Some(key) = fields.next() {
+                    let value = if fields.next_if_eq(&"=").is_some() {
+                        fields.next()
+                    } else {
+                        None
+                    };
+                    match cards::lowercase(key).as_ref() {
+                        "filetype" => {
+                            ascii = value.is_some_and(|v| v.eq_ignore_ascii_case("ascii"))
+                        }
+                        "wr_vecnames" => data.names = true,
+                        "wr_singlescale" => data.single = true,
+                        "numdgt" => {
+                            data.precision =
+                                value.ok_or("missing numdgt")?.parse::<usize>()?.min(32)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "write" | "wrdata" => {
+                let (file, rest) = cards::file_arg(args)?;
+                if overridden {
+                    outputs.declared.push(
+                        destination(&root, file, &cards.inputs, true)
+                            .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?,
+                    );
+                    continue;
+                }
+                let mut vectors = Vec::new();
+                for group in crate::deck::probe::list(rest) {
+                    vectors.extend(crate::front::tokens(group)?.into_iter().map(String::from));
+                }
+                let format = if cmd.eq_ignore_ascii_case("write") {
+                    Format::Raw(ascii)
+                } else {
+                    Format::Data(data)
+                };
+                let mut target = Target::Analysis;
+                if let Some((kind, site)) = active {
+                    let analysis = cards.analysis.as_deref();
+                    if kind == "op" && analysis == Some("dc") {
+                        target = Target::Op;
+                    } else if kind != "run" && analysis != Some(kind) {
+                        continue;
+                    }
+                    if ambiguous_runs {
+                        return Err(format!(
+                            "{origin}: cannot route multiple .control transient runs with .alter"
+                        )
+                        .into());
+                    }
+                    if multiple_runs {
+                        let plot = runs
+                            .iter()
+                            .position(|run| {
+                                cards.lines[run.indices[0]]
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|s| s.file == site.0 && s.line == site.1)
+                            })
+                            .ok_or_else(|| format!("{origin}: missing .control transient run"))?;
+                        target = Target::Transient(plot);
+                    }
+                }
+                outputs.requests.push(Request {
+                    file: destination(&root, file, &cards.inputs, false)
+                        .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?,
+                    format,
+                    vectors,
+                    target,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(outputs)
+}

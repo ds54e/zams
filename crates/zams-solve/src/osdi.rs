@@ -62,12 +62,7 @@ impl Bsim {
     }
 
     fn descriptor<'a>(self, kind: &'a str, libraries: &Libraries) -> &'a str {
-        let available = |name: &str| {
-            libraries
-                .loaded
-                .iter()
-                .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(name)))
-        };
+        let available = |name: &str| libraries.find_model(name).is_some();
         if !matches!(kind, "nmos" | "pmos") && available(kind) {
             return kind;
         }
@@ -111,10 +106,17 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 #[derive(Default)]
 pub(super) struct Libraries {
     bypass: Option<bool>,
-    loaded: Vec<Arc<OsdiLibrary>>,
+    experimental_anchor: Option<bool>,
+    tral_local_wake: Option<bool>,
+    loaded: Vec<LoadedLibrary>,
     pub(super) recipes: Vec<(ArenaRecipe, PurityReport)>,
     certificates: Arc<QualificationCache>,
     models: ModelCards,
+}
+
+struct LoadedLibrary {
+    library: Arc<OsdiLibrary>,
+    verified_bsim4: bool,
 }
 
 // Keep a single replayable copy of a model card for worker clones and fingerprints.
@@ -128,6 +130,7 @@ pub(super) struct ModelInputs {
 // its inputs, but never change the base card or another instance.
 pub(crate) struct PreparedModel {
     library: Arc<OsdiLibrary>,
+    verified_bsim4: bool,
     model: Arc<str>,
     bsim: Option<(Bsim, [usize; 4])>,
     inputs: Arc<ModelInputs>,
@@ -155,6 +158,9 @@ type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTe
 #[derive(Clone)]
 pub(super) struct ArenaRecipe {
     bypass: bool,
+    experimental_anchor: bool,
+    verified_bsim4: bool,
+    tral_local_wake: bool,
     certificates: Arc<QualificationCache>,
     pub(super) configured: Option<zams_osdi::InstanceTemplate>,
     pub(super) common_mode: Option<Vec<String>>,
@@ -333,6 +339,64 @@ impl Circuit {
             .then(|| bypass_radius(self.core.tolerances[0], 0.))
     }
 
+    // Identical library bytes can be loaded with or without the pinned
+    // adapter receipt. Bind the actual eligible lanes, even in mixed banks.
+    pub(crate) fn hash_probe_eligibility(&self, params: &mut crate::fingerprint::Digest) {
+        let workspace = self.workspace.lock().unwrap();
+        let Some(native) = &workspace.native else {
+            return;
+        };
+        let arenas = native.pool.lock().unwrap();
+        if native.bypass.is_some()
+            || !arenas.history_dependent.is_empty()
+            || arenas.strict.is_empty()
+        {
+            return;
+        }
+        params.words(&[
+            u64::from_le_bytes(*b"PRBANCH2"),
+            PROBE_CEILING.to_bits(),
+            arenas.strict.len() as u64,
+        ]);
+        for device in &arenas.strict {
+            params.word(device.is_some() as u64);
+        }
+        let mx = self
+            .tral
+            .is_some_and(|cfg| cfg.rho_v == crate::tral::MX_RADIUS);
+        // Both the full Jacobian and SAMPLE use this ceiling. The
+        // per-instance curvature budget can only tighten it.
+        params.words(&[
+            u64::from_le_bytes(*b"TAYLOR01"),
+            mx as u64,
+            sample_radius(mx).to_bits(),
+            CURVATURE_SPAN.to_bits(),
+            DEFAULT_CHGTOL.to_bits(),
+        ]);
+    }
+
+    pub(crate) fn checkpoint_tangents(
+        &self,
+        time: f64,
+        x: &[f64],
+        tral: Option<&TralImage>,
+        image: &NativeImage,
+    ) -> Result<()> {
+        let enabled = self
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .is_some_and(|n| n.strict_revoked.is_some());
+        if enabled {
+            // Use the cold reader's unlimited native SAMPLE, including its
+            // dormant TRAL biases. This also revokes the warm stage key.
+            self.replay_limiters(time, x, tral, crate::integrate::limiter_values(image))?;
+        }
+        Ok(())
+    }
+
     /// Zero-bias radius in volts. Each terminal adds a tenth of its
     /// relative voltage tolerance, up to a total radius of 35 µV.
     pub fn osdi_bypass_radius(&self) -> Option<f64> {
@@ -364,6 +428,23 @@ pub(super) fn needs_snapshot(d: &OsdiArena) -> bool {
 }
 
 impl Libraries {
+    fn find_model(&self, name: &str) -> Option<&LoadedLibrary> {
+        self.loaded.iter().find(|loaded| {
+            loaded
+                .library
+                .model_names()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn attach(&mut self, library: Arc<OsdiLibrary>) {
+        // Check the loaded image even when a worker reuses a handle.
+        self.loaded.push(LoadedLibrary {
+            verified_bsim4: StrictDevice::verified_adapter(&library),
+            library,
+        });
+    }
+
     pub(super) fn allows_dc_prediction(
         &self,
         voltage_terminals: &[Node],
@@ -477,7 +558,7 @@ impl DeckModelCache {
         };
         builder.libraries.certificates = self.certificates.clone();
         builder.libraries.models = self.models.clone();
-        builder.libraries.loaded.push(library);
+        builder.libraries.attach(library);
         Ok(())
     }
 }
@@ -546,6 +627,17 @@ impl CircuitBuilder {
         }
     }
 
+    /// Localize certified TRAL defect wakes to devices incident to the
+    /// discrepant rows. The default preserves whole-bank certification.
+    /// Overrides ZAMS_TRAL_LOCAL_WAKE=1, sampled at the first OSDI binding.
+    /// This setting has no effect with TRAL disabled.
+    pub fn set_tral_local_wake(&mut self, enabled: bool) {
+        self.libraries.tral_local_wake = Some(enabled);
+        for (recipe, _) in &mut self.libraries.recipes {
+            recipe.tral_local_wake = enabled;
+        }
+    }
+
     /// Load a native compact-model library.
     ///
     /// # Safety
@@ -564,10 +656,10 @@ impl CircuitBuilder {
         path: impl AsRef<Path>,
         expected: Option<&str>,
     ) -> Result<()> {
-        self.libraries.loaded.push(
-            unsafe { OsdiLibrary::load_with_optional_sha256(path, expected) }
-                .map_err(native_error)?,
-        );
+        let path = path.as_ref();
+        let library = unsafe { OsdiLibrary::load_with_optional_sha256(path, expected) }
+            .map_err(native_error)?;
+        self.libraries.attach(library);
         Ok(())
     }
 
@@ -667,12 +759,11 @@ impl CircuitBuilder {
             family.check_terminals(terminals)?;
         }
         let model = family.map_or(model, |f| f.descriptor(&kind, &self.libraries));
-        let lib = self
+        let loaded = self
             .libraries
-            .loaded
-            .iter()
-            .find(|l| l.model_names().any(|n| n.eq_ignore_ascii_case(model)))
+            .find_model(model)
             .ok_or_else(|| error(format!("unknown OSDI model {model}")))?;
+        let lib = &loaded.library;
         let mut numeric: Vec<_> = params
             .iter()
             .map(|(k, v)| (k.clone(), v.to_bits()))
@@ -717,6 +808,7 @@ impl CircuitBuilder {
             .map_err(native_error)?;
         Ok(PreparedModel {
             library: lib.clone(),
+            verified_bsim4: loaded.verified_bsim4,
             model: model.into(),
             bsim,
             inputs: Arc::new(ModelInputs { numeric, strings }),
@@ -815,8 +907,17 @@ impl CircuitBuilder {
             .libraries
             .bypass
             .get_or_insert_with(|| std::env::var_os("ZAMS_OSDI_BYPASS").is_some_and(|v| v == "1"));
+        let experimental_anchor = *self.libraries.experimental_anchor.get_or_insert_with(|| {
+            std::env::var_os("ZAMS_EXPERIMENTAL_ANCHOR").is_some_and(|v| v == "1")
+        });
+        let tral_local_wake = *self.libraries.tral_local_wake.get_or_insert_with(|| {
+            std::env::var_os("ZAMS_TRAL_LOCAL_WAKE").is_some_and(|v| v == "1")
+        });
         let mut recipe = ArenaRecipe {
             bypass,
+            experimental_anchor,
+            verified_bsim4: card.verified_bsim4,
+            tral_local_wake,
             configured,
             certificates: self.libraries.certificates.clone(),
             common_mode: None,
@@ -1520,16 +1621,2303 @@ pub(super) struct BoundLayout {
     rows: Arc<[usize]>,
 }
 
+/// Condense stores sorted interior rows followed by sorted boundary rows.
+pub(super) struct PrivateDeviceBlock<'a> {
+    pub(super) interior: &'a [usize],
+    pub(super) boundary: &'a [usize],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReducedStamp {
+    pub(super) entry: usize,
+    pub(super) red_row: u32,
+    pub(super) red_col: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OsdiBoundaryOwnership {
+    ClassA {
+        // Residual destinations in compact slot order. Keep every active
+        // descriptor entry, including repeated contributions from tied pins.
+        red_rows: Vec<u32>,
+        stamps: Vec<ReducedStamp>,
+    },
+    ClassB {
+        block_id: usize,
+        // Compact device slot -> block offset (interior, then boundary).
+        local_rows: Vec<usize>,
+    },
+    ClassC,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReducedDevicePlan {
+    pub(super) devices: Vec<OsdiBoundaryOwnership>,
+    pub(super) eligible_for_reduced_newton: bool,
+    n_red: usize,
+    // Condense block ID -> reduced destinations in block boundary order.
+    boundaries: Vec<Vec<u32>>,
+    // Class B bindings address the reduced vector followed by just the
+    // private interiors, packed in device order. No passive mesh rows.
+    private_rows: Vec<Vec<u32>>,
+    // The driver freezes its device pattern (including builtin devices)
+    // after building this plan. Bind it once on the first packed stamp.
+    jac_slots: std::sync::OnceLock<JacobianSlots>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JacobianSlots {
+    // One slot per active Class A descriptor or row-major Schur entry.
+    slots: Vec<u32>,
+    nnz: usize,
+    first_row: usize,
+    base: usize,
+}
+
+impl JacobianSlots {
+    fn matches(&self, jac: &Matrix) -> bool {
+        jac.nnz() == self.nnz && jac.row(self.first_row).as_ptr().addr() == self.base
+    }
+}
+
+impl ReducedDevicePlan {
+    fn bind_jacobian(&self, jac: &mut Matrix) -> Option<JacobianSlots> {
+        let first_row = (0..jac.dim()).find(|&i| !jac.row(i).is_empty())?;
+        let col = jac.row(first_row)[0].0;
+        // Standalone evaluations can start with an unpacked, incomplete
+        // matrix. Only the frozen device matrix has stable flat slots.
+        jac.checked_entry_mut(first_row, col)?;
+        let mut slots = Vec::new();
+        let mut bind = |r: u32, c: u32| {
+            let row = r as usize;
+            let offset = jac
+                .row(row)
+                .binary_search_by_key(&(c as usize), |p| p.0)
+                .ok()?;
+            slots.push(u32::try_from(jac.row_slots(row).start + offset).ok()?);
+            Some(())
+        };
+        for device in &self.devices {
+            match device {
+                OsdiBoundaryOwnership::ClassA { stamps, .. } => {
+                    for s in stamps {
+                        bind(s.red_row, s.red_col)?;
+                    }
+                }
+                OsdiBoundaryOwnership::ClassB { block_id, .. } => {
+                    let boundary = &self.boundaries[*block_id];
+                    for &r in boundary {
+                        for &c in boundary {
+                            bind(r, c)?;
+                        }
+                    }
+                }
+                OsdiBoundaryOwnership::ClassC => unreachable!(),
+            }
+        }
+        Some(JacobianSlots {
+            slots,
+            nnz: jac.nnz(),
+            first_row,
+            base: jac.row(first_row).as_ptr().addr(),
+        })
+    }
+
+    fn scatter_reduced<const JACOBIAN: bool>(
+        &self,
+        outputs: &[ReducedOutput],
+        slopes: &[DeviceSlopes],
+        rhs: &mut [f64],
+        mut bound: f64,
+        mut add: impl FnMut(u32, u32, f64),
+    ) -> (bool, f64) {
+        let mut limited = false;
+        for ((device, dst), slopes) in self.devices.iter().zip(outputs).zip(slopes) {
+            limited |= dst.limited;
+            if let Some(h) = dst.bound_step {
+                bound = bound.min(h);
+            }
+            match device {
+                OsdiBoundaryOwnership::ClassA { red_rows, stamps } => {
+                    for (&r, &value) in red_rows.iter().zip(&dst.local) {
+                        rhs[r as usize] += value;
+                    }
+                    if JACOBIAN {
+                        for s in stamps {
+                            add(s.red_row, s.red_col, slopes.combined[s.entry]);
+                        }
+                    }
+                }
+                OsdiBoundaryOwnership::ClassB {
+                    block_id,
+                    local_rows,
+                } => {
+                    let boundary = &self.boundaries[*block_id];
+                    let n = local_rows.len();
+                    let ni = n - boundary.len();
+                    for (&r, row) in boundary.iter().zip(dst.local.chunks_exact(n + 1).skip(ni)) {
+                        rhs[r as usize] += row[n];
+                        if JACOBIAN {
+                            for (&c, &v) in boundary.iter().zip(&row[ni..n]) {
+                                add(r, c, v);
+                            }
+                        }
+                    }
+                }
+                OsdiBoundaryOwnership::ClassC => unreachable!(),
+            }
+        }
+        (limited, bound)
+    }
+
+    // The row maps must agree and number the reduced domain exactly once.
+    // Missing block ownership is allowed for passive mesh interiors.
+    fn interior_owners(
+        dim: usize,
+        kept_nodes: &[bool],
+        full_to_red: &[Option<u32>],
+        blocks: &[Option<PrivateDeviceBlock<'_>>],
+    ) -> Option<Vec<Option<usize>>> {
+        if kept_nodes.len() != dim || full_to_red.len() != dim {
+            return None;
+        }
+        let mut used = vec![false; kept_nodes.iter().filter(|&&kept| kept).count()];
+        for (&kept, &red) in kept_nodes.iter().zip(full_to_red) {
+            if kept != red.is_some() {
+                return None;
+            }
+            if let Some(r) = red {
+                let slot = used.get_mut(r as usize)?;
+                if *slot {
+                    return None;
+                }
+                *slot = true;
+            }
+        }
+        let mut owner = vec![None; dim];
+        for (id, block) in blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            for &row in block.interior {
+                if *kept_nodes.get(row)? || owner[row].replace(id).is_some() {
+                    return None;
+                }
+            }
+            for &row in block.boundary {
+                if !*kept_nodes.get(row)? {
+                    return None;
+                }
+            }
+        }
+        Some(owner)
+    }
+
+    /// Inspect immutable bindings in instance order. Index blocks by their
+    /// original Condense ID, leaving passive or unsupported blocks as None.
+    pub(super) fn build(
+        core: &Core,
+        kept_nodes: &[bool],
+        full_to_red: &[Option<u32>],
+        blocks: &[Option<PrivateDeviceBlock<'_>>],
+    ) -> Self {
+        let Some(mut owner) =
+            Self::interior_owners(core.init.len(), kept_nodes, full_to_red, blocks)
+        else {
+            return Self {
+                devices: core
+                    .layouts
+                    .iter()
+                    .map(|_| OsdiBoundaryOwnership::ClassC)
+                    .collect(),
+                eligible_for_reduced_newton: false,
+                n_red: 0,
+                boundaries: Vec::new(),
+                private_rows: Vec::new(),
+                jac_slots: Default::default(),
+            };
+        };
+
+        // Compact slots are unique within each instance. Disqualify both
+        // devices if another instance also touches a private row.
+        let mut seen = vec![false; owner.len()];
+        for layout in core.layouts.iter() {
+            for &row in layout.rows() {
+                if seen[row] {
+                    owner[row] = None;
+                }
+                seen[row] = true;
+            }
+        }
+
+        let devices: Vec<_> = core
+            .layouts
+            .iter()
+            .map(|layout| {
+                layout
+                    .boundary_ownership(full_to_red, blocks, &owner)
+                    .unwrap_or(OsdiBoundaryOwnership::ClassC)
+            })
+            .collect();
+        let boundaries: Vec<Vec<_>> = blocks
+            .iter()
+            .map(|block| {
+                block
+                    .iter()
+                    .flat_map(|b| b.boundary)
+                    .map(|&row| full_to_red[row].unwrap())
+                    .collect()
+            })
+            .collect();
+        let n_red = kept_nodes.iter().filter(|&&keep| keep).count();
+        let mut next = n_red;
+        let mut private_rows = vec![Vec::new(); blocks.len()];
+        for device in &devices {
+            if let OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows,
+            } = device
+            {
+                let boundary = &boundaries[*block_id];
+                let ni = local_rows.len() - boundary.len();
+                private_rows[*block_id] = local_rows
+                    .iter()
+                    .map(|&r| {
+                        if r < ni {
+                            (next + r) as u32
+                        } else {
+                            boundary[r - ni]
+                        }
+                    })
+                    .collect();
+                next += ni;
+            }
+        }
+        Self {
+            eligible_for_reduced_newton: !devices.contains(&OsdiBoundaryOwnership::ClassC)
+                && u32::try_from(next).is_ok(),
+            devices,
+            n_red,
+            boundaries,
+            private_rows,
+            jac_slots: Default::default(),
+        }
+    }
+
+    fn binding(&self, i: usize) -> &[u32] {
+        match &self.devices[i] {
+            OsdiBoundaryOwnership::ClassA { red_rows, .. } => red_rows,
+            OsdiBoundaryOwnership::ClassB { block_id, .. } => &self.private_rows[*block_id],
+            OsdiBoundaryOwnership::ClassC => unreachable!(),
+        }
+    }
+}
+
+impl BoundLayout {
+    fn boundary_ownership(
+        &self,
+        full_to_red: &[Option<u32>],
+        blocks: &[Option<PrivateDeviceBlock<'_>>],
+        owner: &[Option<usize>],
+    ) -> Option<OsdiBoundaryOwnership> {
+        let rows = self.rows();
+        if let Some(&first) = rows.iter().find(|&&i| full_to_red[i].is_none()) {
+            let block_id = owner[first]?;
+            let block = blocks[block_id].as_ref()?;
+            let n = block.interior.len();
+            if rows.len() != n + block.boundary.len() {
+                return None;
+            }
+            let local_rows = rows
+                .iter()
+                .map(|&row| {
+                    if full_to_red[row].is_some() {
+                        Some(n + block.boundary.binary_search(&row).ok()?)
+                    } else if owner[row] == Some(block_id) {
+                        block.interior.binary_search(&row).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            return Some(OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows,
+            });
+        }
+
+        let red_rows = rows
+            .iter()
+            .map(|&i| full_to_red[i])
+            .collect::<Option<Vec<_>>>()?;
+        let stamps = self
+            .layout
+            .active_entries
+            .iter()
+            .map(|&entry| {
+                let (row, col, _) = self.layout.entries[entry];
+                ReducedStamp {
+                    entry,
+                    red_row: red_rows[row as usize],
+                    red_col: red_rows[col as usize],
+                }
+            })
+            .collect();
+        Some(OsdiBoundaryOwnership::ClassA { red_rows, stamps })
+    }
+}
+
+/// Private voltages, row-major interior RC matrices and sources (including
+/// charge history), all in the interior order of PrivateDeviceBlock.
+pub(super) struct PrivateStep<'a> {
+    pub(super) x: &'a [f64],
+    pub(super) g_ii: &'a [f64],
+    pub(super) c_ii: &'a [f64],
+    pub(super) sources: &'a [f64],
+}
+
+pub(super) struct ReducedStep<'a> {
+    pub(super) x: &'a [f64],
+    pub(super) private: &'a [Option<PrivateStep<'a>>],
+    pub(super) t: f64,
+    pub(super) mode: EvalMode,
+    pub(super) gmin: f64,
+    pub(super) k: f64,
+}
+
+// A Class B instance covers its entire block and shared interiors are
+// rejected by build(). Thus each such output owns exactly one block cache.
+// The trailing portion of local is the cached Schur matrix and delta RHS.
+#[derive(Default)]
+struct ReducedOutput {
+    limited: bool,
+    bound_step: Option<f64>,
+    local: Vec<f64>,
+    // Row swaps must survive even for active devices without a TRAL cache.
+    pivots: [u8; DENSE_MAX],
+    private_norm: f64,
+    limit_correction: bool,
+    // Pivot column -> original block interior offset.
+    permutation: Vec<usize>,
+    cache: Option<Box<PrivateCache>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    None,
+    Matrix,
+    MatrixAndRhs,
+}
+
+struct PrivateCache {
+    // None identifies the current intra-stage tangent. Every fresh
+    // callback replaces its factors, even at the same bias.
+    anchor: Option<Arc<Anchor>>,
+    block_id: usize,
+    rows: Vec<usize>,
+    matrix: Vec<u64>,
+    rhs: Vec<u64>,
+    reuse: Reuse,
+}
+
+// A reduced probe belongs to the last full stamp in this Newton chain.
+// The combined Jacobian already lives in DeviceSlopes. Only the voltage and
+// stage current need to survive a residual overwriting the correction RHS.
+const PROBE_CEILING: f64 = 50e-6;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeKind {
+    Linear,
+    Charge,
+    Channel,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeEntry {
+    entry: u8,
+    r: u8,
+    c: u8,
+    kind: ProbeKind,
+}
+
+impl ProbeEntry {
+    // Contacts still contribute their full current to the prediction.
+    // Keep charge and conductance separate to avoid cancellation here.
+    fn add_slope(self, slope: &mut f64, g: f64, q: f64, k: f64) {
+        if self.kind == ProbeKind::Channel {
+            *slope += g.abs();
+        }
+        if self.kind != ProbeKind::Linear {
+            *slope += k.abs() * q.abs();
+        }
+    }
+}
+
+#[derive(Default)]
+struct BerkeleyMap {
+    nodes: [u32; 11],
+    all: Box<[ProbeEntry]>,
+    active: Box<[ProbeEntry]>,
+}
+
+impl BerkeleyMap {
+    // The pinned Berkeley layout has 11 nodes and 62 descriptors. Resolve
+    // contacts only after collapse, ties and grounding. Keep loader order.
+    fn mapping(scatter: &zams_osdi::ScatterMap) -> Arc<Self> {
+        let nodes = &scatter.node_mapping;
+        let intrinsic = [nodes[4], nodes[6], nodes[5], nodes[8]];
+        let all: Box<[_]> = scatter
+            .jacobian
+            .iter()
+            .enumerate()
+            .map(|(entry, &(r, c))| {
+                let contact = |a, b| (r == a && c == b) || (r == b && c == a);
+                let kind = if !intrinsic.contains(&r) || !intrinsic.contains(&c) {
+                    ProbeKind::Linear
+                } else if r == c
+                    || contact(nodes[0], nodes[4])
+                    || contact(nodes[2], nodes[5])
+                    || contact(nodes[3], nodes[8])
+                    || contact(nodes[1], nodes[6])
+                {
+                    ProbeKind::Charge
+                } else {
+                    ProbeKind::Channel
+                };
+                ProbeEntry {
+                    entry: entry as u8,
+                    r: r as u8,
+                    c: c as u8,
+                    kind,
+                }
+            })
+            .collect();
+        let active = scatter.active_jacobian_indices().map(|j| all[j]).collect();
+        Arc::new(Self {
+            nodes: nodes.as_slice().try_into().unwrap(),
+            all,
+            active,
+        })
+    }
+}
+
+struct ProbeAnchor {
+    entries: Arc<BerkeleyMap>,
+    rows: [[f64; 2]; 11],
+    slope: f64,
+    radius: f64,
+}
+
+impl ProbeAnchor {
+    fn new(entries: &Arc<BerkeleyMap>) -> Self {
+        Self {
+            entries: entries.clone(),
+            rows: [[0.; 2]; 11],
+            slope: 0.,
+            radius: -1.,
+        }
+    }
+
+    fn stage(
+        &mut self,
+        rows: &[u32],
+        x: &[f64],
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        k: f64,
+        slope: Option<f64>,
+    ) {
+        // Negative retires the anchor, zero defers the curvature check.
+        self.radius = -1.;
+        if out.limited || out.bound_step.is_some() {
+            return;
+        }
+        for (i, &r) in rows.iter().enumerate() {
+            let current = out.f[i] + k * out.q[i];
+            if !current.is_finite() {
+                return;
+            }
+            self.rows[i] = [x[r as usize], current];
+        }
+        // Taylor already visits the native derivatives for charge closure.
+        // A probe-only pass has no Taylor tangent to supply this bound.
+        self.slope = slope.unwrap_or_else(|| {
+            let mut slope = 0.;
+            for &term in &self.entries.active {
+                let j = term.entry as usize;
+                let (g, q) = (out.jr[j], out.jq[j]);
+                if !g.is_finite() || !q.is_finite() {
+                    return f64::INFINITY;
+                }
+                term.add_slope(&mut slope, g, q, k);
+            }
+            slope
+        });
+        self.radius = 0.;
+    }
+
+    fn predict(
+        &mut self,
+        rows: &[u32],
+        x: &[f64],
+        combined: &[f64],
+        [reltol, abstol, vntol]: [f64; 3],
+        dst: &mut [f64],
+    ) -> bool {
+        if self.radius < 0. {
+            return false;
+        }
+        let mut delta = [0.; 11];
+        let (mut lo, mut hi) = (0_f64, 0_f64);
+        for (i, &r) in rows.iter().enumerate() {
+            let v = x[r as usize];
+            let old = self.rows[i][0];
+            let dv = v - old;
+            lo = lo.min(dv);
+            hi = hi.max(dv);
+            if hi - lo > PROBE_CEILING
+                || !dv.is_finite()
+                || (v == 0. && v.to_bits() != old.to_bits())
+            {
+                self.radius = -1.;
+                return false;
+            }
+            delta[i] = dv;
+        }
+        if self.radius == 0. {
+            if !self.slope.is_finite() {
+                self.radius = -1.;
+                return false;
+            }
+            // A quarter of the absolute plus small-signal relative budget
+            // over the same 10 mV span as SAMPLE, with no preset multiplier.
+            self.radius = if self.slope > 0. {
+                let budget = abstol / self.slope + vntol.min(1e-3 * reltol);
+                (0.25 * CURVATURE_SPAN * budget).sqrt().min(PROBE_CEILING)
+            } else {
+                PROBE_CEILING
+            };
+        }
+        if hi - lo > self.radius {
+            self.radius = -1.;
+            return false;
+        }
+        for (v, row) in dst.iter_mut().zip(&self.rows) {
+            *v = row[1];
+        }
+        if hi != lo {
+            for &term in &self.entries.active {
+                let dv = delta[term.c as usize];
+                if dv != 0. {
+                    dst[term.r as usize] += combined[term.entry as usize] * dv;
+                }
+            }
+        }
+        true
+    }
+}
+
+// Keep reusable storage per lane, but only copy state on a native miss.
+// The mask belongs to one residual pass, including across accepted chords.
+#[derive(Default)]
+struct ProbeBatch {
+    images: [Option<zams_osdi::OsdiStateSnapshot>; REDUCED_CHUNK],
+    touched: u32,
+    misses: u32,
+}
+
+impl ProbeBatch {
+    fn miss(&mut self, j: usize, arena: &OsdiArena) {
+        self.misses += 1;
+        if needs_snapshot(arena) {
+            if let Some(image) = &mut self.images[j] {
+                arena.snapshot_states_into(image);
+            } else {
+                self.images[j] = Some(arena.snapshot_states());
+            }
+            self.touched |= 1 << j;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReducedScratch {
+    pub(super) probe_tolerances: Option<[f64; 3]>,
+    probe_key: Option<[u64; 4]>,
+    tangent_generation: Option<u64>,
+    outputs: Vec<ReducedOutput>,
+    probe_history: Vec<ProbeBatch>,
+    pub(super) probe_anchor_hits: u64,
+    pub(super) probe_anchor_misses: u64,
+    voltages: Vec<f64>,
+    pub(super) physical: ReducedPhysical,
+}
+
+impl ReducedScratch {
+    pub(super) fn restore_probe(&mut self, native: &Native) -> Result<()> {
+        if !self.probe_history.iter().any(|b| b.touched != 0) {
+            return Ok(());
+        }
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
+        let mut arenas = native.pool.lock().unwrap();
+        arenas.invalidate()?;
+        let jobs = arenas
+            .devices
+            .chunks_mut(REDUCED_CHUNK)
+            .zip(&mut self.probe_history)
+            .filter(|(_, b)| b.touched != 0);
+        parallel_jobs(jobs, native.workers, |(devices, batch)| {
+            while batch.touched != 0 {
+                let j = batch.touched.trailing_zeros() as usize;
+                batch.touched &= batch.touched - 1;
+                devices[j]
+                    .restore(batch.images[j].as_ref().unwrap())
+                    .map_err(native_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn private_norm(&self) -> f64 {
+        self.outputs
+            .iter()
+            .fold(0_f64, |norm, d| norm.max(d.private_norm))
+    }
+
+    pub(super) fn has_limit_correction(&self) -> bool {
+        self.outputs.iter().any(|d| d.limit_correction)
+    }
+}
+
+// The circuit driver owns the arena lock for the entire Newton stage and
+// accounts for its active passes. A standalone TRAL evaluation also needs
+// the trial, instance state and counters owned by Native.
+pub(super) enum ReducedContext<'a> {
+    Locked(&'a mut Arenas),
+    Native(&'a mut Native),
+}
+
+impl<'a> From<&'a mut Arenas> for ReducedContext<'a> {
+    fn from(arenas: &'a mut Arenas) -> Self {
+        Self::Locked(arenas)
+    }
+}
+
+impl<'a> From<&'a mut Native> for ReducedContext<'a> {
+    fn from(native: &'a mut Native) -> Self {
+        Self::Native(native)
+    }
+}
+
+// The locked driver replays the native device to recover private deltas.
+// Keep that callback and its accounting consistent: only reuse factors
+// after the batch has confirmed the exact, unlimited anchor stamp.
+struct LockedTrial {
+    image: TralImage,
+    plan: Arc<StampPlan>,
+    oldest: u64,
+}
+
+impl LockedTrial {
+    fn matching_anchor(
+        &self,
+        i: usize,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        gmin: f64,
+    ) -> Option<&Arc<Anchor>> {
+        let anchor = self.image.anchors[i].as_ref()?;
+        (anchor.step >= self.oldest
+            && anchor.gmin == gmin
+            && out
+                .lim_rhs_resist
+                .iter()
+                .chain(out.lim_rhs_react)
+                .all(|v| v.to_bits() == 0)
+            && anchor.matches_stamp(&self.plan.devices[i].static_slots, out))
+        .then_some(anchor)
+    }
+}
+
+enum ReducedValues<'a> {
+    Predicted(&'a [f64]),
+    Active(zams_osdi::InstanceEvalOutput<'a>),
+    Affine(&'a Arc<Anchor>, &'a Instance, &'a zams_osdi::ScatterMap),
+}
+
+impl ReducedValues<'_> {
+    fn delta_rhs(&self, i: usize, k: f64) -> f64 {
+        match self {
+            Self::Active(out) => {
+                (out.lim_rhs_resist[i] - out.f[i]) + k * (out.lim_rhs_react[i] - out.q[i])
+            }
+            Self::Predicted(rows) => -rows[i],
+            Self::Affine(_, d, _) => -d.affine[i][0] - k * d.affine[i][1],
+        }
+    }
+
+    fn jacobian(&self, k: f64, mut add: impl FnMut(usize, usize, usize, f64)) {
+        match self {
+            Self::Active(out) => {
+                for entry in out.scatter.active_jacobian_indices() {
+                    let (i, j) = out.scatter.jacobian[entry];
+                    add(
+                        entry,
+                        i as usize,
+                        j as usize,
+                        out.jr[entry] + k * out.jq[entry],
+                    );
+                }
+            }
+            Self::Predicted(_) => unreachable!("probe has no derivatives"),
+            Self::Affine(anchor, d, scatter) => {
+                // Capture drops zero terms but keeps descriptor order. Tied
+                // entries with the same static slot have the same local pair.
+                let mut slots = d.slots.static_slots.iter();
+                for term in &anchor.terms {
+                    let &(entry, _) = slots.find(|&&(_, slot)| slot == term.static_slot).unwrap();
+                    let (i, j) = scatter.jacobian[entry];
+                    add(entry, i as usize, j as usize, term.jr + k * term.jq);
+                }
+            }
+        }
+    }
+}
+
+impl PrivateStep<'_> {
+    // Called only after TRAL checks the anchor's time, gmin and region.
+    // The affine Jacobian survives bias motion, but the correction RHS
+    // depends on both the projected delta and the actual RC voltages.
+    fn prepare_cache(
+        &self,
+        slot: &mut Option<Box<PrivateCache>>,
+        anchor: &Arc<Anchor>,
+        block_id: usize,
+        rows: &[usize],
+        k: f64,
+        delta: &[f64],
+    ) -> Reuse {
+        self.prepare_tangent(
+            slot,
+            Some(anchor),
+            block_id,
+            rows,
+            k,
+            delta.iter().copied(),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_tangent(
+        &self,
+        slot: &mut Option<Box<PrivateCache>>,
+        anchor: Option<&Arc<Anchor>>,
+        block_id: usize,
+        rows: &[usize],
+        k: f64,
+        bias: impl Iterator<Item = f64> + Clone,
+        reuse: bool,
+    ) -> Reuse {
+        let matrix = std::iter::once(k)
+            .chain(self.g_ii.iter().copied())
+            .chain(self.c_ii.iter().copied())
+            .map(f64::to_bits);
+        let rhs = bias
+            .chain(self.x.iter().chain(self.sources).copied())
+            .map(f64::to_bits);
+        if let Some(cache) = slot.as_mut().filter(|c| {
+            reuse
+                && (match (&c.anchor, anchor) {
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                    (None, None) => true,
+                    _ => false,
+                })
+                && c.block_id == block_id
+                && c.rows == rows
+                && c.matrix.iter().copied().eq(matrix.clone())
+        }) {
+            cache.reuse = if cache.rhs.iter().copied().eq(rhs.clone()) {
+                Reuse::MatrixAndRhs
+            } else {
+                cache.rhs.clear();
+                cache.rhs.extend(rhs);
+                Reuse::Matrix
+            };
+            return cache.reuse;
+        }
+        // The caller publishes the scratch only after all reductions succeed.
+        let cache = slot.get_or_insert_with(|| {
+            Box::new(PrivateCache {
+                anchor: None,
+                block_id,
+                rows: Vec::new(),
+                matrix: Vec::new(),
+                rhs: Vec::new(),
+                reuse: Reuse::None,
+            })
+        });
+        cache.anchor = anchor.cloned();
+        cache.block_id = block_id;
+        cache.rows.clear();
+        cache.rows.extend_from_slice(rows);
+        cache.matrix.clear();
+        cache.matrix.extend(matrix);
+        cache.rhs.clear();
+        cache.rhs.extend(rhs);
+        cache.reuse = Reuse::None;
+        Reuse::None
+    }
+
+    fn assemble(
+        &self,
+        local_rows: &[usize],
+        k: f64,
+        out: &ReducedValues<'_>,
+        dst: &mut ReducedOutput,
+        slopes: &mut DeviceSlopes,
+        frozen: bool,
+    ) -> Result<()> {
+        let local = &mut dst.local;
+        let cache = dst.cache.as_deref();
+        let n = local_rows.len();
+        let ni = self.x.len();
+        let width = n + 1;
+        let replay = frozen || cache.is_some_and(|c| c.reuse == Reuse::Matrix);
+        if replay {
+            if local.len() != n * width || dst.permutation.len() != ni {
+                return Err(error("missing frozen private OSDI factors"));
+            }
+            for row in local.chunks_exact_mut(width).skip(ni) {
+                row[n] = 0.;
+            }
+        } else {
+            local.clear();
+            local.resize(n * width, 0.);
+        }
+        let coefficient = |i: usize| self.g_ii[i] + k * self.c_ii[i];
+        match *self.x {
+            [x] => {
+                let a = coefficient(0);
+                if !replay {
+                    local[0] = a;
+                }
+                local[n] = self.sources[0] - a * x;
+            }
+            [x, y] => {
+                let (a, b, c, d) = (
+                    coefficient(0),
+                    coefficient(1),
+                    coefficient(2),
+                    coefficient(3),
+                );
+                if !replay {
+                    local[0] = a;
+                    local[1] = b;
+                    local[width] = c;
+                    local[width + 1] = d;
+                }
+                local[n] = self.sources[0] - a * x - b * y;
+                local[width + n] = self.sources[1] - c * x - d * y;
+            }
+            _ => {
+                for (i, row) in local.chunks_exact_mut(width).take(ni).enumerate() {
+                    row[n] = self.sources[i];
+                    for (j, &x) in self.x.iter().enumerate() {
+                        let v = coefficient(i * ni + j);
+                        if !replay {
+                            row[j] = v;
+                        }
+                        row[n] -= v * x;
+                    }
+                }
+            }
+        }
+        for (i, &row) in local_rows.iter().enumerate() {
+            local[row * width + n] += out.delta_rhs(i, k);
+        }
+        // A large private defect can disappear in the reduced RHS.
+        dst.private_norm = local
+            .chunks_exact(width)
+            .take(ni)
+            .fold(0_f64, |norm, row| norm.max(row[n].abs()));
+        if replay {
+            // Elimination swaps only the trailing columns, so each lower
+            // column still holds its multipliers in that pivot's row order.
+            let mut replay_column = |p: usize| {
+                let pivot = dst.pivots[p] as usize;
+                if p != pivot {
+                    local.swap(p * width + n, pivot * width + n);
+                }
+                let rhs = local[p * width + n];
+                for row in local.chunks_exact_mut(width).skip(p + 1) {
+                    row[n] -= row[p] * rhs;
+                }
+            };
+            match ni {
+                1 => replay_column(0),
+                2 => {
+                    replay_column(0);
+                    replay_column(1);
+                }
+                5 => {
+                    replay_column(0);
+                    replay_column(1);
+                    replay_column(2);
+                    replay_column(3);
+                    replay_column(4);
+                }
+                _ => (0..ni).for_each(replay_column),
+            }
+            if local.chunks_exact(width).any(|row| !row[n].is_finite()) {
+                return Err(error("nonfinite private OSDI Schur update"));
+            }
+            return Ok(());
+        }
+        let physical = slopes.prepare(out, false);
+        out.jacobian(k, |entry, i, j, v| {
+            if physical {
+                slopes.combined[entry] = v;
+            }
+            local[local_rows[i] * width + local_rows[j]] += v;
+        });
+
+        dst.eliminate(ni, n)
+    }
+}
+
+impl ReducedOutput {
+    #[inline]
+    fn check_pivot(d: f64, scale: f64, ni: usize) -> Result<()> {
+        if !d.is_finite()
+            || !scale.is_finite()
+            || d.abs() <= crate::linear::rank_threshold(ni) * scale
+        {
+            return Err(error("unresolved private OSDI pivot"));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn eliminate_column(local: &mut [f64], width: usize, p: usize, d: f64) {
+        let (top, below) = local.split_at_mut((p + 1) * width);
+        let upper = &top[p * width + p + 1..];
+        for row in below.chunks_exact_mut(width) {
+            let multiplier = row[p] / d;
+            row[p] = multiplier;
+            for (v, u) in row[p + 1..].iter_mut().zip(upper) {
+                *v -= multiplier * u;
+            }
+        }
+    }
+
+    fn eliminate_small(&mut self, ni: usize, width: usize) -> Result<()> {
+        let local = &mut self.local;
+        if ni == 1 {
+            let d = local[0];
+            Self::check_pivot(d, d.abs(), 1)?;
+            self.pivots[0] = 0;
+            Self::eliminate_column(local, width, 0, d);
+        } else {
+            // A 2x2 rook can change columns only once. As in the general
+            // search, keep the incumbent on ties, including in column one.
+            let mut r = usize::from(local[width].abs() > local[0].abs());
+            let swap_columns = local[r * width + 1].abs() > local[r * width].abs();
+            if swap_columns && local[(1 - r) * width + 1].abs() > local[r * width + 1].abs() {
+                r = 1 - r;
+            }
+            if r == 1 {
+                let (first, rest) = local.split_at_mut(width);
+                first.swap_with_slice(&mut rest[..width]);
+            }
+            if swap_columns {
+                self.permutation.swap(0, 1);
+                for row in local.chunks_exact_mut(width) {
+                    row.swap(0, 1);
+                }
+            }
+            self.pivots[..2].copy_from_slice(&[r as u8, 1]);
+            let d = local[0];
+            Self::check_pivot(d, d.abs(), 2)?;
+            let mut scale = local[width + 1].abs();
+            let lower = local[width].abs() / d.abs();
+            let u = local[1].abs();
+            Self::eliminate_column(local, width, 0, d);
+            let multiplier = local[width];
+            if multiplier != 0. {
+                scale += multiplier.abs() * u;
+            }
+            if u != 0. {
+                scale += lower * u;
+            }
+            let d = local[width + 1];
+            Self::check_pivot(d, scale, 2)?;
+            Self::eliminate_column(local, width, 1, d);
+        }
+        if local.iter().any(|v| !v.is_finite()) {
+            return Err(error("nonfinite private OSDI Schur update"));
+        }
+        Ok(())
+    }
+
+    fn eliminate(&mut self, ni: usize, n: usize) -> Result<()> {
+        let width = n + 1;
+        self.permutation.clear();
+        self.permutation.extend(0..ni);
+        match ni {
+            1 | 2 => self.eliminate_small(ni, width),
+            // A MOS stamp has up to four distinct non-ground terminals.
+            // Give its Schur updates constant row lengths and strides.
+            5 => match width {
+                7 => self.eliminate_five(7),
+                8 => self.eliminate_five(8),
+                9 => self.eliminate_five(9),
+                10 => self.eliminate_five(10),
+                _ => self.eliminate_five(width),
+            },
+            _ => self.eliminate_general(ni, n),
+        }
+    }
+
+    // SKY130 rbodyMod=1 has five private rows. Keep the cancellation
+    // bounds on the stack and expose each shrinking search to the compiler.
+    #[inline(always)]
+    fn eliminate_five(&mut self, width: usize) -> Result<()> {
+        let local = &mut self.local[..(width - 1) * width];
+        let mut bounds: [f64; 25] = std::array::from_fn(|k| local[(k / 5) * width + k % 5].abs());
+        let cols = &mut self.permutation[..5];
+        let pivots = [
+            Self::rook_step(local, &mut bounds, cols, width, 5, 0)?,
+            Self::rook_step(local, &mut bounds, cols, width, 5, 1)?,
+            Self::rook_step(local, &mut bounds, cols, width, 5, 2)?,
+            Self::rook_step(local, &mut bounds, cols, width, 5, 3)?,
+            Self::rook_step(local, &mut bounds, cols, width, 5, 4)?,
+        ];
+        self.pivots[..5].copy_from_slice(&pivots);
+        if local.iter().any(|v| !v.is_finite()) {
+            return Err(error("nonfinite private OSDI Schur update"));
+        }
+        Ok(())
+    }
+
+    // Inline with constant ni and p for the five-node path. Keep the same
+    // pivot, tie and cancellation rules for every interior size.
+    #[inline(always)]
+    fn rook_step(
+        local: &mut [f64],
+        bounds: &mut [f64],
+        permutation: &mut [usize],
+        width: usize,
+        ni: usize,
+        p: usize,
+    ) -> Result<u8> {
+        // Ascending rook search. Only strict improvements change the
+        // candidate, so a tied diagonal wins and the search terminates.
+        let (mut r, mut c) = (p, p);
+        let mut best = local[p * width + p].abs();
+        loop {
+            for i in p..ni {
+                let value = local[i * width + c].abs();
+                if value > best {
+                    r = i;
+                    best = value;
+                }
+            }
+            let prev = c;
+            for j in p..ni {
+                let value = local[r * width + j].abs();
+                if value > best {
+                    c = j;
+                    best = value;
+                }
+            }
+            if c == prev {
+                break;
+            }
+        }
+        let d = local[r * width + c];
+        let scale = bounds[r * ni + c];
+        Self::check_pivot(d, scale, ni)?;
+        if r != p {
+            for j in p..width {
+                local.swap(p * width + j, r * width + j);
+            }
+            for j in p..ni {
+                bounds.swap(p * ni + j, r * ni + j);
+            }
+        }
+        if c != p {
+            permutation.swap(p, c);
+            // Earlier upper rows are still needed for back substitution.
+            for row in local.chunks_exact_mut(width) {
+                row.swap(p, c);
+            }
+            for row in bounds.chunks_exact_mut(ni) {
+                row.swap(p, c);
+            }
+        }
+        // Later row swaps skip this column, preserving each multiplier
+        // in elimination order for cached RHS replay.
+        Self::eliminate_column(local, width, p, d);
+        // As in Condense, propagate cancellation in either factor without
+        // multiplying two inflated majorants. Only private rows need bounds.
+        for i in p + 1..ni {
+            let multiplier = local[i * width + p];
+            let lower = bounds[i * ni + p] / d.abs();
+            for j in p + 1..ni {
+                let u = local[p * width + j];
+                if multiplier != 0. {
+                    bounds[i * ni + j] += multiplier.abs() * bounds[p * ni + j];
+                }
+                if u != 0. {
+                    bounds[i * ni + j] += lower * u.abs();
+                }
+            }
+        }
+        Ok(r as u8)
+    }
+
+    fn eliminate_general(&mut self, ni: usize, n: usize) -> Result<()> {
+        let width = n + 1;
+        // Reuse the tail of the block allocation for the componentwise
+        // cancellation bounds. Boundary rows and columns never compete.
+        self.local.resize(n * width + ni * ni, 0.);
+        let (local, bounds) = self.local.split_at_mut(n * width);
+        for (a, row) in bounds.chunks_exact_mut(ni).zip(local.chunks_exact(width)) {
+            for (v, entry) in a.iter_mut().zip(row) {
+                *v = entry.abs();
+            }
+        }
+        for p in 0..ni {
+            let pivot = Self::rook_step(local, bounds, &mut self.permutation, width, ni, p)?;
+            self.pivots[p] = pivot;
+        }
+        if local.iter().any(|v| !v.is_finite()) {
+            return Err(error("nonfinite private OSDI Schur update"));
+        }
+        self.local.truncate(n * width);
+        Ok(())
+    }
+}
+
+// Keep only the combined Newton coefficients consumed by the scatter.
+// The arena is overwritten by the endpoint sample before physical_row runs.
+// Its rare indexed read materializes only the requested device's stamp.
+#[derive(Default)]
+pub(super) struct ReducedPhysical {
+    selected: Vec<usize>,
+    devices: Vec<DeviceSlopes>,
+}
+
+#[derive(Default)]
+struct DeviceSlopes {
+    probe: Option<Box<ProbeAnchor>>,
+    combined: Vec<f64>,
+    roundoff: Option<Box<Roundoff>>,
+}
+
+struct Roundoff {
+    zeros: Vec<f64>,
+    affine: Option<(Arc<Anchor>, Arc<InstanceSlots>)>,
+    stamp: std::sync::OnceLock<super::PhysicalStamp>,
+}
+
+impl ReducedPhysical {
+    pub(super) fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub(super) fn push(&mut self, stamp: super::PhysicalStamp) {
+        self.selected.push(stamp.device);
+        self.devices
+            .resize_with(stamp.device + 1, DeviceSlopes::default);
+        self.devices[stamp.device] = DeviceSlopes {
+            probe: None,
+            combined: stamp.jr,
+            roundoff: Some(Box::new(Roundoff {
+                zeros: stamp.jq,
+                affine: None,
+                stamp: Default::default(),
+            })),
+        };
+    }
+}
+
+impl std::ops::Index<usize> for ReducedPhysical {
+    type Output = super::PhysicalStamp;
+
+    fn index(&self, slot: usize) -> &Self::Output {
+        let device = self.selected[slot];
+        let slopes = &self.devices[device];
+        let source = slopes.roundoff.as_ref().unwrap();
+        source.stamp.get_or_init(|| {
+            let n = source.zeros.len();
+            let mut stamp = super::PhysicalStamp {
+                device,
+                jr: vec![0.; n],
+                jq: vec![0.; n],
+            };
+            if let Some((anchor, slots)) = &source.affine {
+                stamp.read_affine(&anchor.terms, &slots.static_slots);
+            } else {
+                // physical_row uses the same k as this Newton pass, so
+                // (jr + k * jq, 0) gives the same per-descriptor slope.
+                stamp.read_active(&slopes.combined, &source.zeros);
+            }
+            stamp
+        })
+    }
+}
+
+impl DeviceSlopes {
+    fn prepare(&mut self, out: &ReducedValues<'_>, boundary: bool) -> bool {
+        if let Some(source) = &mut self.roundoff {
+            source.stamp.take();
+            source.affine = match out {
+                ReducedValues::Affine(anchor, d, _) => Some((Arc::clone(anchor), d.slots.clone())),
+                ReducedValues::Active(_) | ReducedValues::Predicted(_) => None,
+            };
+        }
+        match out {
+            ReducedValues::Active(out)
+                if boundary || self.roundoff.is_some() || self.probe.is_some() =>
+            {
+                self.combined.resize(out.jr.len(), 0.);
+                true
+            }
+            ReducedValues::Affine(_, _, scatter) if boundary => {
+                self.combined.clear();
+                self.combined.resize(scatter.jacobian.len(), 0.);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+const REDUCED_CHUNK: usize = scatter::EVAL_DEVICES;
+
+impl ReducedDevicePlan {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_chunk<'a>(
+        &self,
+        step: &ReducedStep<'_>,
+        request: &DeviceEvaluation<'a>,
+        locked: Option<&LockedTrial>,
+        first: usize,
+        batch: &'a mut [OsdiArena],
+        strict: &'a mut [Option<StrictDevice>],
+        tangent: Option<TangentPolicy>,
+        probe: Option<[f64; 3]>,
+        mut history: Option<&mut ProbeBatch>,
+        tangents: Option<TangentSlice<'a>>,
+        hits: &mut u64,
+        devs: &'a mut [Instance],
+        dst: &mut [ReducedOutput],
+        jac: &mut [DeviceSlopes],
+    ) -> Result<()> {
+        // A failed private pivot permits a full Newton retry, but a later
+        // callback in this chunk can still rule out that retry.
+        let mut assembly = Ok(());
+        let mut borrowed = [const { None }; REDUCED_CHUNK];
+        let count = batch.len();
+        let values = &mut borrowed[..count];
+        if let Some(batch) = &mut history {
+            batch.touched = 0;
+            batch.misses = 0;
+        }
+        // The locked TRAL hint only affects private factors. The native
+        // batch still runs in descriptor order and can witness a SAMPLE.
+        if request.trial.is_none() || tangent.is_some() {
+            StrictDevice::begin_chunk(strict, batch);
+        }
+        let mut strict_slots = [const { None }; REDUCED_CHUNK];
+        for (slot, device) in strict_slots.iter_mut().zip(strict) {
+            *slot = device.as_mut();
+        }
+        let mut reused = 0u32;
+        let mut captured = 0u32;
+        let mut waking = 0u32;
+        if let Some(mut cache) = tangents {
+            // Use packed boundary/private coordinates for both lookup
+            // and capture. Batch misses across holes, retaining each
+            // original descriptor position for ordered Schur assembly.
+            let mut misses = [const { None }; REDUCED_CHUNK];
+            let mut mask = 0;
+            let mut entries = [const { None }; REDUCED_CHUNK];
+            let rows = |j: usize| self.binding(first + j).iter().map(|&r| r as usize);
+            for (j, (d, arena)) in devs.iter_mut().zip(batch).enumerate() {
+                let entry = cache.take(1);
+                if entry.matches(&mut d.local, rows(j), request) {
+                    let out = entry.affine(d, arena, request);
+                    values[j] = Some(ReducedValues::Active(out));
+                    *hits += 1;
+                } else {
+                    entries[j] = Some(entry);
+                    misses[j] = Some(arena);
+                    mask |= 1 << j;
+                }
+            }
+            if mask != 0 {
+                OsdiArena::eval_mapped_batch_indexed(
+                    OsdiArena::packed_lanes(&mut misses, mask),
+                    request.x,
+                    |j| self.binding(first + j),
+                    step.t,
+                    request.flags,
+                    step.gmin,
+                    MappedStamp::Newton,
+                    |j, out| {
+                        entries[j]
+                            .as_mut()
+                            .unwrap()
+                            .observe(&devs[j], rows(j), request, &out);
+                        values[j] = Some(ReducedValues::Active(out));
+                    },
+                )
+                .map_err(native_error)?;
+            }
+        } else if request.trial.is_some()
+            || tangent.is_some()
+            || (probe.is_some() && !request.need_jacobian)
+        {
+            let mut active = TrialBatch::default();
+            for (j, (d, arena)) in devs.iter_mut().zip(batch).enumerate() {
+                let i = first + j;
+                if !request.use_affine(d) {
+                    if d.init_on_wake {
+                        // trial_flags may add INIT_LIM for this lane alone.
+                        waking |= 1 << j;
+                    }
+                    if tangent.is_some_and(|t| t.reuse)
+                        && !d.init_on_wake
+                        && strict_slots[j]
+                            .as_mut()
+                            .and_then(|s| Some((s.tangent.as_mut()?, &s.entries)))
+                            .is_some_and(|(a, entries)| {
+                                a.predict(
+                                    self.binding(i).iter().map(|&r| r as usize),
+                                    request.x,
+                                    entries,
+                                    arena.state_slice(),
+                                    &mut d.local,
+                                )
+                            })
+                    {
+                        // Leave all twelve limiter states, including von, at
+                        // the actual x0. Do not install a synthetic history.
+                        let slot = strict_slots[j].take().unwrap();
+                        let anchor = slot.tangent.as_ref().unwrap();
+                        values[j] = Some(ReducedValues::Active(anchor.output(arena)));
+                        reused |= 1 << j;
+                        d.strict_hits += 1;
+                        *hits += 1;
+                        continue;
+                    }
+                    let predicted = !request.need_jacobian
+                        && probe.is_some_and(|tolerances| {
+                            let slopes = &mut jac[j];
+                            slopes.probe.as_mut().is_some_and(|anchor| {
+                                anchor.predict(
+                                    self.binding(i),
+                                    request.x,
+                                    &slopes.combined,
+                                    tolerances,
+                                    &mut d.local,
+                                )
+                            })
+                        });
+                    if predicted {
+                        d.probe_hits += 1;
+                        *hits += 1;
+                        values[j] = Some(ReducedValues::Predicted(&d.local));
+                    } else {
+                        if let Some(history) = &mut history {
+                            history.miss(j, arena);
+                        }
+                        active.push(j, d, arena);
+                    }
+                    continue;
+                }
+                if let Some(slot) = &mut strict_slots[j] {
+                    if let Some(anchor) = &mut slot.tangent {
+                        anchor.valid = false;
+                    }
+                }
+                let trial = request.trial.unwrap();
+                let anchor = trial.image.as_ref().unwrap().anchors[i].as_ref().unwrap();
+                let slot = &mut dst[j];
+                slot.limited = false;
+                slot.bound_step = None;
+                if let OsdiBoundaryOwnership::ClassB {
+                    block_id,
+                    local_rows,
+                } = &self.devices[i]
+                {
+                    let block = step.private[*block_id].as_ref().unwrap();
+                    if request.need_jacobian
+                        && block.prepare_cache(
+                            &mut slot.cache,
+                            anchor,
+                            *block_id,
+                            local_rows,
+                            step.k,
+                            &d.local,
+                        ) == Reuse::MatrixAndRhs
+                    {
+                        continue;
+                    }
+                }
+                anchor.affine(&d.local, &mut d.affine);
+                values[j] = Some(ReducedValues::Affine(anchor, d, arena.scatter()));
+            }
+            active.evaluate(
+                request,
+                first,
+                |j| self.binding(first + j),
+                |j, out| {
+                    values[j] = Some(ReducedValues::Active(out));
+                },
+            )?;
+        } else {
+            if let Some(history) = history {
+                for (j, arena) in batch.iter().enumerate() {
+                    history.miss(j, arena);
+                }
+            }
+            let mut stamps = values.iter_mut();
+            OsdiArena::eval_mapped_batch(
+                batch,
+                request.x,
+                (first..first + count).map(|i| self.binding(i)),
+                step.t,
+                request.flags,
+                step.gmin,
+                request.mapped_stamp(),
+                |out| *stamps.next().unwrap() = Some(ReducedValues::Active(out)),
+            )
+            .map_err(native_error)?;
+        }
+        for (j, slot) in dst.iter_mut().enumerate() {
+            let i = first + j;
+            if request.need_jacobian
+                && (!matches!(values[j], Some(ReducedValues::Active(_)))
+                    || (tangent.is_some() && probe.is_none()))
+            {
+                // A latent writer may wake on a subsequent residual. A
+                // terminal refresh also retires any previous probe.
+                jac[j].probe = None;
+            }
+            let Some(out) = values[j].as_ref() else {
+                // A private block reused both matrix and RHS.
+                debug_assert!(matches!(
+                    slot.cache.as_ref().map(|c| c.reuse),
+                    Some(Reuse::MatrixAndRhs)
+                ));
+                continue;
+            };
+            slot.limit_correction = matches!(out, ReducedValues::Active(a)
+                if a.lim_rhs_resist.iter().chain(a.lim_rhs_react).any(|&v| v != 0.));
+            (slot.limited, slot.bound_step) = match out {
+                ReducedValues::Active(out) => (out.limited, out.bound_step),
+                ReducedValues::Affine(..) | ReducedValues::Predicted(_) => (false, None),
+            };
+            let slopes = &mut jac[j];
+            if let (Some(device), ReducedValues::Active(active)) = (&mut strict_slots[j], out) {
+                let mut probe_slope = None;
+                if let Some(policy) = tangent {
+                    let anchor = device.tangent.get_or_insert_with(Default::default);
+                    if device.reusable && waking & (1 << j) == 0 {
+                        anchor.capture(
+                            self.binding(i),
+                            request.x,
+                            active,
+                            policy,
+                            device.charge_tol,
+                            &device.entries,
+                        );
+                        probe_slope = Some(anchor.probe_slope);
+                        if anchor.valid {
+                            captured |= 1 << j;
+                        }
+                    } else {
+                        anchor.valid = false;
+                    }
+                } else if request.trial.is_none() {
+                    device.capture(
+                        self.binding(i).iter().map(|&p| request.x[p as usize]),
+                        active,
+                    );
+                }
+                // StrictDevice::bank qualifies the replayable 12-state
+                // Berkeley adapter. Never promote a residual to a tangent.
+                if request.need_jacobian && probe.is_some() {
+                    let anchor = slopes
+                        .probe
+                        .get_or_insert_with(|| Box::new(ProbeAnchor::new(&device.entries)));
+                    if slot.limit_correction {
+                        anchor.radius = -1.;
+                    } else {
+                        anchor.stage(self.binding(i), request.x, active, step.k, probe_slope);
+                    }
+                }
+            }
+            let (block_id, local_rows) = match &self.devices[i] {
+                OsdiBoundaryOwnership::ClassA { red_rows, stamps } => {
+                    slot.cache = None;
+                    slot.local.clear();
+                    slot.local
+                        .extend((0..red_rows.len()).map(|r| out.delta_rhs(r, step.k)));
+                    if !request.need_jacobian {
+                        continue;
+                    }
+                    slopes.prepare(out, true);
+                    if let ReducedValues::Active(active) = out {
+                        for s in stamps {
+                            slopes.combined[s.entry] =
+                                active.jr[s.entry] + step.k * active.jq[s.entry];
+                        }
+                    } else {
+                        out.jacobian(step.k, |entry, _, _, v| slopes.combined[entry] = v);
+                    }
+                    continue;
+                }
+                OsdiBoundaryOwnership::ClassB {
+                    block_id,
+                    local_rows,
+                } => (block_id, local_rows),
+                OsdiBoundaryOwnership::ClassC => unreachable!(),
+            };
+            let block = step.private[*block_id].as_ref().unwrap();
+            if !request.need_jacobian {
+                // A residual overwrites just the correction column. Keep
+                // the private factors if the local tangent survives.
+                if let Some(cache) = slot.cache.as_mut().filter(|c| c.anchor.is_none()) {
+                    cache.rhs.clear();
+                    cache.reuse = Reuse::Matrix;
+                } else {
+                    slot.cache = None;
+                }
+            } else if (reused | captured) & (1 << j) != 0 {
+                // Identical packed bias and RC inputs also preserve the
+                // eliminated RHS. A moved bias needs a fresh RHS solve.
+                let bias = self.binding(i).iter().map(|&r| request.x[r as usize]);
+                if block.prepare_tangent(
+                    &mut slot.cache,
+                    None,
+                    *block_id,
+                    local_rows,
+                    step.k,
+                    bias,
+                    reused & (1 << j) != 0,
+                ) == Reuse::MatrixAndRhs
+                {
+                    continue;
+                }
+            } else if let ReducedValues::Active(out) = out {
+                if let Some(anchor) = locked.and_then(|s| s.matching_anchor(i, out, step.gmin)) {
+                    // An empty projection distinguishes a verified native
+                    // RHS from an affine RHS, including signed zeros.
+                    if block.prepare_cache(
+                        &mut slot.cache,
+                        anchor,
+                        *block_id,
+                        local_rows,
+                        step.k,
+                        &[],
+                    ) == Reuse::MatrixAndRhs
+                    {
+                        continue;
+                    }
+                } else {
+                    slot.cache = None;
+                }
+            }
+            if assembly.is_ok() {
+                assembly = block.assemble(
+                    local_rows,
+                    step.k,
+                    out,
+                    slot,
+                    slopes,
+                    !request.need_jacobian,
+                );
+            }
+        }
+        assembly
+    }
+
+    // Standalone tests also exercise arbitrary block numbering with passive
+    // gaps. Feed the same flat back substitution used by the circuit driver.
+    #[cfg(test)]
+    fn expand_private_deltas(
+        &self,
+        scratch: &ReducedScratch,
+        dx_red: &[f64],
+        blocks: &mut [Vec<f64>],
+    ) -> Result<()> {
+        let mut offsets = vec![0; blocks.len() + 1];
+        for device in &self.devices {
+            if let OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows,
+            } = device
+            {
+                offsets[block_id + 1] = local_rows.len() - self.boundaries[*block_id].len();
+            }
+        }
+        for i in 0..blocks.len() {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut flat = vec![0.; offsets[blocks.len()]];
+        self.expand_private_range(scratch, dx_red, 0..self.devices.len(), &offsets, &mut flat)?;
+        for (dst, range) in blocks.iter_mut().zip(offsets.windows(2)) {
+            if range[0] != range[1] {
+                *dst = flat[range[0]..range[1]].to_vec();
+            }
+        }
+        Ok(())
+    }
+
+    /// Recover private corrections into the worker's contiguous block range.
+    pub(super) fn expand_private_range(
+        &self,
+        scratch: &ReducedScratch,
+        dx_red: &[f64],
+        range: std::ops::Range<usize>,
+        offsets: &[usize],
+        private_dx_out: &mut [f64],
+    ) -> Result<()> {
+        if !self.eligible_for_reduced_newton
+            || scratch.outputs.len() != self.devices.len()
+            || dx_red.len() != self.n_red
+            || dx_red.iter().any(|v| !v.is_finite())
+        {
+            return Err(error("invalid reduced OSDI correction"));
+        }
+        let base = offsets[range.start];
+        for (device, saved) in self.devices[range.clone()]
+            .iter()
+            .zip(&scratch.outputs[range])
+        {
+            let OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows,
+            } = device
+            else {
+                continue;
+            };
+            let boundary = &self.boundaries[*block_id];
+            let n = local_rows.len();
+            let ni = n - boundary.len();
+            let start = offsets[*block_id] - base;
+            let dx = private_dx_out
+                .get_mut(start..offsets[block_id + 1] - base)
+                .filter(|dx| dx.len() == ni)
+                .ok_or_else(|| error("missing private OSDI correction block"))?;
+            let cols = &saved.permutation;
+            if cols.len() != ni || saved.local.len() != n * (n + 1) {
+                return Err(error("invalid private OSDI factors"));
+            }
+            let row = |i: usize| &saved.local[i * (n + 1)..][..=n];
+            let reduced_rhs = |row: &[f64]| {
+                let mut rhs = row[n];
+                for (&a, &r) in row[ni..n].iter().zip(boundary) {
+                    rhs -= a * dx_red[r as usize];
+                }
+                rhs
+            };
+            match ni {
+                1 => dx[0] = reduced_rhs(row(0)) / row(0)[0],
+                2 => {
+                    let second = reduced_rhs(row(1)) / row(1)[1];
+                    dx[cols[1]] = second;
+                    dx[cols[0]] = (reduced_rhs(row(0)) - row(0)[1] * second) / row(0)[0];
+                }
+                5 => {
+                    // Read each boundary delta once, in the same order for
+                    // every RHS. Keep solved entries in pivot order until the
+                    // final stores so the triangular solve needs no gathers.
+                    let [a, b, c, d, e] = std::array::from_fn(row);
+                    let (mut ra, mut rb, mut rc, mut rd, mut re) = (a[n], b[n], c[n], d[n], e[n]);
+                    for (j, &r) in (5..n).zip(boundary) {
+                        let x = dx_red[r as usize];
+                        ra -= a[j] * x;
+                        rb -= b[j] * x;
+                        rc -= c[j] * x;
+                        rd -= d[j] * x;
+                        re -= e[j] * x;
+                    }
+                    let x4 = re / e[4];
+                    let x3 = (rd - d[4] * x4) / d[3];
+                    let x2 = (rc - c[3] * x3 - c[4] * x4) / c[2];
+                    let x1 = (rb - b[2] * x2 - b[3] * x3 - b[4] * x4) / b[1];
+                    let x0 = (ra - a[1] * x1 - a[2] * x2 - a[3] * x3 - a[4] * x4) / a[0];
+                    dx[cols[0]] = x0;
+                    dx[cols[1]] = x1;
+                    dx[cols[2]] = x2;
+                    dx[cols[3]] = x3;
+                    dx[cols[4]] = x4;
+                }
+                _ => {
+                    for i in (0..ni).rev() {
+                        let row = row(i);
+                        let mut rhs = reduced_rhs(row);
+                        for j in i + 1..ni {
+                            rhs -= row[j] * dx[cols[j]];
+                        }
+                        dx[cols[i]] = rhs / row[i];
+                    }
+                }
+            }
+            if dx.iter().any(|v| !v.is_finite()) {
+                return Err(error("nonfinite private OSDI correction"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the OSDI Newton correction system J dx = lim - f + k (lim_q - q).
+    /// The caller seeds boundary passive terms and history, and supplies private
+    /// inputs by original block ID. Return limiting and the tightest step bound.
+    pub(super) fn evaluate_and_stamp_reduced<'a>(
+        &self,
+        context: impl Into<ReducedContext<'a>>,
+        scratch: &mut ReducedScratch,
+        step: ReducedStep<'_>,
+        jac: Option<&mut Matrix>,
+        rhs: &mut [f64],
+    ) -> Result<(bool, f64)> {
+        let need_jacobian = jac.is_some();
+        // A failed pass must not leave older factors available for expansion.
+        let mut outputs = std::mem::take(&mut scratch.outputs);
+        let pool;
+        let mut guard;
+        let (arenas, native) = match context.into() {
+            ReducedContext::Locked(arenas) => (arenas, None),
+            ReducedContext::Native(native) => {
+                pool = native.pool.clone();
+                guard = pool.lock().unwrap();
+                guard.workers = native.workers;
+                (&mut *guard, Some(native))
+            }
+        };
+        if !self.eligible_for_reduced_newton
+            || arenas.devices.len() != self.devices.len()
+            || native
+                .as_ref()
+                .is_some_and(|n| n.devices.len() != self.devices.len())
+            || step.x.len() != self.n_red
+            || jac.as_ref().is_some_and(|m| m.dim() != self.n_red)
+            || (!need_jacobian && outputs.len() != self.devices.len())
+            || rhs.len() != self.n_red
+            || !step.k.is_finite()
+        {
+            return Err(error("invalid reduced OSDI system"));
+        }
+        scratch.voltages.clear();
+        for device in &self.devices {
+            if let OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows,
+            } = device
+            {
+                let ni = local_rows.len() - self.boundaries[*block_id].len();
+                let block = step
+                    .private
+                    .get(*block_id)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| error("missing private OSDI block"))?;
+                if local_rows.len() > DENSE_MAX
+                    || block.x.len() != ni
+                    || block.sources.len() != ni
+                    || block.g_ii.len() != ni * ni
+                    || block.c_ii.len() != ni * ni
+                {
+                    return Err(error("invalid private OSDI dimensions"));
+                }
+                if scratch.voltages.is_empty() {
+                    scratch.voltages.extend_from_slice(step.x);
+                }
+                scratch.voltages.extend_from_slice(block.x);
+            }
+        }
+        let x = if scratch.voltages.is_empty() {
+            step.x
+        } else {
+            &scratch.voltages
+        };
+        let live = arenas.tangent_at.filter(|_| {
+            scratch.tangent_generation.take() == Some(arenas.generation)
+                && arenas
+                    .strict_revoked
+                    .as_ref()
+                    .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        arenas.invalidate()?;
+        let locked = if native.is_none() && step.mode.analysis == Analysis::Tran && !step.mode.init
+        {
+            arenas.reduced_trial.upgrade()
+        } else {
+            None
+        };
+        let mut latent_bound = None;
+        let mut trial = None;
+        let mut devices = &mut [][..];
+        let mut bypass = None;
+        let mut policy = None;
+        let mut probe = None;
+        let mut probe_stats = None;
+        let mut tangent = None;
+        let mut tangent_stats = None;
+        let stage = arenas.stage.get();
+        let key = [
+            stage,
+            step.t.to_bits(),
+            step.k.to_bits(),
+            step.gmin.to_bits(),
+        ];
+        let previous = scratch.probe_key.take();
+        let mut mode = step.mode;
+        if let Some(native) = native {
+            mode.fast_residual = native.fast_residual && mode.analysis == Analysis::Tran;
+            if native.reduced_newton
+                && arenas.taylor_sample_stage != Some(stage)
+                && need_jacobian
+                && mode.analysis == Analysis::Tran
+                && mode.limit
+                && !mode.init
+                && native.bypass.is_none()
+                && !arenas.strict.is_empty()
+                && arenas.history_dependent.is_empty()
+            {
+                let mx = native
+                    .trial
+                    .as_ref()
+                    .is_some_and(|t| t.config.rho_v == crate::tral::MX_RADIUS);
+                tangent = Some(TangentPolicy {
+                    radius: sample_radius(mx),
+                    abstol: native.tral_tolerances[1],
+                    k: step.k,
+                    reuse: live == Some(key),
+                });
+            }
+            if !need_jacobian {
+                native.residual_evals += 1;
+            }
+            let reuse = need_jacobian
+                && native.bypass.is_some()
+                && native.trial.is_none()
+                && mode.analysis == Analysis::Tran
+                && mode.limit
+                && !mode.init;
+            if reuse {
+                native.clear_endpoint();
+                policy = native.begin_bypass(arenas, step.t, mode, true, StampForm::Delta)?;
+            } else {
+                native.reset_bypass();
+            }
+            if mode.limit
+                && !mode.init
+                && mode.analysis == Analysis::Tran
+                && !arenas.strict.is_empty()
+                && native.bypass.is_none()
+                && (need_jacobian || previous == Some(key))
+            {
+                probe = scratch.probe_tolerances;
+            }
+            if native.trial.is_some() {
+                latent_bound = native.select_latent(
+                    step.t,
+                    x,
+                    step.mode,
+                    step.gmin,
+                    false,
+                    false,
+                    arenas,
+                    Some((self, step.k)),
+                    false,
+                )?;
+                trial = native.trial.as_ref();
+            } else {
+                native.non_trial_passes += 1;
+                native.tral_stats.total_device_evals += self.devices.len() as u64;
+                native.tral_stats.active_evals += self.devices.len() as u64;
+            }
+            if trial.is_some() || reuse || tangent.is_some() || (probe.is_some() && !need_jacobian)
+            {
+                devices = &mut native.devices;
+            }
+            if reuse {
+                bypass = native
+                    .bypass
+                    .as_mut()
+                    .map(|cache| (cache, &mut native.tral_stats));
+            } else if tangent.is_some() {
+                tangent_stats = Some((&mut native.tral_stats, &mut native.bypass_profile));
+            } else if probe.is_some() && !need_jacobian {
+                probe_stats = Some(&mut native.tral_stats);
+            }
+        }
+        let flags = match mode.analysis {
+            Analysis::Ac => abi::ANALYSIS_AC,
+            Analysis::Tran => abi::ANALYSIS_TRAN,
+            Analysis::Dc => abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
+        } | if mode.limit { abi::ENABLE_LIM } else { 0 }
+            | if mode.init { abi::INIT_LIM } else { 0 };
+        let request = DeviceEvaluation {
+            trial,
+            latent: latent_bound.is_some(),
+            x,
+            t: step.t,
+            flags,
+            gmin: step.gmin,
+            mode,
+            need_jacobian,
+            affine_stamp: false,
+            combined: None,
+        };
+        outputs.resize_with(self.devices.len(), ReducedOutput::default);
+        let workers = arenas.workers.max(1);
+        let chunk = REDUCED_CHUNK;
+        scratch
+            .physical
+            .devices
+            .resize_with(self.devices.len(), DeviceSlopes::default);
+        let mut slab = bypass.as_mut().map(|(cache, _)| cache.prepare(policy));
+        let use_strict = need_jacobian
+            && slab.is_none()
+            && mode.analysis == Analysis::Tran
+            && trial.is_none()
+            && mode.limit
+            && !mode.init
+            && !arenas.strict.is_empty();
+        let save_misses = !need_jacobian && mode.limit;
+        if save_misses {
+            scratch
+                .probe_history
+                .resize_with(self.devices.len().div_ceil(chunk), ProbeBatch::default);
+        }
+        let mut history = scratch.probe_history.iter_mut();
+        let mut strict = arenas.strict.chunks_mut(chunk);
+        let mut instances = devices.chunks_mut(chunk);
+        let jobs = arenas
+            .devices
+            .chunks_mut(chunk)
+            .zip(outputs.chunks_mut(chunk))
+            .zip(scratch.physical.devices.chunks_mut(chunk))
+            .enumerate()
+            .map(|(i, ((batch, dst), slopes))| {
+                (
+                    i * chunk,
+                    if save_misses { history.next() } else { None },
+                    slab.as_mut().map(|cache| cache.take(batch.len())),
+                    batch,
+                    instances.next().unwrap_or_default(),
+                    if use_strict || tangent.is_some() || (probe.is_some() && need_jacobian) {
+                        strict.next().unwrap()
+                    } else {
+                        &mut []
+                    },
+                    dst,
+                    slopes,
+                )
+            });
+        // Only fatal callbacks participate in parallel_jobs' first-error
+        // selection. Keep the earliest fallback separately in device order.
+        let fallback = Mutex::new(None);
+        let hits = std::sync::atomic::AtomicU64::new(0);
+        let result = parallel_jobs(
+            jobs,
+            workers,
+            |(first, history, tangents, batch, devices, slots, dst, slopes)| {
+                let mut local_hits = 0;
+                let result = self.evaluate_chunk(
+                    &step,
+                    &request,
+                    locked.as_deref(),
+                    first,
+                    batch,
+                    slots,
+                    tangent,
+                    probe,
+                    history,
+                    tangents,
+                    &mut local_hits,
+                    devices,
+                    dst,
+                    slopes,
+                );
+                if local_hits != 0 {
+                    hits.fetch_add(local_hits, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Err(err) = result {
+                    if is_fatal_osdi_error(&err) {
+                        return Err(err);
+                    }
+                    let mut saved = fallback.lock().unwrap();
+                    if saved.as_ref().is_none_or(|(index, _)| first < *index) {
+                        *saved = Some((first, err));
+                    }
+                }
+                Ok(())
+            },
+        );
+        let fallback = fallback.into_inner().unwrap();
+        let hits = hits.into_inner();
+        scratch.probe_anchor_hits = 0;
+        scratch.probe_anchor_misses = 0;
+        if let Some((stats, profile)) = tangent_stats {
+            stats.active_evals -= hits;
+            stats.latent_hits += hits;
+            Native::profile_bypass(profile, 0, hits);
+        }
+        if let Some(stats) = probe_stats {
+            scratch.probe_anchor_hits = hits;
+            scratch.probe_anchor_misses = scratch
+                .probe_history
+                .iter()
+                .map(|b| u64::from(b.misses))
+                .sum();
+            stats.active_evals -= hits;
+            stats.latent_hits += hits;
+        }
+        if let Some((cache, stats)) = bypass {
+            cache.hits = hits;
+            stats.active_evals -= cache.hits;
+            stats.latent_hits += cache.hits;
+            // Publish only complete tangents. The full SAMPLE pass consumes
+            // this same key and requires exact F and Q at the expanded bias.
+            if result.is_ok() && fallback.is_none() {
+                cache.last = Some((stage, step.t.to_bits()));
+            }
+        }
+        result?;
+        if let Some((_, err)) = fallback {
+            return Err(err);
+        }
+
+        scratch.probe_key = probe.map(|_| key);
+        // One writer visits shared coordinates in instance then descriptor
+        // order, independent of callback scheduling and worker count.
+        let bound = latent_bound.unwrap_or(f64::INFINITY);
+        let slopes = &scratch.physical.devices;
+        let Some(jac) = jac else {
+            let status = self.scatter_reduced::<false>(&outputs, slopes, rhs, bound, |_, _, _| {});
+            // A derivative-free prediction has not touched any state.
+            // Keep the original full tangent, never the probe's new bias.
+            if probe.is_some() && live == Some(key) && hits == self.devices.len() as u64 {
+                arenas.record_newton(step.t, step.gmin);
+                arenas.tangent_at = live;
+                scratch.tangent_generation = Some(arenas.generation);
+            }
+            scratch.outputs = outputs;
+            return Ok(status);
+        };
+        if self.jac_slots.get().is_none() {
+            if let Some(slots) = self.bind_jacobian(jac) {
+                let _ = self.jac_slots.set(slots);
+            }
+        }
+        let status = if let Some(map) = self.jac_slots.get().filter(|m| m.matches(jac)) {
+            let mut slots = map.slots.iter();
+            let entries = jac.entries_mut();
+            let status = self.scatter_reduced::<true>(&outputs, slopes, rhs, bound, |_, _, v| {
+                let slot = *slots.next().unwrap() as usize;
+                // Matrix::add leaves signed zeros untouched.
+                if v != 0. {
+                    entries[slot].1 += v;
+                }
+            });
+            debug_assert!(slots.next().is_none());
+            status
+        } else {
+            self.scatter_reduced::<true>(&outputs, slopes, rhs, bound, |r, c, v| {
+                jac.add(r as usize, c as usize, v);
+            })
+        };
+        if use_strict || tangent.is_some() {
+            arenas.record_newton(step.t, step.gmin);
+            arenas.tangent_at = tangent.map(|_| key);
+            scratch.tangent_generation = tangent.map(|_| arenas.generation);
+        }
+        scratch.outputs = outputs;
+        Ok(status)
+    }
+}
+
+// A latent anchor and the last native limiter input have independent
+// lifetimes. Keep only overrides, in lane order, alongside the anchors.
+type LimiterBiases = Arc<[(usize, Arc<[f64]>)]>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TralImage {
+    anchors_image: crate::tral::TralImage,
+    pub(super) limiter_biases: LimiterBiases,
+}
+
+impl From<TralImage> for crate::tral::TralImage {
+    fn from(image: TralImage) -> Self {
+        image.anchors_image
+    }
+}
+
+impl std::ops::Deref for TralImage {
+    type Target = crate::tral::TralImage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.anchors_image
+    }
+}
+
+impl std::ops::DerefMut for TralImage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.anchors_image
+    }
+}
+
+impl TralImage {
+    // A packed nonzero word never has a zero byte mask.
+    const PACKED_PREFIX: [u8; 2] = [1, 0];
+    const BIAS_PREFIX: [u8; 2] = [3, 0];
+
+    fn write_biases(&self, w: &mut crate::disk_io::Encoder) {
+        w.word(self.limiter_biases.len() as u64);
+        for (i, bias) in self.limiter_biases.iter() {
+            w.word(*i as u64);
+            w.floats(bias);
+        }
+    }
+
+    fn read_biases(
+        r: &mut crate::disk_io::Decoder<'_>,
+        circuit: &Circuit,
+    ) -> Result<LimiterBiases> {
+        let count = r.count(16)?;
+        let layouts = &circuit.core.layouts;
+        if count == 0 || count > layouts.len() {
+            return Err(crate::disk_io::invalid());
+        }
+        let mut next = 0;
+        (0..count)
+            .map(|_| {
+                let i = r.size()?;
+                if i < next || i >= layouts.len() {
+                    return Err(crate::disk_io::invalid());
+                }
+                next = i + 1;
+                let bias = r.floats(layouts[i].rows().len())?;
+                if bias.iter().any(|v| !v.is_finite()) {
+                    return Err(crate::disk_io::invalid());
+                }
+                Ok((i, bias))
+            })
+            .collect()
+    }
+
+    fn write_cooldown(w: &mut crate::disk_io::Encoder, until: &[u64]) {
+        w.word(until.len() as u64);
+        for &step in until {
+            w.word(step);
+        }
+    }
+
+    fn read_cooldown(r: &mut crate::disk_io::Decoder<'_>, devices: usize) -> Result<Arc<[u64]>> {
+        if r.count(8)? != devices {
+            return Err(crate::disk_io::invalid());
+        }
+        (0..devices).map(|_| r.word()).collect()
+    }
+
+    // A checkpoint resumes at step + 1. Older images may still contain
+    // an array whose last active writer expired at the accepted step.
+    fn cooling_after(&self, step: u64) -> Option<&[u64]> {
+        self.cooldown_until
+            .as_deref()
+            .filter(|until| until.iter().any(|&end| end > step))
+    }
+
+    pub(crate) fn encode(&self, w: &mut crate::disk_io::Encoder) {
+        if !self.limiter_biases.is_empty() {
+            // Zero is never a valid cooldown count for a native bank.
+            w.word(u64::MAX);
+            w.word(0);
+            self.write_biases(w);
+        }
+        if let Some(until) = self.cooling_after(self.step) {
+            w.word(u64::MAX); // reserved invalid step in the original format
+            Self::write_cooldown(w, until);
+        }
+        self.anchors_image.encode(w);
+    }
+
+    pub(crate) fn pack(&self) -> Arc<[u8]> {
+        let anchors = self.anchors_image.pack();
+        let cooldown = self.cooling_after(self.step);
+        if cooldown.is_none() && self.limiter_biases.is_empty() {
+            return anchors;
+        }
+        let mut w = crate::disk_io::Encoder(Vec::new());
+        if !self.limiter_biases.is_empty() {
+            w.0.extend(Self::BIAS_PREFIX);
+            self.write_biases(&mut w);
+        }
+        if let Some(until) = cooldown {
+            w.0.extend(Self::PACKED_PREFIX);
+            Self::write_cooldown(&mut w, until);
+        }
+        w.0.extend_from_slice(&anchors);
+        w.0.into()
+    }
+
+    pub(crate) fn unpack(circuit: &Circuit, bytes: &[u8]) -> Result<Self> {
+        let mut r = crate::disk_io::Decoder(bytes);
+        let limiter_biases = if let Some(rest) = r.0.strip_prefix(&Self::BIAS_PREFIX) {
+            r.0 = rest;
+            Self::read_biases(&mut r, circuit)?
+        } else {
+            Default::default()
+        };
+        let cooldown = if let Some(rest) = r.0.strip_prefix(&Self::PACKED_PREFIX) {
+            r.0 = rest;
+            Some(Self::read_cooldown(&mut r, circuit.core.layouts.len())?)
+        } else {
+            None
+        };
+        let mut anchors_image = crate::tral::TralImage::unpack(circuit, r.0)?;
+        anchors_image.cooldown_until = cooldown;
+        Ok(Self {
+            anchors_image,
+            limiter_biases,
+        })
+    }
+}
+
 impl Circuit {
     pub(crate) fn restore_tral_stats(&self, stats: crate::TralStats) {
         if let Some(native) = &mut self.workspace.lock().unwrap().native {
             native.reset_tral_stats(stats);
         }
     }
-    pub(crate) fn decode_tral(&self, r: &mut crate::disk_io::Decoder<'_>) -> Result<TralImage> {
+    // Both the inner packed anchor decoder and disk continuation use this reader.
+    pub(crate) fn decode_tral<T: From<TralImage>>(
+        &self,
+        r: &mut crate::disk_io::Decoder<'_>,
+    ) -> Result<T> {
         let w = self.workspace.lock().unwrap();
         let native = w.native.as_ref().ok_or_else(crate::disk_io::invalid)?;
-        let step = r.word()?;
+        let mut step = r.word()?;
+        let limiter_biases = if step == u64::MAX && r.0.starts_with(&0u64.to_le_bytes()) {
+            r.word()?;
+            let biases = TralImage::read_biases(r, self)?;
+            step = r.word()?;
+            biases
+        } else {
+            Default::default()
+        };
+        let cooldown_until = if step == u64::MAX {
+            let until = TralImage::read_cooldown(r, native.devices.len())?;
+            step = r.word()?;
+            Some(until)
+        } else {
+            None
+        };
         if self.tral.is_none() || step == u64::MAX || r.size()? != native.devices.len() {
             return Err(crate::disk_io::invalid());
         }
@@ -1552,7 +3940,15 @@ impl Circuit {
                     .transpose()
             })
             .collect::<Result<_>>()?;
-        Ok(TralImage { step, anchors })
+        Ok(TralImage {
+            anchors_image: crate::tral::TralImage {
+                step,
+                anchors,
+                cooldown_until,
+            },
+            limiter_biases,
+        }
+        .into())
     }
     pub(crate) fn active_tral_rows(&self, image: &TralImage) -> Vec<Node> {
         let mut rows: Vec<_> = self
@@ -1761,21 +4157,16 @@ impl BoundLayout {
 
 // Only tile ownership changes with worker speed. The pool publishes the
 // borrows and joins all workers, so the counter only needs unique indices.
-fn parallel_tiles<T: Send>(
-    tiles: &mut [Mutex<T>],
-    order: Option<&[usize]>,
+fn parallel_tile_ids(
+    count: usize,
     workers: usize,
-    run: impl Fn(usize, &mut T) -> Result<()> + Sync,
+    run: impl Fn(usize) -> Result<()> + Sync,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let count = order.map_or(tiles.len(), <[usize]>::len);
-    let tile_id = |i: usize| order.map_or(i, |ids| ids[i]);
     let lanes = workers.min(count);
     if lanes <= 1 {
-        return (0..count)
-            .map(tile_id)
-            .try_for_each(|id| run(id, tiles[id].get_mut().unwrap()));
+        return (0..count).try_for_each(run);
     }
     let next = AtomicUsize::new(0);
     let failure = Mutex::new(None);
@@ -1786,13 +4177,12 @@ fn parallel_tiles<T: Send>(
         if index >= count {
             return Ok(());
         }
-        let id = tile_id(index);
-        if let Err(err) = run(id, &mut tiles[id].lock().unwrap()) {
+        if let Err(err) = run(index) {
             // All lower IDs are already claimed. Report the earliest failing
             // device in netlist order, even if a later callback failed first.
             let mut first = failure.lock().unwrap();
-            if first.as_ref().is_none_or(|(index, _)| id < *index) {
-                *first = Some((id, err));
+            if first.as_ref().is_none_or(|(id, _)| index < *id) {
+                *first = Some((index, err));
             }
             return Ok(());
         }
@@ -1842,11 +4232,11 @@ type ArenaImage = (usize, zams_osdi::OsdiStateSnapshot);
 // Images are in instance order, but stateless arenas can leave gaps.
 // Split on the last device of each job so even a sparse history has
 // disjoint ownership without requiring OsdiArena to be Sync.
-fn arena_jobs<'a, T: 'a>(
-    mut devices: &'a mut [OsdiArena],
+fn arena_jobs<'a, 'pool: 'a, T: 'a>(
+    mut devices: &'pool mut [OsdiArena],
     chunks: impl Iterator<Item = T> + 'a,
     last_index: impl Fn(&T) -> usize + 'a,
-) -> impl Iterator<Item = (usize, &'a mut [OsdiArena], T)> + 'a {
+) -> impl Iterator<Item = (usize, &'pool mut [OsdiArena], T)> + 'a {
     let mut start = 0;
     chunks.map(move |chunk| {
         let last = last_index(&chunk);
@@ -1863,6 +4253,9 @@ fn arena_jobs<'a, T: 'a>(
 }
 
 pub(super) struct Arenas {
+    // A trial owns this view. Finish, rejection or a wake revokes it
+    // without taking the pool lock a second time.
+    reduced_trial: std::sync::Weak<LockedTrial>,
     pub(super) workers: usize,
     noise: Vec<Mutex<NoiseTile<'static>>>,
     pub(super) devices: Vec<OsdiArena>,
@@ -1873,6 +4266,15 @@ pub(super) struct Arenas {
     history_dependent: Vec<usize>,
     snapshot_devices: Vec<usize>,
     replayable_limiters: bool,
+    // A single successful Newton pass can witness the immediately following
+    // SAMPLE. All pool mutations revoke it, including restores and retries.
+    strict: Vec<Option<StrictDevice>>,
+    tangent_at: Option<[u64; 4]>,
+    taylor_sample_stage: Option<u64>,
+    newton_at: Option<(u64, u64, u64)>,
+    // A probe can advance the limiters without changing generation. Its
+    // workspace must be able to revoke the witness under the same pool lock.
+    strict_revoked: Option<Arc<AtomicBool>>,
     // Alternate the accepted and trial images. A saved simulator snapshot
     // can pin either buffer, in which case its next writer allocates afresh.
     images: [Option<NativeImage>; 2],
@@ -1880,6 +4282,12 @@ pub(super) struct Arenas {
 impl Arenas {
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
+            reduced_trial: Default::default(),
+            strict: Vec::new(),
+            tangent_at: None,
+            taylor_sample_stage: None,
+            newton_at: None,
+            strict_revoked: None,
             noise: Vec::new(),
             workers: 1,
             replayable_limiters: devices.iter().all(|a| a.purity_report().limiter_replays),
@@ -1911,7 +4319,15 @@ impl Arenas {
                 })
             })
             .collect();
-        let result = parallel_tiles(&mut tiles, None, workers, |_, tile| tile.evaluate(x, t));
+        let result = if workers <= 1 || tiles.len() <= 1 {
+            tiles
+                .iter_mut()
+                .try_for_each(|tile| tile.get_mut().unwrap().evaluate(x, t))
+        } else {
+            parallel_tile_ids(tiles.len(), workers, |i| {
+                tiles[i].lock().unwrap().evaluate(x, t)
+            })
+        };
         self.noise = tiles
             .into_iter()
             .map(|tile| {
@@ -1931,6 +4347,7 @@ impl Arenas {
     // Outputs from a non-repeatable callback depend on its private bytes.
     // Compare Newton candidates starting from the same device history.
     pub(super) fn iteration_history(&self) -> Vec<(usize, zams_osdi::OsdiStateSnapshot)> {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
         self.stage.set(self.stage.get().wrapping_add(1));
         self.history_dependent
             .iter()
@@ -1938,13 +4355,19 @@ impl Arenas {
             .collect()
     }
     pub(super) fn snapshots(&self) -> Vec<(usize, zams_osdi::OsdiStateSnapshot)> {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
+        if self.tangent_at.is_some() {
+            if let Some(revoked) = &self.strict_revoked {
+                revoked.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         self.snapshot_devices
             .iter()
             .map(|&i| (i, self.devices[i].snapshot_states()))
             .collect()
     }
     fn refresh(&mut self, images: &mut [ArenaImage]) -> Result<()> {
-        let lanes = workers_for(self.workers.min(8), images.len(), JOB);
+        let lanes = workers_for(self.workers, images.len(), JOB);
         let jobs = arena_jobs(&mut self.devices, images.chunks_mut(JOB), |slots| {
             slots.last().unwrap().0
         });
@@ -1957,11 +4380,12 @@ impl Arenas {
     }
 
     fn save_history(&mut self, images: &mut Vec<ArenaImage>, workers: usize) -> Result<()> {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
         self.workers = workers;
         if images.len() == self.snapshot_devices.len() {
             return self.refresh(images);
         }
-        let lanes = workers_for(workers.min(8), self.snapshot_devices.len(), JOB);
+        let lanes = workers_for(workers, self.snapshot_devices.len(), JOB);
         if lanes == 1 {
             *images = self.snapshots();
             return Ok(());
@@ -1981,7 +4405,15 @@ impl Arenas {
         Ok(())
     }
 
+    pub(super) fn strict_lane(&self, i: usize) -> bool {
+        self.strict.get(i).is_some_and(Option::is_some)
+    }
+
     pub(super) fn native_snapshot(&mut self) -> NativeImage {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
+        if self.tangent_at.take().is_some() {
+            self.newton_at = None;
+        }
         self.images.swap(0, 1);
         let mut image = self.images[0].take();
         if let Some(slots) = image.as_mut().and_then(Arc::get_mut) {
@@ -1997,11 +4429,12 @@ impl Arenas {
         image.unwrap()
     }
     pub(super) fn restore(&mut self, images: &[ArenaImage]) -> Result<()> {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
         if images.is_empty() {
             return Ok(());
         }
         self.invalidate()?;
-        let lanes = workers_for(self.workers.min(8), images.len(), JOB);
+        let lanes = workers_for(self.workers, images.len(), JOB);
         let jobs = arena_jobs(&mut self.devices, images.chunks(JOB), |slots| {
             slots.last().unwrap().0
         });
@@ -2016,7 +4449,17 @@ impl Arenas {
             Ok(())
         })
     }
+    fn record_newton(&mut self, t: f64, gmin: f64) {
+        self.newton_at = Some((self.stage.get(), t.to_bits(), gmin.to_bits()));
+        self.strict_revoked
+            .as_ref()
+            .unwrap()
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn invalidate(&mut self) -> Result<()> {
+        self.newton_at = None;
+        self.tangent_at = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -2032,6 +4475,24 @@ enum Latency {
     StepLatent,
     /// At least one accepted step has already used this anchor.
     Latent,
+}
+
+const LATENT_DEVICES: usize = 64;
+
+#[derive(Default)]
+struct Selection {
+    stats: TralStats,
+    columns: Vec<usize>,
+    displaced: Vec<usize>,
+    invalidated: bool,
+    bound: f64,
+}
+
+fn same_bias(a: &Anchor, b: &Anchor) -> bool {
+    a.rows
+        .iter()
+        .zip(&b.rows)
+        .all(|(a, b)| a[0].to_bits() == b[0].to_bits())
 }
 
 struct TralTrial {
@@ -2052,7 +4513,21 @@ struct InstanceSlots {
     columns: Vec<usize>,
 }
 
+impl InstanceSlots {
+    fn touches(&self, support: &[bool]) -> bool {
+        self.rows.iter().any(|&r| support.get(r) == Some(&true))
+            || self
+                .charge_rows
+                .iter()
+                .any(|r| support.get(r.0) == Some(&true))
+    }
+}
+
 struct Instance {
+    has_limiter: bool,
+    limiter_bias: Option<Arc<[f64]>>,
+    strict_hits: u64,
+    probe_hits: u64,
     local: Vec<f64>,
     slots: Arc<InstanceSlots>,
     eligible: bool,
@@ -2062,9 +4537,15 @@ struct Instance {
     // StepLatent starts with an accepted anchor. Once outside its region
     // this device stays Active through the endpoint residual check.
     latency: Latency,
+    radius: f64,
     used_anchor: bool,
+    local_wake: bool,
     init_on_wake: bool,
     limit_changed: bool,
+    // Keep native pairs for reduced endpoint reductions, including active
+    // writers whose contributions may disappear in a batch subtotal.
+    retain_sample: bool,
+    // Affine stamp, or the native F,Q pair during an endpoint check.
     affine: Vec<[f64; 2]>,
     candidate: Option<Arc<Anchor>>,
 }
@@ -2076,6 +4557,7 @@ impl Instance {
             stats.wake_events += 1;
         }
         self.latency = Latency::Active;
+        self.candidate = None;
     }
 
     fn new(
@@ -2084,9 +4566,14 @@ impl Instance {
         arenas: &[OsdiArena],
         i: usize,
         local: Vec<f64>,
+        local_wake: bool,
     ) -> Self {
         let arena = &arenas[i];
         Self {
+            has_limiter: arena.num_states() != 0,
+            limiter_bias: None,
+            strict_hits: 0,
+            probe_hits: 0,
             gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
             check_time: arena.stamp_may_depend_on_time(),
             same_as_previous: i > 0 && arena.same_pure_setup(&arenas[i - 1]),
@@ -2094,9 +4581,12 @@ impl Instance {
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
             latency: Latency::Active,
+            radius: 0.,
             used_anchor: false,
+            local_wake,
             init_on_wake: false,
             limit_changed: false,
+            retain_sample: false,
             affine: Vec::new(),
             candidate: None,
             slots: slots.clone(),
@@ -2172,12 +4662,6 @@ impl NewtonTiming {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TrialEvaluation<'a> {
-    state: &'a TralTrial,
-    exact: bool,
-}
-
 fn bypass_radius(reltol: f64, old: f64) -> f64 {
     (10e-6 + 0.1 * reltol * old.abs()).min(35e-6)
 }
@@ -2190,7 +4674,6 @@ struct BypassCache {
     reltol: f64,
     standalone_radius: f64,
     last: Option<(u64, u64)>,
-    at_endpoint: bool,
     hits: u64,
     // Hits followed by an exact residual, pending the stage decision.
     checking: u64,
@@ -2227,7 +4710,7 @@ enum BypassPolicy {
     Transient,
 }
 
-struct BypassSlice<'a> {
+struct TangentSlice<'a> {
     slots: &'a mut [BypassSlot],
     values: &'a mut [f64],
     reltol: f64,
@@ -2289,7 +4772,6 @@ impl BypassCache {
             standalone_radius: (8e-6 * (abstol / 1e-12).sqrt() * (vntol / 1e-6).sqrt())
                 .clamp(4e-6, 25e-6),
             last: None,
-            at_endpoint: false,
             hits: 0,
             checking: 0,
             checked_unlimited: false,
@@ -2307,11 +4789,10 @@ impl BypassCache {
         self.checking = 0;
         self.checked_unlimited = false;
         self.same_stage_declines = 0;
-        self.at_endpoint = false;
     }
 
-    fn prepare(&mut self, policy: Option<BypassPolicy>) -> BypassSlice<'_> {
-        BypassSlice {
+    fn prepare(&mut self, policy: Option<BypassPolicy>) -> TangentSlice<'_> {
+        TangentSlice {
             slots: &mut self.slots,
             values: &mut self.values,
             reltol: self.reltol,
@@ -2320,7 +4801,7 @@ impl BypassCache {
     }
 }
 
-impl<'a> BypassSlice<'a> {
+impl<'a> TangentSlice<'a> {
     // Split the descriptor and numeric slabs together. Returned stamps may
     // borrow this prefix until their scatter color has finished.
     fn take(&mut self, n: usize) -> Self {
@@ -2337,7 +4818,12 @@ impl<'a> BypassSlice<'a> {
         }
     }
 
-    fn matches(&self, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
+    fn matches(
+        &self,
+        local: &mut [f64],
+        rows: impl Iterator<Item = usize>,
+        req: &DeviceEvaluation<'_>,
+    ) -> bool {
         let Some(policy) = self.policy else {
             return false;
         };
@@ -2353,12 +4839,7 @@ impl<'a> BypassSlice<'a> {
         if slot.stateful && slot.anchor_limited != req.mode.limit {
             return false;
         }
-        for ((dv, &row), &old) in d
-            .local
-            .iter_mut()
-            .zip(d.slots.rows.iter())
-            .zip(&*self.values)
-        {
+        for ((dv, row), &old) in local.iter_mut().zip(rows).zip(&*self.values) {
             let x = req.x[row];
             *dv = x - old;
             if !dv.is_finite() || (x == 0. && x.to_bits() != old.to_bits()) {
@@ -2383,7 +4864,7 @@ impl<'a> BypassSlice<'a> {
         }
         // A native residual at a different bias can advance the limiter.
         // On return to the anchor, replay it before reusing exact samples.
-        !slot.state_moved || d.local.iter().any(|&dv| dv != 0.)
+        !slot.state_moved || local.iter().any(|&dv| dv != 0.)
     }
 
     // Residual probes can invalidate a tangent but never supply derivatives.
@@ -2391,6 +4872,7 @@ impl<'a> BypassSlice<'a> {
     fn observe(
         &mut self,
         d: &Instance,
+        rows: impl Iterator<Item = usize>,
         req: &DeviceEvaluation<'_>,
         out: &zams_osdi::InstanceEvalOutput<'_>,
     ) -> bool {
@@ -2410,16 +4892,16 @@ impl<'a> BypassSlice<'a> {
             slot.valid = false;
         } else if req.mode.limit && req.need_jacobian {
             slot.anchor_limited = req.mode.limit;
-            self.capture(d, req, out);
+            self.capture(d, rows, req, out);
         } else {
             slot.valid &= slot.gmin == req.gmin.to_bits();
             slot.state_moved = slot.stateful;
             // A distant residual may advance the limiter beyond the range
             // where the stored tangent can safely be replayed.
             if slot.valid && slot.stateful {
-                slot.valid = d.slots.rows.iter().zip(&*self.values).all(|(&row, &old)| {
-                    (req.x[row] - old).abs() <= bypass_radius(self.reltol, old)
-                });
+                slot.valid = rows
+                    .zip(&*self.values)
+                    .all(|(row, &old)| (req.x[row] - old).abs() <= bypass_radius(self.reltol, old));
             }
         }
         was_hit
@@ -2428,6 +4910,7 @@ impl<'a> BypassSlice<'a> {
     fn capture(
         &mut self,
         d: &Instance,
+        rows: impl Iterator<Item = usize>,
         req: &DeviceEvaluation<'_>,
         out: &zams_osdi::InstanceEvalOutput<'_>,
     ) {
@@ -2447,9 +4930,9 @@ impl<'a> BypassSlice<'a> {
         slot.gmin = req.gmin.to_bits();
         slot.bound = out.bound_step;
         let n = out.f.len();
-        let (rows, jac) = self.values.split_at_mut(6 * n);
-        let (v, rest) = rows.split_at_mut(n);
-        for (v, &row) in v.iter_mut().zip(d.slots.rows.iter()) {
+        let (data, jac) = self.values.split_at_mut(6 * n);
+        let (v, rest) = data.split_at_mut(n);
+        for (v, row) in v.iter_mut().zip(rows) {
             *v = req.x[row];
         }
         // Slice copies preserve the native bit patterns, including -0.
@@ -2530,8 +5013,559 @@ impl<'a> BypassSlice<'a> {
     }
 }
 
+pub(super) const AX_SAMPLE_RADIUS: f64 = 1e-6;
+const MX_SAMPLE_RADIUS: f64 = 50e-6;
+// No global CHGTOL is exposed by Core. Honor tighter row overrides.
+const DEFAULT_CHGTOL: f64 = 1e-18;
+const CURVATURE_SPAN: f64 = 0.01;
+
+fn sample_radius(mx: bool) -> f64 {
+    if mx {
+        MX_SAMPLE_RADIUS
+    } else {
+        AX_SAMPLE_RADIUS
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TangentPolicy {
+    radius: f64,
+    abstol: f64,
+    k: f64,
+    reuse: bool,
+}
+
+// Only allocated for verified 11-node, 62-entry Berkeley descriptors.
+// Keep x0 and both split Jacobians immutable across hits, including a
+// sequence of residual probes interleaved with full Newton iterations.
+#[derive(Default)]
+struct LocalTangent {
+    valid: bool,
+    x0: [f64; 11],
+    f0: [f64; 11],
+    q0: [f64; 11],
+    f: [f64; 11],
+    q: [f64; 11],
+    // Native derivatives are also used by the next Newton iteration.
+    // Only one descriptor per column can differ for charge prediction.
+    split: Vec<f64>,
+    closing_entry: [u8; 11],
+    closing_value: [f64; 11],
+    probe_slope: f64,
+    radius: f64,
+}
+
+impl LocalTangent {
+    fn capture(
+        &mut self,
+        rows: &[u32],
+        x: &[f64],
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        policy: TangentPolicy,
+        chgtol: f64,
+        entries: &BerkeleyMap,
+    ) {
+        self.valid = false;
+        self.probe_slope = f64::INFINITY;
+        let n = rows.len();
+        if out.limited
+            || out.bound_step.is_some()
+            || out
+                .lim_rhs_resist
+                .iter()
+                .chain(out.lim_rhs_react)
+                .any(|&v| v != 0.)
+            || out.jr.len() != 62
+            || out.jq.len() != 62
+            || out.f.iter().chain(out.q).any(|v| !v.is_finite())
+        {
+            return;
+        }
+        for (v, &r) in self.x0.iter_mut().zip(rows) {
+            *v = x[r as usize];
+            if !v.is_finite() {
+                return;
+            }
+        }
+        self.f0[..n].copy_from_slice(out.f);
+        self.q0[..n].copy_from_slice(out.q);
+        // Include the return through ground in the column balance. Close
+        // each live column on its last nonzero descriptor, in loader order,
+        // only if the discrepancy is consistent with floating point noise.
+        let mut columns = [(0., 0., None); 11];
+        let mut slopes = [[0.; 2]; 12];
+        let mut probe_slope = 0.;
+        for &term in &entries.all {
+            let j = term.entry as usize;
+            let (g, q) = (out.jr[j], out.jq[j]);
+            if !g.is_finite() || !q.is_finite() {
+                return;
+            }
+            if term.c == abi::GROUND as u8 {
+                continue;
+            }
+            if q != 0. {
+                let (sum, norm, last) = &mut columns[term.c as usize];
+                *last = Some((j, *sum));
+                *sum += q;
+                *norm += q.abs();
+            }
+            let r = (term.r as usize).min(n);
+            if r < n {
+                term.add_slope(&mut probe_slope, g, q, policy.k);
+            }
+            if term.kind == ProbeKind::Channel {
+                slopes[r][0] += g.abs();
+            }
+            slopes[r][1] += q.abs();
+        }
+        self.probe_slope = probe_slope;
+        self.closing_entry.fill(u8::MAX);
+        for (c, (sum, norm, last)) in columns.into_iter().enumerate() {
+            if !norm.is_finite() || sum.abs() > 128. * f64::EPSILON * norm {
+                return;
+            }
+            if let Some((j, before)) = last {
+                self.closing_entry[c] = j as u8;
+                self.closing_value[c] = -before;
+            }
+        }
+        // Bound 0.5 * curvature * |dv|^2 independently for every row.
+        // A charge error consumes both the charge budget and |k| times
+        // that error from KCL. Use the same 10 mV scale as ProbeAnchor.
+        let mut squared = policy.radius * policy.radius;
+        for [g, q] in slopes {
+            let stage = g + policy.k.abs() * q;
+            if !stage.is_finite() {
+                return;
+            }
+            if stage > 0. {
+                squared = squared.min(2. * CURVATURE_SPAN * policy.abstol / stage);
+            }
+            if q > 0. {
+                squared = squared.min(2. * CURVATURE_SPAN * chgtol / q);
+            }
+        }
+        self.radius = squared.sqrt();
+        self.valid = self.radius.is_finite();
+        if self.valid {
+            self.split.resize(2 * 62, 0.);
+            let (jr, jq) = self.split.split_at_mut(62);
+            jr.copy_from_slice(out.jr);
+            jq.copy_from_slice(out.jq);
+        }
+    }
+
+    fn closed_charge(&self, j: usize, c: usize) -> f64 {
+        if self.closing_entry[c] as usize == j {
+            self.closing_value[c]
+        } else {
+            self.split[62 + j]
+        }
+    }
+
+    fn predict(
+        &mut self,
+        rows: impl Iterator<Item = usize>,
+        x: &[f64],
+        entries: &BerkeleyMap,
+        state: &[f64],
+        dv: &mut [f64],
+    ) -> bool {
+        if !self.valid || state.len() != 12 || !state.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let n = dv.len();
+        let mut moved = false;
+        for ((delta, &v0), r) in dv.iter_mut().zip(&self.x0).zip(rows) {
+            let v = x[r];
+            *delta = v - v0;
+            if !delta.is_finite() || (v == 0. && v0 == 0. && v.to_bits() != v0.to_bits()) {
+                return false;
+            }
+            moved |= *delta != 0.;
+        }
+        self.f[..n].copy_from_slice(&self.f0[..n]);
+        self.q[..n].copy_from_slice(&self.q0[..n]);
+        if !moved {
+            return true;
+        }
+
+        let nodes = &entries.nodes;
+        let pin = |a: &[f64], p: usize| a.get(nodes[p] as usize).copied().unwrap_or(0.);
+        let source = pin(dv, 5);
+        // Restrict even nominally linear contacts to the limiter basin.
+        if dv.iter().any(|&v| (v - source).abs() > CURVATURE_SPAN) {
+            return false;
+        }
+        // The three channel biases are source referenced. Check the
+        // junction and mid-gate biases too when they have private nodes.
+        for p in [6, 4, 8, 7, 9, 10] {
+            if (pin(dv, p) - source).abs() > self.radius {
+                return false;
+            }
+        }
+        // Keep the same VDS direction, body diode branches and gate
+        // overdrive region. State[11] is the adapter's polarity-normalized von.
+        let vds = pin(&self.x0, 4) - pin(&self.x0, 5);
+        let vgs = pin(&self.x0, 6) - pin(&self.x0, 5);
+        let polarity = if vds != 0. {
+            (vds * state[3]).signum()
+        } else {
+            (vgs * state[2]).signum()
+        };
+        let crosses = |old: f64, delta: f64| (old < 0.) != (old + delta < 0.);
+        for (a, b) in [(4, 5), (9, 5), (10, 4)] {
+            if crosses(
+                polarity * (pin(&self.x0, a) - pin(&self.x0, b)),
+                polarity * (pin(dv, a) - pin(dv, b)),
+            ) {
+                return false;
+            }
+        }
+        let reference = if state[3] < 0. { 4 } else { 5 };
+        if crosses(
+            polarity * (pin(&self.x0, 6) - pin(&self.x0, reference)) - state[11],
+            polarity * (pin(dv, 6) - pin(dv, reference)),
+        ) {
+            return false;
+        }
+        let jr = &self.split[..62];
+        for &ProbeEntry { entry, r, c, .. } in &entries.active {
+            let j = entry as usize;
+            let delta = dv[c as usize];
+            if delta != 0. {
+                self.f[r as usize] += jr[j] * delta;
+                self.q[r as usize] += self.closed_charge(j, c as usize) * delta;
+            }
+        }
+        self.f[..n]
+            .iter()
+            .chain(&self.q[..n])
+            .all(|v| v.is_finite())
+    }
+
+    fn output<'a>(&'a self, arena: &'a OsdiArena) -> zams_osdi::InstanceEvalOutput<'a> {
+        let n = arena.active_nodes();
+        let zero = &[0.; 11][..n];
+        let (jr, jq) = self.split.split_at(62);
+        zams_osdi::InstanceEvalOutput {
+            scatter: arena.scatter(),
+            f: &self.f[..n],
+            q: &self.q[..n],
+            jr,
+            jq,
+            lim_rhs_resist: zero,
+            lim_rhs_react: zero,
+            limited: false,
+            bound_step: None,
+        }
+    }
+}
+
+// Only the Berkeley adapter has the required VDS reconstruction and
+// SAMPLE state-write contract. The noise interface alone also accepts
+// unrelated bsim4va builds. Check the single 0.4 descriptor, the adapter's
+// correlation outputs and 49 + 13 Jacobian layout before reading state[3].
+struct StrictDevice {
+    // The reduced solver owns a separate split tangent. In particular,
+    // neither a strict SAMPLE nor a residual probe can install one.
+    tangent: Option<Box<LocalTangent>>,
+    entries: Arc<BerkeleyMap>,
+    charge_tol: f64,
+    // Compact local voltages, F and Q for exact replay.
+    rows: Box<[f64]>,
+    reusable: bool,
+}
+
+impl StrictDevice {
+    fn berkeley(info: zams_osdi::ModelInfo<'_>) -> bool {
+        info.version == zams_osdi::AbiVersion::V0_4
+            && info.name == "bsim4_ecl"
+            && !info.uses_abstime
+            && info
+                .opvars
+                .iter()
+                .rev()
+                .take(4)
+                .map(|v| v.name.as_str())
+                .eq(["corl_mode", "corl_tau", "corl_g", "corl_d"])
+    }
+
+    // Only the configured toolchain can attest to the adapter's state layout.
+    // A deck can supply both a library and a matching sidecar at any other path.
+    fn verified_adapter(library: &OsdiLibrary) -> bool {
+        let mut models = library.model_info();
+        if !models.next().is_some_and(Self::berkeley) || models.next().is_some() {
+            return false;
+        }
+        let Some(digest) = library.sha256() else {
+            return false;
+        };
+        let root = std::env::var_os("ZAMS_OSDI_DIR").map(PathBuf::from);
+        Self::matches_toolchain_receipt(root.as_deref(), digest)
+    }
+
+    fn matches_toolchain_receipt(root: Option<&Path>, digest: &str) -> bool {
+        let Some(root) = root.filter(|p| !p.as_os_str().is_empty()) else {
+            return false;
+        };
+        std::fs::read_to_string(root.join("osdi/bsim4_ecl.osdi.sha256"))
+            .is_ok_and(|s| s.lines().eq([digest]))
+    }
+
+    fn bank(core: &Core, devices: &[OsdiArena]) -> Vec<Option<Self>> {
+        let mut bank = Vec::new();
+        let mut mappings = std::collections::HashMap::new();
+        for (i, (a, (recipe, _))) in devices.iter().zip(core.recipes.iter()).enumerate() {
+            if a.num_states() != 12
+                || !recipe.verified_bsim4
+                || !recipe.model.eq_ignore_ascii_case("bsim4_ecl")
+                || !recipe.library.has_time_independent_stamp()
+                || !circuit_probe::replayable_limiters(std::slice::from_ref(a))
+                || !a.supports_bsim4_noise()
+                || a.scatter().node_mapping.len() != 11
+                || a.scatter().jacobian.len() != 62
+            {
+                continue;
+            }
+            if bank.is_empty() {
+                bank.resize_with(devices.len(), || None);
+            }
+            bank[i] = Some(Self {
+                tangent: None,
+                entries: mappings
+                    .entry(a.scatter().node_mapping.as_slice())
+                    .or_insert_with(|| BerkeleyMap::mapping(a.scatter()))
+                    .clone(),
+                charge_tol: core.layouts[i]
+                    .rows()
+                    .iter()
+                    .map(|&r| core.q.atol[r])
+                    .filter(|&tol| tol > 0.)
+                    .fold(DEFAULT_CHGTOL, f64::min),
+                rows: vec![0.; 3 * a.active_nodes()].into_boxed_slice(),
+                reusable: false,
+            });
+        }
+        bank
+    }
+
+    fn begin_chunk(slots: &mut [Option<Self>], arenas: &[OsdiArena]) {
+        for (slot, arena) in slots.iter_mut().zip(arenas) {
+            if let Some(slot) = slot {
+                slot.reusable = arena.state_slice()[3] >= 0.;
+            }
+        }
+    }
+
+    fn capture(
+        &mut self,
+        pins: impl Iterator<Item = f64>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) {
+        // SAMPLE starts from zero VDS. A negative incoming VDS can take
+        // a different reconstruction branch even without limiting.
+        self.reusable = self.reusable
+            && !out.limited
+            && out.bound_step.is_none()
+            && out
+                .lim_rhs_resist
+                .iter()
+                .chain(out.lim_rhs_react)
+                .all(|&v| v == 0.);
+        if self.reusable {
+            let (voltage, residual) = self.rows.split_at_mut(out.f.len());
+            for (v, x) in voltage.iter_mut().zip(pins) {
+                *v = x;
+            }
+            let (f, q) = residual.split_at_mut(out.f.len());
+            f.copy_from_slice(out.f);
+            q.copy_from_slice(out.q);
+        }
+    }
+
+    fn reuse_newton_residual(&self, d: &Instance, y: &[f64]) -> bool {
+        self.reusable
+            && self.rows.len() == 3 * d.slots.rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(d.slots.rows.iter())
+                .all(|(&x, &p)| y[p].to_bits() == x.to_bits())
+    }
+
+    fn output<'a>(&'a self, arena: &'a OsdiArena) -> zams_osdi::InstanceEvalOutput<'a> {
+        let n = arena.active_nodes();
+        let (f, q) = self.rows[n..].split_at(n);
+        let zero = &[0.; 11][..n];
+        zams_osdi::InstanceEvalOutput {
+            scatter: arena.scatter(),
+            f,
+            q,
+            lim_rhs_resist: zero,
+            lim_rhs_react: zero,
+            jr: &[],
+            jq: &[],
+            limited: false,
+            bound_step: None,
+        }
+    }
+}
+
+// The colored and serial scatter paths both compact misses and consume
+// borrowed stamps in the original order.
+enum BypassSlice<'a> {
+    Tangent(TangentSlice<'a>),
+    Strict(&'a mut [Option<StrictDevice>]),
+}
+
+impl<'a> BypassSlice<'a> {
+    fn take(&mut self, n: usize) -> Self {
+        match self {
+            Self::Tangent(s) => Self::Tangent(s.take(n)),
+            Self::Strict(s) => {
+                let (head, tail) = std::mem::take(s).split_at_mut(n);
+                *s = tail;
+                Self::Strict(head)
+            }
+        }
+    }
+
+    fn matches(&self, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
+        match self {
+            Self::Tangent(s) => s.matches(&mut d.local, d.slots.rows.iter().copied(), req),
+            Self::Strict(s) => {
+                let hit = !req.need_jacobian
+                    && s[0]
+                        .as_ref()
+                        .is_some_and(|slot| slot.reuse_newton_residual(d, req.x));
+                if hit {
+                    d.strict_hits += 1;
+                }
+                hit
+            }
+        }
+    }
+
+    fn observe(
+        &mut self,
+        d: &Instance,
+        req: &DeviceEvaluation<'_>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) -> bool {
+        match self {
+            Self::Tangent(s) => s.observe(d, d.slots.rows.iter().copied(), req, out),
+            Self::Strict(s) => {
+                if req.need_jacobian {
+                    if let Some(slot) = &mut s[0] {
+                        slot.capture(d.slots.rows.iter().map(|&p| req.x[p]), out);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn affine(
+        self,
+        d: &Instance,
+        arena: &'a OsdiArena,
+        req: &DeviceEvaluation<'_>,
+    ) -> zams_osdi::InstanceEvalOutput<'a> {
+        match self {
+            Self::Tangent(s) => s.affine(d, arena, req),
+            Self::Strict(s) => s[0].as_ref().unwrap().output(arena),
+        }
+    }
+}
+
+// Only callback lanes move. Both Schur assembly and colored scatter consume
+// the original 16 device positions, including holes left by affine stamps.
+#[derive(Default)]
+struct TrialBatch<'a, 'd> {
+    active: u32,
+    arenas: [Option<&'a mut OsdiArena>; scatter::EVAL_DEVICES],
+    devices: [Option<&'d mut Instance>; scatter::EVAL_DEVICES],
+}
+
+impl<'a, 'd> TrialBatch<'a, 'd> {
+    fn push(&mut self, j: usize, d: &'d mut Instance, arena: &'a mut OsdiArena) {
+        self.active |= 1 << j;
+        self.arenas[j] = Some(arena);
+        self.devices[j] = Some(d);
+    }
+
+    fn evaluate<'r>(
+        mut self,
+        request: &DeviceEvaluation<'_>,
+        first: usize,
+        binding: impl Fn(usize) -> &'r [u32],
+        mut emit: impl FnMut(usize, zams_osdi::InstanceEvalOutput<'a>),
+    ) -> Result<()> {
+        let mut groups = [0u32; 4];
+        while self.active != 0 {
+            let j = self.active.trailing_zeros() as usize;
+            self.active &= self.active - 1;
+            let arena = self.arenas[j].as_deref().unwrap();
+            let d = self.devices[j].as_deref_mut().unwrap();
+            let flags = request.trial_flags(first + j, arena, d, Some(binding(j)));
+            // Capture needs both derivatives even on a residual pass. A
+            // stateless transient trial also combines derivatives at scatter.
+            let newton = (!request.need_jacobian && request.capture_trial(d).is_some())
+                || request.split_trial_stamp(arena);
+            let init = flags & abi::INIT_LIM != 0;
+            groups[2 * usize::from(newton) + usize::from(init)] |= 1 << j;
+        }
+        let mut result = Ok(());
+        let mut prefix = u32::MAX;
+        for (group, mask) in groups.into_iter().enumerate() {
+            let mut pending = mask & prefix;
+            if pending == 0 {
+                continue;
+            }
+            let flags = request.flags | if group & 1 != 0 { abi::INIT_LIM } else { 0 };
+            let stamp = if group >= 2 {
+                MappedStamp::Newton.into()
+            } else {
+                request.mapped_stamp()
+            };
+            let lanes = OsdiArena::packed_lanes(&mut self.arenas, pending);
+            let status = OsdiArena::eval_mapped_batch_indexed(
+                lanes,
+                request.x,
+                &binding,
+                request.t,
+                flags,
+                request.gmin,
+                stamp,
+                |j, out| {
+                    pending &= !(1 << j);
+                    let d = self.devices[j].take().unwrap();
+                    let capture = request.capture_trial(d);
+                    if capture.is_some() {
+                        for (v, &r) in d.local.iter_mut().zip(binding(j)) {
+                            *v = request.x[r as usize];
+                        }
+                    }
+                    request.record_trial(d, capture, &out);
+                    emit(j, out);
+                },
+            );
+            if let Err(err) = status {
+                // The first unreported lane failed. Other flag groups can
+                // still contain an earlier failure in netlist order.
+                prefix = (1 << pending.trailing_zeros()) - 1;
+                result = Err(native_error(err));
+            }
+        }
+        result
+    }
+}
+
 struct DeviceEvaluation<'a> {
-    trial: Option<TrialEvaluation<'a>>,
+    trial: Option<&'a TralTrial>,
+    latent: bool,
     x: &'a [f64],
     t: f64,
     flags: u32,
@@ -2543,52 +5577,100 @@ struct DeviceEvaluation<'a> {
 }
 impl DeviceEvaluation<'_> {
     fn use_affine(&self, d: &Instance) -> bool {
-        self.trial.is_some_and(|s| !s.exact) && d.latency != Latency::Active
+        self.latent && d.latency != Latency::Active
     }
 
+    fn mapped_stamp(&self) -> (MappedStamp, bool) {
+        match self.combined {
+            Some(k) => MappedStamp::Transient(k).into(),
+            None if self.need_jacobian => MappedStamp::Newton.into(),
+            None if self.mode.fast_residual => MappedStamp::FastResidual,
+            None => MappedStamp::Residual.into(),
+        }
+    }
+
+    // Stateless arenas have no rollback image to invalidate a local PSP
+    // chord. Fuse derivatives at scatter so a retry sees the current bias.
+    fn split_trial_stamp(&self, arena: &OsdiArena) -> bool {
+        self.trial.is_some() && self.combined.is_some() && arena.num_states() == 0
+    }
+
+    fn apply_affine(&self, i: usize, d: &mut Instance) -> bool {
+        if let Some(trial) = self.trial.filter(|_| self.use_affine(d)) {
+            if !self.affine_stamp {
+                trial.image.as_ref().unwrap().anchors[i]
+                    .as_ref()
+                    .unwrap()
+                    .affine(&d.local, &mut d.affine);
+            }
+            return true;
+        }
+        false
+    }
+
+    // A new accepted TRAL anchor must have both native derivatives at the endpoint.
+    // Never install a Taylor prediction as its own successor.
+    fn taylor_sample<'a>(
+        &self,
+        device: &'a mut Option<StrictDevice>,
+        arena: &OsdiArena,
+        d: &mut Instance,
+    ) -> Option<(&'a LocalTangent, bool)> {
+        d.retain_sample = true;
+        let slot = device.as_mut()?;
+        if !slot.reusable {
+            return None;
+        }
+        let anchor = slot.tangent.as_mut()?;
+        if !anchor.predict(
+            d.slots.rows.iter().copied(),
+            self.x,
+            &slot.entries,
+            arena.state_slice(),
+            &mut d.local,
+        ) {
+            return None;
+        }
+        let moved = d.local.iter().any(|&v| v != 0.);
+        // Contacts and common-mode motion must also fit the SAMPLE ceiling.
+        if moved && d.local.iter().any(|v| v.abs() > anchor.radius) {
+            return None;
+        }
+        let capture = self.capture_trial(d);
+        if moved {
+            d.candidate = None;
+        } else if capture.is_some() {
+            let n = d.local.len();
+            d.local.copy_from_slice(&anchor.x0[..n]);
+        }
+        d.strict_hits += 1;
+        self.record_trial(d, capture.filter(|_| !moved), &anchor.output(arena));
+        if moved && self.trial.is_some_and(|s| self.t == s.end) {
+            d.limiter_bias = Some(Arc::from(&anchor.x0[..d.local.len()]));
+        }
+        Some((anchor, moved))
+    }
+
+    // Uncolored layouts use the original usize bindings in netlist order.
     #[inline]
     fn evaluate<'a>(
         &self,
         i: usize,
         arena: &'a mut OsdiArena,
         d: &mut Instance,
-        batch_rows: Option<&[u32]>,
     ) -> Result<Option<zams_osdi::InstanceEvalOutput<'a>>> {
-        if self.trial.is_some() {
-            return self.evaluate_trial(i, arena, d, batch_rows);
+        if self.apply_affine(i, d) {
+            return Ok(None);
         }
-        self.mapped(arena, d, batch_rows, self.flags).map(Some)
-    }
-
-    fn mapped_stamp(&self) -> MappedStamp {
-        match self.combined {
-            Some(k) => MappedStamp::Transient(k),
-            None if self.need_jacobian => MappedStamp::Newton,
-            None => MappedStamp::Residual,
-        }
-    }
-
-    #[inline]
-    fn mapped<'a>(
-        &self,
-        arena: &'a mut OsdiArena,
-        d: &mut Instance,
-        batch_rows: Option<&[u32]>,
-        flags: u32,
-    ) -> Result<zams_osdi::InstanceEvalOutput<'a>> {
-        // A stateless arena has no rollback image to invalidate a local
-        // PSP chord. Fuse its derivatives at scatter during a trial so a
-        // wake or retry always evaluates the current bias.
-        let stamp = if self.trial.is_some() && self.combined.is_some() && arena.num_states() == 0 {
-            MappedStamp::Newton
+        let capture = self.capture_trial(d);
+        let flags = if self.trial.is_some() {
+            self.trial_flags(i, arena, d, None)
         } else {
-            self.mapped_stamp()
+            self.flags
         };
-        let out = if let Some(rows) = batch_rows {
-            arena.eval_mapped_stamp(self.x, rows, self.t, flags, self.gmin, stamp)
-        } else if let MappedStamp::Transient(k) = stamp {
-            for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
-                *v = self.x[i];
+        let out = if let Some(k) = self.combined.filter(|_| !self.split_trial_stamp(arena)) {
+            for (v, &r) in d.local.iter_mut().zip(d.slots.rows.iter()) {
+                *v = self.x[r];
             }
             arena.eval_transient_stamp(&d.local, self.t, flags, self.gmin, k)
         } else {
@@ -2598,53 +5680,55 @@ impl DeviceEvaluation<'_> {
                 self.t,
                 flags,
                 self.gmin,
-                self.need_jacobian,
+                self.need_jacobian || capture.is_some(),
             )
-        };
-        out.map_err(native_error)
+        }
+        .map_err(native_error)?;
+        if self.trial.is_some() {
+            if capture.is_some() {
+                for (v, &r) in d.local.iter_mut().zip(d.slots.rows.iter()) {
+                    *v = self.x[r];
+                }
+            }
+            self.record_trial(d, capture, &out);
+        }
+        Ok(Some(out))
     }
 
-    fn evaluate_trial<'a>(
+    fn trial_flags(
         &self,
         i: usize,
-        arena: &'a mut OsdiArena,
+        arena: &OsdiArena,
         d: &mut Instance,
         batch_rows: Option<&[u32]>,
-    ) -> Result<Option<zams_osdi::InstanceEvalOutput<'a>>> {
-        if let Some(trial) = self.trial.filter(|_| self.use_affine(d)) {
-            if !self.affine_stamp {
-                trial.state.image.as_ref().unwrap().anchors[i]
-                    .as_ref()
-                    .unwrap()
-                    .affine(&d.local, &mut d.affine);
-            }
-            return Ok(None);
-        }
-        let capture = self.trial.filter(|s| {
-            if !d.eligible || d.limit_changed || self.mode.analysis != Analysis::Tran {
-                return false;
-            }
-            let endpoint = !self.mode.limit && self.t == s.state.end;
-            d.latency == Latency::Active && endpoint
-        });
+    ) -> u32 {
         // Keep the limiter warm on a small excursion from a latent anchor.
         // INIT_LIM would forward-bias even a reverse-biased bulk junction.
         // ENABLE_LIM still applies to the actual device step.
         let mut flags = self.flags;
-        if self.mode.limit && std::mem::take(&mut d.init_on_wake) && arena.num_states() > 0 {
+        // A speculative residual must leave wake initialization pending
+        // for the first committed Newton stamp, including after a retry.
+        if self.mode.limit
+            && self.need_jacobian
+            && std::mem::take(&mut d.init_on_wake)
+            && arena.num_states() > 0
+        {
             // Bound the branch motion independently of the user-set TRAL
             // radius, well inside the two-Vt knee at room temperature.
             const WARM_LIMITER_SPAN: f64 = 0.01;
             let nearby = self
                 .trial
-                .and_then(|trial| trial.state.image.as_ref())
+                .and_then(|trial| trial.image.as_ref())
                 .and_then(|image| image.anchors[i].as_ref())
                 .is_some_and(|anchor| {
                     anchor.gmin == self.gmin
                         && arena.purity_report().limiter_replays
                         && anchor.in_region(
                             self.x,
-                            &d.slots.rows,
+                            batch_rows
+                                .map(|rows| rows.iter().map(|&r| r as usize).collect::<Vec<_>>())
+                                .as_deref()
+                                .unwrap_or(&d.slots.rows),
                             &arena.scatter().local_is_flow,
                             &mut d.local,
                             false,
@@ -2655,18 +5739,43 @@ impl DeviceEvaluation<'_> {
                 flags |= abi::INIT_LIM;
             }
         }
-        let out = if capture.is_some() {
-            // Only an anchor needs the bias after the callback.
-            for (v, &i) in d.local.iter_mut().zip(d.slots.rows.iter()) {
-                *v = self.x[i];
+        flags
+    }
+
+    fn capture_trial(&self, d: &Instance) -> Option<&TralTrial> {
+        self.trial.filter(|s| {
+            if !d.eligible || d.limit_changed || self.mode.analysis != Analysis::Tran {
+                return false;
             }
-            arena
-                .eval_dae_with_gmin(&d.local, self.t, flags, self.gmin, true)
-                .map_err(native_error)?
-        } else {
-            self.mapped(arena, d, batch_rows, flags)?
-        };
-        d.limit_changed |= out.limited;
+            let endpoint = !self.mode.limit && self.t == s.end;
+            d.latency == Latency::Active && endpoint
+        })
+    }
+
+    fn record_trial(
+        &self,
+        d: &mut Instance,
+        capture: Option<&TralTrial>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+    ) {
+        if let Some(trial) = self.trial.filter(|_| !self.mode.limit && d.has_limiter) {
+            // Active lanes replay at the endpoint. An exact residual can
+            // also advance a dormant lane without replacing its anchor.
+            d.limiter_bias = (d.latency != Latency::Active && !trial.config.certify)
+                .then(|| d.slots.rows.iter().map(|&r| self.x[r]).collect());
+        }
+        if self.need_jacobian || !self.mode.limit {
+            d.limit_changed |= out.limited;
+        }
+        if !self.need_jacobian
+            && (d.retain_sample || (d.local_wake && d.latency != Latency::Active))
+        {
+            // Keep the per-instance sample before shared rows are summed.
+            // Reconstruct its prediction only if Newton rejects this check.
+            d.affine.clear();
+            d.affine
+                .extend(out.f.iter().zip(out.q).map(|(&f, &q)| [f, q]));
+        }
         if let Some(s) = capture {
             d.candidate = (!out.limited).then(|| {
                 Arc::new(Anchor::capture(
@@ -2674,13 +5783,12 @@ impl DeviceEvaluation<'_> {
                     d.gauge.as_ref(),
                     &d.slots.static_slots,
                     &d.slots.charge_slots,
-                    &out,
-                    s.state.step,
+                    out,
+                    s.step,
                     self.gmin,
                 ))
             });
         }
-        Ok(Some(out))
     }
 }
 
@@ -2688,12 +5796,21 @@ impl DeviceEvaluation<'_> {
 pub(super) enum StampForm {
     Standalone,
     Absolute,
+    EndpointReplay,
     Delta,
     TransientDelta(f64),
 }
 
 // Each row and each CSC slot has exactly one writer. Keep G and C separate:
 // adding their sum to a device Jacobian would change its rounding.
+#[derive(Debug, Default)]
+struct LinearRows {
+    // Local row, voltage column and live CSR slot, in subtraction order.
+    resist: Vec<(usize, usize, usize)>,
+    // Visit each capacitive row once, including compensated floating plates.
+    charge: Vec<usize>,
+}
+
 #[derive(Debug, Default)]
 struct LinearTerms {
     // Read the current frozen conductance by CSR slot, including after rollback.
@@ -2703,39 +5820,64 @@ struct LinearTerms {
 
 #[derive(Debug)]
 pub(super) struct LinearDeltaPlan {
-    // CSR indices are columns. CSC indices are local to the destination chunk.
-    resist: Vec<(usize, usize)>,
-    offsets: Vec<usize>,
+    rows: Vec<LinearRows>,
     csc: Vec<LinearTerms>,
+    linear_chunks: Vec<usize>,
+    linear_work: usize,
 }
 
 impl LinearDeltaPlan {
     pub(super) fn new(native: &Native, linear: &[(usize, usize, usize)], rc: &RcStamp) -> Self {
-        let mut offsets = vec![0; native.f.len() + 1];
-        let mut resist = Vec::with_capacity(linear.len());
+        let mut rows: Vec<_> = (0..native.f.len().div_ceil(CHUNK_ROWS))
+            .map(|_| LinearRows::default())
+            .collect();
         let mut csc: Vec<_> = (0..native.jr.len().div_ceil(CHUNK_CSC))
             .map(|_| LinearTerms::default())
             .collect();
         for &(i, j, slot) in linear {
-            resist.push((j, slot));
-            offsets[i + 1] += 1;
+            rows[i / CHUNK_ROWS].resist.push((i % CHUNK_ROWS, j, slot));
             let dst = native.resist_csc[slot];
             csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, slot));
         }
-        for i in 0..native.f.len() {
-            offsets[i + 1] += offsets[i];
-        }
+        // RcStamp enumerates the linear capacitance in CSR order.
         for (slot, c) in rc.capacitance() {
             let dst = native.resist_csc[slot];
+            let i = native.plan.flow_pattern.row_idx[dst];
+            let charge = &mut rows[i / CHUNK_ROWS].charge;
+            if charge.last() != Some(&i) {
+                charge.push(i);
+            }
             csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
         }
+        let linear_chunks = csc
+            .iter()
+            .enumerate()
+            .filter_map(|(i, terms)| {
+                (!terms.resist.is_empty() || !terms.charge.is_empty()).then_some(i)
+            })
+            .collect();
         Self {
-            resist,
-            offsets,
+            rows,
             csc,
+            linear_chunks,
+            linear_work: linear.len() + rc.slots.len(),
         }
     }
 }
+
+// A direct stamp replaces F, Q and the bound, but leaves local charges
+// and current scales intact. Save only the overwritten SAMPLE outputs.
+#[derive(Default)]
+struct StationarySample {
+    // Private, unshared snapshots keep their state buffers across probes.
+    history: Vec<ArenaImage>,
+    generation: Option<u64>,
+    f: Vec<f64>,
+    q: Vec<f64>,
+    bound: f64,
+}
+
+type EndpointOutput<'a> = Option<(&'a [f64], &'a [f64], bool, Option<f64>)>;
 
 pub(super) struct Native {
     pub(super) pool: ArenaPool,
@@ -2743,9 +5885,24 @@ pub(super) struct Native {
     // Outside a trial every arena is active. Fold these passes into the
     // snapshot to avoid a serial device walk when TRAL is disabled.
     non_trial_passes: u64,
+    fast_residual: bool,
+    reduced_newton: bool,
+    bypass_profile: Mutex<Option<(u64, u64)>>,
+    strict_revoked: Option<Arc<AtomicBool>>,
     arena_stats: Vec<TralArenaStats>,
+    selection: Vec<Selection>,
+    displaced: Vec<usize>,
+    // Empty between callbacks. Only the allocation survives the arena borrow.
+    outputs: Vec<EndpointOutput<'static>>,
+    pub(super) refreshed_displaced: bool,
     bypass: Option<BypassCache>,
+    tral_tolerances: [f64; 3],
     trial: Option<TralTrial>,
+    locked_trial: Option<Arc<LockedTrial>>,
+    // Set by the first reduced stamp and retained for expanded samples.
+    tral_reduced_newton: bool,
+    calibrated_k: Option<u64>,
+    tral_direct_tangent: bool,
     baseline: Baseline,
     baseline_image: Option<TralImage>,
     affine_stamp: bool,
@@ -2779,6 +5936,9 @@ pub(super) struct Native {
     pub(super) generation: Option<u64>,
     has_jacobian: bool,
     sample_affine: bool,
+    sample_stage: u64,
+    at_endpoint: bool,
+    stationary: StationarySample,
     residual_history: Vec<ArenaImage>,
     // The unlimited balance check can replace residual_history while a
     // speculative correction still needs its own rollback point.
@@ -2808,6 +5968,9 @@ pub(super) struct StampPlan {
     flow_pattern: crate::sparse_lu::CscPattern,
     devices: Vec<Arc<InstanceSlots>>,
     colors: Option<scatter::Colors>,
+    latent: std::sync::OnceLock<LatentPlan>,
+    endpoint: std::sync::OnceLock<EndpointRefresh>,
+    small_bindings: std::sync::OnceLock<Vec<(usize, Vec<u32>)>>,
 }
 
 impl StampPlan {
@@ -2863,8 +6026,168 @@ impl StampPlan {
             flow_pattern: flow.pattern.clone(),
             devices,
             colors,
+            latent: Default::default(),
+            endpoint: Default::default(),
+            small_bindings: Default::default(),
         }
     }
+}
+
+// Active stamps have already merged their shared rails. An anchor must add
+// directly to that sum, in instance and descriptor order. Index writers by
+// destination chunk once so workers never regroup floating-point additions.
+#[derive(Debug)]
+struct LatentPlan {
+    rows: Vec<Vec<usize>>,
+    resist: Vec<Vec<usize>>,
+    charge: Vec<Vec<usize>>,
+    local_sizes: Vec<usize>,
+}
+
+impl LatentPlan {
+    const ROWS: usize = 128;
+    const SLOTS: usize = 512;
+
+    fn new(devices: &[Instance], rows: usize, nr: usize, nq: usize) -> Self {
+        let mut plan = Self {
+            rows: vec![Vec::new(); rows.div_ceil(Self::ROWS)],
+            resist: vec![Vec::new(); nr.div_ceil(Self::SLOTS)],
+            charge: vec![Vec::new(); nq.div_ceil(Self::SLOTS)],
+            local_sizes: vec![0; devices.len().div_ceil(LATENT_DEVICES)],
+        };
+        for (i, d) in devices.iter().enumerate() {
+            let register = |writers: &mut Vec<usize>| {
+                if writers.last() != Some(&i) {
+                    writers.push(i);
+                }
+            };
+            plan.local_sizes[i / LATENT_DEVICES] += d.slots.rows.len();
+            for (&r, &qr) in d.slots.rows.iter().zip(&d.slots.charge_rows) {
+                register(&mut plan.rows[r / Self::ROWS]);
+                if qr != GROUND {
+                    register(&mut plan.rows[qr.0 / Self::ROWS]);
+                }
+            }
+            for &(_, slot) in &d.slots.static_slots {
+                register(&mut plan.resist[slot / Self::SLOTS]);
+            }
+            for &(_, slot) in &d.slots.charge_slots {
+                register(&mut plan.charge[slot / Self::SLOTS]);
+            }
+        }
+        plan
+    }
+
+    fn add_rows(
+        &self,
+        devices: &[Instance],
+        workers: usize,
+        f: &mut [f64],
+        scale: &mut [f64],
+        q: &mut [f64],
+        local: &mut [f64],
+    ) -> Result<()> {
+        enum Job<'a> {
+            Rows(usize, &'a mut [f64], &'a mut [f64], &'a mut [f64]),
+            Local(&'a [Instance], &'a mut [f64]),
+        }
+        let rows = f
+            .chunks_mut(Self::ROWS)
+            .zip(scale.chunks_mut(Self::ROWS))
+            .zip(q.chunks_mut(Self::ROWS))
+            .enumerate()
+            .map(|(i, ((f, scale), q))| Job::Rows(i, f, scale, q));
+        let mut rest = local;
+        let locals = devices
+            .chunks(LATENT_DEVICES)
+            .zip(&self.local_sizes)
+            .map(|(devs, &n)| {
+                let (dst, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                rest = tail;
+                Job::Local(devs, dst)
+            });
+        parallel_jobs(rows.chain(locals), workers, |job| {
+            match job {
+                Job::Rows(chunk, f, scale, q) => {
+                    let start = chunk * Self::ROWS;
+                    for &i in &self.rows[chunk] {
+                        let d = &devices[i];
+                        if d.latency == Latency::Active {
+                            continue;
+                        }
+                        for ((&r, &qr), &[flow, charge]) in
+                            d.slots.rows.iter().zip(&d.slots.charge_rows).zip(&d.affine)
+                        {
+                            if r / Self::ROWS == chunk {
+                                f[r - start] += flow;
+                                scale[r - start] += flow.abs();
+                            }
+                            if qr != GROUND && qr.0 / Self::ROWS == chunk {
+                                q[qr.0 - start] += charge;
+                            }
+                        }
+                    }
+                }
+                Job::Local(devs, mut local) => {
+                    for d in devs {
+                        let (dst, tail) = local.split_at_mut(d.slots.rows.len());
+                        local = tail;
+                        if d.latency != Latency::Active {
+                            for (value, &[_, charge]) in dst.iter_mut().zip(&d.affine) {
+                                *value = charge;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn add_terms(
+        &self,
+        devices: &[Instance],
+        image: &TralImage,
+        workers: usize,
+        combined: Option<f64>,
+        jr: &mut [f64],
+        jq: &mut [f64],
+    ) -> Result<()> {
+        let resist = jr
+            .chunks_mut(Self::SLOTS)
+            .enumerate()
+            .map(|(i, dst)| (false, i, dst));
+        let charge = jq
+            .chunks_mut(Self::SLOTS)
+            .enumerate()
+            .map(|(i, dst)| (true, i, dst));
+        parallel_jobs(resist.chain(charge), workers, |(reactive, chunk, dst)| {
+            let writers = if reactive { &self.charge } else { &self.resist };
+            for &i in &writers[chunk] {
+                if devices[i].latency == Latency::Active {
+                    continue;
+                }
+                for term in &image.anchors[i].as_ref().unwrap().terms {
+                    if reactive {
+                        if let Some(slot) = term.charge_slot.filter(|s| s / Self::SLOTS == chunk) {
+                            dst[slot % Self::SLOTS] += term.jq;
+                        }
+                    } else if term.static_slot / Self::SLOTS == chunk {
+                        let mut v = term.jr;
+                        if let Some(k) = combined.filter(|_| term.charge_slot.is_some()) {
+                            v += k * term.jq;
+                        }
+                        dst[term.static_slot % Self::SLOTS] += v;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn same_limiter_states(before: &[f64], after: &[f64]) -> bool {
+    before.len() == 12 && same_state(before, after)
 }
 
 fn same_state(x: &[f64], y: &[f64]) -> bool {
@@ -2906,14 +6229,35 @@ impl Native {
             build_plan()
         };
         let resist_csc = flow.csr_to_csc;
-        let arenas = pool.lock().unwrap();
+        let mut arenas = pool.lock().unwrap();
+        // ProbeAnchor and LocalTangent both require this bank. A verified
+        // toolchain alone must never enable either trajectory change.
+        if arenas.strict.is_empty()
+            && core
+                .recipes
+                .first()
+                .is_some_and(|(r, _)| r.experimental_anchor && !r.bypass)
+        {
+            arenas.strict = StrictDevice::bank(core, &arenas.devices);
+            if !arenas.strict.is_empty() {
+                arenas.strict_revoked = Some(Arc::default());
+            }
+        }
+        let strict_revoked = arenas.strict_revoked.clone();
         let devices = core
             .layouts
             .iter()
             .zip(&plan.devices)
             .enumerate()
             .map(|(i, (l, slots))| {
-                Instance::new(l, slots, &arenas.devices, i, vec![0.; l.rows.len()])
+                Instance::new(
+                    l,
+                    slots,
+                    &arenas.devices,
+                    i,
+                    vec![0.; l.rows.len()],
+                    core.recipes[i].0.tral_local_wake,
+                )
             })
             .collect();
         let bypass = core
@@ -2932,14 +6276,27 @@ impl Native {
         Self {
             pool,
             bypass,
+            tral_tolerances: core.tolerances,
             trial: None,
+            locked_trial: None,
+            tral_reduced_newton: false,
+            calibrated_k: None,
+            tral_direct_tangent: false,
             baseline: Baseline::default(),
             baseline_image: None,
             affine_stamp: false,
             combined_jacobian: false,
             tral_stats: Default::default(),
             non_trial_passes: 0,
-            arena_stats: vec![TralArenaStats::default(); core.layouts.len()],
+            fast_residual: false,
+            reduced_newton: false,
+            bypass_profile: Default::default(),
+            strict_revoked,
+            arena_stats: Vec::new(),
+            selection: Vec::new(),
+            displaced: Vec::new(),
+            outputs: Vec::new(),
+            refreshed_displaced: false,
             linear_charge,
             local_charge: vec![0.; core.layouts.iter().map(|l| l.rows.len()).sum()],
             active_columns: Vec::with_capacity(n),
@@ -2969,6 +6326,9 @@ impl Native {
             generation: None,
             has_jacobian: false,
             sample_affine: false,
+            sample_stage: 0,
+            at_endpoint: false,
+            stationary: StationarySample::default(),
             residual_history: vec![],
             chord_history: vec![],
             workers: 1,
@@ -2986,13 +6346,22 @@ impl Native {
     pub(super) fn replace_dc_arenas(&mut self, core: &Core, arenas: Vec<OsdiArena>) {
         self.discard_trial();
         self.residual_history.clear();
+        self.stationary.history.clear();
         self.chord_history.clear();
         for (i, (device, layout)) in self.devices.iter_mut().zip(&*core.layouts).enumerate() {
             let mut local = std::mem::take(&mut device.local);
             local.fill(0.);
-            *device = Instance::new(layout, &device.slots, &arenas, i, local);
+            *device = Instance::new(
+                layout,
+                &device.slots,
+                &arenas,
+                i,
+                local,
+                core.recipes[i].0.tral_local_wake,
+            );
         }
         self.bypass = core.osdi_bypass().then(|| BypassCache::new(core, &arenas));
+        self.strict_revoked = None;
         *self.pool.lock().unwrap() = Arenas::new(arenas);
     }
 
@@ -3005,15 +6374,22 @@ impl Native {
                 slot.hits = 0;
             }
         }
+        if self.strict_revoked.is_some() {
+            for device in &mut self.devices {
+                device.strict_hits = 0;
+                device.probe_hits = 0;
+            }
+        }
         self.arena_stats.fill(TralArenaStats::default());
     }
 
     pub(super) fn tral_arena_stats(&self) -> Vec<TralArenaStats> {
-        self.arena_stats
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let hits = self.bypass.as_ref().map_or(0, |b| b.slots[i].hits);
+        (0..self.devices.len())
+            .map(|i| {
+                let s = self.arena_stats.get(i).copied().unwrap_or_default();
+                let hits = self.devices[i].strict_hits
+                    + self.devices[i].probe_hits
+                    + self.bypass.as_ref().map_or(0, |b| b.slots[i].hits);
                 TralArenaStats {
                     active_evals: s.active_evals + self.non_trial_passes - hits,
                     latent_hits: s.latent_hits + hits,
@@ -3024,9 +6400,20 @@ impl Native {
 
     pub(super) fn discard_trial(&mut self) {
         self.reset_bypass();
+        if self.trial.is_some() {
+            for d in &mut self.devices {
+                d.candidate = None;
+                d.latency = Latency::Active;
+                d.used_anchor = false;
+                d.init_on_wake = false;
+                d.limit_changed = false;
+            }
+        }
         self.generation = None;
         self.sample_affine = false;
         self.trial = None;
+        self.tral_reduced_newton = false;
+        self.locked_trial = None;
         self.baseline_image = None;
         self.affine_stamp = false;
         self.combined_jacobian = false;
@@ -3042,11 +6429,33 @@ impl Native {
     ) {
         self.generation = None;
         self.sample_affine = false;
+        self.clear_endpoint();
+        self.affine_stamp = false;
+        for j in self.active_columns.drain(..) {
+            self.marked_columns[j] = false;
+        }
+        // Non-trial passes need just a scalar count. Allocate individual
+        // counters only when devices can take different TRAL paths.
+        self.arena_stats
+            .resize(self.devices.len(), TralArenaStats::default());
         let step = image.map_or(1, |s| s.step + 1);
+        self.calibrated_k = None;
+        let cooldown = image.and_then(|s| s.cooldown_until.as_deref());
+        let mut biases = image
+            .map_or(&[][..], |s| &s.limiter_biases[..])
+            .iter()
+            .peekable();
         for (i, d) in self.devices.iter_mut().enumerate() {
             let anchor = image.and_then(|s| s.anchors[i].as_ref());
+            d.limiter_bias = biases
+                .next_if(|(lane, _)| *lane == i)
+                .map(|(_, bias)| bias.clone());
+            let cooling = cooldown.is_some_and(|until| step <= until[i]);
             d.latency = match anchor {
-                Some(a) if !sync && step - a.step <= u64::from(config.max_latent_steps) => {
+                Some(a)
+                    if !cooling && !sync && step - a.step <= u64::from(config.max_latent_steps) =>
+                {
+                    d.radius = config.rho_v;
                     if a.step + 1 == step {
                         Latency::StepLatent
                     } else {
@@ -3075,6 +6484,20 @@ impl Native {
                 Arc::ptr_eq(&old.anchors, &new.anchors)
                     && self.devices.iter().all(|d| d.latency != Latency::Active)
             });
+        self.tral_reduced_newton = false;
+        self.tral_direct_tangent = false;
+        self.locked_trial = image.filter(|_| !sync).and_then(|image| {
+            // A caller can already own the arena lock across trial retries.
+            // This optional hint must never wait for that same lock.
+            let mut arenas = self.pool.try_lock().ok()?;
+            let view = Arc::new(LockedTrial {
+                image: image.clone(),
+                plan: self.plan.clone(),
+                oldest: step.saturating_sub(u64::from(config.max_latent_steps)),
+            });
+            arenas.reduced_trial = Arc::downgrade(&view);
+            Some(view)
+        });
         self.trial = Some(TralTrial {
             config,
             image: image.cloned(),
@@ -3093,17 +6516,78 @@ impl Native {
     }
 
     pub(super) fn wake_latent(&mut self) -> bool {
-        if self.trial.is_none() {
+        let Some(trial) = self.trial.as_ref().filter(|s| s.config.certify) else {
             return false;
+        };
+        let Some(image) = &trial.image else {
+            return false;
+        };
+        if !self.devices.first().is_some_and(|d| d.local_wake) {
+            return self.wake_latent_on_rows(None);
         }
+        // Newton reports the stage verdict. Localize the discrepancy using
+        // the native and affine laws at that same candidate, before shared
+        // rail cancellation. Charge may scatter to a different representative.
+        let mut support = vec![false; self.f.len()];
+        let mut predicted = Vec::new();
+        for (d, anchor) in self.devices.iter().zip(image.anchors.iter()) {
+            if d.latency == Latency::Active {
+                continue;
+            }
+            anchor.as_ref().unwrap().affine(&d.local, &mut predicted);
+            for (i, (&[f, q], &[fa, qa])) in d.affine.iter().zip(&predicted).enumerate() {
+                if f != fa {
+                    support[d.slots.rows[i]] = true;
+                }
+                let qr = d.slots.charge_rows[i];
+                if q != qa && qr != GROUND {
+                    support[qr.0] = true;
+                }
+            }
+        }
+        // Without direct factors the caller also declines certification
+        // when the laws agree exactly. A fresh native tangent is mandatory
+        // in that case, since another identical affine pass cannot certify.
+        if !self.tral_direct_tangent && !support.contains(&true) {
+            return self.wake_latent_on_rows(None);
+        }
+        self.wake_latent_on_rows(Some(&support))
+    }
+
+    pub(super) fn wake_latent_on_rows(&mut self, support: Option<&[bool]>) -> bool {
+        let Some(trial) = self.trial.as_mut() else {
+            return false;
+        };
+        let n = self.devices.len();
         let mut woke = false;
-        for d in &mut self.devices {
-            if d.latency != Latency::Active {
+        for (i, d) in self.devices.iter_mut().enumerate() {
+            if d.latency != Latency::Active && support.is_none_or(|mask| d.slots.touches(mask)) {
                 d.wake(&mut self.tral_stats);
+                if self.tral_reduced_newton {
+                    // A failed affine balance is likely to recur at the
+                    // next bias. Keep only these writers active for eight
+                    // more accepted steps, irrespective of Newton retries.
+                    let image = trial.image.as_mut().unwrap();
+                    let until = image
+                        .cooldown_until
+                        .get_or_insert_with(|| vec![0; n].into());
+                    Arc::make_mut(until)[i] = trial.step.saturating_add(8);
+                }
+                for &j in &d.slots.columns {
+                    if !self.marked_columns[j] {
+                        self.marked_columns[j] = true;
+                        self.active_columns.push(j);
+                    }
+                }
                 woke = true;
             }
         }
         if woke {
+            self.locked_trial = None;
+            self.generation = None;
+            self.at_endpoint = false;
+            self.affine_stamp = false;
+            self.sample_affine = false;
             self.baseline.valid = false;
             self.tral_stats.defect_wakes += 1;
         }
@@ -3130,8 +6614,12 @@ impl Native {
         if self.devices.iter().all(|d| d.latency != Latency::Active) {
             return Ok(None);
         }
+        // Publish neither stencil until every replay has succeeded. Accepted
+        // history remains shared through rejection, including the start q.
+        let mut start_q = q.clone();
         let mut repaired: Option<crate::integrate::ChargeHistory> = None;
         let mut pool = self.pool.lock().unwrap();
+        let mut replayed = false;
         let mut offset = x.len();
         for (i, (d, anchor)) in self
             .devices
@@ -3168,27 +6656,57 @@ impl Native {
                 for (local, &r) in d.local.iter_mut().zip(d.slots.rows.iter()) {
                     *local = v[r];
                 }
-                let native = pool.devices[i]
-                    .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, a.gmin, false)
-                    .map_err(native_error)?;
-                self.arena_stats[i].active_evals += 1;
-                self.tral_stats.active_evals += 1;
-                self.tral_stats.total_device_evals += 1;
+                if !replayed {
+                    pool.invalidate()?;
+                    self.generation = None;
+                    self.at_endpoint = false;
+                    replayed = true;
+                }
                 let values = if lag == 0 {
-                    &mut *q
+                    &mut start_q
                 } else {
                     &mut repaired.get_or_insert_with(|| history.clone())[history.len() - lag].q
                 };
-                Arc::make_mut(values)[start..offset].copy_from_slice(native.q);
+                // A stateless instance can still carry limiter state. Never
+                // leave the arena at a historical bias, even on failure.
+                let arena = &mut pool.devices[i];
+                let snapshot = needs_snapshot(arena).then(|| arena.snapshot_states());
+                let result = arena
+                    .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, a.gmin, false)
+                    .map(|native| Arc::make_mut(values)[start..offset].copy_from_slice(native.q));
+                if let Some(snapshot) = snapshot {
+                    arena.restore(&snapshot).map_err(native_error)?;
+                }
+                result.map_err(native_error)?;
+                self.arena_stats[i].active_evals += 1;
+                self.tral_stats.active_evals += 1;
+                self.tral_stats.total_device_evals += 1;
             }
         }
+        *q = start_q;
         Ok(repaired)
     }
     pub(super) fn finish_trial(&mut self) -> Option<TralImage> {
-        let TralTrial { image, step, .. } = self.trial.take()?;
+        let TralTrial {
+            mut image, step, ..
+        } = self.trial.take()?;
+        // The next trial starts at step + 1. Release the dense array as
+        // soon as no writer can still be cooling on that trial.
+        if let Some(image) = image.as_mut().filter(|s| s.cooling_after(step).is_none()) {
+            image.cooldown_until = None;
+        }
+        self.tral_reduced_newton = false;
+        self.locked_trial = None;
         self.generation = None;
+        let limiter_biases = self
+            .devices
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, d)| d.limiter_bias.take().map(|bias| (i, bias)))
+            .collect();
         if self.devices.iter().all(|d| d.latency != Latency::Active) {
             let mut image = image?;
+            image.limiter_biases = limiter_biases;
             image.step = step;
             if self.baseline.valid {
                 self.baseline_image = Some(image.clone());
@@ -3207,13 +6725,47 @@ impl Native {
                 }
             })
             .collect();
-        Some(TralImage { step, anchors })
+        Some(TralImage {
+            anchors_image: crate::tral::TralImage {
+                step,
+                anchors,
+                cooldown_until: image.and_then(|image| image.anchors_image.cooldown_until),
+            },
+            limiter_biases,
+        })
+    }
+
+    pub(super) fn set_fast_residual(&mut self, reduced_newton: bool) {
+        if reduced_newton && self.bypass_profile.get_mut().unwrap().is_none() {
+            Self::profile_bypass(&mut self.bypass_profile, 0, 0);
+        }
+        if self.reduced_newton != reduced_newton {
+            self.clear_endpoint();
+            self.reduced_newton = reduced_newton;
+        }
+        let fast = MappedStamp::fast_residual_enabled(reduced_newton);
+        if self.fast_residual != fast {
+            self.fast_residual = fast;
+            self.generation = None;
+        }
     }
 
     pub(super) fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
     }
+    fn profile_bypass(profile: &mut Mutex<Option<(u64, u64)>>, samples: u64, jacobians: u64) {
+        if crate::profiling::Stage::Eval.enter().is_some() {
+            let counts = profile.get_mut().unwrap().get_or_insert((0, 0));
+            counts.0 += samples;
+            counts.1 += jacobians;
+        }
+    }
     pub(super) fn record_timing(&self, timing: &mut NewtonTiming) {
+        if let Some((taylor_sample_hits, jacobian_bypass_hits)) =
+            self.bypass_profile.lock().unwrap().take()
+        {
+            eprintln!("profile taylor_sample_hits={taylor_sample_hits} jacobian_bypass_hits={jacobian_bypass_hits}");
+        }
         timing.osdi_eval_time = self.eval_time;
         timing.osdi_newton_evals = self.newton_evals;
         timing.osdi_residual_evals = self.residual_evals;
@@ -3247,9 +6799,17 @@ impl Native {
             && arenas.snapshot_devices.is_empty()
     }
 
+    pub(super) fn clear_endpoint(&mut self) {
+        self.at_endpoint = false;
+        if let Some(revoked) = &self.strict_revoked {
+            revoked.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     // A retry or restored stateless snapshot can revisit the same stage
     // time without changing the arena generation.
     pub(super) fn reset_bypass(&mut self) {
+        self.clear_endpoint();
         if let Some(cache) = &mut self.bypass {
             cache.reset();
         }
@@ -3282,23 +6842,110 @@ impl Native {
         self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
     }
 
-    // A clean ENABLE_LIM stamp does not certify SAMPLE state writes, even
-    // at identical bias. In particular, a replayable limiter may write a
-    // different sign of zero. Only full_newton_residual excludes all state.
+    // The time-independent stamp declaration alone says nothing about
+    // SAMPLE state writes. Require a fresh unlimited callback at this exact
+    // point in this stage, with all twelve input and output states identical.
+    fn stationary_history(&mut self, arenas: &mut Arenas) -> bool {
+        let n = arenas.devices.len();
+        if n == 0 || self.residual_history.len() != n {
+            return false;
+        }
+        let outputs = &mut self.stationary.history;
+        if outputs.is_empty() {
+            if !arenas.devices.iter().all(|arena| {
+                arena.num_states() == 12 && arena.stateless_instance() && !arena.has_accept()
+            }) {
+                return false;
+            }
+            arenas
+                .save_history(outputs, self.workers)
+                .expect("infallible arena snapshot");
+        }
+        // Refresh and compare on the same worker. One job per lane keeps
+        // even a large bank within the scheduler's inline storage.
+        let workers = workers_for(self.workers, n, JOB);
+        let size = n.div_ceil(workers);
+        let jobs = arenas
+            .devices
+            .chunks_mut(size)
+            .zip(self.residual_history.chunks(size))
+            .zip(outputs.chunks_mut(size))
+            .enumerate();
+        let stationary = AtomicBool::new(true);
+        parallel_jobs(jobs, workers, |(chunk, ((devices, inputs), outputs))| {
+            for (j, ((arena, (id, input)), (out_id, output))) in
+                devices.iter().zip(inputs).zip(outputs).enumerate()
+            {
+                arena.snapshot_states_into(output);
+                if *id != chunk * size + j
+                    || *out_id != *id
+                    || !same_limiter_states(input.state_values(), output.state_values())
+                {
+                    stationary.store(false, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .expect("infallible arena snapshot refresh");
+        stationary.into_inner()
+    }
+
+    pub(super) fn begin_cached_jacobian(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        gmin: f64,
+        arenas: &mut Arenas,
+    ) -> Result<()> {
+        let keep = self.bypass.is_none()
+            && self.trial.is_none()
+            && !self.has_jacobian
+            && !self.sample_affine
+            && !self.limited
+            && self.sample_stage == arenas.stage.get()
+            && self.same_sample(t, x, Analysis::Tran, gmin, arenas)
+            && self.stationary_history(arenas);
+        // A shared pool must retire every previous generation even if
+        // every device in this workspace happens to hit the cache.
+        arenas.invalidate()?;
+        self.generation = None;
+        self.reset_bypass();
+        self.stationary.generation = keep.then_some(arenas.generation);
+        if keep {
+            self.stationary.f.clone_from(&self.f);
+            self.stationary.q.clone_from(&self.q);
+            self.stationary.bound = self.bound_step;
+        }
+        Ok(())
+    }
+
     pub(super) fn reuse_newton_residual(
         &mut self,
         t: f64,
         x: &[f64],
         y: &[f64],
         gmin: f64,
-        arenas: &Arenas,
+        arenas: &mut Arenas,
     ) -> bool {
-        if !self.full_newton_residual(arenas)
-            || self.limited
-            || !same_state(x, y)
-            || self.has_limit_correction()
-        {
+        let witness = self.stationary.generation.take();
+        if self.limited || !same_state(x, y) || self.has_limit_correction() {
             return false;
+        }
+        if !self.full_newton_residual(arenas) {
+            if witness != Some(arenas.generation)
+                || self.sample_stage != arenas.stage.get()
+                || self.time.to_bits() != t.to_bits()
+                || self.gmin.to_bits() != gmin.to_bits()
+                || !same_state(&self.x, x)
+                || !self.stationary_history(arenas)
+            {
+                return false;
+            }
+            // Reuse the proven SAMPLE itself, never the limited stamp.
+            self.f.copy_from_slice(&self.stationary.f);
+            self.q.copy_from_slice(&self.stationary.q);
+            self.bound_step = self.stationary.bound;
         }
         // The direct solver may have folded linear terms and k*JQ into
         // JR. Publish only F, Q, local charges, scales and the step bound.
@@ -3309,6 +6956,8 @@ impl Native {
 
     fn record_sample(&mut self, t: f64, x: &[f64], analysis: Analysis, gmin: f64, arenas: &Arenas) {
         self.generation = Some(arenas.generation);
+        self.sample_stage = arenas.stage.get();
+        self.at_endpoint = false;
         self.x.copy_from_slice(x);
         self.time = t;
         self.analysis = analysis;
@@ -3357,10 +7006,18 @@ impl Native {
                 }
                 self.generation = None;
             }
-            self.eval_locked(t, x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            self.eval_stamp(
+                t,
+                x,
+                EvalMode::SAMPLE,
+                gmin,
+                false,
+                &mut arenas,
+                StampForm::EndpointReplay,
+            )?;
         }
+        self.at_endpoint = stateful;
         if let Some(cache) = &mut self.bypass {
-            cache.at_endpoint = self.trial.is_none();
             cache.checked_unlimited = false;
         }
         Ok((current, stateful.then(|| arenas.native_snapshot())))
@@ -3416,10 +7073,40 @@ impl Native {
         self.trial.as_ref().map(|_| self.active_columns.as_slice())
     }
 
-    // Outside TRAL the Newton stamp is already eligible. Within TRAL,
-    // require a frozen affine network with no active Jacobian columns.
+    // mx can also probe freshly stamped Berkeley devices. The solver
+    // separately rejects any wake between factorization and this probe.
+    pub(super) fn can_probe_reduced(&self, scratch: &ReducedScratch) -> bool {
+        self.can_check_chord()
+            || (scratch.probe_key.is_some()
+                && self
+                    .trial
+                    .as_ref()
+                    .is_some_and(|t| t.config.rho_v == crate::tral::MX_RADIUS)
+                && self
+                    .devices
+                    .iter()
+                    .zip(&scratch.physical.devices)
+                    .all(|(d, s)| d.latency != Latency::Active || s.probe.is_some()))
+    }
+
+    // Ordinary chords require a fresh stamp for newly active writers
+    // outside cooldown. Only can_probe_reduced admits a local tangent.
     pub(super) fn can_check_chord(&self) -> bool {
-        self.trial.is_none() || self.active_columns.is_empty()
+        let Some(trial) = &self.trial else {
+            return true;
+        };
+        self.active_columns.is_empty()
+            || (self.tral_reduced_newton
+                && trial
+                    .image
+                    .as_ref()
+                    .and_then(|image| image.cooldown_until.as_ref())
+                    .is_some_and(|until| {
+                        self.devices
+                            .iter()
+                            .zip(until.iter())
+                            .all(|(d, &end)| d.latency != Latency::Active || trial.step <= end)
+                    }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3432,136 +7119,314 @@ impl Native {
         affine_stamp: bool,
         exact: bool,
         arenas: &mut Arenas,
-    ) -> Result<bool> {
+        reduced: Option<(&ReducedDevicePlan, f64)>,
+        refresh: bool,
+    ) -> Result<Option<f64>> {
         let trial = self.trial.as_mut().unwrap();
-        self.tral_stats.total_device_evals += self.devices.len() as u64;
-        if let Some(image) = &trial.image {
-            let new_time = trial.checked_time_bits != Some(t.to_bits());
-            let mut checked: Option<(&Anchor, zams_osdi::InstanceEvalOutput<'_>)> = None;
-            for (i, ((d, anchor), arena)) in self
-                .devices
-                .iter_mut()
-                .zip(image.anchors.iter())
-                .zip(&mut arenas.devices)
-                .enumerate()
-            {
-                if d.latency == Latency::Active {
-                    checked = None;
-                    continue;
-                }
-                let anchor = anchor.as_ref().unwrap();
-                let mut inside =
-                    mode.analysis == Analysis::Tran && !mode.init && anchor.gmin == gmin;
-                let scatter = if inside && d.check_time && new_time {
-                    // F or Q can change after the purity probes. At zero
-                    // bias only a slope may change. Check the complete
-                    // stamp once per distinct stage time.
-                    // Parallel copies with identical setup and anchor bias
-                    // can use the same probe. Validate each stamp separately.
-                    if !d.same_as_previous
-                        || !checked.as_ref().is_some_and(|(prev, _)| {
-                            prev.rows
-                                .iter()
-                                .zip(&anchor.rows)
-                                .all(|(a, b)| a[0].to_bits() == b[0].to_bits())
-                        })
-                    {
-                        for (v, row) in d.local.iter_mut().zip(&anchor.rows) {
-                            *v = row[0];
-                        }
-                        let out = arena
-                            .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, true)
-                            .map_err(native_error)?;
-                        self.arena_stats[i].active_evals += 1;
-                        self.tral_stats.active_evals += 1;
-                        self.tral_stats.total_device_evals += 1;
-                        checked = Some((anchor, out));
-                    }
-                    let (_, out) = checked.as_ref().unwrap();
-                    inside = anchor.matches_stamp(&d.slots.static_slots, out);
-                    out.scatter
-                } else {
-                    checked = None;
-                    arena.scatter()
-                };
-                if inside
-                    && anchor.in_region(
-                        x,
-                        &d.slots.rows,
-                        &scatter.local_is_flow,
-                        &mut d.local,
-                        !affine_stamp && !exact,
-                        trial.config.rho_v,
+        // Midpoint and embedded stages can change k within the same trial.
+        // Full Newton never supplies a packed plan or adjusts the radius.
+        let calibrate = reduced
+            .map(|(_, k)| k)
+            .filter(|k| self.calibrated_k != Some(k.to_bits()));
+        let tolerances = self.tral_tolerances;
+        let rho_v = trial.config.rho_v;
+        let n = self.devices.len();
+        let new_time = trial.checked_time_bits != Some(t.to_bits());
+        let image = trial.image.as_ref();
+        let workers = workers_for(self.workers, n, LATENT_DEVICES);
+        self.selection
+            .resize_with(n.div_ceil(LATENT_DEVICES), Selection::default);
+        let mut devices = self.devices.as_mut_slice();
+        let mut native = arenas.devices.as_mut_slice();
+        let mut stats = self.arena_stats.as_mut_slice();
+        let mut first = 0;
+        let mut used = 0;
+        let jobs = self.selection.iter_mut().map_while(|part| {
+            if devices.is_empty() {
+                return None;
+            }
+            // Never split a run that could share a time probe, even when
+            // the first member wakes. Probe counts are visible in checkpoints.
+            let mut len = LATENT_DEVICES.min(devices.len());
+            if let Some(image) = image.filter(|_| new_time) {
+                while len < devices.len()
+                    && devices[len].check_time
+                    && devices[len].same_as_previous
+                    && devices[len].latency != Latency::Active
+                    && devices[len - 1].latency != Latency::Active
+                    && same_bias(
+                        image.anchors[first + len - 1].as_ref().unwrap(),
+                        image.anchors[first + len].as_ref().unwrap(),
                     )
                 {
-                    d.used_anchor |= !exact;
-                } else {
-                    d.wake(&mut self.tral_stats);
-                    self.baseline.valid = false;
+                    len += 1;
                 }
             }
-            trial.checked_time_bits = Some(t.to_bits());
+            let (devs, tail) = std::mem::take(&mut devices).split_at_mut(len);
+            devices = tail;
+            let (pool, tail) = std::mem::take(&mut native).split_at_mut(len);
+            native = tail;
+            let (counts, tail) = std::mem::take(&mut stats).split_at_mut(len);
+            stats = tail;
+            let start = first;
+            first += len;
+            used += 1;
+            // A lane stops after its first error. Reset queued parts here
+            // so skipped jobs cannot replay work from an earlier selection.
+            part.stats = TralStats::default();
+            part.invalidated = false;
+            Some((start, devs, pool, counts, part))
+        });
+        let retain_sample = self.tral_reduced_newton && !mode.limit && !mode.init;
+        let result = parallel_jobs(jobs, workers, |(start, devs, pool, counts, part)| {
+            part.columns.clear();
+            part.displaced.clear();
+            part.bound = f64::INFINITY;
+            let mut mapped = Vec::new();
+            let mut checked: Option<(&Anchor, zams_osdi::InstanceEvalOutput<'_>)> = None;
+            for (j, ((d, arena), count)) in devs.iter_mut().zip(pool).zip(counts).enumerate() {
+                d.retain_sample = retain_sample;
+                if d.latency == Latency::Active {
+                    checked = None;
+                } else {
+                    let anchor = image.unwrap().anchors[start + j].as_ref().unwrap();
+                    if let Some(k) = calibrate {
+                        d.radius = anchor.calibrated_radius(rho_v, tolerances, k);
+                    }
+                    let mut inside =
+                        mode.analysis == Analysis::Tran && !mode.init && anchor.gmin == gmin;
+                    let scatter = if inside && d.check_time && new_time {
+                        // At zero bias only a slope may change. Validate each
+                        // complete stamp even when parallel copies share a probe.
+                        if !d.same_as_previous
+                            || !checked
+                                .as_ref()
+                                .is_some_and(|(prev, _)| same_bias(prev, anchor))
+                        {
+                            for (v, row) in d.local.iter_mut().zip(&anchor.rows) {
+                                *v = row[0];
+                            }
+                            d.limiter_bias = None;
+                            let out = arena
+                                .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, gmin, true)
+                                .map_err(native_error)?;
+                            count.active_evals += 1;
+                            part.stats.active_evals += 1;
+                            checked = Some((anchor, out));
+                        }
+                        let (_, out) = checked.as_ref().unwrap();
+                        inside = anchor.matches_stamp(&d.slots.static_slots, out);
+                        out.scatter
+                    } else {
+                        checked = None;
+                        arena.scatter()
+                    };
+                    let rows = if let Some((plan, _)) = reduced {
+                        mapped.clear();
+                        mapped.extend(plan.binding(start + j).iter().map(|&r| r as usize));
+                        &mapped[..]
+                    } else {
+                        &d.slots.rows[..]
+                    };
+                    if inside
+                        && anchor.in_region(
+                            x,
+                            rows,
+                            &scatter.local_is_flow,
+                            &mut d.local,
+                            !affine_stamp && (!exact || d.local_wake),
+                            d.radius,
+                        )
+                    {
+                        d.used_anchor |= !exact;
+                        if exact {
+                            part.stats.certify_evals += 1;
+                        } else {
+                            if let Some(h) = anchor.bound {
+                                part.bound = part.bound.min(h);
+                            }
+                            // A displaced expanded SAMPLE is served by a
+                            // native residual. Keep the affine contribution
+                            // for rounding, but don't report an affine hit
+                            // that would request another endpoint callback.
+                            if refresh
+                                && EndpointRefresh::displaced(image.unwrap(), start + j, rows, x)
+                            {
+                                part.displaced.push(start + j);
+                            } else {
+                                count.latent_hits += 1;
+                                part.stats.latent_hits += 1;
+                            }
+                            continue;
+                        }
+                    } else {
+                        d.wake(&mut part.stats);
+                        part.invalidated = true;
+                    }
+                }
+                count.active_evals += 1;
+                part.stats.active_evals += 1;
+                if d.latency == Latency::Active {
+                    part.columns.extend_from_slice(&d.slots.columns);
+                }
+            }
+            Ok(())
+        });
+        // Arena counters and wakes are already committed, including in a
+        // partially completed job. Publish the selection only on success.
+        for part in &self.selection[..used] {
+            if part.invalidated {
+                self.baseline.valid = false;
+                self.locked_trial = None;
+            }
+            self.tral_stats.total_device_evals += part.stats.active_evals + part.stats.latent_hits;
+            self.tral_stats.active_evals += part.stats.active_evals;
+            self.tral_stats.latent_hits += part.stats.latent_hits;
+            self.tral_stats.certify_evals += part.stats.certify_evals;
+            self.tral_stats.wake_events += part.stats.wake_events;
         }
+        result?;
+        if let Some(k) = calibrate {
+            self.calibrated_k = Some(k.to_bits());
+            self.tral_reduced_newton = true;
+        }
+        trial.checked_time_bits = Some(t.to_bits());
         for j in self.active_columns.drain(..) {
             self.marked_columns[j] = false;
         }
-        let mut hits = 0;
-        for (d, stats) in self.devices.iter().zip(&mut self.arena_stats) {
-            if d.latency != Latency::Active {
-                if exact {
-                    stats.active_evals += 1;
-                    self.tral_stats.certify_evals += 1;
-                } else {
-                    stats.latent_hits += 1;
-                    hits += 1;
-                }
-                continue;
+        let mut bound = f64::INFINITY;
+        let mut latent = false;
+        for part in &self.selection[..used] {
+            bound = bound.min(part.bound);
+            latent |= part.stats.latent_hits != 0 || !part.displaced.is_empty();
+            if refresh {
+                self.displaced.extend_from_slice(&part.displaced);
             }
-            stats.active_evals += 1;
-            for &j in &d.slots.columns {
+            for &j in &part.columns {
                 if !self.marked_columns[j] {
                     self.marked_columns[j] = true;
                     self.active_columns.push(j);
                 }
             }
         }
-        self.tral_stats.latent_hits += hits;
-        self.tral_stats.active_evals += self.devices.len() as u64 - hits;
-        Ok(hits != 0)
+        Ok(latent.then_some(bound))
     }
-    pub(super) fn eval_locked(
+    // The expanded residual already contains every affine stamp. Evaluate
+    // only displaced survivors, without waking them or replacing anchors.
+    fn refresh_displaced(
         &mut self,
+        arenas: &mut Arenas,
         t: f64,
         x: &[f64],
-        mode: EvalMode,
         gmin: f64,
-        need_jacobian: bool,
-        arenas: &mut Arenas,
     ) -> Result<()> {
-        self.eval_stamp(t, x, mode, gmin, need_jacobian, arenas, StampForm::Absolute)
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn eval_stamp(
-        &mut self,
-        t: f64,
-        x: &[f64],
-        mode: EvalMode,
-        gmin: f64,
-        need_jacobian: bool,
-        arenas: &mut Arenas,
-        form: StampForm,
-    ) -> Result<()> {
-        arenas.workers = self.workers;
-        let delta = matches!(form, StampForm::Delta | StampForm::TransientDelta(_));
-        let exact = self.certify() && !need_jacobian;
-        let bypass =
-            self.bypass.is_some() && self.trial.is_none() && mode.analysis == Analysis::Tran;
-        let stage = arenas.stage.get();
-        if mode.analysis != Analysis::Tran {
-            self.reset_bypass();
+        let colors = self.plan.colors.as_ref();
+        // Small layouts have no colored voltage stream. Use the expanded
+        // rows here, never the packed boundary/private Newton coordinates.
+        let ids = &self.displaced;
+        if colors.is_none() && self.plan.small_bindings.get().is_none() {
+            let mut small = Vec::new();
+            let mut offset = 0;
+            for slots in &self.plan.devices {
+                let rows = slots
+                    .rows
+                    .iter()
+                    .map(|&r| u32::try_from(r))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| error("invalid latent endpoint binding"))?;
+                small.push((offset, rows));
+                offset += slots.rows.len();
+            }
+            self.plan.small_bindings.get_or_init(|| small);
         }
+        let small = self.plan.small_bindings.get();
+        let binding = |i: usize| match colors {
+            Some(colors) => colors.endpoint_binding(i),
+            None => {
+                let (start, rows) = &small.unwrap()[i];
+                (*start, rows.as_slice())
+            }
+        };
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.resize_with(ids.len(), || None);
+        let chunks = ids
+            .chunks(scatter::EVAL_DEVICES)
+            .zip(outputs.chunks_mut(scatter::EVAL_DEVICES));
+        let jobs = arena_jobs(&mut arenas.devices, chunks, |(ids, _)| *ids.last().unwrap());
+        let workers = workers_for(self.workers, ids.len(), scatter::EVAL_DEVICES);
+        let result = parallel_jobs(jobs, workers, |(mut start, batch, (ids, dst))| {
+            let mut arenas = batch.iter_mut();
+            // Number the selected lanes densely, even across tile boundaries.
+            let lanes = ids.iter().enumerate().map(|(j, &i)| {
+                let arena = arenas.nth(i - start).unwrap();
+                start = i + 1;
+                (j, arena)
+            });
+            OsdiArena::eval_mapped_batch_indexed(
+                lanes,
+                x,
+                |j| binding(ids[j]).1,
+                t,
+                abi::ANALYSIS_TRAN,
+                gmin,
+                if self.fast_residual {
+                    MappedStamp::FastResidual
+                } else {
+                    MappedStamp::Residual.into()
+                },
+                |j, out| dst[j] = Some((out.f, out.q, out.limited, out.bound_step)),
+            )
+            .map_err(native_error)
+        });
+        for (&i, output) in ids.iter().zip(outputs.drain(..)) {
+            let Some((f, q, limited, bound)) = output else {
+                continue;
+            };
+            self.arena_stats[i].active_evals += 1;
+            self.tral_stats.active_evals += 1;
+            self.tral_stats.total_device_evals += 1;
+            self.limited |= limited;
+            if let Some(h) = bound {
+                self.bound_step = self.bound_step.min(h);
+            }
+            let (start, rows) = binding(i);
+            if self.devices[i].has_limiter {
+                self.devices[i].limiter_bias = Some(rows.iter().map(|&r| x[r as usize]).collect());
+            }
+            let pairs = &mut self.devices[i].affine;
+            for (j, &row) in rows.iter().enumerate() {
+                let r = row as usize;
+                pairs[j] = [f[j], q[j]];
+                self.local_charge[start + j] = q[j];
+                // Single writers are complete here. Shared rows are rebuilt
+                // below, never patched by subtracting a rounded affine sum.
+                self.f[r] = 0. + f[j];
+                self.current_scale[r] = f[j].abs();
+                self.q[r] = 0. + q[j];
+            }
+        }
+        self.outputs = outputs.into_iter().map(|_| None).collect();
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn endpoint_pair(&self, i: usize, j: usize) -> [f64; 2] {
+        self.devices[i].affine[j]
+    }
+
+    // Both full and reduced Newton passes share the stage key. An unlimited
+    // endpoint followed by another iteration indicates a declined KCL check.
+    fn begin_bypass(
+        &mut self,
+        arenas: &mut Arenas,
+        t: f64,
+        mode: EvalMode,
+        need_jacobian: bool,
+        form: StampForm,
+    ) -> Result<Option<BypassPolicy>> {
+        let stage = arenas.stage.get();
         let mut policy = None;
-        if let Some(cache) = self.bypass.as_mut().filter(|_| bypass) {
+        if let Some(cache) = self.bypass.as_mut() {
             // Consume the key before callbacks. Discard partial writes on
             // the next pass if an error prevents publishing a new key.
             let last = cache.last.take();
@@ -3570,7 +7435,6 @@ impl Native {
                     slot.valid = false;
                 }
             }
-            cache.at_endpoint = false;
             let same_stage = last == Some((stage, t.to_bits()));
             if !same_stage {
                 cache.same_stage_declines = 0;
@@ -3617,6 +7481,56 @@ impl Native {
                 0
             };
         }
+        Ok(policy)
+    }
+
+    pub(super) fn eval_locked(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        mode: EvalMode,
+        gmin: f64,
+        need_jacobian: bool,
+        arenas: &mut Arenas,
+    ) -> Result<()> {
+        self.eval_stamp(t, x, mode, gmin, need_jacobian, arenas, StampForm::Absolute)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_stamp(
+        &mut self,
+        t: f64,
+        x: &[f64],
+        mode: EvalMode,
+        gmin: f64,
+        need_jacobian: bool,
+        arenas: &mut Arenas,
+        form: StampForm,
+    ) -> Result<()> {
+        arenas.workers = self.workers;
+        self.stationary.generation = None;
+        self.at_endpoint = false;
+        let delta = matches!(form, StampForm::Delta | StampForm::TransientDelta(_));
+        // Reduced balance refreshes displaced affine hits with native F,Q.
+        // If the stage cannot publish a generation, replay that native law
+        // for both assembled charge and local LTE history without waking it.
+        let reduced_replay = matches!(form, StampForm::EndpointReplay) && self.tral_reduced_newton;
+        // Re-entering Newton in the same stage after an absolute Taylor
+        // SAMPLE means reduced_balance declined it. Its retry must use
+        // native F,Q on every lane, including stationary and latent ones.
+        let retry = matches!(form, StampForm::Absolute)
+            && arenas.taylor_sample_stage == Some(arenas.stage.get());
+        let exact = (self.certify() || reduced_replay || retry) && !need_jacobian;
+        let bypass =
+            self.bypass.is_some() && self.trial.is_none() && mode.analysis == Analysis::Tran;
+        let stage = arenas.stage.get();
+        if mode.analysis != Analysis::Tran {
+            self.reset_bypass();
+        }
+        let policy = if bypass {
+            self.begin_bypass(arenas, t, mode, need_jacobian, form)?
+        } else {
+            None
+        };
         if !mode.limit
             && !mode.init
             && !self.limited
@@ -3634,16 +7548,32 @@ impl Native {
         }
         let eval = crate::profiling::Stage::Eval.enter();
         let start = Instant::now();
+        let witness = !need_jacobian
+            && !mode.init
+            && !mode.limit
+            && mode.analysis == Analysis::Tran
+            && arenas.newton_at == Some((stage, t.to_bits(), gmin.to_bits()))
+            && arenas
+                .strict_revoked
+                .as_ref()
+                .is_some_and(|revoked| !revoked.load(std::sync::atomic::Ordering::Relaxed));
+        // A reduced tangent already owns x0/F0/Q0. Its capture skips the
+        // duplicate strict residual buffer, so only use that buffer when
+        // the witness came from a strict stamp.
+        let strict_witness = witness && arenas.tangent_at.is_none();
+        let taylor = self.reduced_newton
+            && witness
+            && arenas.tangent_at.is_some()
+            && !exact
+            && !bypass
+            && matches!(form, StampForm::Absolute | StampForm::Standalone);
         arenas.invalidate()?;
         // Replay these inputs for a Jacobian upgrade or endpoint recheck.
         if !mode.limit && (!need_jacobian || bypass) {
             arenas.save_history(&mut self.residual_history, self.workers)?;
         }
-        // FIRST writes are valid only when no anchor can mask a device.
-        // Combining derivatives is independent of that optimization. Use
-        // the same per-descriptor rounding in scalar and colored trials.
+        // Use the same per-descriptor rounding in scalar and colored trials.
         let colored = self.colors.is_some();
-        let fresh = colored && self.trial.is_none();
         let combined = match form {
             StampForm::TransientDelta(k)
                 if k != 0. && (colored || self.trial.is_some()) && mode.limit && need_jacobian =>
@@ -3656,6 +7586,36 @@ impl Native {
         let endpoint =
             !delta || (mode.analysis == Analysis::Tran && self.full_newton_residual(arenas));
         self.bound_step = f64::INFINITY;
+        let incremental = !exact
+            && self
+                .trial
+                .as_ref()
+                .is_some_and(|s| s.config.enable_incremental_scatter);
+        let affine_stamp = incremental && mode.limit && need_jacobian && !delta;
+        self.displaced.clear();
+        self.refreshed_displaced = false;
+        let refresh = self.tral_reduced_newton
+            && matches!(form, StampForm::Absolute)
+            && !need_jacobian
+            && !exact
+            && !mode.limit
+            && !mode.init
+            && mode.analysis == Analysis::Tran;
+        let latent_bound = if self.trial.is_some() {
+            if need_jacobian {
+                self.tral_direct_tangent = matches!(form, StampForm::TransientDelta(_));
+            }
+            self.select_latent(t, x, mode, gmin, affine_stamp, exact, arenas, None, refresh)?
+        } else {
+            self.non_trial_passes += 1;
+            self.tral_stats.total_device_evals += self.devices.len() as u64;
+            self.tral_stats.active_evals += self.devices.len() as u64;
+            None
+        };
+        let latent = latent_bound.is_some();
+        // Only actual anchor substitutions can mask a planned first writer.
+        // Certified residuals and all-active trials overwrite every owned slot.
+        let fresh = colored && !latent;
         if !fresh {
             self.current_scale.fill(0.);
             self.f.fill(0.);
@@ -3668,27 +7628,10 @@ impl Native {
             self.lq.fill(0.);
         }
         self.limiter_dirty = mode.limit;
-        let incremental = !exact
-            && self
-                .trial
-                .as_ref()
-                .is_some_and(|s| s.config.enable_incremental_scatter);
-        let affine_stamp = incremental && mode.limit && need_jacobian && !delta;
-        let latent = if self.trial.is_some() {
-            self.select_latent(t, x, mode, gmin, affine_stamp, exact, arenas)?
-        } else {
-            self.non_trial_passes += 1;
-            self.tral_stats.total_device_evals += self.devices.len() as u64;
-            self.tral_stats.active_evals += self.devices.len() as u64;
-            false
-        };
-        let grain = if self.bypass.is_some() {
-            self.colors.as_ref().map_or(64, scatter::Colors::grain)
-        } else {
-            64
-        };
         let mut cache = self.bypass.as_mut().filter(|_| bypass);
-        let mut slab = cache.as_mut().map(|cache| cache.prepare(policy));
+        let mut slab = cache
+            .as_mut()
+            .map(|cache| BypassSlice::Tangent(cache.prepare(policy)));
         let mut hits = 0;
         let mut checked = 0;
         let affine_stamp = affine_stamp && latent;
@@ -3719,16 +7662,51 @@ impl Native {
         self.limited = false;
         let mut charges = self.local_charge.as_mut_slice();
         let request = DeviceEvaluation {
-            trial: trial.map(|state| TrialEvaluation { state, exact }),
+            trial,
+            latent,
             x,
             t,
             flags,
             gmin,
-            mode,
+            mode: EvalMode {
+                fast_residual: self.fast_residual && mode.analysis == Analysis::Tran,
+                ..mode
+            },
             need_jacobian,
             affine_stamp,
             combined,
         };
+        // Retain the ordinary contiguous path for direct/combined stamps.
+        // TRAL owns certification, affine rows and endpoint anchor capture.
+        let capture = !bypass
+            && !arenas.strict.is_empty()
+            && !delta
+            && trial.is_none()
+            && need_jacobian
+            && mode.limit
+            && !mode.init
+            && mode.analysis == Analysis::Tran;
+        let replay =
+            strict_witness && !bypass && !latent && !exact && trial.is_none_or(|s| t != s.end);
+        let mut taylor_slots = None;
+        if taylor {
+            taylor_slots = Some(arenas.strict.as_mut_slice());
+        } else if capture || replay {
+            if capture {
+                // Colored scatter exposes outputs in the worker callback,
+                // after the input state buffer has already been swapped.
+                let lanes = workers_for(self.workers, self.devices.len(), scatter::EVAL_DEVICES);
+                let jobs = arenas
+                    .strict
+                    .chunks_mut(scatter::EVAL_DEVICES)
+                    .zip(arenas.devices.chunks_mut(scatter::EVAL_DEVICES));
+                parallel_jobs(jobs, lanes, |(slots, devices)| {
+                    StrictDevice::begin_chunk(slots, devices);
+                    Ok(())
+                })?;
+            }
+            slab = Some(BypassSlice::Strict(&mut arenas.strict));
+        }
         let mut buffers = scatter::Buffers {
             flow: &mut self.f,
             lim: &mut self.lr,
@@ -3739,12 +7717,13 @@ impl Native {
             jq,
         };
         if let Some(colors) = &mut self.colors {
-            let workers = workers_for(self.workers, self.devices.len(), grain);
+            let workers = workers_for(self.workers, self.devices.len(), scatter::EVAL_DEVICES);
             (self.limited, self.bound_step, hits, checked) = colors.run(
                 &mut self.devices,
                 &mut arenas.devices,
                 &mut self.stamps,
                 slab.take(),
+                taylor_slots,
                 charges,
                 buffers,
                 workers,
@@ -3819,12 +7798,36 @@ impl Native {
                     }
                 }
             };
-            if let Some(order) = self.plan.colors.as_ref().filter(|_| trial.is_some()) {
+            if let Some(slots) = taylor_slots {
+                for (i, ((arena, d), slot)) in arenas
+                    .devices
+                    .iter_mut()
+                    .zip(&mut self.devices)
+                    .zip(slots.iter_mut())
+                    .enumerate()
+                {
+                    let (local, rest) = charges.split_at_mut(d.slots.rows.len());
+                    charges = rest;
+                    if request.apply_affine(i, d) {
+                        continue;
+                    }
+                    if let Some((anchor, moved)) = request.taylor_sample(slot, arena, d) {
+                        hits += 1;
+                        checked += u64::from(moved);
+                        scatter(d, &anchor.output(arena), local, &mut buffers);
+                    } else if let Some(out) = request.evaluate(i, arena, d)? {
+                        if trial.is_none() {
+                            request.record_trial(d, None, &out);
+                        }
+                        scatter(d, &out, local, &mut buffers);
+                    }
+                }
+            } else if let Some(order) = self.plan.colors.as_ref().filter(|_| trial.is_some()) {
                 // Evaluate serially in netlist order, including error precedence.
                 let mut outputs = Vec::with_capacity(self.devices.len());
                 for (i, (arena, d)) in arenas.devices.iter_mut().zip(&mut self.devices).enumerate()
                 {
-                    outputs.push(request.evaluate(i, arena, d, None)?);
+                    outputs.push(request.evaluate(i, arena, d)?);
                 }
                 order.scalar_order(&mut buffers, &request, |range, local, dst| {
                     let mut local = &mut charges[local];
@@ -3862,15 +7865,18 @@ impl Native {
                             checked += u64::from(entry.observe(d, &request, &out));
                             scatter(d, &out, local, &mut buffers);
                         }
-                    } else if let Some(out) = request.evaluate(i, arena, d, None)? {
+                    } else if let Some(out) = request.evaluate(i, arena, d)? {
                         scatter(d, &out, local, &mut buffers);
                     }
                 }
             }
         }
+        if capture {
+            arenas.record_newton(t, gmin);
+        }
+        self.tral_stats.active_evals -= hits;
+        self.tral_stats.latent_hits += hits;
         if let Some(cache) = cache {
-            self.tral_stats.active_evals -= hits;
-            self.tral_stats.latent_hits += hits;
             if cache.checking != 0 {
                 cache.checking = checked;
                 self.tral_stats.certify_evals += checked;
@@ -3881,82 +7887,123 @@ impl Native {
             cache.last = Some((stage, t.to_bits()));
             cache.hits = hits;
         }
-        // Both paths add anchors in instance order after the active
-        // reduction, including the ordered private sums for shared rails.
-        if latent {
-            let mut charges = self.local_charge.as_mut_slice();
-            for (i, d) in self.devices.iter().enumerate() {
-                let (local, rest) = charges.split_at_mut(d.slots.rows.len());
-                charges = rest;
-                if !request.use_affine(d) {
-                    continue;
-                }
-                let anchor = trial.unwrap().image.as_ref().unwrap().anchors[i]
-                    .as_ref()
-                    .unwrap();
-                if let Some(h) = anchor.bound {
-                    self.bound_step = self.bound_step.min(h);
-                }
-                if !affine_stamp {
-                    for (((&r, &qr), &[f, q]), lq) in d
-                        .slots
-                        .rows
-                        .iter()
-                        .zip(&d.slots.charge_rows)
-                        .zip(&d.affine)
-                        .zip(local)
-                    {
-                        self.f[r] += f;
-                        self.current_scale[r] += f.abs();
-                        inject(&mut self.q, qr, q);
-                        *lq = q;
-                    }
-                }
-                if rebuild {
-                    self.baseline
-                        .add(anchor, &d.slots.rows, &d.slots.charge_rows);
-                } else if let Some(k) = combined.filter(|_| !incremental) {
-                    for term in &anchor.terms {
-                        let mut v = term.jr;
-                        if term.charge_slot.is_some() {
-                            v += k * term.jq;
-                        }
-                        self.jr[term.static_slot] += v;
-                    }
-                } else if need_jacobian && !incremental {
-                    for term in &anchor.terms {
-                        self.jr[term.static_slot] += term.jr;
-                        if let Some(slot) = term.charge_slot {
-                            jq[slot] += term.jq;
-                        }
-                    }
+        if let Some(bound) = latent_bound {
+            self.bound_step = self.bound_step.min(bound);
+            let image = trial.unwrap().image.as_ref().unwrap();
+            let workers = workers_for(self.workers, self.devices.len(), LATENT_DEVICES);
+            if !affine_stamp {
+                let plan = self.plan.latent.get_or_init(|| {
+                    LatentPlan::new(&self.devices, self.f.len(), self.jr.len(), jq.len())
+                });
+                plan.add_rows(
+                    &self.devices,
+                    workers,
+                    &mut self.f,
+                    &mut self.current_scale,
+                    &mut self.q,
+                    &mut self.local_charge,
+                )?;
+                if need_jacobian && !incremental {
+                    let charge = if combined.is_some() {
+                        &mut [][..]
+                    } else {
+                        &mut jq[..]
+                    };
+                    plan.add_terms(
+                        &self.devices,
+                        image,
+                        workers,
+                        combined,
+                        &mut self.jr,
+                        charge,
+                    )?;
                 }
             }
-        }
-        if rebuild {
-            self.baseline.valid = true;
-        }
-        if incremental && need_jacobian && !affine_stamp {
-            let resist = self.jr.iter_mut().zip(&self.baseline.jr);
-            if let Some(k) = combined {
-                // Keep the reusable baseline split. A retry or a later
-                // stage may use the same anchors with a different k.
-                for ((v, &g), &slot) in resist.zip(&self.charge_at_resist) {
-                    *v += g + k * self.baseline.jq[slot];
+            if rebuild {
+                // Baseline::add also owns the private affine intercepts.
+                for (d, anchor) in self.devices.iter().zip(image.anchors.iter()) {
+                    if request.use_affine(d) {
+                        self.baseline.add(
+                            anchor.as_ref().unwrap(),
+                            &d.slots.rows,
+                            &d.slots.charge_rows,
+                        );
+                    }
                 }
-            } else {
-                for (v, base) in resist {
-                    *v += base;
-                }
-                for (v, base) in jq.iter_mut().zip(&self.baseline.jq) {
-                    *v += base;
-                }
+                self.baseline.valid = true;
+            }
+            if incremental && need_jacobian && !affine_stamp {
+                // Keep the reusable baseline split across changes of k.
+                let charge = if combined.is_some() {
+                    &mut [][..]
+                } else {
+                    &mut jq[..]
+                };
+                let resist = self
+                    .jr
+                    .chunks_mut(CHUNK_CSC)
+                    .enumerate()
+                    .map(|(i, dst)| (false, i, dst));
+                let charge = charge
+                    .chunks_mut(CHUNK_CSC)
+                    .enumerate()
+                    .map(|(i, dst)| (true, i, dst));
+                parallel_jobs(resist.chain(charge), workers, |(reactive, chunk, dst)| {
+                    let start = chunk * CHUNK_CSC;
+                    if let Some(k) = combined {
+                        for ((v, &g), &slot) in dst
+                            .iter_mut()
+                            .zip(&self.baseline.jr[start..])
+                            .zip(&self.charge_at_resist[start..])
+                        {
+                            *v += g + k * self.baseline.jq[slot];
+                        }
+                    } else {
+                        let base = if reactive {
+                            &self.baseline.jq
+                        } else {
+                            &self.baseline.jr
+                        };
+                        for (v, b) in dst.iter_mut().zip(&base[start..]) {
+                            *v += b;
+                        }
+                    }
+                    Ok(())
+                })?;
             }
         }
         if need_jacobian && !delta {
             for (e, &s) in self.jq.entries_mut().iter_mut().zip(&self.charge_csc) {
                 e.1 = jq[s];
             }
+        }
+        if taylor {
+            // The second count excludes exact (zero-motion) strict replays.
+            Self::profile_bypass(&mut self.bypass_profile, checked, 0);
+            if checked != 0 && matches!(form, StampForm::Absolute) {
+                arenas.taylor_sample_stage = Some(stage);
+            }
+        }
+        if !self.displaced.is_empty() {
+            self.arena_stats
+                .resize(self.devices.len(), TralArenaStats::default());
+            self.refresh_displaced(arenas, t, x, gmin)?;
+            self.refreshed_displaced = true;
+        }
+        // Even stationary anchors can cancel active writers on shared
+        // rails. Undo the grouping by latency for every reduced SAMPLE.
+        if (self.tral_reduced_newton || taylor)
+            && !need_jacobian
+            && !mode.limit
+            && !mode.init
+            && mode.analysis == Analysis::Tran
+        {
+            let plan = self.plan.endpoint.get_or_init(|| {
+                EndpointRefresh::new(self.f.len(), self.plan.devices.iter().map(|d| &d.rows[..]))
+            });
+            plan.sum_shared(&mut self.f, &mut self.current_scale, &mut self.q, |i, j| {
+                self.devices[i].affine[j]
+            });
         }
         self.eval_time += start.elapsed();
         if need_jacobian {
@@ -3965,7 +8012,10 @@ impl Native {
             self.residual_evals += 1;
         }
         self.has_jacobian = need_jacobian;
-        if mode.limit || mode.init {
+        if mode.limit
+            || mode.init
+            || (taylor && matches!(form, StampForm::Standalone) && checked != 0)
+        {
             self.generation = None;
         } else {
             self.sample_affine = !exact && self.has_latent();
@@ -3986,19 +8036,73 @@ impl Native {
     ) -> Result<()> {
         // Scatter (including the ordered private merge) has joined. RHS
         // and CSC chunks now have disjoint outputs and read only frozen data.
-        let nnz = if JACOBIAN { self.jr.len() } else { 0 };
-        let workers = workers_for(self.workers, rhs.len() * 2 + nnz, CHUNK_CSC);
-        let rows = rhs
-            .chunks_mut(CHUNK_ROWS)
-            .enumerate()
-            .map(|(i, r)| (false, i, r));
-        let csc = self.jr[..nnz]
-            .chunks_mut(CHUNK_CSC)
-            .enumerate()
-            .map(|(i, v)| (true, i, v));
+        let accumulate = |index: usize, values: &mut [f64]| {
+            let start = index * CHUNK_ROWS;
+            let end = start + values.len();
+            let rows = &plan.rows[index];
+            for &(i, j, slot) in &rows.resist {
+                values[i] -= base[slot].1 * x[j];
+            }
+
+            // Stream independent rows between the two sparse subtractions.
+            // Keep even zero limiter terms and omit missing history entirely
+            // so each row retains its original rounding and signed zeros.
+            let f = &self.f[start..end];
+            let lr = &self.lr[start..end];
+            let q = &self.q[start..end];
+            let lq = &self.lq[start..end];
+            if rows.charge.is_empty() {
+                for i in 0..values.len() {
+                    values[i] += lr[i] - f[i];
+                    values[i] += k * (lq[i] - q[i]);
+                }
+            } else {
+                for i in 0..values.len() {
+                    values[i] += lr[i] - f[i];
+                }
+                for &row in &rows.charge {
+                    charge.subtract_linear(row, x, k, &mut values[row - start]);
+                }
+                for i in 0..values.len() {
+                    values[i] += k * (lq[i] - q[i]);
+                }
+            }
+            for (b, h) in values
+                .iter_mut()
+                .zip(history.get(start..).unwrap_or_default())
+            {
+                *b += h;
+            }
+        };
+        let rows = rhs.chunks_mut(CHUNK_ROWS).enumerate();
+        let split = JACOBIAN && k != 0. && !self.combined_jacobian;
+        if !JACOBIAN || (!split && plan.linear_chunks.is_empty()) {
+            let workers = workers_for(self.workers, self.f.len(), CHUNK_ROWS);
+            return parallel_jobs(rows, workers, |(index, values)| {
+                accumulate(index, values);
+                Ok(())
+            });
+        }
+
+        // A combined device stamp already owns its CSC values. Dispatch only
+        // chunks with G or C additions unless we still need the split JQ pass.
+        let (count, work) = if split {
+            (plan.csc.len(), self.jr.len() + plan.linear_work)
+        } else {
+            (plan.linear_chunks.len(), plan.linear_work)
+        };
+        let workers = workers_for(self.workers, self.f.len() * 2 + work, CHUNK_CSC);
+        let mut chunks = self.jr.chunks_mut(CHUNK_CSC);
+        let mut next = 0;
+        let csc = (0..count).map(|i| {
+            let index = if split { i } else { plan.linear_chunks[i] };
+            let values = chunks.nth(index - next).unwrap();
+            next = index + 1;
+            (true, index, values)
+        });
+        let rows = rows.map(|(i, r)| (false, i, r));
         parallel_jobs(rows.chain(csc), workers, |(jac, index, values)| {
             if jac {
-                let start = index * CHUNK_CSC;
                 let chunk = &plan.csc[index];
                 for &(dst, slot) in &chunk.resist {
                     values[dst] += base[slot].1;
@@ -4006,33 +8110,22 @@ impl Native {
                 for &(dst, c) in &chunk.charge {
                     values[dst] += k * c;
                 }
-                if k != 0. && !self.combined_jacobian {
+                if split {
+                    let start = index * CHUNK_CSC;
                     for (v, &slot) in values.iter_mut().zip(&self.charge_at_resist[start..]) {
                         *v += k * self.jq_csc[slot];
                     }
                 }
             } else {
-                let start = index * CHUNK_ROWS;
-                for (offset, b) in values.iter_mut().enumerate() {
-                    let row = start + offset;
-                    let range = plan.offsets[row]..plan.offsets[row + 1];
-                    for &(j, slot) in &plan.resist[range] {
-                        *b -= base[slot].1 * x[j];
-                    }
-                    *b += self.lr[row] - self.f[row];
-                    charge.subtract_linear(row, x, k, b);
-                    *b += k * (self.lq[row] - self.q[row]);
-                    // A static sample can supply an empty history.
-                    if let Some(h) = history.get(row) {
-                        *b += h;
-                    }
-                }
+                accumulate(index, values);
             }
             Ok(())
         })
     }
 
-    pub(super) fn resist(&self, a: &mut Matrix, rhs: &mut [f64], x: Option<&[f64]>) {
+    pub(super) fn resist(&mut self, a: &mut Matrix, rhs: &mut [f64], x: Option<&[f64]>) {
+        // A CSR stamp does not leave factors for the voltage defect check.
+        self.tral_direct_tangent = false;
         for (i, b) in rhs.iter_mut().enumerate() {
             *b += self.lr[i] - self.f[i];
         }
@@ -4108,20 +8201,22 @@ impl Native {
         self.pool.lock().unwrap().snapshots()
     }
     pub(super) fn restore(&mut self, s: &[(usize, zams_osdi::OsdiStateSnapshot)]) -> Result<()> {
+        let _timer = crate::profiling::Other::SnapshotRestore.enter();
         let mut arenas = self.pool.lock().unwrap();
+        if arenas.tangent_at.take().is_some() {
+            arenas.newton_at = None;
+        }
+        // Consume this privilege once. A copied image, arbitrary snapshot
+        // or intervening pool write still requires a full restore.
+        if std::mem::take(&mut self.at_endpoint)
+            && self.generation == Some(arenas.generation)
+            && arenas.images[0]
+                .as_deref()
+                .is_some_and(|image| std::ptr::eq(image, s))
+        {
+            return Ok(());
+        }
         if let Some(cache) = &mut self.bypass {
-            // The integrator hands back the just-sampled image even on
-            // ordinary forward steps. No limiter history changes in that
-            // case. Every actual restore discards the cached tangents.
-            if cache.at_endpoint
-                && self.generation == Some(arenas.generation)
-                && arenas.images[0]
-                    .as_deref()
-                    .is_some_and(|image| std::ptr::eq(image, s))
-            {
-                cache.at_endpoint = false;
-                return Ok(());
-            }
             cache.reset();
         }
         arenas.workers = self.workers;
@@ -4131,6 +8226,13 @@ impl Native {
 
 #[cfg(test)]
 use crate::mock_fixture;
+
+#[cfg(test)]
+impl Circuit {
+    pub(crate) fn entry_chords(&self) -> usize {
+        self.workspace.lock().unwrap().chords.entries
+    }
+}
 
 #[cfg(test)]
 #[path = "osdi/qualification_tests.rs"]
@@ -4785,13 +8887,13 @@ mod tests {
         assert!(cache.library(&path).is_none());
         assert!(unsafe { deck.build_circuit_with_sha256(Some(&bad)) }.is_err());
         let first = build(&mut cache, &good)?;
-        let handle = &first.libraries.loaded[0];
+        let handle = &first.libraries.loaded[0].library;
         assert_eq!(handle.sha256(), Some(digest.as_str()));
         assert!(
             matches!(build(&mut cache, &bad), Err(e) if e.to_string().contains("SHA-256 mismatch"))
         );
         let again = build(&mut cache, &good)?;
-        assert!(Arc::ptr_eq(handle, &again.libraries.loaded[0]));
+        assert!(Arc::ptr_eq(handle, &again.libraries.loaded[0].library));
 
         let mut worker = DeckModelCache::default();
         assert!(worker
@@ -4802,7 +8904,7 @@ mod tests {
         assert!(worker.library_with_sha256(&path, Some(&wrong)).is_err());
         assert!(build(&mut worker, &bad).is_err());
         let legacy = unsafe { deck.circuit_builder_cached(&mut worker)? };
-        assert!(Arc::ptr_eq(handle, &legacy.libraries.loaded[0]));
+        assert!(Arc::ptr_eq(handle, &legacy.libraries.loaded[0].library));
 
         let other = unsafe { OsdiLibrary::load(mock_fixture::compile_mock("diode")) }
             .map_err(native_error)?;
@@ -4817,7 +8919,7 @@ mod tests {
         assert!(unsafe { direct.load_osdi_library_with_sha256(&path, Some(&wrong)) }.is_err());
         assert!(direct.libraries.loaded.is_empty());
         unsafe { direct.load_osdi_library_with_sha256(&path, Some(&digest))? };
-        assert!(Arc::ptr_eq(handle, &direct.libraries.loaded[0]));
+        assert!(Arc::ptr_eq(handle, &direct.libraries.loaded[0].library));
         Ok(())
     }
 
@@ -4898,6 +9000,277 @@ mod tests {
         c.repair_tral_history(&Default::default(), 0.5, &x.into(), &mut q)?;
         assert_eq!(c.tral_arena_stats(), [work(3, 1), work(2, 1)]);
         assert_eq!(c.tral_stats().total_device_evals, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_certified_defect_wakes_only_the_failed_row_zero_ulp() -> Result<()> {
+        let mut b = delayed_resistor("quadratic")?;
+        b.set_osdi_bypass(false);
+        b.set_tral_local_wake(true);
+        let count = 256;
+        for i in 0..count {
+            let p = b.node(&format!("p{i}"));
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+        }
+        let circuit = b.build()?;
+        let hot = 129;
+        let target = 5e-7;
+        let run = |workers, tral| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.configure_tral(tral);
+            let zero = vec![0.; count];
+            c.begin_tral(None, 0., false);
+            c.charges_at(0., &zero)?;
+            let image = c.finish_tral();
+            c.begin_tral(image.as_ref(), 1., false);
+            let mut history = zero.clone();
+            // Only this weak node has a charge defect. Its current
+            // imbalance passes abstol but the voltage correction fails.
+            history[hot] = target * 2f64.powi(-26);
+            let (x, _) = c
+                .factored_stage(
+                    1.,
+                    &zero,
+                    2f64.powi(20),
+                    &history,
+                    &Backend::Sparse,
+                    &mut None,
+                )
+                .map_err(|e| e.cause)?;
+            let next = c.finish_tral();
+            let stats = c.tral_stats();
+            let work = c.tral_arena_stats();
+            if let Some(old) = image {
+                let next = next.unwrap();
+                assert_eq!((stats.defect_wakes, stats.wake_events), (1, 1));
+                for i in 0..count {
+                    assert_eq!(
+                        Arc::ptr_eq(
+                            old.anchors[i].as_ref().unwrap(),
+                            next.anchors[i].as_ref().unwrap()
+                        ),
+                        i != hot
+                    );
+                }
+                assert!(work[0].latent_hits > work[hot].latent_hits);
+            } else {
+                assert!(next.is_none());
+                assert_eq!(
+                    (stats.latent_hits, stats.wake_events, stats.defect_wakes),
+                    (0, 0, 0)
+                );
+            }
+            Ok((
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                stats,
+                work,
+            ))
+        };
+        let certified = Some(TralConfig {
+            certify: true,
+            ..Default::default()
+        });
+        let off = run(1, None)?;
+        assert_eq!(off, run(4, None)?);
+        let on = run(1, certified)?;
+        assert_eq!(on, run(4, certified)?);
+        // Without certification Newton accepts the first sub-abstol
+        // update. Certification refines just the weak node.
+        assert_eq!(off.0[hot], target.to_bits());
+        assert!(f64::from_bits(on.0[hot]) < 0.75 * target);
+        for i in (0..count).filter(|&i| i != hot) {
+            assert_eq!(off.0[i], on.0[i]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_supported_wake_repairs_only_incident_history_and_rolls_back() -> Result<()> {
+        use crate::integrate::{ChargeHistory, ChargeSample};
+        let mut b = delayed_resistor("quadratic")?;
+        let p = b.node("p");
+        let q = b.node("q");
+        for pin in [p, q, p] {
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        b.set_tral_local_wake(true);
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let cfg = TralConfig::default();
+        let v = 2f64.powi(-13);
+        let mut image = None;
+        let mut samples = Vec::new();
+        for t in [0., 1., 2.] {
+            let x: Arc<[f64]> = [t * v, t * v].into();
+            n.begin_trial(cfg, image.as_ref(), t, false);
+            n.eval(t, &x, EvalMode::SAMPLE, 0., false)?;
+            let q = [0., 0.]
+                .into_iter()
+                .chain(n.local_charge.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(q, [0.; 5]);
+            samples.push(ChargeSample {
+                time: t,
+                x,
+                q: q.into(),
+            });
+            image = n.finish_trial();
+        }
+        let start = samples.pop().unwrap();
+        let history = ChargeHistory::One(samples.pop().unwrap());
+        let image = image.unwrap();
+        for workers in [1, 4] {
+            n.set_workers(workers);
+            n.begin_trial(cfg, Some(&image), 3., false);
+            n.eval(3., &start.x, EvalMode::SAMPLE, 0., true)?;
+            assert!(n.baseline.valid && n.sample_affine);
+            assert!(!n.wake_latent_on_rows(Some(&[false; 2])));
+            assert!(n.wake_latent_on_rows(Some(&[true, false])));
+            assert!(!n.wake_latent_on_rows(Some(&[true, false])));
+            assert!(!n.baseline.valid && n.generation.is_none());
+            assert!(n.has_latent() && !n.can_check_chord());
+            // Same bias and time must miss the cached affine sample.
+            n.eval(3., &start.x, EvalMode::SAMPLE, 0., false)?;
+            let exact = |v: f64| 2f64.powi(-20) * v * v;
+            let now = exact(2. * v);
+            assert_eq!(n.local_charge, [now, 0., now]);
+            let mut q0 = start.q.clone();
+            let repaired = n
+                .repair_history(&history, start.time, &start.x, &mut q0)?
+                .unwrap();
+            assert_eq!(&*q0, &[0., 0., now, 0., now]);
+            assert_eq!(&*repaired[0].q, &[0., 0., exact(v), 0., exact(v)]);
+            assert_eq!(&*history[0].q, &[0.; 5]);
+            assert_eq!(&*start.q, &[0.; 5]);
+            n.discard_trial();
+            n.begin_trial(cfg, Some(&image), 3., false);
+            n.eval(3., &start.x, EvalMode::SAMPLE, 0., false)?;
+            assert_eq!(n.local_charge, [0.; 3]);
+            assert!(n.active_columns.is_empty());
+            let retry = n.finish_trial().unwrap();
+            assert!(Arc::ptr_eq(&retry.anchors, &image.anchors));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_selection_error_merges_partial_work_and_skips_unstarted_jobs() -> Result<()> {
+        for workers in [1, 20] {
+            let mut b = CircuitBuilder::with_mock_model("time_charge")?;
+            let p = b.node("p");
+            for _ in 0..2 * LATENT_DEVICES + 1 {
+                b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+            }
+            let mut c = b.build()?;
+            c.set_osdi_workers(workers);
+            c.configure_tral(Some(Default::default()));
+            let x = c.initial();
+            c.begin_tral(None, 0., false);
+            c.charges_at(0., &x)?;
+            let image = c.finish_tral().unwrap();
+            c.begin_tral(Some(&image), 0.5, false);
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            n.reset_tral_stats(Default::default());
+            // Force independent probes and fail the second one's layout check.
+            // With two lanes, job 1 completes and job 2 stays queued behind 0.
+            for d in &mut n.devices {
+                d.same_as_previous = false;
+            }
+            n.devices[1].local.clear();
+            assert!(n
+                .eval(0.5, &x, EvalMode::SAMPLE, c.core.gmin, false)
+                .is_err());
+            assert_eq!(n.trial.as_ref().unwrap().checked_time_bits, None);
+            let done = if workers == 1 {
+                1
+            } else {
+                1 + LATENT_DEVICES as u64
+            };
+            let counts = n.tral_arena_stats();
+            assert_eq!(counts.iter().map(|s| s.active_evals).sum::<u64>(), done);
+            assert_eq!(counts.iter().map(|s| s.latent_hits).sum::<u64>(), done);
+            assert_eq!(n.tral_stats.active_evals, done);
+            assert_eq!(n.tral_stats.latent_hits, done);
+            assert_eq!(n.tral_stats.total_device_evals, 2 * done);
+            n.devices[1].local.push(0.);
+            n.eval(0.5, &x, EvalMode::SAMPLE, c.core.gmin, false)?;
+            assert_eq!(
+                n.tral_stats.total_device_evals,
+                2 * (done + counts.len() as u64)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_anchor_chunks_keep_shared_rail_order_and_local_zero_bits() -> Result<()> {
+        let mut b = delayed_resistor("quadratic")?;
+        let rail = b.node("rail");
+        for i in 0..20 * LATENT_DEVICES + 3 {
+            let pin = b.node(&format!("p{i}"));
+            let other = if i % 7 == 0 { GROUND } else { rail };
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, other], 27.)?;
+        }
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let mut x: Vec<_> = (0..n.x.len()).map(|i| (i % 37) as f64 / 43.).collect();
+        x[rail.0] = 0.;
+        let config = TralConfig {
+            enable_incremental_scatter: false,
+            ..Default::default()
+        };
+        n.begin_trial(config, None, 0., false);
+        n.eval(0., &x, EvalMode::SAMPLE, 0., false)?;
+        let mut image = n.finish_trial().unwrap();
+        // Local storage is copied verbatim, even though the global charge
+        // reduction starts at positive zero.
+        let anchors = Arc::get_mut(&mut image.anchors).unwrap();
+        Arc::get_mut(anchors[0].as_mut().unwrap()).unwrap().rows[0][2] = -0.;
+        let mut f = vec![0.; x.len()];
+        let mut q = f.clone();
+        let mut scale = f.clone();
+        let mut jr = vec![0.; n.jr.len()];
+        let mut jq = vec![0.; n.jq_csc.len()];
+        let mut local = Vec::new();
+        for (d, a) in n.devices.iter().zip(image.anchors.iter()) {
+            let a = a.as_ref().unwrap();
+            for ((&r, &qr), &[_, flow, charge]) in
+                d.slots.rows.iter().zip(&d.slots.charge_rows).zip(&a.rows)
+            {
+                f[r] += flow;
+                scale[r] += flow.abs();
+                inject(&mut q, qr, charge);
+                local.push(charge);
+            }
+            for term in &a.terms {
+                jr[term.static_slot] += term.jr;
+                if let Some(slot) = term.charge_slot {
+                    jq[slot] += term.jq;
+                }
+            }
+        }
+        for workers in [1, 20] {
+            n.set_workers(workers);
+            n.begin_trial(config, Some(&image), 1., false);
+            n.eval(1., &x, EvalMode::SAMPLE, 0., true)?;
+            assert!(n.active_columns.is_empty());
+            for (actual, expected) in [
+                (&n.f, &f),
+                (&n.q, &q),
+                (&n.local_charge, &local),
+                (&n.current_scale, &scale),
+                (&n.jr, &jr),
+                (&n.jq_csc, &jq),
+            ] {
+                assert!(same_state(actual, expected), "{workers} workers");
+            }
+            assert_eq!(n.local_charge[0].to_bits(), (-0_f64).to_bits());
+        }
         Ok(())
     }
 
@@ -5056,6 +9429,1541 @@ mod tests {
     fn condense_osdi_whole_device_limits_and_ic() -> Result<()> {
         super::super::condense::tests::enrollment(delayed_resistor("series7")?, 7)?;
         super::super::condense::tests::enrollment(delayed_resistor("series9")?, 9)
+    }
+
+    #[test]
+    fn reduced_device_plan_private_and_split_blocks_at_one_and_four_workers() -> Result<()> {
+        let mut b = delayed_resistor("series2")?;
+        let lo = b.node("lo");
+        let hi = b.node("hi");
+        b.add_osdi_instance("series", &[], &[], &[], &[hi, lo], 25.)?;
+        b.add_osdi_instance("series", &[], &[], &[], &[lo, GROUND], 25.)?;
+        let circuit = b.build()?;
+        let kept = [true, true, false, false, true, true];
+        let red = [Some(0), Some(1), None, None, Some(2), Some(3)];
+        let plan = |blocks: &[Option<PrivateDeviceBlock<'_>>]| {
+            circuit.set_osdi_workers(1);
+            let one = ReducedDevicePlan::build(&circuit.core, &kept, &red, blocks);
+            circuit.set_osdi_workers(4);
+            assert_eq!(
+                one,
+                ReducedDevicePlan::build(&circuit.core, &kept, &red, blocks)
+            );
+            one
+        };
+        let block = |interior: &'static [usize]| {
+            Some(PrivateDeviceBlock {
+                interior,
+                boundary: &[0, 1],
+            })
+        };
+        let private = plan(&[None, block(&[2, 3])]);
+        assert!(private.eligible_for_reduced_newton);
+        assert_eq!(
+            private.devices[0],
+            OsdiBoundaryOwnership::ClassB {
+                block_id: 1,
+                local_rows: vec![3, 2, 0, 1],
+            }
+        );
+        assert!(matches!(
+            private.devices[1],
+            OsdiBoundaryOwnership::ClassA { .. }
+        ));
+
+        for unsupported in [plan(&[block(&[2]), block(&[3])]), plan(&[])] {
+            assert!(!unsupported.eligible_for_reduced_newton);
+            assert_eq!(unsupported.devices[0], OsdiBoundaryOwnership::ClassC);
+            assert_eq!(unsupported.devices[1], private.devices[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_class_a_matches_full_stamp_and_dense_schur_zero_ulp_workers() -> Result<()> {
+        check_reduced_stamp(false)
+    }
+
+    #[test]
+    fn reduced_class_b_matches_full_stamp_and_dense_schur_zero_ulp_workers() -> Result<()> {
+        check_reduced_stamp(true)
+    }
+
+    fn check_reduced_stamp(private: bool) -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        b.set_osdi_bypass(false);
+        let gate = b.node("g");
+        let drain = b.node("d");
+        let source = b.node("s");
+        let mut x = vec![0.92, 0.37, 0.08];
+        let mut interiors = Vec::new();
+        // Give all four workers a full chunk and leave a tail to claim.
+        for i in 0..4 * REDUCED_CHUNK + 1 {
+            // Interleave private pairs (source, internal drain) with collapsed
+            // instances sharing the same rails. Exercise ties and ground.
+            let (s, rd) = if private && i % 2 == 0 {
+                let s = b.private_node();
+                interiors.push([s.0, s.0 + 1]);
+                x.extend([0.06 + i as f64 * 0.002, 0.29 - i as f64 * 0.003]);
+                (s, 12. + i as f64)
+            } else {
+                (source, 0.)
+            };
+            let body = if i % 3 == 0 { GROUND } else { s };
+            b.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[("rd".into(), rd), ("w".into(), (i + 1) as f64 * 1e-6)],
+                &[drain, gate, s, body],
+                27.,
+            )?;
+        }
+        // One passive-only row is absent from both direct device paths.
+        let mesh = b.private_node();
+        x.push(0.4);
+        let circuit = b.build()?;
+        let mut red = vec![None; x.len()];
+        red[..3].copy_from_slice(&[Some(2), Some(0), Some(1)]);
+        let kept: Vec<_> = red.iter().map(Option::is_some).collect();
+        let mut blocks = vec![None];
+        let mut inputs = vec![None];
+        for interior in &interiors {
+            blocks.push(Some(PrivateDeviceBlock {
+                interior,
+                boundary: &[0, 1],
+            }));
+            inputs.push(Some(PrivateStep {
+                x: &x[interior[0]..=interior[1]],
+                g_ii: &[0.06, -0.02, -0.02, 0.05],
+                c_ii: &[0.013, -0.01, -0.01, 0.011],
+                sources: &[0.012, -0.002],
+            }));
+        }
+        let plan = ReducedDevicePlan::build(&circuit.core, &kept, &red, &blocks);
+        assert!(plan.eligible_for_reduced_newton);
+        assert_eq!(
+            plan.devices
+                .iter()
+                .filter(|d| matches!(d, OsdiBoundaryOwnership::ClassB { .. }))
+                .count(),
+            interiors.len()
+        );
+        let boundary = [drain.0, source.0, gate.0];
+        let x_red = boundary.map(|i| x[i]);
+        let mut w = circuit.workspace.lock().unwrap();
+        let Workspace { native, matrix, .. } = &mut *w;
+        let native = native.as_mut().unwrap();
+        let initial = native.snapshots();
+        let mut scratch = ReducedScratch::default();
+        let mut packed = Matrix::new(3);
+        for i in 0..3 {
+            for j in 0..3 {
+                packed.add(i, j, 1.);
+            }
+        }
+        packed.freeze();
+        for (device, layout) in circuit.core.layouts.iter().enumerate() {
+            let n = layout.entries().len();
+            scratch.physical.push(super::super::PhysicalStamp {
+                device,
+                jr: vec![0.; n],
+                jq: vec![0.; n],
+            });
+        }
+        let mut storage = None;
+        for (analysis, k, limit) in [(Analysis::Dc, 0., false), (Analysis::Tran, 2.75, true)] {
+            let mode = EvalMode {
+                analysis,
+                init: limit,
+                limit,
+                ..EvalMode::SAMPLE
+            };
+            native.restore(&initial)?;
+            native.eval(1e-9, &x, mode, 1e-12, true)?;
+            let mut a = matrix.clone();
+            for (_, v) in a.entries_mut() {
+                *v = 0.;
+            }
+            let mut b = vec![0.; x.len()];
+            native.resist(&mut a, &mut b, None);
+            native.charge(k, false, &mut a, &mut b, None, &[]);
+            a.add(drain.0, drain.0, 0.125);
+            b[gate.0] += 0.03125;
+            a.add(mesh.0, mesh.0, 1.);
+            b[mesh.0] = -x[mesh.0];
+            for (pair, block) in interiors.iter().zip(inputs.iter().flatten()) {
+                for (i, &r) in pair.iter().enumerate() {
+                    b[r] += block.sources[i];
+                    for (j, &c) in pair.iter().enumerate() {
+                        let v = block.g_ii[2 * i + j] + k * block.c_ii[2 * i + j];
+                        a.add(r, c, v);
+                        b[r] -= v * x[c];
+                    }
+                }
+            }
+
+            // Independently solve the full dense interior for each coupling
+            // column and the RHS, including all private blocks together.
+            let ni = x.len() - 3;
+            let mut ii = Matrix::new(ni);
+            for i in 0..ni {
+                for j in 0..ni {
+                    ii.add(i, j, a.get(i + 3, j + 3));
+                }
+            }
+            let mut expected = Vec::new();
+            for col in boundary.map(Some).into_iter().chain([None]) {
+                let value = |i| col.map_or(b[i], |j| a.get(i, j));
+                let v: Vec<_> = (3..x.len()).map(value).collect();
+                let (y, _) = crate::linear::solve(&ii, &v, &Backend::Auto)?;
+                for r in boundary {
+                    let correction: f64 =
+                        y.iter().enumerate().map(|(i, v)| a.get(r, i + 3) * v).sum();
+                    expected.push(value(r) - correction);
+                }
+            }
+            let mut one = Vec::new();
+            for (workers, indexed) in [(1, false), (4, false), (1, true), (4, true)] {
+                native.set_workers(workers);
+                native.restore(&initial)?;
+                let step = ReducedStep {
+                    x: &x_red,
+                    private: &inputs,
+                    t: 1e-9,
+                    mode,
+                    gmin: 1e-12,
+                    k,
+                };
+                // Compare the standalone insertion path against repeated
+                // packed stamps with shared coordinates and a partial chunk.
+                let mut sparse = Matrix::new(3);
+                let jac = if !indexed {
+                    &mut sparse
+                } else {
+                    for (_, v) in packed.entries_mut() {
+                        *v = 0.;
+                    }
+                    &mut packed
+                };
+                jac.add(0, 0, 0.125);
+                let mut rhs = [0., 0., 0.03125];
+                let mut arenas = native.pool.lock().unwrap();
+                arenas.workers = workers;
+                let status = plan.evaluate_and_stamp_reduced(
+                    &mut *arenas,
+                    &mut scratch,
+                    step,
+                    Some(jac),
+                    &mut rhs,
+                )?;
+                let ptr = scratch.outputs.as_ptr();
+                assert_eq!(*storage.get_or_insert(ptr), ptr);
+                if indexed {
+                    assert!(plan.jac_slots.get().unwrap().matches(jac));
+                }
+                assert!(scratch.physical.devices.iter().all(|s| s
+                    .roundoff
+                    .as_ref()
+                    .unwrap()
+                    .stamp
+                    .get()
+                    .is_none()));
+                let stamp = &scratch.physical[0];
+                assert!(same_state(&stamp.jr, &scratch.physical.devices[0].combined));
+                assert!(scratch.physical.devices[1]
+                    .roundoff
+                    .as_ref()
+                    .unwrap()
+                    .stamp
+                    .get()
+                    .is_none());
+                assert_eq!(status, (native.limited, native.bound_step));
+                let mut actual = Vec::new();
+                for j in 0..3 {
+                    actual.extend((0..3).map(|i| jac.get(i, j)));
+                }
+                actual.extend(rhs);
+                for (&v, &want) in actual.iter().zip(&expected) {
+                    assert!((v - want).abs() < 1e-13, "{analysis:?} {v:e} vs {want:e}");
+                }
+                // Check the interior equations in their original order,
+                // with a nonzero trial step on the permuted boundary.
+                let dx_red = [0.03, -0.04, 0.02];
+                let mut dx = vec![Vec::new(); blocks.len()];
+                dx[0].push(42.);
+                plan.expand_private_deltas(&scratch, &dx_red, &mut dx)?;
+                assert_eq!(dx[0], [42.]);
+                for (pair, values) in interiors.iter().zip(&dx[1..]) {
+                    for &r in pair {
+                        let mut residual = -b[r];
+                        for (&col, &v) in
+                            boundary.iter().zip(&dx_red).chain(pair.iter().zip(values))
+                        {
+                            residual += a.get(r, col) * v;
+                        }
+                        assert!(residual.abs() < 1e-13, "{analysis:?} row {r}: {residual:e}");
+                    }
+                    actual.extend(values);
+                }
+                if one.is_empty() {
+                    one = actual;
+                } else {
+                    assert!(same_state(&one, &actual));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reduced_bits<'a>(
+        plan: &ReducedDevicePlan,
+        context: impl Into<ReducedContext<'a>>,
+        scratch: &mut ReducedScratch,
+        step: ReducedStep<'_>,
+    ) -> Result<Vec<u64>> {
+        let mut jac = Matrix::new(plan.n_red);
+        let mut rhs = vec![0.; plan.n_red];
+        let (limited, bound) =
+            plan.evaluate_and_stamp_reduced(context, scratch, step, Some(&mut jac), &mut rhs)?;
+        let mut bits = vec![limited as u64, bound.to_bits()];
+        for i in 0..plan.n_red {
+            bits.extend((0..plan.n_red).map(|j| jac.get(i, j).to_bits()));
+        }
+        bits.extend(rhs.into_iter().map(f64::to_bits));
+        // Compare the leading rows as well as the Schur complement. RHS
+        // replay must preserve both permutations for back substitution.
+        let dx: Vec<_> = (0..plan.n_red).map(|i| 0.01 * (i + 1) as f64).collect();
+        let mut private = vec![Vec::new(); plan.boundaries.len()];
+        plan.expand_private_deltas(scratch, &dx, &mut private)?;
+        bits.extend(private.into_iter().flatten().map(f64::to_bits));
+        Ok(bits)
+    }
+
+    #[test]
+    fn reduced_bypass_uses_packed_bias_and_certifies_expanded_charge() -> Result<()> {
+        for workers in [1, 4] {
+            let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+            b.set_osdi_bypass(true);
+            let a = b.node("a");
+            let p = b.private_node();
+            let z = b.node("z");
+            for pin in [a, p, z] {
+                b.resistor(pin, GROUND, 1.);
+                b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+            }
+            for _ in 0..REDUCED_CHUNK {
+                b.add_osdi_instance("quadratic", &[], &[], &[], &[a, GROUND], 27.)?;
+            }
+            let c = b.build()?;
+            let plan = ReducedDevicePlan::build(
+                &c.core,
+                &[true, false, true],
+                &[Some(1), None, Some(0)],
+                &[Some(PrivateDeviceBlock {
+                    interior: &[p.0],
+                    boundary: &[],
+                })],
+            );
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            n.set_workers(workers);
+            let mut scratch = ReducedScratch::default();
+            let mut stamp = |n: &mut Native, x: [f64; 3]| {
+                reduced_bits(
+                    &plan,
+                    n,
+                    &mut scratch,
+                    ReducedStep {
+                        x: &[x[2], x[0]],
+                        private: &[Some(PrivateStep {
+                            x: &[x[1]],
+                            g_ii: &[1.],
+                            c_ii: &[0.],
+                            sources: &[0.],
+                        })],
+                        t: 1.,
+                        mode: EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                        gmin: 0.,
+                        k: 1.,
+                    },
+                )
+            };
+            let start = [0.125, 0.5, 0.25];
+            let initial = stamp(n, start)?;
+            let x = [start[0] + 16e-6, start[1] + 14e-6, start[2] + 4e-6];
+            let moved = stamp(n, x)?;
+            assert_eq!(n.bypass_hits(), 2);
+            // Boundary z retains its original slope. The private tangent
+            // also hits even though its full index addresses a in packed x.
+            assert_eq!(initial[2], moved[2]);
+            assert_ne!(initial[5], moved[5]);
+            let pool = n.pool.clone();
+            n.eval_locked(
+                1.,
+                &x,
+                EvalMode::SAMPLE,
+                0.,
+                false,
+                &mut pool.lock().unwrap(),
+            )?;
+            assert_eq!(n.tral_stats.certify_evals, 2);
+            for i in [p.0, z.0] {
+                assert_eq!(n.q[i], 2f64.powi(-20) * x[i] * x[i]);
+            }
+            // A declined check selectively refreshes both displaced devices.
+            let retry = stamp(n, x)?;
+            assert_ne!(retry[2], moved[2]);
+            assert_eq!(n.bypass_hits(), (REDUCED_CHUNK + 1) as u64);
+            assert_eq!(n.tral_stats.defect_wakes, 1);
+            assert_eq!(n.tral_stats.wake_events, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_bypass_rejects_affine_root_on_exact_sample_kcl() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_osdi_bypass(true);
+        let p = b.node("p");
+        let mid = b.node("mid");
+        b.resistor(p, mid, 1.);
+        b.resistor(mid, GROUND, 1.);
+        let current = 2f64.powi(-19);
+        b.current(GROUND, p, Source::Dc(current));
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+        let c = b.build()?;
+        // At zero bias the device has no charge slope. The first update
+        // stays inside 10 uV but its missing quadratic charge fails KCL.
+        let k = 2f64.powi(30);
+        let (x, _) = c.reduced_stage(1., &[0.; 2], k, &[0.; 2])?.unwrap();
+        let v = x[p.0];
+        let balance = (0.5 + 2f64.powi(-26)) * v + k * 2f64.powi(-20) * v * v;
+        assert!((balance - current).abs() < 1e-4 * current);
+        let stats = c.tral_stats();
+        assert!(stats.latent_hits > 0 && stats.certify_evals > 0);
+        assert_eq!(stats.defect_wakes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_calibrates_each_quadratic_charge_anchor_within_configured_radius() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        for name in ["low", "high"] {
+            let pin = b.node(name);
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(&c.core, &[true; 2], &[Some(0), Some(1)], &[]);
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let cfg = TralConfig::default();
+        n.begin_trial(cfg, None, 0., false);
+        n.eval(0., &[0.0625, 0.5], EvalMode::SAMPLE, 0., false)?;
+        let image = n.finish_trial().unwrap();
+        n.begin_trial(cfg, Some(&image), 1., false);
+        reduced_bits(
+            &plan,
+            &mut *n,
+            &mut ReducedScratch::default(),
+            ReducedStep {
+                x: &[0.0625, 0.5],
+                private: &[],
+                t: 1.,
+                mode: EvalMode::SAMPLE,
+                gmin: 0.,
+                k: 1.,
+            },
+        )?;
+        assert!((n.devices[0].radius - 6.25e-4).abs() < 1e-18);
+        assert_eq!(n.devices[1].radius, cfg.rho_v);
+        n.eval(1., &[0.06325, 0.50075], EvalMode::SAMPLE, 0., true)?;
+        assert!(n.devices[0].latency == Latency::Active);
+        assert!(n.devices[1].latency != Latency::Active);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_reduced_radius_tracks_stage_k_and_defect_cooldown_counts_accepted_steps() -> Result<()>
+    {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        for name in ["a", "b"] {
+            let pin = b.node(name);
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(&c.core, &[true; 2], &[Some(0), Some(1)], &[]);
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let cfg = TralConfig {
+            rho_v: 2.5e-4,
+            ..Default::default()
+        };
+        let x = [0.125, 0.25];
+        let stamp = |n: &mut Native, k| {
+            reduced_bits(
+                &plan,
+                n,
+                &mut ReducedScratch::default(),
+                ReducedStep {
+                    x: &x,
+                    private: &[],
+                    t: 1.,
+                    mode: EvalMode::SAMPLE,
+                    gmin: 0.,
+                    k,
+                },
+            )
+        };
+        n.begin_trial(cfg, None, 0., false);
+        n.eval(0., &x, EvalMode::SAMPLE, 0., false)?;
+        let initial = n.finish_trial().unwrap();
+
+        // A full Newton wake must never seed the reduced cooldown.
+        n.begin_trial(cfg, Some(&initial), 1., false);
+        assert!(n.wake_latent_on_rows(Some(&[true, false])));
+        n.eval(1., &x, EvalMode::SAMPLE, 0., false)?;
+        assert!(n.finish_trial().unwrap().cooldown_until.is_none());
+
+        n.begin_trial(cfg, Some(&initial), 1., false);
+        stamp(n, 1.)?;
+        let first = n.devices[0].radius;
+        stamp(n, 1e6)?;
+        assert!(n.devices[0].radius < first);
+        stamp(n, 1.)?;
+        assert_eq!(n.devices[0].radius, first);
+        assert!(n.wake_latent_on_rows(Some(&[true, false])));
+        n.eval(1., &x, EvalMode::SAMPLE, 0., false)?;
+        let mut image = n.finish_trial().unwrap();
+        assert!(initial.cooldown_until.is_none());
+        let wakes = n.tral_stats.defect_wakes;
+        for step in 2..=9 {
+            let t = f64::from(step);
+            // Reject one trial with this same accepted input.
+            n.begin_trial(cfg, Some(&image), t, false);
+            n.discard_trial();
+            n.begin_trial(cfg, Some(&image), t, false);
+            stamp(n, 1.)?;
+            assert!(n.devices[0].latency == Latency::Active);
+            assert!(n.devices[1].latency != Latency::Active);
+            assert!(!n.wake_latent_on_rows(Some(&[true, false])));
+            n.eval(t, &x, EvalMode::SAMPLE, 0., false)?;
+            image = n.finish_trial().unwrap();
+            assert!(image.anchors[0].is_some());
+        }
+        assert_eq!(n.tral_stats.defect_wakes, wakes);
+        assert!(image.cooldown_until.is_none());
+        let mut expired = image.clone();
+        expired.cooldown_until = Some([image.step, 0].into());
+        assert_eq!(expired.pack(), image.pack());
+        let encode = |s: &TralImage| {
+            let mut w = crate::disk_io::Encoder(Vec::new());
+            s.encode(&mut w);
+            w.0
+        };
+        assert_eq!(encode(&expired), encode(&image));
+        n.begin_trial(cfg, Some(&image), 10., false);
+        assert!(n.devices[0].latency == Latency::StepLatent);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_full_newton_keeps_configured_radius_and_affine_trajectory_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let p = b.node("p");
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+        let mut c = b.build()?;
+        assert!(!c.reduced_newton);
+        c.configure_tral(Some(TralConfig::default()));
+        let bias = 0.0625;
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &[bias])?;
+        let anchor = c.finish_tral().unwrap();
+        let mut image = anchor.clone();
+        // The second step crosses the calibrated 0.625 mV radius, but
+        // both exact affine roots are inside the configured 1 mV radius.
+        for (t, dv) in [(1., 1. / 4096.), (2., 3. / 4096.)] {
+            c.begin_tral(Some(&image), t, false);
+            let v = bias + dv;
+            let q = 2f64.powi(-20) * bias * (bias + 2. * dv);
+            let history = [2f64.powi(-26) * v + q];
+            let (x, report) = c
+                .factored_stage(t, &[v], 1., &history, &Backend::Sparse, &mut None)
+                .map_err(|e| e.cause)?;
+            let endpoint = c.sample_endpoint(t, &x, report, true)?;
+            assert_eq!(x[p.0].to_bits(), v.to_bits());
+            assert_eq!(endpoint.charge[p.0].to_bits(), q.to_bits());
+            image = c.finish_tral().unwrap();
+            assert!(Arc::ptr_eq(&anchor.anchors, &image.anchors));
+        }
+        assert_eq!(c.tral_stats().wake_events, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_reduced_endpoint_replay_keeps_native_charge_without_stage_generation() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        // The time-dependent device prevents can_check_stage from attaching
+        // a generation to the otherwise successful reduced balance.
+        unsafe { b.load_osdi_library(mock_fixture::compile_mock("time_charge"))? };
+        let [p, idle, mid] = ["p", "idle", "mid"].map(|name| b.node(name));
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+        b.add_osdi_instance("resistor", &[], &[], &[], &[idle, GROUND], 27.)?;
+        b.resistor(mid, GROUND, 1024.);
+        let mut c = b.build()?;
+        c.reduced_newton = true;
+        c.configure_tral(Some(TralConfig::default()));
+        let zero = c.initial();
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &zero)?;
+        let image = c.finish_tral().unwrap();
+        c.begin_tral(Some(&image), 1., false);
+        // A small displacement passes KCL. The zero-bias tangent gives Q=0.
+        let history = [2f64.powi(-56), 0., 0.];
+        let (x, report) = c
+            .reduced_stage(1., &zero, 2f64.powi(20), &history)?
+            .unwrap();
+        assert!(report.balance.as_ref().unwrap().generation.is_none());
+        let q = 2f64.powi(-20) * x[p.0] * x[p.0];
+        assert_ne!(q, 0.);
+        {
+            let w = c.workspace.lock().unwrap();
+            let n = w.native.as_ref().unwrap();
+            assert!(!c.can_check_stage(n));
+            assert_eq!(n.q[p.0].to_bits(), q.to_bits());
+            assert_eq!(n.local_charge[0].to_bits(), q.to_bits());
+        }
+        let endpoint = c.sample_endpoint(1., &x, report, true)?;
+        assert_eq!(endpoint.charge[p.0].to_bits(), q.to_bits());
+        assert_eq!(
+            endpoint.native_truncation.unwrap()[x.len()].to_bits(),
+            q.to_bits()
+        );
+        assert_eq!(c.tral_stats().wake_events, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_shared_rail_refresh_and_replay_follow_descriptor_order_zero_ulp() -> Result<()> {
+        let count = 20 * 64 + 3;
+        let width = scatter::batch_size_for_devices(count);
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let [rail, low, high, tiny, moving] =
+            ["rail", "low", "high", "tiny", "moving"].map(|name| b.node(name));
+        // The last writer in batch one cancels the first in batch two.
+        // Summing the second batch privately loses every tiny contribution.
+        let pins = |i| match i {
+            i if i == width - 1 => [rail, low],
+            i if i == width => [high, rail],
+            i if i > width && i % 2 == 1 => [rail, tiny],
+            _ => [rail, moving],
+        };
+        for i in 0..count {
+            b.add_osdi_instance("quadratic", &[], &[], &[], &pins(i), 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true; 5],
+            &[Some(0), Some(1), Some(2), Some(3), Some(4)],
+            &[],
+        );
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let gmin = c.core.gmin;
+        let x = [0., -0.25, 0.25, -2f64.powi(-56), 0.];
+        let mut bias = x;
+        bias[low.0] = 0.; // active
+        n.begin_trial(Default::default(), None, 0., false);
+        n.eval(0., &bias, EvalMode::SAMPLE, gmin, false)?;
+        let stationary = n.finish_trial().unwrap();
+        bias[moving.0] = -2f64.powi(-12); // displaced, with nonzero affine Q
+        n.begin_trial(Default::default(), None, 0., false);
+        n.eval(0., &bias, EvalMode::SAMPLE, gmin, false)?;
+        let image = n.finish_trial().unwrap();
+        let mut expected = [0.; 3];
+        for i in 0..count {
+            let [p, m] = pins(i);
+            let v = x[p.0] - x[m.0];
+            let sign = if p == rail { 1. } else { -1. };
+            let f = sign * 2f64.powi(-26) * v;
+            expected[0] += f;
+            expected[1] += f.abs();
+            expected[2] += sign * 2f64.powi(-20) * v * v;
+        }
+        assert!(expected[0] > 0. && expected[2] > 0.);
+        let bits =
+            |n: &Native| [n.f[rail.0], n.current_scale[rail.0], n.q[rail.0]].map(f64::to_bits);
+        for (anchors, displaced) in [(&image, true), (&stationary, false)] {
+            for workers in [1, 12, 20] {
+                n.set_workers(workers);
+                n.begin_trial(Default::default(), Some(anchors), 1., false);
+                reduced_bits(
+                    &plan,
+                    &mut *n,
+                    &mut ReducedScratch::default(),
+                    ReducedStep {
+                        x: &x,
+                        private: &[],
+                        t: 1.,
+                        mode: EvalMode::SAMPLE,
+                        gmin,
+                        k: 1.,
+                    },
+                )?;
+                let pool = n.pool.clone();
+                n.eval_locked(
+                    1.,
+                    &x,
+                    EvalMode::SAMPLE,
+                    gmin,
+                    false,
+                    &mut pool.lock().unwrap(),
+                )?;
+                assert_eq!(n.refreshed_displaced, displaced);
+                assert_eq!(bits(n), expected.map(f64::to_bits));
+                let local = n.local_charge.clone();
+                assert!(!n.sample_endpoint(1., &x, gmin, None, false)?.0);
+                assert!(!n.refreshed_displaced);
+                assert_eq!(bits(n), expected.map(f64::to_bits));
+                assert!(same_state(&local, &n.local_charge));
+                n.finish_trial();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_displaced_endpoints_match_serial_defects_zero_ulp() -> Result<()> {
+        // Every fourth device is displaced. Fill 20 callback jobs plus a tail.
+        for count in [13, 20 * 64 + 7] {
+            let mut b = delayed_resistor("quadratic")?;
+            let pins = ["rail", "still", "moving", "awake", "late"].map(|name| b.node(name));
+            for i in 0..count {
+                let pin = pins[1 + i % 4];
+                let other = if i % 3 == 0 { GROUND } else { pins[0] };
+                b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, other], 27.)?;
+            }
+            let c = b.build()?;
+            let plan = ReducedDevicePlan::build(
+                &c.core,
+                &[true; 5],
+                &[Some(0), Some(1), Some(2), Some(3), Some(4)],
+                &[],
+            );
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            let gmin = c.core.gmin;
+            let bias = [0.1, -0.2, 0.7, 0.3, 0.4];
+            n.begin_trial(Default::default(), None, 0., false);
+            n.eval(0., &bias, EvalMode::SAMPLE, gmin, false)?;
+            let image = n.finish_trial().unwrap();
+            let mut iterate = bias;
+            iterate[3] += 0.1;
+            let newton = |n: &mut Native| {
+                reduced_bits(
+                    &plan,
+                    n,
+                    &mut ReducedScratch::default(),
+                    ReducedStep {
+                        x: &iterate,
+                        private: &[],
+                        t: 1.,
+                        mode: EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                        gmin,
+                        k: 17.3,
+                    },
+                )
+            };
+            // All skipped Newton lanes are at their anchor bias. Compare
+            // the compacted stamp to the original contiguous native batch.
+            n.set_workers(1);
+            let full = newton(n)?;
+            let run = |n: &mut Native, workers, serial| -> Result<_> {
+                n.set_workers(workers);
+                n.begin_trial(Default::default(), Some(&image), 1., false);
+                assert_eq!(newton(n)?, full);
+                let mut bits = Vec::new();
+                // Some devices wake only at SAMPLE. The others share a rail
+                // with displaced anchors and must see corrections in order.
+                let mut x = iterate;
+                x[2] += 0.000123;
+                x[4] += 0.02;
+                let before = n.tral_arena_stats();
+                let pool = n.pool.clone();
+                let mut arenas = pool.lock().unwrap();
+                if serial {
+                    n.eval_stamp(
+                        1.,
+                        &x,
+                        EvalMode::SAMPLE,
+                        gmin,
+                        false,
+                        &mut arenas,
+                        StampForm::Standalone,
+                    )?;
+                } else {
+                    n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+                }
+                let mut refresh = EndpointRefresh::default();
+                refresh.sample(&c.core, (1., &x), &image, &before, n, &mut arenas)?;
+                let after = n.tral_arena_stats();
+                for (i, (&calls, d)) in refresh.calls.iter().zip(&n.devices).enumerate() {
+                    assert_eq!(calls, u64::from(serial && i % 4 == 1));
+                    assert_eq!(
+                        after[i].active_evals - before[i].active_evals + calls,
+                        u64::from(i % 4 != 0)
+                    );
+                    assert_eq!(d.latency == Latency::Active, i % 4 >= 2);
+                }
+                for v in [&n.f, &n.current_scale, &n.q, &n.local_charge] {
+                    bits.extend(v.iter().map(|v| v.to_bits()));
+                }
+                bits.extend([n.limited as u64, n.bound_step.to_bits()]);
+                let next = n.finish_trial().unwrap();
+                assert!(Arc::ptr_eq(
+                    next.anchors[1].as_ref().unwrap(),
+                    image.anchors[1].as_ref().unwrap()
+                ));
+                Ok(bits)
+            };
+            let expected = run(n, 1, true)?;
+            for workers in [1, 20] {
+                assert_eq!(run(n, workers, false)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_limited_residual_preserves_pending_wake_and_anchor_eligibility() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("limiter")?;
+        let pin = b.node("pin");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        n.begin_trial(Default::default(), None, 1., false);
+        n.devices[0].init_on_wake = true;
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        let x = [1020. * 2f64.powi(-18)];
+        n.eval(1., &x, mode, 0., false)?;
+        assert!(n.limited);
+        assert!(n.devices[0].init_on_wake);
+        assert!(!n.devices[0].limit_changed);
+        n.eval(1., &x, mode, 0., true)?;
+        assert!(n.limited);
+        assert!(!n.devices[0].init_on_wake);
+        assert!(n.devices[0].limit_changed);
+        Ok(())
+    }
+
+    #[test]
+    fn tral_indexed_batches_cross_holes_and_separate_init_lim() -> Result<()> {
+        // The V1 probe stops only on a four-lane call at t=42. Isolate the
+        // process-wide opt-in so scalar execution cannot pass this test.
+        const CHILD: &str = "ZAMS_TEST_TRAL_INDEXED";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("ZAMS_OSDI_BATCH", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return Ok(());
+        }
+        let library = crate::native::build_dir().join("tral_probe.osdi");
+        crate::native::compile(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_limiter.c"),
+            &library,
+            &["-DMOCK_BATCH", "-DBATCH_PROBE"],
+        );
+        let mut b = CircuitBuilder::new();
+        // SAFETY: the in-tree fixture implements the V1 lane contract.
+        unsafe { b.load_osdi_library(library)? };
+        let [fixed, cold, warm, moving] =
+            ["fixed", "cold", "warm", "moving"].map(|name| b.node(name));
+        for i in 0..32 {
+            let pin = match i {
+                1 | 5 | 9 | 13 => cold,
+                2 | 6 | 10 | 14 | 15 => warm,
+                3 | 11 | 17 | 31 => moving,
+                _ => fixed,
+            };
+            b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true; 4],
+            &[Some(0), Some(1), Some(2), Some(3)],
+            &[],
+        );
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        n.begin_trial(Default::default(), None, 0., false);
+        n.eval(0., &[0.; 4], EvalMode::SAMPLE, 0., false)?;
+        let image = n.finish_trial().unwrap();
+        assert!(image.anchors.iter().all(Option::is_some));
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        let reduced = |n: &mut Native, x: &[f64], t| {
+            reduced_bits(
+                &plan,
+                n,
+                &mut ReducedScratch::default(),
+                ReducedStep {
+                    x,
+                    private: &[],
+                    t,
+                    mode,
+                    gmin: 0.,
+                    k: 1.,
+                },
+            )
+        };
+        for workers in [1, 20] {
+            n.set_workers(workers);
+            // Five more active lanes must not join the four cold wakes.
+            for warm_bias in [0., 0.002] {
+                let x = [0., 0.125, warm_bias, 0.];
+                n.begin_trial(Default::default(), Some(&image), 42., false);
+                reduced(n, &[0.; 4], 41.)?;
+                assert!(is_fatal_osdi_error(&reduced(n, &x, 42.).unwrap_err()));
+                n.begin_trial(Default::default(), Some(&image), 42., false);
+                n.eval(41., &[0.; 4], mode, 0., true)?;
+                assert!(is_fatal_osdi_error(
+                    &n.eval(42., &x, mode, 0., true).unwrap_err()
+                ));
+                assert!(n.stamps.iter().all(|s| s.lock().unwrap().is_idle()));
+            }
+            // Two displaced hits per original tile form one residual call.
+            n.begin_trial(Default::default(), Some(&image), 42., false);
+            reduced(n, &[0.; 4], 42.)?;
+            let pool = n.pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            let err = n
+                .eval_locked(
+                    42.,
+                    &[0., 0., 0., 1e-5],
+                    EvalMode::SAMPLE,
+                    0.,
+                    false,
+                    &mut arenas,
+                )
+                .unwrap_err();
+            assert!(is_fatal_osdi_error(&err));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_mixed_native_batch_scalar_and_workers_zero_ulp() -> Result<()> {
+        // The arena reads the environment once per process. Isolate both
+        // modes from the rest of the suite, including parallel tests.
+        const CHILD: &str = "ZAMS_TEST_REDUCED_BATCH";
+        if std::env::var_os(CHILD).is_none() {
+            let run = |batch: &str| {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("ZAMS_OSDI_BATCH", batch)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.split_once("reduced-bits ").map(|(_, bits)| bits))
+                    .expect("child emitted a reduced stamp")
+                    .to_owned()
+            };
+            assert_eq!(run("0"), run("1"));
+            return Ok(());
+        }
+        let mock = crate::native::build_dir().join("probe.osdi");
+        crate::native::compile(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c"),
+            &mock,
+            &["-DBATCH_PROBE"],
+        );
+        let mut models = vec![("mos4", mock, 4)];
+        let bsim = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        if bsim.is_file() {
+            models.push(("bsim4_ecl", bsim, 33));
+        }
+        let mut bits = Vec::new();
+        for (model, library, count) in models {
+            let mut b = CircuitBuilder::new();
+            // SAFETY: the in-tree batch probe and offline Berkeley fixture
+            // implement the OSDI descriptor and V1 lane contracts.
+            unsafe { b.load_osdi_library(library)? };
+            let d = b.node("d");
+            let g = b.node("g");
+            let mut interiors = Vec::new();
+            for i in 0..count {
+                let source = if i % 2 == 0 {
+                    let s = b.private_node();
+                    interiors.push([s.0]);
+                    s
+                } else {
+                    GROUND
+                };
+                b.add_osdi_instance(
+                    model,
+                    &[],
+                    &[],
+                    &[("w".into(), (1 + i) as f64 * 1e-6), ("l".into(), 1e-6)],
+                    &[d, g, source, GROUND],
+                    27.,
+                )?;
+            }
+            let c = b.build()?;
+            let blocks: Vec<_> = interiors
+                .iter()
+                .map(|interior| {
+                    Some(PrivateDeviceBlock {
+                        interior,
+                        boundary: &[0, 1],
+                    })
+                })
+                .collect();
+            let bias: Vec<_> = (0..blocks.len()).map(|i| [0.01 * i as f64]).collect();
+            let private: Vec<_> = bias
+                .iter()
+                .map(|x| {
+                    Some(PrivateStep {
+                        x,
+                        g_ii: &[0.1],
+                        c_ii: &[1e-12],
+                        sources: &[0.001],
+                    })
+                })
+                .collect();
+            let mut red = vec![None; 2 + private.len()];
+            red[..2].copy_from_slice(&[Some(1), Some(0)]);
+            let kept: Vec<_> = red.iter().map(Option::is_some).collect();
+            let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            let initial = n.snapshots();
+            let mut scratch = ReducedScratch::default();
+            let mut run = |workers, t| -> Result<Vec<u64>> {
+                n.set_workers(workers);
+                n.restore(&initial)?;
+                let mut trace = Vec::new();
+                for (limit, k) in [(true, 0.), (false, 1e9)] {
+                    trace.extend(reduced_bits(
+                        &plan,
+                        &mut *n,
+                        &mut scratch,
+                        ReducedStep {
+                            x: &[0.91, 0.36],
+                            private: &private,
+                            t,
+                            k,
+                            gmin: 1e-12,
+                            mode: EvalMode {
+                                limit,
+                                init: limit,
+                                ..EvalMode::SAMPLE
+                            },
+                        },
+                    )?);
+                    assert_eq!(scratch.voltages.len(), 2 + private.len());
+                    assert!(scratch.outputs.iter().all(|o| o.cache.is_none()));
+                }
+                Ok(trace)
+            };
+            let serial = run(1, 1e-9)?;
+            assert_eq!(serial, run(4, 1e-9)?);
+            bits.extend(serial);
+            if model == "mos4" {
+                // Only a real four-lane V1 call stops at t=42.
+                assert_eq!(
+                    run(1, 42.).is_err(),
+                    std::env::var("ZAMS_OSDI_BATCH").unwrap() == "1"
+                );
+            }
+        }
+        println!("reduced-bits {bits:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_latent_private_cache_hits_and_invalidations_zero_ulp_workers() -> Result<()> {
+        let mut b = delayed_resistor("series2")?;
+        let p = b.node("p");
+        let q = b.node("q");
+        for _ in 0..4 {
+            b.add_osdi_instance("series", &[], &[], &[], &[p, q], 27.)?;
+        }
+        let c = b.build()?;
+        // Leave the last device on the boundary. Private blocks have a
+        // hole at ID zero and share both rails with the Class A instance.
+        let mut blocks = vec![None];
+        let interiors = [[2, 3], [4, 5], [6, 7]];
+        blocks.extend(interiors.iter().map(|interior| {
+            Some(PrivateDeviceBlock {
+                interior,
+                boundary: &[0, 1],
+            })
+        }));
+        let red = [
+            Some(1),
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(2),
+            Some(3),
+        ];
+        let plan = ReducedDevicePlan::build(&c.core, &red.map(|v| v.is_some()), &red, &blocks);
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let mut baseline = Vec::new();
+        for workers in [1, 4] {
+            n.set_workers(workers);
+            let mut scratch = ReducedScratch::default();
+            let mut trace = Vec::new();
+            let mut locked = ReducedScratch::default();
+            let mut run = |n: &mut Native, k, source, bias, gmin, hits: [Reuse; 4]| -> Result<_> {
+                let mut inputs = vec![None];
+                let x = [bias, 0.25];
+                let sources = [source, -0.001];
+                for i in 0..3 {
+                    inputs.push(Some(PrivateStep {
+                        x: if i == 0 { &x } else { &[0.5, 0.25] },
+                        // Force both a row and a column interchange.
+                        g_ii: &[0.01, 0., -0.03, 0.04],
+                        c_ii: &[0.001, 0., 0., 0.002],
+                        sources: if i == 0 { &sources } else { &[0.002, -0.001] },
+                    }));
+                }
+                let step = || ReducedStep {
+                    x: &[0.125, 0.75, 0.5, 0.25],
+                    private: &inputs,
+                    t: 1.,
+                    mode: EvalMode::SAMPLE,
+                    gmin,
+                    k,
+                };
+                let bits = reduced_bits(&plan, &mut *n, &mut scratch, step())?;
+                let reuse: Vec<_> = scratch
+                    .outputs
+                    .iter()
+                    .map(|o| o.cache.as_ref().map_or(Reuse::None, |c| c.reuse))
+                    .collect();
+                assert_eq!(reuse, hits);
+                // A cold reduction of the same anchors must match every bit.
+                assert_eq!(
+                    bits,
+                    reduced_bits(&plan, &mut *n, &mut ReducedScratch::default(), step())?
+                );
+                // The stage driver already holds the pool lock. At the
+                // accepted bias its verified native factors have the same
+                // reuse pattern, even after a discarded trial.
+                if bias == 0.5 && gmin == 0. {
+                    let mut pool = n.pool.lock().unwrap();
+                    assert_eq!(bits, reduced_bits(&plan, &mut *pool, &mut locked, step())?);
+                    for (o, want) in locked.outputs.iter().zip(hits) {
+                        assert_eq!(o.cache.as_ref().map_or(Reuse::None, |c| c.reuse), want);
+                    }
+                }
+                trace.extend_from_slice(&bits);
+                Ok(bits)
+            };
+            let cold = [Reuse::None; 4];
+            let hit = Reuse::MatrixAndRhs;
+            let all = [hit, hit, hit, Reuse::None];
+            let rhs_only = [Reuse::Matrix, hit, hit, Reuse::None];
+            let others = [Reuse::None, hit, hit, Reuse::None];
+            let exact = run(n, 2., 0.002, 0.5, 0., cold)?;
+            n.begin_trial(Default::default(), None, 1., false);
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., cold)?);
+            let image = n.finish_trial().unwrap();
+            assert!(image.anchors.iter().all(Option::is_some));
+            n.begin_trial(Default::default(), Some(&image), 1., false);
+            let before = n.tral_stats;
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., cold)?);
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., all)?);
+            assert_eq!(n.tral_stats.active_evals, before.active_evals);
+            assert_eq!(n.tral_stats.latent_hits - before.latent_hits, 16);
+            // Discard the trial while the block caches are warm.
+            n.discard_trial();
+            let before = n.tral_stats;
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., cold)?);
+            assert_eq!(n.tral_stats.active_evals - before.active_evals, 8);
+            n.begin_trial(Default::default(), Some(&image), 1., false);
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., cold)?);
+            let changed_k = run(n, 3., 0.002, 0.5, 0., cold)?;
+            assert_ne!(exact, changed_k);
+            assert_ne!(changed_k, run(n, 3., 0.003, 0.5, 0., rhs_only)?);
+            run(n, 3., 0.003, 0.5001, 0., rhs_only)?;
+            run(n, 3., 0.003, 0.5001, 0., all)?;
+            // One private instance exits the trust region and stays awake.
+            run(n, 3., 0.003, 0.55, 0., others)?;
+            run(n, 3., 0.003, 0.5001, 0., others)?;
+            // A new trial can keep the other accepted anchors by identity.
+            let next = n.finish_trial().unwrap();
+            n.begin_trial(Default::default(), Some(&next), 1., false);
+            run(n, 3., 0.003, 0.5001, 0., others)?;
+            run(n, 3., 0.003, 0.5001, 0., all)?;
+            n.begin_trial(Default::default(), Some(&image), 1., false);
+            run(n, 3., 0.003, 0.5001, 0., others)?;
+            run(n, 3., 0.003, 0.5001, 1e-12, cold)?;
+            n.discard_trial();
+            assert_eq!(exact, run(n, 2., 0.002, 0.5, 0., cold)?);
+            if workers == 1 {
+                baseline = trace;
+            } else {
+                assert_eq!(trace, baseline);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_small_pivots_match_general_elimination_bitwise() {
+        // Cover strict ties, both swaps, cancellation, and rejected pivots.
+        let values = [-2., -0., 1e-12, 1., 2., 2. + 1e-14];
+        for ni in [1usize, 2] {
+            let n = ni + 2;
+            for mut code in 0..values.len().pow((ni * ni) as u32) {
+                let mut local: Vec<_> = (0..n * (n + 1)).map(|i| (i as f64 - 7.) / 11.).collect();
+                for i in 0..ni {
+                    for j in 0..ni {
+                        local[i * (n + 1) + j] = values[code % values.len()];
+                        code /= values.len();
+                    }
+                }
+                let mut fast = ReducedOutput {
+                    local: local.clone(),
+                    ..Default::default()
+                };
+                let mut reference = ReducedOutput {
+                    local,
+                    permutation: (0..ni).collect(),
+                    ..Default::default()
+                };
+                let status = fast.eliminate(ni, n);
+                assert_eq!(status, reference.eliminate_general(ni, n));
+                if status.is_ok() {
+                    assert_eq!(fast.permutation, reference.permutation);
+                    assert!(same_state(&fast.local, &reference.local));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_five_rook_and_backsolve_match_general_bitwise() -> Result<()> {
+        let mut state = 17_u64;
+        let mut sample = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 58) as f64 - 32.) / 13.
+        };
+        for nb in [0, 1, 2, 3, 4, 7, DENSE_MAX - 5] {
+            let n = 5 + nb;
+            let width = n + 1;
+            let boundary: Vec<_> = (0..nb as u32).rev().collect();
+            let plan = ReducedDevicePlan {
+                devices: vec![OsdiBoundaryOwnership::ClassB {
+                    block_id: 0,
+                    local_rows: (0..n).collect(),
+                }],
+                eligible_for_reduced_newton: true,
+                n_red: nb,
+                boundaries: vec![boundary.clone()],
+                private_rows: vec![],
+                jac_slots: Default::default(),
+            };
+            let red: Vec<_> = (0..nb).map(|_| sample()).collect();
+            for case in 0..64 {
+                let mut local: Vec<_> = (0..n * width).map(|_| sample()).collect();
+                if case < 5 {
+                    for (i, row) in local.chunks_exact_mut(width).take(5).enumerate() {
+                        row[..5].fill(-0.);
+                        row[i] = 1.;
+                    }
+                    match case {
+                        0 => local[1] = -1., // tied diagonal
+                        1 => {
+                            local[1] = 1.;
+                            local[width] = 1.;
+                            local[width + 1] = 1. + f64::EPSILON;
+                        }
+                        2 => local[4 * width + 4] = 0.,
+                        3 => local[2 * width + 2] = f64::NAN,
+                        _ => local[n] = f64::INFINITY,
+                    }
+                }
+                let mut fast = ReducedOutput {
+                    local: local.clone(),
+                    ..Default::default()
+                };
+                let mut reference = ReducedOutput {
+                    local,
+                    permutation: (0..5).collect(),
+                    ..Default::default()
+                };
+                let status = fast.eliminate(5, n);
+                assert_eq!(status, reference.eliminate_general(5, n));
+                if (1..5).contains(&case) {
+                    assert!(status.is_err());
+                    continue;
+                }
+                status?;
+                assert_eq!(fast.permutation, reference.permutation);
+                assert!(same_state(&fast.local, &reference.local));
+                let mut expected = [0.; 5];
+                for i in (0..5).rev() {
+                    let row = &reference.local[i * width..][..width];
+                    let mut rhs = row[n];
+                    for (&v, &r) in row[5..n].iter().zip(&boundary) {
+                        rhs -= v * red[r as usize];
+                    }
+                    for j in i + 1..5 {
+                        rhs -= row[j] * expected[reference.permutation[j]];
+                    }
+                    expected[reference.permutation[i]] = rhs / row[i];
+                }
+                let scratch = ReducedScratch {
+                    outputs: vec![fast],
+                    ..Default::default()
+                };
+                let mut actual = [Vec::new()];
+                plan.expand_private_deltas(&scratch, &red, &mut actual)?;
+                assert!(same_state(&expected, &actual[0]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_five_cached_pivots_replay_rhs_bitwise() -> Result<()> {
+        let out = zams_osdi::InstanceEvalOutput {
+            scatter: &Default::default(),
+            f: &[0.; 5],
+            q: &[0.; 5],
+            jr: &[],
+            jq: &[],
+            lim_rhs_resist: &[0.; 5],
+            lim_rhs_react: &[0.; 5],
+            limited: false,
+            bound_step: None,
+        };
+        let anchor = Arc::new(Anchor::capture(&[0.; 5], None, &[], &[], &out, 1, 0.));
+        let out = ReducedValues::Active(out);
+        let rows = [0, 1, 2, 3, 4];
+        let mut cached = ReducedOutput::default();
+        let mut slopes = DeviceSlopes::default();
+        for (v, expected) in [(0., Reuse::None), (0.7, Reuse::Matrix)] {
+            let step = PrivateStep {
+                x: &[v, 0.2, 0.3, 0.4, 0.5],
+                g_ii: &[
+                    1., 0., 0., 0., 0., 2., 3., 0., 0., 0., 0., 4., 5., 0., 0., 0., 0., 6., 7., 0.,
+                    0., 0., 0., 8., 9.,
+                ],
+                c_ii: &[0.; 25],
+                sources: &[1., 2., 3., 4., 5.],
+            };
+            assert_eq!(
+                step.prepare_cache(&mut cached.cache, &anchor, 0, &rows, 1., &[]),
+                expected
+            );
+            step.assemble(&rows, 1., &out, &mut cached, &mut slopes, false)?;
+            assert_eq!(cached.pivots[0], 4);
+            assert_eq!(cached.permutation[0], 4);
+            let mut cold = ReducedOutput::default();
+            step.assemble(&rows, 1., &out, &mut cold, &mut slopes, false)?;
+            assert_eq!(cached.permutation, cold.permutation);
+            assert!(same_state(&cached.local, &cold.local));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_rook_recovers_cutoff_delta_and_rejects_cancellation() -> Result<()> {
+        let plan = ReducedDevicePlan {
+            devices: vec![OsdiBoundaryOwnership::ClassB {
+                block_id: 0,
+                local_rows: vec![0, 1, 2],
+            }],
+            eligible_for_reduced_newton: true,
+            n_red: 1,
+            boundaries: vec![vec![0]],
+            private_rows: vec![vec![1, 2, 0]],
+            jac_slots: Default::default(),
+        };
+        // Column 1's original maximum is 100. The tiny independent
+        // conductance is resolved even though 100 * rank_threshold(2)
+        // exceeds gmin. The rook also exchanges columns here.
+        let mut saved = ReducedOutput {
+            local: vec![
+                50., 100., -50., 200., 1e-12, 0., 0., 2e-12, 0., -100., 100., 0.,
+            ],
+            ..Default::default()
+        };
+        saved.eliminate(2, 3)?;
+        assert_eq!(saved.permutation, [1, 0]);
+        let scratch = ReducedScratch {
+            outputs: vec![saved],
+            ..Default::default()
+        };
+        let mut dx = [Vec::new()];
+        plan.expand_private_deltas(&scratch, &[2.], &mut dx)?;
+        assert_eq!(dx[0], [2., 2.]);
+        plan.expand_private_deltas(&scratch, &[0.], &mut dx)?;
+        assert_eq!(dx[0], [2., 1.]);
+        assert!(plan.expand_private_deltas(&scratch, &[], &mut dx).is_err());
+        let mut cancelled = ReducedOutput {
+            local: vec![100., 100., 0., 100., 100. + 1e-12, 0.],
+            ..Default::default()
+        };
+        assert!(cancelled.eliminate(2, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_singular_private_block_does_not_scatter_partial_stamps() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let d = b.node("d");
+        let g = b.node("g");
+        for gate in [d, g] {
+            b.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[("rd".into(), 0.)],
+                &[d, gate, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let c = b.build()?;
+        // The private gate has no DC current equation. The other MOS is
+        // entirely on the boundary and would otherwise change both outputs.
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true, false],
+            &[Some(0), None],
+            &[Some(PrivateDeviceBlock {
+                interior: &[1],
+                boundary: &[0],
+            })],
+        );
+        assert!(plan.eligible_for_reduced_newton);
+        let step = ReducedStep {
+            x: &[0.9],
+            private: &[Some(PrivateStep {
+                x: &[0.8],
+                g_ii: &[0.],
+                c_ii: &[0.1],
+                sources: &[0.],
+            })],
+            t: 0.,
+            mode: EvalMode {
+                analysis: Analysis::Dc,
+                ..EvalMode::SAMPLE
+            },
+            gmin: 0.,
+            k: 0.,
+        };
+        let mut w = c.workspace.lock().unwrap();
+        let mut jac = Matrix::new(1);
+        jac.add(0, 0, 2.);
+        let mut rhs = [1.];
+        assert!(plan
+            .evaluate_and_stamp_reduced(
+                w.native.as_mut().unwrap(),
+                &mut ReducedScratch::default(),
+                step,
+                Some(&mut jac),
+                &mut rhs
+            )
+            .is_err());
+        assert_eq!(jac.get(0, 0), 2.);
+        assert_eq!(rhs, [1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_fatal_callback_takes_priority_over_private_pivot() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("limiter")?;
+        let pin = b.node("out");
+        let p = b.private_node();
+        let q = b.private_node();
+        // The floating limiter has a singular private block. The boundary
+        // limiter reports a fatal error at its kink without a -0.0 history.
+        for pins in [[p, q], [pin, GROUND]] {
+            b.add_osdi_instance("limiter", &[], &[], &[], &pins, 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true, false, false],
+            &[Some(0), None, None],
+            &[Some(PrivateDeviceBlock {
+                interior: &[p.0, q.0],
+                boundary: &[],
+            })],
+        );
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        for workers in [2, 1] {
+            n.set_workers(workers);
+            if workers == 1 {
+                // Split the callbacks into separate runs within one chunk.
+                n.begin_trial(Default::default(), None, 1., false);
+                n.devices[1].init_on_wake = true;
+            }
+            let mut run = |bias| {
+                reduced_bits(
+                    &plan,
+                    &mut *n,
+                    &mut ReducedScratch::default(),
+                    ReducedStep {
+                        x: &[bias],
+                        private: &[Some(PrivateStep {
+                            x: &[0.; 2],
+                            g_ii: &[0.; 4],
+                            c_ii: &[0.; 4],
+                            sources: &[0.; 2],
+                        })],
+                        t: 1.,
+                        mode: EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                        gmin: c.core.gmin,
+                        k: 0.,
+                    },
+                )
+                .unwrap_err()
+            };
+            assert!(is_fatal_osdi_error(&run(1. / 256.)), "{workers} workers");
+            assert_eq!(run(0.), error("unresolved private OSDI pivot"));
+        }
+        Ok(())
     }
 
     pub(super) fn delayed_resistor(fixture: &str) -> Result<CircuitBuilder> {
@@ -5522,6 +11430,84 @@ mod tests {
     }
 
     #[test]
+    fn delta_system_sparse_chunks_preserve_rhs_and_csc_bits() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("time_charge")?;
+        let p = b.private_node();
+        b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+        // Diagonal gmin slots leave a whole CSC chunk with no linear work.
+        for _ in 0..2 * CHUNK_CSC {
+            b.private_node();
+        }
+        let tail = b.private_node();
+        b.resistor(p, tail, 7.);
+        b.capacitor(p, tail, 0.1);
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let Workspace {
+            native,
+            linear_terms,
+            rc,
+            ..
+        } = &mut *w;
+        let n = native.as_mut().unwrap();
+        let plan = LinearDeltaPlan::new(n, linear_terms, rc);
+        assert_eq!(plan.linear_chunks, [0, 2]);
+        let base: Vec<_> = rc.base.iter().map(|&g| (0, g)).collect();
+        let mut x = vec![0.; n.f.len()];
+        x[p.0] = 1.1;
+        x[tail.0] = 0.3;
+        n.lr.fill(-0.);
+        n.lq.fill(-0.);
+        n.f[p.0] = 1e-15;
+        n.q[tail.0] = -0.4;
+        n.jq_csc[0] = 0.75;
+        let initial = vec![-0.; n.jr.len()];
+        for (k, len, combined) in [
+            (0.3, CHUNK_ROWS + 1, true),
+            (2., x.len(), false),
+            (-0., 0, false),
+        ] {
+            let history = &x[..len];
+            n.combined_jacobian = combined;
+            let mut expected = vec![-0.; x.len()];
+            let mut jac = initial.clone();
+            for &(i, j, slot) in &*linear_terms {
+                expected[i] -= base[slot].1 * x[j];
+                jac[n.resist_csc[slot]] += base[slot].1;
+            }
+            for (i, v) in expected.iter_mut().enumerate() {
+                *v += n.lr[i] - n.f[i];
+                c.core.q.subtract_linear(i, &x, k, v);
+                *v += k * (n.lq[i] - n.q[i]);
+                if let Some(h) = history.get(i) {
+                    *v += h;
+                }
+            }
+            for (slot, cap) in rc.capacitance() {
+                jac[n.resist_csc[slot]] += k * cap;
+            }
+            if k != 0. && !combined {
+                for (v, &slot) in jac.iter_mut().zip(&n.charge_at_resist) {
+                    *v += k * n.jq_csc[slot];
+                }
+            }
+            for workers in [1, 20] {
+                n.set_workers(workers);
+                n.jr.copy_from_slice(&initial);
+                let mut rhs = vec![-0.; x.len()];
+                n.delta_system::<true>(&mut rhs, &plan, &base, &c.core.q, &x, (k, history))?;
+                assert!(same_state(&rhs, &expected));
+                assert!(same_state(&n.jr, &jac));
+                rhs.fill(-0.);
+                n.delta_system::<false>(&mut rhs, &plan, &base, &c.core.q, &x, (k, history))?;
+                assert!(same_state(&rhs, &expected));
+                assert!(same_state(&n.jr, &jac));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_delta_chunks_follow_replaced_norton_stamps() -> Result<()> {
         let mut b = CircuitBuilder::new();
         unsafe { b.load_osdi_library(mock_fixture::compile_mock("time_charge"))? };
@@ -5719,9 +11705,8 @@ mod tests {
                 (false, StampForm::Absolute),
             ] {
                 let mode = EvalMode {
-                    analysis: Analysis::Tran,
-                    init: false,
                     limit,
+                    ..EvalMode::SAMPLE
                 };
                 n.eval_stamp(1e-9, &x, mode, 1e-12, limit, &mut arenas, form)?;
                 if limit {
@@ -6066,8 +12051,8 @@ mod tests {
             n.set_workers(workers);
             let mode = EvalMode {
                 analysis,
-                init: false,
                 limit: true,
+                ..EvalMode::SAMPLE
             };
             n.eval(1e-9, &x, mode, 0., true)?;
             assert!(n.jr.iter().any(|&v| v != 0.));
@@ -6128,9 +12113,8 @@ mod tests {
             .map(|i| 0.1 + (i % 7) as f64 / 16.)
             .collect();
         let mode = EvalMode {
-            analysis: Analysis::Tran,
-            init: false,
             limit: true,
+            ..EvalMode::SAMPLE
         };
         let snapshot = |n: &Native| {
             [
@@ -6282,6 +12266,1195 @@ mod tests {
     }
 
     #[test]
+    fn strict_bsim4_requires_the_adapter_descriptor() {
+        let opvars =
+            ["corl_d", "corl_g", "corl_tau", "corl_mode"].map(|name| zams_osdi::OpvarInfo {
+                name: name.into(),
+                units: None,
+                description: None,
+            });
+        let info = zams_osdi::ModelInfo {
+            name: "bsim4_ecl",
+            version: zams_osdi::AbiVersion::V0_4,
+            descriptor_size: std::mem::size_of::<abi::OsdiDescriptor04>(),
+            uses_abstime: false,
+            opvars: &opvars,
+            unsupported_extensions: &[],
+        };
+        assert!(StrictDevice::berkeley(info));
+        for other in [
+            zams_osdi::ModelInfo {
+                name: "bsim4va",
+                ..info
+            },
+            zams_osdi::ModelInfo {
+                name: "third_party",
+                ..info
+            },
+            zams_osdi::ModelInfo {
+                opvars: &opvars[..3],
+                ..info
+            },
+            zams_osdi::ModelInfo {
+                uses_abstime: true,
+                ..info
+            },
+            zams_osdi::ModelInfo {
+                version: zams_osdi::AbiVersion::V0_5,
+                ..info
+            },
+        ] {
+            assert!(!StrictDevice::berkeley(other));
+        }
+    }
+
+    #[test]
+    fn strict_bsim4_requires_explicit_toolchain_receipt() {
+        let root = crate::native::build_dir();
+        let digest = "ab".repeat(32);
+        let matches = |dir| StrictDevice::matches_toolchain_receipt(dir, &digest);
+        assert!(!matches(None));
+        assert!(!matches(Some(Path::new(""))));
+        let dir = root.join("osdi");
+        std::fs::create_dir(&dir).unwrap();
+        let receipt = dir.join("bsim4_ecl.osdi.sha256");
+        assert!(!matches(Some(&root)));
+        for (contents, expected) in [
+            ("0".repeat(64), false),
+            (format!("{digest}\nextra"), false),
+            (format!("{digest}\n\n"), false),
+            (digest.clone(), true),
+            (format!("{digest}\n"), true),
+        ] {
+            std::fs::write(&receipt, &contents).unwrap();
+            assert_eq!(matches(Some(&root)), expected, "{contents:?}");
+        }
+    }
+
+    fn bsim4_fixture() -> Option<(PathBuf, bool)> {
+        let root = crate::osdi_dir::osdi_dir();
+        let path = root.join("osdi/bsim4_ecl.osdi");
+        if !path.is_file() {
+            return None;
+        }
+        let digest = OsdiLibrary::file_sha256(&path).unwrap();
+        let trusted = crate::osdi_dir::configured_dir().is_some()
+            && std::fs::read_to_string(root.join("osdi/bsim4_ecl.osdi.sha256"))
+                .is_ok_and(|s| s.lines().eq([digest.as_str()]));
+        Some((path, trusted))
+    }
+
+    fn anchor_builder() -> CircuitBuilder {
+        let mut b = CircuitBuilder::new();
+        b.libraries.experimental_anchor = Some(true);
+        b.set_osdi_bypass(false);
+        b
+    }
+
+    #[test]
+    fn strict_bsim4_requires_explicit_anchor_opt_in() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        // Keep the verified ZAMS_OSDI_DIR and isolate each flag value from
+        // parallel tests, including runs where the parent already opted in.
+        const CHILD: &str = "ZAMS_TEST_EXPECT_ANCHOR";
+        let Some(expected) = std::env::var_os(CHILD) else {
+            for value in [None, Some("0"), Some("true"), Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, if value == Some("1") { "1" } else { "0" })
+                    .env_remove("ZAMS_EXPERIMENTAL_ANCHOR");
+                if let Some(value) = value {
+                    child.env("ZAMS_EXPERIMENTAL_ANCHOR", value);
+                }
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{value:?} {output:?}");
+            }
+            return Ok(());
+        };
+        let mut b = CircuitBuilder::new();
+        // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
+        unsafe { b.load_osdi_library(&path)? };
+        b.set_osdi_bypass(false);
+        let [d, g] = ["d", "g"].map(|name| b.node(name));
+        b.add_osdi_instance(
+            "bsim4_ecl",
+            &[],
+            &[],
+            &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+            &[d, g, GROUND, GROUND],
+            27.,
+        )?;
+        let c = b.build()?;
+        for circuit in [&c, &c.worker_clone()?] {
+            let w = circuit.workspace.lock().unwrap();
+            let pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            assert_eq!(matches!(pool.strict.as_slice(), [Some(_)]), expected == "1");
+            assert_eq!(pool.strict_revoked.is_some(), expected == "1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_bsim4_accepts_matching_sibling_receipt_for_custom_path() -> Result<()> {
+        let Some((source, trusted)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        // A custom path qualifies only by matching the toolchain image.
+        let dir = crate::native::build_dir();
+        let copy = dir.join("copy.osdi");
+        std::fs::copy(&source, &copy).unwrap();
+        let original = OsdiLibrary::file_sha256(&copy).unwrap();
+        // A trailer byte keeps the installed receipt from qualifying this copy.
+        let modified = dir.join("custom.osdi");
+        let mut image = std::fs::read(source).unwrap();
+        image.push(0);
+        std::fs::write(&modified, image).unwrap();
+        let digest = OsdiLibrary::file_sha256(&modified).unwrap();
+        assert_ne!(original, digest);
+        let mut cache = DeckModelCache::default();
+        for (path, receipt, direct, expected) in [
+            (&copy, None, false, trusted),
+            (&copy, Some(original), true, trusted),
+            (&modified, Some("0".repeat(64)), false, false),
+            (&modified, Some(format!("{digest}\n")), false, false),
+            (&modified, Some(digest.clone()), true, false),
+            (&modified, Some(format!("{digest}\nextra")), false, false),
+        ] {
+            if let Some(contents) = &receipt {
+                std::fs::write(path.with_added_extension("sha256"), contents).unwrap();
+            }
+            let mut b = anchor_builder();
+            // SAFETY: the Berkeley fixture's executable code is unchanged.
+            if direct {
+                unsafe { b.load_osdi_library(path)? };
+            } else {
+                unsafe { cache.attach(&mut b, path)? };
+            }
+            let d = b.node("d");
+            let g = b.node("g");
+            b.add_osdi_instance(
+                "bsim4_ecl",
+                &[],
+                &[],
+                &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+                &[d, g, GROUND, GROUND],
+                27.,
+            )?;
+            let c = b.build()?;
+            let w = c.workspace.lock().unwrap();
+            let pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+            assert_eq!(
+                matches!(pool.strict.as_slice(), [Some(_)]),
+                expected,
+                "{path:?} {receipt:?} direct={direct}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_bsim4_requires_clean_residual_and_bitwise_pins() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let p = b.node("p");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+        let c = b.build()?;
+        let w = c.workspace.lock().unwrap();
+        let n = w.native.as_ref().unwrap();
+        let pool = n.pool.lock().unwrap();
+        assert!(pool.strict.is_empty());
+        let arena = &pool.devices[0];
+        let d = &n.devices[0];
+        let mut stamp = zams_osdi::InstanceEvalOutput {
+            scatter: arena.scatter(),
+            f: &[-0.],
+            q: &[1.],
+            jr: &[3.],
+            jq: &[4.],
+            lim_rhs_resist: &[-0.],
+            lim_rhs_react: &[0.],
+            limited: false,
+            bound_step: None,
+        };
+        let mut device = StrictDevice {
+            tangent: None,
+            entries: Arc::default(),
+            charge_tol: DEFAULT_CHGTOL,
+            rows: vec![0.; 3].into_boxed_slice(),
+            reusable: true,
+        };
+        device.capture([0.].into_iter(), &stamp);
+        assert!(device.reuse_newton_residual(d, &[0.]));
+        assert!(!device.reuse_newton_residual(d, &[-0.]));
+        assert!(!device.reuse_newton_residual(d, &[f64::from_bits(1)]));
+        let out = device.output(arena);
+        assert!(same_state(out.f, stamp.f) && same_state(out.q, stamp.q));
+        assert!(out.jr.is_empty() && out.jq.is_empty());
+        for (limited, lr, lq) in [
+            (true, &[0.], &[0.]),
+            (false, &[1.], &[0.]),
+            (false, &[0.], &[1.]),
+        ] {
+            device.reusable = true;
+            stamp.limited = limited;
+            stamp.lim_rhs_resist = lr;
+            stamp.lim_rhs_react = lq;
+            device.capture([0.].into_iter(), &stamp);
+            assert!(!device.reuse_newton_residual(d, &[0.]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_radius_excludes_access_and_body_but_predicts_their_currents() {
+        // Tie drain to gate and source to bulk. The drain contact
+        // now looks like d'-g, while the channel still has d'-s'.
+        let mut scatter = zams_osdi::ScatterMap::default();
+        scatter.node_mapping = vec![0, 0, 1, 1, 2, 3, 0, 0, 4, 5, 6];
+        scatter.jacobian = vec![(2, 3), (2, 2), (2, 0), (3, 3), (3, 1), (4, 4), (4, 5)];
+        let map = BerkeleyMap::mapping(&scatter);
+        let mut anchor = ProbeAnchor::new(&map);
+        let mut reference = None;
+        let rows = [0, 1, 2, 3, 4, 5, 6];
+        let tol = [1e-4, 1e-12, 1e-6];
+        let k = 1e9;
+        let mut dst = [0.; 7];
+        for access in [0., 0.1, 1e3] {
+            let jr = [1e-4, access, -access, access, -access, access, -access];
+            let out = zams_osdi::InstanceEvalOutput {
+                scatter: &scatter,
+                f: &[0.; 7],
+                q: &[0.; 7],
+                jr: &jr,
+                jq: &[1e-15; 7],
+                lim_rhs_resist: &[0.; 7],
+                lim_rhs_react: &[0.; 7],
+                limited: false,
+                bound_step: None,
+            };
+            anchor.stage(&rows, &[0.; 7], &out, k, None);
+            let combined = jr.map(|g| g + k * 1e-15);
+            let mut x = [0.; 7];
+            x[0] = 1e-5;
+            x[5] = 1e-5;
+            assert!(anchor.predict(&rows, &x, &combined, tol, &mut dst));
+            assert_eq!(*reference.get_or_insert(anchor.radius), anchor.radius);
+            assert!((1e-5..=PROBE_CEILING).contains(&anchor.radius));
+            assert_eq!(dst[2], combined[2] * x[0]);
+            assert_eq!(dst[4], combined[6] * x[5]);
+            x[0] = 2e-5;
+            assert!(!anchor.predict(&rows, &x, &combined, tol, &mut dst));
+        }
+    }
+
+    #[test]
+    fn probe_ceiling_rejects_before_curvature_and_retires_misses() {
+        let mut scatter = zams_osdi::ScatterMap::default();
+        scatter.node_mapping = vec![0; 11];
+        scatter.jacobian = vec![(0, 1)];
+        let mut anchor = ProbeAnchor::new(&BerkeleyMap::mapping(&scatter));
+        let tol = [1e-4, 1e-12, 1e-6];
+        let mut dst = [0.; 2];
+        for x in [[1e-4, 0.], [3e-5, -3e-5], [f64::NAN, 0.], [-0., 0.]] {
+            anchor.radius = 0.;
+            assert!(!anchor.predict(&[0, 1], &x, &[], tol, &mut dst));
+            assert!(!anchor.predict(&[0, 1], &[0.; 2], &[], tol, &mut dst));
+        }
+    }
+
+    #[test]
+    fn taylor_bsim4_screens_region_curvature_and_unusable_stamps() {
+        let mut map = zams_osdi::ScatterMap::default();
+        map.node_mapping = vec![0, 1, 2, 3, 0, 2, 1, 1, 3, 3, 3];
+        map.jacobian = vec![(0, 1); 62];
+        map.jacobian[1] = (2, 1);
+        let mut tangent = LocalTangent::default();
+        let x0 = [0.4, 0.8, 0.2, 0.1];
+        let mut state = [0.; 12];
+        state[2] = 0.6;
+        state[3] = 0.2;
+        state[11] = 0.45;
+        let mut stamp = zams_osdi::InstanceEvalOutput {
+            scatter: &map,
+            f: &[0.; 4],
+            q: &[0.; 4],
+            jr: &[0.; 62],
+            jq: &[0.; 62],
+            lim_rhs_resist: &[0.; 4],
+            lim_rhs_react: &[0.; 4],
+            limited: false,
+            bound_step: None,
+        };
+        let policy = TangentPolicy {
+            radius: sample_radius(true),
+            abstol: 1e-12,
+            k: 1.,
+            reuse: true,
+        };
+        let entries = BerkeleyMap::mapping(&map);
+        let capture = |a: &mut LocalTangent, out: &zams_osdi::InstanceEvalOutput<'_>, mx| {
+            a.capture(
+                &[0, 1, 2, 3],
+                &x0,
+                out,
+                TangentPolicy {
+                    radius: sample_radius(mx),
+                    ..policy
+                },
+                DEFAULT_CHGTOL,
+                &entries,
+            );
+        };
+        let accepts = |a: &mut LocalTangent, dv| {
+            let mut y = x0;
+            y[1] += dv;
+            a.predict(0..4, &y, &entries, &state, &mut [0.; 4])
+        };
+        capture(&mut tangent, &stamp, false);
+        assert!(accepts(&mut tangent, 0.9e-6));
+        assert!(!accepts(&mut tangent, 1.1e-6));
+        capture(&mut tangent, &stamp, true);
+        assert!(accepts(&mut tangent, 49e-6));
+        assert!(!accepts(&mut tangent, 51e-6));
+        assert!(!accepts(&mut tangent, f64::NAN));
+        let mut knee = state;
+        knee[11] = 0.600001;
+        assert!(!tangent.predict(
+            0..4,
+            &[0.4, 0.800002, 0.2, 0.1],
+            &entries,
+            &knee,
+            &mut [0.; 4]
+        ));
+        let mut jr = [0.; 62];
+        jr[0] = 1.;
+        stamp.jr = &jr;
+        capture(&mut tangent, &stamp, true);
+        assert!(!accepts(&mut tangent, 1e-6));
+        stamp.jr = &[0.; 62];
+        let mut jq = [0.; 62];
+        jq[..2].copy_from_slice(&[1e-7, -1e-7]);
+        stamp.jq = &jq;
+        capture(&mut tangent, &stamp, true);
+        assert!(!accepts(&mut tangent, 1e-6));
+        stamp.jq = &[1e-12; 62];
+        capture(&mut tangent, &stamp, true);
+        assert!(!tangent.valid);
+        stamp.jq = &[0.; 62];
+        stamp.limited = true;
+        capture(&mut tangent, &stamp, true);
+        assert!(!tangent.valid);
+        stamp.limited = false;
+        stamp.bound_step = Some(1.);
+        capture(&mut tangent, &stamp, true);
+        assert!(!tangent.valid);
+        stamp.bound_step = None;
+        stamp.jr = &[];
+        capture(&mut tangent, &stamp, true);
+        assert!(!tangent.valid);
+    }
+
+    #[test]
+    fn taylor_bsim4_private_full_stamp_and_sample_keep_x0() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = anchor_builder();
+        // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
+        unsafe { b.load_osdi_library(&path)? };
+        let d = b.node("d");
+        let g = b.node("g");
+        let count = 8 * REDUCED_CHUNK + 1;
+        let mut interiors = Vec::new();
+        for _ in 0..count {
+            let s = b.private_node();
+            interiors.push([s.0]);
+            b.add_osdi_instance(
+                "bsim4_ecl",
+                &[],
+                &[],
+                &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+                &[d, g, s, GROUND],
+                27.,
+            )?;
+        }
+        let c = b.build()?;
+        let blocks = interiors
+            .iter()
+            .map(|interior| {
+                Some(PrivateDeviceBlock {
+                    interior,
+                    boundary: &[0, 1],
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut red = vec![None; count + 2];
+        red[..2].copy_from_slice(&[Some(1), Some(0)]);
+        let kept = red.iter().map(Option::is_some).collect::<Vec<_>>();
+        let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+        assert!(plan.eligible_for_reduced_newton);
+        let mut reference = None;
+        for workers in [1, 12, 20] {
+            let c = c.worker_clone()?;
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            n.set_workers(workers);
+            n.set_fast_residual(true);
+            let mut scratch = ReducedScratch {
+                probe_tolerances: Some(c.core.tolerances),
+                ..Default::default()
+            };
+            let stamp = |n: &mut Native, s: &mut ReducedScratch, v: f64, jac: bool| {
+                let private = (0..count)
+                    .map(|_| {
+                        Some(PrivateStep {
+                            x: std::slice::from_ref(&v),
+                            g_ii: &[1.],
+                            c_ii: &[0.],
+                            sources: &[0.],
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut rhs = [0.; 2];
+                let mut m = Matrix::new(2);
+                plan.evaluate_and_stamp_reduced(
+                    n,
+                    s,
+                    ReducedStep {
+                        x: &[0.75, 0.31],
+                        private: &private,
+                        t: 1.,
+                        k: 1e9,
+                        gmin: c.core.gmin,
+                        mode: EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                    },
+                    jac.then_some(&mut m),
+                    &mut rhs,
+                )?;
+                Ok::<_, crate::api::AmsError>(rhs.map(f64::to_bits))
+            };
+            let mut timings = crate::profiling::StageTimings::default();
+            let mut trace = vec![];
+            timings.measure(|| -> Result<()> {
+                trace.extend(stamp(n, &mut scratch, 0.01, true)?);
+                let epoch = || n.pool.lock().unwrap().devices[0].snapshot_states().epoch();
+                let initial = epoch();
+                trace.extend(stamp(n, &mut scratch, 0.01, true)?);
+                assert_eq!(
+                    scratch.outputs[0].cache.as_ref().unwrap().reuse,
+                    Reuse::MatrixAndRhs
+                );
+                trace.extend(stamp(n, &mut scratch, 0.01 + 1e-9, true)?);
+                assert_eq!(
+                    scratch.outputs[0].cache.as_ref().unwrap().reuse,
+                    Reuse::Matrix
+                );
+                trace.extend(stamp(n, &mut scratch, 0.01 + 2e-9, false)?);
+                assert_eq!(scratch.probe_anchor_hits, count as u64);
+                let mut y = vec![0.01 + 3e-9; count + 2];
+                y[..2].copy_from_slice(&[0.31, 0.75]);
+                n.eval(1., &y, EvalMode::SAMPLE, c.core.gmin, false)?;
+                let arenas = n.pool.lock().unwrap();
+                assert_eq!(arenas.devices[0].snapshot_states().epoch(), initial);
+                let tangent = arenas.strict[0].as_ref().unwrap().tangent.as_ref().unwrap();
+                assert_eq!(tangent.x0[2], 0.01);
+                let map = arenas.devices[0].scatter();
+                let jr = &tangent.split[..62];
+                assert_eq!(tangent.split.len(), 2 * 62);
+                for col in 0..3 {
+                    let sum = map
+                        .jacobian
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, c))| *c == col)
+                        .map(|(j, _)| tangent.closed_charge(j, col as usize))
+                        .sum::<f64>();
+                    assert_eq!(sum, 0.);
+                }
+                let mut expected = [tangent.f0[2], tangent.q0[2]];
+                for j in map
+                    .active_jacobian_indices()
+                    .filter(|&j| map.jacobian[j] == (2, 2))
+                {
+                    expected[0] += jr[j] * (y[2] - 0.01);
+                    expected[1] += tangent.closed_charge(j, 2) * (y[2] - 0.01);
+                }
+                assert_eq!([n.f[2], n.q[2]], expected);
+                trace.extend(n.f.iter().chain(&n.q).map(|v| v.to_bits()));
+                drop(arenas);
+                stamp(n, &mut scratch, 0.01, true)?;
+                let pool = n.pool.clone();
+                let mut arenas = pool.lock().unwrap();
+                // Mix native misses, displaced hits and stationary lanes
+                // across batch boundaries, including the partial final tile.
+                for (i, v) in y[2..].iter_mut().enumerate() {
+                    match i % 3 {
+                        1 => *v += 1e-3,
+                        2 => *v = 0.01,
+                        _ => {}
+                    }
+                }
+                let epochs = arenas
+                    .devices
+                    .iter()
+                    .map(|a| a.snapshot_states().epoch())
+                    .collect::<Vec<_>>();
+                n.eval_locked(1., &y, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+                assert!(arenas.tangent_at.is_none());
+                for (i, a) in arenas.devices.iter().enumerate() {
+                    assert_eq!(a.snapshot_states().epoch() == epochs[i], i % 3 != 1);
+                }
+                trace.extend(
+                    n.f.iter()
+                        .chain(&n.q)
+                        .chain(&n.current_scale)
+                        .chain(&n.local_charge)
+                        .map(|v| v.to_bits()),
+                );
+                assert!(n.displaced.is_empty());
+                assert!(!n.refreshed_displaced);
+                assert_eq!([n.f[2], n.q[2]], expected);
+                assert_eq!(n.local_charge[2].to_bits(), expected[1].to_bits());
+                let states = arenas.devices[0].state_slice().to_vec();
+                drop(arenas);
+
+                // A failed balance returns to Newton without advancing the
+                // stage. Even the stationary lanes must get a native SAMPLE.
+                stamp(n, &mut scratch, 0.01, true)?;
+                let mut arenas = pool.lock().unwrap();
+                let before: Vec<_> = arenas
+                    .devices
+                    .iter()
+                    .map(|a| a.snapshot_states().epoch())
+                    .collect();
+                n.eval_locked(1., &y, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+                for (a, epoch) in arenas.devices.iter().zip(before) {
+                    assert!(a.snapshot_states().epoch() > epoch);
+                }
+                assert!(!same_limiter_states(
+                    &states,
+                    arenas.devices[0].state_slice()
+                ));
+                Ok(())
+            })?;
+            assert_eq!(
+                *n.bypass_profile.lock().unwrap(),
+                Some(((count + count.div_ceil(3)) as u64, 2 * count as u64))
+            );
+            assert_eq!(reference.get_or_insert_with(|| trace.clone()), &trace);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_displaced_limiter_checkpoint_replays_each_lane_zero_ulp() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        b.set_osdi_bypass(false);
+        let [pin, fixed, out] = ["pin", "fixed", "out"].map(|name| b.node(name));
+        let h = 2f64.powi(-32);
+        let stop = 12. * h;
+        b.voltage(pin, GROUND, Source::Pwl(vec![(0., 0.), (stop, 12e-6)]));
+        b.voltage(fixed, GROUND, Source::Dc(0.1));
+        b.resistor(pin, out, 1e3);
+        b.capacitor(out, GROUND, 1e-13);
+        for pins in [[pin, GROUND], [fixed, GROUND], [GROUND, pin]] {
+            b.add_osdi_instance("limiter", &[], &[], &[], &pins, 27.)?;
+        }
+        let c = b.build()?;
+        let mut reference = None;
+        for workers in [1, 12, 20] {
+            let config = Config {
+                method: crate::Method::Gear2,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                reduced_newton: true,
+                osdi_workers: workers,
+                tral: Some(TralConfig {
+                    rho_v: crate::tral::MX_RADIUS,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut warm = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+            // Landing on the stop would force a TRAL sync and hide the bug.
+            while warm.time < 4. * h {
+                warm.step(stop)?;
+            }
+            assert!(warm.circuit.newton_timing().condensed_rows > 0);
+            assert!(warm.tral_stats().latent_hits > 0);
+            assert!(warm.active_tral_rows().is_empty());
+            let bias = warm.voltage(pin);
+            assert!(bias > 0.);
+            assert_eq!(
+                warm.accepted_osdi_states(0).unwrap()[0].to_bits(),
+                bias.to_bits()
+            );
+            assert_eq!(
+                warm.accepted_osdi_states(2).unwrap()[0].to_bits(),
+                (-bias).to_bits()
+            );
+            let mut bytes = vec![];
+            warm.save_analog(&mut bytes)?;
+            let (mut cold, _) =
+                Simulator::from_analog_checkpoint(c.worker_clone()?, config, true, &bytes[..])?;
+            let trace = |sim: &mut Simulator| -> Result<_> {
+                let mut bits = Vec::new();
+                loop {
+                    bits.extend(
+                        sim.x
+                            .iter()
+                            .chain(sim.accepted_charge())
+                            .chain(sim.accepted_qdot())
+                            .map(|v| v.to_bits()),
+                    );
+                    for i in 0..3 {
+                        bits.extend(
+                            sim.accepted_osdi_states(i)
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.to_bits()),
+                        );
+                    }
+                    if sim.time >= stop {
+                        break;
+                    }
+                    sim.step(stop)?;
+                }
+                Ok((bits, sim.trajectory_hash))
+            };
+            let expected = trace(&mut warm)?;
+            assert_eq!(trace(&mut cold)?, expected);
+            assert_eq!(reference.get_or_insert_with(|| expected.clone()), &expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn taylor_bsim4_checkpoint_warm_cold_bits() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = anchor_builder();
+        // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
+        unsafe { b.load_osdi_library(&path)? };
+        let [d, g, mid] = ["d", "g", "mid"].map(|name| b.node(name));
+        let h = 2f64.powi(-32);
+        b.voltage(g, GROUND, Source::Pwl(vec![(0., 0.75), (8. * h, 0.750001)]));
+        b.resistor(g, mid, 100.);
+        b.resistor(mid, d, 100.);
+        b.capacitor(mid, GROUND, 1e-12);
+        b.add_osdi_instance(
+            "bsim4_ecl",
+            &[],
+            &[],
+            &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+            &[d, g, GROUND, GROUND],
+            27.,
+        )?;
+        let c = b.build()?;
+        for mx in [false, true] {
+            let config = Config {
+                method: crate::Method::Gear2,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                reduced_newton: true,
+                chord_depth: 3,
+                tral: mx.then_some(TralConfig {
+                    rho_v: crate::tral::MX_RADIUS,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut warm = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+            let mut timings = crate::profiling::StageTimings::default();
+            timings.measure(|| warm.advance(3. * h))?;
+            assert!(warm.circuit.newton_timing().condensed_rows > 0);
+            let mark = warm.snapshot()?;
+            let mut bytes = vec![];
+            warm.save_analog(&mut bytes)?;
+            let (mut cold, _) =
+                Simulator::from_analog_checkpoint(c.worker_clone()?, config, true, &bytes[..])?;
+            let advance = |sim: &mut Simulator| -> Result<_> {
+                sim.advance(7. * h)?;
+                let bits = sim
+                    .x
+                    .iter()
+                    .chain(sim.accepted_charge())
+                    .chain(sim.accepted_qdot())
+                    .chain(sim.accepted_osdi_states(0).unwrap())
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>();
+                Ok((bits, sim.trajectory_hash))
+            };
+            let expected = advance(&mut warm)?;
+            assert_eq!(advance(&mut cold)?, expected);
+            warm.restore(&mark)?;
+            assert_eq!(advance(&mut warm)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_bsim4_probe_packs_misses_and_keeps_the_full_anchor() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = anchor_builder();
+        // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
+        unsafe { b.load_osdi_library(&path)? };
+        let [d, g, moving] = ["d", "g", "moving"].map(|name| b.node(name));
+        let count = 2 * REDUCED_CHUNK + 1;
+        for j in 0..count {
+            b.add_osdi_instance(
+                "bsim4_ecl",
+                &[],
+                &[],
+                &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+                &[d, if j % 3 == 1 { moving } else { g }, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let passive = b.node("passive");
+        for node in [d, g, moving, passive] {
+            b.resistor(node, GROUND, 1.);
+        }
+        let c = b.build()?;
+        // The toolchain receipt is independent of the library content
+        // fingerprint. A mixed bank must bind the actual eligible lanes.
+        let hash = || {
+            let mut params = crate::fingerprint::Digest::new();
+            c.hash_probe_eligibility(&mut params);
+            params.0
+        };
+        let pool = c
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .pool
+            .clone();
+        let all = hash();
+        let first = pool.lock().unwrap().strict[0].take();
+        let mixed = hash();
+        assert_ne!(mixed, all);
+        pool.lock().unwrap().strict[0] = first;
+        assert_eq!(hash(), all);
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true, true, true, false],
+            &[Some(1), Some(2), Some(0), None],
+            &[],
+        );
+        let mut reference = None;
+        for workers in [1, 12, 20] {
+            let c = c.worker_clone()?;
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            n.set_workers(workers);
+            n.begin_trial(
+                TralConfig {
+                    rho_v: crate::tral::MX_RADIUS,
+                    ..Default::default()
+                },
+                None,
+                1.,
+                false,
+            );
+            let mut scratch = ReducedScratch {
+                probe_tolerances: Some(c.core.tolerances),
+                ..Default::default()
+            };
+            let mut jac = Matrix::new(3);
+            let k = 1e9;
+            let base = [0.75, 0.31, 0.75];
+            let stamp = |n: &mut Native, s: &mut ReducedScratch, x: &[f64], jac, t| {
+                let mut rhs = [0.; 3];
+                plan.evaluate_and_stamp_reduced(
+                    n,
+                    s,
+                    ReducedStep {
+                        x,
+                        private: &[],
+                        t,
+                        k,
+                        gmin: c.core.gmin,
+                        mode: EvalMode {
+                            limit: true,
+                            ..EvalMode::SAMPLE
+                        },
+                    },
+                    jac,
+                    &mut rhs,
+                )
+                .map(|_| rhs)
+            };
+            let epochs = |n: &Native| {
+                n.pool
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .map(|a| a.snapshot_states().epoch())
+                    .collect::<Vec<_>>()
+            };
+            stamp(n, &mut scratch, &base, Some(&mut jac), 1.)?;
+            assert!(n.can_probe_reduced(&scratch));
+            let start = epochs(n);
+            let mut trace = Vec::new();
+            assert_eq!(
+                scratch.physical.devices[0].probe.as_ref().unwrap().radius,
+                0.
+            );
+            for dv in [1e-7, -2e-7] {
+                let x = [base[0] + 3e-3, base[1], base[2] + dv];
+                let rhs = stamp(n, &mut scratch, &x, None, 1.)?;
+                trace.extend(rhs.map(f64::to_bits));
+                let now = epochs(n);
+                for j in 0..count {
+                    assert_eq!(now[j] == start[j], j % 3 != 1);
+                }
+                assert_eq!(scratch.probe_anchor_hits, (count - count / 3) as u64);
+                assert_eq!(scratch.probe_anchor_misses, (count / 3) as u64);
+                for j in 0..count {
+                    let batch = &scratch.probe_history[j / REDUCED_CHUNK];
+                    assert_eq!(batch.images[j % REDUCED_CHUNK].is_some(), j % 3 == 1);
+                }
+                scratch.restore_probe(n)?;
+                assert_eq!(epochs(n), start);
+                let anchor = scratch.physical.devices[0].probe.as_ref().unwrap();
+                assert!((2e-7..=PROBE_CEILING).contains(&anchor.radius));
+                assert_eq!(anchor.rows[1][0], base[2]);
+                let slopes = &scratch.physical.devices[0];
+                let mut expected = anchor.rows[..2]
+                    .iter()
+                    .map(|row| row[1])
+                    .collect::<Vec<_>>();
+                let arenas = n.pool.lock().unwrap();
+                let scatter = arenas.devices[0].scatter();
+                for j in scatter.active_jacobian_indices() {
+                    let (r, col) = scatter.jacobian[j];
+                    let change =
+                        x[plan.binding(0)[col as usize] as usize] - anchor.rows[col as usize][0];
+                    expected[r as usize] += slopes.combined[j] * change;
+                }
+                assert_eq!(n.devices[0].local, expected);
+            }
+            let stats = n.tral_arena_stats();
+            assert_eq!(stats[0].latent_hits, 2);
+            assert_eq!(stats[1].latent_hits, 0);
+            let before = epochs(n);
+            stamp(n, &mut scratch, &base, None, 2.)?;
+            assert!(epochs(n).iter().zip(before).all(|(&a, b)| a > b));
+            assert_eq!(reference.get_or_insert_with(|| trace.clone()), &trace);
+        }
+        // No latent devices at trial entry. The moving lane misses the
+        // residual probe, then hits Taylor at the expanded endpoint.
+        let mut reference = None;
+        for workers in [1, 12, 20] {
+            let mut c = c.worker_clone()?;
+            c.reduced_newton = true;
+            c.chord_depth = 3;
+            c.set_osdi_workers(workers);
+            c.configure_tral(Some(TralConfig {
+                rho_v: crate::tral::MX_RADIUS,
+                ..Default::default()
+            }));
+            c.begin_tral(None, 1., false);
+            let mut timings = crate::profiling::StageTimings::default();
+            let (y, report) = timings
+                .measure(|| c.reduced_stage(1., &[0.; 4], 1., &[0., 0., 3e-3, 0.]))?
+                .unwrap();
+            {
+                let w = c.workspace.lock().unwrap();
+                let profile = w.reduced_profile.as_ref().unwrap();
+                assert!(profile.probe_anchor_hits > 0 && profile.probe_anchor_misses > 0);
+            }
+            let stats = c.tral_arena_stats();
+            assert!(stats[0].latent_hits > 0 && stats[0].active_evals >= 2);
+            assert_eq!(stats[1].latent_hits, 1);
+            let image = c.finish_tral().unwrap();
+            assert!(image.anchors[1].is_none());
+            assert!(image.limiter_biases.iter().any(|(i, _)| *i == 1));
+            let decoded = TralImage::unpack(&c, &image.pack())?;
+            assert_eq!(decoded.limiter_biases, image.limiter_biases);
+            let balance = report.balance.unwrap();
+            let bits = y
+                .iter()
+                .chain(&balance.flow)
+                .chain(&balance.builtin_charge)
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_bsim4_reduced_and_locked_replay_zero_ulp() -> Result<()> {
+        let Some((path, trusted)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let newton = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        for count in [1, 4 * REDUCED_CHUNK + 1] {
+            let mut b = anchor_builder();
+            // SAFETY: the offline Berkeley fixture implements the OSDI descriptor.
+            unsafe { b.load_osdi_library(&path)? };
+            let d = b.node("d");
+            let g = b.node("g");
+            for _ in 0..count {
+                b.add_osdi_instance(
+                    "bsim4_ecl",
+                    &[],
+                    &[],
+                    &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+                    &[d, g, GROUND, GROUND],
+                    27.,
+                )?;
+            }
+            let c = b.build()?;
+            let plan = ReducedDevicePlan::build(&c.core, &[true; 2], &[Some(1), Some(0)], &[]);
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            n.set_workers(4);
+            let pool = n.pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            if !trusted {
+                assert!(arenas.strict.is_empty());
+                continue;
+            }
+            assert_eq!(arenas.strict.len(), count);
+            assert!(n.arena_stats.is_empty());
+            let gmin = c.core.gmin;
+            let x = [0.31, 0.75];
+            let red = [x[1], x[0]];
+            let mut scratch = ReducedScratch::default();
+            let mut reduced = |a: &mut Arenas, k| {
+                reduced_bits(
+                    &plan,
+                    a,
+                    &mut scratch,
+                    ReducedStep {
+                        x: &red,
+                        private: &[],
+                        t: 1.,
+                        k,
+                        gmin,
+                        mode: newton,
+                    },
+                )
+            };
+            let bits = |n: &Native, a: &Arenas| {
+                n.f.iter()
+                    .chain(&n.q)
+                    .chain(&n.lr)
+                    .chain(&n.lq)
+                    .chain(&n.local_charge)
+                    .chain(&n.current_scale)
+                    .chain(a.devices.iter().flat_map(OsdiArena::state_slice))
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let epoch = |a: &Arenas| a.devices[0].snapshot_states().epoch();
+            let initial = arenas.snapshots();
+            arenas.workers = 1;
+            let first = reduced(&mut arenas, 1e9)?;
+            arenas.workers = 4;
+            let loaded = epoch(&arenas);
+            arenas.restore(&initial)?;
+            assert_eq!(first, reduced(&mut arenas, 1e9)?);
+            // Newton always reloads the derivatives.
+            assert!(epoch(&arenas) > loaded);
+            // Prime stationary inputs. The full and reduced views have
+            // opposite row numbering, but the local key must be identical.
+            n.eval_locked(0., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            n.eval_locked(1., &x, newton, gmin, true, &mut arenas)?;
+            assert!(!n.limited && !n.has_limit_correction());
+            let stationary = epoch(&arenas);
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(epoch(&arenas), stationary);
+            let endpoint = bits(n, &arenas);
+            let refolded = reduced(&mut arenas, 2e9)?;
+            let loaded = epoch(&arenas);
+            assert!(loaded > stationary);
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(epoch(&arenas), loaded);
+            assert_eq!(bits(n, &arenas), endpoint);
+            assert!(arenas.newton_at.is_none());
+            assert_eq!(n.tral_stats.latent_hits, 2 * count as u64);
+            assert!(n.tral_arena_stats().iter().all(|s| s.latent_hits == 2));
+            let strict = std::mem::take(&mut arenas.strict);
+            assert_eq!(refolded, reduced(&mut arenas, 2e9)?);
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(bits(n, &arenas), endpoint);
+            assert!(epoch(&arenas) > loaded);
+
+            // Disturb just the first local pin in the saved witness.
+            // All other lanes, including a partial last batch, still hit.
+            arenas.strict = strict;
+            assert_eq!(refolded, reduced(&mut arenas, 2e9)?);
+            arenas.strict[0].as_mut().unwrap().rows[0] = x[0].next_up();
+            let old = epoch(&arenas);
+            let before = n.tral_stats;
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert!(epoch(&arenas) > old);
+            assert_eq!(bits(n, &arenas), endpoint);
+            assert_eq!(n.tral_stats.active_evals - before.active_evals, 1);
+            assert_eq!(
+                n.tral_stats.latent_hits - before.latent_hits,
+                count as u64 - 1
+            );
+            let stats = n.tral_arena_stats();
+            assert_eq!(stats[0].latent_hits, 2);
+            assert!(stats[1..].iter().all(|s| s.latent_hits == 3));
+            assert_eq!(
+                stats.iter().map(|s| s.active_evals).sum::<u64>(),
+                n.tral_stats.active_evals
+            );
+            assert_eq!(refolded, reduced(&mut arenas, 2e9)?);
+            // A probe can touch limiter state without changing generation.
+            n.clear_endpoint();
+            let old = epoch(&arenas);
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert!(epoch(&arenas) > old);
+            for (t, y, g) in [
+                (1_f64.next_up(), x, gmin),
+                (1., x, gmin.next_up()),
+                (1., [x[0], x[1].next_up()], gmin),
+            ] {
+                reduced(&mut arenas, 2e9)?;
+                let old = epoch(&arenas);
+                n.eval_locked(t, &y, EvalMode::SAMPLE, g, false, &mut arenas)?;
+                assert!(epoch(&arenas) > old);
+            }
+            reduced(&mut arenas, 2e9)?;
+            // Save and restore may leave the same state bits but must
+            // revoke the cross-mode witness. A DC pass also revokes it.
+            n.save_chord_history(&mut arenas)?;
+            n.restore_chord_history(&mut arenas)?;
+            assert!(arenas.newton_at.is_none());
+            assert_eq!(refolded, reduced(&mut arenas, 2e9)?);
+            let dc = EvalMode {
+                analysis: Analysis::Dc,
+                ..EvalMode::SAMPLE
+            };
+            n.eval_locked(1., &x, dc, gmin, false, &mut arenas)?;
+            assert!(arenas.newton_at.is_none());
+
+            // Reverse history always needs the unlimited reconstruction.
+            let reverse = [-0.23, 0.71];
+            n.eval_locked(1., &reverse, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            n.eval_locked(1., &reverse, newton, gmin, true, &mut arenas)?;
+            assert!(!n.limited && !n.has_limit_correction());
+            let old = epoch(&arenas);
+            n.eval_locked(1., &reverse, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert!(epoch(&arenas) > old);
+            n.eval_locked(2., &reverse, newton, gmin, true, &mut arenas)?;
+            let old = epoch(&arenas);
+            n.eval_locked(2., &reverse, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert!(epoch(&arenas) > old);
+
+            for (v, gmin, mode) in [
+                ([x[0], x[1].next_up()], gmin, newton),
+                ([0., x[1]], gmin, newton),
+                ([-0., x[1]], gmin, newton),
+                ([-0., x[1]], gmin.next_up(), newton),
+                (
+                    [-0., x[1]],
+                    gmin.next_up(),
+                    EvalMode {
+                        init: true,
+                        ..newton
+                    },
+                ),
+            ] {
+                let old = epoch(&arenas);
+                n.eval_locked(1., &v, mode, gmin, true, &mut arenas)?;
+                assert!(epoch(&arenas) > old);
+            }
+            assert!(n.arena_stats.is_empty());
+            assert_eq!(n.tral_arena_stats().len(), count);
+            n.reset_tral_stats(TralStats::default());
+            assert!(n.arena_stats.is_empty());
+            assert_eq!(n.tral_arena_stats(), vec![TralArenaStats::default(); count]);
+
+            // A locked factor hint must not suppress the witness.
+            drop(arenas);
+            let image = TralImage {
+                anchors_image: crate::tral::TralImage {
+                    step: 1,
+                    anchors: vec![None; count].into(),
+                    cooldown_until: None,
+                },
+                limiter_biases: Default::default(),
+            };
+            n.begin_trial(Default::default(), Some(&image), 2., false);
+            let mut arenas = pool.lock().unwrap();
+            assert!(arenas.reduced_trial.upgrade().is_some());
+            n.eval_locked(0., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(refolded, reduced(&mut arenas, 2e9)?);
+            let old = epoch(&arenas);
+            n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(epoch(&arenas), old);
+            assert_eq!(bits(n, &arenas), endpoint);
+            assert_eq!(n.tral_stats.latent_hits, count as u64);
+            assert!(n
+                .tral_arena_stats()
+                .iter()
+                .all(|s| s.latent_hits == 1 && s.active_evals == 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stationary_sample_requires_all_twelve_state_bits() {
+        let states = [-0.; 12];
+        assert!(same_limiter_states(&states, &states));
+        assert!(!same_limiter_states(&states[..11], &states[..11]));
+        for i in 0..12 {
+            let mut changed = states;
+            changed[i] = 0.;
+            assert!(!same_limiter_states(&states, &changed));
+        }
+    }
+
+    #[test]
+    fn sampled_image_restore_is_a_one_shot_with_or_without_bypass() -> Result<()> {
+        for bypass in [false, true] {
+            let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+            b.set_osdi_bypass(bypass);
+            let p = b.node("p");
+            b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+            let c = b.build()?;
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            let (_, image) = n.sample_endpoint(1., &[-0.], c.core.gmin, None, true)?;
+            let image = image.unwrap();
+            let generation = n.pool.lock().unwrap().generation;
+            n.restore(&image)?;
+            assert_eq!(n.pool.lock().unwrap().generation, generation);
+            n.restore(&image)?;
+            assert_eq!(n.pool.lock().unwrap().generation, generation + 1);
+            assert_eq!(
+                n.snapshots()[0].1.state_values()[0].to_bits(),
+                (-0_f64).to_bits()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn first_newton_stamp_skips_only_the_entry_restore() -> Result<()> {
         for workers in [1, 4, 20] {
             let c = mixed_modes()?;
@@ -6428,7 +13601,8 @@ mod tests {
                         );
                     }
                     let n = w.native.as_mut().unwrap();
-                    let reused = allow_reuse && n.reuse_newton_residual(1., &x, &x, gmin, &arenas);
+                    let reused =
+                        allow_reuse && n.reuse_newton_residual(1., &x, &x, gmin, &mut arenas);
                     assert_eq!(reused, allow_reuse && !c.stateful() && n.bypass.is_none());
                     if !reused {
                         n.eval_locked(1., &x, EvalMode::SAMPLE, gmin, false, &mut arenas)?;

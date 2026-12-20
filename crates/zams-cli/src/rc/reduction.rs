@@ -2,7 +2,7 @@ use super::{underflowed, BranchId, Import, Network};
 use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
@@ -243,6 +243,145 @@ impl Network {
             }
         }
         Ok(())
+    }
+}
+
+impl Network {
+    pub(crate) fn branch_count(&self) -> usize {
+        self.resistors.len() + self.capacitors.len()
+    }
+
+    /// Build a separate stamping network for this point. Resolve extraction
+    /// aliases before interning host nodes, and preserve the original network
+    /// for hierarchy binding at subsequent sweep points.
+    pub(crate) fn inline_reduction(
+        extraction: Option<&Self>,
+        passives: &[(&zams_solve::SpiceElement, f64)],
+        protected: &BTreeSet<String>,
+        fmax: f64,
+        workers: usize,
+    ) -> Result<Option<(Self, usize)>> {
+        let mut net = Self::default();
+        if let Some(rc) = extraction {
+            let ids = rc
+                .circuit_names()
+                .into_iter()
+                .map(|name| net.intern(name))
+                .collect::<Result<Vec<_>>>()?;
+            let id = |i: u32| ids[i as usize];
+            net.ports.extend(rc.ports.iter().copied().map(id));
+            for pin in &rc.pins {
+                net.ports.insert(id(pin.node));
+                if let Some(&owner) = rc.names.get(&pin.net) {
+                    net.ports.insert(id(owner));
+                }
+            }
+            net.ports.extend(
+                rc.hierarchical_owners
+                    .iter()
+                    .filter_map(|n| rc.names.get(n).copied())
+                    .map(id),
+            );
+            for &(a, b) in &rc.boundary_shorts {
+                net.ports.extend([id(a), id(b)]);
+                net.boundary_shorts.push((id(a), id(b)));
+            }
+            for &(a, b, r) in &rc.resistors {
+                net.add(true, id(a), id(b), r)?;
+            }
+            for &(a, b, c) in &rc.capacitors {
+                net.add(false, id(a), id(b), c)?;
+            }
+        }
+        for &(e, value) in passives {
+            let a = net.intern(&e.nodes[0])?;
+            let b = net.intern(&e.nodes[1])?;
+            net.add(e.kind == 'r', a, b, value)?;
+        }
+        net.reduce_for_stamp(protected, fmax, workers)
+    }
+
+    fn reduce_for_stamp(
+        mut self,
+        protected: &BTreeSet<String>,
+        fmax: f64,
+        workers: usize,
+    ) -> Result<Option<(Self, usize)>> {
+        let mut fixed = std::mem::take(&mut self.ports);
+        let mut sum_g = vec![0.; self.names.len()];
+        let mut edges = Vec::with_capacity(self.resistors.len() + self.capacitors.len());
+        for &(a, b, r) in &self.resistors {
+            if a != b {
+                let g = r.recip();
+                sum_g[a as usize] += g;
+                sum_g[b as usize] += g;
+                edges.push((a, b, Branch { g, c: 0. }));
+            }
+        }
+        for &(a, b, c) in &self.capacitors {
+            if a != b && c > 0. {
+                edges.push((a, b, Branch { g: 0., c }));
+            }
+        }
+        let ground = self.names.get("0").copied();
+        for (i, name) in self.circuit_names().into_iter().enumerate() {
+            // Count only real incident conductance. Cap-only and floating
+            // charge storage nodes must remain observable even at high fmax.
+            if sum_g[i] < 1e-9
+                || protected.contains(name)
+                || protected.contains(&crate::spice_spelling(name))
+            {
+                fixed.insert(i as u32);
+            }
+        }
+        if let Some(id) = ground {
+            fixed.remove(&id);
+        }
+        if fixed.is_empty() || fixed.len() + usize::from(ground.is_some()) == self.names.len() {
+            return Ok(None);
+        }
+        let ports: Vec<_> = fixed.into_iter().collect();
+        let result = reduce(
+            self.names.len(),
+            &edges,
+            &ports,
+            ground,
+            fmax,
+            1e-4,
+            workers,
+        )?;
+        if result.eliminated == 0 {
+            return Ok(None);
+        }
+        // A fixed port can lose its last incident edge when an entire
+        // dangling star disappears. Network::stamp allocates only live
+        // endpoints, so retain the original in that case.
+        let mut live = vec![false; self.names.len()];
+        for &(a, b, _) in &result.edges {
+            live[a as usize] = true;
+            live[b as usize] = true;
+        }
+        let mut lost = vec![false; self.names.len()];
+        for i in ports {
+            lost[i as usize] = !live[i as usize];
+        }
+        if edges
+            .iter()
+            .any(|&(a, b, _)| lost[a as usize] || lost[b as usize])
+        {
+            return Ok(None);
+        }
+        self.resistors.clear();
+        self.capacitors.clear();
+        for (a, b, branch) in result.edges {
+            if branch.g > 0. {
+                self.add(true, a, b, branch.g.recip())?;
+            }
+            if branch.c > 0. {
+                self.add(false, a, b, branch.c)?;
+            }
+        }
+        Ok(Some((self, result.eliminated)))
     }
 }
 
@@ -539,6 +678,32 @@ mod tests {
         ];
         args.extend(options.iter().map(|s| s.to_string()));
         args
+    }
+
+    #[test]
+    fn inline_ticer_keeps_high_impedance_and_cap_only_nodes() -> Result<()> {
+        let mut net = Network::default();
+        let [gnd, drive, mid, topp, topn, probe] =
+            ["0", "in", "mid", "topp", "topn", "probe"].map(|s| net.id(s).unwrap());
+        net.ports.insert(drive);
+        net.add(true, drive, mid, 10.)?;
+        net.add(true, mid, probe, 10.)?;
+        net.add(true, drive, topp, 2e9)?;
+        net.add(true, topp, topp, 1.)?; // A self-loop contributes no conductance.
+        net.add(false, topp, gnd, 1e-21)?;
+        net.add(false, topn, probe, 1e-12)?;
+        net.add(false, topn, gnd, 1e-12)?;
+        let fixed = BTreeSet::from(["probe".to_owned()]);
+        let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1)?.unwrap();
+        assert_eq!(count, 1);
+        let live: BTreeSet<_> = reduced
+            .resistors
+            .iter()
+            .chain(&reduced.capacitors)
+            .flat_map(|&(a, b, _)| [a, b])
+            .collect();
+        assert_eq!(live, BTreeSet::from([drive, probe, topp, topn, gnd]));
+        Ok(())
     }
 
     #[test]

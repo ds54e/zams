@@ -267,13 +267,31 @@ fn finish_key(
     // Untagged checkpoints retain the original checked-solve fingerprint.
     if circuit.fast_solve() {
         params.words(&[u64::from_le_bytes(*b"FASTSOLV"), 1]);
-        if let Some((radius, theta)) = circuit.affine_probe_limits() {
-            params.words(&[
-                u64::from_le_bytes(*b"AFFPROBE"),
-                radius.to_bits(),
-                theta.to_bits(),
-            ]);
+    }
+    // The next step takes its residual math from config and the latched
+    // batch policy. Version both scalar and direct-current reduced paths.
+    if config.reduced_newton {
+        let fast = zams_osdi::MappedStamp::fast_residual_enabled(config.reduced_newton);
+        params.words(&[u64::from_le_bytes(*b"REDRESI1"), fast as u64]);
+        if !matches!(config.backend, Backend::Schur { .. }) {
+            circuit.hash_probe_eligibility(&mut params);
         }
+    }
+    if let Some((radius, theta)) = circuit.affine_probe_limits(config.condense) {
+        let (sample_radius, sample_theta) = circuit.sample_probe_limits();
+        params.words(&[
+            u64::from_le_bytes(*b"AFFPROBE"),
+            radius.to_bits(),
+            theta.to_bits(),
+            u64::from_le_bytes(*b"PUREPRB1"),
+            radius.min(sample_radius).to_bits(),
+            theta.min(sample_theta).to_bits(),
+        ]);
+    }
+    // Unset and explicit zero can both disable cross-stage prediction,
+    // while only the former enables the default interior Newton radius.
+    if let Some(radius) = circuit.interior_probe_radius(config.condense) {
+        params.words(&[u64::from_le_bytes(*b"INTPROBE"), radius.to_bits()]);
     }
     if config.step_ladder {
         params.words(&[u64::from_le_bytes(*b"STEPGRID"), 8]);
@@ -287,6 +305,19 @@ fn finish_key(
     }
     if config.condense {
         params.words(&[u64::from_le_bytes(*b"CONDENSE"), 1]);
+    }
+    // Keep full Newton checkpoints compatible while distinguishing the request
+    // even when the solver falls back to full Newton.
+    if config.reduced_newton {
+        params.words(&[u64::from_le_bytes(*b"REDNEWTO"), 1]);
+        // Match Simulator::reduced_step_control so inactive requests keep the old key.
+        if config.reduced_step_control
+            && config.adaptive
+            && config.noise_seed().is_none()
+            && circuit.drivers.is_empty()
+        {
+            params.word(u64::from_le_bytes(*b"REDSTEP1"));
+        }
     }
     // Explicit certified TRAL can have identical settings without Newton bypass.
     if circuit.checkpoint_osdi_bypass() {
@@ -321,6 +352,12 @@ impl Simulator {
         let (layout_hash, static_params_hash) =
             key(&self.circuit, &self.config, &self.guards, true)?;
         let a = self.current_sample()?;
+        if self.config.reduced_newton && !matches!(self.config.backend, Backend::Schur { .. }) {
+            if let Some(image) = &a.native {
+                self.circuit
+                    .checkpoint_tangents(self.time, &self.x, a.tral.as_ref(), image)?;
+            }
+        }
         let cp = PortableCheckpoint {
             layout_hash,
             static_params_hash,
@@ -409,6 +446,53 @@ impl Simulator {
             tral,
         ))
     }
+}
+
+#[test]
+fn checkpoint_rejects_crossing_reduced_newton_modes() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1\nC1 x 0 1u")?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
+    let full = sim.checkpoint(&[])?;
+    sim.config.reduced_newton = true;
+    let reduced = sim.checkpoint(&[])?;
+    assert_eq!(full.layout_hash(), reduced.layout_hash());
+    assert_ne!(full.static_params_hash(), reduced.static_params_hash());
+    assert!(sim.resume(&full).is_err());
+    sim.resume(&reduced)?;
+    sim.config.reduced_newton = false;
+    assert!(sim.resume(&reduced).is_err());
+    sim.resume(&full)?;
+    Ok(())
+}
+
+#[test]
+fn checkpoint_rejects_mismatched_reduced_step_control() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1\nC1 x 0 1u")?,
+        Config {
+            reduced_newton: true,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let standard = sim.checkpoint(&[])?;
+    sim.config.reduced_step_control = true;
+    assert!(sim.resume(&standard).is_err());
+    let reduced = sim.checkpoint(&[])?;
+    sim.resume(&reduced)?;
+    sim.config.reduced_step_control = false;
+    assert!(sim.resume(&reduced).is_err());
+    sim.resume(&standard)?;
+
+    sim.config.adaptive = false;
+    let fixed = sim.checkpoint(&[])?;
+    sim.config.reduced_step_control = true;
+    sim.resume(&fixed)
 }
 
 #[test]

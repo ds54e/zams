@@ -11,11 +11,11 @@ mod qualification;
 use crate::abi::*;
 use crate::library::{Accept, JacobianSource, Model, Parameter, invalid};
 use crate::{OsdiError, OsdiInitErrorReport, OsdiLibrary, PurityReport, Result, ScatterMap};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamScope {
@@ -81,6 +81,35 @@ pub enum MappedStamp {
     /// Transient Newton with the same coefficient and chord behavior as
     /// [`OsdiArena::eval_transient_stamp`].
     Transient(f64),
+}
+
+// Keep the three output shapes exhaustively matchable by scalar callers.
+// The second field selects a batch implementation, not a new output shape.
+type BatchStamp = (MappedStamp, bool);
+
+impl From<MappedStamp> for BatchStamp {
+    fn from(stamp: MappedStamp) -> Self {
+        (stamp, false)
+    }
+}
+
+impl MappedStamp {
+    /// Request direct SKY130 currents on eligible Berkeley BSIM4 lanes.
+    /// Charge and limiter history retain their ordinary residual rounding.
+    #[allow(non_upper_case_globals)]
+    pub const FastResidual: BatchStamp = (Self::Residual, true);
+
+    /// The scalar fallback always evaluates ordinary residuals.
+    pub fn fast_residual_enabled(reduced_newton: bool) -> bool {
+        reduced_newton && OsdiArena::batch_policy() != BatchPolicy::Scalar
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BatchPolicy {
+    Scalar,
+    Berkeley,
+    Native,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -243,12 +272,6 @@ impl Storage {
         // doubles in this instance's region. Writes require a mutable arena.
         unsafe { std::slice::from_raw_parts(self.buffer_ptr(b), b.len) }
     }
-    fn clear_stamp(&mut self, last: StampBuffer) {
-        let bytes = last.off + last.len * size_of::<f64>();
-        // SAFETY: the stamp starts at F and contains only this instance's
-        // additive loader targets and their alignment padding.
-        unsafe { self.memory.ptr::<u8>(self.stamp_base).write_bytes(0, bytes) }
-    }
     fn copy(&mut self, a: Buffer, b: Buffer) {
         debug_assert_eq!(a.len, b.len);
         unsafe { ptr::copy_nonoverlapping(self.buffer_ptr(a), self.buffer_ptr(b), a.len) }
@@ -323,6 +346,7 @@ enum Value {
 pub struct OsdiModel {
     setup_conditions: Option<(u64, u64)>,
     storage: Arc<Allocation>,
+    sizes: Mutex<HashSet<Arc<Vec<u64>>>>,
     settings: Vec<Setting>,
 }
 
@@ -331,9 +355,33 @@ impl OsdiModel {
         Ok(Arc::new(Self {
             storage: Allocation::new(bytes.max(1))?,
             setup_conditions: None,
+            sizes: Mutex::default(),
             settings: Vec::new(),
         }))
     }
+    // Each size image contains W, L, NF and the derived thermal fields.
+    // Compare all bits so different temperatures or instance corrections
+    // never alias. Only the set and live arenas own these fixed buffers.
+    fn intern_size(&self, words: Vec<u64>) -> Arc<Vec<u64>> {
+        let mut sizes = self.sizes.lock().unwrap();
+        if let Some(existing) = sizes.get(&words) {
+            return existing.clone();
+        }
+        let size = Arc::new(words);
+        sizes.insert(size.clone());
+        size
+    }
+
+    fn release_size(&self, size: Arc<Vec<u64>>) {
+        let mut sizes = self.sizes.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize both the count check and decrement with interning and
+        // other drops, so two concurrent final owners cannot miss eviction.
+        if Arc::strong_count(&size) == 2 {
+            sizes.remove(&size);
+        }
+        drop(size);
+    }
+
     /// Aligned native model blob size. Count once across arenas sharing this model.
     pub fn storage_bytes(&self) -> usize {
         self.storage.words.len() * size_of::<CacheLine>()
@@ -421,7 +469,7 @@ impl ModelCache {
 }
 
 /// Configure model defaults and instance overrides before native setup.
-pub struct InstanceBuilder(OsdiArena);
+pub struct InstanceBuilder(OsdiArena, Vec<Setting>);
 
 /// Immutable model and layout of a configured instance, for building private
 /// workers. Native setup still runs for every instance and may change its layout.
@@ -537,7 +585,9 @@ pub struct OsdiArena {
     // only when an image can actually escape this arena.
     owner: std::cell::OnceCell<Arc<()>>,
     strings: Option<Box<InstanceStrings>>,
-    settings: Vec<Setting>,
+    // Freeze the builder's replay log to keep the size owner within three cache lines.
+    settings: Box<[Setting]>,
+    shared_size: Option<Arc<Vec<u64>>>,
     temperature: f64,
     report: Option<Arc<PurityReport>>,
     gmin: f64,
@@ -547,6 +597,14 @@ pub struct OsdiArena {
 // contract permits thread migration. Raw pointers prevent Sync and all calls
 // (including access) require exclusive mutable access.
 unsafe impl Send for OsdiArena {}
+
+impl Drop for OsdiArena {
+    fn drop(&mut self) {
+        if let Some(size) = self.shared_size.take() {
+            self.configured_model.release_size(size);
+        }
+    }
+}
 
 fn with_paras<T>(gmin: f64, tnom: f64, f: impl FnOnce(&mut OsdiSimParas) -> T) -> T {
     let mut names = [
@@ -657,7 +715,7 @@ impl InstanceBuilder {
         // Resolve this once per arena, including on the qualification path.
         let descriptor = &lib.models[id].name;
         let combine_psp = lib.is_pinned_psp103(descriptor);
-        Self(OsdiArena {
+        let arena = OsdiArena {
             configured_model: model,
             storage,
             current: true,
@@ -676,14 +734,16 @@ impl InstanceBuilder {
             epoch: 0,
             last_issued_epoch: 0,
             strings: None,
-            settings: vec![],
+            settings: Box::default(),
+            shared_size: None,
             temperature: 300.15,
             scatter,
             report: None,
             tnom: 300.15,
             gmin: 1e-12,
             lib: lib.clone(),
-        })
+        };
+        Self(arena, Vec::new())
     }
     pub fn node_names(&self) -> &[String] {
         self.0.node_names()
@@ -821,7 +881,7 @@ impl InstanceBuilder {
                 .expect("unpublished builder model")
                 .settings
                 .push(setting),
-            ParamScope::Instance => self.0.settings.push(setting),
+            ParamScope::Instance => self.1.push(setting),
         }
         Ok(())
     }
@@ -916,6 +976,7 @@ impl InstanceBuilder {
         gmin: f64,
     ) -> Result<OsdiArena> {
         let mut a = self.0;
+        a.settings = self.1.into_boxed_slice();
         a.temperature = temperature;
         a.tnom = tnom;
         a.gmin = gmin;
@@ -953,6 +1014,17 @@ impl InstanceBuilder {
             for i in 0..m.nodes.len() {
                 map.add(i).write(i as u32)
             }
+            // V1 gives the native setup callback private zeroed scratch.
+            // The loader validated the trailing pointer slot and alignment.
+            let mut size = Vec::<u64>::new();
+            if m.shared_size_words != 0 {
+                size.try_reserve_exact(m.shared_size_words)
+                    .map_err(|e| OsdiError::LayoutMismatch(e.to_string()))?;
+                size.resize(m.shared_size_words, 0);
+                a.storage
+                    .ptr::<Data>(m.inst_bytes - size_of::<Data>())
+                    .write(size.as_mut_ptr().cast());
+            }
             with_paras(gmin, tnom, |paras| {
                 setup_status("instance", |out| {
                     (m.setup_instance)(
@@ -966,6 +1038,13 @@ impl InstanceBuilder {
                     )
                 })
             })?;
+            if !size.is_empty() {
+                let shared = a.configured_model.intern_size(size);
+                a.storage
+                    .ptr::<Data>(m.inst_bytes - size_of::<Data>())
+                    .write(shared.as_ptr().cast_mut().cast());
+                a.shared_size = Some(shared);
+            }
             let collapsed = if m.pairs.is_empty() {
                 &[]
             } else {
@@ -1142,10 +1221,15 @@ impl OsdiArena {
             && self.num_states() == 0
             && self.purity_report().purity == crate::Purity::Pure
             && other.purity_report().purity == crate::Purity::Pure
-            && self.temperature.to_bits() == other.temperature.to_bits()
-            && self.scatter.terminals == other.scatter.terminals
-            && self.scatter.node_mapping == other.scatter.node_mapping
-            && self.scatter.collapse_bits == other.scatter.collapse_bits
+            && self.same_instance_setup(other)
+    }
+
+    fn same_instance_setup(&self, other: &Self) -> bool {
+        self.temperature.to_bits() == other.temperature.to_bits()
+            && (Arc::ptr_eq(&self.scatter, &other.scatter)
+                || (self.scatter.terminals == other.scatter.terminals
+                    && self.scatter.node_mapping == other.scatter.node_mapping
+                    && self.scatter.collapse_bits == other.scatter.collapse_bits))
             && self
                 .settings
                 .iter()
@@ -1175,9 +1259,12 @@ impl OsdiArena {
 
     fn restore_state_buffer(&mut self, current: bool, values: &[f64]) {
         let state = self.model().layout.state[current as usize];
-        // The state buffer is disjoint from the native instance and owned by this arena.
+        self.buffer_mut(state).copy_from_slice(values);
+    }
+
+    fn buffer_mut<const STAMP: bool>(&mut self, state: Buffer<STAMP>) -> &mut [f64] {
+        // SAFETY: like Storage::values, with exclusive access to this arena's region.
         unsafe { std::slice::from_raw_parts_mut(self.storage.buffer_ptr(state), state.len) }
-            .copy_from_slice(values);
     }
     /// Whether the model descriptor declares a dependence on absolute time.
     pub fn model_uses_abstime(&self) -> bool {
@@ -1196,6 +1283,13 @@ impl OsdiArena {
     pub fn num_states(&self) -> usize {
         self.model().states
     }
+
+    /// Borrows the active OSDI state buffer without copying it. The slice is
+    /// empty for models that declare no states.
+    pub fn state_slice(&self) -> &[f64] {
+        self.state_values()
+    }
+
     /// Whether rollback needs only OSDI state and voltages. Native outputs
     /// are then scratch, valid until the next evaluation. The Berkeley shim
     /// rejects nonzero trnqsMod and acnqsMod before publishing an instance.
@@ -2026,9 +2120,10 @@ impl OsdiArena {
         time: f64,
         flags: u32,
         gmin: f64,
-        stamp: MappedStamp,
+        stamp: impl Into<BatchStamp>,
     ) -> Result<InstanceEvalOutput<'_>> {
         self.gather(x, rows, |i| i as usize)?;
+        let (stamp, _) = stamp.into();
         match stamp {
             MappedStamp::Transient(k) => self.eval_transient_prepared(time, flags, gmin, k),
             _ => {
@@ -2040,6 +2135,44 @@ impl OsdiArena {
 
     // Limit temporary lane storage independently of the solver's reduction tree.
     const BATCH_WIDTH: usize = 16;
+
+    fn replayable_finger(&self) -> bool {
+        // Private nodes can have different circuit indices. same_finger
+        // compares every gathered voltage in compact descriptor order.
+        self.report
+            .as_ref()
+            .is_some_and(|report| report.periodic_memoryless() && report.limiter_replays)
+    }
+
+    // One V1 call fixes the descriptor, evaluation flags, time, gmin and
+    // nominal temperature. The configured card also fixes setup gmin.
+    fn same_finger(&self, other: &Self) -> bool {
+        let bits = |v: &f64| v.to_bits();
+        Arc::ptr_eq(&self.configured_model, &other.configured_model)
+            && other.replayable_finger()
+            && self.active_nodes == other.active_nodes
+            && self.storage.values(self.input())[..self.active_nodes()]
+                .iter()
+                .map(bits)
+                .eq(other.storage.values(other.input())[..other.active_nodes()]
+                    .iter()
+                    .map(bits))
+            && self
+                .state_values()
+                .iter()
+                .map(bits)
+                .eq(other.state_values().iter().map(bits))
+            && self.same_instance_setup(other)
+    }
+
+    // The source has already committed its next state. Keep this finger's
+    // own solve, scatter, native pointers and snapshot identity.
+    fn replay_finger(&mut self, source: &Self, mode: EvalMode) {
+        self.restore_state_values(source.state_values());
+        let stamp = self.stamp_buffer(mode);
+        self.buffer_mut(stamp)
+            .copy_from_slice(source.storage.values(stamp));
+    }
 
     fn prepare_lane(&mut self, mode: EvalMode) -> BatchLane {
         let (inst, model) = self.data();
@@ -2060,10 +2193,11 @@ impl OsdiArena {
         }
     }
 
-    /// Evaluate compact row bindings in instance order. Native V1 batching
-    /// defaults to off until v0.6.2. Set `ZAMS_OSDI_BATCH=1` before the first
-    /// call to enable it process-wide, or use [Self::eval_mapped_batch_with_native]
-    /// for per-call control.
+    /// Evaluate compact row bindings in instance order. Only the stateless
+    /// 12-state Berkeley BSIM4 adapter batches by default. Set `ZAMS_OSDI_BATCH=1`
+    /// before the first call to opt in other V1 callbacks, or `0` to force
+    /// scalar execution. See [Self::eval_mapped_batch_with_native] for per-call control.
+    /// [MappedStamp::FastResidual] selects direct SKY130 currents for this call.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_mapped_batch<'a, 'r>(
         arenas: &'a mut [Self],
@@ -2072,10 +2206,10 @@ impl OsdiArena {
         time: f64,
         flags: u32,
         gmin: f64,
-        stamp: MappedStamp,
+        stamp: impl Into<BatchStamp>,
         emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
-        Self::eval_mapped_batch_with_native(
+        Self::eval_batch_slice(
             arenas,
             x,
             bindings,
@@ -2083,15 +2217,36 @@ impl OsdiArena {
             flags,
             gmin,
             stamp,
-            Self::native_batches(),
+            Self::batch_policy(),
             emit,
         )
     }
 
-    fn native_batches() -> bool {
-        static NATIVE: LazyLock<bool> =
-            LazyLock::new(|| std::env::var("ZAMS_OSDI_BATCH").as_deref() == Ok("1"));
-        *NATIVE
+    fn batch_policy() -> BatchPolicy {
+        static POLICY: LazyLock<BatchPolicy> =
+            LazyLock::new(|| match std::env::var("ZAMS_OSDI_BATCH").as_deref() {
+                Ok("1") => BatchPolicy::Native,
+                Err(std::env::VarError::NotPresent) => BatchPolicy::Berkeley,
+                _ => BatchPolicy::Scalar,
+            });
+        *POLICY
+    }
+
+    /// Drain a selection in ascending device order for eval_mapped_batch_indexed.
+    /// Only set bits access the arena table. A caller can dispatch several
+    /// disjoint flag groups without scanning holes or renumbering bindings.
+    pub fn packed_lanes<'a>(
+        arenas: &mut [Option<&'a mut Self>],
+        mut mask: u32,
+    ) -> impl Iterator<Item = (usize, &'a mut Self)> {
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some((i, arenas[i].take().expect("missing active OSDI lane")))
+        })
     }
 
     /// Evaluate selected, disjoint arenas in iterator order. The original
@@ -2105,7 +2260,7 @@ impl OsdiArena {
         time: f64,
         flags: u32,
         gmin: f64,
-        stamp: MappedStamp,
+        stamp: impl Into<BatchStamp>,
         emit: impl FnMut(usize, InstanceEvalOutput<'a>),
     ) -> Result<()> {
         Self::eval_batch_impl(
@@ -2116,7 +2271,7 @@ impl OsdiArena {
             flags,
             gmin,
             stamp,
-            Self::native_batches(),
+            Self::batch_policy(),
             emit,
         )
     }
@@ -2130,12 +2285,48 @@ impl OsdiArena {
     pub fn eval_mapped_batch_with_native<'a, 'r>(
         arenas: &'a mut [Self],
         x: &[f64],
+        bindings: impl ExactSizeIterator<Item = &'r [u32]>,
+        time: f64,
+        flags: u32,
+        gmin: f64,
+        stamp: impl Into<BatchStamp>,
+        native: bool,
+        emit: impl FnMut(InstanceEvalOutput<'a>),
+    ) -> Result<()> {
+        let policy = if native {
+            BatchPolicy::Native
+        } else {
+            BatchPolicy::Scalar
+        };
+        // Preserve the legacy opt-in for callers explicitly overriding the
+        // batch policy. Solver batches select their own mode per request.
+        let (stamp, fast) = stamp.into();
+        let fast = fast
+            || (matches!(stamp, MappedStamp::Residual)
+                && std::env::var_os("ZAMS_BSIM4_FAST_RESIDUAL").is_some_and(|v| v == "1"));
+        Self::eval_batch_slice(
+            arenas,
+            x,
+            bindings,
+            time,
+            flags,
+            gmin,
+            (stamp, fast),
+            policy,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_batch_slice<'a, 'r>(
+        arenas: &'a mut [Self],
+        x: &[f64],
         mut bindings: impl ExactSizeIterator<Item = &'r [u32]>,
         time: f64,
         flags: u32,
         gmin: f64,
-        stamp: MappedStamp,
-        native: bool,
+        stamp: impl Into<BatchStamp>,
+        policy: BatchPolicy,
         mut emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
         let wrong_count = || OsdiError::LayoutMismatch("wrong batch binding count".into());
@@ -2152,7 +2343,7 @@ impl OsdiArena {
             flags,
             gmin,
             stamp,
-            native,
+            policy,
             |_, out| emit(out),
         )
     }
@@ -2165,11 +2356,12 @@ impl OsdiArena {
         time: f64,
         flags: u32,
         gmin: f64,
-        stamp: MappedStamp,
-        native: bool,
+        stamp: impl Into<BatchStamp>,
+        policy: BatchPolicy,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>),
     ) -> Result<()> {
-        if !native {
+        let (stamp, fast_residual) = stamp.into();
+        if policy == BatchPolicy::Scalar {
             for (i, a) in arenas {
                 emit(
                     i,
@@ -2179,8 +2371,15 @@ impl OsdiArena {
             return Ok(());
         }
         let mut arenas = arenas.peekable();
-        while let Some((_, first)) = arenas.peek() {
-            let Some(eval) = first.lib.eval_batch else {
+        while let Some((first_index, first)) = arenas.peek() {
+            // Check each run independently, including mixed libraries and indexed gaps.
+            let berkeley =
+                first.num_states() == 12 && first.stateless_instance() && first.is_berkeley_bsim4();
+            let Some(eval) = first
+                .lib
+                .eval_batch
+                .filter(|_| berkeley || policy == BatchPolicy::Native)
+            else {
                 let (i, a) = arenas.next().unwrap();
                 emit(
                     i,
@@ -2194,14 +2393,21 @@ impl OsdiArena {
             };
             let library = Arc::as_ptr(&first.lib);
             let tnom = first.tnom;
+            let replay = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
+            // Indexed calls may skip devices or start partway through a chunk.
+            let chunk = first_index / Self::BATCH_WIDTH;
             let mut prepared = 0;
+            let mut distinct = 0;
+            let mut leaders = [0; Self::BATCH_WIDTH];
             let mut status = Ok(());
             // Check compatibility as we gather, without a separate prefix
             // walk. A V1 library has exactly one descriptor and one layout.
-            let mut run = [const { None }; Self::BATCH_WIDTH];
+            let mut run: [Option<(usize, &mut Self, usize)>; Self::BATCH_WIDTH] =
+                [const { None }; Self::BATCH_WIDTH];
             let mut staged = std::iter::from_fn(|| {
-                let (i, a) = arenas.next_if(|(_, a)| {
-                    Arc::as_ptr(&a.lib) == library
+                let (i, a) = arenas.next_if(|(i, a)| {
+                    (!replay || i / Self::BATCH_WIDTH == chunk)
+                        && Arc::as_ptr(&a.lib) == library
                         && a.tnom.to_bits() == tnom.to_bits()
                         && !a.combine_psp
                         && a.junctions.is_none()
@@ -2212,9 +2418,28 @@ impl OsdiArena {
                 if status.is_err() {
                     return None;
                 }
-                let lane = a.prepare_lane(mode);
-                run[prepared] = Some((i, a));
+                Some((i, a))
+            })
+            // Bound the original run before removing duplicates. A replay
+            // never makes room for a finger from the following chunk.
+            .take(Self::BATCH_WIDTH)
+            .filter_map(|(i, a)| {
+                let pos = prepared;
                 prepared += 1;
+                if replay
+                    && a.replayable_finger()
+                    && let Some(lane) = leaders[..distinct]
+                        .iter()
+                        .position(|&j| a.same_finger(run[j].as_ref().unwrap().1))
+                {
+                    a.clear_input_suffix();
+                    run[pos] = Some((i, a, lane));
+                    return None;
+                }
+                let lane = a.prepare_lane(mode);
+                leaders[distinct] = pos;
+                run[pos] = Some((i, a, distinct));
+                distinct += 1;
                 Some(lane)
             })
             .fuse();
@@ -2230,35 +2455,49 @@ impl OsdiArena {
                 );
                 continue;
             }
+            // Private Berkeley V1 bit. DynamicResiduals still requests a
+            // Jacobian even though it skips the additive load.
+            const EVAL_RHS_ONLY: u32 = 1 << 31;
+            let mut native_flags = mode.native_flags(flags);
+            if replay && mode == EvalMode::Residuals && fast_residual {
+                native_flags |= EVAL_RHS_ONLY;
+            }
             // SAFETY: the loaded single descriptor owns this callback.
             // Each lane borrows disjoint, fixed-address arena buffers.
             // Parameters and lane pointers live through this call only.
             with_paras(gmin, tnom, |paras| unsafe {
                 eval(
                     lanes.as_mut_ptr(),
-                    prepared as u32,
+                    distinct as u32,
                     paras,
                     time,
-                    mode.native_flags(flags),
+                    native_flags,
                     u32::from(!mode.residual_only()),
                 )
             });
             // Commit the executed prefix before handing borrows to caller
             // code. Later scratch was staged but never swapped.
             let mut completed = 0;
-            for ((_, a), lane) in run.iter_mut().flatten().zip(&lanes) {
+            for pos in 0..prepared {
+                let (prefix, tail) = run.split_at_mut(pos);
+                let (_, a, lane) = tail[0].as_mut().unwrap();
                 // Staging excluded exhausted epochs, including on a failed lane.
                 a.last_issued_epoch += 1;
                 a.epoch = a.last_issued_epoch;
-                if let Err(e) = Self::check_return(lane.ret) {
+                if let Err(e) = Self::check_return(lanes[*lane].ret) {
                     status = Err(e);
                     break;
                 }
                 a.current = !a.current;
+                let leader = leaders[*lane];
+                if leader < pos {
+                    a.replay_finger(prefix[leader].as_ref().unwrap().1, mode);
+                }
                 completed += 1;
             }
-            for ((i, a), lane) in run.into_iter().flatten().zip(&lanes[..completed]) {
-                emit(i, a.stamp_output(mode, lane.ret, None));
+            for (i, a, lane) in run.into_iter().flatten().take(completed) {
+                // V1 excludes descriptors with a bound_step slot.
+                emit(i, a.stamp_output(mode, lanes[lane].ret, None));
             }
             status?;
         }
@@ -2271,11 +2510,7 @@ impl OsdiArena {
                 "wrong voltage binding size".into(),
             ));
         }
-        let v = self.input();
-        // SAFETY: v is this instance's exclusive input scratch, with space
-        // for all active nodes and the ground sentinel.
-        let solve =
-            unsafe { std::slice::from_raw_parts_mut(self.storage.buffer_ptr(v), rows.len()) };
+        let solve = &mut self.buffer_mut(self.input())[..rows.len()];
         for (dst, &i) in solve.iter_mut().zip(rows) {
             *dst = *x
                 .get(index(i))
@@ -2414,21 +2649,22 @@ impl OsdiArena {
         Ok(())
     }
 
-    fn prepare_buffers(&mut self) -> (*mut f64, *mut f64, *mut f64) {
+    fn clear_input_suffix(&mut self) {
+        // Clear collapsed nodes and the ground sentinel, including on replay.
         let n = self.active_nodes();
+        self.buffer_mut(self.input())[n..].fill(0.);
+    }
+
+    fn prepare_buffers(&mut self) -> (*mut f64, *mut f64, *mut f64) {
+        self.clear_input_suffix();
         let l = &self.lib.models[self.id].layout;
         let current = self.current as usize;
         let next = (!self.current) as usize;
         if l.state[current].len != 0 {
             self.storage.copy(l.state[current], l.state[next]);
         }
-        let v = l.solve[next];
-        let solve = self.storage.buffer_ptr(v);
-        // SAFETY: the solve buffer includes all active nodes, collapsed
-        // nodes and the ground sentinel. Clear only its unused suffix.
-        unsafe { solve.add(n).write_bytes(0, v.len - n) };
         (
-            solve,
+            self.storage.buffer_ptr(l.solve[next]),
             self.storage.buffer_ptr(l.state[current]),
             self.storage.buffer_ptr(l.state[next]),
         )
@@ -2552,15 +2788,23 @@ impl OsdiArena {
         }
     }
 
-    fn clear_stamp(&mut self, mode: EvalMode) {
+    fn stamp_buffer(&self, mode: EvalMode) -> StampBuffer {
         let l = &self.lib.models[self.id].layout;
-        // Clear only the prefix being loaded. Static Newton also returns
-        // the zeroed reactive Jacobian, while combined stamps only use JR.
-        self.storage.clear_stamp(if mode.residual_only() {
+        // F through the last output form a contiguous, initialized prefix.
+        // Static Newton includes zeroed JQ, while combined stamps only use JR.
+        let last = if mode.residual_only() {
             l.lim[1]
         } else {
             l.jac[usize::from(!self.combined)]
-        });
+        };
+        StampBuffer {
+            off: 0,
+            len: last.off / size_of::<f64>() + last.len,
+        }
+    }
+
+    fn clear_stamp(&mut self, mode: EvalMode) {
+        self.buffer_mut(self.stamp_buffer(mode)).fill(0.);
     }
 
     // Load the stamp from the current native instance without advancing it.
@@ -2796,6 +3040,55 @@ fn compact_arena_preserves_cache_line_alignment() {
 mod batch_tests;
 
 #[cfg(test)]
+mod bsim4_tests;
+
+#[test]
+fn bsim4_fast_residual_is_local_to_each_batch() -> Result<()> {
+    let Some(dir) = bsim4_tests::fixtures() else {
+        return Ok(());
+    };
+    // SAFETY: this fixture builds the pinned Berkeley adapter locally.
+    let lib = unsafe { OsdiLibrary::load(dir.join("bsim4_ecl.osdi"))? };
+    let mut card = lib.instance("bsim4_ecl")?;
+    card.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+    let mut arena = card.setup(300.15, &[0, 1, 2, 3], 4)?;
+    let rows = [0, 1, 2, 3, 4, 5, 6];
+    let mut changed = false;
+    for i in -8..=8 {
+        let d = f64::from(i) / 8.;
+        let x = [d, 0.9 + d * 0.35, 0., -0.1, -0.09, -0.1, -0.12];
+        let start = arena.snapshot();
+        let mut sample = |stamp: BatchStamp| -> Result<_> {
+            arena.restore(&start)?;
+            let mut result = None;
+            OsdiArena::eval_batch_impl(
+                std::iter::once((0, &mut arena)),
+                &x,
+                |_| Ok(&rows),
+                0.,
+                ANALYSIS_TRAN,
+                1e-12,
+                stamp,
+                BatchPolicy::Berkeley,
+                |_, out| {
+                    assert!(out.jr.is_empty() && out.jq.is_empty() && !out.limited);
+                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    result = Some((bits(out.f), bits(out.q)));
+                },
+            )?;
+            Ok(result.unwrap())
+        };
+        let ordinary = sample(MappedStamp::Residual.into())?;
+        let fast = sample(MappedStamp::FastResidual)?;
+        assert_eq!(ordinary, sample(MappedStamp::Residual.into())?);
+        assert_eq!(ordinary.1, fast.1);
+        changed |= ordinary.0 != fast.0;
+    }
+    assert!(changed);
+    Ok(())
+}
+
+#[cfg(test)]
 mod setup_tests {
     use super::*;
     use crate::mock;
@@ -2897,6 +3190,24 @@ mod setup_tests {
         let dir = mock::build_dir();
         mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
         load_mos4(&dir)
+    }
+
+    #[test]
+    fn state_slice_borrows_the_active_buffer_across_evaluation_and_restore() -> Result<()> {
+        assert!(resistor().setup(300., &[0, 1], 2)?.state_slice().is_empty());
+        let mut arena = mos4().instance("mos4")?.setup(300., &[0, 1, 2, 3], 4)?;
+        let initial = arena.state_slice().as_ptr();
+        arena.eval(&[0.8, 1.25, 0., 0.], 0., ANALYSIS_DC)?;
+        assert_eq!(arena.state_slice(), [1.25]);
+        assert_ne!(arena.state_slice().as_ptr(), initial);
+        let saved = arena.snapshot();
+        arena.eval(&[0.8, 0.75, 0., 0.], 0., ANALYSIS_DC)?;
+        assert_eq!(arena.state_slice(), [0.75]);
+        assert_eq!(arena.state_slice().as_ptr(), initial);
+        arena.restore(&saved)?;
+        assert_eq!(arena.state_slice(), saved.state_values());
+        assert_eq!(arena.state_slice().as_ptr(), initial);
+        Ok(())
     }
 
     pub(super) fn load_mos4(dir: &std::path::Path) -> Arc<OsdiLibrary> {

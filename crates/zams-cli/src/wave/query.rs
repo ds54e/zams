@@ -1,3 +1,4 @@
+use super::raw::validate_raw_name;
 use super::{vcd, WRITE_BUFFER_BYTES};
 use crate::{cosim::Tick, number, output_path, parse_flags, Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -517,16 +518,6 @@ struct RawVariable {
     unit: &'static str,
 }
 
-fn validate_raw_name(name: &str) -> io::Result<()> {
-    if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid RAW variable name {name:?}"),
-        ));
-    }
-    Ok(())
-}
-
 fn raw_probe_unit(label: &str) -> Result<&'static str> {
     // Keep the original case-sensitive RAW mapping for arbitrary XWF2 labels.
     let unit = if label.starts_with("v(") {
@@ -553,13 +544,7 @@ fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
         let label = &r.labels()[col];
         validate_raw_name(label)?;
         if col > time {
-            let name = label.to_ascii_lowercase();
-            let alias = name.strip_prefix("v(").and_then(|s| s.strip_suffix(')'));
-            if !reserved.insert(name.clone())
-                || alias.is_some_and(|a| !reserved.insert(a.to_owned()))
-            {
-                return Err(format!("ambiguous RAW variable name {label:?}").into());
-            }
+            super::raw::reserve_name(&mut reserved, label)?;
         }
     }
     cols.iter()

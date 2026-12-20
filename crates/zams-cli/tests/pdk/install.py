@@ -70,6 +70,23 @@ def check_sky130_cards(engine):
     assert doctor()["sky130"]["installed"]
 
 
+def check_gf180mcu_cards(engine):
+    root = work / "gf180mcu-cards"
+    models = root / "libs.tech/ngspice"
+    models.mkdir(parents=True)
+    index = models / "sm141064.ngspice"
+    index.write_text(".lib typical\n.include device.inc\n.endl typical\n")
+    device = models / "device.inc"
+    device.write_text(".model foo nmos level=54\n")
+    assert install("gf180mcu", "--from", root) == engine
+    entry = doctor()["gf180mcu"]
+    assert entry["installed"] and Path(entry["path"]) == engine, entry
+    library = Path(entry["library"])
+    assert cache in library.parents and library.read_bytes() == index.read_bytes()
+    assert library.with_name(device.name).read_bytes() == device.read_bytes()
+    replay("GF180\n.lib gf180mcu typical\nVd d 0 1\nR1 d out 1\nM1 out 0 0 0 foo\n.op\n", engine)
+
+
 def check_sg13g2_card_digest():
     root = work / "sg"
     root.mkdir()
@@ -184,6 +201,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert install(*args) == path
     assert doctor()["bsim4-ecl"]["installed"]
     check_sky130_cards(path)
+    check_gf180mcu_cards(path)
     check_sg13g2_card_digest()
 
     bundle = Path(sys.argv[2])
@@ -215,7 +233,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert install("bsim4-ecl", CC="unavailable") == bsim
         assert install("sky130", "--from", bundle / "pdk_models/sky130-models") == bsim
         env.update(ZAMS_OSDI_DIR=str(work / "absent"))
-        assert all(entry["installed"] for entry in doctor().values())
+        pdks = doctor()
+        for kit in ("sg13g2", "sky130", "bsim4-ecl"):
+            assert pdks[kit]["installed"], pdks[kit]
+        assert not pdks["gf180mcu"]["installed"]
         common = "\nVdd rail 0 1.2\nVin gate 0 0.55\nRd rail out 3k\n.dc Vin 0.45 0.65 0.1\n"
         replay("IHP\n.lib sg13g2 mos_tt" + common +
                "X1 out gate 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1 m=1\n", psp)

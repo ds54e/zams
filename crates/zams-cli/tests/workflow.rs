@@ -700,10 +700,15 @@ fn compiled_load_on_psp103_inverter_matches_ngspice() {
     let f = Fixture::new();
     fs::write(f.0.join("load.vams"), MODEL.replace("1e-3", "1e-6")).unwrap();
     let inverter = osdi_dir::osdi_dir().join("oracle/decks/psp103_inv_tran_0p5ps.sp");
-    let mixed = archived_deck::read_deck(&inverter).replace(
-        "Cload out",
-        ".model dut load_analog\nNload out 0 dut\nCload out",
-    );
+    let mixed = archived_deck::read_deck(&inverter)
+        .replace(
+            "wrdata /tmp/psp103_inv_tran_0p5ps.dat",
+            "wrdata psp103_inv_tran_0p5ps.dat",
+        )
+        .replace(
+            "Cload out",
+            ".model dut load_analog\nNload out 0 dut\nCload out",
+        );
     fs::write(f.0.join("bench.sp"), mixed).unwrap();
     let trace = f.success(&[
         "sim",
@@ -1038,13 +1043,15 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
     assert!(profiled.status.success() && plain.status.success(), "{log}");
     assert_eq!(plain.stdout, profiled.stdout);
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile phase="));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile stage="));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile rejection_reasons"));
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("startup_timings="));
     let timings = json::parse(log_field(&log, "startup_timings="));
     assert_eq!(timings["osdi_load_ns"].number(), 0.);
     let mut solve_ns = 0.;
+    let mut lines = log.lines();
     for phase in ["initialization", "transient"] {
-        let line = log
-            .lines()
+        let line = lines
             .find(|l| l.starts_with(&format!("profile phase={phase} ")))
             .unwrap();
         let seconds = |name| log_field(line, name).parse::<f64>().unwrap();
@@ -1067,6 +1074,53 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
         solve_ns += (wall * 1e9).round();
         assert!(wall > 0. && accounted > 0.);
         assert!((wall - accounted - seconds("closure_error_s=")).abs() < 6e-9);
+        let other = lines
+            .next()
+            .unwrap()
+            .strip_prefix("profile stage=Other ")
+            .unwrap();
+        let misc = lines
+            .next()
+            .unwrap()
+            .strip_prefix("profile stage=IntegrateMisc ")
+            .unwrap();
+        let partition = |line: &str, fields: &[&str], total: f64| {
+            assert_eq!(line.split_whitespace().count(), fields.len(), "{line}");
+            let mut sum = 0.;
+            for field in fields {
+                let elapsed = log_field(line, field).parse::<f64>().unwrap();
+                assert!(elapsed.is_finite() && elapsed >= 0.);
+                sum += elapsed;
+            }
+            assert!((total - sum).abs() < 1e-9, "{total} vs {line}");
+        };
+        partition(
+            other,
+            &[
+                "inverse_norm_1_s=",
+                "snapshot_restore_s=",
+                "physical_flow_s=",
+                "endpoint_copy_s=",
+                "endpoint_sample_s=",
+                "trajectory_hash_s=",
+                "integrate_misc_s=",
+            ],
+            seconds("Other_s="),
+        );
+        partition(
+            misc,
+            &[
+                "trial_setup_s=",
+                "stage_history_s=",
+                "newton_s=",
+                "charge_crossings_s=",
+                "ringing_s=",
+                "events_s=",
+                "commit_s=",
+                "unscoped_s=",
+            ],
+            log_field(other, "integrate_misc_s=").parse().unwrap(),
+        );
         if phase == "transient" {
             assert_eq!(
                 wall,
@@ -1077,6 +1131,14 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
     }
     assert_eq!(timings["solve_ns"].number(), solve_ns);
     assert_eq!(log_field(&log, "trajectory_hash=").len(), 16);
+    let reasons = lines
+        .find_map(|line| line.strip_prefix("profile rejection_reasons "))
+        .unwrap();
+    let total: u64 = ["newton=", "lte=", "bound_step=", "ringing=", "other="]
+        .map(|field| log_field(reasons, field).parse::<u64>().unwrap())
+        .into_iter()
+        .sum();
+    assert_eq!(total, log_field(&log, "rejected=").parse::<u64>().unwrap());
 }
 
 #[test]
@@ -1367,6 +1429,58 @@ fn without_startup_timings(report: &str, log: &str) -> String {
     let record = log_field(log, "startup_timings=");
     assert!(json::parse(report)["startup_timings"]["build_ns"].number() > 0.);
     report.replacen(&format!(r#","startup_timings":{record}"#), "", 1)
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_bypass_presets_and_overrides_reach_the_circuit() {
+    let f = phase_counter_fixture();
+    let run = |options: &[&str]| {
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+            cmd.current_dir(&f.0)
+                .args(SIM)
+                .args(["--osdi", "resistor.osdi"])
+                .args(options);
+            cmd
+        };
+        let output = command()
+            .env_remove("ZAMS_OSDI_BYPASS")
+            .args(["--profile", "--save-state", "state", "--save-at", "2n"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{options:?}: {log}");
+        assert!(!log.contains("osdi_bypass="), "{log}");
+
+        // The checkpoint binds the circuit's bypass setting, even with TRAL off.
+        let restart = |value: &str| {
+            command()
+                .env("ZAMS_OSDI_BYPASS", value)
+                .args(["--restart", "state"])
+                .output()
+                .unwrap()
+        };
+        let off = restart("0");
+        assert!(
+            off.status.success(),
+            "{}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        let on = restart("1");
+        let err = String::from_utf8_lossy(&on.stderr);
+        assert!(
+            !on.status.success() && err.contains("configuration mismatch"),
+            "{options:?}: {err}"
+        );
+        (
+            output.stdout,
+            log_field(&log, "trajectory_hash=").to_owned(),
+        )
+    };
+    assert_eq!(run(&["--preset", "cx"]), run(&[]));
+    run(&["--preset", "ax"]);
+    run(&["--preset", "mx"]);
 }
 
 #[cfg(unix)]

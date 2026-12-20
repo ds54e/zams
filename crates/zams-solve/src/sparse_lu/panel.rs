@@ -34,6 +34,7 @@ pub(super) struct Panel {
     pub pattern: Arc<PanelPattern>,
     state: Vec<ColumnState>,
     pub values: Vec<f64>,
+    lower_scratch: Vec<f64>,
     pub updated: usize,
     pub ratio: f64,
 }
@@ -195,12 +196,31 @@ impl PanelPattern {
     }
 }
 
+// Only normalized L feeds successors. Keep short columns inline and
+// reuse one buffer per numeric workspace for longer columns. Both paths
+// compare every bit, including the sign of zero.
+pub(super) fn lower_matches<'a>(
+    before: &[f64],
+    scratch: &'a mut Vec<f64>,
+) -> impl FnOnce(&[f64]) -> bool + 'a {
+    let short = super::short_lower(before);
+    if short.is_none() {
+        scratch.clear();
+        scratch.extend_from_slice(before);
+    }
+    move |after| match short {
+        Some(bits) => super::short_lower(after) == Some(bits),
+        None => super::same_stamp(scratch, after),
+    }
+}
+
 impl Panel {
     pub fn new(pattern: &Arc<PanelPattern>) -> Self {
         Self {
             pattern: Arc::clone(pattern),
             state: vec![ColumnState::default(); pattern.len()],
             values: vec![0.; pattern.rows.len()],
+            lower_scratch: Vec::new(),
             updated: 0,
             ratio: 0.,
         }
@@ -252,7 +272,7 @@ impl Panel {
             return false;
         }
         let x = &mut self.values[c.start..c.end];
-        let old = super::short_lower(&x[c.diagonal + 1..]);
+        let unchanged = lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch);
         for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
             *v = input[s];
         }
@@ -315,7 +335,7 @@ impl Panel {
         state.upper_max = upper_max;
         state.pivot_abs = x[c.diagonal].abs();
         state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
-        state.changed = old.is_none() || old != super::short_lower(&x[c.diagonal + 1..]);
+        state.changed = !unchanged(&x[c.diagonal + 1..]);
         true
     }
 

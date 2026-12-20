@@ -844,6 +844,9 @@ impl LoadedDeck {
         if let Some(rc) = &self.sens_rc {
             rc.stamp_ties(&mut b);
         }
+        // TICER can move every branch incident on a protected node into
+        // the RC network. Resolve hints only once its terminals exist.
+        crate::devices::apply_nodesets(&self.extra, &mut b)?;
         Ok(b)
     }
 
@@ -1514,6 +1517,37 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_ticer_seeds_nodeset_on_reduced_network() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("nodeset.sp");
+        std::fs::write(
+            &file,
+            "series
+V1 in 0 1
+R1 in mid 10
+R2 mid tap 10
+R3 tap 0 10
+.nodeset v(tap)=0.25
+.tran 1n 3n
+.end",
+        )?;
+        let flags = BTreeMap::new();
+        let (cards, rc) = load_inputs(&file, &flags, false, Some("tran"))?;
+        let mut plan = DeckPlan::new(&cards, &flags, rc)?;
+        let options = crate::front::TransientOptions::new(true, Some(1e10), 1, None);
+        plan.template.enable_optimizations(options)?;
+        let mut deck = plan.point(0, &plan.models)?;
+        let stats = plan.template.take_optimizations(0)?;
+        assert_eq!((stats.eliminated, stats.branches), (1, (3, 2)));
+        deck.parasitics = stats.network.map(Arc::new);
+        let circuit = deck.circuit()?;
+        assert!(circuit.node("mid").is_none());
+        let tap = circuit.node("tap").unwrap();
+        assert_eq!(circuit.initial()[tap.0], 0.25);
+        Ok(())
+    }
 
     #[test]
     fn cosim_config_selects_spice_view_and_tracks_input() -> Result<()> {

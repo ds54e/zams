@@ -874,3 +874,118 @@ fn ladder_floors_newton_cutback_after_off_grid_stop() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shamanskii_private_chains_skip_jacobians_and_replay_zero_ulp() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("series2")?;
+    b.set_newton_tolerances(1e-10, 1e-15, 1e-13)?;
+    let pin = b.node("pin");
+    // A nonlinear boundary shared by twenty batches of two-row private
+    // devices. Nonzero private history exercises both RHS pivot replay and
+    // expansion on every chord.
+    let count = 20 * 16 + 1;
+    for _ in 0..count {
+        b.add_osdi_instance("series", &[], &[], &[], &[pin, GROUND], 27.)?;
+    }
+    b.diode(pin, GROUND, count as f64 * 1e-5, 0.026);
+    let circuit = b.build()?;
+    let guess = circuit.initial();
+    let mut history = vec![1e-10; guess.len()];
+    history[pin.0] = count as f64 * 3e-6;
+    let run = |workers, depth| -> Result<_> {
+        let mut c = circuit.worker_clone()?;
+        c.reduced_newton = true;
+        c.chord_depth = depth;
+        c.set_osdi_workers(workers);
+        let (x, report) = c.reduced_stage(1., &guess, 1., &history)?.unwrap();
+        let balance = report.balance.unwrap();
+        let timing = c.newton_timing();
+        assert_eq!(timing.condense_fallbacks, 0);
+        assert_eq!(timing.condensed_rows, 2 * count);
+        if depth > 0 {
+            assert_eq!(counts(&c).deepest, depth);
+            assert!(timing.osdi_residual_evals >= u64::from(depth));
+            assert!(timing.osdi_newton_evals + u64::from(depth) <= report.iterations as u64);
+        }
+        let trace = x
+            .iter()
+            .chain(&balance.flow)
+            .chain(&balance.builtin_charge)
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        Ok((trace, timing.chord_solves, timing.osdi_newton_evals))
+    };
+    let reference = run(1, 0)?;
+    for depth in [1, 3, 4] {
+        let serial = run(1, depth)?;
+        assert_eq!(serial, run(20, depth)?);
+        for (&a, &b) in serial.0.iter().zip(&reference.0) {
+            assert!((f64::from_bits(a) - f64::from_bits(b)).abs() < 1e-12);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shamanskii_active_charge_and_cooling_writer_replay_zero_ulp() -> Result<()> {
+    use crate::disk_io::{Decoder, Encoder};
+    let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+    b.set_newton_tolerances(1e-10, 1e-15, 1e-13)?;
+    let [a, idle, mid] = ["a", "idle", "mid"].map(|name| b.node(name));
+    for pin in [a, idle] {
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        b.resistor(pin, GROUND, 1.);
+    }
+    b.resistor(mid, GROUND, 1.);
+    let circuit = b.build()?;
+    let run = |workers, cooling, current| -> Result<_> {
+        let mut c = circuit.worker_clone()?;
+        c.reduced_newton = true;
+        c.chord_depth = 3;
+        c.set_osdi_workers(workers);
+        let zero = c.initial();
+        if cooling {
+            c.configure_tral(Some(TralConfig::default()));
+            c.begin_tral(None, 0., false);
+            c.charges_at(0., &zero)?;
+            let mut image = c.finish_tral().unwrap();
+            image.cooldown_until = Some([image.step + 8, 0].into());
+            let mut disk = Encoder(Vec::new());
+            image.encode(&mut disk);
+            let mut r = Decoder(&disk.0);
+            let decoded: TralImage = c.decode_tral(&mut r)?;
+            assert!(r.0.is_empty());
+            assert_eq!(decoded.cooldown_until, image.cooldown_until);
+            let restored = TralImage::unpack(&c, &decoded.pack())?;
+            assert_eq!(restored.cooldown_until, image.cooldown_until);
+            c.begin_tral(Some(&restored), 1., false);
+        }
+        // k Q = v^2. At 0.05 the residual contracts rapidly, while
+        // at 0.5 the first probe must decline and refresh the tangent.
+        let (x, report) = c
+            .reduced_stage(1., &zero, 2f64.powi(20), &[current, 0., 0.])?
+            .unwrap();
+        let v = x[a.0];
+        assert!(((1. + 2f64.powi(-26)) * v + v * v - current).abs() < 1e-12);
+        assert!(report.balance.is_some());
+        if cooling {
+            let stats = c.tral_arena_stats();
+            assert!(stats[0].active_evals > 1 && stats[1].latent_hits > 0);
+            assert_eq!(c.tral_stats().wake_events, 0);
+        }
+        let timing = c.newton_timing();
+        assert_eq!(timing.condense_fallbacks, 0);
+        assert_eq!(counts(&c).deepest, 3);
+        if current == 0.5 {
+            assert!(timing.osdi_residual_evals > timing.chord_solves + 1);
+        }
+        Ok((v.to_bits(), timing.chord_solves, timing.osdi_newton_evals))
+    };
+    for current in [0.05, 0.5] {
+        let exact = run(1, false, current)?;
+        assert_eq!(exact, run(20, false, current)?);
+        assert_eq!(exact, run(1, true, current)?);
+        assert_eq!(exact, run(20, true, current)?);
+    }
+    Ok(())
+}

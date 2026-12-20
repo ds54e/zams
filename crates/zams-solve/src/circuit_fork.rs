@@ -19,6 +19,16 @@ impl Circuit {
     /// value. Overrides are applied in order, as the final settings on the card.
     /// Subsequent clones, including DC recovery lanes, replay the edited cards.
     pub fn worker_clone_with_recipe(&self, overrides: &[(usize, &str, f64)]) -> Result<Self> {
+        let worker = self.worker_without_probes(overrides)?;
+        if overrides.is_empty() && self.affine_probe_limits(self.condense).is_some() {
+            let replay = worker.replay_probe_biases(0., self.condense, &self.probe_biases())?;
+            worker.install_probe_replay(self.condense, replay);
+        }
+        Ok(worker)
+    }
+
+    // Disk capture may target an earlier mark than the live worker.
+    pub(crate) fn worker_without_probes(&self, overrides: &[(usize, &str, f64)]) -> Result<Self> {
         let mut core = self.core.clone();
         if !overrides.is_empty() {
             let recipes = Arc::make_mut(&mut Arc::make_mut(&mut core).recipes);
@@ -154,12 +164,14 @@ impl Circuit {
         )))
     }
 
-    pub(crate) fn snapshot_replay(&self, promoted: [bool; 2]) -> Self {
+    pub(crate) fn snapshot_replay(&self, promoted: [bool; 2], condense: bool) -> Self {
         // A speculative solve can promote a small nonlinear system even if
         // both paths currently use dense LU. Keep that decision local while
         // retaining the original topology and native arena for rollback.
         if (self.core.g.dim() <= DENSE_MAX && self.traits().nonlinear())
             || promoted != self.dense_promoted()
+            // Installing an earlier mark must leave live probe anchors intact.
+            || self.affine_probe_limits(condense).is_some()
         {
             let replay = Self {
                 workspace: self.fresh_workspace(),
@@ -192,6 +204,9 @@ impl Circuit {
         // matching. Keep the compact schedule for the frozen normal matrix,
         // but force a complete numeric load before it can solve again.
         w.stage_tangent = None;
+        w.reset_reduced();
+        w.reduced_trial = None;
+        w.invalidate_probes();
         w.full_direct_solved = false;
         if let Some(state) = &mut w.condense {
             state.reset();
@@ -244,6 +259,10 @@ impl Circuit {
     pub(crate) fn prepare_branch(&self, osdi_workers: usize) {
         let mut w = self.workspace.lock().unwrap();
         w.stage_tangent = None;
+        w.reset_reduced();
+        w.reduced_trial = None;
+        w.reduced_native_passes = 0;
+        w.reduced_profile = None;
         w.workers = osdi_workers.max(1);
         if let Some(native) = &mut w.native {
             native.discard_trial();
@@ -275,17 +294,32 @@ impl Circuit {
         let before = arenas.native_snapshot();
         // Avoid touching the live solver's trial buffers and evaluation counters.
         let result = (|| {
-            // Certified steps evaluate native residuals even for latent devices.
-            // Otherwise each dormant limiter still belongs to its own anchor.
+            // A displaced SAMPLE can advance a dormant limiter without
+            // replacing its affine anchor. A Taylor lane keeps its native
+            // Newton input. Both overrides belong to the accepted image.
             let affine = tral.filter(|_| self.tral.is_some_and(|cfg| !cfg.certify));
+            let mut biases = affine
+                .map_or(&[][..], |s| &s.limiter_biases[..])
+                .iter()
+                .peekable();
             let flags = zams_osdi::abi::ANALYSIS_TRAN;
             let gmin = self.core.gmin;
             let mut local = Vec::new();
+            let mut expected = expected;
+            let mut states = Vec::new();
             for &(i, _) in before.iter() {
                 let latent = affine
                     .and_then(|image| image.anchors[i].as_ref().filter(|a| a.step < image.step));
+                let strict = tral.is_none() && arenas.strict_lane(i);
                 let arena = &mut arenas.devices[i];
-                if let Some(anchor) = latent {
+                states.clear();
+                states.extend(expected.by_ref().take(arena.num_states()));
+                if states.len() != arena.num_states() || states.iter().any(|v| !v.is_finite()) {
+                    return Err(crate::disk_io::invalid());
+                }
+                if let Some((_, bias)) = biases.next_if(|(lane, _)| *lane == i) {
+                    arena.eval_dae_with_gmin(bias, time, flags, gmin, false)
+                } else if let Some(anchor) = latent {
                     local.clear();
                     local.extend(anchor.rows.iter().map(|row| row[0]));
                     if local.iter().any(|v| !v.is_finite()) {
@@ -297,15 +331,37 @@ impl Circuit {
                     arena.eval_dae_mapped(x, rows, time, flags, gmin, false)
                 }
                 .map_err(osdi::native_error)?;
+                let matches = |a: &zams_osdi::OsdiArena| {
+                    a.state_slice()
+                        .iter()
+                        .zip(&states)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                };
+                if strict && !matches(arena) {
+                    // Without TRAL the adapter's saved source-referenced
+                    // voltages are the only record of the native Taylor bias.
+                    let rows = self.core.layouts[i].rows();
+                    local.clear();
+                    local.extend(rows.iter().map(|&r| x[r]));
+                    for sign in [1., -1.] {
+                        if let Some(bias) = taylor_limiter_bias(arena, &local, &states, sign) {
+                            arena
+                                .eval_dae_with_gmin(&bias[..local.len()], time, flags, gmin, false)
+                                .map_err(osdi::native_error)?;
+                            if matches(arena) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matches(arena) {
+                    return Err(error("native limiter checkpoint did not replay exactly"));
+                }
             }
-            let image = arenas.native_snapshot();
-            if !crate::integrate::limiter_values(&image)
-                .map(f64::to_bits)
-                .eq(expected.map(f64::to_bits))
-            {
-                return Err(error("native limiter checkpoint did not replay exactly"));
+            if biases.next().is_some() || expected.next().is_some() {
+                return Err(crate::disk_io::invalid());
             }
-            Ok(image)
+            Ok(arenas.native_snapshot())
         })();
         // Invalidate cached stamps on either outcome and undo a failed replay.
         arenas.restore(result.as_deref().unwrap_or(&before))?;
@@ -417,6 +473,55 @@ impl Circuit {
         layout.word(self.transitions.len() as u64);
         (layout, params)
     }
+}
+
+// Only the verified 12-state Berkeley adapter has this limiter layout.
+// Match limiter_delta's descending assignment order for collapsed pins.
+// A grounded pin fixes the intrinsic source voltage. Otherwise the origin
+// is arbitrary, so use zero to preserve the saved differences exactly.
+fn taylor_limiter_bias(
+    arena: &zams_osdi::OsdiArena,
+    endpoint: &[f64],
+    states: &[f64],
+    sign: f64,
+) -> Option<[f64; 11]> {
+    const PINS: [(usize, usize); 9] = [
+        (10, 0),
+        (9, 2),
+        (8, 7),
+        (7, 1),
+        (6, 9),
+        (4, 10),
+        (3, 4),
+        (2, 6),
+        (1, 8),
+    ];
+    let nodes = &arena.scatter().node_mapping;
+    let source = nodes[5] as usize;
+    let pin = |p: usize| endpoint.get(nodes[p] as usize).copied().unwrap_or(0.);
+    let origin = if source < endpoint.len() {
+        PINS.iter()
+            .rev()
+            .find(|&&(_, p)| nodes[p] == zams_osdi::abi::GROUND)
+            .map_or(0., |&(j, _)| -sign * states[j])
+    } else {
+        0.
+    };
+    let mut bias = [0.; 11];
+    bias[..endpoint.len()].copy_from_slice(endpoint);
+    for (j, p) in PINS {
+        let v = sign * states[j];
+        if (v - (pin(p) - pin(5))).abs() > 2. * osdi::AX_SAMPLE_RADIUS {
+            return None;
+        }
+        if let Some(dst) = bias.get_mut(nodes[p] as usize) {
+            *dst = origin + v;
+        }
+    }
+    if let Some(dst) = bias.get_mut(source) {
+        *dst = origin;
+    }
+    bias.iter().all(|v| v.is_finite()).then_some(bias)
 }
 
 impl Core {

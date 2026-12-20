@@ -184,7 +184,8 @@ fn parse_flags_with(
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
-                "--p1db"
+                "--raw-ascii"
+                    | "--p1db"
                     | "--poles-only"
                     | "--hot-s"
                     | "--mixed-mode"

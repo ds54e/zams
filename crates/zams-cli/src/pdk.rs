@@ -12,7 +12,7 @@ use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format json]
        zams pdk inspect --osdi FILE [--format csv|json]
-       zams pdk install {sg13g2,sky130,bsim4-ecl} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.
@@ -20,10 +20,12 @@ Install from a trusted offline bundle (default ZAMS_OSDI_DIR). Python 3 stages
 prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
 with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
 The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache.
-Use .lib sg13g2 mos_tt or .lib sky130 tt when the bundle includes model cards.
+Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards.
+Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
-const KITS: [&str; 3] = ["sg13g2", "sky130", "bsim4-ecl"];
+const KITS: [&str; 4] = ["sg13g2", "sky130", "gf180mcu", "bsim4-ecl"];
+const GF_INDEX: &str = "sm141064.ngspice";
 const STAGE: &str = include_str!("../pdk/stage.py");
 pub(super) const SKY_INDEX: &str = "models/sky130.lib.spice";
 
@@ -36,10 +38,10 @@ fn python_bin() -> &'static str {
 }
 
 fn card_index(kit: &str) -> &'static str {
-    if kit == "sg13g2" {
-        "cornerMOSlv.lib"
-    } else {
-        SKY_INDEX
+    match kit {
+        "sg13g2" => "cornerMOSlv.lib",
+        "gf180mcu" => GF_INDEX,
+        _ => SKY_INDEX,
     }
 }
 
@@ -84,6 +86,7 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
     let kit = match file.to_ascii_lowercase().as_str() {
         "sg13g2" | "cornermoslv.lib" => "sg13g2",
         "sky130" | "sky130.lib.spice" => "sky130",
+        "gf180mcu" | "gf180mcu.lib.spice" | "gf180mcu.lib" | GF_INDEX => "gf180mcu",
         _ => return Ok(None),
     };
     let cards = installed(&cache()?, kit)?.and_then(|entry| entry.cards);
@@ -171,6 +174,9 @@ pub(super) fn bind(
         let mut entry = installed(&base, kit)?;
         if kit == "bsim4-ecl" && entry.is_none() {
             entry = installed(&base, "sky130")?;
+            if entry.is_none() {
+                entry = installed(&base, "gf180mcu")?;
+            }
         }
         if let Some(entry) = entry {
             // Match the installed receipt before handing its digest to the loader.
@@ -231,6 +237,76 @@ fn publish(stage: &Path, dest: &Path, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn copy_gf180_models(src: &Path, cards: &Path, index: &Path) -> Result<()> {
+    // The cache can itself be under a standalone bundle. Do not descend
+    // into it and recursively copy the staging directory into itself.
+    let cache = cards.parent().and_then(Path::parent);
+    let mut pending = vec![src.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?; // Does not follow symlinks.
+            if kind.is_dir() {
+                if Some(path.as_path()) != cache {
+                    pending.push(path);
+                }
+            } else if kind.is_file() && path != index {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "ngspice" | "spice" | "inc" | "lib" | "sp" | "mod" | "model" | "corner"
+                ) {
+                    let dest = cards.join(path.strip_prefix(src)?);
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::copy(path, dest)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Stage the foundry index and its relative model includes before the embedded
+// builder fingerprints and publishes the cards. Never import native code from
+// the model directory. The engine goes through the usual checksum/ABI checks.
+fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
+    let dirs = [
+        "pdk_models/gf180mcu-models/models/ngspice",
+        "pdk_models/gf180mcu-models/models",
+        "pdk_models/gf180mcu-models",
+        "gf180mcu/models",
+        "libs.tech/ngspice",
+        "models/ngspice",
+        "models",
+        "",
+    ];
+    for dir in dirs {
+        let src = root.join(dir);
+        if src
+            .ancestors()
+            .take_while(|p| *p != root)
+            .any(Path::is_symlink)
+        {
+            continue;
+        }
+        for name in [GF_INDEX, "gf180mcu.lib.spice", "gf180mcu.lib"] {
+            let index = src.join(name);
+            if index.is_symlink() || !index.is_file() {
+                continue;
+            }
+            fs::create_dir(cards)?;
+            fs::copy(&index, cards.join(GF_INDEX))?;
+            copy_gf180_models(&src, cards, &index)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn install(kit: &str, root: PathBuf) -> Result<()> {
     let root = root.canonicalize().map_err(|e| {
         format!(
@@ -278,19 +354,28 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     }
     let name = model(kit).0;
     let mut command = Command::new(python_bin());
-    // A standalone SKY130 model tree can use the installed Berkeley engine.
-    if kit == "sky130"
-        && (root.join(SKY_INDEX).is_file()
-            || root
-                .join("pdk_models/sky130-models")
-                .join(SKY_INDEX)
-                .is_file())
+    let has_cards = match kit {
+        "gf180mcu" => stage_gf180(&root, &stage.join("cards"))?,
+        "sky130" => {
+            root.join(SKY_INDEX).is_file()
+                || root
+                    .join("pdk_models/sky130-models")
+                    .join(SKY_INDEX)
+                    .is_file()
+        }
+        _ => false,
+    };
+    if has_cards
         && !root.join("tarballs/ngspice-47.tar.gz").exists()
         && !root.join(name).exists()
         && !root.join("osdi").join(name).exists()
     {
-        let engine = installed(&base, "bsim4-ecl")?
-            .ok_or("install bsim4-ecl before installing standalone SKY130 cards")?;
+        let engine = installed(&base, "bsim4-ecl")?.ok_or_else(|| {
+            format!(
+                "install bsim4-ecl before installing standalone {} cards",
+                kit.to_ascii_uppercase()
+            )
+        })?;
         verify(&engine.path, &engine.digest)?;
         fs::copy(engine.path, object.join(name))?;
         fs::write(
@@ -522,6 +607,43 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gf180_staging_supports_bundle_and_standalone_model_trees() -> Result<()> {
+        let dir = Scratch::new()?;
+        for (id, (sub, index)) in [
+            ("pdk_models/gf180mcu-models/models/ngspice", GF_INDEX),
+            ("libs.tech/ngspice", GF_INDEX),
+            ("models", "gf180mcu.lib.spice"),
+            ("", "gf180mcu.lib"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = dir.0.join(format!("bundle {id}"));
+            let src = root.join(sub);
+            let cards = dir.0.join(format!("cards {id}"));
+            fs::create_dir_all(&src)?;
+            assert!(!stage_gf180(&root, &cards)?);
+            fs::write(
+                src.join(index),
+                ".lib typical\n.include design.ngspice\n.endl",
+            )?;
+            fs::write(src.join("design.ngspice"), ".param value=1")?;
+            fs::write(src.join("extra.osdi"), "unused")?;
+            assert!(stage_gf180(&root, &cards)?);
+            assert_eq!(
+                fs::read(cards.join(card_index("gf180mcu")))?,
+                fs::read(src.join(index))?
+            );
+            assert_eq!(
+                fs::read_to_string(cards.join("design.ngspice"))?,
+                ".param value=1"
+            );
+            assert!(!cards.join("extra.osdi").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn inspect_paths_keep_windows_prefixes_until_ngspice_conversion() -> Result<()> {

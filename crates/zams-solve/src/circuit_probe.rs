@@ -1,11 +1,11 @@
 //! Stationary replay for large limiter banks. Residual probes and direct Newton
-//! Jacobians have separate caches and never publish endpoint charges.
+//! Jacobians share exact anchors. Unlimited samples use independent pin storage.
 #![forbid(unsafe_code)]
 
 use super::condense::{gather_slots, DirtySlots};
 use super::*;
 use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC, CHUNK_ROWS};
-use zams_osdi::{abi, MappedStamp, OsdiArena, OsdiStateSnapshot};
+use zams_osdi::{abi, InstanceEvalOutput, MappedStamp, OsdiArena, OsdiStateSnapshot};
 
 pub(super) fn replayable_limiters(arenas: &[OsdiArena]) -> bool {
     !arenas.is_empty()
@@ -27,6 +27,10 @@ const BATCH: usize = 64;
 // Split callback work independently of the fixed summation order.
 const JOB: usize = 16;
 const DEFAULT_RADIUS: f64 = 0.0;
+// An interior tangent can be approximate because the candidate still has
+// to pass an unlimited SAMPLE and the voltage defect test. This does not
+// change the opt-in policy for cross-stage affine probes.
+const INTERIOR_RADIUS: f64 = 1e-6;
 const DEFAULT_THETA: f64 = 0.1;
 
 fn probe_theta(value: Option<&str>) -> f64 {
@@ -43,21 +47,59 @@ fn probe_radius(value: Option<&str>) -> f64 {
         .unwrap_or(DEFAULT_RADIUS)
 }
 
-// Both lazy caches and the checkpoint key must use the same effective values.
-pub(super) fn affine_probe_limits(fast_solve: bool) -> Option<(f64, f64)> {
-    if !fast_solve {
-        return None;
+const CONDENSE_LIMITS: (f64, f64) = (50e-6, 0.05);
+const SAMPLE_LIMITS: (f64, f64) = (10e-6, 0.01);
+
+// Latch overrides before the first stage. In particular, an explicit zero
+// must remain distinguishable from an unset radius when condense is enabled.
+pub(super) fn affine_probe_limits() -> Option<(f64, f64)> {
+    let value = std::env::var("ZAMS_PROBE_RADIUS").ok()?;
+    let radius = probe_radius(Some(&value));
+    let theta = probe_theta(std::env::var("ZAMS_PROBE_THETA").ok().as_deref());
+    Some((radius, theta))
+}
+
+impl Core {
+    fn interior_probe_radius(&self, radius: f64, condense: bool) -> f64 {
+        if condense || radius > 0. || self.affine_probe_limits.is_some_and(|(r, _)| r == 0.) {
+            radius
+        } else {
+            INTERIOR_RADIUS
+        }
     }
-    let radius = probe_radius(std::env::var("ZAMS_PROBE_RADIUS").ok().as_deref());
-    (radius > 0.).then(|| {
-        let theta = probe_theta(std::env::var("ZAMS_PROBE_THETA").ok().as_deref());
-        (radius, theta)
-    })
+
+    pub(super) fn probe_limits(&self, fast: bool, condense: bool) -> Option<(f64, f64)> {
+        // Only expose affine anchors that can be rebuilt on another worker.
+        if !self.large_limiter_bank() {
+            return None;
+        }
+        if condense {
+            let (radius, theta) = self
+                .affine_probe_limits
+                .or(fast.then_some(CONDENSE_LIMITS))?;
+            return (radius > 0.)
+                .then_some((radius.min(CONDENSE_LIMITS.0), theta.min(CONDENSE_LIMITS.1)));
+        }
+        self.affine_probe_limits.filter(|&(radius, _)| radius > 0.)
+    }
 }
 
 impl Circuit {
-    pub(crate) fn affine_probe_limits(&self) -> Option<(f64, f64)> {
-        self.core.affine_probe_limits
+    pub(crate) fn affine_probe_limits(&self, condense: bool) -> Option<(f64, f64)> {
+        self.core.probe_limits(self.fast_solve(), condense)
+    }
+
+    pub(crate) fn interior_probe_radius(&self, condense: bool) -> Option<f64> {
+        self.core.large_limiter_bank().then(|| {
+            let radius = self
+                .affine_probe_limits(condense)
+                .map_or(DEFAULT_RADIUS, |p| p.0);
+            self.core.interior_probe_radius(radius, condense)
+        })
+    }
+
+    pub(crate) fn sample_probe_limits(&self) -> (f64, f64) {
+        SAMPLE_LIMITS
     }
 }
 
@@ -70,8 +112,13 @@ struct Job {
     slopes: Vec<[f64; 2]>,
     anchors: Vec<[f64; 2]>,
     pin_count: usize,
-    descriptors: usize,
     refreshed: u64,
+    refresh_calls: u64,
+    sample_displaced: u64,
+    // Only devices with a nonzero reactive slope need a new descriptor
+    // fold on a coefficient change. A handoff always rebuilds this mask.
+    reactive: u64,
+    folded: u64,
     dirty: u64,
     limited: bool,
     bound: f64,
@@ -90,17 +137,21 @@ pub(super) struct ProbeCache {
     // One bit per device, including for a short final batch.
     dirty_batches: Vec<u64>,
     sums_valid: bool,
+    rebuild_rows: bool,
     // Compact pin order. The row gather reads a single contiguous buffer.
     values: Vec<[f64; 4]>,
     pub(super) elapsed: std::time::Duration,
     pub(super) passes: u64,
+    pub(super) samples: u64,
+    sample_pins: Vec<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Reuse {
     Invalid,
-    Stationary,
+    // A changed history only authorizes replay of this exact input at t.
     Transition(u64),
+    Stationary,
 }
 
 #[derive(Debug)]
@@ -108,23 +159,31 @@ struct Device {
     image: OsdiStateSnapshot,
     voltage_rows: Box<[u32]>,
     displaced: bool,
-    retry: Option<OsdiStateSnapshot>,
+    // Positive only for qualified Berkeley devices in opt-in caches.
+    basin_limit: f64,
+    incoming: Option<OsdiStateSnapshot>,
+    // Only a pure anchor can stand in for an unlimited SAMPLE.
+    unlimited: bool,
     key_len: usize,
     calls: u64,
+    sample_calls: u64,
     reuse: Reuse,
     limited: bool,
     bound: f64,
 }
 
 impl Device {
-    fn new(arena: &OsdiArena) -> Self {
+    fn new(arena: &OsdiArena, basin_limit: f64) -> Self {
         Self {
             image: arena.snapshot_states(),
             voltage_rows: arena.scatter().local_to_external.clone().into_boxed_slice(),
             displaced: false,
-            retry: None,
+            basin_limit,
+            incoming: None,
+            unlimited: false,
             key_len: arena.active_nodes() + 1 + arena.num_states(),
             calls: 0,
+            sample_calls: 0,
             reuse: Reuse::Invalid,
             limited: false,
             bound: f64::INFINITY,
@@ -141,58 +200,114 @@ impl Device {
     ) -> Result<bool> {
         let ProbePoint { x, t, gmin, .. } = point;
         let (bias, state) = input.split_at_mut(rows.len() + 1);
-        let voltages = rows.iter().map(|&i| x[i].to_bits()).chain([gmin.to_bits()]);
-        // Time independence covers stamps, not arbitrary state writes.
-        let transition = point.same_stage && self.reuse == Reuse::Transition(t.to_bits());
+        let retry = point.same_stage && self.reuse == Reuse::Transition(t.to_bits());
         let stationary = self.reuse == Reuse::Stationary && (point.same_stage || point.persist);
-        let affine = stationary && point.radius > 0.;
-        let mut displaced = false;
-        let candidate = (stationary || transition)
-            && bias[rows.len()] == gmin.to_bits()
-            && rows.iter().zip(&*bias).all(|(&i, &bits)| {
-                if x[i].to_bits() == bits {
-                    return true;
+        let candidate = (stationary || retry)
+            .then(|| point.displacement(rows, bias))
+            .flatten();
+        if self.basin_limit > 0. {
+            // Reject voltage and slope misses before reading history. A pure
+            // callback needs only its output image to seed the next anchor.
+            if let Some(displaced) = candidate {
+                if !displaced || accept_displacement(arena, bias) {
+                    let history = capture_history(arena, &mut self.incoming);
+                    let anchor = self.image.state_values();
+                    let exact = matches_bits(state, history);
+                    if (!displaced && exact)
+                        || (point.radius > 0. && in_bsim4_basin(history, anchor, self.basin_limit))
+                    {
+                        if !exact {
+                            arena.restore(&self.image).map_err(native_error)?;
+                        }
+                        self.displaced = displaced;
+                        return Ok(false);
+                    }
                 }
-                // A move onto either signed zero requires a native evaluation.
-                let dv = x[i] - f64::from_bits(bits);
-                displaced = true;
-                affine && x[i] != 0. && dv != 0. && dv.abs() <= point.radius
-            });
-        // Preserve the output image only while checking a possible retry.
-        // Ordinary probes can refresh both snapshots in the same storage.
-        let incoming = if candidate && transition {
-            if let Some(scratch) = &mut self.retry {
-                arena.snapshot_states_into(scratch);
-                scratch
-            } else {
-                self.retry.insert(arena.snapshot_states())
             }
         } else {
-            arena.snapshot_states_into(&mut self.image);
-            &mut self.image
-        };
-        let history = incoming.state_values();
-        let hit = candidate
-            && matches_bits(state, history)
-            && (!displaced || accept_displacement(arena, bias));
-        if hit {
-            if transition {
-                arena.restore(&self.image).map_err(native_error)?;
+            // Preserve the old output only for a possible transition retry.
+            // An exact fixed point can use the same buffer for both images.
+            let history = if retry && candidate == Some(false) {
+                capture_history(arena, &mut self.incoming)
+            } else {
+                arena.snapshot_states_into(&mut self.image);
+                self.image.state_values()
+            };
+            if let Some(displaced) = candidate {
+                if matches_bits(state, history)
+                    && (!displaced || (stationary && accept_displacement(arena, bias)))
+                {
+                    if retry {
+                        arena.restore(&self.image).map_err(native_error)?;
+                    }
+                    self.displaced = displaced;
+                    return Ok(false);
+                }
             }
-            self.displaced = displaced;
-            return Ok(false);
+            for (dst, v) in state.iter_mut().zip(history) {
+                *dst = v.to_bits();
+            }
         }
+        self.unlimited = false;
         self.displaced = false;
         self.calls += 1;
         self.reuse = Reuse::Invalid;
-        for (dst, bits) in bias.iter_mut().zip(voltages) {
-            *dst = bits;
+        for (dst, &i) in bias.iter_mut().zip(rows) {
+            *dst = x[i].to_bits();
         }
-        for (dst, v) in state.iter_mut().zip(history) {
-            *dst = v.to_bits();
-        }
+        bias[rows.len()] = gmin.to_bits();
         Ok(true)
     }
+}
+
+fn capture_history<'a>(arena: &OsdiArena, image: &'a mut Option<OsdiStateSnapshot>) -> &'a [f64] {
+    match image {
+        Some(saved) => {
+            arena.snapshot_states_into(saved);
+            saved
+        }
+        None => image.insert(arena.snapshot_states()),
+    }
+    .state_values()
+}
+
+fn bsim4_basin_eligible(recipe: &osdi::ArenaRecipe) -> Option<f64> {
+    let dtemp = recipe
+        .instance
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("dtemp"))
+        .map_or(0., |(_, v)| *v);
+    let temp_k = recipe.temp_c + 273.15 + dtemp;
+    (recipe.model.eq_ignore_ascii_case("bsim4_ecl")
+        && temp_k.is_finite()
+        && temp_k >= 50.
+        && recipe.inputs.numeric.iter().all(|(name, bits)| {
+            !name.eq_ignore_ascii_case("rdsmod") || matches!(f64::from_bits(*bits), 0. | 1.)
+        }))
+    .then(|| (temp_k * 1.380649e-23 / 1.602176634e-19).min(5e-3))
+}
+
+fn in_bsim4_basin(history: &[f64], anchor: &[f64], limit: f64) -> bool {
+    if history.len() != 12 || anchor.len() != 12 {
+        return false;
+    }
+    // b4ld selects the branch from incoming VDS (including -0 as forward).
+    // With rdsMod=1 it negates VSES in forward mode and VDES in reverse.
+    let negated = if history[3] >= 0. { 9 } else { 10 };
+    [anchor[3], anchor[9], anchor[10], -anchor[negated]]
+        .into_iter()
+        .all(|v| (-0.45..=3.45).contains(&v))
+        && history
+            .iter()
+            .zip(anchor)
+            .all(|(h, s)| (h - s).abs() <= limit && (h != s || h.to_bits() == s.to_bits()))
+}
+
+fn can_publish_unlimited(anchor: &[f64], basin_limit: f64) -> bool {
+    // An exact hit bypasses the limiter. The outgoing VDS must therefore
+    // select a safe branch when this image becomes the next history.
+    basin_limit == 0. || in_bsim4_basin(anchor, anchor, basin_limit)
 }
 
 #[derive(Clone, Copy)]
@@ -204,11 +319,59 @@ struct ProbePoint<'a> {
     same_stage: bool,
     persist: bool,
     refold: bool,
+    k_changed: bool,
+    split: bool,
     radius: f64,
     theta: f64,
 }
 
 impl ProbePoint<'_> {
+    fn displacement(self, rows: &[usize], bias: &[u64]) -> Option<bool> {
+        if bias[rows.len()] != self.gmin.to_bits() {
+            return None;
+        }
+        let mut displaced = false;
+        for (&i, &bits) in rows.iter().zip(bias) {
+            if self.x[i].to_bits() != bits {
+                let dv = self.x[i] - f64::from_bits(bits);
+                // Opposite signed zeros and moves onto zero need a callback.
+                if self.x[i] == 0. || dv == 0. || !dv.is_finite() || dv.abs() > self.radius {
+                    return None;
+                }
+                displaced = true;
+            }
+        }
+        Some(displaced)
+    }
+
+    fn predict(
+        self,
+        a: &OsdiArena,
+        rows: &[usize],
+        bias: &[u64],
+        pins: &mut [[f64; 4]],
+        slopes: &[[f64; 2]],
+        anchors: &[[f64; 2]],
+    ) -> bool {
+        // Use the pin buffer as scratch. A rejected prediction is
+        // overwritten by the callback before any row can read it.
+        pins.fill([0.; 4]);
+        for (&(r, c), &[jr, jq]) in a.scatter().jacobian.iter().zip(slopes) {
+            if r == abi::GROUND || c == abi::GROUND {
+                continue;
+            }
+            let dv = self.x[rows[c as usize]] - f64::from_bits(bias[c as usize]);
+            if dv != 0. {
+                let dst = &mut pins[r as usize];
+                dst[0] += jr * dv;
+                dst[1] += jq * dv;
+            }
+        }
+        pins.iter()
+            .zip(anchors)
+            .all(|(delta, &anchor)| self.within_slope(anchor, delta[0], delta[1]))
+    }
+
     fn stamp(self) -> MappedStamp {
         if self.k.is_none() && self.radius == 0. {
             MappedStamp::Residual
@@ -232,15 +395,169 @@ impl ProbePoint<'_> {
 }
 
 impl Job {
-    fn run(
+    fn store(
+        &mut self,
+        i: usize,
+        values: &mut [[f64; 4]],
+        out: InstanceEvalOutput<'_>,
+    ) -> (bool, f64, bool) {
+        let [_, pin, first] = self.offsets[i];
+        let mut corrected = false;
+        for (j, dst) in values[pin..pin + out.f.len()].iter_mut().enumerate() {
+            let lr = out.lim_rhs_resist[j];
+            let lq = out.lim_rhs_react[j];
+            corrected |= lr != 0. || lq != 0.;
+            *dst = [out.f[j], out.q[j], lr, lq];
+            if !self.anchors.is_empty() {
+                self.anchors[pin + j] = [out.f[j], out.q[j]];
+            }
+        }
+        for (j, &jr) in out.jr.iter().enumerate() {
+            self.slopes[first + j] = [jr, out.jq[j]];
+        }
+        (
+            out.limited,
+            out.bound_step.unwrap_or(f64::INFINITY),
+            corrected,
+        )
+    }
+
+    fn sample(
         &mut self,
         devices: &mut [Device],
         arenas: &mut [OsdiArena],
         layouts: &[osdi::BoundLayout],
         values: &mut [[f64; 4]],
-        folded: &mut [[f64; 1]],
+        point: ProbePoint<'_>,
+        confirm: bool,
+    ) -> Result<()> {
+        let mut lanes = [const { None }; JOB];
+        let mut verify = 0u64;
+        let mut count = 0;
+        self.refreshed = 0;
+        if !confirm {
+            self.limited = false;
+            self.bound = f64::INFINITY;
+            self.sample_displaced = 0;
+        }
+        for (i, (d, arena)) in devices.iter_mut().zip(&mut *arenas).enumerate() {
+            if confirm {
+                if self.sample_displaced & (1 << i) == 0 {
+                    continue;
+                }
+            } else if d.reuse == Reuse::Stationary {
+                let [key, pin, first] = self.offsets[i];
+                let rows = layouts[i].rows();
+                let bias = &self.inputs[key..key + rows.len() + 1];
+                let pins = &mut values[pin..pin + rows.len()];
+                let anchors = &self.anchors[pin..];
+                if let Some(moved) = point.displacement(rows, bias) {
+                    // ENABLE_LIM can change the result even without a
+                    // correction (e.g. reverse-bias voltage reconstruction).
+                    // Check the unlimited law at the identical input first.
+                    let state = &self.inputs[key + bias.len()..key + d.key_len];
+                    let exact_history = if d.basin_limit > 0. {
+                        if !moved {
+                            arena.restore(&d.image).map_err(native_error)?;
+                        }
+                        true
+                    } else {
+                        matches_bits(state, capture_history(arena, &mut d.incoming))
+                    };
+                    if !moved && exact_history && !d.unlimited {
+                        verify |= 1 << i;
+                    }
+                    if d.unlimited
+                        && exact_history
+                        && (!moved
+                            || point.predict(
+                                arena,
+                                rows,
+                                bias,
+                                pins,
+                                &self.slopes[first..],
+                                anchors,
+                            ))
+                    {
+                        if moved {
+                            // Confirmation supplies the actual step bound.
+                            self.sample_displaced |= 1 << i;
+                        } else {
+                            self.bound = self.bound.min(d.bound);
+                        }
+                        for (dst, anchor) in pins.iter_mut().zip(anchors) {
+                            for j in 0..2 {
+                                dst[j] = if moved && dst[j] != 0. {
+                                    anchor[j] + dst[j]
+                                } else {
+                                    anchor[j]
+                                };
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.refreshed |= 1 << i;
+            d.sample_calls += 1;
+            lanes[count] = Some((i, arena));
+            count += 1;
+        }
+        if count > 0 {
+            OsdiArena::eval_mapped_batch_indexed(
+                lanes.into_iter().take(count).flatten(),
+                point.x,
+                |i| &devices[i].voltage_rows,
+                point.t,
+                abi::ANALYSIS_TRAN,
+                point.gmin,
+                MappedStamp::Residual,
+                |i, out| {
+                    let pin = self.offsets[i][1];
+                    let bound = out.bound_step.unwrap_or(f64::INFINITY);
+                    if out.limited || bound.to_bits() != devices[i].bound.to_bits() {
+                        verify &= !(1 << i);
+                    }
+                    for (j, (dst, (&f, &q))) in values[pin..]
+                        .iter_mut()
+                        .zip(out.f.iter().zip(out.q))
+                        .enumerate()
+                    {
+                        *dst = [f, q, 0., 0.];
+                        if verify & (1 << i) != 0
+                            && self.anchors[pin + j].map(f64::to_bits) != [f.to_bits(), q.to_bits()]
+                        {
+                            verify &= !(1 << i);
+                        }
+                    }
+                    self.limited |= out.limited;
+                    self.bound = self.bound.min(bound);
+                },
+            )
+            .map_err(native_error)?;
+            while verify != 0 {
+                let i = verify.trailing_zeros() as usize;
+                verify &= verify - 1;
+                let d = &mut devices[i];
+                let history = capture_history(&arenas[i], &mut d.incoming);
+                let key = self.offsets[i][0];
+                let state = &self.inputs[key + layouts[i].rows().len() + 1..key + d.key_len];
+                d.unlimited = matches_bits(state, history);
+            }
+        }
+        Ok(())
+    }
+
+    fn run<const N: usize>(
+        &mut self,
+        devices: &mut [Device],
+        arenas: &mut [OsdiArena],
+        layouts: &[osdi::BoundLayout],
+        values: &mut [[f64; 4]],
+        folded: &mut [[f64; N]],
         point: ProbePoint<'_>,
     ) -> Result<()> {
+        self.refresh_calls = 0;
         let mut misses = 0u64;
         let mut dirty = 0u64;
         let mut lanes = [const { None }; JOB];
@@ -252,23 +569,14 @@ impl Job {
             let displaced = d.displaced;
             let pins = &mut values[pin..pin + rows.len()];
             let miss = d.prepare(arena, rows, input, point, |a, bias| {
-                // Use the pin buffer as scratch. A rejected prediction is
-                // overwritten by the callback before any row can read it.
-                pins.fill([0.; 4]);
-                for (&(r, c), &[jr, jq]) in a.scatter().jacobian.iter().zip(&self.slopes[first..]) {
-                    if r == abi::GROUND || c == abi::GROUND {
-                        continue;
-                    }
-                    let dv = point.x[rows[c as usize]] - f64::from_bits(bias[c as usize]);
-                    if dv != 0. {
-                        let dst = &mut pins[r as usize];
-                        dst[0] += jr * dv;
-                        dst[1] += jq * dv;
-                    }
-                }
-                pins.iter()
-                    .zip(&self.anchors[pin..])
-                    .all(|(delta, &anchor)| point.within_slope(anchor, delta[0], delta[1]))
+                point.predict(
+                    a,
+                    rows,
+                    bias,
+                    pins,
+                    &self.slopes[first..],
+                    &self.anchors[pin..],
+                )
             })?;
             if miss {
                 misses |= 1 << i;
@@ -298,27 +606,15 @@ impl Job {
                 point.t,
                 abi::ANALYSIS_TRAN | abi::ENABLE_LIM,
                 point.gmin,
-                point.stamp(),
+                // A chord may decline after a successful callback. Keep
+                // the derivatives needed to rebuild at this very iterate.
+                if self.slopes.is_empty() {
+                    point.stamp()
+                } else {
+                    MappedStamp::Newton
+                },
                 |i, out| {
-                    let [_, pin, first] = self.offsets[i];
-                    let mut corrected = false;
-                    for (j, dst) in values[pin..pin + out.f.len()].iter_mut().enumerate() {
-                        let lr = out.lim_rhs_resist[j];
-                        let lq = out.lim_rhs_react[j];
-                        corrected |= lr != 0. || lq != 0.;
-                        *dst = [out.f[j], out.q[j], lr, lq];
-                        if point.radius > 0. {
-                            self.anchors[pin + j] = [out.f[j], out.q[j]];
-                        }
-                    }
-                    for (j, &jr) in out.jr.iter().enumerate() {
-                        self.slopes[first + j] = [jr, out.jq[j]];
-                    }
-                    status[i] = (
-                        out.limited,
-                        out.bound_step.unwrap_or(f64::INFINITY),
-                        corrected,
-                    );
+                    status[i] = self.store(i, values, out);
                 },
             )
             .map_err(native_error)?;
@@ -330,29 +626,76 @@ impl Job {
                 d.limited = limited;
                 d.bound = bound;
                 if !limited && !corrected {
-                    d.reuse = Reuse::Stationary;
-                    // A callback that changed history may only be replayed
-                    // from the exact input, even with affine reuse enabled.
+                    if d.basin_limit > 0. {
+                        // Incoming VDS can select reverse reconstruction even
+                        // when all outgoing voltages are positive. Publish only
+                        // the full unlimited stamp used by checkpoint replay.
+                        let out = a
+                            .eval_mapped_stamp(
+                                point.x,
+                                &d.voltage_rows,
+                                point.t,
+                                abi::ANALYSIS_TRAN,
+                                point.gmin,
+                                MappedStamp::Newton,
+                            )
+                            .map_err(native_error)?;
+                        let (limited, bound, corrected) = self.store(i, values, out);
+                        d.calls += 1;
+                        self.refresh_calls += 1;
+                        d.limited = limited;
+                        d.bound = bound;
+                        if limited || corrected {
+                            continue;
+                        }
+                    }
                     a.snapshot_states_into(&mut d.image);
                     let start = self.offsets[i][0];
                     let state =
-                        &self.inputs[start + layouts[i].rows().len() + 1..start + d.key_len];
-                    if !matches_bits(state, d.image.state_values()) {
-                        d.reuse = Reuse::Transition(point.t.to_bits());
-                    }
+                        &mut self.inputs[start + layouts[i].rows().len() + 1..start + d.key_len];
+                    d.reuse = if d.basin_limit > 0. {
+                        if !can_publish_unlimited(d.image.state_values(), d.basin_limit) {
+                            continue;
+                        }
+                        d.unlimited = true;
+                        for (dst, v) in state.iter_mut().zip(d.image.state_values()) {
+                            *dst = v.to_bits();
+                        }
+                        Reuse::Stationary
+                    } else if matches_bits(state, d.image.state_values()) {
+                        Reuse::Stationary
+                    } else {
+                        Reuse::Transition(point.t.to_bits())
+                    };
                 }
             }
         }
         if let Some(k) = point.k {
-            for (i, layout) in layouts.iter().enumerate() {
-                if !point.refold && misses & (1 << i) == 0 {
-                    continue;
-                }
+            self.folded = if point.refold {
+                (1 << layouts.len()) - 1
+            } else if point.k_changed && !point.split {
+                misses | self.reactive
+            } else {
+                misses
+            };
+            let mut pending = self.folded;
+            self.reactive &= !pending;
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
                 let first = self.offsets[i][2];
-                // Fold before reducing tied terminals, including on a k-only change.
-                for (j, (_, _, reactive)) in layout.entries().enumerate() {
+                // Strict replay follows native per-descriptor rounding. With
+                // certified reuse the two reductions are independent of k.
+                for (j, (_, _, reactive)) in layouts[i].entries().enumerate() {
                     let [jr, jq] = self.slopes[first + j];
-                    folded[first + j][0] = if reactive { jr + k * jq } else { jr };
+                    if reactive && jq != 0. {
+                        self.reactive |= 1 << i;
+                    }
+                    let dst = &mut folded[first + j];
+                    dst[0] = if N == 1 && reactive { jr + k * jq } else { jr };
+                    if N == 2 {
+                        dst[1] = if reactive { jq } else { 0. };
+                    }
                 }
             }
         }
@@ -392,6 +735,33 @@ struct Row<const N: usize = 4> {
     pins: std::ops::Range<usize>,
     batches: Box<[BatchSum<N>]>,
     private: bool,
+}
+
+impl Row {
+    fn sample(&self, pins: &[usize], values: &[[f64; 4]]) -> [f64; 3] {
+        let pins = &pins[self.pins.clone()];
+        let reduce = |terms: &[usize]| {
+            let mut sum = [0.; 3];
+            for &pin in terms {
+                for (a, v) in sum.iter_mut().zip(values[pin]) {
+                    *a += v;
+                }
+            }
+            sum
+        };
+        if !self.private {
+            return reduce(pins);
+        }
+        let mut total = [0.; 3];
+        let mut start = 0;
+        for batch in &self.batches {
+            for (a, v) in total.iter_mut().zip(reduce(&pins[start..batch.end])) {
+                *a += v;
+            }
+            start = batch.end;
+        }
+        total
+    }
 }
 
 impl<const N: usize> Row<N> {
@@ -488,43 +858,213 @@ struct Jacobian {
     last_t: Option<u64>,
     last_k: Option<f64>,
     valid_jr: bool,
+    handoff: bool,
     dirty_batches: Vec<u64>,
-    slots: Vec<Vec<DeviceSlot>>,
+    columns: Columns,
+}
+
+#[derive(Debug)]
+enum Columns {
+    Strict(Descriptors<1>),
+    Split(Descriptors<2>),
+}
+
+#[derive(Debug)]
+struct Descriptors<const N: usize> {
+    slots: Vec<Vec<DeviceSlot<N>>>,
     // Batch -> (device mask, chunk-local slot index plus chunk base).
     targets: Vec<Vec<(u64, usize)>>,
     dirty_slots: DirtySlots,
     passive_caps: Vec<Vec<(usize, usize, f64)>>,
     indices: Vec<usize>,
-    values: Vec<[f64; 1]>,
-    checkpoint: (usize, OsdiStateSnapshot),
+    values: Vec<[f64; N]>,
 }
 
 #[derive(Debug)]
-struct DeviceSlot {
+struct DeviceSlot<const N: usize> {
     offset: usize,
     csr: usize,
+    // Keep the device reduction separate from frozen G, which another
+    // writer can invalidate independently of the device slopes.
+    device: [f64; N],
     capacitance: Option<f64>,
-    row: Row<1>,
+    row: Row<N>,
+}
+
+struct Overlay<'a> {
+    native: &'a mut Native,
+    linear: &'a [(usize, f64)],
+    dirty_batches: &'a [u64],
+    workers: usize,
+    refold: bool,
+    rebuild: bool,
+    full: bool,
+    k: f64,
+}
+
+impl<const N: usize> Descriptors<N> {
+    fn new(core: &Core, a: &Matrix, rc: &RcStamp, colors: &[usize]) -> Self {
+        let csc = crate::sparse_lu::CscPattern::from_matrix(a)
+            .unwrap()
+            .csr_to_csc;
+        let mut terms = vec![Vec::new(); a.nnz()];
+        let mut count = 0;
+        for (id, layout) in core.layouts.iter().enumerate() {
+            for (r, c, _) in layout.entries() {
+                if r != GROUND && c != GROUND {
+                    terms[csc[a.slot(r.0, c.0)]].push((id, count));
+                }
+                count += 1;
+            }
+        }
+        let mut indices = Vec::with_capacity(count);
+        let mut targets = vec![Vec::new(); colors.len()];
+        // Only device coordinates require an ordered overlay after the
+        // parallel PEX stamp. Bind their G and C once, in CSC order.
+        let mut slots: Vec<Vec<DeviceSlot<N>>> = (0..a.nnz().div_ceil(CHUNK_CSC))
+            .map(|_| Vec::new())
+            .collect();
+        let mut csr = vec![0; csc.len()];
+        for (i, &dst) in csc.iter().enumerate() {
+            csr[dst] = i;
+        }
+        let mut passive_caps = vec![Vec::new(); slots.len()];
+        for (slot, c) in rc.capacitance() {
+            let dst = csc[slot];
+            if terms[dst].is_empty() {
+                passive_caps[dst / CHUNK_CSC].push((dst % CHUNK_CSC, slot, c));
+            }
+        }
+        for (dst, terms) in terms.into_iter().enumerate() {
+            if terms.is_empty() {
+                continue;
+            }
+            let chunk = dst / CHUNK_CSC;
+            // Bit positions address the packed slot list within each
+            // CSC chunk. Multiple batches can dirty the same bit.
+            let index = chunk * CHUNK_CSC + slots[chunk].len();
+            let mut owners = 0;
+            for group in terms.chunk_by(|a, b| a.0 / BATCH == b.0 / BATCH) {
+                let mask = group
+                    .iter()
+                    .fold(0, |mask, &(i, _)| mask | (1 << (i % BATCH)));
+                targets[group[0].0 / BATCH].push((mask, index));
+                owners += 1;
+            }
+            let private = owners > 4;
+            let csr = csr[dst];
+            slots[chunk].push(DeviceSlot {
+                offset: dst % CHUNK_CSC,
+                csr,
+                device: [0.; N],
+                capacitance: rc.slots.binary_search(&csr).ok().map(|i| rc.gc[i].1),
+                row: Row::prepare(terms, private, colors, &mut indices),
+            });
+        }
+        Self {
+            slots,
+            targets,
+            dirty_slots: DirtySlots::new(a.nnz()),
+            passive_caps,
+            indices,
+            values: vec![[0.; N]; count],
+        }
+    }
+
+    fn stamp(&mut self, overlay: Overlay<'_>) -> Result<()> {
+        let Overlay {
+            native,
+            linear,
+            dirty_batches,
+            workers,
+            refold,
+            rebuild,
+            full,
+            k,
+        } = overlay;
+        let lanes = workers_for(workers, native.jr.len(), CHUNK_CSC);
+        let dirty = if refold {
+            None
+        } else {
+            self.dirty_slots.clear();
+            for (&bits, targets) in dirty_batches.iter().zip(&self.targets) {
+                if bits != 0 {
+                    for &(mask, index) in targets {
+                        if bits & mask != 0 {
+                            self.dirty_slots.mark(index);
+                        }
+                    }
+                }
+            }
+            Some(&self.dirty_slots)
+        };
+        let lanes = if rebuild {
+            lanes
+        } else {
+            self.dirty_slots.cap_lanes(lanes, CHUNK_CSC)
+        };
+        let chunks = self
+            .slots
+            .iter_mut()
+            .zip(native.jr.chunks_mut(CHUNK_CSC))
+            .enumerate();
+        parallel_jobs(chunks, lanes, |(chunk, (slots, output))| {
+            if rebuild && !full {
+                // Frozen G is still valid. Recreate each passive G+kC
+                // from zero, never by subtracting a rounded old k*C.
+                for &(offset, csr, c) in &self.passive_caps[chunk] {
+                    output[offset] = (0. + linear[csr].1) + k * c;
+                }
+            }
+            // A new k needs every output, but only the dirty slots need
+            // to read device descriptors. Both streams are in CSC order.
+            let start = chunk * CHUNK_CSC;
+            let mut changed = dirty.map(|set| set.indices(start, slots.len()).peekable());
+            gather_slots(
+                if rebuild { None } else { dirty },
+                start,
+                slots.len(),
+                |i| {
+                    let slot = &mut slots[i];
+                    if !rebuild
+                        || changed
+                            .as_mut()
+                            .is_none_or(|it| it.next_if_eq(&i).is_some())
+                    {
+                        slot.device = slot.row.sum(&self.indices, &self.values, dirty_batches);
+                    }
+                    let g = slot.device[0] + linear[slot.csr].1;
+                    output[slot.offset] = if N == 2 {
+                        g + k * (slot.device[1] + slot.capacitance.unwrap_or(0.))
+                    } else if let Some(c) = slot.capacitance {
+                        g + k * c
+                    } else {
+                        g
+                    };
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(())
+    }
 }
 
 impl ProbeCache {
-    pub(super) fn new(core: &Core, arenas: &osdi::Arenas, affine: bool) -> Self {
-        Self::build(core, arenas, None, affine)
-    }
-
-    fn build(
+    pub(super) fn new(
         core: &Core,
         arenas: &osdi::Arenas,
         matrix: Option<(&Matrix, &RcStamp)>,
-        affine: bool,
+        fast: bool,
+        condense: bool,
     ) -> Self {
         let (radius, theta) = core
-            .affine_probe_limits
-            .filter(|_| affine)
+            .probe_limits(fast, condense)
             .unwrap_or((DEFAULT_RADIUS, DEFAULT_THETA));
-        Self::with_limits(core, arenas, matrix, radius, theta)
+        let anchors = core.interior_probe_radius(radius, condense) > 0.;
+        Self::build(core, arenas, matrix, radius, theta, anchors)
     }
 
+    #[cfg(test)]
     fn with_limits(
         core: &Core,
         arenas: &osdi::Arenas,
@@ -532,7 +1072,34 @@ impl ProbeCache {
         radius: f64,
         theta: f64,
     ) -> Self {
-        let devices: Vec<_> = arenas.devices.iter().map(Device::new).collect();
+        Self::build(core, arenas, matrix, radius, theta, true)
+    }
+
+    fn build(
+        core: &Core,
+        arenas: &osdi::Arenas,
+        matrix: Option<(&Matrix, &RcStamp)>,
+        radius: f64,
+        theta: f64,
+        anchors: bool,
+    ) -> Self {
+        let devices: Vec<_> = arenas
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let basin_limit = if radius > 0. && core.replayable_limiters && a.num_states() == 12
+                {
+                    core.recipes
+                        .get(i)
+                        .and_then(|(r, _)| bsim4_basin_eligible(r))
+                        .unwrap_or(0.)
+                } else {
+                    0.
+                };
+                Device::new(a, basin_limit)
+            })
+            .collect();
         let mut pins = 0;
         let mut terms = vec![Vec::new(); core.init.len()];
         // The direct path has no charge projection. Reconstruct the greedy
@@ -590,76 +1157,17 @@ impl ProbeCache {
                 Row::prepare(row, private, &colors, &mut row_pins)
             })
             .collect();
-        let jacobian = matrix.map(|(a, rc)| {
-            let csc = crate::sparse_lu::CscPattern::from_matrix(a)
-                .unwrap()
-                .csr_to_csc;
-            let mut terms = vec![Vec::new(); a.nnz()];
-            let mut count = 0;
-            for (id, layout) in core.layouts.iter().enumerate() {
-                for (r, c, _) in layout.entries() {
-                    if r != GROUND && c != GROUND {
-                        terms[csc[a.slot(r.0, c.0)]].push((id, count));
-                    }
-                    count += 1;
-                }
-            }
-            let mut indices = Vec::with_capacity(count);
-            let mut targets = vec![Vec::new(); batches.len()];
-            // Only device coordinates require an ordered overlay after the
-            // parallel PEX stamp. Bind their G and C once, in CSC order.
-            let mut slots: Vec<Vec<DeviceSlot>> = (0..a.nnz().div_ceil(CHUNK_CSC))
-                .map(|_| Vec::new())
-                .collect();
-            let mut csr = vec![0; csc.len()];
-            for (i, &dst) in csc.iter().enumerate() {
-                csr[dst] = i;
-            }
-            let mut passive_caps = vec![Vec::new(); slots.len()];
-            for (slot, c) in rc.capacitance() {
-                let dst = csc[slot];
-                if terms[dst].is_empty() {
-                    passive_caps[dst / CHUNK_CSC].push((dst % CHUNK_CSC, slot, c));
-                }
-            }
-            for (dst, terms) in terms.into_iter().enumerate() {
-                if terms.is_empty() {
-                    continue;
-                }
-                let chunk = dst / CHUNK_CSC;
-                // Bit positions address the packed slot list within each
-                // CSC chunk. Multiple batches can dirty the same bit.
-                let index = chunk * CHUNK_CSC + slots[chunk].len();
-                let mut owners = 0;
-                for group in terms.chunk_by(|a, b| a.0 / BATCH == b.0 / BATCH) {
-                    let mask = group
-                        .iter()
-                        .fold(0, |mask, &(i, _)| mask | (1 << (i % BATCH)));
-                    targets[group[0].0 / BATCH].push((mask, index));
-                    owners += 1;
-                }
-                let private = owners > 4;
-                let csr = csr[dst];
-                slots[chunk].push(DeviceSlot {
-                    offset: dst % CHUNK_CSC,
-                    csr,
-                    capacitance: rc.slots.binary_search(&csr).ok().map(|i| rc.gc[i].1),
-                    row: Row::prepare(terms, private, &colors, &mut indices),
-                });
-            }
-            Jacobian {
-                last_t: None,
-                last_k: None,
-                valid_jr: false,
-                dirty_batches: vec![0; batches.len()],
-                slots,
-                targets,
-                dirty_slots: DirtySlots::new(a.nnz()),
-                passive_caps,
-                indices,
-                values: vec![[0.]; count],
-                checkpoint: (0, arenas.devices[0].snapshot_states()),
-            }
+        let jacobian = matrix.map(|(a, rc)| Jacobian {
+            last_t: None,
+            last_k: None,
+            valid_jr: false,
+            handoff: false,
+            dirty_batches: vec![0; batches.len()],
+            columns: if radius > 0. {
+                Columns::Split(Descriptors::new(core, a, rc, &colors))
+            } else {
+                Columns::Strict(Descriptors::new(core, a, rc, &colors))
+            },
         });
         Self {
             jacobian,
@@ -681,15 +1189,19 @@ impl ProbeCache {
                             offset
                         })
                         .collect();
-                    let descriptors = if matrix.is_some() { entries } else { 0 };
+                    let tangent = matrix.is_some() || core.large_limiter_bank() || radius > 0.;
+
                     Job {
                         inputs: vec![0; size].into_boxed_slice(),
                         offsets,
-                        slopes: vec![[0.; 2]; if radius > 0. { entries } else { descriptors }],
-                        anchors: vec![[0.; 2]; if radius > 0. { pins } else { 0 }],
+                        slopes: vec![[0.; 2]; if tangent { entries } else { 0 }],
+                        anchors: vec![[0.; 2]; if anchors { pins } else { 0 }],
                         pin_count: pins,
-                        descriptors,
                         refreshed: 0,
+                        refresh_calls: 0,
+                        sample_displaced: 0,
+                        reactive: 0,
+                        folded: 0,
                         dirty: 0,
                         limited: false,
                         bound: f64::INFINITY,
@@ -706,19 +1218,22 @@ impl ProbeCache {
             row_pins,
             dirty_batches: vec![u64::MAX; batches.len()],
             sums_valid: false,
+            rebuild_rows: false,
             values: vec![[0.; 4]; pins],
             elapsed: Default::default(),
             passes: 0,
+            samples: 0,
+            sample_pins: Vec::new(),
         }
     }
 
     pub(super) fn had_displaced_hits(&self) -> bool {
-        self.sums_valid && self.radius > 0. && self.devices.iter().any(|d| d.displaced)
+        self.sums_valid && self.devices.iter().any(|d| d.displaced)
     }
 
     pub(super) fn record_calls(&self, stats: &mut [TralArenaStats]) {
         for (s, d) in stats.iter_mut().zip(&self.devices) {
-            s.active_evals += d.calls;
+            s.active_evals += d.calls + d.sample_calls;
         }
     }
 
@@ -731,6 +1246,13 @@ impl ProbeCache {
         t: f64,
         x: &[f64],
     ) -> Result<bool> {
+        // An entry probe may replace an unlimited endpoint sample. Retire
+        // its generation before either replay or a callback writes limiter
+        // state. A rejected trial must restore the saved image even when
+        // the caller passes the very same Arc back to Native::restore.
+        if n.generation.is_some() {
+            n.begin_cached_jacobian(t, x, core.gmin, arenas)?;
+        }
         let corrected = self.gather(
             core,
             arenas,
@@ -744,11 +1266,103 @@ impl ProbeCache {
                 same_stage: true,
                 persist: true,
                 refold: false,
+                k_changed: false,
+                split: false,
                 theta: self.theta,
                 radius: self.radius,
             },
         )?;
         Ok(n.limited || corrected)
+    }
+
+    // Keep the endpoint separate from both Newton's incremental row sums
+    // and the original tangent. Residual misses have no derivatives.
+    pub(super) fn sample_unlimited(
+        &mut self,
+        core: &Core,
+        arenas: &mut osdi::Arenas,
+        n: &mut Native,
+        t: f64,
+        x: &[f64],
+        confirm: bool,
+    ) -> Result<bool> {
+        let _eval = crate::profiling::Stage::Eval.enter();
+        let start = Instant::now();
+        n.begin_cached_jacobian(t, x, core.gmin, arenas)?;
+        let point = ProbePoint {
+            x,
+            t,
+            gmin: core.gmin,
+            k: None,
+            same_stage: false,
+            persist: true,
+            refold: false,
+            k_changed: false,
+            split: false,
+            radius: self.radius.min(SAMPLE_LIMITS.0),
+            theta: self.theta.min(SAMPLE_LIMITS.1),
+        };
+        self.sample_pins.resize(self.values.len(), [0.; 4]);
+        let mut rest = self.sample_pins.as_mut_slice();
+        let mut charges = n.local_charge.as_mut_slice();
+        let buffers = self.jobs.iter_mut().map(|job| {
+            let (pins, tail) = std::mem::take(&mut rest).split_at_mut(job.pin_count);
+            rest = tail;
+            let (local, tail) = std::mem::take(&mut charges).split_at_mut(job.pin_count);
+            charges = tail;
+            (job, pins, local)
+        });
+        let lanes = workers_for(n.workers, self.devices.len(), JOB);
+        let jobs = self
+            .devices
+            .chunks_mut(JOB)
+            .zip(arenas.devices.chunks_mut(JOB))
+            .zip(core.layouts.chunks(JOB))
+            .zip(buffers);
+        parallel_jobs(
+            jobs,
+            lanes,
+            |(((devices, arenas), layouts), (job, pins, local))| {
+                job.sample(devices, arenas, layouts, pins, point, confirm)?;
+                for (q, dst) in local.iter_mut().zip(pins) {
+                    *q = dst[1];
+                    dst[2] = dst[0].abs();
+                    dst[3] = 0.;
+                }
+                Ok(())
+            },
+        )?;
+        n.limited = false;
+        n.bound_step = f64::INFINITY;
+        let mut displaced = false;
+        for job in &self.jobs {
+            let calls = u64::from(job.refreshed.count_ones());
+            n.tral_stats.active_evals += calls;
+            n.tral_stats.total_device_evals += calls;
+            n.limited |= job.limited;
+            n.bound_step = n.bound_step.min(job.bound);
+            displaced |= job.sample_displaced != 0;
+        }
+        let lanes = workers_for(n.workers, self.rows.len(), CHUNK_ROWS);
+        let chunks = self
+            .rows
+            .chunks(CHUNK_ROWS)
+            .zip(n.f.chunks_mut(CHUNK_ROWS))
+            .zip(n.q.chunks_mut(CHUNK_ROWS))
+            .zip(n.current_scale.chunks_mut(CHUNK_ROWS));
+        parallel_jobs(chunks, lanes, |(((rows, f), q), scale)| {
+            for (((row, f), q), scale) in rows.iter().zip(f).zip(q).zip(scale) {
+                [*f, *q, *scale] = row.sample(&self.row_pins, &self.sample_pins);
+            }
+            Ok(())
+        })?;
+        self.elapsed += start.elapsed();
+        self.samples += 1;
+        Ok(displaced && !confirm)
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.radius > 0. && self.sums_valid
     }
 
     fn gather(
@@ -761,7 +1375,10 @@ impl ProbeCache {
     ) -> Result<bool> {
         let _eval = crate::profiling::Stage::Eval.enter();
         let start = Instant::now();
-        let callback_workers = workers_for(workers, self.devices.len(), BATCH);
+        let callback_workers = workers_for(workers, self.devices.len(), JOB);
+        // A mapped callback or replay can advance limiters without changing
+        // the pool generation, even if a later job fails.
+        n.clear_endpoint();
         // A failed callback may leave some pin buffers refreshed. In
         // that case the next successful pass must rebuild every sum.
         let reuse = std::mem::take(&mut self.sums_valid);
@@ -770,33 +1387,66 @@ impl ProbeCache {
                 device.reuse = Reuse::Invalid;
             }
         }
-        let mut rest = self.values.as_mut_slice();
-        let mut derivatives = self
-            .jacobian
-            .as_mut()
-            .map_or(&mut [][..], |j| j.values.as_mut_slice());
-        let buffers = self.jobs.iter_mut().map(|job| {
-            let (values, tail) = std::mem::take(&mut rest).split_at_mut(job.pin_count);
-            rest = tail;
-            let (jac, tail) = std::mem::take(&mut derivatives).split_at_mut(job.descriptors);
-            derivatives = tail;
-            (job, values, jac)
-        });
-        let jobs = self
-            .devices
-            .chunks_mut(JOB)
-            .zip(arenas.devices.chunks_mut(JOB))
-            .zip(core.layouts.chunks(JOB))
-            .zip(buffers);
-        parallel_jobs(
-            jobs,
-            callback_workers,
-            |(((devices, arenas), layouts), (job, values, jac))| {
-                job.run(devices, arenas, layouts, values, jac, point)
-            },
-        )?;
+        fn run_jobs<const N: usize>(
+            jobs: &mut [Job],
+            devices: &mut [Device],
+            mut rest: &mut [[f64; 4]],
+            mut derivatives: &mut [[f64; N]],
+            args: (&Core, &mut osdi::Arenas, usize, ProbePoint<'_>),
+        ) -> Result<()> {
+            let (core, arenas, callback_workers, point) = args;
+            let buffers = jobs.iter_mut().map(|job| {
+                let (values, tail) = std::mem::take(&mut rest).split_at_mut(job.pin_count);
+                rest = tail;
+                let (jac, tail) =
+                    std::mem::take(&mut derivatives).split_at_mut(if point.k.is_some() {
+                        job.slopes.len()
+                    } else {
+                        0
+                    });
+                derivatives = tail;
+                (job, values, jac)
+            });
+            let jobs = devices
+                .chunks_mut(JOB)
+                .zip(arenas.devices.chunks_mut(JOB))
+                .zip(core.layouts.chunks(JOB))
+                .zip(buffers);
+            parallel_jobs(
+                jobs,
+                callback_workers,
+                |(((devices, arenas), layouts), (job, values, jac))| {
+                    job.run(devices, arenas, layouts, values, jac, point)
+                },
+            )
+        }
+        let args = (core, arenas, callback_workers, point);
+        match self.jacobian.as_mut().map(|j| &mut j.columns) {
+            Some(Columns::Strict(c)) => run_jobs(
+                &mut self.jobs,
+                &mut self.devices,
+                &mut self.values,
+                &mut c.values,
+                args,
+            ),
+            Some(Columns::Split(c)) => run_jobs(
+                &mut self.jobs,
+                &mut self.devices,
+                &mut self.values,
+                &mut c.values,
+                args,
+            ),
+            None => run_jobs::<1>(
+                &mut self.jobs,
+                &mut self.devices,
+                &mut self.values,
+                &mut [],
+                args,
+            ),
+        }?;
         n.bound_step = f64::INFINITY;
         n.limited = false;
+        let reuse = !std::mem::take(&mut self.rebuild_rows) && reuse;
         let mut calls = 0;
         const { assert!(BATCH == u64::BITS as usize && BATCH.is_multiple_of(JOB)) };
         for (index, (dirty, batch)) in self
@@ -806,22 +1456,22 @@ impl ProbeCache {
             .enumerate()
         {
             let mut rhs = 0u64;
-            let mut misses = 0u64;
+            let mut folded = 0u64;
             for (i, job) in batch.iter().enumerate() {
                 rhs |= job.dirty << (i * JOB);
-                misses |= job.refreshed << (i * JOB);
-                calls += u64::from(job.refreshed.count_ones());
+                folded |= job.folded << (i * JOB);
+                calls += u64::from(job.refreshed.count_ones()) + job.refresh_calls;
                 n.limited |= job.limited;
                 n.bound_step = n.bound_step.min(job.bound);
             }
             *dirty = if reuse { rhs } else { u64::MAX };
             if let Some(j) = &mut self.jacobian {
-                j.dirty_batches[index] = if point.refold { u64::MAX } else { misses };
+                j.dirty_batches[index] = folded;
             }
         }
         n.tral_stats.active_evals += calls;
         n.tral_stats.total_device_evals += calls;
-        let lanes = workers_for(workers.min(8), self.rows.len(), CHUNK_ROWS);
+        let lanes = workers_for(workers, self.rows.len(), CHUNK_ROWS);
         let chunks = self
             .rows
             .chunks_mut(CHUNK_ROWS)
@@ -859,6 +1509,172 @@ impl ProbeCache {
     }
 }
 
+// Local voltages in descriptor order are sufficient for a pure, time
+// independent anchor. Never move arena-owned images between workers.
+pub(crate) type ProbeBiases = [Vec<(usize, Arc<[f64]>)>; 2];
+
+#[derive(Default)]
+pub(crate) struct ProbeReplay {
+    residual: Option<Box<ProbeCache>>,
+    jacobian: Option<Box<ProbeCache>>,
+}
+
+impl Circuit {
+    pub(crate) fn probe_biases(&self) -> ProbeBiases {
+        if !self.core.large_limiter_bank() {
+            return Default::default();
+        }
+        let w = self.workspace.lock().unwrap();
+        if self
+            .core
+            .probe_limits(w.fast_solve, w.condensed_probes)
+            .is_none()
+        {
+            return Default::default();
+        }
+        [&w.probe_cache, &w.jacobian_cache].map(|cache| {
+            let Some(cache) = cache.as_ref().filter(|c| c.ready()) else {
+                return Vec::new();
+            };
+            cache
+                .devices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| {
+                    if d.reuse != Reuse::Stationary {
+                        return None;
+                    }
+                    let job = &cache.jobs[i / JOB];
+                    let start = job.offsets[i % JOB][0];
+                    let len = d.voltage_rows.len();
+                    let bias = job.inputs[start..start + len]
+                        .iter()
+                        .map(|&v| f64::from_bits(v))
+                        .collect();
+                    Some((i, bias))
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn decode_probe_biases(
+        &self,
+        r: &mut crate::disk_io::Decoder<'_>,
+    ) -> Result<ProbeBiases> {
+        use crate::disk_io::invalid;
+        let mut biases = [Vec::new(), Vec::new()];
+        for group in &mut biases {
+            let count = r.count(16)?;
+            if count > self.core.layouts.len() {
+                return Err(invalid());
+            }
+            let mut next = 0;
+            for _ in 0..count {
+                let i = r.size()?;
+                let layout = self.core.layouts.get(i).ok_or_else(invalid)?;
+                let bias = r.floats(layout.rows().len())?;
+                if i < next || bias.iter().any(|v| !v.is_finite()) {
+                    return Err(invalid());
+                }
+                next = i + 1;
+                group.push((i, bias));
+            }
+        }
+        Ok(biases)
+    }
+
+    pub(crate) fn replay_probe_biases(
+        &self,
+        time: f64,
+        condense: bool,
+        biases: &ProbeBiases,
+    ) -> Result<ProbeReplay> {
+        let mut replay = ProbeReplay::default();
+        if biases.iter().all(Vec::is_empty) {
+            return Ok(replay);
+        }
+        let _guard = self.transaction.lock().unwrap();
+        let w = self.workspace.lock().unwrap();
+        let core = &self.core;
+        if core.probe_limits(w.fast_solve, condense).is_none() {
+            return Err(crate::disk_io::invalid());
+        }
+        let mut arenas = w.native.as_ref().unwrap().pool.lock().unwrap();
+        let before = arenas.native_snapshot();
+        let result = (|| {
+            for (index, group) in biases.iter().enumerate() {
+                if group.is_empty() {
+                    continue;
+                }
+                let matrix = (index == 1).then_some((&w.matrix, &w.rc));
+                let mut cache = Box::new(ProbeCache::new(
+                    core,
+                    &arenas,
+                    matrix,
+                    w.fast_solve,
+                    condense,
+                ));
+                let mut offset = 0;
+                let mut job_index = 0;
+                for &(id, ref bias) in group {
+                    while job_index < id / JOB {
+                        offset += cache.jobs[job_index].pin_count;
+                        job_index += 1;
+                    }
+                    let job = &mut cache.jobs[job_index];
+                    let i = id % JOB;
+                    let d = &mut cache.devices[id];
+                    let a = &mut arenas.devices[id];
+                    let out = a
+                        .eval_dae_with_gmin(bias, time, abi::ANALYSIS_TRAN, core.gmin, true)
+                        .map_err(native_error)?;
+                    let (limited, bound, corrected) =
+                        job.store(i, &mut cache.values[offset..], out);
+                    if limited || corrected {
+                        return Err(crate::disk_io::invalid());
+                    }
+                    a.snapshot_states_into(&mut d.image);
+                    if !can_publish_unlimited(d.image.state_values(), d.basin_limit) {
+                        // Leave the lane invalid so the first probe runs the limiter.
+                        continue;
+                    }
+                    let start = job.offsets[i][0];
+                    let inputs = &mut job.inputs[start..start + d.key_len];
+                    for (dst, v) in inputs.iter_mut().zip(
+                        bias.iter()
+                            .chain([&core.gmin])
+                            .chain(d.image.state_values()),
+                    ) {
+                        *dst = v.to_bits();
+                    }
+                    d.bound = bound;
+                    d.reuse = Reuse::Stationary;
+                    d.unlimited = true;
+                }
+                // The first gather must reduce even the lanes which hit.
+                cache.rebuild_rows = true;
+                cache.sums_valid = true;
+                if index == 0 {
+                    replay.residual = Some(cache);
+                } else {
+                    replay.jacobian = Some(cache);
+                }
+            }
+            Ok(replay)
+        })();
+        arenas.restore(&before)?;
+        result
+    }
+
+    pub(crate) fn install_probe_replay(&self, condense: bool, replay: ProbeReplay) {
+        let mut w = self.workspace.lock().unwrap();
+        w.condensed_probes = condense;
+        w.restored_probes = replay.residual.is_some() || replay.jacobian.is_some();
+        w.probe_cache = replay.residual;
+        w.jacobian_cache = replay.jacobian;
+    }
+}
+
 impl Workspace {
     // Another Jacobian writer or a change of frozen G invalidates the CSC
     // overlay, even if the next stage has the same integration coefficient.
@@ -889,10 +1705,37 @@ impl Workspace {
     }
 
     pub(super) fn invalidate_probes(&mut self) {
+        self.restored_probes = false;
         self.invalidate_residual_probe_only();
         if let Some(cache) = &mut self.jacobian_cache {
             cache.sums_valid = false;
         }
+    }
+
+    // Called only between a clean declined probe and the full stamp at
+    // the same borrowed (t, x). The rollback still restores the original
+    // limiter inputs. Device::prepare rechecks every bit and replays any
+    // transition from its saved output. No eligibility survives a retry.
+    pub(super) fn handoff_probe(&mut self, t: f64, k: f64) {
+        let (Some(probe), Some(cache)) = (&mut self.probe_cache, &mut self.jacobian_cache) else {
+            return;
+        };
+        // stamp_direct already checked every device for displacement and
+        // recorded any limiter correction. Do not scan the bank a second time.
+        if self.used_probe_residual || !probe.sums_valid || probe.radius != cache.radius {
+            return;
+        }
+        // Move the matching keys, state images, slopes, pin data and row
+        // sums together. Keep the CSC plan and pass accounting in place.
+        std::mem::swap(probe, cache);
+        std::mem::swap(&mut probe.jacobian, &mut cache.jacobian);
+        std::mem::swap(&mut probe.elapsed, &mut cache.elapsed);
+        std::mem::swap(&mut probe.passes, &mut cache.passes);
+        std::mem::swap(&mut probe.samples, &mut cache.samples);
+        let j = cache.jacobian.as_mut().unwrap();
+        j.last_t = Some(t.to_bits());
+        j.last_k = Some(k);
+        j.handoff = true;
     }
 
     pub(super) fn stamp_cached_jacobian(
@@ -905,25 +1748,24 @@ impl Workspace {
         history: &[f64],
     ) -> Result<bool> {
         let cache = self.jacobian_cache.get_or_insert_with(|| {
-            Box::new(ProbeCache::build(
+            Box::new(ProbeCache::new(
                 core,
                 arenas,
                 Some((&self.matrix, &self.rc)),
                 self.fast_solve,
+                self.condensed_probes,
             ))
         });
         let native = self.native.as_mut().unwrap();
         let j = cache.jacobian.as_mut().unwrap();
-        // A pool may be shared with another workspace. Restoring one current
-        // state image advances its generation without moving any limiter.
-        arenas.devices[0].snapshot_states_into(&mut j.checkpoint.1);
-        arenas.restore(std::slice::from_ref(&j.checkpoint))?;
-        native.generation = None;
-        // The separate inline bypass has no record of these limiter writes.
-        native.reset_bypass();
+        native.begin_cached_jacobian(t, x, core.gmin, arenas)?;
         // On failure a partially refreshed cache cannot certify any device.
-        let refold = j.last_k.take().map(f64::to_bits) != Some(k.to_bits());
-        let same_stage = j.last_t == Some(t.to_bits()) && !refold;
+        let last_k = j.last_k.take();
+        let same_k = last_k.map(f64::to_bits) == Some(k.to_bits());
+        let same_stage = j.last_t == Some(t.to_bits()) && same_k;
+        // Replacing the CSC alone leaves folded device sums intact.
+        // A handoff replaces the slopes, so fold all of them even at fixed k.
+        let refold = std::mem::take(&mut j.handoff) || last_k.is_none();
         let point = ProbePoint {
             x,
             t,
@@ -932,8 +1774,16 @@ impl Workspace {
             same_stage,
             persist: self.persist_probes,
             refold,
+            k_changed: !same_k,
+            split: cache.radius > 0.,
             theta: cache.theta,
-            radius: if self.mode.limit { cache.radius } else { 0. },
+            radius: if !self.mode.limit {
+                0.
+            } else if self.interior_newton && same_stage {
+                core.interior_probe_radius(cache.radius, self.condensed_probes)
+            } else {
+                cache.radius
+            },
         };
         self.jacobian_corrected = cache.gather(core, arenas, native, self.workers, point)?;
         let j = cache.jacobian.as_mut().unwrap();
@@ -941,9 +1791,8 @@ impl Workspace {
             osdi::LinearDeltaPlan::new(native, &self.linear_terms, &self.rc)
         });
         let full = !std::mem::take(&mut j.valid_jr);
-        let rebuild = refold || full;
-        let workers = self.workers.min(8);
-        native.set_workers(workers);
+        let rebuild = refold || full || !same_k;
+        let workers = self.workers;
         let result = if full {
             native.jr.fill(0.);
             native.delta_system::<true>(
@@ -966,57 +1815,28 @@ impl Workspace {
                 (k, history),
             )
         };
-        native.set_workers(self.workers);
         for &(i, [f, q]) in cache.row_chunks.iter().flat_map(|chunk| &chunk.corrections) {
             native.f[i] = f;
             native.q[i] = q;
         }
         result?;
-        // Native can retain a split JQ from an earlier unlimited stamp.
-        // Replace each device coordinate in full, folding each descriptor
-        // before the sum, then adding G and k*C separately in that order.
+        // Replace every touched CSC coordinate in full. Clean split slots
+        // need only their two cached scalars when the coefficient changes.
         if rebuild || j.dirty_batches.iter().any(|&mask| mask != 0) {
-            let lanes = workers_for(workers, native.jr.len(), CHUNK_CSC);
-            let dirty = if rebuild {
-                None
-            } else {
-                j.dirty_slots.clear();
-                for (&bits, targets) in j.dirty_batches.iter().zip(&j.targets) {
-                    if bits != 0 {
-                        for &(mask, index) in targets {
-                            if bits & mask != 0 {
-                                j.dirty_slots.mark(index);
-                            }
-                        }
-                    }
-                }
-                Some(&j.dirty_slots)
+            let stamp = Overlay {
+                native,
+                linear: &self.frozen_linear,
+                dirty_batches: &j.dirty_batches,
+                workers,
+                refold,
+                rebuild,
+                full,
+                k,
             };
-            let lanes = dirty.map_or(lanes, |set| set.cap_lanes(lanes, CHUNK_CSC));
-            let chunks = j
-                .slots
-                .iter_mut()
-                .zip(native.jr.chunks_mut(CHUNK_CSC))
-                .enumerate();
-            parallel_jobs(chunks, lanes, |(chunk, (slots, output))| {
-                if refold && !full {
-                    // Frozen G is still valid. Recreate each passive G+kC
-                    // from zero, never by subtracting a rounded old k*C.
-                    for &(offset, csr, c) in &j.passive_caps[chunk] {
-                        output[offset] = (0. + self.frozen_linear[csr].1) + k * c;
-                    }
-                }
-                gather_slots(dirty, chunk * CHUNK_CSC, slots.len(), |i| {
-                    let slot = &mut slots[i];
-                    let mut v = slot.row.sum(&j.indices, &j.values, &j.dirty_batches)[0];
-                    v += self.frozen_linear[slot.csr].1;
-                    if let Some(c) = slot.capacitance {
-                        v += k * c;
-                    }
-                    output[slot.offset] = v;
-                    Ok(())
-                })
-            })?;
+            match &mut j.columns {
+                Columns::Strict(c) => c.stamp(stamp),
+                Columns::Split(c) => c.stamp(stamp),
+            }?;
         }
         j.valid_jr = true;
         j.last_t = Some(t.to_bits());
@@ -1036,6 +1856,84 @@ mod tests {
         Ok(b)
     }
 
+    #[test]
+    fn osdi_reduced_stamps_keep_descriptor_order_across_ground_and_ties() -> Result<()> {
+        use osdi::{OsdiBoundaryOwnership::ClassA, ReducedDevicePlan, ReducedStamp};
+
+        let mut b = probe_builder()?;
+        let a = b.node("a");
+        let mesh = b.node("mesh");
+        let z = b.node("z");
+        b.resistor(mesh, GROUND, 1000.);
+        for pins in [[z, a], [GROUND, z], [a, a]] {
+            b.add_osdi_instance("limiter", &[], &[], &[], &pins, 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true, false, true],
+            &[Some(0), None, Some(1)],
+            &[],
+        );
+        assert!(plan.eligible_for_reduced_newton);
+        let stamp = |entry, red_row, red_col| ReducedStamp {
+            entry,
+            red_row,
+            red_col,
+        };
+        assert_eq!(
+            plan.devices,
+            [
+                ClassA {
+                    red_rows: vec![1, 0],
+                    stamps: vec![
+                        stamp(0, 1, 1),
+                        stamp(1, 1, 0),
+                        stamp(2, 0, 1),
+                        stamp(3, 0, 0)
+                    ],
+                },
+                ClassA {
+                    red_rows: vec![1],
+                    stamps: vec![stamp(3, 1, 1)]
+                },
+                ClassA {
+                    red_rows: vec![0],
+                    stamps: (0..4).map(|k| stamp(k, 0, 0)).collect()
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn osdi_reduced_plan_rejects_shared_interiors_and_invalid_maps() -> Result<()> {
+        use osdi::{OsdiBoundaryOwnership::ClassC, PrivateDeviceBlock, ReducedDevicePlan};
+
+        let mut b = probe_builder()?;
+        let a = b.node("a");
+        let z = b.node("z");
+        for _ in 0..2 {
+            b.add_osdi_instance("limiter", &[], &[], &[], &[a, z], 27.)?;
+        }
+        let c = b.build()?;
+        let blocks = [Some(PrivateDeviceBlock {
+            interior: &[1],
+            boundary: &[0],
+        })];
+        for (kept, red) in [
+            ([true, false], [Some(0), None]),
+            ([true, true], [Some(0), None]),
+            ([true, true], [Some(0), Some(0)]),
+            ([true, true], [Some(0), Some(2)]),
+        ] {
+            let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+            assert!(!plan.eligible_for_reduced_newton);
+            assert_eq!(plan.devices, [ClassC, ClassC]);
+        }
+        Ok(())
+    }
+
     fn pure_limiter_bank() -> Result<Circuit> {
         let mut b = probe_builder()?;
         let pin = b.node("out");
@@ -1046,6 +1944,24 @@ mod tests {
     }
 
     impl Circuit {
+        pub(crate) fn driven_probe_bank() -> Result<Self> {
+            let mut b = probe_builder()?;
+            let pin = b.node("out");
+            for _ in 0..512 {
+                b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+            }
+            // Two plateaus give the lookahead a different stationary bias.
+            b.current(
+                GROUND,
+                pin,
+                Source::Pwl(vec![(0., 0.5), (2., 0.5), (4., 1.), (8., 1.)]),
+            );
+            let mut bank = b.build()?;
+            bank.workspace.lock().unwrap().fast_solve = true;
+            Arc::make_mut(&mut bank.core).affine_probe_limits = Some((1e-5, DEFAULT_THETA));
+            Ok(bank)
+        }
+
         // Exercise independent policies without mutating the process environment.
         pub(crate) fn test_probe_bank(limits: Option<(f64, f64)>) -> Result<Self> {
             let mut bank = pure_limiter_bank()?;
@@ -1180,6 +2096,40 @@ mod tests {
     }
 
     #[test]
+    fn rejected_probe_after_endpoint_restores_limiter_bits() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        for workers in [1, 20] {
+            let c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            let (_, image) = n.sample_endpoint(1., &[-0.], c.core.gmin, None, true)?;
+            let image = image.unwrap();
+            assert_eq!(image.len(), 1280);
+            assert!(image
+                .iter()
+                .all(|(_, s)| s.state_values()[0].to_bits() == (-0_f64).to_bits()));
+            {
+                let pool = n.pool.clone();
+                let mut arenas = pool.lock().unwrap();
+                let mut cache = ProbeCache::new(&c.core, &arenas, None, false, false);
+                assert!(!cache.evaluate(&c.core, &mut arenas, n, workers, 2., &[0.])?);
+                assert!(arenas
+                    .snapshots()
+                    .iter()
+                    .all(|(_, s)| s.state_values()[0].to_bits() == 0));
+            }
+            // Reject the trial using the very same image as sample_endpoint.
+            n.restore(&image)?;
+            assert!(n
+                .snapshots()
+                .iter()
+                .all(|(_, s)| s.state_values()[0].to_bits() == (-0_f64).to_bits()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retry_replays_changed_limiter_bits_without_another_callback() -> Result<()> {
         let circuit = pure_limiter_bank()?;
         let run = |workers| -> Result<_> {
@@ -1189,10 +2139,11 @@ mod tests {
             let n = w.native.as_mut().unwrap();
             let pool = n.pool.clone();
             let mut arenas = pool.lock().unwrap();
-            let mut cache = ProbeCache::new(&c.core, &arenas, false);
+            let mut cache = ProbeCache::new(&c.core, &arenas, None, false, false);
             let mut trace = Vec::new();
             // Seed +0, then replay a transition to -0 from that checkpoint.
-            // The same bias with -0 history must miss the +0 input key.
+            // The first callback from -0 must prove a fixed point before
+            // the post-eval history can hit across stage times.
             let inputs = [
                 (0., 0.),
                 (0., -0.),
@@ -1210,6 +2161,12 @@ mod tests {
                 let before = n.tral_stats.active_evals;
                 assert!(!cache.evaluate(&c.core, &mut arenas, n, workers, t, &[v])?);
                 let hit = matches!(step, 2 | 5);
+                let expected = if matches!(step, 1..=3) {
+                    Reuse::Transition(t.to_bits())
+                } else {
+                    Reuse::Stationary
+                };
+                assert!(cache.devices.iter().all(|d| d.reuse == expected));
                 assert_eq!(
                     n.tral_stats.active_evals - before,
                     if hit { 0 } else { 1280 }
@@ -1727,7 +2684,8 @@ mod tests {
                 (0.5 * r, 0),
                 (0., 0),
                 (r.next_up(), 1280),
-                (r, 1280), // A transition cannot supply a displaced hit.
+                (r.next_up(), 1280), // Prove the new anchor is stationary.
+                (r, 0),
                 (-0., 1280),
             ]
             .into_iter()
@@ -1752,7 +2710,7 @@ mod tests {
                 }
                 assert_eq!(
                     w.jacobian_cache.as_ref().unwrap().had_displaced_hits(),
-                    matches!(i, 1 | 2)
+                    matches!(i, 1 | 2 | 6)
                 );
                 let n = w.native.as_ref().unwrap();
                 assert_eq!(n.tral_stats.active_evals - before, calls, "step {i}");
@@ -1779,6 +2737,300 @@ mod tests {
         let reference = run(1)?;
         for workers in [4, 20] {
             assert_eq!(reference, run(workers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stationary_basin_checks_all_twelve_states_and_vds_bounds() {
+        let mut anchor = [0.; 12];
+        for i in 0..12 {
+            let mut history = anchor;
+            history[i] = -0.;
+            assert!(!in_bsim4_basin(&history, &anchor, 5e-3));
+            history[i] = 5e-3;
+            assert!(in_bsim4_basin(&history, &anchor, 5e-3));
+            history[i] = history[i].next_up();
+            assert!(!in_bsim4_basin(&history, &anchor, 5e-3));
+            history[i] = f64::NAN;
+            assert!(!in_bsim4_basin(&history, &anchor, 5e-3));
+        }
+        for i in [3, 9, 10] {
+            // Put each series voltage on its non-negated branch.
+            anchor[3] = if i == 9 { -0.1 } else { 0. };
+            for edge in [-0.45, 3.45] {
+                anchor[i] = edge;
+                assert!(in_bsim4_basin(&anchor, &anchor, 5e-3));
+                anchor[i] += edge.signum() * 1e-6;
+                assert!(!in_bsim4_basin(&anchor, &anchor, 5e-3));
+                anchor[i] = 0.;
+            }
+        }
+        assert!(!in_bsim4_basin(&[0.; 11], &[0.; 11], 5e-3));
+    }
+
+    #[test]
+    fn clean_basin_miss_refreshes_the_full_stamp_before_unlimited_reuse() -> Result<()> {
+        let c = Circuit::test_probe_bank(Some(CONDENSE_LIMITS))?;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let pool = n.pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        let v = 1. / 1024.;
+        n.eval_locked(0., &[-v], EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+        let mut cache = ProbeCache::new(&c.core, &arenas, None, true, false);
+        // Force the full refresh on one mock lane. Its single state cannot
+        // certify a BSIM4 anchor, even on a repeat at the identical bias.
+        cache.devices[0].basin_limit = 5e-3;
+        assert!(!cache.evaluate(&c.core, &mut arenas, n, 1, 1., &[v])?);
+        assert_eq!(cache.jobs[0].refresh_calls, 1);
+        assert_eq!(cache.devices[0].calls, 2);
+        assert!(!cache.devices[0].unlimited);
+        assert_eq!(cache.devices[0].reuse, Reuse::Invalid);
+        assert_eq!(cache.devices[0].image.state_values(), &[v]);
+        assert!(!cache.devices[1].unlimited);
+        assert!(!cache.evaluate(&c.core, &mut arenas, n, 1, 1., &[v])?);
+        assert_eq!(cache.devices[0].calls, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_to_forward_rdsmod1_requires_a_safe_stationary_image() {
+        let mut reverse = [0.; 12];
+        reverse[3] = -1e-6;
+        reverse[9] = 0.5; // VSES is negated only on the forward branch.
+        let mut forward = reverse;
+        forward[3] = 1e-6;
+        assert!(in_bsim4_basin(&reverse, &forward, 5e-3));
+        assert!(can_publish_unlimited(&reverse, 5e-3));
+        assert!(!can_publish_unlimited(&forward, 5e-3));
+        forward[9] = 0.45;
+        assert!(can_publish_unlimited(&forward, 5e-3));
+    }
+
+    #[test]
+    fn series_limiter_basin_uses_incoming_vds_through_zero() {
+        for (vds, negated) in [(0.001, 9), (-0., 9), (-0.001, 10)] {
+            let mut anchor = [0.; 12];
+            anchor[3] = if negated == 9 { -0.001 } else { 0.001 };
+            for (series, safe) in [(0.45_f64, true), (0.45_f64.next_up(), false), (0.5, false)] {
+                anchor[negated] = series;
+                let mut history = anchor;
+                history[3] = vds;
+                assert_eq!(in_bsim4_basin(&history, &anchor, 5e-3), safe);
+            }
+        }
+    }
+
+    #[test]
+    fn interior_probe_restart_distinguishes_unset_radius_from_zero() -> Result<()> {
+        use crate::{Config, Simulator};
+        // Use the latched ZAMS_PROBE_RADIUS values without mutating the
+        // environment of other tests. Both disable cross-stage prediction.
+        let start = |limits| {
+            let c = Circuit::test_probe_bank(limits)?;
+            assert_eq!(c.affine_probe_limits(false), None);
+            Simulator::new(c, Config::default(), vec![], true)
+        };
+        let zero = Some((probe_radius(Some("0")), DEFAULT_THETA));
+        for (policy, other) in [(None, zero), (zero, None)] {
+            let mut disk = Vec::new();
+            start(policy)?.save_analog(&mut disk)?;
+            start(policy)?.restart_analog(&disk[..])?;
+            assert!(start(other)?.restart_analog(&disk[..]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bsim4_basin_excludes_auxiliary_limiters_and_cold_devices() -> Result<()> {
+        let mut recipe = pure_limiter_bank()?.core.recipes[0].0.clone();
+        recipe.model = "bsim4_ecl".into();
+        recipe.temp_c = 50. - 273.15;
+        let vt = bsim4_basin_eligible(&recipe).unwrap();
+        assert!((0.0043..0.0044).contains(&vt));
+        assert!(in_bsim4_basin(&[vt; 12], &[0.; 12], vt));
+        assert!(!in_bsim4_basin(&[vt.next_up(); 12], &[0.; 12], vt));
+        recipe.instance.push(("dtemp".into(), -1.));
+        assert!(bsim4_basin_eligible(&recipe).is_none());
+        recipe.temp_c = 27.;
+        assert!(bsim4_basin_eligible(&recipe).is_some());
+        Arc::make_mut(&mut recipe.inputs)
+            .numeric
+            .push(("rdsMod".into(), 1_f64.to_bits()));
+        assert!(bsim4_basin_eligible(&recipe).is_some());
+        Arc::make_mut(&mut recipe.inputs)
+            .numeric
+            .push(("rdsMod".into(), 2_f64.to_bits()));
+        assert!(bsim4_basin_eligible(&recipe).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn condensed_probe_policy_binds_checkpoint_before_first_stamp() -> Result<()> {
+        use crate::{Config, Simulator};
+        let start = |limits| {
+            let c = Circuit::test_probe_bank(limits)?;
+            c.workspace.lock().unwrap().fast_solve = false;
+            Simulator::new(
+                c,
+                Config {
+                    backend: Backend::Sparse,
+                    condense: true,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let mut auto = start(None)?;
+        assert_eq!(auto.circuit.affine_probe_limits(true), None);
+        assert_eq!(auto.circuit.affine_probe_limits(false), None);
+        let mut disk = Vec::new();
+        auto.save_analog(&mut disk)?;
+        start(None)?.restart_analog(&disk[..])?;
+        assert!(start(Some(CONDENSE_LIMITS))?
+            .restart_analog(&disk[..])
+            .is_err());
+        let mut disabled = start(Some((0., DEFAULT_THETA)))?;
+        assert_eq!(disabled.circuit.affine_probe_limits(true), None);
+        disabled.restart_analog(&disk[..])?;
+        assert_eq!(disabled.circuit.interior_probe_radius(true), Some(0.));
+        for end in [1e-12, 2e-12, 3e-12] {
+            auto.advance(end)?;
+            disabled.advance(end)?;
+            assert_eq!(auto.trajectory_hash, disabled.trajectory_hash);
+        }
+        let w = auto.circuit.workspace.lock().unwrap();
+        let cache = w.jacobian_cache.as_ref().unwrap();
+        assert!(matches!(
+            cache.jacobian.as_ref().unwrap().columns,
+            Columns::Strict(_)
+        ));
+        assert_eq!(cache.samples, 0);
+        assert!(cache.jobs.iter().all(|job| job.anchors.is_empty()));
+        let fast = Circuit::test_probe_bank(None)?;
+        assert_eq!(fast.affine_probe_limits(true), Some(CONDENSE_LIMITS));
+        let zero = Circuit::test_probe_bank(Some((0., DEFAULT_THETA)))?;
+        assert_eq!(zero.affine_probe_limits(true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_affine_probes_require_a_replayable_limiter_bank() -> Result<()> {
+        let mut bank = Circuit::test_probe_bank(Some(CONDENSE_LIMITS))?;
+        Arc::make_mut(&mut bank.core).replayable_limiters = false;
+        for condense in [false, true] {
+            assert_eq!(bank.affine_probe_limits(condense), None);
+            let w = bank.workspace.lock().unwrap();
+            let arenas = w.native.as_ref().unwrap().pool.lock().unwrap();
+            let cache = ProbeCache::new(&bank.core, &arenas, None, true, condense);
+            assert_eq!(cache.radius, 0.);
+        }
+        assert!(bank.probe_biases().iter().all(Vec::is_empty));
+        let biases = [vec![(0, Arc::from([-0.]))], vec![]];
+        assert!(bank.replay_probe_biases(0., false, &biases).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_rebinds_partial_stationary_biases_and_signed_zero() -> Result<()> {
+        let bank = Circuit::test_probe_bank(Some(CONDENSE_LIMITS))?;
+        let biases = [
+            vec![(15, Arc::from([-0.])), (16, Arc::from([0.]))],
+            vec![(1279, Arc::from([1. / 1024.]))],
+        ];
+        let replay = bank.replay_probe_biases(1., false, &biases)?;
+        bank.install_probe_replay(false, replay);
+        let worker = bank.worker_clone()?;
+        let [residual, jacobian] = worker.probe_biases();
+        assert_eq!(residual.len(), 2);
+        assert_eq!(residual[0].1[0].to_bits(), (-0_f64).to_bits());
+        assert_eq!(residual[1].1[0].to_bits(), 0);
+        assert_eq!(jacobian.len(), 1);
+        assert_eq!(jacobian[0].0, 1279);
+        let w = worker.workspace.lock().unwrap();
+        let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+        for (cache, i) in [(&w.probe_cache, 15), (&w.jacobian_cache, 1279)] {
+            let device = &cache.as_ref().unwrap().devices[i];
+            assert!(device.unlimited);
+            pool.devices[i]
+                .restore(&device.image)
+                .map_err(native_error)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlimited_sample_batches_only_misses_and_preserves_negative_zero() -> Result<()> {
+        let mut b = probe_builder()?;
+        let idle = b.node("idle");
+        let drift = b.node("drift");
+        let moving = b.node("moving");
+        for i in 0..1281 {
+            let pin = match i {
+                15 => drift,
+                1280 => moving,
+                _ => idle,
+            };
+            b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let bank = b.build()?;
+        let run = |workers, radius| -> Result<_> {
+            let c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            let pool = n.pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            let mut cache = ProbeCache::with_limits(&c.core, &arenas, None, radius, 0.05);
+            let v = 2_f64.powi(-10);
+            let x = [-v, v, 0.];
+            let y = [-v, v + 2_f64.powi(-31), -0.];
+            // Neither a transition nor a fixed Newton history proves
+            // equivalence with SAMPLE. First prime the limiter, then verify.
+            n.eval_locked(0., &x, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+            assert!(!cache.evaluate(&c.core, &mut arenas, n, workers, 1., &x)?);
+            assert!(cache
+                .devices
+                .iter()
+                .all(|d| d.reuse == Reuse::Stationary && !d.unlimited));
+            let first = n.tral_stats.active_evals;
+            assert!(!cache.sample_unlimited(&c.core, &mut arenas, n, 1., &x, false)?);
+            assert_eq!(n.tral_stats.active_evals - first, 1281);
+            assert!(cache.devices.iter().all(|d| d.unlimited));
+            let before = n.tral_stats.active_evals;
+            let shifted = cache.sample_unlimited(&c.core, &mut arenas, n, 2., &y, false)?;
+            assert_eq!(shifted, radius > 0.);
+            assert_eq!(
+                n.tral_stats.active_evals - before,
+                if shifted { 1 } else { 2 }
+            );
+            assert_eq!(
+                arenas.devices[1280].snapshot_states().state_values()[0].to_bits(),
+                (-0_f64).to_bits()
+            );
+            let bits = |n: &Native| {
+                n.f.iter()
+                    .chain(&n.q)
+                    .chain(&n.current_scale)
+                    .chain(&n.local_charge)
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let sampled = bits(n);
+            if shifted {
+                assert!(!cache.sample_unlimited(&c.core, &mut arenas, n, 2., &y, true)?);
+                assert_eq!(n.tral_stats.active_evals - before, 2);
+                assert_eq!(cache.devices[1280].sample_calls, 2);
+            }
+            n.eval_locked(2., &y, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+            assert_eq!(sampled, bits(n));
+            Ok(sampled)
+        };
+        let strict = run(1, 0.)?;
+        for workers in [1, 20] {
+            assert_eq!(run(workers, CONDENSE_LIMITS.0)?, strict);
         }
         Ok(())
     }
@@ -1811,6 +3063,8 @@ mod tests {
             same_stage: true,
             persist: true,
             refold: false,
+            k_changed: false,
+            split: false,
             radius: DEFAULT_RADIUS,
             theta: DEFAULT_THETA,
         };
@@ -1869,6 +3123,210 @@ mod tests {
         for workers in [1, 4, 20] {
             assert_eq!(run(workers, 10e-6)?, exact);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tight_entry_declines_cool_down_then_rearm_at_zero_ulp() -> Result<()> {
+        let bank = Circuit::test_probe_bank(None)?;
+        let run = |workers, arm| -> Result<_> {
+            let mut c = bank.worker_clone()?;
+            c.chord_depth = 2;
+            c.set_osdi_workers(workers);
+            let target = 1. / 1024.;
+            let history = [1280. * target];
+            c.stage(0., &[target], 1., &history, &Backend::Sparse)?;
+            let initial_calls = c.tral_stats().active_evals;
+            let mut bits = Vec::new();
+            // Two oversized entry corrections, four skipped entries,
+            // then a good predictor and another oversized correction.
+            for (i, expected) in [1, 2, 2, 2, 2, 2, 3, 4].into_iter().enumerate() {
+                if arm {
+                    c.arm_stage_tangent();
+                }
+                let guess = if i == 6 { target } else { -0. };
+                let t = i as f64 + 1.;
+                let (x, report) = c
+                    .factored_stage(t, &[guess], 1., &history, &Backend::Sparse, &mut None)
+                    .map_err(|e| e.cause)?;
+                let endpoint = c.sample_endpoint(t, &x, report, true)?;
+                bits.push(x[0].to_bits());
+                for (_, state) in endpoint.native.unwrap().iter() {
+                    bits.push(state.state_values()[0].to_bits());
+                }
+                let w = c.workspace.lock().unwrap();
+                if i == 0 {
+                    // Both paths probe once inside Newton. The extra entry
+                    // pass must hand off its exact work, adding no callbacks.
+                    let passes = w.probe_cache.as_ref().unwrap().passes;
+                    assert_eq!(passes, 1 + u64::from(arm));
+                    bits.push(w.native.as_ref().unwrap().tral_stats.active_evals - initial_calls);
+                }
+                assert_eq!(w.chords.entry_probes, if arm { expected } else { 0 });
+                assert_eq!(w.chords.entries, usize::from(arm && i >= 6));
+            }
+            Ok(bits)
+        };
+        let reference = run(1, false)?;
+        for workers in [1, 20] {
+            assert_eq!(run(workers, true)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_after_two_entry_declines_replays_at_zero_ulp() -> Result<()> {
+        use crate::{Config, Method, Simulator};
+
+        let bank = Circuit::test_probe_bank(None)?;
+        let start = |osdi_workers| {
+            Simulator::new(
+                bank.worker_clone()?,
+                Config {
+                    method: Method::TrBdf2,
+                    backend: Backend::Sparse,
+                    chord_depth: 2,
+                    initial_step: 1.,
+                    max_step: 1.,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let before = sim.circuit.workspace.lock().unwrap().chords.entry_probes;
+            let mut bits = Vec::new();
+            for _ in 0..5 {
+                let step = sim.step(6.)?.0;
+                bits.extend([step.end.to_bits(), sim.trajectory_hash]);
+                bits.extend(
+                    step.stage
+                        .iter()
+                        .chain(step.last.iter())
+                        .map(|v| v.to_bits()),
+                );
+                bits.push(sim.accepted_osdi_states(0).unwrap()[0].to_bits());
+            }
+            let w = sim.circuit.workspace.lock().unwrap();
+            assert_eq!(w.chords.entry_probes - before, 5);
+            Ok(bits)
+        };
+        let run = |workers| -> Result<_> {
+            let mut live = start(workers)?;
+            live.advance(1.)?;
+            // Exercise two genuine declines at the accepted zero bias without
+            // advancing the integrator or changing the checkpointed state.
+            let c = &live.circuit;
+            c.stage(1., &[0.], 1., &[0.], &Backend::Sparse)?;
+            for _ in 0..2 {
+                c.arm_stage_tangent();
+                c.stage(1., &[1. / 1024.], 1., &[0.], &Backend::Sparse)?;
+            }
+            {
+                let w = c.workspace.lock().unwrap();
+                assert_eq!(w.stage_tangent.as_ref().unwrap().gate.cooldown, 4);
+            }
+            let mut disk = Vec::new();
+            live.save_analog(&mut disk)?;
+            let expected = trace(&mut live)?;
+            let mut replay = start(workers)?;
+            replay.restart_analog(&disk[..])?;
+            assert_eq!(trace(&mut replay)?, expected);
+            Ok(expected)
+        };
+        assert_eq!(run(1)?, run(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn declined_probe_hands_off_exact_derivatives_and_transition_bits() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        for workers in [1, 20] {
+            let c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut w = c.workspace.lock().unwrap();
+            let pool = w.native.as_ref().unwrap().pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            w.direct_csc = true;
+            w.mode = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let eq = Equation::Transient(1., &[0.]);
+            w.stamp_newton(&c, 1., &[0.], eq, Some(&mut arenas), true);
+            assert!(w.native_error.is_none());
+            w.native.as_mut().unwrap().save_chord_history(&mut arenas)?;
+            // A zero contraction threshold forces a clean decline.
+            assert!(w
+                .try_chord(&c, 1., &[-0.], eq, Some(&mut arenas), 0.)?
+                .is_none());
+            let calls = w.native.as_ref().unwrap().tral_stats.active_evals;
+            w.handoff_probe(1., 1.);
+            w.restore_chord(&mut arenas, None)?;
+            assert!(!w.stamp_direct::<true>(&c.core, 1., &[-0.], eq, Some(&mut arenas))?);
+            let n = w.native.as_ref().unwrap();
+            assert_eq!(calls, n.tral_stats.active_evals);
+            assert_eq!(n.jr[0], 1280.);
+            assert!(arenas
+                .snapshots()
+                .iter()
+                .all(|(_, image)| { image.state_values()[0].to_bits() == (-0_f64).to_bits() }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_interior_skip_still_samples_every_limiter_at_endpoint() -> Result<()> {
+        let bank = pure_limiter_bank()?;
+        let run = |workers| -> Result<_> {
+            let c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut w = c.workspace.lock().unwrap();
+            let pool = w.native.as_ref().unwrap().pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            let x = [2_f64.powi(-10)];
+            let y = [x[0] + 2_f64.powi(-29)];
+            let gmin = c.core.gmin;
+            w.native.as_mut().unwrap().eval_locked(
+                0.,
+                &x,
+                EvalMode::SAMPLE,
+                gmin,
+                false,
+                &mut arenas,
+            )?;
+            w.direct_csc = true;
+            w.mode = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let eq = Equation::Transient(1., &[]);
+            w.stamp_newton(&c, 1., &x, eq, Some(&mut arenas), true);
+            assert!(w.native_error.is_none());
+            let calls = w.native.as_ref().unwrap().tral_stats.active_evals;
+            w.interior_newton = true;
+            w.stamp_newton(&c, 1., &y, eq, Some(&mut arenas), true);
+            assert!(w.native_error.is_none());
+            assert!(w.jacobian_cache.as_ref().unwrap().had_displaced_hits());
+            let n = w.native.as_mut().unwrap();
+            assert_eq!(calls, n.tral_stats.active_evals);
+            n.eval_locked(1., &y, EvalMode::SAMPLE, gmin, false, &mut arenas)?;
+            assert_eq!(calls + 1280, n.tral_stats.active_evals);
+            assert!(arenas
+                .snapshots()
+                .iter()
+                .all(|(_, image)| { image.state_values()[0].to_bits() == y[0].to_bits() }));
+            Ok(n.f
+                .iter()
+                .chain(&n.q)
+                .chain(&n.local_charge)
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(20)?);
         Ok(())
     }
 
@@ -2029,7 +3487,13 @@ mod tests {
                     let calls = n.tral_stats.active_evals - before;
                     // The first displacement hits, but the next SAMPLE
                     // changes history by less than the radius and must miss.
-                    assert_eq!(calls, [1280, 320, 1280, 1280, 1280, 0, 0][step]);
+                    // Both rows change through step 3. Step 4 proves
+                    // stationarity before the next two hits.
+                    assert_eq!(
+                        calls,
+                        [1280, 320, 1280, 1280, 1280, 0, 0][step],
+                        "step {step}"
+                    );
                     assert_eq!(cache.had_displaced_hits(), matches!(step, 1 | 6));
                     assert_eq!(cache.devices[1].calls, [1, 1, 2, 3, 4, 4, 4][step]);
                     let j = cache.jacobian.as_ref().unwrap();
@@ -2144,7 +3608,7 @@ mod tests {
                     let n = w.native.as_mut().unwrap();
                     let pool = n.pool.clone();
                     let mut arenas = pool.lock().unwrap();
-                    let mut cache = ProbeCache::new(&c.core, &arenas, true);
+                    let mut cache = ProbeCache::new(&c.core, &arenas, None, true, false);
                     assert!(!cache.evaluate(&c.core, &mut arenas, n, workers, 1., &x)?);
                     w.probe_cache = Some(Box::new(cache));
                     (anchor, 1023. + 1. / 256.)
@@ -2295,7 +3759,31 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .restore_chord_history(&mut arenas)?,
-                    6 => k = k.next_up(),
+                    6 => {
+                        k = k.next_up();
+                        if cached {
+                            // The coefficient alone changes. Poison both the
+                            // short tied row's inputs and the rail batch sums
+                            // until the gmin change refreshes them next pass.
+                            w.fast_solve = true;
+                            let j = w
+                                .jacobian_cache
+                                .as_mut()
+                                .unwrap()
+                                .jacobian
+                                .as_mut()
+                                .unwrap();
+                            let Columns::Strict(j) = &mut j.columns else {
+                                panic!()
+                            };
+                            j.values.fill([f64::NAN]);
+                            for slot in j.slots.iter_mut().flatten() {
+                                for batch in &mut slot.row.batches {
+                                    batch.sum = [f64::NAN];
+                                }
+                            }
+                        }
+                    }
                     7 => Arc::make_mut(&mut c.core).gmin = -0.,
                     8 => t = t.next_up(),
                     10 => x[gate.0] = 1020. / 262144.,
@@ -2316,6 +3804,20 @@ mod tests {
                     return Err(e);
                 }
                 assert!(w.direct_csc);
+                if step == 6 && cached {
+                    let j = w
+                        .jacobian_cache
+                        .as_ref()
+                        .unwrap()
+                        .jacobian
+                        .as_ref()
+                        .unwrap();
+                    assert!(j.dirty_batches.iter().all(|&bits| bits == 0));
+                    let Columns::Strict(j) = &j.columns else {
+                        panic!()
+                    };
+                    assert!(j.values.iter().all(|v| v[0].is_nan()));
+                }
                 let n = w.native.as_ref().unwrap();
                 let calls = n.tral_stats.active_evals - before;
                 let expected = match step {

@@ -44,65 +44,8 @@ impl OsdiArena {
             // With internal unknowns a forced terminal bias is not a solved
             // operating point. Use zero excitation for the noise measurement.
             self.check_noise(&vec![0.; n])?;
-            let mut biases = Vec::new();
-            for scale in [0.05, 0.75] {
-                let mut bias = vec![0.; n];
-                for &col in &self.scatter().terminal_columns {
-                    bias[col as usize] = scale / (1. + f64::from(col));
-                }
-                // Give internal contacts on collapsible branches distinct
-                // potentials too. Equal intrinsic collector voltages put the
-                // MEXTRAM epilayer exactly on its forward/reverse boundary.
-                for pair in self.model().pairs.iter().filter(|p| p.node_2 != GROUND) {
-                    for node in [pair.node_1, pair.node_2] {
-                        let slot = self.scatter().node_mapping[node as usize];
-                        if self.scatter().slot_class.get(slot as usize)
-                            == Some(&SlotClass::Internal)
-                        {
-                            bias[slot as usize] = scale / (1. + f64::from(slot));
-                        }
-                    }
-                }
-                biases.push(bias);
-            }
-            // For MOS descriptors drive the gate and drain relative to the
-            // source/body. Include intrinsic nodes behind access resistances.
-            let terminals = &self.node_names()[..self.model().terminals];
-            if ["d", "g", "s"]
-                .iter()
-                .all(|t| terminals.iter().any(|n| n.eq_ignore_ascii_case(t)))
-            {
-                let grounded_drain = terminals
-                    .iter()
-                    .zip(&self.scatter().node_mapping)
-                    .any(|(name, &slot)| name.eq_ignore_ascii_case("d") && slot == GROUND);
-                // With D grounded, probing S at zero straddles the MOS
-                // forward/reverse boundary. Shift S and B together so the
-                // second probe also works when they share a slot.
-                let common = if grounded_drain { -0.025 } else { 0. };
-                for (source, body) in [(0.025, -0.05), (common, common)] {
-                    for polarity in [-1., 1.] {
-                        let mut bias = vec![0.; n];
-                        for (name, &slot) in
-                            self.node_names().iter().zip(&self.scatter().node_mapping)
-                        {
-                            let volts = match name.to_ascii_lowercase().as_str() {
-                                "g" | "gp" | "gi" => 1.,
-                                "d" | "di" => 0.75,
-                                "s" | "si" => source,
-                                "b" | "bi" | "sbulk" | "dbulk" => body,
-                                _ => continue,
-                            };
-                            if slot != GROUND {
-                                bias[slot as usize] = polarity * volts;
-                            }
-                        }
-                        biases.push(bias);
-                    }
-                }
-            }
             let mut charge_rows = Vec::new();
-            for bias in biases {
+            for bias in self.qualification_biases() {
                 self.restore(&start)?;
                 let transfer = self.psp_noise_transfer(&bias)?;
                 for analysis in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
@@ -130,6 +73,83 @@ impl OsdiArena {
             },
             other => other,
         })
+    }
+
+    fn qualification_biases(&self) -> Vec<Vec<f64>> {
+        let n = self.active_nodes();
+        let mut biases = Vec::new();
+        for scale in [0.05, 0.75] {
+            let mut bias = vec![0.; n];
+            for &col in &self.scatter().terminal_columns {
+                bias[col as usize] = scale / (1. + f64::from(col));
+            }
+            // Give internal contacts on collapsible branches distinct
+            // potentials too. Equal intrinsic collector voltages put the
+            // MEXTRAM epilayer exactly on its forward/reverse boundary.
+            for pair in self.model().pairs.iter().filter(|p| p.node_2 != GROUND) {
+                for node in [pair.node_1, pair.node_2] {
+                    let slot = self.scatter().node_mapping[node as usize];
+                    if self.scatter().slot_class.get(slot as usize) == Some(&SlotClass::Internal) {
+                        bias[slot as usize] = scale / (1. + f64::from(slot));
+                    }
+                }
+            }
+            biases.push(bias);
+        }
+        // For MOS descriptors drive the gate and drain relative to the
+        // source/body. Include intrinsic nodes behind access resistances.
+        let terminals = &self.node_names()[..self.model().terminals];
+        if ["d", "g", "s"]
+            .iter()
+            .all(|t| terminals.iter().any(|n| n.eq_ignore_ascii_case(t)))
+        {
+            let nodes = self.node_names().iter().zip(&self.scatter().node_mapping);
+            let drains: Vec<_> = nodes
+                .clone()
+                .filter(|(name, _)| {
+                    name.eq_ignore_ascii_case("d") || name.eq_ignore_ascii_case("di")
+                })
+                .map(|(_, &slot)| slot)
+                .collect();
+            // With D grounded, probing S at zero straddles the MOS
+            // forward/reverse boundary. Shift S and B together so the
+            // second probe also works when they share a slot.
+            let common = if drains.contains(&GROUND) { -0.025 } else { 0. };
+            // A shared D/B slot used to take the bulk bias. Keep that
+            // reverse VDS sample explicitly, including behind a drain
+            // resistance, without overwriting either forward sample.
+            let tied = nodes.clone().any(|(name, slot)| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "b" | "bi" | "sbulk" | "dbulk"
+                ) && drains.contains(slot)
+            });
+            let reverse = tied.then_some((-0.05, 0.025, -0.05));
+            for (drain, source, body) in [(0.75, 0.025, -0.05), (0.75, common, common)]
+                .into_iter()
+                .chain(reverse)
+            {
+                for polarity in [-1., 1.] {
+                    let mut bias = vec![0.; n];
+                    for (name, &slot) in nodes.clone() {
+                        let volts = match name.to_ascii_lowercase().as_str() {
+                            "g" | "gp" | "gi" => 1.,
+                            "d" | "di" => drain,
+                            "s" | "si" => source,
+                            // A bulk contact tied to D or DI must not pull
+                            // the drain to the common source/body voltage.
+                            "b" | "bi" | "sbulk" | "dbulk" if !drains.contains(&slot) => body,
+                            _ => continue,
+                        };
+                        if slot != GROUND {
+                            bias[slot as usize] = polarity * volts;
+                        }
+                    }
+                    biases.push(bias);
+                }
+            }
+        }
+        biases
     }
 
     fn check_noise(&mut self, bias: &[f64]) -> Result<()> {
@@ -453,6 +473,65 @@ fn charge_branch_matches(
                 fd.is_finite() && expected.is_finite() && (fd - expected).abs() <= tol
             })
     })
+}
+
+#[test]
+fn mos_qualification_biases_keep_drain_and_source_distinct() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
+    let lib = super::setup_tests::load_mos4(&dir);
+    for pins in [
+        [0, 1, 2, 0],
+        [GROUND, 0, 1, 2],
+        [GROUND, 0, 1, 1],
+        [0, 1, 2, 2],
+        [0, 1, GROUND, 0],
+        [0, 1, GROUND, 2],
+        [0, 1, GROUND, GROUND],
+    ] {
+        let mut card = lib.instance("mos4")?;
+        // Keep DI separate so its assignment cannot mask a bulk write to D.
+        card.set_real_param(crate::ParamScope::Instance, "rd", 1.)?;
+        let arena = card.setup(300.15, &pins, 3)?;
+        let slots = &arena.scatter().node_mapping;
+        let biases = arena.qualification_biases();
+        assert_eq!(biases.len(), if pins[0] == pins[3] { 8 } else { 6 });
+        for bias in biases {
+            let voltage = |node: usize| bias.get(slots[node] as usize).copied().unwrap_or(0.);
+            for drain in [0, 4] {
+                assert_ne!(voltage(drain), voltage(2), "pins {pins:?}, bias {bias:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
+    let lib = super::setup_tests::load_mos4(&dir);
+    for rd in [0., 1.] {
+        for source in [2, GROUND] {
+            let mut card = lib.instance("mos4")?;
+            card.set_real_param(crate::ParamScope::Instance, "rd", rd)?;
+            let arena = card.setup(300.15, &[0, 1, source, 0], 3)?;
+            let slots = &arena.scatter().node_mapping;
+            let biases = arena.qualification_biases();
+            for polarity in [-1., 1.] {
+                for direction in [-1., 1.] {
+                    assert!(biases.iter().any(|bias| {
+                        let v = |i: usize| bias.get(slots[i] as usize).copied().unwrap_or(0.);
+                        v(1) == polarity
+                            && [0, 4]
+                                .iter()
+                                .all(|&i| direction * polarity * (v(i) - v(2)) > 0.)
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

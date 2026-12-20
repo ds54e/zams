@@ -240,6 +240,303 @@ Vg g 0 PWL(0 0.2 20p 0.2005 40p 1.8 60p 1.798)
     Ok(())
 }
 
+#[test]
+fn stationary_bypass_preserves_limiter_chords_and_disk_replay_1t_20t() -> Result<()> {
+    let Some(path) = library() else { return Ok(()) };
+    let mut src = String::from(
+        "switching batch, stationary bank and reverse-biased tail
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vbias bias 0 0.2
+Vrev rev 0 -0.2
+Vref ref 0 0.31
+Rout d out 10
+Vg g 0 PWL(0 1.58",
+    );
+    // Each 12 mV edge needs a fresh tangent before the chord check.
+    for step in 1..=8 {
+        let gate = if step % 2 == 1 { "1.592" } else { "1.58" };
+        write!(src, " {}p {gate}", step * 20).unwrap();
+    }
+    // Finish inside the chord seed radius to exercise a residual-only
+    // iteration with the previous factor as well as the defect solves.
+    src.push_str(" 180p 1.5805 200p 1.58)\n");
+    for i in 0..1280 {
+        let pins = match i {
+            0..64 => "out g 0",
+            1279 => "rev ref d",
+            _ => "d bias 0",
+        };
+        writeln!(src, "M{i} {pins} 0 dut w=1u l=0.5u").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let bank = build_fixture(&deck)?;
+    let run = |osdi_workers, condense| -> Result<_> {
+        let config = Config {
+            backend: Backend::Sparse,
+            method: Method::BackwardEuler,
+            osdi_workers,
+            condense,
+            adaptive: false,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(bank.worker_clone()?, config, vec![], true)?;
+        let before = sim.circuit.newton_timing();
+        let initial = sim.circuit.tral_arena_stats();
+        let mut bits = Vec::new();
+        for step in 1..=10 {
+            sim.advance(step as f64 * 20e-12)?;
+            // Reverse limiting reconstructs Vgs as Vgd + Vds, one ULP
+            // away from the unlimited sample at this bias.
+            assert_eq!(
+                sim.accepted_osdi_states(1279).unwrap()[2].to_bits(),
+                (0.31_f64 - 0.8).to_bits()
+            );
+            bits.push(sim.trajectory_hash);
+            for row in [
+                &sim.x[..],
+                sim.accepted_charge(),
+                sim.accepted_qdot(),
+                sim.accepted_osdi_states(0).unwrap(),
+                sim.accepted_osdi_states(64).unwrap(),
+                sim.accepted_osdi_states(1279).unwrap(),
+            ] {
+                bits.extend(row.iter().map(|v| v.to_bits()));
+            }
+        }
+        let after = sim.circuit.newton_timing();
+        let chords = after.chord_solves - before.chord_solves;
+        let jacobians = after.osdi_newton_evals - before.osdi_newton_evals;
+        assert!(after.newton_iters_total() - before.newton_iters_total() > jacobians);
+        let stats = sim.circuit.tral_arena_stats();
+        let calls = |i: usize| stats[i].active_evals - initial[i].active_evals;
+        assert!(calls(64) < calls(0));
+        if condense {
+            // Count *all* idle callbacks, including SAMPLE. Even this
+            // upper bound must be below the number of Newton passes.
+            assert!(calls(64) < jacobians);
+            let mut disk = Vec::new();
+            sim.save_analog(&mut disk)?;
+            sim.restart_analog(&disk[..])?;
+        }
+        Ok((chords, calls(64), bits))
+    };
+    let (baseline, _, _) = run(1, false)?;
+    assert!(baseline >= 8, "{baseline} chord checks");
+    let serial = run(1, true)?;
+    assert_eq!(serial.0, baseline);
+    assert_eq!(serial, run(20, true)?);
+    Ok(())
+}
+
+// The policy is latched at build time. Keep other tests in the process
+// independent of the probe radius and the fast linear solve setting.
+fn run_with_probe_radius() -> bool {
+    use std::{env, process::Command};
+    if env::var("ZAMS_PROBE_RADIUS").as_deref() == Ok("5e-5")
+        && env::var_os("ZAMS_FAST_SOLVE").is_none()
+        && env::var_os("ZAMS_PROBE_THETA").is_none()
+        && env::var_os("ZAMS_OSDI_BYPASS").is_none()
+    {
+        return true;
+    }
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env("ZAMS_PROBE_RADIUS", "5e-5")
+        .env_remove("ZAMS_PROBE_THETA")
+        .env_remove("ZAMS_FAST_SOLVE")
+        .env_remove("ZAMS_OSDI_BYPASS")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    false
+}
+
+#[test]
+fn rdsmod1_stationary_anchors_survive_cold_restart_1t_20t() -> Result<()> {
+    if !run_with_probe_radius() {
+        return Ok(());
+    }
+    let Some(path) = library() else { return Ok(()) };
+    let mut src = String::from(
+        "moving gate with a reverse biased tail
+.model dut bsim4_ecl type=1 rdsmod=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vd d 0 0.8
+Vg g 0 PWL(0 0.75 200p 0.7500001)
+Vref ref 0 0.31
+Vrev rev 0 -0.2
+Rout d out 1
+",
+    );
+    for i in 0..1280 {
+        let pins = if i == 1279 { "rev ref d" } else { "out g 0" };
+        writeln!(src, "M{i} {pins} 0 dut w=1u l=0.5u").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let bank = build_fixture(&deck)?;
+    let run = |osdi_workers| -> Result<_> {
+        let start = || {
+            Simulator::new(
+                bank.worker_clone()?,
+                Config {
+                    backend: Backend::Sparse,
+                    method: Method::BackwardEuler,
+                    osdi_workers,
+                    condense: true,
+                    adaptive: false,
+                    initial_step: 20e-12,
+                    max_step: 20e-12,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let mut warm = start()?;
+        warm.advance(80e-12)?;
+        assert!(warm.accepted_osdi_states(1279).unwrap()[3] < 0.);
+        let mut disk = Vec::new();
+        warm.save_analog(&mut disk)?;
+        let mut cold = start()?;
+        cold.restart_analog(&disk[..])?;
+        let mut round_trip = Vec::new();
+        cold.save_analog(&mut round_trip)?;
+        assert!(disk == round_trip, "restart changed the continuation image");
+        let trace = |sim: &mut Simulator| -> Result<_> {
+            let before = sim.circuit.newton_timing();
+            let calls = sim.tral_stats().active_evals;
+            let mut bits = Vec::new();
+            for step in 5..=9 {
+                sim.advance(step as f64 * 20e-12)?;
+                bits.push(sim.trajectory_hash);
+                for row in [
+                    &sim.x[..],
+                    sim.accepted_charge(),
+                    sim.accepted_qdot(),
+                    sim.accepted_osdi_states(0).unwrap(),
+                    sim.accepted_osdi_states(1279).unwrap(),
+                ] {
+                    bits.extend(row.iter().map(|v| v.to_bits()));
+                }
+            }
+            let after = sim.circuit.newton_timing();
+            let passes = after.osdi_newton_evals - before.osdi_newton_evals
+                + after.osdi_residual_evals
+                - before.osdi_residual_evals;
+            let active = sim.tral_stats().active_evals - calls;
+            assert!(
+                active * 4 < passes * 1280 * 3,
+                "{active} callbacks across {passes} passes"
+            );
+            Ok((active, bits))
+        };
+        let live = trace(&mut warm)?;
+        assert_eq!(live, trace(&mut cold)?);
+        Ok(live)
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn stationary_bsim4_bypass_hits_and_matches_uncached_voltages_1t_20t() -> Result<()> {
+    if !run_with_probe_radius() {
+        return Ok(());
+    }
+    let Some(path) = library() else { return Ok(()) };
+    // Schur bypasses the direct CSC path. Verify the reference executes
+    // every native callback, including on a stationary pass.
+    let mut src = String::from(
+        "stationary bank and one moving batch
+.model dut bsim4_ecl type=1 vth0=0.55 k1=0.53 k2=-0.0186
+Vs s 0 0.9
+Vg g 0 PWL(0 0.75 200p 0.75001 240p 0.77)
+Ridle s idle 1
+Rout s out 10
+",
+    );
+    const DEVICES: u64 = 1280;
+    for i in 0..DEVICES {
+        let pins = if i < 64 { "out g" } else { "idle s" };
+        writeln!(src, "M{i} {pins} 0 0 dut w=1u l=0.5u").unwrap();
+    }
+    let mut deck = parse_spice_str(&src, None)?;
+    deck.libraries.push(path);
+    let run = |osdi_workers, condense| -> Result<_> {
+        let circuit = build_fixture(&deck)?;
+        let nodes = ["out", "idle", "g", "s"].map(|name| circuit.node(name).unwrap().0);
+        let config = Config {
+            backend: if condense {
+                Backend::Sparse
+            } else {
+                Backend::Schur {
+                    border: vec![nodes[3]],
+                    num_workers: 1,
+                }
+            },
+            method: Method::BackwardEuler,
+            adaptive: false,
+            condense,
+            osdi_workers,
+            initial_step: 20e-12,
+            max_step: 20e-12,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit, config, vec![], true)?;
+        let timing = sim.circuit.newton_timing();
+        let calls = sim.circuit.tral_stats().active_evals;
+        let mut volts = Vec::new();
+        let mut bits = Vec::new();
+        for i in 1..=12 {
+            sim.advance(i as f64 * 20e-12)?;
+            volts.extend(nodes.map(|j| sim.x[j]));
+            for row in [
+                &sim.x[..],
+                sim.accepted_charge(),
+                sim.accepted_qdot(),
+                sim.accepted_osdi_states(0).unwrap(),
+                sim.accepted_osdi_states(1279).unwrap(),
+            ] {
+                bits.extend(row.iter().map(|v| v.to_bits()));
+            }
+            bits.push(sim.trajectory_hash);
+        }
+        let after = sim.circuit.newton_timing();
+        let passes = after.osdi_newton_evals - timing.osdi_newton_evals + after.osdi_residual_evals
+            - timing.osdi_residual_evals;
+        let active = sim.circuit.tral_stats().active_evals - calls;
+        assert!(passes > 0 && active > 0);
+        if condense {
+            assert!(
+                active * 10 <= passes * DEVICES * 3,
+                "{active} active callbacks in {passes} passes"
+            );
+        } else {
+            assert_eq!(active, passes * DEVICES);
+        }
+        assert!((volts[0] - volts[volts.len() - 4]).abs() > 1e-6);
+        Ok((volts, bits, active))
+    };
+    let (reference, _, _) = run(1, false)?;
+    let (volts, bits, calls) = run(1, true)?;
+    let (_, parallel, parallel_calls) = run(20, true)?;
+    assert_eq!(calls, parallel_calls);
+    assert_eq!(bits, parallel);
+    assert_eq!(volts.len(), reference.len());
+    for (v, r) in volts.iter().zip(reference) {
+        assert!((v - r).abs() <= 1e-6, "{v:e} vs {r:e}");
+    }
+    Ok(())
+}
+
 fn differential(path: PathBuf) -> Result<()> {
     let mut src = String::from(
         "differential pair

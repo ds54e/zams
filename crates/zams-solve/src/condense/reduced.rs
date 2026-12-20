@@ -1,0 +1,1520 @@
+//! Reduced-domain Newton assembly. Only the passive interior must be
+//! invertible here: the passive boundary alone can legitimately float.
+
+use super::{
+    finite_solution, gather_slots, phase_workers, take_prefix, DirtySlots, Kind, PhaseTimer, Plan,
+    ReducePhaseStats, Refresh, Rook, RESIDUAL_TAU, RHS_BLOCKS, VALUE_JOB,
+};
+use crate::circuit::circuit_components::Components;
+use crate::linear::{parallel, parallel_jobs, Matrix, ReducedPlan, SparseFactor};
+use crate::sparse_lu::CscPattern;
+use crate::{error, Result};
+use std::ops::Range;
+
+// G and C are immutable within a workspace, so k's bits complete the passive key.
+const CACHE_SLOTS: usize = 64;
+const PAR_MIN_BLOCKS: usize = 2_048;
+
+/// Fixed passive RC partition, with boundary rows/columns first. Each
+/// connected interior component is factored independently. A change to
+/// either stamp or to the partition requires a new workspace.
+pub struct PassiveSchur<const TIMED: bool = false> {
+    boundary: usize,
+    bb: Vec<Stamp>,
+    blocks: Vec<Block>,
+    // Packed interior offset -> caller's interior offset.
+    order: Vec<usize>,
+    workers: usize,
+    cache: Vec<(u64, System)>,
+    // Scratch is shared across coefficients. Never reuse an endpoint or RHS.
+    rhs: Vec<f64>,
+    x: Vec<f64>,
+    work: Vec<f64>,
+    stats: ReducePhaseStats,
+}
+
+// The reduced Newton driver will use this API independently of State::solve.
+#[cfg_attr(not(test), expect(dead_code))]
+impl PassiveSchur {
+    pub fn new(g: Matrix, c: Matrix, boundary: usize, workers: usize) -> Result<Self> {
+        Self::build(g, c, boundary, workers)
+    }
+
+    /// Opt into nanosecond sub-phase totals in stats().
+    pub fn new_timed(
+        g: Matrix,
+        c: Matrix,
+        boundary: usize,
+        workers: usize,
+    ) -> Result<PassiveSchur<true>> {
+        PassiveSchur::build(g, c, boundary, workers)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<const TIMED: bool> PassiveSchur<TIMED> {
+    fn build(g: Matrix, c: Matrix, boundary: usize, workers: usize) -> Result<Self> {
+        if g.dim() != c.dim() || boundary == 0 || boundary >= g.dim() || workers == 0 {
+            return Err(error("invalid passive Schur dimensions or worker count"));
+        }
+        // Use the union of both directed patterns, even when a particular
+        // coefficient happens to cancel an edge or opens a capacitor.
+        let n = g.dim() - boundary;
+        let mut sets = Components::new(n);
+        for matrix in [&g, &c] {
+            for i in 0..matrix.dim() {
+                for &(j, v) in matrix.row(i) {
+                    if j >= matrix.dim() || !v.is_finite() {
+                        return Err(error("invalid passive RC stamp"));
+                    }
+                    if i >= boundary && j >= boundary && i != j && v != 0. {
+                        sets.join(i - boundary, j - boundary);
+                    }
+                }
+            }
+        }
+        // Number blocks by first row and local pivots by original row.
+        let mut blocks = Vec::new();
+        let mut owners = vec![None; n];
+        let mut local = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = *owners[sets.root(i)].get_or_insert_with(|| {
+                blocks.push(Block::default());
+                blocks.len() - 1
+            });
+            local.push((id, blocks[id].range.end));
+            blocks[id].range.end += 1;
+        }
+        let mut start = 0;
+        let mut largest = 0;
+        for block in &mut blocks {
+            let len = block.range.end;
+            largest = largest.max(len);
+            block.range = start..start + len;
+            start += len;
+        }
+        let mut order = vec![0; n];
+        for (i, &(id, offset)) in local.iter().enumerate() {
+            order[blocks[id].range.start + offset] = i;
+        }
+
+        let mut bb = Vec::new();
+        for i in 0..g.dim() {
+            let mut stamp = |j: usize, g, c| {
+                // Store both couplings boundary-first, without assuming symmetry.
+                let (dst, i, j) = match (i < boundary, j < boundary) {
+                    (true, true) => (&mut bb, i, j),
+                    (true, false) => {
+                        let (id, col) = local[j - boundary];
+                        (&mut blocks[id].bi, i, col)
+                    }
+                    (false, true) => {
+                        let (id, row) = local[i - boundary];
+                        (&mut blocks[id].ib, j, row)
+                    }
+                    (false, false) => {
+                        let (id, row) = local[i - boundary];
+                        (&mut blocks[id].ii, row, local[j - boundary].1)
+                    }
+                };
+                dst.push(Stamp { i, j, g, c });
+            };
+            for &(j, v) in g.row(i) {
+                if v != 0. {
+                    stamp(j, v, c.get(i, j));
+                }
+            }
+            for &(j, v) in c.row(i) {
+                if v != 0. && g.get(i, j) == 0. {
+                    stamp(j, 0., v);
+                }
+            }
+        }
+        for block in &mut blocks {
+            for edges in [&mut block.bi, &mut block.ib] {
+                edges.sort_unstable_by_key(|e| (e.i, e.j));
+            }
+        }
+        let scratch = if phase_workers(blocks.len(), PAR_MIN_BLOCKS, workers) > 1 {
+            n
+        } else {
+            largest
+        };
+        Ok(Self {
+            boundary,
+            bb,
+            blocks,
+            order,
+            workers,
+            cache: Vec::with_capacity(CACHE_SLOTS),
+            rhs: vec![0.; n],
+            x: vec![0.; n],
+            work: vec![0.; scratch],
+            stats: ReducePhaseStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> ReducePhaseStats {
+        self.stats
+    }
+
+    /// Prepare and borrow H_red = A_bb - A_bi A_ii^-1 A_ib for A = G + k C.
+    /// Inverse actions use the cached factors, including for a new RHS.
+    pub fn prepare_for_k(&mut self, k: f64) -> Result<&Matrix> {
+        if !k.is_finite() {
+            return Err(error("nonfinite passive integration coefficient"));
+        }
+        let key = k.to_bits();
+        // Most recently used last. Move only the small Vec/Matrix handles.
+        if let Some(index) = self.cache.iter().rposition(|entry| entry.0 == key) {
+            self.stats.cache_hits += 1;
+            self.cache[index..].rotate_left(1);
+        } else {
+            self.stats.cache_misses += 1;
+            // A failed trial leaves both the contents and LRU order intact.
+            let system = self
+                .build_system(k)
+                .inspect_err(|_| self.stats.fallbacks += 1)?;
+            if self.cache.len() == CACHE_SLOTS {
+                self.cache.remove(0);
+            }
+            self.cache.push((key, system));
+        }
+        Ok(&self.cache.last().unwrap().1.h)
+    }
+
+    pub fn h_red(&mut self, k: f64) -> Result<&Matrix> {
+        self.prepare_for_k(k)
+    }
+
+    fn build_system(&mut self, k: f64) -> Result<System> {
+        let mut timer = PhaseTimer::<TIMED>::start();
+        let mut results: Vec<_> = self.blocks.iter().map(|_| None).collect();
+        let workers = phase_workers(results.len(), PAR_MIN_BLOCKS, self.workers);
+        parallel(&mut results, workers, 1, |id, result| {
+            *result = Some(self.blocks[id].build(k)?);
+            Ok(())
+        })?;
+        timer.record(&mut self.stats.schur_solve_ns);
+
+        // Workers never update shared boundary entries. Merge complete
+        // block corrections in the same order for every thread count.
+        let mut h = Matrix::new(self.boundary);
+        for stamp in &self.bb {
+            h.add(stamp.i, stamp.j, stamp.value(k)?);
+        }
+        let mut blocks = Vec::with_capacity(results.len());
+        for result in results {
+            let (block, corrections) = result.unwrap();
+            blocks.push(block);
+            for (i, j, v) in corrections {
+                h.add(i, j, -v);
+                if !h.get(i, j).is_finite() {
+                    return Err(error("nonfinite passive Schur complement"));
+                }
+            }
+        }
+        timer.record(&mut self.stats.assemble_red_ns);
+        Ok(System {
+            h,
+            blocks,
+            csc: None,
+        })
+    }
+
+    fn gather(&mut self, b: &[f64]) {
+        for (dst, &i) in self.rhs.iter_mut().zip(&self.order) {
+            *dst = b[i];
+        }
+    }
+
+    fn solve(&mut self) -> Result<()> {
+        let system = &self.cache.last().unwrap().1;
+        let workers = phase_workers(self.blocks.len(), PAR_MIN_BLOCKS, self.workers);
+        // Each job owns whole packed interiors and a separate solve buffer.
+        // Boundary transfers still accumulate in block order after the join.
+        let batch = if workers == 1 {
+            self.blocks.len()
+        } else {
+            RHS_BLOCKS
+        };
+        let mut x = &mut self.x[..];
+        let mut work = &mut self.work[..];
+        let jobs = self
+            .blocks
+            .chunks(batch)
+            .zip(system.blocks.chunks(batch))
+            .map(|(plans, factors)| {
+                let start = plans[0].range.start;
+                let len = plans.last().unwrap().range.end - start;
+                let scratch = if workers == 1 { work.len() } else { len };
+                (
+                    plans,
+                    factors,
+                    take_prefix(&mut x, len),
+                    take_prefix(&mut work, scratch),
+                )
+            });
+        parallel_jobs(jobs, workers, |(plans, factors, mut x, work)| {
+            for (plan, block) in plans.iter().zip(factors) {
+                let n = plan.range.len();
+                block.factor.solve(
+                    &self.rhs[plan.range.clone()],
+                    take_prefix(&mut x, n),
+                    &mut work[..n],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Overwrite b_red_out with the passive interior contribution
+    /// -A_bi A_ii^-1 b_i. The caller supplies boundary sources separately.
+    pub fn reduce_passive_rhs_into(
+        &mut self,
+        k: f64,
+        b_i_passive: &[f64],
+        b_red_out: &mut [f64],
+    ) -> Result<()> {
+        self.reduce(k, b_i_passive, b_red_out, true)
+    }
+
+    fn reduce(&mut self, k: f64, b: &[f64], out: &mut [f64], clear: bool) -> Result<()> {
+        if out.len() != self.boundary || b.len() != self.order.len() {
+            return Err(error("wrong passive Schur vector length"));
+        }
+        finite_solution(b)?;
+        self.prepare_for_k(k)?;
+        let mut timer = PhaseTimer::<TIMED>::start();
+        self.gather(b);
+        timer.record(&mut self.stats.gather_b_ns);
+        self.solve()?;
+        timer.record(&mut self.stats.rhs_solve_ns);
+        if clear {
+            out.fill(0.);
+        }
+        let system = &self.cache.last().unwrap().1;
+        for (plan, block) in self.blocks.iter().zip(&system.blocks) {
+            let x = &self.x[plan.range.clone()];
+            for row in groups(&block.bi) {
+                out[row[0].0] -= dot(row, x);
+            }
+        }
+        finite_solution(out)?;
+        timer.record(&mut self.stats.assemble_red_ns);
+        self.stats.rhs_reductions += 1;
+        Ok(())
+    }
+
+    /// Eliminate the current passive sources: b_b - A_bi A_ii^-1 b_i.
+    pub fn reduce_passive_rhs(
+        &mut self,
+        k: f64,
+        b_b_passive: &[f64],
+        b_i_passive: &[f64],
+    ) -> Result<Vec<f64>> {
+        finite_solution(b_b_passive)?;
+        let mut out = b_b_passive.to_vec();
+        self.reduce(k, b_i_passive, &mut out, false)?;
+        Ok(out)
+    }
+
+    /// Recover x_i = A_ii^-1 (b_i - A_ib x_b) in original interior order.
+    pub fn expand_passive_internal_into(
+        &mut self,
+        k: f64,
+        x_b: &[f64],
+        b_i_passive: &[f64],
+        x_i_out: &mut [f64],
+    ) -> Result<()> {
+        if x_i_out.len() != self.order.len() {
+            return Err(error("wrong passive Schur vector length"));
+        }
+        self.expand(k, x_b, b_i_passive, None, |i, x| x_i_out[i] = x)
+    }
+
+    fn expand(
+        &mut self,
+        k: f64,
+        x_b: &[f64],
+        b_i_passive: &[f64],
+        full_rows: Option<&[usize]>,
+        mut scatter: impl FnMut(usize, f64),
+    ) -> Result<()> {
+        if x_b.len() != self.boundary || b_i_passive.len() != self.order.len() {
+            return Err(error("wrong passive Schur vector length"));
+        }
+        finite_solution(x_b)?;
+        finite_solution(b_i_passive)?;
+        self.prepare_for_k(k)?;
+        let mut timer = PhaseTimer::<TIMED>::start();
+        self.gather(b_i_passive);
+        let system = &self.cache.last().unwrap().1;
+        for (plan, block) in self.blocks.iter().zip(&system.blocks) {
+            let rhs = &mut self.rhs[plan.range.clone()];
+            for &(j, i, a) in &block.ib {
+                rhs[i] -= a * x_b[j];
+            }
+        }
+        finite_solution(&self.rhs)?;
+        self.solve()?;
+        for (&i, &x) in full_rows.unwrap_or(&self.order).iter().zip(&self.x) {
+            scatter(i, x);
+        }
+        timer.record(&mut self.stats.expand_ns);
+        self.stats.endpoint_expansions += 1;
+        Ok(())
+    }
+
+    pub fn expand_passive_endpoint(
+        &mut self,
+        k: f64,
+        x_b: &[f64],
+        b_i_passive: &[f64],
+    ) -> Result<Vec<f64>> {
+        let mut out = vec![0.; self.order.len()];
+        self.expand_passive_internal_into(k, x_b, b_i_passive, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Direct Newton workspace for a fixed first-level reduced pattern. The
+/// passive matrices use boundary-first numbering. Active coordinates always
+/// refer to the reduced rows, including for private device Schur updates.
+pub struct ReducedDomainAssembler<const TIMED: bool = false> {
+    passive: PassiveSchur<TIMED>,
+    pattern: CscPattern,
+    active: ActiveSlots,
+    // RHS-only calls can move the passive LRU without changing this overlay.
+    assembled_k: Option<u64>,
+    values: Vec<f64>,
+    rhs: Vec<f64>,
+    full_dim: usize,
+    kept: Vec<usize>,
+    // Packed solve order -> full endpoint row.
+    interior: Vec<usize>,
+}
+
+// Each slot has a list of input indices. Binding depends on coordinates
+// alone, so most Newton iterations can reuse the lists verbatim.
+struct ActiveSlots {
+    head: Vec<usize>,
+    links: Vec<ActiveInput>,
+    dirty: DirtySlots,
+}
+
+struct ActiveInput {
+    entry: Entry,
+    slot: usize,
+    next: usize,
+}
+
+impl ActiveSlots {
+    fn refresh(
+        &mut self,
+        pattern: &CscPattern,
+        a: &[Entry],
+        b: &[Entry],
+        same_k: bool,
+    ) -> Result<Refresh> {
+        let entries = a.iter().chain(b);
+        self.dirty.clear();
+        if self.links.len() == a.len() + b.len() {
+            let mut refresh = if same_k {
+                Refresh::Unchanged
+            } else {
+                Refresh::Full
+            };
+            let bound = self
+                .links
+                .iter_mut()
+                .zip(entries.clone())
+                .all(|(link, &(i, j, v))| {
+                    let (r, c, old) = &mut link.entry;
+                    if (*r, *c) != (i, j) {
+                        return false;
+                    }
+                    if old.to_bits() != v.to_bits() {
+                        *old = v;
+                        if same_k {
+                            self.dirty.mark(link.slot);
+                            refresh = Refresh::Partial;
+                        }
+                    }
+                    true
+                });
+            if bound {
+                return Ok(refresh);
+            }
+        }
+
+        // Bucket by column, then by slot. Two reversals preserve the order
+        // of tied pins. Both passes are linear even for a dense supply rail.
+        let mut columns = vec![usize::MAX; pattern.n];
+        let mut links = Vec::with_capacity(a.len() + b.len());
+        for &entry @ (i, j, _) in entries {
+            if i >= pattern.n || j >= pattern.n {
+                return Err(error("active stamp outside reduced domain"));
+            }
+            links.push(ActiveInput {
+                entry,
+                slot: usize::MAX,
+                next: columns[j],
+            });
+            columns[j] = links.len() - 1;
+        }
+        let mut rows = vec![usize::MAX; pattern.n];
+        let mut head = vec![usize::MAX; self.head.len()];
+        for (j, mut input) in columns.into_iter().enumerate() {
+            let col = pattern.col_ptr[j]..pattern.col_ptr[j + 1];
+            for slot in col.clone() {
+                rows[pattern.row_idx[slot]] = slot;
+            }
+            while input != usize::MAX {
+                let link = &mut links[input];
+                let slot = rows[link.entry.0];
+                if !col.contains(&slot) {
+                    return Err(error("active stamp missing from reduced pattern"));
+                }
+                link.slot = slot;
+                let next = link.next;
+                link.next = head[slot];
+                head[slot] = input;
+                input = next;
+            }
+        }
+        self.head = head;
+        self.links = links;
+        // Rebuild even slots whose last contributing input disappeared.
+        Ok(Refresh::Full)
+    }
+
+    fn overlay(
+        &self,
+        base: &[f64],
+        values: &mut [f64],
+        refresh: Refresh,
+        workers: usize,
+    ) -> Result<()> {
+        let dirty = match refresh {
+            Refresh::Unchanged => return Ok(()),
+            Refresh::Partial => Some(&self.dirty),
+            Refresh::Full => None,
+        };
+        let workers = dirty.map_or(workers, |set| set.cap_lanes(workers, VALUE_JOB));
+        let jobs = values.chunks_mut(VALUE_JOB).enumerate();
+        parallel_jobs(jobs, workers, |(chunk, part)| {
+            let start = chunk * VALUE_JOB;
+            gather_slots(dirty, start, part.len(), |i| {
+                // Replay all tied pins in input order. Applying deltas to a
+                // rounded sum would make the result depend on cache history.
+                let slot = start + i;
+                let mut sum = base[slot];
+                let mut input = self.head[slot];
+                while input != usize::MAX {
+                    let link = &self.links[input];
+                    sum += link.entry.2;
+                    input = link.next;
+                }
+                if !sum.is_finite() {
+                    return Err(error("nonfinite reduced Jacobian"));
+                }
+                part[i] = sum;
+                Ok(())
+            })
+        })
+    }
+}
+
+// The numeric H can omit structurally present zeros (e.g. at DC). As
+// rows advance, each cursor crosses each reduced CSC slot at most once.
+fn project_passive(h: &Matrix, pattern: &CscPattern) -> Result<Vec<f64>> {
+    let mut cursor = pattern.col_ptr[..pattern.n].to_vec();
+    let mut base = vec![0.; pattern.row_idx.len()];
+    for i in 0..pattern.n {
+        for &(j, v) in h.row(i) {
+            let end = pattern.col_ptr[j + 1];
+            let slot = &mut cursor[j];
+            while *slot < end && pattern.row_idx[*slot] < i {
+                *slot += 1;
+            }
+            if *slot == end || pattern.row_idx[*slot] != i {
+                return Err(error("passive Schur entry missing from reduced pattern"));
+            }
+            base[*slot] = v;
+        }
+    }
+    Ok(base)
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
+    /// Use the passive partition's boundary-first ordering for endpoints.
+    pub fn new(passive: PassiveSchur<TIMED>, reduced: &ReducedPlan) -> Result<Self> {
+        let pattern = reduced.slots().0;
+        let n = pattern.n;
+        if n != passive.boundary {
+            return Err(error("passive boundary does not match reduced pattern"));
+        }
+        let nnz = pattern.row_idx.len();
+        Ok(Self {
+            full_dim: n + passive.order.len(),
+            kept: (0..n).collect(),
+            interior: passive.order.iter().map(|i| n + i).collect(),
+            passive,
+            pattern: pattern.clone(),
+            active: ActiveSlots {
+                head: vec![usize::MAX; nnz],
+                links: Vec::new(),
+                dirty: DirtySlots::new(nnz),
+            },
+            assembled_k: None,
+            values: vec![0.; nnz],
+            rhs: vec![0.; n],
+        })
+    }
+
+    /// Bind the original circuit numbering once. Passive interiors follow
+    /// increasing full row number after the kept prefix in G, C and b_i.
+    /// Private device interiors belong to the Class B back-substitution.
+    pub(in crate::circuit) fn from_plan(passive: PassiveSchur<TIMED>, plan: &Plan) -> Result<Self> {
+        let mut rows: Vec<_> = plan
+            .blocks
+            .iter()
+            .filter(|block| block.kind == Kind::Mesh)
+            .flat_map(|block| block.interior.iter().copied())
+            .collect();
+        if rows.len() != passive.order.len() {
+            return Err(error("passive interiors do not match condensation plan"));
+        }
+        rows.sort_unstable();
+        let mut out = Self::new(passive, &plan.symbolic)?;
+        out.full_dim = plan.index.len();
+        out.kept.copy_from_slice(&plan.kept);
+        for (row, &i) in out.interior.iter_mut().zip(&out.passive.order) {
+            *row = rows[i];
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> ReducePhaseStats {
+        self.passive.stats()
+    }
+
+    /// Return (CSC values, RHS) in the supplied ReducedPlan's order. Both
+    /// active lists contain additive (row, column, value) triplets. Include
+    /// the private Schur source transfers in b_red_active.
+    pub fn assemble_reduced(
+        &mut self,
+        k: f64,
+        active_class_a_triplets: &[Entry],
+        active_class_b_schur_updates: &[Entry],
+        b_red_active: &[f64],
+        b_i_passive: &[f64],
+    ) -> Result<(&[f64], &[f64])> {
+        self.assemble_reduced_rhs_only(k, b_red_active, b_i_passive)?;
+        self.assemble_matrix(k, active_class_a_triplets, active_class_b_schur_updates)?;
+        Ok((&self.values, &self.rhs))
+    }
+
+    fn assemble_matrix(
+        &mut self,
+        k: f64,
+        active_class_a_triplets: &[Entry],
+        active_class_b_schur_updates: &[Entry],
+    ) -> Result<()> {
+        let mut timer = PhaseTimer::<TIMED>::start();
+        // The RHS reduction already selected the matching cache entry.
+        let system = &mut self.passive.cache.last_mut().unwrap().1;
+        if system.csc.is_none() {
+            system.csc = Some(project_passive(&system.h, &self.pattern)?);
+        }
+        let base = system.csc.as_ref().unwrap();
+        // A failed bind or gather can leave a partially updated stamp.
+        // Only publish the key once all slots have succeeded.
+        let key = k.to_bits();
+        let refresh = self.active.refresh(
+            &self.pattern,
+            active_class_a_triplets,
+            active_class_b_schur_updates,
+            self.assembled_k.take() == Some(key),
+        )?;
+        self.active
+            .overlay(base, &mut self.values, refresh, self.passive.workers)?;
+        self.assembled_k = Some(key);
+        timer.record(&mut self.passive.stats.assemble_red_ns);
+        Ok(())
+    }
+
+    /// The Newton driver owns its boundary sources and consumes them in place.
+    pub(in crate::circuit) fn assemble_in_place(
+        &mut self,
+        k: f64,
+        active: Option<(&[Entry], &[Entry])>,
+        boundary: &mut [f64],
+        interior: &[f64],
+    ) -> Result<Option<&[f64]>> {
+        finite_solution(boundary)?;
+        self.passive.reduce(k, interior, boundary, false)?;
+        if let Some((g, c)) = active {
+            self.assemble_matrix(k, g, c)?;
+            Ok(Some(&self.values))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Replay only sources. A chord never reads or writes the Jacobian.
+    pub fn assemble_reduced_rhs_only(
+        &mut self,
+        k: f64,
+        b_red_active: &[f64],
+        b_i_passive: &[f64],
+    ) -> Result<&[f64]> {
+        if b_red_active.len() != self.rhs.len() {
+            return Err(error("wrong reduced RHS length"));
+        }
+        finite_solution(b_red_active)?;
+        self.rhs.copy_from_slice(b_red_active);
+        self.passive.reduce(k, b_i_passive, &mut self.rhs, false)?;
+        Ok(&self.rhs)
+    }
+
+    /// Newton has already written kept and private rows. Visit just the
+    /// solved interiors, using the same offsets as the passive RHS.
+    pub(in crate::circuit) fn expand_interior(
+        &mut self,
+        k: f64,
+        x_b: &[f64],
+        b_i_passive: &[f64],
+        scatter: impl FnMut(usize, f64),
+    ) -> Result<()> {
+        self.passive.expand(k, x_b, b_i_passive, None, scatter)
+    }
+
+    /// Scatter kept and reconstructed passive rows for acceptance or LTE.
+    /// Leave any independently recovered private device rows intact.
+    pub fn expand_accepted_endpoint(
+        &mut self,
+        k: f64,
+        x_b: &[f64],
+        b_i_passive: &[f64],
+        x_full_out: &mut [f64],
+    ) -> Result<()> {
+        if x_full_out.len() != self.full_dim {
+            return Err(error("wrong full endpoint length"));
+        }
+        self.passive
+            .expand(k, x_b, b_i_passive, Some(&self.interior), |i, x| {
+                x_full_out[i] = x
+            })?;
+        for (&row, &v) in self.kept.iter().zip(x_b) {
+            x_full_out[row] = v;
+        }
+        Ok(())
+    }
+}
+
+struct Stamp {
+    i: usize,
+    j: usize,
+    g: f64,
+    c: f64,
+}
+
+impl Stamp {
+    fn value(&self, k: f64) -> Result<f64> {
+        let value = self.g + k * self.c;
+        if !value.is_finite() {
+            return Err(error("nonfinite passive step matrix"));
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Default)]
+struct Block {
+    range: Range<usize>,
+    ii: Vec<Stamp>,
+    bi: Vec<Stamp>,
+    ib: Vec<Stamp>,
+}
+
+type Entry = (usize, usize, f64);
+
+fn groups(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
+    entries.chunk_by(|a, b| a.0 == b.0)
+}
+
+fn dot(row: &[Entry], x: &[f64]) -> f64 {
+    row.iter().map(|&(_, i, a)| a * x[i]).sum()
+}
+
+struct System {
+    h: Matrix,
+    blocks: Vec<Numeric>,
+    // Project once on the first Jacobian request for this exact k. The
+    // projection is evicted with its factors and never contains active terms.
+    csc: Option<Vec<f64>>,
+}
+
+struct Numeric {
+    factor: InteriorFactor,
+    bi: Vec<Entry>, // rows of A_bi
+    ib: Vec<Entry>, // columns of A_ib
+}
+
+impl Block {
+    fn build(&self, k: f64) -> Result<(Numeric, Vec<Entry>)> {
+        let coupling = |stamps: &[Stamp]| -> Result<Vec<Entry>> {
+            let mut edges = Vec::with_capacity(stamps.len());
+            for stamp in stamps {
+                let v = stamp.value(k)?;
+                if v != 0. {
+                    edges.push((stamp.i, stamp.j, v));
+                }
+            }
+            Ok(edges)
+        };
+        let n = self.range.len();
+        let block = Numeric {
+            factor: InteriorFactor::new(n, &self.ii, k)?,
+            bi: coupling(&self.bi)?,
+            ib: coupling(&self.ib)?,
+        };
+        // Only solve for incident boundary columns. Scalar and pair blocks
+        // need no heap scratch or sparse matrix assembly.
+        let mut small = [0.; 6];
+        let mut large;
+        let scratch = if n <= 2 {
+            &mut small[..3 * n]
+        } else {
+            large = vec![0.; 3 * n];
+            &mut large[..]
+        };
+        let (rhs, rest) = scratch.split_at_mut(n);
+        let (x, work) = rest.split_at_mut(n);
+        let mut corrections = Vec::new();
+        for col in groups(&block.ib) {
+            rhs.fill(0.);
+            for &(_, i, v) in col {
+                rhs[i] = v;
+            }
+            block.factor.solve(rhs, x, work)?;
+            for row in groups(&block.bi) {
+                let v = dot(row, x);
+                if v != 0. {
+                    corrections.push((row[0].0, col[0].0, v));
+                }
+            }
+        }
+        Ok((block, corrections))
+    }
+}
+
+enum InteriorFactor {
+    Scalar(f64),
+    Pair(Rook, [[f64; 2]; 2]),
+    Sparse(Matrix, Box<SparseFactor>),
+}
+
+impl InteriorFactor {
+    fn new(n: usize, stamps: &[Stamp], k: f64) -> Result<Self> {
+        match n {
+            1 => {
+                let pivot = stamps.first().map_or(Ok(0.), |s| s.value(k))?;
+                if pivot == 0. {
+                    return Err(error("singular scalar passive interior"));
+                }
+                Ok(Self::Scalar(pivot))
+            }
+            2 => {
+                let mut rook = Rook::default();
+                let mut lu = [[0.; 2]; 2];
+                for stamp in stamps {
+                    lu[stamp.i][stamp.j] = stamp.value(k)?;
+                }
+                rook.factor(&mut lu, 2)
+                    .map_err(|_| error("unresolved passive interior pivot"))?;
+                Ok(Self::Pair(rook, lu))
+            }
+            _ => {
+                let mut ii = Matrix::new(n);
+                for stamp in stamps {
+                    ii.add(stamp.i, stamp.j, stamp.value(k)?);
+                }
+                let mut lu = SparseFactor::analyze(&ii)?;
+                lu.factor(&ii)?;
+                // Check before any RHS solve. Even zero sources and zero
+                // coupling columns can hide a floating interior island.
+                let scales: Vec<f64> = (0..n)
+                    .map(|i| ii.row(i).iter().map(|&(_, a)| a.abs()).sum())
+                    .collect();
+                if lu.schur_rank_warning(&scales, n) {
+                    return Err(error("unresolved passive interior rank"));
+                }
+                Ok(Self::Sparse(ii, Box::new(lu)))
+            }
+        }
+    }
+
+    fn solve(&self, b: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<()> {
+        match self {
+            Self::Scalar(pivot) => x[0] = b[0] / pivot,
+            Self::Pair(rook, lu) => {
+                x.copy_from_slice(&rook.solve(lu.as_flattened(), 2, &[b[0], b[1]]))
+            }
+            Self::Sparse(ii, lu) => {
+                x.copy_from_slice(b);
+                lu.solve(x, work);
+                if ii.backward_error(x, b) > RESIDUAL_TAU {
+                    return Err(error("passive interior solve failed residual check"));
+                }
+            }
+        }
+        finite_solution(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::condense::{Block as CondenseBlock, Refresh, State};
+    use crate::circuit::{CircuitBuilder, GROUND};
+    use crate::linear::{solve, Backend, NewtonPlan, RankPolicy};
+    use std::sync::Arc;
+
+    const M: usize = 4;
+
+    fn branch(a: &mut Matrix, i: usize, j: usize, v: f64) {
+        a.add(i, i, v);
+        a.add(j, j, v);
+        a.add(i, j, -v);
+        a.add(j, i, -v);
+    }
+
+    fn rc(n: usize) -> (Matrix, Matrix) {
+        let mut g = Matrix::new(M + n);
+        let mut c = Matrix::new(M + n);
+        for i in 0..M + n {
+            g.add(i, i, 0.25 + (i % 5) as f64 * 0.07);
+            c.add(i, i, 0.1 + (i % 3) as f64 * 0.03);
+        }
+        for i in M + 1..M + n {
+            branch(&mut g, i - 1, i, 1.3);
+            branch(&mut c, i - 1, i, 0.22);
+        }
+        for j in 0..M {
+            branch(&mut g, j, M + j * n / M, 0.9 + j as f64 * 0.12);
+            branch(&mut c, j, M + n - 1 - j * n / M, 0.35);
+        }
+        branch(&mut g, 0, 2, 0.45);
+        branch(&mut c, 1, 3, 0.17);
+        (g, c)
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            actual == expected || (actual - expected).abs() < 1e-13 * expected.abs(),
+            "{actual:e} vs {expected:e}"
+        );
+    }
+
+    #[test]
+    fn passive_schur_rhs_and_endpoint_match_full_gaussian_elimination() -> Result<()> {
+        for n in [1, 2, 4, 16] {
+            let (g, c) = rc(n);
+            let mut block = PassiveSchur::new(g.clone(), c.clone(), M, 4)?;
+            for (step, k) in [0., 0.375, 3.5, 0.375].into_iter().enumerate() {
+                let d = M + n;
+                let b: Vec<_> = (0..d)
+                    .map(|i| 0.3 + i as f64 * 0.17 + step as f64)
+                    .collect();
+                let mut a = Matrix::new(d);
+                let mut rows = vec![vec![0.; d + 1]; d];
+                for (i, row) in rows.iter_mut().enumerate() {
+                    for (j, entry) in row[..d].iter_mut().enumerate() {
+                        *entry = g.get(i, j) + k * c.get(i, j);
+                        a.add(i, j, *entry);
+                    }
+                    row[d] = b[i];
+                }
+                // Eliminate the interior directly on the full augmented
+                // matrix, leaving H and the reduced RHS in the first M rows.
+                for p in M..d {
+                    let pivot = rows[p].clone();
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        if i < M || i > p {
+                            let multiplier = row[p] / pivot[p];
+                            for (v, &u) in row.iter_mut().zip(&pivot) {
+                                *v -= multiplier * u;
+                            }
+                        }
+                    }
+                }
+
+                let (bb, bi) = b.split_at(M);
+                let rhs = block.reduce_passive_rhs(k, bb, bi)?;
+                let h = block.h_red(k)?;
+                for i in 0..M {
+                    for (j, &expected) in rows[i][..M].iter().enumerate() {
+                        close(h.get(i, j), expected);
+                    }
+                    close(rhs[i], rows[i][d]);
+                }
+                let (xb, _) = solve(h, &rhs, &Backend::Auto)?;
+                let xi = block.expand_passive_endpoint(k, &xb, bi)?;
+                let (full, _) = solve(&a, &b, &Backend::Auto)?;
+                for (&x, expected) in xb.iter().chain(&xi).zip(full) {
+                    close(x, expected);
+                }
+            }
+            assert_eq!(
+                block.stats(),
+                ReducePhaseStats {
+                    cache_hits: 9,
+                    cache_misses: 3,
+                    fallbacks: 0,
+                    rhs_reductions: 4,
+                    endpoint_expansions: 4,
+                    ..Default::default()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn floating_interiors_fail_closed_even_with_zero_rhs_and_preserve_cache() -> Result<()> {
+        for n in [1, 2, 4, 16] {
+            let mut g = Matrix::new(n + 1);
+            let mut c = Matrix::new(n + 1);
+            g.add(0, 0, 1.);
+            for i in 1..n {
+                branch(&mut g, i, i + 1, 0.3);
+            }
+            // At DC the whole interior floats. The capacitor anchors it
+            // to the boundary for every positive integration coefficient.
+            branch(&mut c, 0, 1, 0.75);
+            let mut block = PassiveSchur::new(g, c, 1, 4)?;
+            let saved = block.h_red(1.)?.get(0, 0).to_bits();
+            for k in 2..=CACHE_SLOTS {
+                block.h_red(k as f64)?;
+            }
+            let zero = vec![0.; n];
+            assert!(block.h_red(0.).is_err());
+            assert!(block.reduce_passive_rhs(0., &[0.], &zero).is_err());
+            assert!(block.expand_passive_endpoint(0., &[0.], &zero).is_err());
+            assert_eq!(block.stats().fallbacks, 3);
+            assert_eq!(block.h_red(1.)?.get(0, 0).to_bits(), saved);
+            assert_eq!(block.stats().cache_hits, 1);
+            block.h_red(1_f64.next_up())?;
+            // The hit refreshed 1.0, so 2.0 is the least recently used.
+            block.h_red(2.)?;
+            assert_eq!(block.stats().cache_hits, 1);
+            block.h_red(1.)?;
+            assert_eq!(block.stats().cache_hits, 2);
+        }
+        Ok(())
+    }
+
+    fn trace(n: usize, workers: usize) -> Result<Vec<u64>> {
+        let (g, c) = rc(n);
+        let mut block = PassiveSchur::new(g, c, M, workers)?;
+        let mut bits = Vec::new();
+        for (step, k) in [1., 4., 1.].into_iter().enumerate() {
+            let h = block.h_red(k)?;
+            for i in 0..M {
+                bits.extend((0..M).map(|j| h.get(i, j).to_bits()));
+            }
+            let sources = vec![0.25 + step as f64; n];
+            let boundary = [0.3, -0.4, 0.8, -0.0];
+            let rhs = block.reduce_passive_rhs(k, &boundary, &sources)?;
+            let x = block.expand_passive_endpoint(k, &boundary, &sources)?;
+            bits.extend(rhs.iter().chain(&x).map(|v| v.to_bits()));
+        }
+        Ok(bits)
+    }
+
+    #[test]
+    fn passive_one_and_four_workers_are_zero_ulp() -> Result<()> {
+        for n in [1, 2, 4, 16, 1024] {
+            assert_eq!(trace(n, 1)?, trace(n, 4)?);
+        }
+        Ok(())
+    }
+
+    // Interleave the interiors and share boundary rows. The first internal
+    // edge is capacitive only, so G alone would split every nontrivial block.
+    fn partition(n: usize, count: usize) -> (Matrix, Matrix) {
+        let mut g = Matrix::new(M + n * count);
+        let mut c = Matrix::new(g.dim());
+        for i in 0..g.dim() {
+            g.add(i, i, 0.5 + (i % 7) as f64 * 0.04);
+            c.add(i, i, 0.1);
+        }
+        for id in 0..count {
+            let first = M + id;
+            let last = first + (n - 1) * count;
+            branch(&mut g, id % M, first, 0.75);
+            branch(&mut c, (id + 1) % M, last, 0.25);
+            for row in 1..n {
+                let i = first + row * count;
+                branch(&mut c, i - count, i, 0.3);
+                if row > 1 {
+                    branch(&mut g, i - count, i, 0.9);
+                }
+            }
+        }
+        branch(&mut g, 1, 3, 0.375);
+        (g, c)
+    }
+
+    #[test]
+    fn interleaved_passive_blocks_match_full_lu() -> Result<()> {
+        for n in [1, 2, 4, 8] {
+            let (g, c) = partition(n, 11);
+            let mut schur = PassiveSchur::new(g.clone(), c.clone(), M, 4)?;
+            assert_eq!(schur.blocks.len(), 11);
+            let mut red = [f64::NAN; M];
+            let mut xi = vec![f64::NAN; g.dim() - M];
+            for (step, k) in [0., 0.125, 3., 0.125].into_iter().enumerate() {
+                let mut a = g.clone();
+                a.add_scaled(&c, k);
+                let b: Vec<_> = (0..g.dim())
+                    .map(|i| 0.25 + ((i + step) % 11) as f64 * 0.1)
+                    .collect();
+                let (full, _) = solve(&a, &b, &Backend::Sparse)?;
+                let (bb, bi) = b.split_at(M);
+                schur.reduce_passive_rhs_into(k, bi, &mut red)?;
+                for (dst, &v) in red.iter_mut().zip(bb) {
+                    *dst += v;
+                }
+                let (xb, _) = solve(schur.prepare_for_k(k)?, &red, &Backend::Sparse)?;
+                schur.expand_passive_internal_into(k, &xb, bi, &mut xi)?;
+                for (&actual, expected) in xb.iter().chain(&xi).zip(full) {
+                    assert!((actual - expected).abs() < 1e-13);
+                    close(actual, expected);
+                }
+            }
+            assert_eq!(schur.stats().cache_misses, 3);
+            assert_eq!(schur.stats().cache_hits, 9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn passive_ladder_uses_exact_keys_and_times_only_opted_in_phases() -> Result<()> {
+        let (g, c) = partition(2, 64);
+        let mut schur = PassiveSchur::new_timed(g, c, M, 1)?;
+        let keys = [0., -0., 1., 1_f64.next_up()]
+            .into_iter()
+            .chain((2..62).map(f64::from));
+        for k in keys.clone() {
+            schur.prepare_for_k(k)?;
+        }
+        let built = schur.stats();
+        assert_eq!(built.cache_misses, 64);
+        assert!(built.schur_solve_ns > 0 && built.assemble_red_ns > 0);
+        let mut out = [0.; M];
+        for k in keys.rev() {
+            schur.reduce_passive_rhs_into(k, &[0.4; 128], &mut out)?;
+            schur.expand_passive_internal_into(k, &out, &[0.5; 128], &mut [0.; 128])?;
+        }
+        let hits = schur.stats();
+        assert_eq!(hits.cache_hits, 128);
+        assert_eq!(hits.cache_misses, 64);
+        assert_eq!(hits.schur_solve_ns, built.schur_solve_ns);
+        assert!(hits.gather_b_ns > 0 && hits.rhs_solve_ns > 0 && hits.expand_ns > 0);
+        assert!(hits.assemble_red_ns > built.assemble_red_ns);
+        Ok(())
+    }
+
+    #[test]
+    fn large_passive_block_build_is_zero_ulp() -> Result<()> {
+        for (n, count) in [(1, 16_001), (2, 2_048), (4, 2_049), (8, 2_048)] {
+            let (g, c) = partition(n, count);
+            let trace = |workers| -> Result<Vec<u64>> {
+                let mut schur = PassiveSchur::new(g.clone(), c.clone(), M, workers)?;
+                assert_eq!(schur.blocks.len(), count);
+                let h = schur.prepare_for_k(1.25)?;
+                let mut bits = Vec::new();
+                for i in 0..M {
+                    bits.extend((0..M).map(|j| h.get(i, j).to_bits()));
+                }
+                let sources: Vec<_> = (0..n * count).map(|i| (i % 13) as f64 - 3.).collect();
+                let mut red = [0.; M];
+                let mut xi = vec![0.; n * count];
+                schur.reduce_passive_rhs_into(1.25, &sources, &mut red)?;
+                schur.expand_passive_internal_into(1.25, &red, &sources, &mut xi)?;
+                bits.extend(red.iter().chain(&xi).map(|v| v.to_bits()));
+                assert_eq!(schur.stats().cache_misses, 1);
+                Ok(bits)
+            };
+            assert_eq!(trace(1)?, trace(4)?);
+        }
+        Ok(())
+    }
+
+    fn parity(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-13, "{a:e} vs {b:e}");
+        }
+    }
+
+    fn nonlinear_trace(n: usize, workers: usize) -> Result<Vec<u64>> {
+        // Interleave the RC chains in circuit order. Each has a capacitive
+        // terminal whose Schur fill disappears at DC.
+        let mut builder = CircuitBuilder::new();
+        let left = builder.private_node();
+        let chains: Vec<_> = (0..n)
+            .map(|_| [(); 7].map(|_| builder.private_node()))
+            .collect();
+        let private = builder.private_node();
+        let ports = [left, builder.private_node(), builder.private_node()];
+        for port in ports {
+            builder.resistor(port, GROUND, 2.);
+        }
+        for id in 0..7 {
+            let mut prev = ports[id % 2];
+            for layer in &chains {
+                builder.resistor(prev, layer[id], 1.25);
+                builder.capacitor(layer[id], GROUND, 0.5);
+                prev = layer[id];
+            }
+            builder.capacitor(prev, ports[id % 2 + 1], 0.75);
+        }
+        builder.diode(left, ports[2], 0.01, 0.1);
+        builder.diode(ports[1], GROUND, 0.01, 0.1);
+        builder.diode(left, private, 0.01, 0.1);
+        builder.resistor(private, GROUND, 1.);
+        let circuit = builder.build()?;
+        let workspace = circuit.workspace.lock().unwrap();
+        let a = &workspace.matrix;
+        let full = NewtonPlan::analyze(a)?;
+        let slots = full.slots().1;
+        let slot = |i, j| slots[a.slot(i, j)];
+        let mut blocks = Plan::blocks(&circuit, a, &full);
+        assert_eq!(blocks.len(), 7);
+        assert!(blocks.iter().all(|b| b.interior.len() == n));
+        // Model a Class B device with one private diode row. The reference
+        // path must eliminate its raw Jacobian along with the passive blocks.
+        let p = left.0;
+        let d = private.0;
+        blocks.push(CondenseBlock {
+            kind: Kind::Dense,
+            interior: vec![d],
+            boundary: vec![p],
+            branches: vec![],
+            order: vec![],
+            entries: CondenseBlock::dense_slots(
+                1,
+                1,
+                [(0, 0, slot(d, d)), (0, 1, slot(d, p)), (1, 0, slot(p, d))],
+            ),
+        });
+        let plan = Arc::new(Plan::from_blocks(a, &full, blocks, 1).unwrap());
+        assert_eq!(plan.kept, ports.map(|v| v.0));
+        let mut reference = State::new(plan.clone(), workers)?;
+        let interior: Vec<_> = chains.iter().flatten().map(|v| v.0).collect();
+        let order: Vec<_> = plan.kept.iter().chain(&interior).copied().collect();
+        let pack = |matrix: &Matrix| {
+            let mut packed = Matrix::new(order.len());
+            for (i, &r) in order.iter().enumerate() {
+                for (j, &c) in order.iter().enumerate() {
+                    packed.add(i, j, matrix.get(r, c));
+                }
+            }
+            packed
+        };
+        let g = &circuit.core.g;
+        let c = &circuit.core.q.lin;
+        let passive = PassiveSchur::new(pack(g), pack(c), ports.len(), workers)?;
+        let mut direct = ReducedDomainAssembler::from_plan(passive, &plan)?;
+        let mut reduced = plan.matrix.clone();
+        let mut trace = Vec::new();
+        for (step, k) in [0., 1.25, 1.25, 4., 0.].into_iter().enumerate() {
+            let mut matrix = g.clone();
+            matrix.add_scaled(c, k);
+            let mut rhs: Vec<_> = (0..a.dim()).map(|i| (i % 5) as f64 * 0.03).collect();
+            let mut diode = |i, j: Option<usize>, v: f64| {
+                let slope = 0.1 * (v / 0.1).exp();
+                let source = slope * v - (0.1 * slope - 0.01);
+                rhs[i] += source;
+                if let Some(j) = j {
+                    branch(&mut matrix, i, j, slope);
+                    rhs[j] -= source;
+                } else {
+                    matrix.add(i, i, slope);
+                }
+                slope
+            };
+            let v = 0.04 * step as f64;
+            let u = diode(p, Some(ports[2].0), v);
+            let w = diode(ports[1].0, None, -v);
+            let t = diode(p, Some(d), v * 0.5);
+            let class_a = [(0, 0, u), (2, 0, -u), (0, 2, -u), (2, 2, u), (1, 1, w)];
+            let class_b = [(0, 0, t - t * t / (1. + t))];
+            let mut values = vec![0.; a.nnz()];
+            for i in 0..a.dim() {
+                for &(j, _) in a.row(i) {
+                    values[slot(i, j)] = matrix.get(i, j);
+                }
+            }
+            for chord in [false, true] {
+                if chord {
+                    for (i, b) in rhs.iter_mut().enumerate() {
+                        *b -= 0.01 * (i % 7 + 1) as f64;
+                    }
+                }
+                reference.reduce(
+                    &values,
+                    &rhs,
+                    (!chord).then_some((k, Refresh::Full)),
+                    false,
+                    workers,
+                    RankPolicy::Strict,
+                )?;
+                let mut bb = ports.map(|port| rhs[port.0]);
+                bb[0] += t * rhs[d] / (1. + t);
+                let bi: Vec<_> = interior.iter().map(|&i| rhs[i]).collect();
+                let red = if chord {
+                    direct.assemble_reduced_rhs_only(k, &bb, &bi)?
+                } else {
+                    let (jac, red) = direct.assemble_reduced(k, &class_a, &class_b, &bb, &bi)?;
+                    parity(jac, &reference.red);
+                    for ((_, v), &s) in reduced
+                        .entries_mut()
+                        .iter_mut()
+                        .zip(plan.symbolic.slots().1)
+                    {
+                        *v = jac[s];
+                    }
+                    trace.extend(jac.iter().map(|v| v.to_bits()));
+                    red
+                };
+                parity(red, &reference.rhs_red);
+                trace.extend(red.iter().map(|v| v.to_bits()));
+                let (full_x, _) = solve(&matrix, &rhs, &Backend::Sparse)?;
+                let (xb, _) = solve(&reduced, red, &Backend::Sparse)?;
+                let mut endpoint = vec![f64::NAN; a.dim()];
+                endpoint[d] = (rhs[d] + t * xb[0]) / (1. + t);
+                direct.expand_accepted_endpoint(k, &xb, &bi, &mut endpoint)?;
+                parity(&endpoint, &full_x);
+                trace.extend(endpoint.iter().map(|v| v.to_bits()));
+            }
+        }
+        assert_eq!(direct.stats().cache_misses, 3);
+        assert_eq!(direct.stats().cache_hits, 17);
+        assert_eq!(direct.stats().rhs_reductions, 10);
+        assert_eq!(direct.stats().endpoint_expansions, 10);
+        Ok(trace)
+    }
+
+    #[test]
+    fn direct_reduced_csc_matches_full_condense_on_nonlinear_rc_blocks() -> Result<()> {
+        for n in [1, 2, 4, 8] {
+            assert_eq!(nonlinear_trace(n, 1)?, nonlinear_trace(n, 4)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_reduced_parallel_slots_and_chords_are_zero_ulp() -> Result<()> {
+        const DIM: usize = 16_673;
+        const RED: usize = 4 * VALUE_JOB + 1;
+        let mut g = Matrix::new(DIM);
+        let mut c = Matrix::new(DIM);
+        let mut pattern = Matrix::new(RED);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..RED {
+            pattern.add(i, i, 1.);
+            pattern.add(i, (i + 1) % RED, 1.);
+            a.push((i, i, 0.25));
+            a.push((i, (i + 1) % RED, 1e16));
+            a.push((i, (i + 1) % RED, -1e16));
+            b.push((i, (i + 1) % RED, 0.125));
+        }
+        for i in RED..DIM {
+            branch(&mut g, i % RED, i, 0.5);
+            c.add(i, i, 0.25);
+        }
+        let plan = ReducedPlan::analyze(&pattern)?;
+        let run = |workers| -> Result<Vec<u64>> {
+            let schur = PassiveSchur::new(g.clone(), c.clone(), RED, workers)?;
+            let mut direct = ReducedDomainAssembler::new(schur, &plan)?;
+            let bb = vec![0.25; RED];
+            let mut bi: Vec<_> = (RED..DIM).map(|i| (i % 13) as f64 * 0.125).collect();
+            let mut trace = Vec::new();
+            let mut full = vec![f64::NAN; DIM];
+            for k in [0., 2., 0.] {
+                let (jac, rhs) = direct.assemble_reduced(k, &a, &b, &bb, &bi)?;
+                assert_eq!(jac.iter().filter(|&&v| v == 0.125).count(), RED);
+                let saved: Vec<_> = jac.iter().map(|v| v.to_bits()).collect();
+                trace.extend(&saved);
+                trace.extend(rhs.iter().map(|v| v.to_bits()));
+                bi.rotate_left(1);
+                let chord = direct.assemble_reduced_rhs_only(k, &bb, &bi)?;
+                trace.extend(chord.iter().map(|v| v.to_bits()));
+                assert!(direct.values.iter().map(|v| v.to_bits()).eq(saved));
+                direct.expand_accepted_endpoint(k, &bb, &bi, &mut full)?;
+                assert!(full.iter().all(|x| x.is_finite()));
+                trace.extend(full.iter().map(|v| v.to_bits()));
+            }
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_overlay_replays_tied_pins_and_recovers_after_errors() -> Result<()> {
+        const N: usize = 2 * VALUE_JOB + 1;
+        let mut pattern = Matrix::new(N);
+        for i in 0..N {
+            pattern.add(i, i, 1.);
+        }
+        let plan = ReducedPlan::analyze(&pattern)?;
+        let mut g = Matrix::new(N + 1);
+        let mut c = Matrix::new(N + 1);
+        g.add(N, N, 1.);
+        g.add(0, 0, 0.25);
+        c.add(1, 1, 1.);
+        let make = |workers| {
+            ReducedDomainAssembler::new(PassiveSchur::new(g.clone(), c.clone(), N, workers)?, &plan)
+        };
+        let rhs = vec![-0.; N];
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for workers in [1, 20] {
+            let mut warm = make(workers)?;
+            let mut a = [(0, 0, 1e16), (0, 0, -1e16), (N - 1, N - 1, 0.)];
+            let mut b = [(0, 0, 0.125)];
+            warm.assemble_reduced(1., &a, &b, &rhs, &[0.])?;
+            warm.assemble_reduced_rhs_only(2., &rhs, &[1.])?;
+            a[0].2 = 1e16_f64.next_up();
+            a[2].2 = -0.;
+            b[0].2 = 0.125_f64.next_up();
+            for (step, k) in [1., 1., 1_f64.next_up(), 1.].into_iter().enumerate() {
+                let (jac, red) = warm.assemble_reduced(k, &a, &b, &rhs, &[0.])?;
+                let mut cold = make(1)?;
+                let (expected, sources) = cold.assemble_reduced(k, &a, &b, &rhs, &[0.])?;
+                assert_eq!(bits(jac), bits(expected));
+                assert_eq!(bits(red), bits(sources));
+                if step == 0 {
+                    assert_eq!(warm.active.dirty.count(), 2);
+                    assert!(warm.active.dirty.contains(N - 1));
+                } else {
+                    assert_eq!(warm.active.dirty.count(), 0);
+                }
+            }
+            // The failed gather has already saved the new coefficient bits.
+            // A serial gather fails before reaching the last dirty slot.
+            b[0].2 = f64::NAN;
+            a[2].2 = 1.;
+            assert!(warm.assemble_reduced(1., &a, &b, &rhs, &[0.]).is_err());
+            b[0].2 = 0.5;
+            let (jac, _) = warm.assemble_reduced(1., &a, &b, &rhs, &[0.])?;
+            assert_eq!(jac[0].to_bits(), 2.5_f64.to_bits());
+            assert_eq!(jac[N - 1], 1.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_checkpoint_matches_warm_continuation_at_one_and_twenty_workers() -> Result<()> {
+        use crate::{Config, Method, Simulator, Source};
+
+        let h = 2_f64.powi(-36);
+        let mut builder = CircuitBuilder::new();
+        let input = builder.node("input");
+        builder.voltage(input, GROUND, Source::Pwl(vec![(0., 0.), (12. * h, 0.5)]));
+        for i in 0..8 {
+            let mid = builder.node(&format!("mid{i}"));
+            let out = builder.node(&format!("out{i}"));
+            builder.resistor(input, mid, 100. + i as f64);
+            builder.resistor(mid, out, 100.);
+            builder.capacitor(mid, GROUND, 1e-12);
+            builder.diode(out, GROUND, 1e-12, 0.026);
+        }
+        let circuit = builder.build()?;
+        let make = |osdi_workers| {
+            Simulator::new(
+                circuit.worker_clone()?,
+                Config {
+                    reduced_newton: true,
+                    osdi_workers,
+                    backend: Backend::Sparse,
+                    method: Method::TrBdf2,
+                    adaptive: false,
+                    initial_step: h,
+                    max_step: h,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let mut warm = make(1)?;
+        warm.advance(4. * h)?;
+        let mut cold = make(20)?;
+        cold.resume(&warm.checkpoint(&[])?)?;
+        let step = |sim: &mut Simulator| -> Result<_> {
+            let s = sim.step(10. * h)?.0;
+            let bits = s
+                .stage
+                .iter()
+                .chain(s.last.iter())
+                .chain(sim.accepted_charge())
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            Ok((s.end.to_bits(), bits, sim.trajectory_hash))
+        };
+        while warm.time < 10. * h {
+            assert_eq!(step(&mut warm)?, step(&mut cold)?);
+        }
+        for sim in [&warm, &cold] {
+            let timing = sim.circuit.newton_timing();
+            assert_eq!(timing.condensed_rows, 8);
+            assert_eq!(timing.condense_fallbacks, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_reduced_validates_pattern_and_rebinds_changed_stamps() -> Result<()> {
+        let mut g = Matrix::new(3);
+        let mut c = Matrix::new(3);
+        branch(&mut g, 0, 2, 1.);
+        branch(&mut c, 1, 2, 1.);
+        let mut pattern = Matrix::new(2);
+        pattern.add(0, 0, 1.);
+        pattern.add(1, 1, 1.);
+        let plan = ReducedPlan::analyze(&pattern)?;
+        let mut direct = ReducedDomainAssembler::new(PassiveSchur::new(g, c, 2, 1)?, &plan)?;
+        let bb = [1., -0.];
+        let bi = [2.];
+        assert_eq!(direct.assemble_reduced_rhs_only(1., &bb, &bi)?, [2., 1.]);
+        assert!(direct.passive.cache.last().unwrap().1.csc.is_none());
+        // A nonzero k requires off-diagonal fill, which this plan lacks.
+        assert!(direct.assemble_reduced(1., &[], &[], &bb, &bi).is_err());
+        for stamp in [(0, 1, 1.), (2, 0, 1.), (0, 2, 1.), (0, 0, f64::NAN)] {
+            assert!(direct
+                .assemble_reduced(0., &[], &[stamp], &bb, &bi)
+                .is_err());
+        }
+        for i in [0, 1, 0] {
+            let (jac, _) = direct.assemble_reduced(0., &[(i, i, 1.)], &[], &bb, &bi)?;
+            assert_eq!(jac[i], 1.);
+            assert_eq!(jac[1 - i], 0.);
+        }
+        assert_eq!(direct.assemble_reduced(0., &[], &[], &bb, &bi)?.0, [0., 0.]);
+        assert!(direct.assemble_reduced_rhs_only(0., &[], &bi).is_err());
+        assert!(direct.assemble_reduced_rhs_only(0., &bb, &[]).is_err());
+        assert!(direct
+            .expand_accepted_endpoint(0., &bb, &bi, &mut [0.; 2])
+            .is_err());
+        Ok(())
+    }
+}

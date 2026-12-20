@@ -467,12 +467,39 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     let mut spice = false;
     let mut cards = Vec::<SpiceLine>::new();
     let file: Arc<Path> = path.into();
-    let mut output: Vec<_> = src.lines().collect();
-    for (i, raw) in output.iter_mut().enumerate() {
+    let mut output: Vec<_> = src.lines().map(Cow::Borrowed).collect();
+    let mut lines = src.lines().enumerate();
+    while let Some((i, raw)) = lines.next() {
         let text = crate::cards::physical_card(raw, None);
         let (cmd, args) = split(text);
         if cmd == "simulator" {
             spice = grouped_fields(args, true)?.as_slice() == ["lang", "=", "spice"];
+        } else if spice && cmd.eq_ignore_ascii_case(".control") {
+            // Fold both continuation styles before expanding functions. A
+            // quoted output filename can itself look like a function call.
+            let opening = SourceLine {
+                file: file.clone(),
+                line: i + 1,
+            };
+            let mut next = i + 1;
+            let end =
+                crate::cards::ControlBlock::commands(&mut lines, opening, args, |source, text| {
+                    let index = source.line - 1;
+                    output[next..index].fill(Cow::Borrowed(""));
+                    next = index + 1;
+                    if crate::cards::ControlBlock::accepts_functions(&text) {
+                        cards.push(SpiceLine {
+                            text,
+                            source: Some(source),
+                        });
+                    } else {
+                        output[index] = Cow::Owned(text);
+                    }
+                    Ok(())
+                })?;
+            output[i] = Cow::Borrowed(".control");
+            output[next..end].fill(Cow::Borrowed(""));
+            output[end] = Cow::Borrowed(".endc");
         } else if spice && !text.is_empty() && !text.starts_with('*') {
             if cmd.eq_ignore_ascii_case(".end") {
                 break;
@@ -480,7 +507,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
             if let Some(rest) = text.strip_prefix('+') {
                 let last = cards.last_mut().ok_or("unexpected netlist continuation")?;
                 crate::cards::append_continuation(&mut last.text, rest);
-                *raw = "";
+                output[i] = Cow::Borrowed("");
             } else {
                 cards.push(SpiceLine {
                     text: text.into(),
@@ -542,8 +569,8 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     for (scope, line) in active {
         bound[scope].line(line)?;
     }
-    for line in &cards {
-        output[line.source.as_ref().unwrap().line - 1] = &line.text;
+    for line in cards {
+        output[line.source.unwrap().line - 1] = Cow::Owned(line.text);
     }
     Ok(Some(output.join("\n")))
 }

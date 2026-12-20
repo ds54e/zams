@@ -1,4 +1,7 @@
 //! Exercise Spectre card translation through the same CLI as the reference decks.
+#[path = "drop_in.rs"]
+mod drop_in;
+
 use std::fs;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};

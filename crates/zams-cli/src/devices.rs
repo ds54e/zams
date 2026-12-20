@@ -826,6 +826,10 @@ pub fn stamp(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn apply_nodesets(extra: &[LocatedExtra], b: &mut CircuitBuilder) -> Result<()> {
     for (extra, _) in extra {
         if let Extra::Nodeset(name, value) = extra {
             let id = b

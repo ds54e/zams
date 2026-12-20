@@ -32,6 +32,18 @@ fn measurements(lib: &Arc<OsdiLibrary>, gate: f64) -> Result<Vec<u64>> {
             assert!(slice.iter().any(|&x| x != 0.));
             values.extend_from_slice(slice);
         }
+        if analysis == ANALYSIS_TRAN {
+            // Also compare the solver paths that omit CALC_OP and CALC_NOISE.
+            for jac in [true, false] {
+                let out = device.eval_dae_with_gmin(&v, time, analysis, 1e-12, jac)?;
+                values.extend_from_slice(out.f);
+                values.extend_from_slice(out.q);
+                if jac {
+                    values.extend_from_slice(out.jr);
+                    values.extend_from_slice(out.jq);
+                }
+            }
+        }
     }
     noise::record(&mut device, &bias, &mut values)?;
     assert!(values.iter().all(|v| v.is_finite()));
@@ -70,6 +82,17 @@ fn grounded_drain_qualifies_both_mos_polarities() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn bsim4_ecl_drain_tied_to_bulk_qualifies() -> Result<()> {
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    let mut card = lib.instance("bsim4_ecl")?;
+    card.set_int_param(Model, "capmod", 2)?;
+    card.set_real_param(Model, "xpart", 0.)?;
+    card.setup(300.15, &[0, 1, 2, 0], 3)?.qualify()
 }
 
 #[test]
@@ -126,6 +149,48 @@ fn limiter_trace(lib: &Arc<OsdiLibrary>) -> Result<Vec<u64>> {
         trace.extend(device.snapshot().state_values().iter().map(|v| v.to_bits()));
     }
     Ok(trace)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
+    let Some(path) = berkeley::library() else {
+        return Ok(());
+    };
+    // Never load a forced v3 object on a host with missing or masked features.
+    let detect = berkeley::python()
+        .current_dir("pdk")
+        .args([
+            "-B",
+            "-c",
+            "from prepare_bsim4_ecl import host_march; print(host_march())",
+        ])
+        .output()
+        .unwrap();
+    assert!(detect.status.success(), "{detect:?}");
+    if detect.stdout == b"x86-64\n" {
+        return Ok(());
+    }
+    assert_eq!(detect.stdout, b"x86-64-v3\n");
+    let build = |march: &str| {
+        let dest = path.with_file_name(format!("{march}.osdi"));
+        let output = berkeley::python()
+            .args(["-B", "pdk/prepare_bsim4_ecl.py", "--march", march])
+            .arg(osdi_dir::osdi_dir())
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // SAFETY: both objects are built locally from the pinned Berkeley inputs.
+        unsafe { OsdiLibrary::load(dest) }
+    };
+    let baseline = build("x86-64")?;
+    let v3 = build("x86-64-v3")?;
+    for gate in [0.9, 1., 1.28] {
+        assert_eq!(measurements(&baseline, gate)?, measurements(&v3, gate)?);
+    }
+    assert_eq!(limiter_trace(&baseline)?, limiter_trace(&v3)?);
+    Ok(())
 }
 
 #[test]
@@ -257,6 +322,58 @@ fn quasi_static_charge_and_tangent_do_not_depend_on_time() -> Result<()> {
     let first = sample(&bias, 0.)?;
     assert_ne!(first, sample(&[0., 0.4, 0.8, 0.], 1e-10)?);
     assert_eq!(first, sample(&bias, 2e-10)?);
+    Ok(())
+}
+
+#[test]
+fn sky130_batch_residual_opt_in_preserves_charge_and_limiter_history() -> Result<()> {
+    use zams_osdi::{MappedStamp, OsdiArena, abi::ENABLE_LIM};
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    let setup = || {
+        let mut card = lib.instance("bsim4_ecl")?;
+        card.set_int_param(Model, "rbodymod", 1)?;
+        card.setup(300.15, &[0, 1, 2, 3], 4)
+    };
+    let mut scalar = setup()?;
+    let mut batch = [setup()?];
+    let rows = [0, 1, 2, 3, 4, 5, 6];
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let mut rounded = false;
+    for i in -8..=8 {
+        let d = f64::from(i) * 0.125;
+        let v = [d, 0.9 + d * 0.35, 0., -0.1, -0.09, -0.1, -0.12];
+        for flags in [ANALYSIS_TRAN, ANALYSIS_TRAN | ENABLE_LIM] {
+            let stamp = MappedStamp::Residual;
+            let reference = scalar.eval_mapped_stamp(&v, &rows, 0., flags, 1e-12, stamp)?;
+            OsdiArena::eval_mapped_batch_with_native(
+                &mut batch,
+                &v,
+                std::iter::once(rows.as_slice()),
+                0.,
+                flags,
+                1e-12,
+                stamp,
+                true,
+                |out| {
+                    assert!(!out.limited && !reference.limited);
+                    assert!(out.jr.is_empty() && out.jq.is_empty());
+                    assert_eq!(bits(out.q), bits(reference.q));
+                    for (&a, &b) in out.f.iter().zip(reference.f) {
+                        assert!((a - b).abs() <= 1e-15_f64.max(1e-13 * b.abs()));
+                        rounded |= a.to_bits() != b.to_bits();
+                    }
+                },
+            )?;
+            assert_eq!(
+                bits(scalar.snapshot().state_values()),
+                bits(batch[0].snapshot().state_values())
+            );
+        }
+    }
+    let enabled = std::env::var_os("ZAMS_BSIM4_FAST_RESIDUAL").is_some_and(|v| v == "1");
+    assert_eq!(rounded, enabled);
     Ok(())
 }
 

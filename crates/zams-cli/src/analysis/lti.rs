@@ -167,8 +167,7 @@ pub(super) fn run(
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     match command {
         "ac" => {
-            let probe = Probe::parse(required(flags, "--probe")?)?;
-            let node = deck.resolve(&probe, &c)?;
+            let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
             let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
             let points = c.map_ac_frequencies(
                 &freqs,
@@ -180,29 +179,56 @@ pub(super) fn run(
                 &Backend::Auto,
                 |point| {
                     (
-                        phasor_row(point.frequency_hz, ac_value(&point, node)),
+                        phasor_row(point.frequency_hz, ac_value(&point, nodes[0])),
+                        nodes[1..]
+                            .iter()
+                            .map(|&n| ac_value(&point, n))
+                            .collect::<Vec<_>>(),
                         ac_readings(&point, &measures),
                     )
                 },
             )?;
-            let mut rows = Vec::with_capacity(points.len());
-            for (row, readings) in points {
+            let mut columns = vec!["frequency_hz".to_owned()];
+            for probe in &probes {
+                let suffix = if probes.len() == 1 {
+                    String::new()
+                } else {
+                    format!("({probe})")
+                };
+                columns.extend([
+                    format!("real({probe})"),
+                    format!("imag({probe})"),
+                    format!("magnitude{suffix}"),
+                    format!("phase_deg{suffix}"),
+                ]);
+            }
+            table.columns(columns)?;
+            let mut fields = Vec::with_capacity(1 + 4 * probes.len());
+            let mut pairs = Vec::new();
+            for (row, additional, readings) in points {
                 for (m, y) in measures.iter_mut().zip(readings) {
                     m.record_ac(row[0], y);
                 }
-                rows.push(row);
+                fields.clear();
+                fields.extend(row);
+                for z in additional {
+                    fields.extend_from_slice(&phasor_row(row[0], z)[1..]);
+                }
+                if fields.iter().any(|v| !v.is_finite()) {
+                    return Err("non-finite analysis result".into());
+                }
+                table.numeric_row(fields.iter().copied().map(Some));
+                if let Some(plot) = &mut table.raw {
+                    pairs.clear();
+                    pairs.extend([row[0], 0.]);
+                    for phasor in fields[1..].as_chunks::<4>().0 {
+                        pairs.extend_from_slice(&phasor[..2]);
+                    }
+                    plot.row(&pairs)?;
+                }
             }
             crate::measure::report(&measures, &mut table.diagnostics)?;
-            table.numeric(
-                [
-                    "frequency_hz".into(),
-                    format!("real({probe})"),
-                    format!("imag({probe})"),
-                    "magnitude".into(),
-                    "phase_deg".into(),
-                ],
-                &rows,
-            )
+            Ok(())
         }
         "stb" => {
             let probe = stb_probe(deck, flags)?;

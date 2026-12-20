@@ -1,6 +1,7 @@
 //! Expand file-relative SPICE includes and selected library sections.
 mod control;
 pub(crate) mod disk;
+mod pdk_path;
 use crate::{
     front::{bins, parameters, psp},
     Result,
@@ -8,9 +9,9 @@ use crate::{
 pub(crate) use control::{ControlBlock, ControlState};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 use zams_solve::{SourceLine, SpiceLine};
@@ -70,6 +71,7 @@ pub struct Cards {
     pub lines: Vec<SpiceLine>,
     pub(crate) mixed_functions: bool,
     pub(crate) control: ControlState,
+    pub(crate) control_blocks: Vec<(usize, SourceLine, bool)>,
     pub(crate) control_sites: BTreeSet<IncludeSite>,
     pub has_control_output: bool,
     pub inputs: BTreeSet<PathBuf>,
@@ -136,6 +138,18 @@ pub(crate) fn control_mask<'a>(
     keep
 }
 
+// Callers normalize backslashes first. Unix treats Windows drive prefixes
+// as ordinary names, so reject those explicitly even on a Unix host.
+fn below_root(path: &Path) -> bool {
+    path.components().all(|part| match part {
+        Component::CurDir => true,
+        Component::Normal(name) => {
+            !matches!(name.as_encoded_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        }
+        _ => false,
+    })
+}
+
 /// Resolve data files relative to the declaring deck. On Unix a backslash
 /// can be literal, so prefer an existing native name. Only reinterpret
 /// relative paths, never drive-qualified, rooted or UNC paths.
@@ -152,7 +166,13 @@ fn deck_name<'a>(dir: &Path, name: &'a str) -> Cow<'a, str> {
 }
 
 pub(crate) fn deck_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(deck_name(dir, name).as_ref())
+    match pdk_path::expand(dir, name) {
+        Ok(Some(path)) => path,
+        Ok(None) => dir.join(deck_name(dir, name).as_ref()),
+        // The mixed reader reports canonicalization errors at the include
+        // site. Never retry a rejected expansion as a literal filename.
+        Err(_) => PathBuf::new(),
+    }
 }
 
 pub(crate) fn nport_path(token: &str, origin: &SourceLine) -> Result<PathBuf> {
@@ -232,6 +252,8 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
             || (i >= path_end && raw[i..].starts_with("//"))
             || c == '$'
                 && (i == 0 || raw[..i].ends_with(char::is_whitespace))
+                && !(is_include(cmd) && raw.len() - args.len() == i
+                    && pdk_path::starts_variable(args))
                 // Preserve device parameters such as $mfactor and node names.
                 && (dollar_comment
                     || raw[i + 1..].starts_with(char::is_whitespace)
@@ -391,6 +413,8 @@ fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measu
     let (first, rest) = split(args);
     let keyword = lowercase(first);
     let (analysis, probes) = match keyword.as_ref() {
+        // A lone control vector can itself be named after an analysis.
+        _ if directive == "save" && rest.is_empty() => ("", args),
         "tran" | "ac" | "dc" | "op" | "noise" => (keyword.as_ref(), rest),
         _ => ("", args),
     };
@@ -429,8 +453,12 @@ fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measu
                 continue;
             }
             if !Signal::supports(label, analysis) {
-                // .probe also permits simulator-specific outputs such as ALLI and IB(...).
-                if directive == ".probe" {
+                // Control save accepts bare vector names (including allv,
+                // alli and nosub). Dot cards keep their own signal grammar.
+                if directive == ".probe"
+                    || (directive == "save"
+                        && crate::deck::probe::validate_name(label, "vector").is_ok())
+                {
                     continue;
                 }
                 return Err(format!(
@@ -629,13 +657,18 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
         .enumerate()
         .map(|(i, raw)| (i, physical_card(raw, None)))
         .filter(|(_, line)| !line.is_empty() && !line.starts_with('*'));
-    let (index, line) = lines.next()?;
-    let ("simulator", args) = split(line) else {
-        return None;
+    // An otherwise empty Spectre preamble may precede the SPICE header.
+    let index = loop {
+        let (index, line) = lines.next()?;
+        let ("simulator", args) = split(line) else {
+            return None;
+        };
+        match crate::front::comma_fields(args).ok()?.as_slice() {
+            ["lang", "=", "spice"] => break index,
+            ["lang", "=", "spectre"] => continue,
+            _ => return None,
+        }
     };
-    if crate::front::comma_fields(args).ok()?.as_slice() != ["lang", "=", "spice"] {
-        return None;
-    }
     let mut needs_spice = false;
     let mut includes = false;
     for (_, line) in lines {
@@ -646,8 +679,13 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
         if cmd.eq_ignore_ascii_case(".end") {
             break;
         }
-        needs_spice |= cmd.eq_ignore_ascii_case(".func") || cmd.eq_ignore_ascii_case(".lib");
-        includes |= is_include(cmd) || is_bare_include(cmd, args);
+        needs_spice |= cmd.eq_ignore_ascii_case(".func")
+            || cmd.eq_ignore_ascii_case(".lib")
+            || cmd.eq_ignore_ascii_case(".control");
+        if is_include(cmd) || is_bare_include(cmd, args) {
+            includes = true;
+            needs_spice |= pdk_path::has_variable(args);
+        }
     }
     if includes {
         // Use the usual section selection and include cache. A nested file
@@ -658,18 +696,152 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
             .parse(path, src, src.lines().enumerate().skip(index + 1), None)
             .ok()?;
         let mut cards = Cards::default();
-        cards
-            .append(&parsed, &mut vec![(path.to_owned(), None)], cache)
-            .ok()?;
+        let result = cards.append(&parsed, &mut vec![(path.to_owned(), None)], cache);
+        // Nested libraries and PDK paths need the same section-aware reader
+        // as direct ones. Otherwise a solver re-read loses the resolved edges.
+        needs_spice |= cache.sections.iter().any(|((_, section), parsed)| {
+            section.is_some() || parsed.actions.iter().any(|(_, action)| {
+                matches!(action, Action::Include(edge) if pdk_path::has_variable(&edge.raw))
+            })
+        });
+        if result.is_err() && !needs_spice {
+            return None;
+        }
+        needs_spice |= cards.control.present;
         for line in &cards.lines {
             let cmd = split(&line.text).0;
-            if cmd == "simulator" || is_include(cmd) {
+            if cmd == "simulator" {
                 return None;
             }
-            needs_spice |= cmd.eq_ignore_ascii_case(".func");
+            // A guarded include can select a wrapper whose first PDK
+            // reference is a .lib several files down. Keep it deferred
+            // in the section-aware reader until its guard is selected.
+            needs_spice |= cmd.eq_ignore_ascii_case(".func") || is_include(cmd);
         }
     }
     needs_spice.then_some(index)
+}
+
+// Use the batch reader when the native statements have a direct SPICE
+// spelling. Keep the physical line map for command replay and diagnostics.
+fn spice_batch_source(src: &str, path: &Path) -> Option<Arc<String>> {
+    if !src.contains("simulator")
+        || !src
+            .lines()
+            .any(|l| split(l).0.eq_ignore_ascii_case(".control"))
+    {
+        return None;
+    }
+    let mut lines: Vec<_> = src.lines().map(Cow::Borrowed).collect();
+    let mut spice = false;
+    let mut batch = false;
+    let mut header = false;
+    let mut input = src.lines().enumerate();
+    while let Some((i, raw)) = input.next() {
+        let (cmd, args) = split(physical_card(raw, None));
+        if cmd == "simulator" {
+            spice = match crate::front::comma_fields(args).ok()?.as_slice() {
+                ["lang", "=", "spice"] => true,
+                ["lang", "=", "spectre"] => false,
+                _ => return None,
+            };
+            header = true;
+            lines[i] = Cow::Borrowed("");
+        } else if spice {
+            if cmd.eq_ignore_ascii_case(".end") {
+                break;
+            }
+            if cmd.eq_ignore_ascii_case(".control") {
+                let origin = SourceLine {
+                    file: path.into(),
+                    line: i + 1,
+                };
+                ControlBlock::commands(&mut input, origin, args, |_, text| {
+                    batch |= matches!(
+                        lowercase(split(&text).0).as_ref(),
+                        "save" | "write" | "wrdata"
+                    );
+                    Ok(())
+                })
+                .ok()?;
+            }
+        } else if cmd.is_empty()
+            || cmd.starts_with('*')
+            || (header && cmd == "global" && args == "0")
+        {
+            lines[i] = Cow::Borrowed("");
+        } else if header {
+            lines[i] = Cow::Owned(spice_batch_card(cmd, args)?);
+        } else {
+            return None;
+        }
+    }
+    batch.then(|| Arc::new(lines.join("\n")))
+}
+
+// Preserve device names (including branch probes) and Spectre's case-sensitive
+// scales. Leave other masters, waveforms and expressions to the native reader.
+fn spice_batch_card(name: &str, args: &str) -> Option<String> {
+    let fields = crate::front::grouped_fields(args, true).ok()?;
+    let (mut card, master, assignments) = match fields.as_slice() {
+        fields if name == "parameters" => (String::from(".param"), "", fields),
+        [pins, master, tail @ ..] if pins.starts_with('(') => {
+            let mut nodes = crate::front::terminal_fields(pins);
+            let (p, n) = (nodes.next()?, nodes.next()?);
+            if nodes.next().is_some() || [p, n].iter().any(|s| s.eq_ignore_ascii_case("gnd")) {
+                return None;
+            }
+            (format!("{name} {p} {n}"), *master, tail)
+        }
+        _ => return None,
+    };
+    let mut values = BTreeMap::new();
+    for field in assignments.chunks(3) {
+        let &[key, "=", value] = field else {
+            return None;
+        };
+        let value = if let Ok(number) = crate::spectre::number(value) {
+            format!("{number:e}")
+        } else if value.starts_with(|c: char| c.is_ascii_alphabetic())
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            format!("{{{value}}}")
+        } else {
+            return None;
+        };
+        if values.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    if master.is_empty() {
+        for (key, value) in values {
+            card.push_str(&format!(" {key}={value}"));
+        }
+        return Some(card);
+    }
+    let kind = name.chars().next()?.to_ascii_lowercase();
+    let key = match (kind, master) {
+        ('r', "resistor") => "r",
+        ('c', "capacitor") => "c",
+        ('l', "inductor") => "l",
+        ('v', "vsource") | ('i', "isource") => "dc",
+        _ => return None,
+    };
+    if key == "dc" {
+        if values.remove("type").is_some_and(|ty| ty != "{dc}") {
+            return None;
+        }
+        let dc = values.remove("dc").unwrap_or_else(|| "0".into());
+        card.push_str(&format!(" {dc}"));
+        if values.contains_key("mag") || values.contains_key("phase") {
+            let mag = values.remove("mag").unwrap_or_else(|| "1".into());
+            let phase = values.remove("phase").unwrap_or_else(|| "0".into());
+            card.push_str(&format!(" ac {mag} {phase}"));
+        }
+    } else {
+        card.push_str(&format!(" {}", values.remove(key)?));
+    }
+    values.is_empty().then_some(card)
 }
 
 impl Cards {
@@ -710,6 +882,9 @@ impl Cards {
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache)?;
+        if let Some(sources) = &cache.control_sources {
+            cards.lines = cards.control_declarations(sources);
+        }
         for line in &mut cards.lines {
             // Only the top-level deck may declare cases and explicit steps.
             // The grid planner checks selected .temp lists separately.
@@ -945,9 +1120,16 @@ impl Cards {
                     }
                 }
                 Action::Control(block, guarded) => {
-                    if *guarded {
-                        self.control.present = true;
-                    } else {
+                    // Keep the opening in expansion order, including blocks
+                    // made entirely of output directives with no solver card.
+                    let origin = SourceLine {
+                        file: stack.last().unwrap().0.as_path().into(),
+                        line: block.opening,
+                    };
+                    self.control_blocks
+                        .push((self.lines.len(), origin, *guarded));
+                    self.control.present = true;
+                    if !guarded {
                         self.control.accept(block)?;
                     }
                     block.append(&mut self.lines, &mut self.control_sites);
@@ -958,16 +1140,160 @@ impl Cards {
         Ok(())
     }
 
+    // Let the normal SPICE selector resolve forward parameters, functions,
+    // nested guards and selected includes. Only declarations and block
+    // openings participate here. The solver still gets the original cards.
+    fn control_declarations(&self, sources: &crate::front::Sources) -> Vec<SpiceLine> {
+        let mut lines = Vec::new();
+        let mut blocks = self.control_blocks.iter().peekable();
+        let mut depth = 0usize;
+        for i in 0..=self.lines.len() {
+            while let Some((_, source, _)) = blocks.next_if(|(at, ..)| *at == i) {
+                if depth == 0 {
+                    lines.push(SpiceLine {
+                        text: ".control_block".into(),
+                        source: Some(source.clone()),
+                    });
+                }
+            }
+            let Some(line) = self.lines.get(i) else { break };
+            let cmd = lowercase(split(&line.text).0);
+            match cmd.as_ref() {
+                ".subckt" => depth += 1,
+                ".ends" => depth = depth.saturating_sub(1),
+                _ if depth != 0 => (),
+                ".if" | ".elseif" | ".else" | ".endif" | ".param" | ".func" | ".step" | ".temp"
+                | ".option" | ".options" | ".alter" => lines.push(line.clone()),
+                _ if is_include(&cmd) => lines.push(line.clone()),
+                // A later source can claim a bare step, even in an include.
+                // Only its name affects binding. Do not evaluate its waveform.
+                _ if sources.is_stepped(&cmd) => lines.push(SpiceLine {
+                    text: format!("{cmd} 1 0 0"),
+                    source: line.source.clone(),
+                }),
+                _ => (),
+            }
+        }
+        lines
+    }
+
+    fn select_control_outputs(&mut self, cache: &mut CardCache) -> Result<()> {
+        // Only these analyses request files from the batch writer. During
+        // an ordinary load, leave include-only decks to the caller's grid
+        // and point passes, including any diagnostics at those stages.
+        if !self.control.present && !matches!(self.analysis.as_deref(), Some("dc" | "ac" | "tran"))
+        {
+            return Ok(());
+        }
+        if !self.control_blocks.iter().any(|(_, _, guarded)| *guarded)
+            && !self.lines.iter().any(|l| is_include(split(&l.text).0))
+        {
+            return Ok(());
+        }
+        let sources = crate::front::Sources::from_steps(self.lines.iter().map(|l| l.text.as_str()));
+        let lines = self.control_declarations(&sources);
+        if !lines
+            .iter()
+            .any(|l| l.text == ".control_block" || is_include(split(&l.text).0))
+        {
+            return Ok(());
+        }
+        let scope = Cards {
+            lines,
+            preloaded: CardCache {
+                control_sources: Some(sources),
+                ..cache.clone()
+            },
+            ..Default::default()
+        };
+        let plan = crate::front::Template::new(&scope, 0)?;
+        let mut active_sites = BTreeSet::new();
+        let mut blocks = BTreeMap::new();
+        for point in 0..plan.point_count() {
+            let mut selected = ControlState::default();
+            let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
+            for line in lines.iter().filter(|l| l.text == ".control_block") {
+                let origin = line.source.as_ref().unwrap();
+                let site = (origin.file.clone(), origin.line);
+                let block = match blocks.entry(site) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let block = cache.control_at(origin)?;
+                        for (_, source) in &block.cards {
+                            active_sites.insert((source.file.clone(), source.line));
+                        }
+                        e.insert(block)
+                    }
+                };
+                selected.accept(block)?;
+            }
+            // The writer opens one set of destinations for the entire sweep.
+            if point == 0 {
+                selected.present |= self.control.present;
+                self.control = selected;
+            } else if !self
+                .control
+                .outputs
+                .iter()
+                .map(|(_, s, o)| (s, o))
+                .eq(selected.outputs.iter().map(|(_, s, o)| (s, o)))
+            {
+                return Err(
+                    "conditional .control output requests change across sweep points".into(),
+                );
+            }
+        }
+        // The writer assigns plot numbers from these sites before solving.
+        // An inactive tran must not consume a plot number.
+        if !self.control.outputs.is_empty() {
+            self.control_sites
+                .retain(|site| active_sites.contains(site));
+        }
+        Ok(())
+    }
+
     fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
         self.inputs.insert(path.to_owned());
         let header = crate::spectre::spice_alter_header(cache.source(path)?)
             .or_else(|| spice_function_header(path, cache));
         let src = cache.source(path)?;
+        let batch = if header.is_none() {
+            spice_batch_source(src, path)
+        } else {
+            None
+        };
+        let src = batch.as_ref().unwrap_or(src);
         let mut lines = src.lines().enumerate();
-        if header.is_none()
-            && crate::spectre::Template::read(src, path, path.parent().unwrap(), self)?
-        {
-            return Ok(());
+        if header.is_none() && batch.is_none() {
+            // A nested mixed-language include can expand a PDK path even
+            // when the root has no variables. Compile the reader's resolved
+            // lines instead of letting the solver reopen the original tree.
+            // The Spectre reader accepts an overlay for this purpose. Keep
+            // an existing extraction, otherwise supply zero extra cards only
+            // for the duration of compilation.
+            let includes = (src.contains("simulator")
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("scs")))
+                && src.lines().any(|raw| {
+                    let (cmd, args) = split(raw);
+                    cmd == "include"
+                        || cmd.eq_ignore_ascii_case(".include")
+                        || cmd.eq_ignore_ascii_case(".inc")
+                        || is_bare_include(cmd, args)
+                });
+            let empty_overlay = includes && self.sens_rc.is_none();
+            if empty_overlay {
+                self.sens_rc = Some(Arc::default());
+            }
+            let mixed = crate::spectre::Template::read(src, path, path.parent().unwrap(), self);
+            if empty_overlay {
+                self.sens_rc = None;
+            }
+            if mixed? {
+                self.mixed_functions |= includes;
+                return Ok(());
+            }
         }
         self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         let mut parsed = ParsedCards::default();
@@ -975,10 +1301,11 @@ impl Cards {
         if parsed.actions.is_empty() {
             cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
-        } else {
-            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
+            return result;
         }
-        result
+        self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
+        result?;
+        self.select_control_outputs(cache)
     }
 }
 
@@ -991,9 +1318,14 @@ pub(crate) struct Include<'a> {
 impl<'a> Include<'a> {
     pub fn resolve(raw: &'a str, origin: &'a SourceLine) -> Result<Self> {
         let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
-        let mut path = deck_path(origin.file.parent().unwrap(), file);
+        let dir = origin.file.parent().unwrap();
+        let mut path = pdk_path::expand(dir, file)
+            .map_err(|e| format!("{origin}: {e}"))?
+            .unwrap_or_else(|| dir.join(deck_name(dir, file).as_ref()));
         if section.is_some() && !path.try_exists()? {
-            if let Some(installed) = crate::pdk::library(file)? {
+            if let Some(installed) =
+                crate::pdk::library(file).map_err(|e| format!("{origin}: {e}"))?
+            {
                 path = installed;
             }
         }
@@ -1012,6 +1344,7 @@ impl<'a> Include<'a> {
 // current stack preserves cycle traces, depth limits and deferred origins.
 #[derive(Clone, Default)]
 pub(crate) struct CardCache {
+    control_sources: Option<crate::front::Sources>,
     disk: disk::Disk,
     pub(crate) bins: Arc<bins::Index>,
     pub(crate) psp: Arc<psp::Index>,
@@ -1021,6 +1354,21 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
+    fn control_at(&mut self, origin: &SourceLine) -> Result<ControlBlock> {
+        let mut lines = self.source(&origin.file)?.lines().enumerate();
+        let (_, opening) = lines.nth(origin.line - 1).ok_or("missing .control")?;
+        let (cmd, args) = split(physical_card(opening, None));
+        if !cmd.eq_ignore_ascii_case(".control") {
+            return Err(format!("{origin}: missing .control").into());
+        }
+        ControlBlock::read(
+            &mut lines,
+            origin.clone(),
+            args,
+            origin.file.parent().unwrap(),
+        )
+    }
+
     fn snapshot(
         path: &Path,
         ready: impl FnOnce(&Arc<String>),
@@ -1052,7 +1400,6 @@ impl CardCache {
     }
 
     fn source(&mut self, path: &Path) -> Result<&Arc<String>> {
-        use std::collections::btree_map::Entry;
         Ok(match self.sources.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {

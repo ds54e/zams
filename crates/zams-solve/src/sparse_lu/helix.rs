@@ -15,8 +15,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
-use super::compact::{Compact, CompactPattern};
+use super::compact::{Compact, CompactPattern, U16_SLOTS};
 use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
+use super::solve_plan::{serial, SPARSE_MIN};
 
 // A caller can alternate ordinary and jump projections, or two different
 // matchings of the same stamp. Bound retention and keep lookup off the
@@ -32,6 +33,9 @@ thread_local! {
 // slots and the order of every update. No values or pivot decisions live here.
 pub(crate) struct Symbolic {
     pattern: CscPattern,
+    reduced: bool,
+    // Exclusive cutoff for both CSC change detection and sparse reloads.
+    partial_limit: usize,
     pub(super) perm: Vec<usize>,
     pub(super) row_perm: Vec<usize>,
     position: Vec<(usize, usize)>,
@@ -43,7 +47,7 @@ pub(crate) struct Symbolic {
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
     col_order: Vec<usize>,
-    off_count: usize,
+    pub(super) off_count: usize,
     static_sizes: (usize, usize),
     levels: Vec<Vec<Arc<PanelPattern>>>,
     compact: Option<Arc<CompactPattern>>,
@@ -65,6 +69,15 @@ pub struct HelixLu {
     pub(super) input: Vec<f64>,
     scale: Vec<f64>,
     unit_scaling: bool,
+    retry_reduced: bool,
+    // A rematched compact Schur factor needs the original bits too.
+    // Equality after scaling cannot certify a stage or a dirty list.
+    raw_input: Option<Vec<f64>>,
+    same_static_input: bool,
+    // Shared solves can request the diagnostic concurrently. This cell
+    // belongs to the numeric factor, never the shared symbolic schedule.
+    factor_gen: u64,
+    inverse_norm: OnceLock<f64>,
     // Only linear stamps with competing column maxima need augmenting paths.
     matching: Option<Box<ordering::MatchingScratch>>,
     // Every matched row was certified by match_column_maxima. Only then
@@ -75,9 +88,11 @@ pub struct HelixLu {
     pivoted: Option<(GpLu, Vec<usize>)>,
     scaled_input_changed: Vec<bool>,
     queued: Vec<bool>,
-    pub(super) workers: usize,
+    workers: usize,
     valid: bool,
     fallback: bool,
+    // Pivot order, not the original CSC column or the count of dirty columns.
+    last_failed_col: Option<usize>,
     stats: LuStats,
 }
 
@@ -236,11 +251,18 @@ impl Symbolic {
         })
     }
 
-    fn build(a: &CscPattern, matched: &[usize]) -> Self {
-        Self::schedule(a, matched, false)
+    fn build_reduced(a: &CscPattern, matched: &[usize]) -> Arc<Self> {
+        let mut plan = Self::build(a, matched);
+        plan.reduced = true;
+        // Only serial compact factors benefit from a wider dirty set.
+        // Leave broad panel updates to the parallel refactor.
+        if plan.compact.is_some() {
+            plan.partial_limit = a.n / 2;
+        }
+        Arc::new(plan)
     }
 
-    fn schedule(a: &CscPattern, matched: &[usize], reduced: bool) -> Self {
+    fn build(a: &CscPattern, matched: &[usize]) -> Self {
         let n = a.n;
         let (perm, block_ends) = ordering::btf_amd(a, matched);
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
@@ -362,36 +384,35 @@ impl Symbolic {
             });
         let off_count = off_block.iter().map(Vec::len).sum();
         let fill = sizes.1.checked_sub(n).and_then(|u| sizes.0.checked_add(u));
-        // Narrow elimination levels rarely amortize a barrier. Flatten
-        // these factors when all offsets fit, leaving wide levels and
-        // segmented BTF reductions on the panel schedule.
-        // A wide Schur complement often has many small columns feeding
-        // a few rails. Allow up to four factor slots per row on average
-        // at the one-chunk row limit. Keep the product and BTF guards.
-        let small_reduced = reduced
-            && n <= crate::linear::CHUNK_CSC
-            && fill.is_some_and(|size| size <= 4 * crate::linear::CHUNK_CSC);
-        let compact = (branches.is_none()
-            && fill.is_some_and(|size| size <= u16::MAX as usize + 1)
-            && (n <= 64 || (off_count < 2048 && (small_reduced || panels <= 4 * levels.len()))))
-        .then(|| {
-            CompactPattern::new(&perm, a.row_idx.len(), |k| {
-                let (l, p) = position[k];
-                let panel = &levels[l][p / WIDTH];
-                (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+        // Flatten in pivot order, independent of the panel partition.
+        // Off-block entries use CSC slots and never consume a factor slot.
+        let compact = fill
+            .filter(|&size| {
+                if size <= U16_SLOTS {
+                    n <= 4096
+                } else {
+                    n <= 8192
+                }
             })
-        })
-        .flatten()
-        .map(Arc::new);
+            .and_then(|size| {
+                CompactPattern::new(&perm, size, |k| {
+                    let (l, p) = position[k];
+                    let panel = &levels[l][p / WIDTH];
+                    (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+                })
+            })
+            .map(Arc::new);
 
         // Compact factors already have a contiguous solve schedule.
         let flat = fill
-            .filter(|_| compact.is_none())
+            .filter(|_| compact.is_none() && n >= SPARSE_MIN)
             .and_then(|size| FlatSolvePlan::new(&position, &levels, size));
 
         Self {
             flat,
             pattern: a.clone(),
+            reduced: false,
+            partial_limit: n / 4,
             col_order: inverse(&perm),
             perm,
             row_perm,
@@ -469,7 +490,7 @@ impl HelixLu {
         Ok(Symbolic::cached(a, &super::matching(a)?))
     }
 
-    // Reduced matching is purely structural, so an ordered CSC hit
+    // Initial reduced matching is structural, so an ordered CSC hit
     // also skips the matching pass. The circuit OnceLock still shares
     // the resulting schedule across workers without any lookup here.
     pub(crate) fn reduced_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
@@ -478,7 +499,7 @@ impl HelixLu {
                 plans.swap(0, i);
                 return Ok(Arc::clone(&plans[0]));
             }
-            let plan = Arc::new(Symbolic::schedule(a, &super::matching(a)?, true));
+            let plan = Symbolic::build_reduced(a, &super::matching(a)?);
             plans.truncate(1);
             plans.insert(0, Arc::clone(&plan));
             Ok(plan)
@@ -526,6 +547,11 @@ impl HelixLu {
             segment_sums: std::sync::Mutex::new(vec![0.; symbolic.solve_plan.segment_count()]),
             scale,
             unit_scaling,
+            retry_reduced: symbolic.reduced && unit_scaling,
+            raw_input: None,
+            same_static_input: false,
+            factor_gen: 0,
+            inverse_norm: OnceLock::new(),
             matching: None,
             column_maxima: false,
             bad_input: Default::default(),
@@ -542,6 +568,7 @@ impl HelixLu {
             workers: workers.max(1),
             valid: false,
             fallback: false,
+            last_failed_col: None,
             stats: LuStats::default(),
         }
     }
@@ -597,9 +624,26 @@ impl HelixLu {
         self.valid
     }
 
+    // Local to this factor. Only a valid, fixed-order factor with the
+    // original CSC bits can certify the full Newton stamp.
+    pub(crate) fn factor_gen(&self) -> Option<u64> {
+        (self.valid && self.has_unscaled_input()).then_some(self.factor_gen)
+    }
+
+    fn retire_generation(&mut self) -> Option<f64> {
+        self.factor_gen = self
+            .factor_gen
+            .checked_add(1)
+            .expect("numeric generation overflow");
+        self.same_static_input = false;
+        self.inverse_norm.take()
+    }
+
     pub(crate) fn invalidate_numeric(&mut self) {
+        self.retire_generation();
         self.valid = false;
         self.fallback = false;
+        self.last_failed_col = None;
         self.column_maxima = false;
     }
 
@@ -643,6 +687,8 @@ impl HelixLu {
         values: &[f64],
         changed: Option<&[usize]>,
     ) -> Result<bool> {
+        // A change of equilibration can leave the scaled CSC identical.
+        self.retire_generation();
         // These columns come from a bitwise comparison of the entire raw
         // stamp. Unlike device activity hints they are safe at stage entry.
         let columns = changed.filter(|cols| {
@@ -661,14 +707,26 @@ impl HelixLu {
     // followed by a zero fill sentinel. During fallback the static input
     // can be stale and stage entry must still check the pivot choices.
     pub(crate) fn has_unscaled_input(&self) -> bool {
-        !self.fallback && self.unit_scaling
+        !self.fallback && (self.unit_scaling || self.raw_input.is_some())
+    }
+
+    // Only a successful fixed-order update with identical raw coefficients
+    // can carry the pivot and weak-reference checks over to the next solve.
+    pub(crate) fn same_static_input(&self) -> bool {
+        self.valid && self.has_unscaled_input() && self.same_static_input
     }
 
     pub(crate) fn matches_unscaled(&self, values: &[f64], iter: usize) -> bool {
+        // A numeric pivot order is locked only within the current Newton
+        // stage. Even an identical stamp must enter refactor at stage entry.
         !self.force_factor(iter)
+            && (iter != 0 || self.unit_scaling)
             && self.has_unscaled_input()
             && values.len() + 1 == self.input.len()
-            && super::same_stamp(values, &self.input[..values.len()])
+            && super::same_stamp(
+                values,
+                &self.raw_input.as_ref().unwrap_or(&self.input)[..values.len()],
+            )
     }
 
     // At fixed k, compare the *assembled* Jacobian with the exact CSC that
@@ -682,7 +740,7 @@ impl HelixLu {
     ) -> bool {
         changed.clear();
         let pattern = &self.symbolic.pattern;
-        let limit = pattern.n / 4;
+        let limit = self.symbolic.partial_limit;
         if self.force_factor(iter)
             || !self.has_unscaled_input()
             || values.len() + 1 != self.input.len()
@@ -690,9 +748,9 @@ impl HelixLu {
         {
             return false;
         }
-        let same = |range: std::ops::Range<usize>| {
-            super::same_stamp(&values[range.clone()], &self.input[range])
-        };
+        let raw = self.raw_input.as_ref().unwrap_or(&self.input);
+        let same =
+            |range: std::ops::Range<usize>| super::same_stamp(&values[range.clone()], &raw[range]);
         for first in (0..pattern.n).step_by(WIDTH) {
             let end = (first + WIDTH).min(pattern.n);
             if same(pattern.col_ptr[first]..pattern.col_ptr[end]) {
@@ -714,32 +772,129 @@ impl HelixLu {
         self.workers = workers.max(1);
     }
 
-    fn panel_workers(&self) -> usize {
-        // On small sparse stamps a barrier per elimination level costs
-        // more than the column updates. Keep the input chunk local, but
-        // retain parallelism for substantial fill even at small dimension.
+    fn factor_slots(&self) -> usize {
         let (l, u) = self.symbolic.static_sizes;
-        if self.symbolic.perm.len() < 512
-            && l + u - self.symbolic.perm.len() <= crate::linear::CHUNK_CSC
-        {
+        l + (u - self.symbolic.perm.len())
+    }
+
+    fn panel_workers(&self) -> usize {
+        // Avoid per-level barriers for small factors, even when their
+        // dimension or product count requires the panel representation.
+        if self.factor_slots() <= U16_SLOTS {
             1
         } else {
             self.workers
         }
     }
 
-    // Only skip a stage-entry probe if a fresh static factor must fail.
-    // A zero first pivot has no predecessors that could fill it in.
-    // Otherwise an identical failed stamp is conclusive only with fixed
-    // unit scales (linear stages can refresh the equilibration).
-    fn static_still_fails(&self, value: &impl Fn(usize) -> f64) -> bool {
-        let pattern = &self.symbolic.pattern;
-        pattern
-            .column(self.symbolic.perm[0])
-            .any(|s| pattern.row_idx[s] == self.symbolic.row_perm[0] && value(s) == 0.)
+    // Both triangular sweeps together visit the factor slots and the
+    // off-block couplings. Keep the configured budget for larger passes.
+    pub(super) fn solve_workers(&self) -> usize {
+        if self.factor_slots() + self.symbolic.off_count <= U16_SLOTS {
+            1
+        } else {
+            self.workers
+        }
+    }
+
+    fn column_sources(&self, k: usize) -> &[usize] {
+        let (l, p) = self.symbolic.position[k];
+        self.symbolic.levels[l][p / WIDTH].sources(p % WIDTH)
+    }
+
+    // A zero raw diagonal alone is inconclusive after column zero. If all
+    // upper inputs are zero, every elimination update is zero too (or an
+    // earlier pivot already failed). Bound the probe independently of nnz.
+    fn pivot_still_fails(&self, k: usize, value: &impl Fn(usize) -> f64) -> bool {
+        let sources = self.column_sources(k);
+        let d = self.column(k).diagonal;
+        let fill = self.symbolic.pattern.row_idx.len();
+        let pivot = value(sources[d]).abs();
+        if d > WIDTH || sources[..d].iter().any(|&s| s != fill && value(s) != 0.) {
+            return false;
+        }
+        // One lower entry suffices to disprove the threshold. Linear
+        // stages can refresh scales, so only use raw ratios at unit scale.
+        pivot == 0.
             || (self.unit_scaling
-                && (0..pattern.row_idx.len())
+                && sources[d + 1..]
+                    .iter()
+                    .take(WIDTH)
+                    .any(|&s| s != fill && !super::passes_threshold(pivot, value(s).abs())))
+    }
+
+    fn static_still_fails(&self, value: &impl Fn(usize) -> f64) -> bool {
+        self.last_failed_col
+            .is_some_and(|k| self.pivot_still_fails(k, value))
+            || (self.last_failed_col != Some(0) && self.pivot_still_fails(0, value))
+            || (self.unit_scaling
+                && (0..self.symbolic.pattern.row_idx.len())
                     .all(|s| self.input[s].to_bits() == value(s).to_bits()))
+    }
+
+    // Panel minima do not expose the rejected index. A failed column
+    // retains its unnormalized lower entries. A successful column may
+    // also look weak after normalization, so verify the suspect row
+    // with the same ordered products before caching it.
+    fn rejected_column(&self, k: usize) -> bool {
+        let col = self.column(k);
+        let d = col.diagonal;
+        let pivot = col.values[d].abs();
+        if pivot == 0. || col.values.iter().any(|v| !v.is_finite()) {
+            return true;
+        }
+        let Some((i, largest)) = col.values[d + 1..]
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.abs().to_bits())
+        else {
+            return false;
+        };
+        if super::passes_threshold(pivot, largest.abs()) {
+            return false;
+        }
+        let index = d + 1 + i;
+        let row = col.rows[index];
+        let mut raw = self.input[self.column_sources(k)[index]];
+        for (j, u) in col.upper() {
+            let pred = self.column(j);
+            if let Ok(slot) = pred.rows.binary_search(&row) {
+                raw -= pred.values[slot] * u;
+            }
+        }
+        !super::passes_threshold(pivot, raw.abs())
+    }
+
+    // try_static has already assembled the complete unscaled CSC, including
+    // clean columns on a partial update. Keep the shared structural plan
+    // intact and commit the private numeric order only if it factors.
+    fn retry_weighted(&mut self) -> Result<bool> {
+        let a = &self.symbolic.pattern;
+        let values = &self.input[..a.row_idx.len()];
+        if !values.iter().all(|v| v.is_finite()) {
+            return Ok(false);
+        }
+        self.retry_reduced = false;
+        let Some(m) = ordering::weighted(a, values) else {
+            return Ok(false);
+        };
+        let plan = if self.symbolic.matches_rows(&m.rows) {
+            self.symbolic.clone()
+        } else {
+            Symbolic::build_reduced(a, &m.rows)
+        };
+        let mut next = Self::from_plan(plan, m.row_scale, m.col_scale, false, self.workers);
+        next.stats = self.stats;
+        next.factor_gen = self.factor_gen;
+        if !next.try_static(|s| values[s], false, true, None)? {
+            return Ok(false);
+        }
+        next.stats.repivots += 1;
+        if next.is_compact() {
+            next.raw_input = Some(std::mem::take(&mut self.input));
+        }
+        *self = next;
+        Ok(true)
     }
 
     fn numeric(
@@ -757,9 +912,24 @@ impl HelixLu {
         let probe_static = !self.valid
             || !self.fallback
             || ((stage_entry || factor) && !self.static_still_fails(&value));
+        // Retire the old generation before any fallible work. A fixed
+        // scaling also permits retaining the inverse norm when only the
+        // scaled input is available, but cannot certify raw CSC warnings.
+        let previous_gen = self.factor_gen;
+        let inverse_norm = self.retire_generation();
+        self.same_static_input = partial && (self.has_unscaled_input() || inverse_norm.is_some());
         self.valid = false;
-        if probe_static && self.try_static(&value, partial, factor, columns)? {
+        if probe_static
+            && (self.try_static(&value, partial, factor, columns)?
+                || (self.retry_reduced && self.retry_weighted()?))
+        {
             self.fallback = false;
+            if self.same_static_input {
+                self.factor_gen = previous_gen;
+                if let Some(estimate) = inverse_norm {
+                    self.inverse_norm.set(estimate).unwrap();
+                }
+            }
         } else {
             #[cfg(any(test, feature = "profiling-counters"))]
             if probe_static {
@@ -818,8 +988,10 @@ impl HelixLu {
         columns: Option<&[usize]>,
     ) -> Result<bool> {
         self.dirty.clear();
+        self.last_failed_col = None;
         let n = self.symbolic.perm.len();
-        let columns = columns.filter(|c| partial && c.len() < n / 4);
+        let limit = self.symbolic.partial_limit;
+        let columns = columns.filter(|c| partial && c.len() < limit);
         let ptr = &self.symbolic.pattern.col_ptr;
         let row = &self.symbolic.pattern.row_idx;
         let rs = &self.row_scale;
@@ -839,9 +1011,9 @@ impl HelixLu {
             }
             (changed, bad)
         };
-        let load = |j: usize, dst: &mut [f64]| {
+        let load = |j: usize, start: usize, dst: &mut [f64]| {
             if self.unit_scaling {
-                let (changed, bad) = load_unit(ptr[j], dst);
+                let (changed, bad) = load_unit(start, dst);
                 if bad {
                     self.bad_input
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -849,10 +1021,10 @@ impl HelixLu {
                 return changed;
             }
             let mut changed = false;
-            for (offset, slot) in dst.iter_mut().enumerate() {
-                let s = ptr[j] + offset;
+            let scales = &self.scale[start..start + dst.len()];
+            for (offset, (slot, &scale)) in dst.iter_mut().zip(scales).enumerate() {
+                let s = start + offset;
                 let x = value(s);
-                let scale = self.scale[s];
                 let scaled = if scale.is_normal() {
                     x * scale
                 } else {
@@ -871,49 +1043,65 @@ impl HelixLu {
         let mut ok = true;
         let mut updated = 0;
         let leaf = self.ratios.len() / 2;
-        let mut dirty = if partial { 0 } else { u64::MAX };
-        if self.compact.is_some() {
+        if let Some(plan) = &mut self.compact {
             // Compact plans require normal scales. Accumulate invalid input
             // locally, including loss of a nonzero entry to underflow.
             let mut bad = false;
-            if n > 64 && columns.is_some() {
-                self.scaled_input_changed.fill(false);
-            }
-            let mut refresh = |j: usize| {
-                let mut changed = false;
-                let range = ptr[j]..ptr[j + 1];
-                if self.unit_scaling {
-                    let (diff, invalid) = load_unit(range.start, &mut self.input[range]);
-                    changed = diff;
+            let mut refresh = |range: std::ops::Range<usize>| {
+                let dst = &mut self.input[range.clone()];
+                let changed = if self.unit_scaling {
+                    let (diff, invalid) = load_unit(range.start, dst);
                     bad |= invalid;
+                    diff
                 } else {
-                    for s in range {
-                        let x = value(s);
-                        let scaled = x * self.scale[s];
+                    let mut diff = false;
+                    let mut store = |(slot, &scale): (&mut f64, &f64), x: f64| {
+                        let scaled = x * scale;
                         bad |= !scaled.is_finite() | ((scaled == 0.) & (x != 0.));
-                        changed |= self.input[s].to_bits() != scaled.to_bits();
-                        self.input[s] = scaled;
+                        diff |= slot.to_bits() != scaled.to_bits();
+                        *slot = scaled;
+                    };
+                    let slots = dst.iter_mut().zip(&self.scale[range.clone()]);
+                    if let Some(raw) = &mut self.raw_input {
+                        let start = range.start;
+                        for (i, (slot, old)) in slots.zip(&mut raw[range]).enumerate() {
+                            let x = value(start + i);
+                            self.same_static_input &= old.to_bits() == x.to_bits();
+                            *old = x;
+                            store(slot, x);
+                        }
+                    } else {
+                        for (i, slot) in slots.enumerate() {
+                            store(slot, value(range.start + i));
+                        }
+                    }
+                    diff
+                };
+                self.same_static_input &= !changed;
+                changed
+            };
+            if !partial {
+                // A complete factorization needs no per-column dirty flags.
+                // Stream all CSC slots once, excluding the fill sentinel.
+                refresh(0..row.len());
+            } else if let Some(cols) = columns {
+                for &j in cols {
+                    if refresh(ptr[j]..ptr[j + 1]) {
+                        plan.mark(self.symbolic.col_order[j]);
                     }
                 }
-                if n <= 64 {
-                    dirty |= u64::from(changed) << j;
-                } else {
-                    self.scaled_input_changed[j] = !partial || changed;
-                }
-            };
-            if let Some(cols) = columns {
-                for &j in cols {
-                    refresh(j);
-                }
             } else {
-                for j in 0..n {
-                    refresh(j);
+                for (bounds, &k) in ptr.windows(2).zip(&self.symbolic.col_order) {
+                    if refresh(bounds[0]..bounds[1]) {
+                        plan.mark(k);
+                    }
                 }
             }
             ok = !bad;
         } else if let Some(cols) = columns {
             for &j in cols {
-                if load(j, &mut self.input[ptr[j]..ptr[j + 1]]) {
+                if load(j, ptr[j], &mut self.input[ptr[j]..ptr[j + 1]]) {
+                    self.same_static_input = false;
                     let k = self.symbolic.col_order[j];
                     self.dirty.push(Reverse(k));
                     self.queued[k] = true;
@@ -922,9 +1110,13 @@ impl HelixLu {
         } else {
             let group = |first: usize, flags: &mut [bool], data: &mut [f64]| {
                 let offset = ptr[first];
-                for (t, f) in flags.iter_mut().enumerate() {
-                    let j = first + t;
-                    *f = load(j, &mut data[ptr[j] - offset..ptr[j + 1] - offset]);
+                for (t, (f, bounds)) in flags.iter_mut().zip(ptr[first..].windows(2)).enumerate() {
+                    let start = bounds[0];
+                    *f = load(
+                        first + t,
+                        start,
+                        &mut data[start - offset..bounds[1] - offset],
+                    );
                 }
             };
             let lanes = workers_for(self.workers, row.len(), crate::linear::CHUNK_CSC);
@@ -948,14 +1140,17 @@ impl HelixLu {
             } else {
                 group(0, &mut self.scaled_input_changed, &mut self.input);
             }
+            if self.same_static_input {
+                self.same_static_input = !self.scaled_input_changed.contains(&true);
+            }
             sparse_update = partial
                 && self
                     .scaled_input_changed
                     .iter()
                     .filter(|&&d| d)
-                    .take(n / 4)
+                    .take(limit)
                     .count()
-                    < n / 4;
+                    < limit;
             if sparse_update {
                 for (j, &changed) in self.scaled_input_changed.iter().enumerate() {
                     if changed {
@@ -967,13 +1162,13 @@ impl HelixLu {
             }
         }
         if let Some(plan) = &mut self.compact {
-            (self.ratios[1], updated) = plan.numeric(
+            (self.ratios[1], updated, self.last_failed_col) = plan.numeric(
                 &self.input,
-                dirty,
+                partial,
+                &self.symbolic.successors,
                 &self.symbolic.perm,
-                &mut self.scaled_input_changed,
             );
-            ok &= self.ratios[1] != 0.;
+            ok &= self.last_failed_col.is_none();
         } else if sparse_update {
             // Sparse update: visit only the changed columns and their reached
             // ancestors, in the same dependency order as the level schedule.
@@ -985,6 +1180,7 @@ impl HelixLu {
                 panel.numeric(p % WIDTH, prev, &self.symbolic.position, &self.input, true);
                 panel.minimum();
                 if panel.ratio == 0. {
+                    self.last_failed_col = Some(k);
                     ok = false;
                     break;
                 }
@@ -1087,6 +1283,16 @@ impl HelixLu {
             }
             Ok(true)
         } else {
+            if !ok && self.compact.is_none() && !sparse_update {
+                if let Some(panel) = self.levels.iter().flatten().find(|p| p.ratio == 0.) {
+                    self.last_failed_col = (0..panel.pattern.len())
+                        .map(|p| {
+                            let col = panel.pattern.column(p);
+                            col.rows[col.diagonal]
+                        })
+                        .find(|&k| self.rejected_column(k));
+                }
+            }
             self.queued.fill(false);
             Ok(false)
         }
@@ -1109,8 +1315,12 @@ impl HelixLu {
             return Err(error("refactor requires a successful factorization"));
         }
         self.column_maxima = false;
-        self.numeric(|s| values[s], false, false, None, false)?;
-        Ok(if self.fallback {
+        let repivots = self.stats.repivots;
+        // Compare every CSC slot with the previous numeric input. The
+        // compact masks and panel DAG propagate only changed L bits.
+        // numeric forces a complete reload after a pivoted fallback.
+        self.numeric(|s| values[s], true, false, None, false)?;
+        Ok(if self.fallback || self.stats.repivots != repivots {
             RefactorStatus::Repivoted
         } else {
             RefactorStatus::Reused
@@ -1161,11 +1371,25 @@ impl HelixLu {
         self.unpermute(work, rhs);
     }
 
+    // Segmented coupling rows need SolvePlan's fixed summation order
+    // and solution permutation, even when the factors are compact.
+    fn compact_solve(&self) -> Option<&Compact> {
+        self.compact
+            .as_deref()
+            .filter(|_| self.symbolic.solve_plan.segment_count() == 0)
+    }
+
     // Keep the input separate until both sweeps finish. Newton can gather
     // from its original RHS without first copying it into the output buffer.
     fn substitute(&self, rhs: &[f64], work: &mut [f64]) {
-        if let Some(plan) = &self.compact {
-            plan.solve(self, &self.symbolic.block_ends, rhs, work);
+        if let Some(plan) = self.compact_solve() {
+            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
+                plan.column(k)
+            });
+        } else if rhs.len() < SPARSE_MIN {
+            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
+                self.column(k)
+            });
         } else if let Some(flat) = &self.symbolic.flat {
             self.symbolic
                 .solve_plan
@@ -1178,7 +1402,7 @@ impl HelixLu {
     }
 
     fn unpermute(&self, work: &[f64], out: &mut [f64]) {
-        if self.compact.is_some() {
+        if out.len() < SPARSE_MIN || self.compact_solve().is_some() {
             for (&j, &v) in self.symbolic.perm.iter().zip(work) {
                 out[j] = v * self.col_scale[j];
             }
@@ -1258,13 +1482,15 @@ impl HelixLu {
             .windows(2)
             .map(|p| values[p[0]..p[1]].iter().map(|v| v.abs()).sum::<f64>())
             .fold(0., f64::max);
-        let mut work = vec![0.; n];
-        norm * super::inverse_norm_1(&mut vec![0.; n], |probe, transpose| {
-            if transpose {
-                self.solve_transpose(probe, &mut work);
-            } else {
-                self.solve(probe, &mut work);
-            }
+        norm * self.inverse_norm.get_or_init(|| {
+            let mut work = vec![0.; n];
+            super::inverse_norm_1(&mut vec![0.; n], |probe, transpose| {
+                if transpose {
+                    self.solve_transpose(probe, &mut work);
+                } else {
+                    self.solve(probe, &mut work);
+                }
+            })
         })
     }
     pub(crate) fn rank_warning(&self, n: usize) -> bool {
@@ -1299,14 +1525,17 @@ impl HelixLu {
             let lu = &self.pivoted.as_ref().unwrap().0;
             lu.gather_rhs(rhs, work);
             lu.substitute(work, out);
-        } else if rhs.len() >= 256 && self.symbolic.solve_plan.sparse_rhs(self, rhs) {
+        } else if rhs.len() >= SPARSE_MIN
+            && self.symbolic.solve_plan.prepare(self, rhs, work, reach)
+        {
             let plan = &self.symbolic.solve_plan;
-            if let Some(flat) = &self.symbolic.flat {
-                plan.sparse(self, rhs, out, work, reach, |k| {
-                    flat.column(&self.levels, k)
-                });
+            if let Some(compact) = &self.compact {
+                out.copy_from_slice(&compact.zero_solution);
+                plan.sparse(self, out, work, reach, |k| compact.column(k));
+            } else if let Some(flat) = &self.symbolic.flat {
+                plan.sparse(self, out, work, reach, |k| flat.column(&self.levels, k));
             } else {
-                plan.sparse(self, rhs, out, work, reach, |k| self.column(k));
+                plan.sparse(self, out, work, reach, |k| self.column(k));
             }
         } else {
             self.substitute(rhs, work);
@@ -1330,13 +1559,29 @@ mod tests {
             .collect()
     }
 
+    fn dense_blocks(widths: impl Iterator<Item = usize>) -> CscPattern {
+        let mut a = CscPattern {
+            n: 0,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        for width in widths {
+            for _ in 0..width {
+                a.row_idx.extend(a.n..a.n + width);
+                a.col_ptr.push(a.row_idx.len());
+            }
+            a.n += width;
+        }
+        a
+    }
+
     const BOUNDARIES: [usize; 9] = [31, 32, 33, 63, 64, 65, 127, 128, 129];
 
     #[test]
     fn flat_solve_four_way_bit_parity() -> Result<()> {
         // Enough independent two-row blocks for 20 solve batches. Include
         // both a segmented coupling row and a short sparse reach at the end.
-        let n = 12_288;
+        let n = 33 * 1024;
         let mut a = CscPattern {
             n,
             col_ptr: vec![0],
@@ -1376,6 +1621,7 @@ mod tests {
                 }
                 assert!(!lu.fallback && !lu.is_compact());
                 assert_eq!(lu.panel_workers(), workers);
+                assert_eq!(lu.solve_workers(), workers);
                 let mut dense = [0.7, -1.2, -0., 0.].repeat(n / 4);
                 dense[n - 10] = f64::from_bits(0x7ff8_0000_0000_0123);
                 dense[n - 8] = f64::INFINITY;
@@ -1403,7 +1649,7 @@ mod tests {
             Ok(bits)
         };
         let baseline = run(1, false)?;
-        for (workers, candidate) in [(20, false), (1, true), (20, true)] {
+        for (workers, candidate) in [(20, false), (1, true), (6, true), (12, true), (20, true)] {
             let actual = run(workers, candidate)?;
             assert_eq!(baseline.len(), actual.len());
             for (i, (a, b)) in baseline.iter().zip(actual).enumerate() {
@@ -1782,8 +2028,563 @@ mod tests {
     }
 
     #[test]
+    fn reduced_642_rows_retry_once_and_refactor_only_listed_inputs() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(2, 321));
+        let plan = HelixLu::reduced_plan(&a)?;
+        let first = plan.perm[0];
+        let pivot = a.col_ptr[first] + plan.row_perm[0] % 2;
+        let mut values = [4., 2., 4., 4.].repeat(321);
+        let mut lu = HelixLu::from_newton_plan(plan.clone(), 20);
+        lu.factor(&values)?;
+        values[pivot] = -0.;
+        lu.update(1, Some(&[first]), |s| {
+            assert!(a.column(first).contains(&s));
+            values[s]
+        })?;
+        assert!(lu.is_compact() && !lu.fallback && lu.pivoted.is_none());
+        assert_eq!((lu.stats.factor_calls, lu.stats.repivots), (2, 1));
+        assert_eq!(lu.workers, 20);
+        assert!(!lu.unit_scaling && !lu.matches_unscaled(&values, 0));
+        assert!(lu.matches_unscaled(&values, 1));
+        assert_ne!(lu.symbolic.row_perm, plan.row_perm);
+        assert!(Arc::ptr_eq(&plan, &HelixLu::reduced_plan(&a)?));
+
+        let mut reference = HelixLu::analyze(&a, &values, 1)?;
+        assert_eq!(lu.scale, reference.scale);
+        // Just below the cutoff, rematched factors still skip unlisted columns.
+        let dirty: Vec<_> = (0..a.n).step_by(2).collect();
+        assert_eq!(dirty.len(), lu.symbolic.partial_limit);
+        lu.update(2, Some(&dirty[1..]), |s| {
+            assert!(s >= 2 && (s / 2) % 2 == 0);
+            values[s]
+        })?;
+        // At the cutoff, reload the complete CSC but only refactor changes.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = AtomicUsize::new(0);
+        let last = dirty[dirty.len() - 1];
+        values[a.col_ptr[last]] = 8.;
+        lu.update(2, Some(&dirty), |s| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            values[s]
+        })?;
+        assert_eq!(reads.into_inner(), values.len());
+        assert_eq!(lu.stats.updated_columns, 2);
+        assert!(lu.matches_unscaled(&values, 2));
+        lu.update(3, Some(&[]), |_| panic!("read a clean column"))?;
+        reference.factor(&values)?;
+        for k in 0..a.n {
+            assert!(super::super::same_stamp(
+                lu.column(k).values,
+                reference.column(k).values
+            ));
+        }
+        let mut rhs = [0.7, -0.].repeat(321);
+        let mut expected = rhs.clone();
+        reference.solve(&mut expected, &mut vec![0.; a.n]);
+        lu.solve(&mut rhs, &mut vec![0.; a.n]);
+        assert!(super::super::same_stamp(&rhs, &expected));
+
+        // The opposite matching is now required. The retry was consumed,
+        // so GP takes over and the scaled plan can recover on a later stamp.
+        let identity = [1., 0., 0., 1.].repeat(321);
+        assert_eq!(lu.refactor(&identity)?, RefactorStatus::Repivoted);
+        assert!(lu.fallback);
+        let mut rhs = vec![0.75; a.n];
+        lu.solve(&mut rhs, &mut vec![0.; a.n]);
+        assert_eq!(rhs, vec![0.75; a.n]);
+        lu.factor(&values)?;
+        assert!(lu.is_compact() && !lu.fallback && lu.matches_unscaled(&values, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_retry_equilibrates_even_when_matching_is_unchanged() -> Result<()> {
+        let a = dense_blocks(std::iter::once(2));
+        let plan = HelixLu::reduced_plan(&a)?;
+        let values = [1., 20., 0.1, 100.];
+        let mut lu = HelixLu::from_newton_plan(plan.clone(), 1);
+        lu.factor(&values)?;
+        assert!(Arc::ptr_eq(&lu.symbolic, &plan));
+        assert!(lu.is_compact() && !lu.fallback && !lu.unit_scaling);
+        assert_ne!(lu.row_scale, [1., 1.]);
+        assert_ne!(lu.col_scale, [1., 1.]);
+        let mut fresh = HelixLu::analyze(&a, &values, 1)?;
+        fresh.factor(&values)?;
+        let mut actual = [0.7, -0.3];
+        let mut expected = actual;
+        fresh.solve_transpose(&mut expected, &mut [0.; 2]);
+        lu.solve_transpose(&mut actual, &mut [0.; 2]);
+        assert!(super::super::same_stamp(&actual, &expected));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_partial_diagnostics_follow_changed_pivots_across_words() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(2, 33));
+        let plan = HelixLu::newton_plan(&a)?;
+        let mut lu = HelixLu::from_newton_plan(plan, 1);
+        let mut values = [1., 0., 1., 1.].repeat(33);
+        let edge = super::super::pivot_warning_threshold(a.n);
+        values[0] = 0.25;
+        values[1] = 1.;
+        values[4] = 0.5;
+        values[5] = 1.;
+        values[131] = edge;
+        lu.factor(&values)?;
+        assert!(lu.rank_warning(a.n));
+        assert_eq!(lu.stats.min_pivot_ratio, 0.25);
+        // Raising the minimum of the first word must expose its runner-up.
+        // The warning in the untouched last word is still active.
+        values[0] = 2.;
+        lu.update(1, Some(&[0]), |s| values[s])?;
+        assert!(lu.rank_warning(a.n));
+        assert_eq!(lu.stats.min_pivot_ratio, 0.5);
+        values[131] = edge.next_up();
+        lu.update(2, Some(&[65]), |s| values[s])?;
+        assert!(!lu.rank_warning(a.n));
+        assert!(lu.rank_warning(a.n + 1));
+        assert_eq!(lu.stats.min_pivot_ratio, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_dirty_column_cutoff_is_exclusive_and_plan_local() -> Result<()> {
+        for n in [4096, 4097] {
+            let a = dense_blocks(std::iter::repeat_n(1, n));
+            let reduced = HelixLu::reduced_plan(&a)?;
+            let ordinary = HelixLu::newton_plan(&a)?;
+            for (plan, limit) in [
+                (reduced, if n <= 4096 { n / 2 } else { n / 4 }),
+                (ordinary, n / 4),
+            ] {
+                let mut lu = HelixLu::from_newton_plan(plan, 1);
+                let mut values = vec![1.; n];
+                lu.factor(&values)?;
+                let mut changed = Vec::new();
+                values[..limit - 1].fill(1_f64.next_up());
+                assert!(lu.changed_jacobian_columns(&values, 0, &mut changed));
+                assert_eq!(changed.len(), limit - 1);
+                values[n - 1] = 2.;
+                assert!(!lu.changed_jacobian_columns(&values, 0, &mut changed));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_dirty_cutoff_follows_factor_layout_across_4096_rows() -> Result<()> {
+        // Fill forces panels below 4096 rows and permits compact u32 above it.
+        for (blocks, width, compact) in [(121, 33, false), (258, 16, true)] {
+            let a = dense_blocks(std::iter::repeat_n(width, blocks));
+            let plan = HelixLu::reduced_plan(&a)?;
+            assert_eq!(plan.compact.is_some(), compact);
+            assert_eq!(plan.partial_limit, if compact { a.n / 2 } else { a.n / 4 });
+            let mut lu = HelixLu::from_newton_plan(plan, 20);
+            if !compact {
+                assert_eq!(lu.panel_workers(), 20);
+            }
+            let mut values = vec![0.; a.row_idx.len()];
+            for j in 0..a.n {
+                values[a.col_ptr[j] + j % width] = 1.;
+            }
+            lu.factor(&values)?;
+            for j in 0..a.n / 3 {
+                values[a.col_ptr[j] + j % width] = 2.;
+            }
+            assert_eq!(
+                lu.changed_jacobian_columns(&values, 0, &mut Vec::new()),
+                compact
+            );
+            lu.update_jacobian(&values, 0, &mut Vec::new())?;
+            let mut rhs = vec![1.; a.n];
+            lu.solve(&mut rhs, &mut vec![0.; a.n]);
+            assert!(rhs[..a.n / 3].iter().all(|&x| x == 0.5));
+            assert!(rhs[a.n / 3..].iter().all(|&x| x == 1.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inverse_norm_follows_numeric_generation_and_original_units() -> Result<()> {
+        let a = dense_blocks([1, 1].into_iter());
+        let mut lu = HelixLu::analyze(&a, &[2., 4.], 1)?;
+        lu.factor(&[2., 4.])?;
+        assert_eq!(lu.estimate_kappa_1(&[2., 4.]), 2.);
+        assert_eq!(lu.inverse_norm.get(), Some(&0.5));
+        lu.set_workers(20);
+        lu.refactor(&[2., 4.])?;
+        assert_eq!(lu.inverse_norm.get(), Some(&0.5));
+        // The matrix norm is still computed from the caller's values.
+        assert_eq!(lu.estimate_kappa_1(&[2., 8.]), 4.);
+        lu.refactor(&[1., 4.])?;
+        assert!(lu.inverse_norm.get().is_none());
+        assert_eq!(lu.estimate_kappa_1(&[1., 4.]), 4.);
+        assert!(lu.update_linear(&[4., 8.], None)?);
+        assert!(lu.inverse_norm.get().is_none());
+        assert_eq!(lu.estimate_kappa_1(&[4., 8.]), 2.);
+        assert!(lu.refactor(&[0., 8.]).is_err());
+        assert!(lu.inverse_norm.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_refactor_reaches_only_changed_lower_descendants() -> Result<()> {
+        // Cross both the 64-pivot and 4096-pivot mask boundaries inside
+        // one dense block. The wider case uses the panel schedule.
+        for blocks in [257, 513] {
+            let a = dense_blocks(std::iter::once(1).chain(std::iter::repeat_n(16, blocks)));
+            let plan = HelixLu::reduced_plan(&a)?;
+            assert_eq!(plan.compact.is_some(), blocks == 257);
+            let mut initial = vec![0.; a.row_idx.len()];
+            for j in 0..a.n {
+                for s in a.column(j) {
+                    initial[s] = if j == a.row_idx[s] { 8. } else { -0.03125 };
+                }
+            }
+            let k = 4095;
+            let j = plan.perm[k];
+            let diag = a
+                .column(j)
+                .find(|&s| a.row_idx[s] == plan.row_perm[k])
+                .unwrap();
+            let mut cold = HelixLu::from_newton_plan(plan.clone(), 1);
+            for workers in [1, 12, 20] {
+                let mut warm = HelixLu::from_newton_plan(plan.clone(), workers);
+                let mut values = initial.clone();
+                warm.factor(&values)?;
+                for (step, expected) in [0, 2, 1, 0].into_iter().enumerate() {
+                    if step == 1 {
+                        values[diag] += 0.5;
+                    } else if step == 2 {
+                        for v in &mut values[a.column(j)] {
+                            *v *= 2.;
+                        }
+                    }
+                    let before = warm.stats.updated_columns;
+                    assert_eq!(warm.refactor(&values)?, RefactorStatus::Reused);
+                    assert_eq!(warm.stats.updated_columns - before, expected);
+                    cold.factor(&values)?;
+                    for p in 0..a.n {
+                        assert!(super::super::same_stamp(
+                            warm.column(p).values,
+                            cold.column(p).values
+                        ));
+                    }
+                    assert_eq!(
+                        warm.stats.min_pivot_ratio.to_bits(),
+                        cold.stats.min_pivot_ratio.to_bits()
+                    );
+                    assert_eq!(warm.rank_warning(a.n), cold.rank_warning(a.n));
+                    let solve = |lu: &HelixLu| {
+                        let mut x = vec![-0.; a.n];
+                        x[plan.row_perm[k]] = 0.7;
+                        lu.solve(&mut x, &mut vec![0.; a.n]);
+                        x
+                    };
+                    assert!(super::super::same_stamp(&solve(&warm), &solve(&cold)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_partial_refactor_matches_cold_factors_and_solves() -> Result<()> {
+        // Exercise both compact masks and panels just below their cutoffs.
+        for n in [64, 65, 98] {
+            let a = dense_blocks([n].into_iter());
+            let plan = HelixLu::reduced_plan(&a)?;
+            let count = plan.partial_limit - 1;
+            let columns: Vec<_> = (0..count).collect();
+            let mut values: Vec<_> = (0..n * n)
+                .map(|s| if s / n == s % n { 8. } else { -0.03125 })
+                .collect();
+            values[n - 1] = 0.;
+            let mut next = values.clone();
+            next[n - 1] = -0.;
+            for j in 1..count {
+                next[j * n + j] = 8_f64.next_up();
+            }
+            let solve = |lu: &HelixLu| {
+                let mut rhs = vec![0.7; n];
+                rhs[1] = -0.;
+                lu.solve(&mut rhs, &mut vec![0.; n]);
+                rhs.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            let mut cold = HelixLu::from_newton_plan(plan.clone(), 1);
+            cold.factor(&next)?;
+            for workers in [1, 12, 20] {
+                let mut warm = HelixLu::from_newton_plan(plan.clone(), workers);
+                warm.factor(&values)?;
+                let mut changed = Vec::new();
+                warm.update_jacobian(&next, 0, &mut changed)?;
+                assert_eq!(changed, columns);
+                assert!(warm.matches_unscaled(&next, 0));
+                for k in 0..n {
+                    assert!(super::super::same_stamp(
+                        warm.column(k).values,
+                        cold.column(k).values
+                    ));
+                }
+                assert_eq!(solve(&warm), solve(&cold));
+                // A certified list below the limit must avoid all clean reads.
+                warm.update(1, Some(&columns), |s| {
+                    assert!(s < count * n);
+                    values[s]
+                })?;
+                warm.update(0, None, |s| next[s])?;
+                assert_eq!(solve(&warm), solve(&cold));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_condensed_block_matches_panels_and_gp_at_zero_ulp() -> Result<()> {
+        // A dense Schur block generates one product for each lower slot
+        // in every later column. The next larger block exceeds 32 * fill.
+        const N: usize = 97;
+        let a = dense_blocks([N].into_iter());
+        let products: usize = (1..N).map(|i| i * i).sum();
+        assert!(products > 8 * a.row_idx.len());
+        assert!(products <= 32 * N * N);
+        let over = dense_blocks([N + 1].into_iter());
+        assert!(HelixLu::reduced_plan(&over)?.compact.is_none());
+
+        let plan = HelixLu::reduced_plan(&a)?;
+        let first = plan.perm[0];
+        let last_lower = a.col_ptr[first] + plan.row_perm[N - 1];
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for workers in [1, 12, 20] {
+            let mut compact = HelixLu::from_newton_plan(plan.clone(), workers);
+            assert!(compact.is_compact());
+            let mut panels = HelixLu::from_newton_plan(plan.clone(), workers);
+            panels.compact = None;
+            panels.levels = plan.new_panels();
+            let mut gp = GpLu::analyze(&a)?;
+            let mut values: Vec<_> = (0..N * N)
+                .map(|s| {
+                    if s / N == s % N {
+                        8.
+                    } else {
+                        -0.013 * (1 + s % 7) as f64
+                    }
+                })
+                .collect();
+            values[last_lower] = -0.;
+            for step in 0..3 {
+                if step == 1 {
+                    for v in &mut values[a.column(first)] {
+                        *v *= 2.;
+                    }
+                } else if step == 2 {
+                    values[last_lower] = 0.;
+                }
+                for lu in [&mut compact, &mut panels] {
+                    let before = lu.stats.updated_columns;
+                    lu.update(step, Some(&[first]), |s| values[s])?;
+                    assert!(!lu.fallback);
+                    if step != 0 {
+                        let expected = if step == 1 { 1 } else { N as u64 };
+                        assert_eq!(lu.stats.updated_columns - before, expected);
+                    }
+                }
+                assert_eq!(
+                    compact.column(0).values[N - 1].to_bits(),
+                    values[last_lower].to_bits()
+                );
+                for k in 0..N {
+                    assert_eq!(
+                        bits(compact.column(k).values),
+                        bits(panels.column(k).values)
+                    );
+                }
+                gp.factor(&values)?;
+                let mut reference: Vec<_> = (0..N).map(|i| 0.17 * i as f64 - 2.).collect();
+                let mut rhs = reference.clone();
+                gp.solve(&mut reference, &mut [0.; N]);
+                compact.solve(&mut rhs, &mut [0.; N]);
+                assert_eq!(bits(&rhs), bits(&reference));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_u32_pivot_fallback_matches_gp_and_recovers() -> Result<()> {
+        // The final block starts at slot 65536. Fail its first static
+        // pivot while leaving a nonzero row available to GP.
+        let a = dense_blocks(std::iter::repeat_n(16, 257));
+        let plan = HelixLu::newton_plan(&a)?;
+        assert!(plan.compact.as_ref().unwrap().uses_u32());
+        let k = a.n - 16;
+        let pivot = a.col_ptr[plan.perm[k]] + plan.row_perm[k] % 16;
+        let mut values: Vec<_> = (0..a.n)
+            .flat_map(|j| (0..16).map(move |i| if j % 16 == i { 4. } else { -0.125 }))
+            .collect();
+        let mut gp = GpLu::analyze(&a)?;
+        for workers in [1, 20] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            assert!(lu.is_compact());
+            lu.factor(&values)?;
+            assert!(!lu.fallback);
+            values[pivot] = -0.;
+            assert_eq!(lu.refactor(&values)?, RefactorStatus::Repivoted);
+            assert!(lu.fallback);
+            gp.factor(&values)?;
+            for transpose in [false, true] {
+                let mut rhs = [0.7, -0., 0.125, -1.].repeat(a.n / 4);
+                let mut reference = rhs.clone();
+                let mut work = vec![0.; a.n];
+                if transpose {
+                    gp.solve_transpose(&mut reference, &mut work);
+                    lu.solve_transpose(&mut rhs, &mut work);
+                } else {
+                    gp.solve(&mut reference, &mut work);
+                    lu.solve(&mut rhs, &mut work);
+                }
+                assert!(super::super::same_stamp(&rhs, &reference));
+            }
+            values[pivot] = 4.;
+            lu.factor(&values)?;
+            assert!(lu.is_compact() && !lu.fallback);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_last_slot_and_off_block_reductions_match_panel_bits() -> Result<()> {
+        check_compact_last_slot(4096, 65_536, false)
+    }
+
+    #[test]
+    fn compact_u32_last_slot_matches_panel_bits_at_one_and_twenty_threads() -> Result<()> {
+        check_compact_last_slot(8192, 131_072, true)
+    }
+
+    fn check_compact_last_slot(n: usize, fill: usize, wide: bool) -> Result<()> {
+        // Full 16x16 blocks reach the last destination slot. Spread the
+        // couplings across rows or make one segmented reduction.
+        for segmented in [false, true] {
+            let mut a = CscPattern {
+                n,
+                col_ptr: vec![0],
+                row_idx: Vec::new(),
+            };
+            let mut stamp = Vec::new();
+            for j in 0..n {
+                if j >= n / 2 {
+                    a.row_idx.push(if segmented { 0 } else { j % 16 });
+                    stamp.push(-0.007);
+                }
+                let first = j / 16 * 16;
+                for i in first..first + 16 {
+                    a.row_idx.push(i);
+                    stamp.push(if i == j { 8. } else { -0.01 });
+                }
+                a.col_ptr.push(stamp.len());
+            }
+            let plan = HelixLu::reduced_plan(&a)?;
+            let (l, u) = plan.static_sizes;
+            assert_eq!(l + u - n, fill);
+            assert_eq!(plan.off_count, n / 2);
+            assert_eq!(plan.compact.as_ref().unwrap().uses_u32(), wide);
+            assert_eq!(
+                HelixLu::newton_plan(&a)?
+                    .compact
+                    .as_ref()
+                    .unwrap()
+                    .uses_u32(),
+                wide
+            );
+            let run = |workers, compact: bool| -> Result<_> {
+                let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+                assert!(lu.is_compact());
+                assert_eq!(lu.panel_workers(), if wide { workers } else { 1 });
+                assert_eq!(lu.compact_solve().is_none(), segmented);
+                if !compact {
+                    lu.compact = None;
+                    lu.levels = plan.new_panels();
+                }
+                let mut values = stamp.clone();
+                let j = plan.perm[n - 16];
+                let last = a
+                    .column(j)
+                    .find(|&s| a.row_idx[s] == plan.row_perm[n - 1])
+                    .unwrap();
+                values[last] = -0.;
+                lu.factor(&values)?;
+                let mut bits = Vec::new();
+                for (iter, count) in [(1, 1), (2, 16)] {
+                    // Rescaling leaves all 15 multipliers unchanged. A
+                    // sign change in the very last one must propagate.
+                    if iter == 1 {
+                        for v in &mut values[a.column(j)] {
+                            *v *= 2.;
+                        }
+                    } else {
+                        values[last] = 0.;
+                    }
+                    let before = lu.stats.updated_columns;
+                    lu.update(iter, Some(&[j]), |s| values[s])?;
+                    assert!(!lu.fallback);
+                    assert_eq!(lu.stats.updated_columns - before, count);
+                    for k in 0..n {
+                        bits.extend(lu.column(k).values.iter().map(|v| v.to_bits()));
+                    }
+                    let mut rhs = [0.7, -0., 1.1, -0.2].repeat(n / 4);
+                    lu.solve(&mut rhs, &mut vec![0.; n]);
+                    bits.extend(rhs.into_iter().map(f64::to_bits));
+                }
+                Ok(bits)
+            };
+            let reference = run(1, false)?;
+            assert_eq!(reference, run(12, false)?);
+            assert_eq!(reference, run(20, false)?);
+            for workers in [1, 12, 20] {
+                assert_eq!(reference, run(workers, true)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_slot_over_compact_limit_uses_parallel_panels() -> Result<()> {
+        // 509 * 16² + 20² + 12² + 15² = 131,073, with n still below 8192.
+        let a = dense_blocks(std::iter::repeat_n(16, 509).chain([20, 12, 15]));
+        let plan = HelixLu::reduced_plan(&a)?;
+        let (l, u) = plan.static_sizes;
+        assert_eq!(l + u - a.n, 131_073);
+        assert!(plan.compact.is_none());
+        assert!(CompactPattern::new(&plan.perm, l + u - a.n, |k| {
+            let (l, p) = plan.position[k];
+            let panel = &plan.levels[l][p / WIDTH];
+            (panel.column(p % WIDTH), panel.sources(p % WIDTH))
+        })
+        .is_none());
+        assert_eq!(HelixLu::from_newton_plan(plan, 20).panel_workers(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_u32_starts_at_65537_and_stops_at_dimension_8192() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(16, 253).chain([20, 12, 15]));
+        let plan = HelixLu::reduced_plan(&a)?;
+        let (l, u) = plan.static_sizes;
+        assert_eq!(l + u - a.n, 65_537);
+        assert!(plan.compact.as_ref().unwrap().uses_u32());
+        let a = dense_blocks(std::iter::repeat_n(16, 511).chain([15, 2]));
+        assert_eq!(a.n, 8193);
+        let plan = HelixLu::reduced_plan(&a)?;
+        let (l, u) = plan.static_sizes;
+        assert!((65_537..=131_072).contains(&(l + u - a.n)));
+        assert!(plan.compact.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn reduced_wide_factor_matches_panel_bits() -> Result<()> {
-        for n in [644, 3073] {
+        for n in [644, 3073, 4096] {
             check_reduced_wide_factor(n)?;
         }
         Ok(())
@@ -1806,9 +2607,14 @@ mod tests {
         values.extend(vec![-0.125; n - 1]);
         values.push(n as f64);
         a.col_ptr.push(values.len());
-        let panel = HelixLu::newton_plan(&a)?;
+        // Force the panel reference now that ordinary wide factors also fit.
+        let mut panel = Symbolic::build(&a, &super::super::matching(&a)?);
+        panel.compact = None;
+        let panel = Arc::new(panel);
         let reduced = HelixLu::reduced_plan(&a)?;
-        assert!(panel.compact.is_none());
+        if n == 4096 {
+            assert!(reduced.branches.is_some());
+        }
         assert!(reduced.compact.is_some());
         let run = |plan, workers| -> Result<_> {
             let mut lu = HelixLu::from_newton_plan(plan, workers);
@@ -1859,14 +2665,14 @@ mod tests {
         // Three-column blocks exercise both compact flag representations
         // and wide panel levels. Scaling one column per block exceeds the
         // sparse queue cutoff. The next two updates use just one column.
-        for n in [63, 66, 3072] {
+        for n in [63, 66, 3072, 6144] {
             let pattern = CscPattern {
                 n,
                 col_ptr: (0..=n).map(|j| 3 * j).collect(),
                 row_idx: (0..n).flat_map(|j| (j / 3 * 3)..(j / 3 * 3 + 3)).collect(),
             };
             let plan = HelixLu::newton_plan(&pattern)?;
-            assert_eq!(plan.compact.is_some(), n < 3072);
+            assert_eq!(plan.compact.is_some(), n <= 4096);
             let mut fresh = HelixLu::from_newton_plan(plan.clone(), 1);
             let mut stamp = vec![0.; 3 * n];
             let slot = |i: usize, j: usize| 3 * plan.perm[j] + plan.row_perm[i] % 3;
@@ -2009,7 +2815,7 @@ mod tests {
     fn coupled_singletons_preserve_pivot_boundary_and_solution_bits() -> Result<()> {
         // Each 2x2 block is followed by two singletons matched to swapped
         // rows. Both singleton columns also carry an off-block coupling.
-        for n in [8, 68, 1024] {
+        for n in [8, 68, 1024, 4100] {
             let pattern = CscPattern {
                 n,
                 col_ptr: (0..=n).map(|j| 2 * j).collect(),
@@ -2022,7 +2828,7 @@ mod tests {
                 let limit = 0.1_f64 * 43.;
                 let mut a = [limit, -43., 1., 4., -0.5, -3., 5., 0.25].repeat(n / 4);
                 let mut lu = HelixLu::analyze_pattern(&pattern, None, workers)?;
-                if n == 1024 {
+                if n > 4096 {
                     assert!(lu.levels[0].len() >= 20);
                 } else {
                     assert!(lu.is_compact());
@@ -2108,8 +2914,8 @@ mod tests {
         // 2^600. Their product overflows, but scaling in two steps is safe.
         let tiny = f64::from_bits(1);
         let s = 2_f64.powi(-600);
-        // Two entries per column give the first level 20 full work grains.
-        let n = 20 * 1024;
+        // Two entries per column put the factor above the serial cutoff.
+        let n = 33 * 1024;
         let pattern = CscPattern {
             n,
             col_ptr: (0..=n).map(|j| 2 * j).collect(),
@@ -2311,6 +3117,93 @@ mod tests {
     }
 
     #[test]
+    fn cached_later_pivot_failure_skips_static_and_matches_cold_bits() -> Result<()> {
+        use std::cell::Cell;
+
+        for (blocks, panels) in [(5, false), (40, false), (40, true)] {
+            let pattern = dense_blocks(std::iter::repeat_n(2, blocks));
+            let plan = HelixLu::newton_plan(&pattern)?;
+            let make = || {
+                let mut lu = HelixLu::from_newton_plan(plan.clone(), 1);
+                if panels {
+                    lu.compact = None;
+                    lu.levels = plan.new_panels();
+                }
+                lu
+            };
+            let solve = |lu: &HelixLu| {
+                let mut rhs = [0.7, -0.3].repeat(blocks);
+                lu.solve(&mut rhs, &mut vec![0.; pattern.n]);
+                rhs.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            let mut warm = make();
+            let col_fail = pattern.n - 2;
+            let pivot = warm.column_sources(col_fail)[0];
+            let other = warm.column_sources(0)[0];
+            for partial in [false, true] {
+                let mut values = [4., 1., 1., 4.].repeat(blocks);
+                warm.factor(&values)?;
+                assert_eq!(warm.last_failed_col, None);
+                values[pivot] = -0.;
+                if partial {
+                    warm.update(1, Some(&[plan.perm[col_fail]]), |s| values[s])?;
+                } else {
+                    warm.factor(&values)?;
+                }
+                assert!(warm.fallback);
+                assert_eq!(warm.last_failed_col, Some(col_fail));
+
+                values[other] = 4.25;
+                let reads = Cell::new(0);
+                assert!(warm.static_still_fails(&|s| {
+                    reads.set(reads.get() + 1);
+                    assert_eq!(s, pivot);
+                    values[s]
+                }));
+                assert_eq!(reads.get(), 1);
+                // The lower entry is one. Equality must restore static LU,
+                // even when the previous stamp missed by just one ULP.
+                let limit = super::super::PIVOT_TOL;
+                for x in [0., 0.05, limit.next_down(), limit, 4.] {
+                    values[pivot] = x;
+                    let mut cold = make();
+                    cold.factor(&values)?;
+                    warm.update(0, None, |s| values[s])?;
+                    assert_eq!(warm.fallback, x < limit);
+                    assert_eq!(warm.fallback, cold.fallback);
+                    assert_eq!(warm.last_failed_col, cold.last_failed_col);
+                    assert_eq!(solve(&warm), solve(&cold));
+                }
+                assert!(!warm.fallback);
+                assert_eq!(warm.last_failed_col, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_zero_diagonal_recovers_when_a_predecessor_fills_it() -> Result<()> {
+        let pattern = dense_blocks(std::iter::once(3));
+        let mut warm = HelixLu::analyze_pattern(&pattern, None, 1)?;
+        let mut values = [2., 0., 0., 1., 0., 1., 0., 1., 2.];
+        warm.factor(&values)?;
+        assert_eq!(warm.last_failed_col, Some(1));
+        values[1] = 2.;
+        assert!(!warm.static_still_fails(&|s| values[s]));
+        warm.update(0, None, |s| values[s])?;
+        assert!(!warm.fallback);
+        let mut cold = HelixLu::analyze_pattern(&pattern, None, 1)?;
+        cold.factor(&values)?;
+        let solve = |lu: &HelixLu| {
+            let mut rhs = [0.7, -0.3, 1.1];
+            lu.solve(&mut rhs, &mut [0.; 3]);
+            rhs.map(f64::to_bits)
+        };
+        assert_eq!(solve(&warm), solve(&cold));
+        Ok(())
+    }
+
+    #[test]
     fn small_pivot_recovery_matches_fresh_static_factor() -> Result<()> {
         let pattern = CscPattern {
             n: 2,
@@ -2368,6 +3261,42 @@ mod tests {
     }
 
     #[test]
+    fn compact_sparse_events_match_serial_after_crossover_and_pivot_changes() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(3, 257));
+        let plan = HelixLu::newton_plan(&a)?;
+        let mut lu = HelixLu::from_newton_plan(plan, 1);
+        let mut stamp = [4., 1., 0., 2., -5., 1., -0., 1., 6.].repeat(257);
+        let mut reach = super::super::Reach::new(a.n);
+        let mut work = vec![0.; a.n];
+        let mut out = vec![0.; a.n];
+        for workers in [1, 12, 20] {
+            lu.set_workers(workers);
+            if workers == 1 {
+                lu.factor(&stamp)?;
+            } else {
+                stamp[9 * 64] *= -1.;
+                lu.update(1, Some(&[3 * 64]), |s| stamp[s])?;
+            }
+            assert!(lu.is_compact() && !lu.fallback);
+            for dense in [true, false] {
+                let mut rhs = vec![if dense { 1. } else { 0. }; a.n];
+                rhs[0] = -0.;
+                rhs[63] = 3.5;
+                rhs[64] = -2.;
+                rhs[a.n - 3] = f64::INFINITY; // Explicit zero multipliers remain live.
+                assert_eq!(lu.symbolic.solve_plan.sparse_rhs(&lu, &rhs), !dense);
+                let mut reference = rhs.clone();
+                lu.solve(&mut reference, &mut work);
+                work.fill(f64::NAN);
+                out.fill(f64::NAN);
+                lu.solve_activity(&rhs, &mut out, &mut work, &mut reach);
+                assert!(crate::sparse_lu::same_stamp(&reference, &out));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sparse_rhs_reaches_only_coupled_blocks_and_rejects_nonfinite_coupling() {
         let n = 512;
         let mut a = CscPattern {
@@ -2420,7 +3349,7 @@ mod tests {
     fn narrow_levels_and_fixed_k_jacobians_match_fresh_lu_at_zero_ulp() -> Result<()> {
         // Three panels per level, with enough fill to exceed even 20 work
         // grains near the root. Keep the factor above the compact limit.
-        const BLOCK: usize = 28;
+        const BLOCK: usize = 37;
         let n = BLOCK * 3 * WIDTH;
         let pattern = CscPattern {
             n,
@@ -2486,9 +3415,9 @@ mod tests {
 
     #[test]
     fn small_panel_refactor_keeps_the_worker_budget_and_solution_bits() {
-        // Independent two-node loads span several panels above the
-        // compact mask limit. A full refactor updates both levels.
-        let n = 384;
+        // Above the compact dimension limit but below the serial fill
+        // cutoff. A full refactor updates both levels.
+        let n = 4096 + 2;
         let pattern = CscPattern {
             n,
             col_ptr: (0..=n).map(|j| 2 * j).collect(),
@@ -2499,6 +3428,7 @@ mod tests {
             let mut lu = HelixLu::analyze(&pattern, &values, workers).unwrap();
             assert!(lu.levels[0].len() > 1);
             assert_eq!(lu.panel_workers(), 1);
+            assert_eq!(lu.solve_workers(), 1);
             assert_eq!(lu.workers, workers);
             lu.factor(&values).unwrap();
             let next = [3., -1., -1., 2.].repeat(n / 2);
@@ -2513,10 +3443,12 @@ mod tests {
 
     #[test]
     fn parallel_scatter_and_threshold_refactors_match_serial_bits() -> Result<()> {
-        // Twenty full panels per level. In each block the first predecessor
-        // skips row 3, while the next scatters into eight consecutive slots.
+        // Keep n above the u32 compact limit so this exercises panel scatter.
+        // The first predecessor skips row 3, while the next scatters into
+        // eight consecutive slots.
         const BLOCK: usize = 10;
-        let n = BLOCK * WIDTH * 20;
+        const PANELS: usize = 26;
+        let n = BLOCK * WIDTH * PANELS;
         let mut a = CscPattern {
             n,
             col_ptr: vec![0],
@@ -2544,7 +3476,7 @@ mod tests {
         let mut parallel = HelixLu::analyze_pattern(&a, None, 20)?;
         assert!(!parallel.is_compact());
         assert_eq!(parallel.panel_workers(), 20);
-        assert_eq!(parallel.levels[0].len(), 20);
+        assert_eq!(parallel.levels[0].len(), PANELS);
         // Use the independent compact product schedule as a scatter oracle.
         let block = CscPattern {
             n: BLOCK,
@@ -2653,7 +3585,8 @@ mod tests {
         assert_eq!(plan.off_count, 2);
         // Flatten the same symbolic columns for an independent serial
         // reference with no branch grouping or reordered RHS storage.
-        let compact = CompactPattern::new(&plan.perm, values.len(), |k| {
+        let (l, u) = plan.static_sizes;
+        let compact = CompactPattern::new(&plan.perm, l + u - plan.perm.len(), |k| {
             let (l, p) = plan.position[k];
             let panel = &plan.levels[l][p / WIDTH];
             (panel.column(p % WIDTH), panel.sources(p % WIDTH))
@@ -2703,10 +3636,10 @@ mod tests {
 
     #[test]
     fn parallel_levels_partial_reach_and_btf_rhs_agree_bit_for_bit() {
-        // Independent leaves inside an irreducible arrowhead block and a
-        // second diagonal block with a one-way coupling.
-        let n = 1024;
-        let hub = n - 2;
+        // Repeat the arrowhead and its one-way coupling to exceed the
+        // serial fill cutoff without partitioning a large block into trees.
+        const BLOCK: usize = 1024;
+        let n = 22 * BLOCK;
         let mut a = CscPattern {
             n,
             col_ptr: vec![0],
@@ -2714,10 +3647,12 @@ mod tests {
         };
         let mut v = Vec::new();
         for j in 0..n {
+            let first = j / BLOCK * BLOCK;
+            let hub = first + BLOCK - 2;
             let rows: Vec<_> = if j < hub {
                 vec![j, hub]
             } else if j == hub {
-                (0..=hub).collect()
+                (first..=hub).collect()
             } else {
                 vec![hub, j]
             };

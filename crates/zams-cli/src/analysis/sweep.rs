@@ -1,5 +1,6 @@
 use super::{run_point, DeckPlan, Flags, PhaseCounters, Result, Table};
 use crate::deck::ModelCache;
+use crate::wave::raw;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -12,6 +13,27 @@ struct Point {
     error: Option<String>,
 }
 
+// RAW headers are local to a plot. For stdout retain the numeric fields
+// until we know the union of the default signals across the whole sweep.
+struct WaveformRows {
+    prefix: String,
+    positions: Vec<usize>,
+    values: Vec<Option<f64>>,
+}
+
+// AC abbreviates these labels for a single signal. When layouts differ,
+// use the same probe suffix as the multi-signal table in lti::run.
+fn qualify_ac(columns: &mut [String]) {
+    if let [frequency, real, _, magnitude, phase] = columns {
+        if frequency == "frequency_hz" && magnitude == "magnitude" {
+            if let Some(suffix) = real.strip_prefix("real") {
+                magnitude.push_str(suffix);
+                phase.push_str(suffix);
+            }
+        }
+    }
+}
+
 // Keep the formatted rows in their point buffers until all points succeed.
 #[derive(Default)]
 struct Output {
@@ -19,6 +41,9 @@ struct Output {
     osdi_warnings: BTreeSet<String>,
     columns: Vec<String>,
     rows: Vec<String>,
+    waveform_rows: Vec<WaveformRows>,
+    waveform_columns: BTreeMap<String, usize>,
+    raw: Vec<raw::Destination>,
     mc_files: Vec<std::path::PathBuf>,
 }
 
@@ -52,6 +77,39 @@ impl Table {
 }
 
 impl Output {
+    fn waveform_positions(&mut self, mut columns: Vec<String>) -> Vec<usize> {
+        if self.columns.is_empty() {
+            self.columns = columns;
+            return (0..self.columns.len()).collect();
+        }
+        if self.columns == columns {
+            return (0..columns.len()).collect();
+        }
+        if self.waveform_columns.is_empty() {
+            qualify_ac(&mut self.columns);
+            self.waveform_columns.extend(
+                self.columns
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, name)| (name, i)),
+            );
+        }
+        qualify_ac(&mut columns);
+        columns
+            .into_iter()
+            .map(|column| {
+                *self
+                    .waveform_columns
+                    .entry(column)
+                    .or_insert_with_key(|name| {
+                        self.columns.push(name.clone());
+                        self.columns.len() - 1
+                    })
+            })
+            .collect()
+    }
+
     fn commit(&mut self, point: Point) -> Result<()> {
         let table = point.table;
         let (before, after) = table.diagnostics.split_at(table.columns_at);
@@ -63,7 +121,14 @@ impl Output {
             }
         }
         err.write_all(before)?;
-        if self.columns.is_empty() {
+        if let Some(values) = table.waveform_rows {
+            let positions = self.waveform_positions(table.columns);
+            self.waveform_rows.push(WaveformRows {
+                prefix: table.prefix,
+                positions,
+                values,
+            });
+        } else if self.columns.is_empty() {
             self.columns = table.columns;
         } else if !table.columns.is_empty() && self.columns != table.columns {
             return Err("inconsistent sweep output columns".into());
@@ -71,6 +136,18 @@ impl Output {
         err.write_all(after)?;
         if let Some(error) = point.error {
             return Err(error.into());
+        }
+        if !self.raw.is_empty() {
+            let mut plots = table.raw.ok_or("missing RAW plot")?.finish()?;
+            if let Some(op) = table.op_raw {
+                plots.extend(op.finish()?);
+            }
+            if plots.len() != self.raw.len() {
+                return Err("missing RAW plot".into());
+            }
+            for (dest, plot) in self.raw.iter_mut().zip(plots) {
+                dest.file.write_all(&plot.into_inner())?;
+            }
         }
         for path in &table.mc_files {
             io::copy(
@@ -144,6 +221,7 @@ impl Output {
             write!(out, "{{{schema}\"columns\":[")?;
         }
         let mut quoted = String::new();
+        let width = self.columns.len();
         for (i, column) in axes.into_iter().chain(self.columns).enumerate() {
             if i != 0 {
                 out.write_all(b",")?;
@@ -167,6 +245,24 @@ impl Output {
             }
             out.write_all(rows.as_bytes())?;
         }
+        for (i, plot) in self.waveform_rows.into_iter().enumerate() {
+            let mut table = Table {
+                json,
+                prefix: plot.prefix,
+                ..Default::default()
+            };
+            let mut row = vec![None; width];
+            for fields in plot.values.chunks_exact(plot.positions.len()) {
+                for (&index, &value) in plot.positions.iter().zip(fields) {
+                    row[index] = value;
+                }
+                table.numeric_row(row.iter().copied());
+            }
+            if json && i != 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(table.rows.as_bytes())?;
+        }
         for (i, path) in self.mc_files.into_iter().chain(envelope_files).enumerate() {
             if json && i != 0 {
                 out.write_all(b",")?;
@@ -182,7 +278,8 @@ impl Output {
         } else if let Some(counts) = self.counters {
             eprintln!("phase_counters={}", counts.stderr_json());
         }
-        Ok(out.flush()?)
+        out.flush()?;
+        raw::Destination::publish_all(self.raw)
     }
 }
 
@@ -225,6 +322,7 @@ pub(super) fn run(
     flags: &Flags,
     json: bool,
     budget: usize,
+    requests: Vec<raw::Request>,
 ) -> Result<()> {
     let mismatch = super::mismatch(command);
     let screening = mismatch || command == "sens";
@@ -244,9 +342,34 @@ pub(super) fn run(
         .transpose()?;
     // Stage one envelope table per deck point until the whole sweep succeeds.
     let envelope_dir = (command == "envlp").then(crate::Scratch::new).transpose()?;
+    // Keep one group per solve, with destinations in the same order as
+    // the buffers committed above. An OP alone is the primary analysis.
+    let (mut op_requests, mut requests): (Vec<_>, Vec<_>) = requests
+        .into_iter()
+        .partition(|r| r.target == raw::Target::Op);
+    if requests.is_empty() {
+        requests = std::mem::take(&mut op_requests);
+    }
+    let requests: std::sync::Arc<[_]> = requests.into();
+    let op_requests: std::sync::Arc<[_]> = op_requests.into();
+    let mut paths = BTreeSet::new();
+    let mut output = Output::default();
+    for request in requests.iter().chain(op_requests.iter()) {
+        let path = crate::output_path(request.file.as_ref())?;
+        if !paths.insert(path.clone()) {
+            return Err(format!("duplicate output {}", path.display()).into());
+        }
+        output.raw.push(raw::Destination::new(path)?);
+    }
     let axes = plan.template.axes();
+    let default_waveform =
+        count > 1 && !flags.contains_key("--probe") && requests.iter().any(raw::Request::all);
     let point = |i, cache: &ModelCache| {
         let mut table = Table {
+            run: i,
+            requests: requests.clone(),
+            op_requests: op_requests.clone(),
+            waveform_rows: default_waveform.then(Vec::new),
             json,
             screening_limit,
             counters: flags
@@ -263,10 +386,15 @@ pub(super) fn run(
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
+            for path in &paths {
+                if deck.inputs.contains(path) {
+                    return Err(format!("output would overwrite input {}", path.display()).into());
+                }
+            }
             // Device tables report the selected instances in binding order.
             // Other analyses report the loaded descriptors in library order.
             if !matches!(command, "op" | "gm-id")
-                && (command != "dc" || flags.contains_key("--probe"))
+                && (command != "dc" || flags.contains_key("--probe") || !paths.is_empty())
             {
                 let transient =
                     command == "mc" && flags.get("--analysis").is_some_and(|a| a == "tran");
@@ -319,7 +447,6 @@ pub(super) fn run(
         }
     };
 
-    let mut output = Output::default();
     if outer <= 1 {
         for i in 0..count {
             output.commit(point(i, &plan.models))?;

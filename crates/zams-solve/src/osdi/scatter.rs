@@ -14,10 +14,11 @@ pub(super) fn batch_size_for_devices(n: usize) -> usize {
     }
 }
 
-// Consume stamps in small tiles while their loader targets are still hot.
+// Schedule callbacks independently of the floating-point reduction tree.
 // The private sums and their reduction boundaries span the entire batch.
-const EVAL_DEVICES: usize = 16;
-const MIN_PARALLEL_DEVICES: usize = 24;
+pub(super) const EVAL_DEVICES: usize = 16;
+const MAX_TILES: usize = 64 / EVAL_DEVICES;
+const MIN_PARALLEL_DEVICES: usize = 128;
 const PRIVATE: u32 = 1 << 31;
 const REACTIVE: u32 = 1 << 31; // source descriptor, independent of destination flags
 const FIRST: u32 = 1 << 30;
@@ -70,6 +71,8 @@ impl JacobianSources {
 #[derive(Debug, Default)]
 struct BatchPlan {
     color: usize,
+    predecessors: usize,
+    followers: Vec<usize>,
     // Both streams use compact local order. A private flow destination
     // still reads the original global voltage, never the private sum index.
     voltage: Vec<u32>,
@@ -95,90 +98,67 @@ struct Batch {
 struct ColorSize {
     batches: usize,
     devices: usize,
+    fused_with_previous: bool,
 }
 
 impl ColorSize {
+    fn wide(&self) -> bool {
+        self.batches > 1 && self.devices >= MIN_PARALLEL_DEVICES
+    }
+
     fn parallel(&self, workers: usize) -> bool {
-        workers > 1 && self.batches > 1 && self.devices >= MIN_PARALLEL_DEVICES
+        workers > 1 && self.wide()
     }
 }
 
 type Stamp<'a> = Option<zams_osdi::InstanceEvalOutput<'a>>;
 
-// Each slot owns its stamp storage between calls. During a pass it also
-// holds the disjoint slices for that batch, including its local LTE output.
-// Only the lane claiming this index locks it, so no lock is shared by
-// competing workers. The same slot survives through deferred scatter.
+// Callback tasks own disjoint device slices. A color barrier then hands
+// all their stamps back to a single writer for each reduction batch.
 pub(super) type Stamps = Vec<Mutex<Tile<'static>>>;
 
 pub(super) struct Tile<'a> {
     stamps: Vec<Stamp<'a>>,
+    extra: Vec<Vec<Stamp<'a>>>,
+    counts: [(u64, u64); MAX_TILES],
     work: Option<Work<'a>>,
 }
 
 struct Work<'a> {
-    devs: &'a mut [Instance],
-    native: &'a mut [OsdiArena],
     batch: &'a mut Batch,
-    bypass: Option<BypassSlice<'a>>,
     local: &'a mut [f64],
+    pending: usize,
 }
 
 impl Tile<'_> {
     #[cfg(test)]
     pub(super) fn is_idle(&self) -> bool {
-        self.work.is_none() && self.stamps.is_empty()
+        self.work.is_none() && self.stamps.is_empty() && self.extra.iter().all(Vec::is_empty)
     }
 
-    fn evaluate(
-        &mut self,
-        first: usize,
-        dst: &Targets<'_>,
-        request: &DeviceEvaluation<'_>,
-    ) -> Result<()> {
-        let Work {
-            devs,
-            native,
-            batch,
-            local,
-            bypass,
-        } = self.work.as_mut().unwrap();
+    fn scatter(&mut self, dst: &Targets<'_>, request: &DeviceEvaluation<'_>) {
+        let Work { batch, local, .. } = self.work.as_mut().unwrap();
         batch.hits = 0;
         batch.checked = 0;
-        for (part, (devs, native)) in devs
-            .chunks_mut(EVAL_DEVICES)
-            .zip(std::mem::take(native).chunks_mut(EVAL_DEVICES))
-            .enumerate()
-        {
-            let offset = part * EVAL_DEVICES;
-            if let Some(cache) = bypass {
-                let (hits, checked) = batch.plan.evaluate_bypass(
-                    offset,
-                    devs,
-                    native,
-                    cache.take(devs.len()),
-                    &mut self.stamps,
-                    request,
-                )?;
-                batch.hits += hits;
-                batch.checked += checked;
-            } else {
-                batch.plan.evaluate(
-                    first + offset,
-                    offset,
-                    devs,
-                    native,
-                    &mut self.stamps,
-                    request,
-                )?;
-            }
-            if batch.plan.color == 0 {
-                let _scatter = crate::profiling::Stage::Scatter.enter();
-                batch.scatter(offset, &self.stamps, local, dst, request);
-                self.stamps.clear();
-            }
+        for (part, stamps) in std::iter::once(&self.stamps).chain(&self.extra).enumerate() {
+            batch.hits += self.counts[part].0;
+            batch.checked += self.counts[part].1;
+            batch.scatter(part * EVAL_DEVICES, stamps, local, dst, request);
         }
-        Ok(())
+    }
+
+    fn release(self) -> Tile<'static> {
+        // Stamps borrow arena scratch. Only empty storage crosses passes.
+        fn clear(mut v: Vec<Stamp<'_>>) -> Vec<Stamp<'static>> {
+            v.clear();
+            v.into_iter().map(|_| None).collect()
+        }
+        Tile {
+            stamps: clear(self.stamps),
+            extra: self.extra.into_iter().map(clear).collect(),
+            counts: [(0, 0); MAX_TILES],
+            work: None,
+        }
     }
 }
 
@@ -188,9 +168,6 @@ pub(super) struct Colors {
     batches: Vec<Batch>,
     order: Arc<[usize]>,
     color_sizes: Arc<[ColorSize]>,
-    // Stable (batch, subtotal) references in netlist order.
-    merge: Arc<[(usize, usize)]>,
-    merge_offsets: Arc<[usize]>,
     clear_jr: Arc<[usize]>,
     clear_charge: Arc<[usize]>,
 }
@@ -246,8 +223,9 @@ struct Targets<'a> {
 }
 impl Targets<'_> {
     unsafe fn write(&self, field: Field, dst: usize, v: [f64; 3], first: bool) {
-        // SAFETY: run dispatches batches of a single certified color. Private
-        // sums are merged only after all workers have released their borrows.
+        // SAFETY: writers within a color are disjoint. Across colors a join
+        // or the follower's mutex orders every pair of conflicting writes.
+        // Private sums are merged only after all workers have joined.
         unsafe {
             match field {
                 Flow => {
@@ -273,6 +251,10 @@ impl Targets<'_> {
 }
 
 impl BatchPlan {
+    fn binding(&self, i: usize) -> &[u32] {
+        &self.voltage[self.device_offsets[i][0]..self.device_offsets[i + 1][0]]
+    }
+
     fn evaluate_bypass<'a>(
         &self,
         offset: usize,
@@ -285,7 +267,7 @@ impl BatchPlan {
         let base = stamps.len();
         let mut misses = [const { None }; EVAL_DEVICES];
         let mut entries = [const { None }; EVAL_DEVICES];
-        let mut count = 0;
+        let mut mask = 0u32;
         // Keep stamps in device order, even when a later color retains
         // several tiles. Only the native lane list is compacted.
         for (k, (d, arena)) in devs.iter_mut().zip(native).enumerate() {
@@ -295,20 +277,17 @@ impl BatchPlan {
             } else {
                 stamps.push(None);
                 entries[k] = Some(entry);
-                misses[count] = Some((k, arena));
-                count += 1;
+                misses[k] = Some(arena);
+                mask |= 1 << k;
             }
         }
-        let hits = (devs.len() - count) as u64;
+        let hits = (devs.len() - mask.count_ones() as usize) as u64;
         let mut checked = 0;
-        if count != 0 {
+        if mask != 0 {
             OsdiArena::eval_mapped_batch_indexed(
-                misses.into_iter().take(count).flatten(),
+                OsdiArena::packed_lanes(&mut misses, mask),
                 request.x,
-                |k| {
-                    let i = offset + k;
-                    &self.voltage[self.device_offsets[i][0]..self.device_offsets[i + 1][0]]
-                },
+                |k| self.binding(offset + k),
                 request.t,
                 request.flags,
                 request.gmin,
@@ -328,19 +307,21 @@ impl BatchPlan {
         Ok((hits, checked))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate<'a>(
         &self,
         first: usize,
+        taylor: &'a mut [Option<StrictDevice>],
         offset: usize,
         devs: &mut [Instance],
         native: &'a mut [OsdiArena],
         stamps: &mut Vec<Stamp<'a>>,
         request: &DeviceEvaluation<'_>,
-    ) -> Result<()> {
+    ) -> Result<(u64, u64)> {
         let bindings = self.device_offsets[offset..=offset + native.len()]
             .windows(2)
             .map(|pair| &self.voltage[pair[0][0]..pair[1][0]]);
-        if request.trial.is_none() {
+        if request.trial.is_none() && taylor.is_empty() {
             return OsdiArena::eval_mapped_batch(
                 native,
                 request.x,
@@ -351,13 +332,35 @@ impl BatchPlan {
                 request.mapped_stamp(),
                 |out| stamps.push(Some(out)),
             )
+            .map(|()| (0, 0))
             .map_err(native_error);
         }
-        // A trial can substitute anchors or change limiter flags per device.
-        for (j, ((dev, arena), rows)) in devs.iter_mut().zip(native).zip(bindings).enumerate() {
-            stamps.push(request.evaluate_trial(first + j, arena, dev, Some(rows))?);
+        let base = stamps.len();
+        stamps.resize_with(base + native.len(), || None);
+        let mut active = TrialBatch::default();
+        let mut hits = 0;
+        let mut moved_hits = 0;
+        let mut slots = taylor.iter_mut();
+        for (j, (d, arena)) in devs.iter_mut().zip(native).enumerate() {
+            let slot = slots.next();
+            if request.apply_affine(first + j, d) {
+                continue;
+            }
+            if let Some((anchor, moved)) = slot.and_then(|s| request.taylor_sample(s, arena, d)) {
+                hits += 1;
+                moved_hits += u64::from(moved);
+                stamps[base + j] = Some(anchor.output(arena));
+            } else {
+                active.push(j, d, arena);
+            }
         }
-        Ok(())
+        active.evaluate(
+            request,
+            first,
+            |j| self.binding(offset + j),
+            |j, out| stamps[base + j] = Some(out),
+        )?;
+        Ok((hits, moved_hits))
     }
 
     #[inline]
@@ -365,7 +368,7 @@ impl BatchPlan {
         &self,
         j: usize,
         out: &zams_osdi::InstanceEvalOutput<'_>,
-        local: Option<&mut [f64]>,
+        batch_charge: Option<&mut [f64]>,
         jac: bool,
         combined: Option<f64>,
         add: &mut F,
@@ -383,8 +386,8 @@ impl BatchPlan {
         );
         // Each field is independent. Keep the compact rows and the CSC
         // streams in their own original order, including duplicate slots.
-        if let Some(charges) = local {
-            charges.copy_from_slice(out.q);
+        if let Some(charges) = batch_charge {
+            charges[start..end].copy_from_slice(out.q);
         }
         for (k, row) in rows.iter().enumerate() {
             let current = out.f[k];
@@ -466,7 +469,7 @@ impl Batch {
     ) {
         let endpoint = dst.endpoint;
         let limit = dst.limit;
-        let fresh = request.trial.is_none();
+        let fresh = !request.latent;
         let jac = request.need_jacobian;
         let combined = request.combined;
         if offset == 0 {
@@ -482,18 +485,19 @@ impl Batch {
         let mut add = |f, s: u32, v: [f64; 3]| {
             if s & PRIVATE != 0 {
                 let sum = &mut self.sums[(s & !(PRIVATE | FIRST)) as usize];
-                if fresh && s & FIRST != 0 {
-                    // Match accumulation into a zeroed buffer, even for -0.
-                    *sum = v.map(|x| 0. + x);
-                    return;
-                }
-                sum[0] += v[0];
+                // Initialize only the lanes consumed by this pass. As with
+                // public slots, the first addition must start at positive zero.
+                let first = fresh && s & FIRST != 0;
+                let accumulate = |old: &mut f64, value| {
+                    *old = if first { 0. + value } else { *old + value };
+                };
+                accumulate(&mut sum[0], v[0]);
                 if matches!(f, Flow | Charge) {
                     if limit {
-                        sum[1] += v[1];
+                        accumulate(&mut sum[1], v[1]);
                     }
                     if endpoint && f == Flow {
-                        sum[2] += v[2];
+                        accumulate(&mut sum[2], v[2]);
                     }
                 }
             } else {
@@ -508,8 +512,6 @@ impl Batch {
             let Some(out) = stamp else {
                 continue;
             };
-            let [start, ..] = plan.device_offsets[j];
-            let [end, ..] = plan.device_offsets[j + 1];
             self.limited |= out.limited;
             if let Some(h) = out.bound_step {
                 self.bound = self.bound.min(h);
@@ -517,7 +519,7 @@ impl Batch {
             plan.scatter_device(
                 j,
                 out,
-                endpoint.then(|| &mut local[start..end]),
+                endpoint.then_some(&mut *local),
                 jac,
                 combined,
                 &mut add,
@@ -530,10 +532,6 @@ impl Colors {
     #[cfg(test)]
     fn new(devices: &[Arc<InstanceSlots>], n: usize, nr: usize, nq: usize) -> Option<Self> {
         Self::build(devices, n, nr, nq)
-    }
-
-    pub(super) fn grain(&self) -> usize {
-        self.batch_size
     }
 
     pub(super) fn build(
@@ -678,17 +676,41 @@ impl Colors {
             }
             batches.push(batch);
         }
+        let mut sizes = vec![ColorSize::default(); num_colors];
+        for batch in &batches {
+            let size = &mut sizes[batch.color];
+            size.batches += 1;
+            // The final offset is a sentinel. Count a partial tail exactly.
+            size.devices += batch.device_offsets.len() - 1;
+        }
+        // Pair adjacent wide colors. The greedy coloring guarantees that each
+        // batch in the second color conflicts with at least one in the first.
+        for i in 1..sizes.len() {
+            sizes[i].fused_with_previous =
+                !sizes[i - 1].fused_with_previous && sizes[i - 1].wide() && sizes[i].wide();
+        }
         // Identify the first writer in dispatch order. All-active passes
         // can initialize these slots directly and clear only the unowned
         // slots. Shared slots have a separate first writer at merge time.
         let mut seen = vec![false; last.len()];
         let mut ids: Vec<_> = (0..batches.len()).collect();
         ids.sort_by_key(|&b| batches[b].color);
+        last.fill(usize::MAX);
+        let mut predecessors = Vec::new();
         for &id in &ids {
+            let color = batches[id].color;
+            let fused = sizes[color].fused_with_previous;
             let mut mark = |field: Field, dst: &mut u32| {
-                if *dst & PRIVATE == 0
-                    && !std::mem::replace(&mut seen[base[field as usize] + *dst as usize], true)
-                {
+                if *dst & PRIVATE != 0 {
+                    return;
+                }
+                let k = base[field as usize] + *dst as usize;
+                let prev = std::mem::replace(&mut last[k], id);
+                if fused && prev != usize::MAX && prev != id {
+                    predecessors.push(prev);
+                }
+                if prev == usize::MAX {
+                    seen[k] = true;
                     *dst |= FIRST;
                 }
             };
@@ -704,6 +726,19 @@ impl Colors {
             }
             for dst in &mut batch.jq {
                 mark(ChargeJac, dst);
+            }
+            if fused {
+                // A batch may share several fields and slots with a writer.
+                // Earlier colors have already joined before this pair starts.
+                predecessors.sort_unstable();
+                predecessors.dedup();
+                for prev in predecessors.drain(..) {
+                    if batches[prev].color == color - 1 {
+                        batches[prev].followers.push(id);
+                        batches[id].predecessors += 1;
+                    }
+                }
+                assert!(batches[id].predecessors > 0);
             }
         }
         // Private sums merge in netlist order, independent of coloring.
@@ -723,25 +758,7 @@ impl Colors {
         let clear_charge = (0..n)
             .filter(|&k| seen[k] && !seen[base[Charge as usize] + k])
             .collect();
-        let mut sizes = vec![ColorSize::default(); num_colors];
-        for batch in &batches {
-            let size = &mut sizes[batch.color];
-            size.batches += 1;
-            // The final offset is a sentinel. Count a partial tail exactly.
-            size.devices += batch.device_offsets.len() - 1;
-        }
-        let merge: Vec<_> = batches
-            .iter()
-            .enumerate()
-            .flat_map(|(b, batch)| (0..batch.shared.len()).map(move |s| (b, s)))
-            .collect();
-        // A single lane visits all subtotals in original batch order,
-        // including on bypass passes. No destination sort or worker barrier.
-        let mut merge_offsets = vec![0];
-        merge_offsets.push(merge.len());
         Some(Self {
-            merge: merge.into(),
-            merge_offsets: merge_offsets.into(),
             batch_size,
             color_sizes: sizes.into(),
             clear_jr,
@@ -761,18 +778,37 @@ impl Colors {
         })
     }
 
+    pub(super) fn endpoint_binding(&self, i: usize) -> (usize, &[u32]) {
+        let plan = &self.batches[i / self.batch_size].plan;
+        let j = i % self.batch_size;
+        (
+            plan.charge.start + plan.device_offsets[j][0],
+            plan.binding(j),
+        )
+    }
+
     pub(super) fn stamps(&self) -> Stamps {
         self.batches
             .iter()
             .map(|batch| {
                 let count = batch.plan.device_offsets.len() - 1;
-                // Only later colors must retain every stamp until their barrier.
+                // The first buffer retains the original color allocation.
+                // Every additional callback tile has its own writable storage.
                 let stamps = Vec::with_capacity(if batch.plan.color == 0 {
                     count.min(EVAL_DEVICES)
                 } else {
                     count
                 });
-                Mutex::new(Tile { stamps, work: None })
+                let extra = (EVAL_DEVICES..count)
+                    .step_by(EVAL_DEVICES)
+                    .map(|i| Vec::with_capacity((count - i).min(EVAL_DEVICES)))
+                    .collect();
+                Mutex::new(Tile {
+                    stamps,
+                    extra,
+                    counts: [(0, 0); MAX_TILES],
+                    work: None,
+                })
             })
             .collect()
     }
@@ -829,6 +865,7 @@ impl Colors {
         arenas: &mut [OsdiArena],
         slots: &mut Stamps,
         mut bypass: Option<BypassSlice<'_>>,
+        taylor: Option<&mut [Option<StrictDevice>]>,
         charge: &mut [f64],
         buffers: Buffers<'_>,
         workers: usize,
@@ -837,76 +874,114 @@ impl Colors {
     ) -> Result<(bool, f64, u64, u64)> {
         let dst = self.targets(buffers, endpoint, request);
         let size = self.batch_size;
+        assert!(size.is_multiple_of(EVAL_DEVICES) && size / EVAL_DEVICES <= MAX_TILES);
         assert_eq!(devices.len(), arenas.len());
         assert_eq!(devices.len().div_ceil(size), slots.len());
         let mut rest = charge;
-        let mut jobs = devices
-            .chunks_mut(size)
-            .zip(arenas.chunks_mut(size))
-            .zip(&mut self.batches);
-        // Map in place over identical layouts. Attach each exclusive borrow
-        // once, so subsequent colors can index the same tiles directly.
+        let mut batches = self.batches.iter_mut();
         let mut tiles: Vec<_> = std::mem::take(slots)
             .into_iter()
             .map(|slot| {
-                let ((devs, native), batch) = jobs.next().unwrap();
+                let batch = batches.next().unwrap();
                 let (local, tail) = std::mem::take(&mut rest).split_at_mut(batch.plan.charge.len());
                 rest = tail;
+                let slot = slot.into_inner().unwrap();
                 Mutex::new(Tile {
-                    stamps: slot.into_inner().unwrap().stamps,
+                    stamps: slot.stamps,
+                    extra: slot.extra,
+                    counts: slot.counts,
                     work: Some(Work {
-                        bypass: bypass.as_mut().map(|cache| cache.take(devs.len())),
-                        devs,
-                        native,
+                        pending: batch.plan.predecessors,
                         batch,
                         local,
                     }),
                 })
             })
             .collect();
+        let native_chunks = arenas.chunks_mut(EVAL_DEVICES);
+        let mut taylor = taylor.unwrap_or_default().chunks_mut(EVAL_DEVICES);
         let result = (|| {
-            // Color zero has disjoint public slots and consumes its stamps
-            // immediately on the evaluating worker.
-            parallel_tiles(&mut tiles, None, workers, |id, tile| {
-                tile.evaluate(id * size, &dst, request)
-            })?;
+            let outputs = tiles.iter_mut().flat_map(|slot| {
+                let tile = slot.get_mut().unwrap();
+                let plan = &*tile.work.as_ref().unwrap().batch.plan;
+                std::iter::once(&mut tile.stamps)
+                    .chain(&mut tile.extra)
+                    .zip(&mut tile.counts)
+                    .map(move |(stamps, counts)| (plan, stamps, counts))
+            });
+            let jobs = devices
+                .chunks_mut(EVAL_DEVICES)
+                .zip(native_chunks)
+                .zip(outputs)
+                .enumerate()
+                .map(|(i, ((devs, native), output))| {
+                    let cache = bypass.as_mut().map(|cache| cache.take(devs.len()));
+                    (
+                        i * EVAL_DEVICES,
+                        devs,
+                        native,
+                        output,
+                        cache,
+                        taylor.next().unwrap_or_default(),
+                    )
+                });
+            parallel_jobs(
+                jobs,
+                workers,
+                |(first, devs, native, (plan, stamps, counts), cache, slots)| {
+                    let offset = first % size;
+                    if let Some(cache) = cache {
+                        *counts =
+                            plan.evaluate_bypass(offset, devs, native, cache, stamps, request)?;
+                    } else {
+                        *counts =
+                            plan.evaluate(first, slots, offset, devs, native, stamps, request)?;
+                    }
+                    Ok(())
+                },
+            )?;
             let _scatter = crate::profiling::Stage::Scatter.enter();
             let mut order = &self.order[..];
-            for (color, size) in self.color_sizes.iter().enumerate() {
+            for size in &*self.color_sizes {
                 let (ids, tail) = order.split_at(size.batches);
                 order = tail;
-                if color == 0 {
+                if !size.parallel(workers) {
+                    for &id in ids {
+                        tiles[id].get_mut().unwrap().scatter(&dst, request);
+                    }
                     continue;
                 }
-                // FIRST flags and public sums require a barrier per color.
-                // Amortize wakeups over two batches for cheaper scatter work.
-                let lanes = if size.parallel(workers) {
-                    workers.min(size.batches.div_ceil(2).max(2))
-                } else {
-                    1
-                };
-                parallel_tiles(&mut tiles, Some(ids), lanes, |_, tile| {
-                    let job = tile.work.as_mut().unwrap();
-                    job.batch.scatter(0, &tile.stamps, job.local, &dst, request);
+                if size.fused_with_previous {
+                    continue;
+                }
+                parallel_tile_ids(ids.len(), workers, |i| {
+                    let mut tile = tiles[ids[i]].lock().unwrap();
+                    tile.scatter(&dst, request);
+                    // Only first-color batches take a second lock. The last
+                    // predecessor sees every earlier writer's release and
+                    // scatters this follower exactly once, without waiting
+                    // for unrelated batches or waking the pool again.
+                    for &id in &tile.work.as_ref().unwrap().batch.plan.followers {
+                        let mut follower = tiles[id].lock().unwrap();
+                        let pending = &mut follower.work.as_mut().unwrap().pending;
+                        *pending -= 1;
+                        if *pending == 0 {
+                            follower.scatter(&dst, request);
+                        }
+                    }
                     Ok(())
                 })?;
             }
             Ok(())
         })();
-        // Drop all borrows even after a failed callback. Clear non-dropping
-        // stamps in O(1) and reuse both levels of storage in place.
         *slots = tiles
             .into_iter()
             .map(|tile| {
-                let mut stamps = tile
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stamps;
-                stamps.clear();
-                Mutex::new(Tile {
-                    stamps: stamps.into_iter().map(|_| None).collect(),
-                    work: None,
-                })
+                Mutex::new(
+                    tile.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .release(),
+                )
             })
             .collect();
         result?;
@@ -922,7 +997,7 @@ impl Colors {
     ) -> Targets<'a> {
         let _scatter = crate::profiling::Stage::Scatter.enter();
         let limit = request.mode.limit;
-        if request.trial.is_none() {
+        if !request.latent {
             for &s in &*self.clear_charge {
                 buffers.charge[s] = 0.;
             }
@@ -952,25 +1027,21 @@ impl Colors {
         dst: &Targets<'_>,
         request: &DeviceEvaluation<'_>,
     ) -> (bool, f64, u64, u64) {
+        let mut limited = false;
+        let mut bound = f64::INFINITY;
+        let mut hits = 0;
+        let mut checked = 0;
         let jac = request.need_jacobian;
         let combined = request.combined.is_some();
-        let fresh = request.trial.is_none();
-        for range in self.merge_offsets.windows(2) {
-            for &(b, i) in &self.merge[range[0]..range[1]] {
-                let batch = &self.batches[b];
-                let (f, s) = batch.plan.shared[i];
-                let v = batch.sums[i];
+        let fresh = !request.latent;
+        for batch in &self.batches {
+            // Batches and their private sums already follow netlist order.
+            for (&(f, s), &v) in batch.plan.shared.iter().zip(&batch.sums) {
                 if matches!(f, Flow | Charge) || jac && (f != ChargeJac || !combined) {
                     // SAFETY: all colors have joined and this is the only writer.
                     unsafe { dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0) }
                 }
             }
-        }
-        let mut limited = false;
-        let mut bound = f64::INFINITY;
-        let mut hits = 0;
-        let mut checked = 0;
-        for batch in &self.batches {
             limited |= batch.limited;
             bound = bound.min(batch.bound);
             hits += batch.hits;
@@ -991,17 +1062,56 @@ fn color_grain_counts_actual_devices_in_partial_batches() {
             columns: vec![],
         })
     };
-    // Batches 0 and 1 conflict. The tail joins batch 0 in the first color.
     for tail in [7, 8] {
         let mut devices = vec![device(0); 32];
         devices.resize(32 + tail, device(1));
         let colors = Colors::new(&devices, 2, 0, 0).unwrap();
         assert_eq!(&*colors.order, &[0, 2, 1]);
+        assert_eq!(colors.color_sizes[0].devices, 16 + tail);
+        assert!(!colors.color_sizes[0].parallel(20));
+    }
+    // Batches 0 and 1 conflict. The tail joins three full 32-device batches.
+    for tail in [31, 32] {
+        let mut devices = vec![device(0); 64];
+        devices.resize(96, device(1));
+        devices.resize(128, device(2));
+        devices.resize(128 + tail, device(3));
+        let colors = Colors::new(&devices, 4, 0, 0).unwrap();
+        assert_eq!(&*colors.order, &[0, 2, 3, 4, 1]);
         let first = &colors.color_sizes[0];
-        assert_eq!(first.devices, 16 + tail);
+        assert_eq!(first.devices, 96 + tail);
         assert!(!first.parallel(1));
-        assert_eq!(first.parallel(20), tail == 8);
+        assert_eq!(first.parallel(20), tail == 32);
         assert!(!colors.color_sizes[1].parallel(20));
+    }
+}
+
+#[test]
+fn fused_colors_wait_for_all_public_writers_within_each_pair() {
+    // Each second-color batch shares flow and JR with one predecessor,
+    // projected charge and JQ with the other. Repeated slots count once.
+    let mut devices = Vec::new();
+    for id in 0..8 {
+        let row = id % 2;
+        let charge = row ^ ((id / 2) % 2);
+        let device = Arc::new(InstanceSlots {
+            rows: Arc::from([row]),
+            charge_rows: vec![Node(charge)],
+            static_slots: vec![(0, row)],
+            charge_slots: vec![(0, charge)],
+            columns: vec![row],
+        });
+        devices.resize(devices.len() + 64, device);
+    }
+    let colors = Colors::new(&devices, 2, 2, 2).unwrap();
+    assert_eq!(colors.color_sizes.len(), 4);
+    for first in [0, 4] {
+        assert!(!colors.color_sizes[first / 2].fused_with_previous);
+        assert!(colors.color_sizes[first / 2 + 1].fused_with_previous);
+        for id in first..first + 2 {
+            assert_eq!(colors.batches[id].plan.followers, [first + 2, first + 3]);
+            assert_eq!(colors.batches[id + 2].plan.predecessors, 2);
+        }
     }
 }
 
@@ -1248,6 +1358,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
     .collect();
     let request = DeviceEvaluation {
         trial: None,
+        latent: false,
         x: &[],
         t: 0.,
         flags: abi::ANALYSIS_TRAN | abi::ENABLE_LIM,
@@ -1295,10 +1406,8 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         checked_time_bits: None,
     };
     let request = DeviceEvaluation {
-        trial: Some(TrialEvaluation {
-            state: &state,
-            exact: false,
-        }),
+        trial: Some(&state),
+        latent: true,
         combined: Some(2.),
         ..request
     };

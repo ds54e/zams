@@ -4,10 +4,23 @@ use crate::Result;
 use std::path::Path;
 use zams_solve::{SourceLine, SpiceLine};
 
-#[derive(Default)]
+// These directives describe ngspice's output plan. They never open a file,
+// change the process or override explicit CLI output/probe selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Save(Vec<String>),
+    Write { file: String, vectors: Vec<String> },
+    Wrdata { file: String, vectors: Vec<String> },
+    Set(Vec<(String, Option<String>)>),
+    Quit,
+}
+
 pub(crate) struct ControlBlock {
+    pub(super) opening: usize,
     pub cards: Vec<(String, SourceLine)>,
-    pub(super) first_run: Option<usize>,
+    first_run: Option<usize>,
+    // Position between solver cards, including consecutive runs.
+    outputs: Vec<(usize, SourceLine, Output)>,
 }
 
 // Check order when replaying cached includes, in expanded deck order. Options
@@ -16,6 +29,8 @@ pub(crate) struct ControlBlock {
 pub(crate) struct ControlState {
     pub present: bool,
     started: bool,
+    card_count: usize,
+    pub outputs: Vec<(usize, SourceLine, Output)>,
 }
 
 impl ControlState {
@@ -25,7 +40,11 @@ impl ControlState {
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
         }
-        self.started |= block.first_run.is_some();
+        self.outputs
+            .extend(block.outputs.iter().map(|(index, source, output)| {
+                (self.card_count + index, source.clone(), output.clone())
+            }));
+        self.card_count += block.cards.len();
         Ok(())
     }
 
@@ -50,7 +69,23 @@ impl ControlState {
     }
 }
 
+fn analysis(name: &str) -> bool {
+    matches!(
+        name,
+        "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp" | "hb"
+    )
+}
+
 impl ControlBlock {
+    pub(crate) fn accepts_functions(command: &str) -> bool {
+        let name = lowercase(split(command).0);
+        analysis(&name)
+            || matches!(
+                name.as_ref(),
+                "four" | "fourier" | "meas" | "measure" | "option" | "options"
+            )
+    }
+
     // Keep option-order markers until guarded includes have been selected.
     pub(super) fn append(&self, lines: &mut Vec<SpiceLine>, sites: &mut BTreeSet<IncludeSite>) {
         for (i, (card, source)) in self.cards.iter().enumerate() {
@@ -86,9 +121,28 @@ impl ControlBlock {
         args: &str,
         dir: &Path,
     ) -> Result<Self> {
-        let mut block = Self::default();
+        let mut block = Self {
+            opening: opening.line,
+            cards: Vec::new(),
+            first_run: None,
+            outputs: Vec::new(),
+        };
+        Self::commands(lines, opening, args, |origin, command| {
+            block.push(origin, &command, dir)
+        })?;
+        Ok(block)
+    }
+
+    // The mixed .func prepass must see the same logical commands and source
+    // lines as the reader. Return the zero-based closing delimiter index.
+    pub(crate) fn commands<'a>(
+        lines: &mut impl Iterator<Item = (usize, &'a str)>,
+        opening: SourceLine,
+        args: &str,
+        mut emit: impl FnMut(SourceLine, String) -> Result<()>,
+    ) -> Result<usize> {
         let mut comments = Comments::default();
-        if !comments.strip(args, &opening).trim().is_empty() {
+        if !comments.strip(args, &opening, None).trim().is_empty() {
             return Err(format!("{opening}: invalid .control {args}").into());
         }
         let mut pending = None::<(SourceLine, String)>;
@@ -98,21 +152,31 @@ impl ControlBlock {
                 file: opening.file.clone(),
                 line: i + 1,
             };
-            let clean = comments.strip(raw, &origin);
+            let previous = pending
+                .as_ref()
+                .filter(|_| continued || raw.trim_start().starts_with('+'))
+                .map(|(_, command)| command.as_str());
+            let clean = comments.strip(raw, &origin, previous);
             let text = clean.trim();
             if text.is_empty() {
                 continue;
             }
             let (cmd, args) = split(text);
             let end = cmd.eq_ignore_ascii_case(".endc");
+            if cmd.eq_ignore_ascii_case(".control") {
+                return Err(format!("{origin}: nested .control (opened at {opening})").into());
+            }
             if continued && end {
                 return Err(
                     format!("{origin}: dangling .control continuation before .endc").into(),
                 );
             }
-            let part = text.strip_suffix('\\').unwrap_or(text);
+            let part = text.strip_suffix('\\').unwrap_or(text).trim_end();
             let join = continued || text.starts_with('+');
             continued = text.ends_with('\\');
+            if part.is_empty() || part == "+" {
+                return Err(format!("{origin}: empty .control continuation").into());
+            }
             if join {
                 let (_, command) = pending
                     .as_mut()
@@ -121,7 +185,7 @@ impl ControlBlock {
                 continue;
             }
             if let Some((source, command)) = pending.take() {
-                block.push(source, &command, dir)?;
+                emit(source, command)?;
             }
             if end {
                 if comments.opening.is_some() {
@@ -130,10 +194,7 @@ impl ControlBlock {
                 if !args.is_empty() {
                     return Err(format!("{origin}: invalid {text}").into());
                 }
-                return Ok(block);
-            }
-            if cmd.eq_ignore_ascii_case(".control") {
-                return Err(format!("{origin}: nested .control (opened at {opening})").into());
+                return Ok(i);
             }
             pending = Some((origin, part.into()));
         }
@@ -141,7 +202,12 @@ impl ControlBlock {
             return Err(format!("{origin}: unclosed comment in .control").into());
         }
         if let Some((source, command)) = pending {
-            block.push(source, &command, dir)?;
+            if continued {
+                return Err(
+                    format!("{source}: dangling .control continuation at end of file").into(),
+                );
+            }
+            emit(source, command)?;
         }
         Err(format!("{opening}: unclosed .control").into())
     }
@@ -154,8 +220,7 @@ impl ControlBlock {
                 self.first_run.get_or_insert(self.cards.len());
                 super::RUN.into()
             }
-            "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp"
-            | "hb" => {
+            name if analysis(name) => {
                 self.first_run.get_or_insert(self.cards.len());
                 format!(".{cmd} {args}")
             }
@@ -168,20 +233,30 @@ impl ControlBlock {
                 "pre_osdi {}",
                 dir.join(args.trim_matches(['\'', '"'])).display()
             ),
-            // UI and output commands must never write files or choose CLI probes.
-            "save" | "write" | "wrdata" | "plot" | "print" | "quit" | "echo" | "display"
-            | "remzerovec" | "rusage" => return Ok(()),
-            "set" | "option" | "options" => {
-                let settings = solver_settings(args).map_err(|e| {
+            // Default output and listing settings have no effect in batch mode.
+            "write" | "set" if args.is_empty() => return Ok(()),
+            "save" | "write" | "wrdata" | "set" | "quit" => {
+                let output = output_directive(&cmd, args).map_err(|e| {
+                    format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
+                })?;
+                self.outputs.push((self.cards.len(), origin, output));
+                return Ok(());
+            }
+            // Check grouping and reject redirection without evaluating expressions.
+            "print" => {
+                vectors(args).map_err(|e| {
+                    format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
+                })?;
+                return Ok(());
+            }
+            // Historical display-only commands in xschem batch decks.
+            "plot" | "echo" | "display" | "remzerovec" | "rusage" => return Ok(()),
+            "option" | "options" => {
+                let (settings, _) = solver_settings(args).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
                 })?;
                 if settings.is_empty() {
                     return Ok(());
-                }
-                if cmd == "set" {
-                    return Err(
-                        format!("{origin}: unsupported .control command: set {args}").into(),
-                    );
                 }
                 format!(".{cmd} {settings}")
             }
@@ -195,37 +270,125 @@ impl ControlBlock {
     }
 }
 
+fn output_directive(cmd: &str, args: &str) -> Result<Output> {
+    match cmd {
+        "quit" if matches!(args, "" | "0") => Ok(Output::Quit),
+        "quit" => Err("expected quit or quit 0".into()),
+        "set" => {
+            let (solver, settings) = solver_settings(args)?;
+            if !solver.is_empty() || settings.is_empty() {
+                return Err(
+                    "expected output settings such as filetype=ascii or wr_vecnames".into(),
+                );
+            }
+            Ok(Output::Set(settings))
+        }
+        "save" => {
+            super::parse_output_card("save", args)?;
+            Ok(Output::Save(vectors(args)?))
+        }
+        _ => {
+            let (file, rest) = super::file_arg(args)?;
+            if file.is_empty() || file.contains(['|', '>', '<', '`', '$']) {
+                return Err("expected a literal output file name".into());
+            }
+            if !super::below_root(Path::new(&file.replace('\\', "/"))) {
+                return Err("expected a relative output path without parent traversal".into());
+            }
+            let file = file.to_owned();
+            if cmd == "write" {
+                Ok(Output::Write {
+                    file,
+                    vectors: if rest.is_empty() {
+                        vec![]
+                    } else {
+                        vectors(rest)?
+                    },
+                })
+            } else {
+                Ok(Output::Wrdata {
+                    file,
+                    vectors: vectors(rest)?,
+                })
+            }
+        }
+    }
+}
+
+fn vectors(args: &str) -> Result<Vec<String>> {
+    let mut vectors = Vec::new();
+    for group in crate::deck::probe::list(args) {
+        if group.is_empty() || group.contains(['|', '>', '<', '`']) {
+            return Err("expected a vector list".into());
+        }
+        vectors.extend(crate::front::tokens(group)?.into_iter().map(String::from));
+    }
+    Ok(vectors)
+}
+
+type Settings = Vec<(String, Option<String>)>;
+
 // A single option command can mix display precision and solver settings.
 // Consume complete assignments so an output flag cannot mask a state change.
-fn solver_settings(args: &str) -> Result<String> {
+fn solver_settings(args: &str) -> Result<(String, Settings)> {
+    let mut settings = Vec::new();
     let fields = crate::front::comma_fields(args)?;
     let mut solver = Vec::new();
     let mut rest = fields.as_slice();
     while let Some((&key, tail)) = rest.split_first() {
-        let (setting, value) = match tail {
-            ["=", value, ..] => (&rest[..3], Some(*value)),
-            _ => (&rest[..1], None),
+        let key = lowercase(key);
+        let setting = match tail {
+            ["="] | ["=", "=", ..] => return Err(format!("missing {key} option value").into()),
+            ["=", values @ ..] => &rest[..2 + crate::front::option_value_len(values)],
+            _ => &rest[..1],
         };
-        let output = match (lowercase(key).as_ref(), value) {
-            ("numdgt" | "measdgt", Some(n)) => n.parse::<u32>().is_ok(),
-            ("filetype", Some(kind)) => matches!(lowercase(kind).as_ref(), "ascii" | "binary"),
+        match (key.as_ref(), setting) {
+            ("filetype", [_, "=", kind]) => {
+                let (kind, tail) = super::file_arg(kind)?;
+                if !tail.is_empty() || !matches!(lowercase(kind).as_ref(), "ascii" | "binary") {
+                    return Err("expected filetype=ascii or filetype=binary".into());
+                }
+                settings.push((key.into_owned(), Some(kind.to_ascii_lowercase())));
+            }
+            ("numdgt" | "measdgt", [_, "=", n]) if n.parse::<u32>().is_ok() => {
+                settings.push((key.into_owned(), Some((*n).to_owned())));
+            }
             (
                 "wr_singlescale" | "wr_vecnames" | "noaskquit" | "appendwrite" | "nopage"
                 | "nomoremode",
-                None,
-            ) => true,
-            _ => false,
-        };
-        if !output {
-            solver.extend_from_slice(setting);
+                [_],
+            ) => settings.push((key.into_owned(), None)),
+            ("method", [_, "=", method])
+                if !matches!(
+                    lowercase(method).as_ref(),
+                    "gear" | "trap" | "be" | "bdf" | "trbdf2"
+                ) =>
+            {
+                return Err(format!("unsupported transient method {method}").into());
+            }
+            ("maxord", [_, "=", order])
+                if order.parse::<f64>().is_ok_and(|n| n != 1. && n != 2.) =>
+            {
+                return Err(format!("invalid maxord={order}: expected 1 or 2").into());
+            }
+            (name, _)
+                if crate::front::solver_option(name) || matches!(name, "wnflag" | "res2dw") =>
+            {
+                if setting.len() == 1 && !matches!(name, "savecurrents" | "trannoise_flicker") {
+                    return Err(format!("missing {key} option value").into());
+                }
+                solver.extend_from_slice(setting);
+            }
+            _ => return Err(format!("unsupported option {key}").into()),
         }
         rest = &rest[setting.len()..];
     }
-    Ok(if solver.len() == fields.len() {
+    let rest = if solver.len() == fields.len() {
         args.to_owned()
     } else {
         solver.join(" ")
-    })
+    };
+    Ok((rest, settings))
 }
 
 #[derive(Default)]
@@ -237,19 +400,34 @@ struct Comments {
 impl Comments {
     // Keep quoted paths intact and ignore command-like text even when a
     // nested block comment spans several physical lines.
-    fn strip(&mut self, raw: &str, origin: &SourceLine) -> String {
+    fn strip(&mut self, raw: &str, origin: &SourceLine, previous: Option<&str>) -> String {
         let mut out = String::new();
         let mut quote = None;
-        let mut chars = raw.trim().chars().peekable();
-        while let Some(c) = chars.next() {
+        // Check the uncommented command prefix, including a continued
+        // destination. "write //host/share" must not become a bare write.
+        let in_destination = |prefix: &str| {
+            let prefix = prefix.trim_start();
+            let (cmd, args) = if let Some(cmd) = previous {
+                (cmd, prefix.strip_prefix('+').unwrap_or(prefix))
+            } else if let Some(pair) = prefix.split_once(char::is_whitespace) {
+                pair
+            } else {
+                return false;
+            };
+            (cmd.eq_ignore_ascii_case("write") || cmd.eq_ignore_ascii_case("wrdata"))
+                && !args.trim_start().contains(char::is_whitespace)
+        };
+        let raw = raw.trim();
+        let mut chars = raw.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
             if let Some(q) = quote {
                 out.push(c);
                 if c == q {
                     quote = None;
                 } else if c == '\\' {
-                    out.extend(chars.next());
+                    out.extend(chars.next().map(|(_, c)| c));
                 }
-            } else if c == '/' && chars.peek() == Some(&'*') {
+            } else if c == '/' && matches!(chars.peek(), Some((_, '*'))) {
                 chars.next();
                 if self.depth == 0 {
                     self.opening = Some(origin.clone());
@@ -257,19 +435,22 @@ impl Comments {
                 }
                 self.depth += 1;
             } else if self.depth > 0 {
-                if c == '*' && chars.peek() == Some(&'/') {
+                if c == '*' && matches!(chars.peek(), Some((_, '/'))) {
                     chars.next();
                     self.depth -= 1;
                     if self.depth == 0 {
                         self.opening = None;
                     }
                 }
-            } else if c == ';'
-                || (c == '/' && chars.peek() == Some(&'/'))
-                || (c == '*' && out.trim().is_empty())
+            } else if c == ';' || (c == '*' && out.trim().is_empty()) {
+                break;
+            } else if (c == '/' && matches!(chars.peek(), Some((_, '/'))))
                 || (c == '$' && (out.is_empty() || out.ends_with(char::is_whitespace)))
             {
-                break;
+                if !in_destination(&out) || matches!(split(&raw[i..]).0, "//" | "$") {
+                    break;
+                }
+                out.push(c);
             } else {
                 if matches!(c, '\'' | '"') {
                     quote = Some(c);
@@ -285,6 +466,71 @@ impl Comments {
 mod tests {
     use crate::{cards::Cards, Result, Scratch};
     use std::fs;
+
+    #[test]
+    fn typed_output_requests_keep_order_vectors_and_origins_on_cache_hits() -> Result<()> {
+        use super::Output;
+        let dir = Scratch::new()?;
+        let path = dir.0.join("batch.sp");
+        let inc = dir.0.join("batch.inc");
+        fs::write(&path, "title\n.include batch.inc\n.end")?;
+        fs::write(
+            &inc,
+            r#".control
+set filetype=ASCII wr_singlescale
+save v(a,b) i(V1)
+run
+write "Out Put.RAW"
+tran 1n 4n
+wrdata results.dat time
++ v(a,b) i(V1)
+quit
+.endc"#,
+        )?;
+        for _ in 0..2 {
+            let cards = Cards::load(&path)?;
+            let requests = cards.control.outputs;
+            let file = inc.canonicalize()?;
+            assert!(requests
+                .iter()
+                .all(|(_, origin, _)| origin.file.as_ref() == file));
+            assert_eq!(
+                requests
+                    .into_iter()
+                    .map(|(pos, origin, output)| (pos, origin.line, output))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        0,
+                        2,
+                        Output::Set(vec![
+                            ("filetype".into(), Some("ascii".into())),
+                            ("wr_singlescale".into(), None)
+                        ])
+                    ),
+                    (0, 3, Output::Save(vec!["v(a,b)".into(), "i(V1)".into()])),
+                    (
+                        1,
+                        5,
+                        Output::Write {
+                            file: "Out Put.RAW".into(),
+                            vectors: vec![]
+                        }
+                    ),
+                    (
+                        2,
+                        7,
+                        Output::Wrdata {
+                            file: "results.dat".into(),
+                            vectors: vec!["time".into(), "v(a,b)".into(), "i(V1)".into()]
+                        }
+                    ),
+                    (2, 9, Output::Quit),
+                ]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn batch_options_apply_to_dot_card_runs_in_both_readers() -> Result<()> {

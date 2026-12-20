@@ -435,6 +435,7 @@ pub(crate) struct Model {
     pub state_idx: u32,
     pub bound: u32,
     pub inst_bytes: usize,
+    pub shared_size_words: usize,
     pub model_bytes: usize,
     pub access: Access,
     pub setup_model: SetupModel,
@@ -624,6 +625,7 @@ unsafe fn read_models(
     stride: usize,
     version: AbiVersion,
     count: usize,
+    shared_size: usize,
 ) -> Result<Vec<Model>> {
     // symbol rejects null. All allowed strides preserve 8-byte alignment.
     if !base_ptr.addr().is_multiple_of(8)
@@ -643,7 +645,7 @@ unsafe fn read_models(
             let (prefix, flags, absdelay_count) = match version {
                 AbiVersion::V0_3 => {
                     let d = &*ptr.cast::<OsdiDescriptor>();
-                    let mut model = Model::read(d, std::ptr::null())?;
+                    let mut model = Model::read(d, std::ptr::null(), 0)?;
                     model.load_noise03 = d.load_noise;
                     models.push(model);
                     continue;
@@ -687,7 +689,7 @@ unsafe fn read_models(
                     accept = ext.accept.map(Accept::WithInfo);
                 }
             }
-            let mut model = Model::read(&prefix.base, values)?;
+            let mut model = Model::read(&prefix.base, values, shared_size)?;
             if !values.is_null() && matches!(model.jacobian, JacobianSource::Loaders(..)) {
                 model.unsupported_extensions.push("jacobian_values");
             }
@@ -751,7 +753,11 @@ impl OsdiLibrary {
     /// immutable scalar string slots and self-relative scratch in an opted-in
     /// stateless instance. A nonzero ZAMS_OSDI_STATELESS_INSTANCE guarantees
     /// that only OSDI states carry history and private pointers are rebound
-    /// after relocation. OSDI does not
+    /// after relocation. ZAMS_OSDI_SHARED_SIZE_V1 optionally declares the
+    /// byte length of a detachable instance tail. The preceding pointer
+    /// selects external storage when non-null. Setup must fully initialize
+    /// the tail as plain, bitwise comparable data aligned to u64. Subsequent
+    /// callbacks must use the replacement pointer read-only. OSDI does not
     /// describe private pointers, external mutable state, or an instance destructor.
     /// Native code may not retain temporary arguments or change registered callbacks.
     /// If exported, ZAMS_OSDI_EVAL_BATCH_V1 must follow the BatchLane ABI
@@ -890,12 +896,6 @@ impl OsdiLibrary {
             // Report an invalid ABI size even if the descriptor array is absent.
             let descriptor_stride = descriptor_stride(&lib, version)?;
             let descriptors = symbol::<u8>(&lib, "OSDI_DESCRIPTORS")?;
-            let models = read_models(descriptors, descriptor_stride, version, count as usize)?;
-            static REGISTER: Mutex<()> = Mutex::new(());
-            {
-                let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
-                crate::limiter::register(&lib)?;
-            }
             let descriptor_base = image_base(descriptors.cast());
             let local = |address: *const c_void| {
                 !address.is_null()
@@ -907,6 +907,25 @@ impl OsdiLibrary {
                     .filter(|p| local(p.cast()) && p.is_aligned())
                     .map(|p| **p)
             };
+            let stateless_instance =
+                marker(b"ZAMS_OSDI_STATELESS_INSTANCE").is_some_and(|v| v != 0);
+            let shared_size = if stateless_instance && count == 1 && version == AbiVersion::V0_4 {
+                marker(b"ZAMS_OSDI_SHARED_SIZE_V1").unwrap_or_default() as usize
+            } else {
+                0
+            };
+            let models = read_models(
+                descriptors,
+                descriptor_stride,
+                version,
+                count as usize,
+                shared_size,
+            )?;
+            static REGISTER: Mutex<()> = Mutex::new(());
+            {
+                let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
+                crate::limiter::register(&lib)?;
+            }
             // V1 shares analysis inputs across a single descriptor. Step
             // bounds, dt/accept and value tables require host work between
             // callbacks, so keep them on the standard descriptor path.
@@ -943,7 +962,7 @@ impl OsdiLibrary {
                     .is_ok_and(|p| local(*p)),
                 time_independent_charge: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE") == Some(1),
                 time_independent_stamp: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP") == Some(1),
-                stateless_instance: marker(b"ZAMS_OSDI_STATELESS_INSTANCE").is_some_and(|v| v != 0),
+                stateless_instance,
                 digest,
                 descriptor_stride,
                 models,
@@ -1065,7 +1084,11 @@ impl OsdiNodePair {
 }
 
 impl Model {
-    unsafe fn read<N>(d: &DescriptorFields<N>, values: *const OsdiJacobianValue) -> Result<Self> {
+    unsafe fn read<N>(
+        d: &DescriptorFields<N>,
+        values: *const OsdiJacobianValue,
+        shared_size: usize,
+    ) -> Result<Self> {
         macro_rules! required {
             ($f:ident) => {
                 d.$f.ok_or_else(|| invalid(concat!("null ", stringify!($f))))?
@@ -1079,7 +1102,10 @@ impl Model {
         {
             return Err(invalid("node, terminal or parameter count"));
         }
-        let size = d.instance_size as usize;
+        // Validate all descriptor slots against the shortened allocation.
+        let size = (d.instance_size as usize)
+            .checked_sub(shared_size)
+            .ok_or_else(|| invalid("shared tail exceeds instance"))?;
         let mut slots = vec![
             region::<u32>(d.node_mapping_offset, count, size)?,
             region::<Data>(
@@ -1090,6 +1116,12 @@ impl Model {
             region::<u8>(d.collapsed_offset, d.num_collapsible as usize, size)?,
             region::<u32>(d.state_idx_off, d.num_states as usize, size)?,
         ];
+        if shared_size != 0 {
+            if !shared_size.is_multiple_of(size_of::<u64>()) || size < size_of::<Data>() {
+                return Err(invalid("invalid shared tail layout"));
+            }
+            slots.push(region::<Data>((size - size_of::<Data>()) as u32, 1, size)?);
+        }
         let mut value_slots = Vec::new();
         if d.bound_step_offset != u32::MAX {
             value_slots.push(region::<f64>(d.bound_step_offset, 1, size)?)
@@ -1385,6 +1417,7 @@ impl Model {
                 state_idx: d.state_idx_off,
                 bound: d.bound_step_offset,
                 inst_bytes: size,
+                shared_size_words: shared_size / size_of::<u64>(),
                 model_bytes: d.model_size as usize,
                 access: required!(access),
                 setup_model: required!(setup_model),

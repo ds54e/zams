@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{error, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 
 mod check;
 
@@ -13,8 +13,22 @@ pub struct Branch {
     pub c: f64,
 }
 
+impl Branch {
+    pub(crate) fn validate(self, i: u32, j: u32, nodes: usize) -> Result<()> {
+        if i as usize >= nodes
+            || j as usize >= nodes
+            || !self.g.is_finite()
+            || !self.c.is_finite()
+            || self.g < 0.
+            || self.c < 0.
+        {
+            return Err(error("invalid TICER branch"));
+        }
+        Ok(())
+    }
+}
+
 pub type Edge = (u32, u32, Branch);
-type Graph = HashMap<u32, HybridRow<Branch>>;
 
 const FLAT_LIMIT: usize = 32;
 const MAX_STAR: usize = 8;
@@ -121,31 +135,175 @@ pub struct Reduction {
     pub delta_y: [(f64, f64, f64); 4],
 }
 
-fn put(graph: &mut Graph, i: u32, j: u32, value: Branch) {
-    graph.entry(i).or_default().insert(j, value);
-    graph.entry(j).or_default().insert(i, value);
+// The sweep's fill budget bounds the number of live edges. Store one
+// value per pair and recycle removed slots before committing fill. The
+// pair index permits constant-time average lookups even on a shared rail.
+// Each local endpoint has a doubly linked list of incident slots. External
+// endpoints are protected by the block cut and never need a star.
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct Link {
+    edge: Edge,
+    next: [u32; 2],
+    prev: [u32; 2],
+    chain: u32,
+}
+
+struct Graph {
+    base: u32,
+    rows: Vec<(u32, usize)>, // head, degree
+    buckets: Vec<u32>,
+    links: Vec<Link>,
+    free: u32,
+    live: usize,
+}
+
+impl Graph {
+    fn new(base: usize, nodes: usize, edges: usize, external: usize) -> Self {
+        // A live vertex must have appeared at least once on input.
+        let capacity = edges + (nodes + external).min(2 * edges) + 8;
+        Self {
+            base: base as u32,
+            rows: vec![(NONE, 0); nodes],
+            buckets: vec![NONE; capacity.next_power_of_two()],
+            links: Vec::with_capacity(capacity),
+            free: NONE,
+            live: 0,
+        }
+    }
+
+    fn bucket(&self, i: u32, j: u32) -> usize {
+        // Mix both IDs before masking: mesh strides are often powers of two.
+        let key = (u64::from(i) << 32) | u64::from(j);
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> 32) as usize & (self.buckets.len() - 1)
+    }
+
+    fn find(&self, i: u32, j: u32) -> u32 {
+        debug_assert!(i < j);
+        let mut slot = self.buckets[self.bucket(i, j)];
+        while slot != NONE {
+            let link = &self.links[slot as usize];
+            if (link.edge.0, link.edge.1) == (i, j) {
+                break;
+            }
+            slot = link.chain;
+        }
+        slot
+    }
+
+    fn insert(&mut self, edge: Edge) {
+        let (i, j, _) = edge;
+        let bucket = self.bucket(i, j);
+        let slot = if self.free == NONE {
+            debug_assert!(self.links.len() < self.links.capacity());
+            self.links.len() as u32
+        } else {
+            let slot = self.free;
+            self.free = self.links[slot as usize].chain;
+            slot
+        };
+        let mut link = Link {
+            edge,
+            prev: [NONE; 2],
+            next: [NONE; 2],
+            chain: std::mem::replace(&mut self.buckets[bucket], slot),
+        };
+        for (side, id) in [i, j].into_iter().enumerate() {
+            if let Some((head, degree)) = self.rows.get_mut(id.wrapping_sub(self.base) as usize) {
+                if *head != NONE {
+                    let old = &mut self.links[*head as usize];
+                    old.prev[usize::from(id == old.edge.1)] = slot;
+                }
+                link.next[side] = std::mem::replace(head, slot);
+                *degree += 1;
+            }
+        }
+        if slot as usize == self.links.len() {
+            self.links.push(link);
+        } else {
+            self.links[slot as usize] = link;
+        }
+        self.live += 1;
+    }
+
+    fn remove(&mut self, slot: u32) {
+        let link = self.links[slot as usize];
+        let (i, j, _) = link.edge;
+        let bucket = self.bucket(i, j);
+        let mut cursor = self.buckets[bucket];
+        if cursor == slot {
+            self.buckets[bucket] = link.chain;
+        } else {
+            while self.links[cursor as usize].chain != slot {
+                cursor = self.links[cursor as usize].chain;
+            }
+            self.links[cursor as usize].chain = link.chain;
+        }
+        for (side, id) in [i, j].into_iter().enumerate() {
+            if let Some((head, degree)) = self.rows.get_mut(id.wrapping_sub(self.base) as usize) {
+                let (prev, next) = (link.prev[side], link.next[side]);
+                if prev == NONE {
+                    *head = next;
+                } else {
+                    let p = &mut self.links[prev as usize];
+                    p.next[usize::from(id == p.edge.1)] = next;
+                }
+                if next != NONE {
+                    let n = &mut self.links[next as usize];
+                    n.prev[usize::from(id == n.edge.1)] = prev;
+                }
+                *degree -= 1;
+            }
+        }
+        self.links[slot as usize].edge.2 = Branch::default();
+        self.links[slot as usize].chain = std::mem::replace(&mut self.free, slot);
+        self.live -= 1;
+    }
+
+    fn accumulate(&mut self, (i, j, b): Edge) -> Result<()> {
+        let (i, j) = (i.min(j), i.max(j));
+        let slot = self.find(i, j);
+        if slot == NONE {
+            // No leading +0.0: keep an input -0.0 on the other component.
+            self.insert((i, j, b));
+        } else {
+            let old = &mut self.links[slot as usize].edge.2;
+            old.g += b.g;
+            old.c += b.c;
+            if !old.g.is_finite() || !old.c.is_finite() {
+                return Err(error("parallel RC value overflow"));
+            }
+        }
+        Ok(())
+    }
+
+    fn edges(&self) -> impl Iterator<Item = Edge> + '_ {
+        self.links
+            .iter()
+            .map(|l| l.edge)
+            .filter(|e| e.2 != Branch::default())
+    }
+
+    fn star(&self, k: u32, out: &mut [(u32, Branch); MAX_STAR]) -> usize {
+        let (mut slot, degree) = self.rows[(k - self.base) as usize];
+        for entry in &mut out[..degree] {
+            let link = &self.links[slot as usize];
+            let (i, j, b) = link.edge;
+            *entry = (if i == k { j } else { i }, b);
+            slot = link.next[usize::from(k == j)];
+        }
+        out[..degree].sort_unstable_by_key(|e| e.0);
+        degree
+    }
 }
 
 fn edges(graph: Graph) -> Vec<Edge> {
-    let mut out = Vec::new();
-    for (i, row) in graph {
-        out.extend(row.iter().filter(|&(j, _)| i < j).map(|(j, b)| (i, j, b)));
-    }
+    let mut out = Vec::with_capacity(graph.live);
+    out.extend(graph.edges());
     out.sort_unstable_by_key(|&(i, j, _)| (i, j));
     out
-}
-
-fn accumulate(graph: &mut Graph, (i, j, b): Edge) -> Result<()> {
-    let old = graph.get(&i).and_then(|row| row.get(j)).unwrap_or_default();
-    let sum = Branch {
-        g: old.g + b.g,
-        c: old.c + b.c,
-    };
-    if !sum.g.is_finite() || !sum.c.is_finite() {
-        return Err(error("parallel RC value overflow"));
-    }
-    put(graph, i, j, sum);
-    Ok(())
 }
 
 fn star_totals(star: &[(u32, Branch)]) -> (f64, f64) {
@@ -191,17 +349,9 @@ fn eliminate(
     k: u32,
     rule: PivotRule,
     spare_edges: &mut usize,
-    updates: &mut Vec<Edge>,
-) -> Option<Vec<(u32, Branch)>> {
-    // A tree always has more than MAX_STAR neighbors. Borrow the sorted
-    // spokes until commit, then hand the removed row back to the FIFO.
-    let HybridRow::Flat(star) = graph.get(&k)? else {
-        return None;
-    };
+    star: &[(u32, Branch)],
+) -> Option<f64> {
     let star_len = star.len();
-    if !(1..=MAX_STAR).contains(&star_len) {
-        return None;
-    }
     let (g, c) = star_totals(star);
     if g == 0. || !g.is_finite() || !c.is_finite() {
         return None;
@@ -209,8 +359,14 @@ fn eliminate(
     match rule {
         PivotRule::MaxTau(max_tau) if c / g > max_tau => return None,
         PivotRule::Exact if c > 0. => {
-            for &(_, b) in star {
-                if b.g == 0. || b.c == 0. || exact_product(b.c, g) != exact_product(b.g, c) {
+            // Compare to a real spoke. Independently rounded G and C sums
+            // need not have the exact ratio shared by all input arms.
+            let a = star[0].1;
+            if a.g == 0. || a.c == 0. {
+                return None;
+            }
+            for &(_, b) in &star[1..] {
+                if b.g == 0. || b.c == 0. || exact_product(b.c, a.g) != exact_product(b.g, a.c) {
                     return None;
                 }
             }
@@ -218,7 +374,9 @@ fn eliminate(
         _ => {}
     }
 
-    updates.clear();
+    const PAIRS: usize = MAX_STAR * (MAX_STAR - 1) / 2;
+    let mut updates = [(NONE, (0, 0, Branch::default())); PAIRS];
+    let mut used = 0;
     // Round each division once and reuse that quotient for every pair.
     let mut weights = [0.; MAX_STAR];
     for (w, (_, b)) in weights.iter_mut().zip(star) {
@@ -233,9 +391,13 @@ fn eliminate(
         .map(|(_, b)| usize::from(b.g > 0.) + usize::from(b.c > 0.))
         .sum();
     for (index, &(i, a)) in star.iter().enumerate() {
-        let other = &graph[&i];
         for (right, &(j, b)) in star.iter().enumerate().skip(index + 1) {
-            let old = other.get(j).unwrap_or_default();
+            let slot = graph.find(i, j);
+            let old = if slot == NONE {
+                Branch::default()
+            } else {
+                graph.links[slot as usize].edge.2
+            };
             let (wi, wj) = (weights[index], weights[right]);
             let series_g = a.g.min(b.g) * if a.g >= b.g { wi } else { wj };
             let next_g = old.g + series_g;
@@ -276,7 +438,8 @@ fn eliminate(
                 }
             }
             fill += usize::from(old == Branch::default() && next != Branch::default());
-            updates.push((i, j, next));
+            updates[used] = (slot, (i, j, next));
+            used += 1;
         }
     }
     // Count both symmetric off-diagonals in G and C. Also enforce the
@@ -286,57 +449,84 @@ fn eliminate(
         return None;
     }
     *spare_edges = *spare_edges + star_len - fill;
-    let HybridRow::Flat(star) = graph.remove(&k).unwrap() else {
-        unreachable!()
-    };
-    for &(i, _) in &star {
-        graph.get_mut(&i).unwrap().remove(k);
+    let row = (k - graph.base) as usize;
+    for _ in star {
+        graph.remove(graph.rows[row].0);
     }
-    for &(i, j, b) in updates.iter() {
-        if b != Branch::default() {
-            put(graph, i, j, b);
+    for &(slot, edge) in &updates[..used] {
+        if slot == NONE {
+            if edge.2 != Branch::default() {
+                graph.insert(edge);
+            }
+        } else if edge.2 == Branch::default() {
+            graph.remove(slot);
         } else {
-            graph.get_mut(&i).unwrap().remove(j);
-            graph.get_mut(&j).unwrap().remove(i);
+            graph.links[slot as usize].edge.2 = edge.2;
         }
     }
-    Some(star)
+    Some(c / g)
 }
 
-fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule) -> usize {
-    // FIFO within degree buckets preserves the established chain sweep.
-    // Only the neighbors of a successful pivot can change eligibility.
-    let mut queues: [VecDeque<u32>; MAX_STAR + 1] = Default::default();
-    for (&i, row) in graph.iter() {
-        if !protected[i as usize] && row.len() <= MAX_STAR {
-            queues[row.len().max(2)].push_back(i);
-        }
+#[derive(Default)]
+struct Sweep {
+    count: usize,
+    max_tau: f64,
+}
+
+fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule, external: usize) -> Sweep {
+    // FIFO within each degree, including stale entries. Each local node
+    // queues once at startup and can cause at most MAX_STAR further pushes
+    // when eliminated. All buckets share one append-only queue arena.
+    let mut heads = [NONE; MAX_STAR + 1];
+    let mut tails = [NONE; MAX_STAR + 1];
+    let active = graph.rows.iter().filter(|r| r.1 != 0).count();
+    let mut spare_edges = active + external + 8;
+    let mut jobs = Vec::<(u32, u32)>::with_capacity(active * (1 + MAX_STAR));
+    let mut enqueue =
+        |heads: &mut [u32; MAX_STAR + 1], jobs: &mut Vec<(u32, u32)>, id: u32, degree: usize| {
+            if degree == 0 || degree > MAX_STAR || protected[id as usize] {
+                return;
+            }
+            let d = degree.max(2);
+            let at = jobs.len() as u32;
+            if heads[d] == NONE {
+                heads[d] = at;
+            } else {
+                jobs[tails[d] as usize].1 = at;
+            }
+            tails[d] = at;
+            jobs.push((id, NONE));
+        };
+    for (index, &(_, degree)) in graph.rows.iter().enumerate() {
+        enqueue(&mut heads, &mut jobs, graph.base + index as u32, degree);
     }
-    for queue in &mut queues {
-        queue.make_contiguous().sort_unstable();
-    }
-    // Reuse one staging buffer for all pivots, including rejected ones.
-    let mut updates = Vec::with_capacity(MAX_STAR * (MAX_STAR - 1) / 2);
-    let mut count = 0;
-    let mut spare_edges = graph.len() + 8;
-    while let Some(d) = queues.iter().position(|q| !q.is_empty()) {
-        let k = queues[d].pop_front().unwrap();
-        if graph.get(&k).is_none_or(|row| row.len().max(2) != d) {
+    let mut result = Sweep::default();
+    let mut spokes = [(0, Branch::default()); MAX_STAR];
+    while let Some(d) = heads.iter().position(|&head| head != NONE) {
+        let (k, next) = jobs[heads[d] as usize];
+        heads[d] = next;
+        let degree = graph.rows[(k - graph.base) as usize].1;
+        if degree == 0 || degree.max(2) != d {
             continue;
         }
-        if let Some(neighbors) = eliminate(graph, k, rule, &mut spare_edges, &mut updates) {
-            count += 1;
-            for (i, _) in neighbors {
+        let len = graph.star(k, &mut spokes);
+        let star = &spokes[..len];
+        if let Some(tau) = eliminate(graph, k, rule, &mut spare_edges, star) {
+            result.count += 1;
+            result.max_tau = result.max_tau.max(tau);
+            for &(i, _) in star {
                 if !protected[i as usize] {
-                    let degree = graph[&i].len();
-                    if degree <= MAX_STAR {
-                        queues[degree.max(2)].push_back(i);
-                    }
+                    enqueue(
+                        &mut heads,
+                        &mut jobs,
+                        i,
+                        graph.rows[(i - graph.base) as usize].1,
+                    );
                 }
             }
         }
     }
-    count
+    result
 }
 
 // Fixed node ranges make elimination order independent of worker count. Cut vertices
@@ -385,7 +575,7 @@ pub fn reduce(
     if !ports.iter().any(|&p| Some(p) != ground) {
         return Err(error("TICER requires a signal port"));
     }
-    let (mut rule, attempts, check_rtol) = if rtol == 0. {
+    let (mut rule, mut attempts, check_rtol) = if rtol == 0. {
         (PivotRule::Exact, 1, 1e-9)
     } else {
         (PivotRule::MaxTau(0.1 / omega), 16, rtol)
@@ -394,8 +584,13 @@ pub fn reduce(
     // A failed check can skip later frequencies. Cache only the prefix reached.
     let mut originals = Vec::with_capacity(factors.len());
     let mut original_order = check::Order::default();
-    'retry: for _ in 0..attempts {
-        let (edges, block_eliminated, eliminated) = candidate(input, &fixed, rule, threads)?;
+    let (blocks, boundary) = partition(input, &fixed)?;
+    let resistive = input.iter().all(|&(_, _, b)| b.c == 0.);
+    'retry: while attempts > 0 {
+        attempts -= 1;
+        let (edges, block_eliminated, total) =
+            candidate(&blocks, &boundary, &fixed, rule, threads)?;
+        let eliminated = total.count;
         let mut reduced_order = check::Order::default();
         let mut delta_y = [(0., 0., 0.); 4];
         for (index, factor) in factors.into_iter().enumerate() {
@@ -426,9 +621,22 @@ pub fn reduce(
             delta_y[index] = (freq, delta, rel);
             if rel > check_rtol {
                 if let PivotRule::MaxTau(tau) = &mut rule {
+                    // A stricter cutoff cannot admit a rejected pivot. Until
+                    // it excludes an accepted one the entire sweep (including
+                    // fill and queue order) and port check would repeat.
                     *tau *= 0.5;
+                    while attempts > 0 && *tau >= total.max_tau {
+                        attempts -= 1;
+                        *tau *= 0.5;
+                    }
                 }
                 continue 'retry;
+            }
+            // With C identically zero, frequency only scales signed zeros.
+            // The complex elimination and every rounded Y entry are identical.
+            if resistive {
+                delta_y = factors.map(|factor| (fmax * factor, delta, rel));
+                break;
             }
         }
         return Ok(Reduction {
@@ -450,64 +658,110 @@ pub fn reduce(
     })
 }
 
-fn candidate(
-    input: &[Edge],
-    fixed: &[bool],
-    rule: PivotRule,
-    threads: usize,
-) -> Result<(Vec<Edge>, usize, usize)> {
+struct Block {
+    input: Vec<Edge>,
+    external: usize,
+}
+
+fn partition(input: &[Edge], fixed: &[bool]) -> Result<(Vec<Block>, Vec<bool>)> {
     let nodes = fixed.len();
     let mut boundary = fixed.to_vec();
-    let mut blocks: Vec<Graph> = (0..nodes.div_ceil(BLOCK)).map(|_| Graph::new()).collect();
-    for &(mut i, mut j, b) in input {
-        if i as usize >= nodes
-            || j as usize >= nodes
-            || !b.g.is_finite()
-            || !b.c.is_finite()
-            || b.g < 0.
-            || b.c < 0.
-        {
-            return Err(error("invalid TICER branch"));
+    let mut counts = vec![0; nodes.div_ceil(BLOCK)];
+    let owner = |i: u32, j: u32| {
+        let (i, j) = (i as usize, j as usize);
+        if (fixed[i], i) > (fixed[j], j) {
+            (j / BLOCK, i)
+        } else {
+            (i / BLOCK, j)
         }
-        if i == j || b == Branch::default() {
-            continue;
-        }
-        if (fixed[i as usize], i) > (fixed[j as usize], j) {
-            std::mem::swap(&mut i, &mut j);
-        }
-        let block = i as usize / BLOCK;
-        if j as usize / BLOCK != block {
-            boundary[j as usize] = true;
-        }
-        accumulate(&mut blocks[block], (i, j, b))?;
-    }
-    let mut counts = vec![0; blocks.len()];
-    let jobs = blocks.iter_mut().zip(&mut counts);
-    crate::linear::parallel_jobs(jobs, threads, |(graph, count)| {
-        *count = sweep(graph, &boundary, rule);
-        Ok(())
-    })?;
-    let local: usize = counts.iter().sum();
-    let mut graph = Graph::new();
-    for block in blocks {
-        // Each pair occurs once per block. Only block order matters for
-        // parallel-edge sums, so sort just the final export.
-        for (i, row) in block {
-            for (j, b) in row.iter() {
-                if i < j {
-                    accumulate(&mut graph, (i, j, b))?;
-                }
+    };
+    for &(i, j, b) in input {
+        b.validate(i, j, nodes)?;
+        if i != j && b != Branch::default() {
+            let (block, other) = owner(i, j);
+            counts[block] += 1;
+            if other / BLOCK != block {
+                boundary[other] = true;
             }
         }
     }
-    let total = local + sweep(&mut graph, fixed, rule);
+    let mut blocks: Vec<_> = counts
+        .into_iter()
+        .map(|n| Block {
+            input: Vec::with_capacity(n),
+            external: 0,
+        })
+        .collect();
+    for &(i, j, b) in input {
+        if i != j && b != Branch::default() {
+            blocks[owner(i, j).0].input.push((i, j, b));
+        }
+    }
+    // External rows need no storage but still count toward the original
+    // per-block fill budget, once per distinct remote endpoint.
+    let mut seen = vec![usize::MAX; nodes];
+    for (index, block) in blocks.iter_mut().enumerate() {
+        for &(i, j, _) in &block.input {
+            let (_, other) = owner(i, j);
+            if other / BLOCK != index && seen[other] != index {
+                seen[other] = index;
+                block.external += 1;
+            }
+        }
+    }
+    Ok((blocks, boundary))
+}
+
+fn candidate(
+    blocks: &[Block],
+    boundary: &[bool],
+    fixed: &[bool],
+    rule: PivotRule,
+    threads: usize,
+) -> Result<(Vec<Edge>, usize, Sweep)> {
+    let mut graphs: Vec<_> = blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let base = index * BLOCK;
+            let n = BLOCK.min(fixed.len() - base);
+            (
+                Graph::new(base, n, block.input.len(), block.external),
+                Sweep::default(),
+            )
+        })
+        .collect();
+    let jobs = graphs.iter_mut().zip(blocks);
+    crate::linear::parallel_jobs(jobs, threads, |((graph, result), block)| {
+        for &edge in &block.input {
+            graph.accumulate(edge)?;
+        }
+        *result = sweep(graph, boundary, rule, block.external);
+        Ok(())
+    })?;
+    let live = graphs.iter().map(|(g, _)| g.live).sum();
+    let mut graph = Graph::new(0, fixed.len(), live, 0);
+    let mut local = 0;
+    let mut max_tau = 0f64;
+    for (block, result) in graphs {
+        local += result.count;
+        max_tau = max_tau.max(result.max_tau);
+        // Each pair occurs once per block. Only block order matters for
+        // parallel-edge sums, so sort just the final export.
+        for edge in block.edges() {
+            graph.accumulate(edge)?;
+        }
+    }
+    let mut total = sweep(&mut graph, fixed, rule, 0);
+    total.count += local;
+    total.max_tau = total.max_tau.max(max_tau);
     Ok((edges(graph), local, total))
 }
 
 #[cfg(test)]
 mod differential {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, VecDeque};
 
     // Independent ordered-map reducer for the valid, first-pass fixtures
     // below. In particular, it shares neither storage nor pivot arithmetic.
@@ -716,7 +970,7 @@ mod differential {
 
         // Leave eight of the 21 pairs absent. Seven live spokes pay for
         // exactly seven of them, even when there is room for an eighth arm.
-        let mut graph = Graph::new();
+        let mut graph = Graph::new(0, 8, 20, 0);
         let mut reference = Rows::new();
         let pairs = (0..7).flat_map(|i| (i + 1..7).map(move |j| (i, j)));
         for (i, j) in (0..7).map(|i| (i, 7)).chain(pairs.take(13)) {
@@ -728,10 +982,11 @@ mod differential {
                     c: 0.,
                 },
             );
-            accumulate(&mut graph, edge).unwrap();
+            graph.accumulate(edge).unwrap();
             add(&mut reference, edge);
         }
-        let mut updates = Vec::new();
+        let mut spokes = [(0, Branch::default()); MAX_STAR];
+        let len = graph.star(7, &mut spokes);
         for available in [0, 1] {
             let (mut actual, mut expected) = (available, available);
             let accepted = eliminate(
@@ -739,7 +994,7 @@ mod differential {
                 7,
                 PivotRule::MaxTau(1.),
                 &mut actual,
-                &mut updates,
+                &spokes[..len],
             )
             .is_some();
             assert_eq!(
@@ -965,5 +1220,47 @@ mod differential {
             assert_eq!(r.block_eliminated, 19 + 42);
             assert_eq!(r.eliminated, 19 + 49);
         }
+    }
+
+    #[test]
+    fn exact_common_ratio_survives_unrelated_rounding_of_star_totals() {
+        let scale = (1_u64 << 52) as f64;
+        let input = [
+            (
+                2,
+                0,
+                Branch {
+                    g: 3. * scale,
+                    c: scale,
+                },
+            ),
+            (1, 2, Branch { g: 3., c: 1. }),
+            (0, 1, Branch { g: 0., c: 1. }),
+            (1, 3, Branch { g: 1., c: -0. }),
+        ];
+        let run = |threads| reduce(4, &input, &[1, 3], Some(0), 1., 0., threads).unwrap();
+        let r = run(1);
+        assert_same(&r, &run(20));
+        assert_eq!(r.eliminated, 1);
+        assert_eq!(edge_bits(&r.edges[1]), edge_bits(&input[3]));
+        assert!((r.edges[0].2.g - 3.).abs() < 2e-15);
+        assert!((r.edges[0].2.c - 2.).abs() < 1e-15);
+    }
+
+    #[test]
+    fn four_way_mesh_fill_and_recycled_edges_match_ordered_schur() {
+        let mut input = Vec::new();
+        for i in 0..49 {
+            let g = 1. + f64::from(i % 5) / 8.;
+            if i % 7 != 0 {
+                input.push((i, i - 1, Branch { g, c: g * 1e-10 }));
+            }
+            if i >= 7 {
+                input.push((i - 7, i, Branch { g, c: g * 1.2e-10 }));
+            }
+        }
+        let result = four_way(input, 4, Some(0));
+        assert!(result.eliminated > 19 + 10);
+        assert!(result.delta_y.iter().all(|&(_, _, r)| r <= 1e-6));
     }
 }

@@ -5,8 +5,8 @@ use super::*;
 use crate::compile::digest;
 use std::io::Write;
 
-// v9 excludes partial expression groups from PSP and selected bin templates.
-const SCHEMA: &[u8] = b"zams-spice-cards-v9";
+// v10 preserves PDK variables and replays control commands from the verified source.
+const SCHEMA: &[u8] = b"zams-spice-cards-v10";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -437,12 +437,7 @@ impl ParsedCards {
                 Action::Control(block, guarded) => {
                     out.number(2);
                     out.number(*guarded as usize);
-                    out.number(block.first_run.map_or(0, |i| i + 1));
-                    out.number(block.cards.len());
-                    for (text, source) in &block.cards {
-                        out.number(source.line);
-                        out.string(text);
-                    }
+                    out.number(block.opening);
                 }
             }
         }
@@ -491,6 +486,7 @@ impl ParsedCards {
             parsed.lines.push(line);
         }
         bins::decode_geometry(&parsed.bins, input)?;
+        let mut control_lines = src.lines().enumerate();
         let mut previous = 0;
         for _ in 0..input.number()? {
             let index = input.number()?;
@@ -514,17 +510,18 @@ impl ParsedCards {
                 }
                 2 => {
                     let guarded = input.boolean()?;
-                    let first_run = input.number()?.checked_sub(1);
-                    let count = input.number()?;
-                    if first_run.is_some_and(|i| i >= count) {
+                    // Replay the small batch language in source order so typed
+                    // output directives and option checks share the cold parser.
+                    let opening = origin(input.number()?)?;
+                    let (_, raw) = control_lines.find(|(i, _)| *i + 1 == opening.line)?;
+                    let (cmd, args) = split(physical_card(raw, None));
+                    if !cmd.eq_ignore_ascii_case(".control") {
                         return None;
                     }
-                    let mut cards = Vec::new();
-                    for _ in 0..count {
-                        let source = origin(input.number()?)?;
-                        cards.push((input.string()?.into(), source));
-                    }
-                    Action::Control(ControlBlock { cards, first_run }, guarded)
+                    let block =
+                        ControlBlock::read(&mut control_lines, opening, args, path.parent()?)
+                            .ok()?;
+                    Action::Control(block, guarded)
                 }
                 _ => return None,
             };
