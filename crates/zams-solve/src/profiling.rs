@@ -63,6 +63,8 @@ pub enum NewtonMisc {
 pub struct StageTimings {
     elapsed: [Duration; 8],
     other: [Duration; 7],
+    #[cfg(test)]
+    other_entries: [u64; 7],
     integrate: [Duration; Integrate::Unscoped as usize + 1],
     newton: [Duration; NewtonMisc::Other as usize + 1],
     /// Condensation sub-phase seconds, already included in the stage totals.
@@ -134,6 +136,11 @@ impl StageTimings {
         self.other[other as usize]
     }
 
+    #[cfg(test)]
+    pub fn other_entries(&self, other: Other) -> u64 {
+        self.other_entries[other as usize]
+    }
+
     pub fn integrate_elapsed(&self, part: Integrate) -> Duration {
         self.integrate[part as usize]
     }
@@ -171,6 +178,10 @@ impl StageTimings {
         }
         for (sum, elapsed) in self.other.iter_mut().zip(session.other) {
             *sum += elapsed;
+        }
+        #[cfg(test)]
+        for (sum, count) in self.other_entries.iter_mut().zip(session.other_entries) {
+            *sum = sum.saturating_add(count);
         }
         for (sum, elapsed) in self.elapsed.iter_mut().zip(session.elapsed) {
             *sum += elapsed;
@@ -251,10 +262,21 @@ impl Other {
     pub(crate) fn enter(self) -> Option<Scope> {
         // A snapshot within evaluation or assembly already belongs to
         // that stage. Only subdivide time charged to Other.
-        Scope::enter(|span| Span {
+        let scope = Scope::enter(|span| Span {
             other: self,
             ..span
-        })
+        });
+        #[cfg(test)]
+        if scope.is_some() {
+            ACTIVE.with_borrow_mut(|slot| {
+                if let Some(active) = slot.as_mut() {
+                    if matches!(active.span.stage, Stage::Other) {
+                        active.timings.other_entries[self as usize] += 1;
+                    }
+                }
+            });
+        }
+        scope
     }
 }
 

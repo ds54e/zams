@@ -270,8 +270,19 @@ impl<B: SimBackend> DigitalBackend for Celox<B> {
     }
 }
 
+// Celox's SystemVerilog parser and elaborator exceed Windows' 1 MiB default main stack.
+const CELOX_WALK_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    match run_stdio(sources::compile) {
+    let runner = std::thread::Builder::new()
+        .stack_size(CELOX_WALK_STACK_BYTES)
+        .spawn(|| run_stdio(sources::compile).map_err(|e| e.to_string()));
+    let result = runner.map_err(|e| e.to_string()).and_then(|thread| {
+        thread
+            .join()
+            .map_err(|_| "Celox runner panicked".to_string())?
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("celox-cosim: {e}");

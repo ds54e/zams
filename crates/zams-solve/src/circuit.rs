@@ -15839,7 +15839,7 @@ mod decomposition_tests {
             plan.values[slot] = value;
             let mut timings = StageTimings::default();
             assert!(!timings.measure(|| plan.unresolved_rank(k, c.core.gmin)));
-            assert_eq!(timings.other_elapsed(Other::InverseNorm1).is_zero(), hit);
+            assert_eq!(timings.other_entries(Other::InverseNorm1) == 0, hit);
         }
         Ok(())
     }
@@ -15892,11 +15892,11 @@ mod decomposition_tests {
             assert!(plan.healthy_rank.is_empty());
             let mut timings = StageTimings::default();
             assert!(!timings.measure(|| plan.unresolved_rank(k, gmin)));
-            assert!(!timings.other_elapsed(Other::InverseNorm1).is_zero());
+            assert_eq!(timings.other_entries(Other::InverseNorm1), 1);
             plan.chord = true;
             let mut hit = StageTimings::default();
             assert!(!hit.measure(|| plan.unresolved_rank(k, gmin)));
-            assert!(hit.other_elapsed(Other::InverseNorm1).is_zero());
+            assert_eq!(hit.other_entries(Other::InverseNorm1), 0);
         }
         let first = plan.healthy_rank.clone();
         assert!(!plan.unresolved_rank(k, gmin.next_up()));
