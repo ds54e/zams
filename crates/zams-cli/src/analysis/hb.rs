@@ -7,7 +7,7 @@ mod sensitivity;
 pub(super) use sensitivity::harmonics;
 mod sp;
 pub(super) mod summary;
-use super::{Flags, LoadedDeck, Result, Table};
+use super::{Flags, LoadedDeck, RawOutput, Result, Table};
 use crate::wave::raw::{self, Encoding::Binary, Sample};
 use crate::{expr::scalar, four::Spectrum, measure::Signal};
 pub(crate) use autonomous::period_estimate;
@@ -16,7 +16,6 @@ use std::path::Path;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
-    "--raw-out",
     "-o",
     "--sp",
     "--offsets",
@@ -53,7 +52,7 @@ pub(super) const FLAGS: &[&str] = &[
 
 pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
   --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
-                  in binary SPICE3 format for one deck point.
+                  in SPICE3 format for one deck point.
   --sp            Compute the driven single-tone power-wave conversion matrix.
   --offsets DF,...  Offset frequencies in Hz, 0 < DF < FUND/2 (default FUND/4).
   --sidebands M,...  Ordered distinct indices in -K..K (default +1,-1).
@@ -280,8 +279,8 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
-    let path = super::lti::raw_path(deck, flags)?;
-    if path.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {
+    let output = super::raw_output(deck, flags)?;
+    if output.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {
         return Err("--raw-out requires an HB spectrum or autonomous phase noise".into());
     }
     if flags.contains_key("--flicker") && mode != "--pnoise" {
@@ -324,8 +323,8 @@ pub(super) fn run(
     if auto {
         if matches!(mode, "--pnoise" | "--sens") {
             phase_noise::run(deck, flags, table, workers, mode == "--pnoise")?;
-            if let Some(path) = path {
-                write_phase_noise(path, table, flags)?;
+            if let Some(output) = output {
+                write_phase_noise(output, table, flags)?;
             }
             return Ok(());
         }
@@ -350,7 +349,7 @@ pub(super) fn run(
             workers,
             &mut table.diagnostics,
         )?;
-        return spectrum(label, &hb, p, n, summary, table, path);
+        return spectrum(label, &hb, p, n, summary, table, output);
     }
     if flags.contains_key("--cross-check") || flags.contains_key("--initial-amplitude") {
         return Err("--cross-check and --initial-amplitude require autonomous HB".into());
@@ -394,7 +393,7 @@ pub(super) fn run(
         let quasiperiodic = circuit.harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)?;
         deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
         if mode == "--spectrum" {
-            return qp_spectrum(&quasiperiodic, p, n, &label, table, path);
+            return qp_spectrum(&quasiperiodic, p, n, &label, table, output);
         }
         Orbit::Two(quasiperiodic)
     } else {
@@ -426,7 +425,7 @@ pub(super) fn run(
             return sensitivity::report(deck, &label, &harmonics, result, floor, table);
         }
         if mode == "--spectrum" {
-            return spectrum(label, &periodic, p, n, summary, table, path);
+            return spectrum(label, &periodic, p, n, summary, table, output);
         }
         Orbit::One(periodic)
     };
@@ -439,7 +438,7 @@ pub(super) fn run(
 
 // The phase report retains round-trip precision in its leading numeric
 // fields. Source sensitivities repeat those fields for each source.
-fn write_phase_noise(path: &Path, table: &Table, flags: &Flags) -> Result<()> {
+fn write_phase_noise(output: RawOutput<'_>, table: &Table, flags: &Flags) -> Result<()> {
     let repeats = flags.get("--sens").map_or(1, |s| s.split(',').count());
     let explicit_psd = table.columns.get(3).is_some_and(|s| s == "phase_psd");
     let mut samples = Vec::new();
@@ -459,12 +458,12 @@ fn write_phase_noise(path: &Path, table: &Table, flags: &Flags) -> Result<()> {
         samples.push([Sample::Real(hz), Sample::Real(psd), Sample::Real(db)]);
     }
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
-    let plot = raw::pnoise_plot("Zams periodic phase noise", Binary, &rows);
-    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+    let plot = raw::pnoise_plot("Zams periodic phase noise", output.encoding, &rows);
+    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
 }
 
 pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
-    let Some(path) = super::lti::raw_path(deck, &flags)?.map(Path::to_owned) else {
+    let Some(path) = super::raw_output(deck, &flags)?.map(|file| file.path.to_owned()) else {
         return autonomous::pss(deck, flags);
     };
     period_estimate(&mut flags)?;
@@ -534,7 +533,7 @@ fn write_orbit(
 }
 
 fn write_spectrum(
-    path: &Path,
+    output: RawOutput<'_>,
     label: &str,
     bins: impl Iterator<Item = (f64, Complex64)>,
 ) -> Result<()> {
@@ -546,8 +545,8 @@ fn write_spectrum(
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let label = label.replace(' ', "");
     let probes = [label.as_str()];
-    let plot = raw::hb_plot("Zams harmonic balance", Binary, &probes, &rows);
-    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+    let plot = raw::hb_plot("Zams harmonic balance", output.encoding, &probes, &rows);
+    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
 }
 
 fn spectrum(
@@ -557,7 +556,7 @@ fn spectrum(
     n: Node,
     summary: bool,
     table: &mut Table,
-    path: Option<&Path>,
+    output: Option<RawOutput<'_>>,
 ) -> Result<()> {
     let bins: Vec<_> = hb
         .harmonics
@@ -567,9 +566,9 @@ fn spectrum(
         .collect();
     let ac_peak = bins[1..].iter().map(|z| z.abs()).fold(0., f64::max);
     let spectrum = Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?;
-    if let Some(path) = path {
+    if let Some(output) = output {
         write_spectrum(
-            path,
+            output,
             &spectrum.label,
             hb.harmonics
                 .iter()
@@ -608,7 +607,7 @@ fn qp_spectrum(
     n: Node,
     label: &str,
     table: &mut Table,
-    path: Option<&Path>,
+    output: Option<RawOutput<'_>>,
 ) -> Result<()> {
     let [first, second] = orbit.frequencies_hz;
     table.columns(
@@ -650,8 +649,8 @@ fn qp_spectrum(
             z.re, z.im
         ));
     }
-    if let Some(path) = path {
-        write_spectrum(path, label, bins.map(|(_, _, hz, z)| (hz, z)))?;
+    if let Some(output) = output {
+        write_spectrum(output, label, bins.map(|(_, _, hz, z)| (hz, z)))?;
     }
     Ok(())
 }

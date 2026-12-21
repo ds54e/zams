@@ -1,4 +1,4 @@
-//! Read the CLI's binary SPICE3 files independently of wave::raw.
+//! Read the CLI's binary and ASCII SPICE3 files independently of wave::raw.
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -10,6 +10,7 @@ use std::{
     process::{Command, Output},
 };
 
+#[derive(Debug, PartialEq)]
 struct Plot {
     name: String,
     flags: String,
@@ -32,7 +33,7 @@ fn field(input: &mut &[u8], key: &str) -> String {
     value.trim().to_owned()
 }
 
-fn parse(mut input: &[u8]) -> Vec<Plot> {
+fn parse(mut input: &[u8], ascii: bool) -> Vec<Plot> {
     let mut plots = Vec::new();
     while !input.is_empty() {
         for key in ["Title", "Date", "Command"] {
@@ -60,15 +61,31 @@ fn parse(mut input: &[u8]) -> Vec<Plot> {
             assert!(seen.insert(fields[1].to_owned()), "duplicate {text}");
             signals.push(fields[1].to_owned());
         }
-        assert_eq!(line(&mut input), "Binary:");
-        // Never search the binary payload for the next header.
+        assert_eq!(line(&mut input), if ascii { "Values:" } else { "Binary:" });
+        // Consume the declared samples before reading the next plot header.
         let mut rows = Vec::new();
-        for _ in 0..count {
+        for point in 0..count {
             let mut row = Vec::new();
-            for _ in 0..width * components {
-                let mut word = [0; 8];
-                input.read_exact(&mut word).unwrap();
-                row.push(f64::from_le_bytes(word));
+            if ascii {
+                for column in 0..width {
+                    let text = line(&mut input);
+                    let (index, value) = text.split_once('\t').unwrap();
+                    if column == 0 {
+                        assert_eq!(index, point.to_string());
+                    } else {
+                        assert!(index.is_empty());
+                    }
+                    let values = value.split(',').map(|v| v.parse::<f64>().unwrap());
+                    row.extend(values);
+                    assert_eq!(row.len(), (column + 1) * components);
+                }
+                assert!(line(&mut input).is_empty());
+            } else {
+                for _ in 0..width * components {
+                    let mut word = [0; 8];
+                    input.read_exact(&mut word).unwrap();
+                    row.push(f64::from_le_bytes(word));
+                }
             }
             rows.push(row);
         }
@@ -112,7 +129,10 @@ impl Bench {
         }
         let bytes = fs::read(self.0.join("serial.raw")).unwrap();
         assert_eq!(bytes, fs::read(self.0.join("parallel.raw")).unwrap());
-        (parse(&bytes), String::from_utf8(baseline.stdout).unwrap())
+        (
+            parse(&bytes, false),
+            String::from_utf8(baseline.stdout).unwrap(),
+        )
     }
 }
 
@@ -130,6 +150,76 @@ C1 out 0 100n
 .tran 10u 2m
 .end
 ";
+
+#[test]
+fn all_nine_analyses_export_matching_binary_and_ascii_plots() {
+    const RC: &str = "RC low pass
+Vin in 0 DC 1 AC 1
+R1 in out 1k
+C1 out 0 1u
+.op
+.dc Vin 0 2 1
+.ac lin 4 100 400
+.noise V(out) Vin lin 4 100 400
+.end
+";
+    const FEEDBACK: &str = "Buffered feedback
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+R1 a b 1k
+C1 b 0 1u
+Gforward p 0 b 0 8m
+Vprobe p n 0
+.stb Vprobe lin 4 100 400
+.end
+";
+    const PORTS: &str = "Two port
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+R1 a b 10
+C1 b 0 1n
+.sp lin 4 1meg 4meg 0
+.end
+";
+    for (cmd, deck, args, name) in [
+        ("op", RC, &[][..], "Operating Point"),
+        ("dc", RC, &[], "DC transfer characteristic"),
+        ("sim", DRIVEN, &["--probe", "v(out)"], "Transient Analysis"),
+        ("ac", RC, &[], "AC Analysis"),
+        ("noise", RC, &[], "Noise Spectral Density Curves"),
+        ("stb", FEEDBACK, &[], "Stability Analysis"),
+        ("sp", PORTS, &[], "SP Analysis"),
+        (
+            "hb",
+            DRIVEN,
+            &["--probe", "v(out)"],
+            "Harmonic Balance Analysis",
+        ),
+        (
+            "mc",
+            RC,
+            &["--runs", "2", "--probe", "v(out)"],
+            "Monte Carlo Trial 0 (op)",
+        ),
+    ] {
+        let bench = Bench::new(deck);
+        let export = |ascii| {
+            let mut options = vec!["--raw-out", if ascii { "text.raw" } else { "binary.raw" }];
+            if ascii {
+                options.push("--raw-ascii");
+            }
+            let out = bench.run(cmd, args, &options);
+            assert_eq!(out.status.code(), Some(0), "{cmd} {options:?}: {out:?}");
+            let bytes = fs::read(bench.0.join(options[1])).unwrap();
+            let plots = parse(&bytes, ascii);
+            assert_eq!(plots[0].name, name, "{cmd} {options:?}");
+            assert_eq!(plots.len(), if cmd == "mc" { 2 } else { 1 });
+            plots
+        };
+        assert_eq!(export(false), export(true), "{cmd}");
+    }
+}
 
 #[test]
 fn hb_exports_normalized_fourier_coefficients() {

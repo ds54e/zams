@@ -106,9 +106,9 @@ and Spectre `skipdc=yes`.
 
 Use deterministic, memoryless devices and a smooth interval. The
 checkpointed solver also rejects switches, transient noise and projected
-startup. [v0.14.0](roadmap.md) targets sparse transpose LU, adaptive
-stepping, foundry BSIM4 and PSP103 support, and `.meas` crossing and
-integral objectives.
+startup. Sparse transpose LU and adaptive stepping for checkpointed
+adjoints are planned for a future release. Other planned features include
+foundry BSIM4 and PSP103 support and `.meas` crossing and integral objectives.
 
 Replay checks the forward trajectory and accumulates each parameter's
 contributions in chronological order. On this example the full tape and

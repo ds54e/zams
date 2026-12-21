@@ -39,6 +39,49 @@ fn mismatch(command: &str) -> bool {
 
 type Flags = BTreeMap<String, String>;
 
+struct RawOutput<'a> {
+    path: &'a Path,
+    encoding: raw::Encoding,
+}
+
+// These builders publish a complete file. Never let independent deck
+// points race to replace the same destination.
+fn raw_output<'a>(deck: &LoadedDeck, flags: &'a Flags) -> Result<Option<RawOutput<'a>>> {
+    let path = match (flags.get("--raw-out"), flags.get("-o")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err("choose either --raw-out or -o".into()),
+        (Some(path), None) => Path::new(path),
+        (None, Some(path)) => {
+            let path = Path::new(path);
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
+            {
+                return Err("-o requires a .raw file".into());
+            }
+            path
+        }
+    };
+    if !deck.coordinates.is_empty() {
+        return Err("--raw-out requires a single deck point for this analysis".into());
+    }
+    let dest = crate::output_path(path)?;
+    if deck.inputs.contains(&dest) {
+        return Err(format!("output would overwrite input {}", path.display()).into());
+    }
+    if let Some(other) = flags.get("--touchstone") {
+        if crate::output_path(Path::new(other))? == dest {
+            return Err("duplicate RAW and Touchstone output".into());
+        }
+    }
+    let encoding = if flags.contains_key("--raw-ascii") {
+        raw::Encoding::Ascii
+    } else {
+        raw::Encoding::Binary
+    };
+    Ok(Some(RawOutput { path, encoding }))
+}
+
 // Sweep workers receive the CLI flags. This private prefix cannot be a CLI flag.
 const CONTROL_DESTINATION: &str = "control destination ";
 
@@ -69,6 +112,7 @@ and null in JSON.";
 const OP_HELP: &str = "Solve the DC bias. Accepts zams op FILE or --netlist FILE.
 Show named node voltages and signed branch currents for ordinary circuits.
 Native OSDI decks default to device variables. .option savecurrents selects currents only.
+  --probe EXPR          Select signals for --raw-out.
   --devices             Select the native OSDI operating-point table.
   --instance NAME       Select one flattened native instance.";
 const GM_ID_HELP: &str = "Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
@@ -133,7 +177,7 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
-  --raw-out FILE        Write a binary RAW plot per trial for one deck point (except cosim).
+  --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
   --seed N              Seed for MC trials (default 0). --param-seed overrides the deck seed.
@@ -207,7 +251,10 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "--preset",
             ],
         ),
-        "op" => (OP_HELP, &["--devices", "--instance", "--op-info"]),
+        "op" => (
+            OP_HELP,
+            &["--devices", "--instance", "--op-info", "--probe"],
+        ),
         "tf" => (TF_HELP, &[]),
         "pz" => (pz::HELP, &["--source", "--probe", "--poles-only"]),
         "xf" => (
@@ -346,6 +393,12 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         &[]
     };
     let mc_cosim = command == "mc" && args.windows(2).any(|w| w == ["--analysis", "cosim"]);
+    let supports_raw = !envelope
+        && !mc_cosim
+        && matches!(
+            command,
+            "op" | "dc" | "ac" | "noise" | "stb" | "sp" | "hb" | "mc"
+        );
     let allowed = [
         &[
             "--netlist",
@@ -403,10 +456,13 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
-        if matches!(command, "dc" | "ac") {
+        if supports_raw {
             &["--raw-out", "--raw-ascii"][..]
-        } else if command == "mc" && !mc_cosim {
-            &["--raw-out", "-o"][..]
+        } else {
+            &[]
+        },
+        if command == "mc" && !mc_cosim {
+            &["-o"][..]
         } else {
             &[]
         },
@@ -423,8 +479,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         while let Some(arg) = input.next() {
             match arg.as_str() {
                 "--devices" if command == "op" => normalized.extend([arg, "on".into()]),
-                "--op-info" | "--phase-counters" | "--noise-flicker" | "--uic" | "-h"
-                | "--help" => {
+                "--op-info" | "--raw-ascii" | "--phase-counters" | "--noise-flicker" | "--uic"
+                | "-h" | "--help" => {
                     normalized.push(arg);
                 }
                 _ if arg.starts_with('-') => {
@@ -487,6 +543,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             } else {
                 println!("AC plots store real and imaginary pairs, including the frequency scale.");
             }
+        } else if supports_raw {
+            if !matches!(command, "hb" | "mc") {
+                println!("  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.");
+            }
+            println!("{}", crate::help::RAW_ASCII_HELP);
         }
         return Ok(());
     };
@@ -495,6 +556,14 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         flags.insert("--spec".into(), specs.join("\0"));
     }
     raw::validate_flags(&flags)?;
+    if command == "op" {
+        if flags.contains_key("--probe") && !flags.contains_key("--raw-out") {
+            return Err("op --probe requires --raw-out".into());
+        }
+        if flags.contains_key("--devices") && flags.contains_key("--raw-out") {
+            return Err("op --raw-out cannot be combined with --devices".into());
+        }
+    }
     if flags.contains_key("--raw-out")
         && (flags.contains_key("--instance") || flags.contains_key("--op-info"))
     {
@@ -747,6 +816,9 @@ fn run_point(
     }
     if matches!(command, "ac" | "noise" | "stb") {
         return lti::run(command, &deck, flags, table, grid_workers);
+    }
+    if command == "op" && flags.contains_key("--raw-out") {
+        return op::write_raw(deck, command, flags, table, frequency_workers);
     }
     if command == "dc" && (flags.contains_key("--probe") || !table.requests.is_empty()) {
         return dc(deck, flags, table, frequency_workers);

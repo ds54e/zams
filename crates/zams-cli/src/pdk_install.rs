@@ -1,8 +1,8 @@
 //! Install prebuilt OSDI bundles without loading native code. Supply the archive
 //! SHA-256 from a trusted source. A bundle contains a root `manifest.json` with
 //! schema `zams.osdi-bundle/1`, a target, and an `entries` array. Each entry
-//! gives a relative `path` (e.g. `osdi/psp103.osdi`) and a 64-hex `sha256`.
-//! The optional `name` must be the final component of the path.
+//! gives a `name` or relative `path` and a 64-hex `sha256`. If both are
+//! supplied, the name must be the final component of the path.
 //!
 //! Each verified archive gets its own directory under the install root. Readers
 //! call [`current_bundle_dir`] once, so an update cannot mix two generations.
@@ -141,11 +141,15 @@ pub struct OsdiBundleEntry {
     pub name: String,
     pub path: PathBuf,
     pub sha256: String,
+    pub size_bytes: Option<u64>,
+    pub license: Option<String>,
+    pub upstream_source: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OsdiBundleManifest {
     pub schema: String,
+    pub version: Option<String>,
     pub target: String,
     pub entries: Vec<OsdiBundleEntry>,
 }
@@ -164,22 +168,38 @@ fn check_relative(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn metadata_string(json: &mut Json<'_>, key: &str) -> Result<String> {
+    let value = json.string()?;
+    if value.trim().is_empty() {
+        return Err(format!("empty OSDI {key}").into());
+    }
+    Ok(value)
+}
+
 fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
     let (mut name, mut path, mut sha256) = (None, None, None);
+    let (mut size_bytes, mut license, mut upstream_source) = (None, None, None);
     json.object(|key, json| {
         match key {
             "name" => name = Some(json.string()?),
             "path" => path = Some(json.string()?),
             "sha256" => sha256 = Some(json.string()?),
+            "size_bytes" => size_bytes = Some(json.number()?.parse::<u64>()?),
+            "license" => license = Some(metadata_string(json, key)?),
+            "upstream_source" => upstream_source = Some(metadata_string(json, key)?),
             _ => return Err(format!("unknown OSDI entry field {key:?}").into()),
         }
         Ok(())
     })?;
-    let path = path.ok_or("missing OSDI path")?;
+    let path = path
+        .or_else(|| name.clone())
+        .ok_or("missing OSDI name or path")?;
     check_relative(&path)?;
     let basename = path.rsplit('/').next().unwrap();
-    if !MODELS.contains(&basename) || name.as_deref().is_some_and(|n| n != basename) {
-        return Err(format!("unexpected OSDI model or inconsistent name for {path:?}").into());
+    if !(MODELS.contains(&basename) || matches!(basename, "LICENSE" | "NOTICE"))
+        || name.as_deref().is_some_and(|n| n != basename)
+    {
+        return Err(format!("unexpected OSDI entry or inconsistent name for {path:?}").into());
     }
     let sha256 = sha256.ok_or("missing OSDI sha256")?;
     check_digest(&sha256)?;
@@ -187,6 +207,9 @@ fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
         name: basename.to_owned(),
         path: path.into(),
         sha256: sha256.to_ascii_lowercase(),
+        size_bytes,
+        license,
+        upstream_source,
     })
 }
 
@@ -194,9 +217,11 @@ impl OsdiBundleManifest {
     pub fn parse(src: &str) -> Result<Self> {
         let mut json = Json::new(src, "OSDI manifest");
         let (mut schema, mut target, mut entries) = (None, None, None);
+        let mut version = None;
         json.object(|key, json| {
             match key {
                 "schema" => schema = Some(json.string()?),
+                "version" => version = Some(metadata_string(json, key)?),
                 "target" => target = Some(json.string()?),
                 "entries" => entries = Some(json.array(parse_entry)?),
                 _ => return Err(format!("unknown OSDI manifest field {key:?}").into()),
@@ -218,11 +243,11 @@ impl OsdiBundleManifest {
             return Err(format!("unsupported OSDI target {target:?}").into());
         }
         let entries = entries.ok_or("missing OSDI entries")?;
-        if entries.len() != MODELS.len()
-            || !MODELS
-                .iter()
-                .all(|model| entries.iter().any(|e| e.name == *model))
-        {
+        let names: BTreeSet<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        if names.len() != entries.len() {
+            return Err("duplicate OSDI entry".into());
+        }
+        if !MODELS.iter().all(|model| names.contains(model)) {
             return Err(format!(
                 "expected exactly one entry for each of {}",
                 MODELS.join(", ")
@@ -231,6 +256,7 @@ impl OsdiBundleManifest {
         }
         Ok(Self {
             schema,
+            version,
             target,
             entries,
         })
@@ -389,18 +415,47 @@ fn extract(stage: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+impl OsdiBundleEntry {
+    fn model_alias(&self) -> Option<PathBuf> {
+        (self.path == Path::new(&self.name) && MODELS.contains(&self.name.as_str()))
+            .then(|| Path::new("osdi").join(&self.name))
+    }
+
+    fn verify(&self, path: &Path) -> Result<()> {
+        if let Some(size) = self.size_bytes {
+            if fs::metadata(path)?.len() != size {
+                return Err(format!("size_bytes mismatch for {}", path.display()).into());
+            }
+        }
+        if sha256_file(path)? != self.sha256 {
+            return Err(format!("SHA-256 mismatch for {}", path.display()).into());
+        }
+        Ok(())
+    }
+}
+
+enum Layout {
+    Archive,
+    Installed,
+}
+
 // Walk the actual tree without following links. Match the complete set of
 // files before opening any paths supplied by the manifest.
-fn verify_bundle(root: &Path) -> Result<OsdiBundleManifest> {
+fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
     require_dir(root)?;
     let file = root.join("manifest.json");
     require_file(&file)?;
     let manifest = OsdiBundleManifest::parse(&fs::read_to_string(file)?)?;
-    let mut expected: BTreeSet<_> = manifest
-        .entries
-        .iter()
-        .map(|e| root.join(&e.path))
-        .collect();
+    let mut files = Vec::new();
+    for entry in &manifest.entries {
+        files.push((root.join(&entry.path), entry));
+        if matches!(layout, Layout::Installed) {
+            if let Some(alias) = entry.model_alias() {
+                files.push((root.join(alias), entry));
+            }
+        }
+    }
+    let mut expected: BTreeSet<_> = files.iter().map(|(path, _)| path.clone()).collect();
     expected.insert(root.join("manifest.json"));
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
@@ -420,10 +475,8 @@ fn verify_bundle(root: &Path) -> Result<OsdiBundleManifest> {
     if let Some(missing) = expected.first() {
         return Err(format!("missing bundle file {}", missing.display()).into());
     }
-    for entry in &manifest.entries {
-        if sha256_file(&root.join(&entry.path))? != entry.sha256 {
-            return Err(format!("SHA-256 mismatch for {}", entry.path.display()).into());
-        }
+    for (path, entry) in files {
+        entry.verify(&path)?;
     }
     Ok(manifest)
 }
@@ -443,7 +496,7 @@ fn install(
     }
 
     let payload = extract(&stage.0)?;
-    let manifest = verify_bundle(&payload)?;
+    let manifest = verify_bundle(&payload, Layout::Archive)?;
     let installed = dest.join(&digest);
     let next = stage.0.join("current");
     fs::write(&next, &digest)?;
@@ -453,10 +506,18 @@ fn install(
     }
     if exists_without_following(&installed)? {
         // Never trust an existing directory solely because of its name.
-        if verify_bundle(&installed)? != manifest {
+        if verify_bundle(&installed, Layout::Installed)? != manifest {
             return Err("existing bundle differs from the verified archive".into());
         }
     } else {
+        // Only the installer may add these paths. Keep the builder's flat
+        // files and manifest intact for consumers of either layout.
+        for entry in &manifest.entries {
+            if let Some(alias) = entry.model_alias() {
+                fs::create_dir_all(payload.join("osdi"))?;
+                fs::hard_link(payload.join(&entry.path), payload.join(alias))?;
+            }
+        }
         fs::rename(payload, &installed)?;
     }
     // A single file replacement is atomic even on platforms where rename

@@ -343,4 +343,11 @@ fn input_only_bindings_emit_empty_v2_drive() {
     );
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --no-d2a"));
+
+    let input_conflict = invoke(
+        "--v2 -s Word --no-a2d --a2d a:64 --d2a y:64 ports.sv",
+        &input,
+    );
+    assert!(!input_conflict.status.success());
+    assert!(String::from_utf8_lossy(&input_conflict.stderr).contains("conflicting --no-a2d"));
 }

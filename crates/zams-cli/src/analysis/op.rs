@@ -391,10 +391,6 @@ impl StreamOpvars {
 
 /// Solve one elaborated deck using its original bias for OP, even when it
 /// contains a .dc card. Publish only after all bias and measurement checks.
-#[allow(
-    dead_code,
-    reason = "Standalone OP/DC RAW entry point for single decks"
-)]
 pub(crate) fn write_raw(
     mut deck: LoadedDeck,
     command: &str,
@@ -402,16 +398,7 @@ pub(crate) fn write_raw(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
-    let output = match (flags.get("--raw-out"), flags.get("-o")) {
-        (Some(path), None) => path,
-        (None, Some(path)) if path.ends_with(".raw") => path,
-        (Some(_), Some(_)) => return Err("duplicate RAW output".into()),
-        _ => return Err("expected --raw-out FILE or -o FILE.raw".into()),
-    };
-    let path = crate::output_path(Path::new(output))?;
-    if deck.inputs.contains(&path) {
-        return Err(format!("output would overwrite input {}", path.display()).into());
-    }
+    let output = super::raw_output(&deck, flags)?.ok_or("missing RAW output")?;
     let sweep = match command {
         "dc" => super::dc_sweep(&deck, flags)?,
         "op" => None,
@@ -482,15 +469,11 @@ pub(crate) fn write_raw(
     let plot = RawPlot {
         title: &raw::plot_title(table.run, &deck),
         analysis,
-        encoding: if flags.contains_key("--raw-ascii") {
-            raw::Encoding::Ascii
-        } else {
-            raw::Encoding::Binary
-        },
+        encoding: output.encoding,
         signals: &names,
         rows: &rows,
     };
-    raw::write_raw_plots_atomic(path, &[plot])?;
+    raw::write_raw_plots_atomic(output.path, &[plot])?;
     Ok(())
 }
 

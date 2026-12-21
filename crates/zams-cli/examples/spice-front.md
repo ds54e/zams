@@ -1161,8 +1161,8 @@ In a SPEF `*D_NET` without resistor records, instance pins share the net's node.
 `sim --wave-out FILE` writes the `ZAMSWF2\0` 8-byte header for any filename. Both `wave` and `zoom` can open it. The writer preserves every binary64 bit, including signed zeros, infinities and NaN payloads in probe columns. Only the time column requires finite, nondecreasing values within each sweep point. Legacy `XEZIMWF1`/`XEZIMWF2` files and `--wave-format xwf1` are rejected in v0.12.0.
 
 ```sh
-zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-out run.xwf2
-zams zoom --wave-in run.xwf2 --probe 'v(out)' --start 1e-9 --end 4e-9
+zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-out run.zwf
+zams wave query --wave-in run.zwf --probe 'v(out)' --start 1e-9 --end 4e-9
 ```
 
 The query prints a CSV row with the sample count and extrema for the inclusive time interval. Use `--run N` to select a zero-based sweep point. Empty and all-NaN intervals have blank extrema. The Rust API in `zams_cli::xwf2::Reader` also provides exact sample reads and extrema by half-open row range. A min/max query reads at most two partial blocks and logarithmically many on-disk tree nodes.

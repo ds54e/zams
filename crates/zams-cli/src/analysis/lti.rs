@@ -1,61 +1,25 @@
 mod diff_stb;
 use super::*;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
-use raw::{
-    Encoding::Binary,
-    Sample::{Complex, Real},
-};
+use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
-// These builders publish a complete file. Never let independent deck
-// points race to replace the same destination.
-pub(super) fn raw_path<'a>(deck: &LoadedDeck, flags: &'a Flags) -> Result<Option<&'a Path>> {
-    let path = match (flags.get("--raw-out"), flags.get("-o")) {
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => return Err("choose either --raw-out or -o".into()),
-        (Some(path), None) => Path::new(path),
-        (None, Some(path)) => {
-            let path = Path::new(path);
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
-            {
-                return Err("-o requires a .raw file".into());
-            }
-            path
-        }
-    };
-    if !deck.coordinates.is_empty() {
-        return Err("--raw-out requires a single deck point for this analysis".into());
-    }
-    let dest = crate::output_path(path)?;
-    if deck.inputs.contains(&dest) {
-        return Err(format!("output would overwrite input {}", path.display()).into());
-    }
-    if let Some(other) = flags.get("--touchstone") {
-        if crate::output_path(Path::new(other))? == dest {
-            return Err("duplicate RAW and Touchstone output".into());
-        }
-    }
-    Ok(Some(path))
-}
-
-fn write_noise(path: &Path, points: &[[f64; 3]]) -> Result<()> {
+fn write_noise(output: RawOutput<'_>, points: &[[f64; 3]]) -> Result<()> {
     // The console reports power per Hz. SPICE3 noise vectors are amplitudes.
     let samples: Vec<_> = points
         .iter()
         .map(|&[hz, output, input]| [Real(hz), Real(output.sqrt()), Real(input.sqrt())])
         .collect();
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
-    let plot = raw::noise_plot("Zams noise", Binary, &[], &rows);
-    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+    let plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
+    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
 }
 
-fn write_stb(path: &Path, points: &[[raw::Sample; 2]]) -> Result<()> {
+fn write_stb(output: RawOutput<'_>, points: &[[raw::Sample; 2]]) -> Result<()> {
     let rows: Vec<_> = points.iter().map(|row| row.as_slice()).collect();
-    let plot = raw::stb_plot("Zams stability", Binary, &rows);
-    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+    let plot = raw::stb_plot("Zams stability", output.encoding, &rows);
+    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
 }
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
@@ -331,7 +295,7 @@ pub(super) fn run(
         return periodic_stb(deck, flags, table, workers, &freqs);
     }
     if let Some(pair) = flags.get("--diff-probes") {
-        if raw_path(deck, flags)?.is_some() {
+        if raw_output(deck, flags)?.is_some() {
             return Err("--raw-out requires a single STB probe".into());
         }
         if flags.contains_key("--probe") {
@@ -412,7 +376,7 @@ pub(super) fn run(
         }
         "stb" => {
             let probe = stb_probe(deck, flags)?;
-            let path = raw_path(deck, flags)?;
+            let output_file = raw_output(deck, flags)?;
             let mut samples = Vec::new();
             table.columns(
                 std::iter::once("frequency_hz")
@@ -420,19 +384,19 @@ pub(super) fn run(
                     .map(str::to_owned),
             )?;
             StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
-                if path.is_some() {
+                if output_file.is_some() {
                     // Only margin fields are optional. Skip internal refinement points.
                     samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
                 }
                 table.numeric_row(std::iter::once(Some(hz)).chain(row));
             })?;
-            if let Some(path) = path {
-                write_stb(path, &samples)?;
+            if let Some(file) = output_file {
+                write_stb(file, &samples)?;
             }
             Ok(())
         }
         "noise" => {
-            let path = raw_path(deck, flags)?;
+            let output_file = raw_output(deck, flags)?;
             let card = deck.noise.as_ref();
             let (p, n) = if let Some(probe) = flags.get("--probe") {
                 crate::rf::voltage_nodes(probe)?.into()
@@ -489,7 +453,7 @@ pub(super) fn run(
                 for mut point in ranked {
                     rank_noise(&names, repeated, &mut point.contributors, k);
                     let p = point.point;
-                    if path.is_some() {
+                    if output_file.is_some() {
                         samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
                     }
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);
@@ -507,8 +471,8 @@ pub(super) fn run(
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }
                 }
-                if let Some(path) = path {
-                    write_noise(path, &samples)?;
+                if let Some(file) = output_file {
+                    write_noise(file, &samples)?;
                 }
                 return Ok(());
             }
@@ -521,8 +485,8 @@ pub(super) fn run(
                 ["frequency_hz", "output_psd", "input_psd"].map(String::from),
                 &rows,
             )?;
-            if let Some(path) = path {
-                write_noise(path, &rows)?;
+            if let Some(file) = output_file {
+                write_noise(file, &rows)?;
             }
             Ok(())
         }
@@ -694,11 +658,11 @@ fn periodic_stb(
             .map(str::to_owned),
     )?;
     let mut trace = StabilityTrace::default();
-    let path = raw_path(deck, flags)?;
+    let output_file = raw_output(deck, flags)?;
     let mut samples = Vec::new();
     for point in report.points {
         let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
-        if path.is_some() {
+        if output_file.is_some() {
             let gain = point.return_ratio;
             samples.push([Real(point.frequency_hz), Complex(gain.re, gain.im)]);
         }
@@ -723,8 +687,8 @@ fn periodic_stb(
     writeln!(table.diagnostics,
         "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
         report.multipliers[0].abs())?;
-    if let Some(path) = path {
-        write_stb(path, &samples)?;
+    if let Some(file) = output_file {
+        write_stb(file, &samples)?;
     }
     Ok(())
 }

@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.13.0 or v0.13.0-rc.1" >&2
+            echo "Expected a release tag such as v0.14.0 or v0.14.0-rc.1" >&2
             exit 1
           fi
           rustup toolchain install 1.100.0 --profile minimal

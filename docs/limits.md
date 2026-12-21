@@ -34,7 +34,7 @@ design cases across three PDKs (**720/720**, zero skips in v0.12.0), plus
   disables adaptive stepping. Both full-tape and checkpointed transient
   sensitivity reject `.ic` DC clamps, SPICE `UIC` and Spectre `skipdc=yes`.
   Checkpointed runs also reject switches and projected startup. Sparse
-  transpose LU and adaptive stepping are planned for v0.14.0.
+  transpose LU and adaptive stepping are planned for a future release.
 
 ## Interpreting the historical 60-circuit benchmark
 
@@ -85,11 +85,12 @@ counts before quoting a result. An unavailable simulator provides no comparison.
 ## External digital controllers
 
 The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and default to
-`ZAMS_COSIM_RUNNER_V2` in v0.13.0. V2 supports four-state logic (`0/1/X/Z`),
-wide packed ports, `wreal`/`real` ports and Norton UDN (`norton_net`)
-contributions; legacy `--protocol-version 1` restricts ports to 1–64-bit
-two-state logic and rejects sampled X/Z. Raw bidirectional wires and VPI
-synchronization remain Xezim/Icarus features.
+`ZAMS_COSIM_RUNNER_V2` in v0.13.0+. V2 supports four-state logic (`0/1/X/Z`),
+wide packed ports (Celox; the standalone Veryl runner retains a 64-bit per-port
+limit), `wreal`/`real` ports and Norton UDN (`norton_net`) contributions; legacy
+`--protocol-version 1` restricts ports to 1–64-bit two-state logic and rejects
+sampled X/Z. Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
+features.
 
 Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
 in source order. Use `-I` for include directories, `-D` for macro definitions

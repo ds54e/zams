@@ -10,7 +10,7 @@
 
 ## First results in 60 seconds
 
-[Install Zams v0.13.0](#install) and open a POSIX shell in an empty directory. The first two circuits need only the `zams` binary.
+[Install Zams v0.14.0](#install) and open a POSIX shell in an empty directory. The first two circuits need only the `zams` binary.
 
 ### 1. Check a voltage divider
 
@@ -118,7 +118,7 @@ Celox and Veryl use `ZAMS_COSIM_RUNNER_V2` by default in v0.13.0. The [backend p
 
 ## Install
 
-Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.13.0`.
+Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.14.0`.
 
 > On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
 > Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
@@ -129,7 +129,7 @@ Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `
 ```bash
 (
   set -euo pipefail
-  tag=v0.13.0
+  tag=v0.14.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   curl -fsSLO "$url/SHA256SUMS"
@@ -144,11 +144,11 @@ zams --version
 
 </details>
 
-For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.13.0`. To build from a source checkout, run `cargo install --locked --path crates/zams-cli`.
+For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.14.0`. To build from a source checkout, run `cargo install --locked --path crates/zams-cli`.
 
 ## CLI reference
 
-These 17 commands cover the v0.13.0 workflows. Use `zams COMMAND --help` for options.
+These 17 commands cover the v0.14.0 workflows (see also the [real-circuit open-PDK corpus](docs/real_corpus.md)). Use `zams COMMAND --help` for options.
 
 | Command | What you can do |
 | --- | --- |
@@ -226,7 +226,7 @@ For `v0.6.2`, the 64-point and 256-point coherent SAR FFT comparisons reported a
 
 **Circuit simulation.** Use `zams sim --preset cx` for the default reference run. Choose `ax` for reduced Newton with static folding or `mx` for additional RC reduction and relaxed time stepping. Both default to `--tral off`. Compare the measurements you care about with the reference run before using `mx` on a new design.
 
-**Model and waveform exchange.** SPICE and Spectre decks can reference `$PDK_ROOT` in model paths. Use `--raw-out results.raw` with `zams sim`, `zams dc` or `zams ac` for SPICE3 output. Add `--raw-ascii` for text.
+**Model and waveform exchange.** SPICE and Spectre decks can reference `$PDK_ROOT` in model paths. Use `--raw-out results.raw` with `zams op`, `dc`, `sim`, `ac`, `noise`, `stb`, `sp`, `hb` or `mc` (except cosim) for binary SPICE3 output. Add `--raw-ascii` for text.
 
 **Experimental features** include [incremental checks](docs/incremental_ams.md), [checkpointed transient sensitivities](docs/sens_checkpointed.md), advanced periodic RF analyses and OSDI 0.5 modules. Check the [simulation limits](docs/limits.md) before relying on these results.
 

@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "zams-cosim-celox"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Celox SystemVerilog and Veryl backend for Zams co-simulation"

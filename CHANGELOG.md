@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.14.0] - 2026-12-22
+
+### Real-circuit open-PDK corpus I
+
+- Added 12 Apache-2.0 [open-PDK benchmark circuits](docs/real_corpus.md) in `tests/real_circuits/`, modeled on SKY130, GF180MCU, IHP SG13G2, ISHI-kai OpenRule1um and Tiny Tapeout-style PEX. These original decks run offline by default with local MOS1 models. The corpus test checks that one- and four-thread results agree at 0 ULP.
+- With `ZAMS_REQUIRE_PDK_BUNDLES=1`, the corpus test also runs live comparisons against `ngspice-47` using `bsim4_ecl.osdi` for SKY130 and GF180MCU and `psp103.osdi` for IHP SG13G2. OpenRule1um can also use a staged `bsim3v3.osdi` for LEVEL=8 comparisons.
+
+### Zero-Python PDK installer & portable prebuilt OSDI archives
+
+- `zams pdk install` now runs with zero Python dependency, using pure-Rust SHA-256 verification and OS-native `curl`/`tar` while keeping the root `Cargo.lock` at 65 lines and 3 external crates.
+- Added a reproducible packaging and baseline-ISA verification pipeline for staged OSDI bundles. `.github/workflows/osdi-archive.yml` checks the source run, ELF machine and disassembly of precompiled Linux x86-64 and AArch64 libraries. `scripts/build_osdi_archive.py` packages the three libraries with `LICENSE` and `NOTICE`, compares two builds and verifies the archive manifest and SHA-256 receipt.
+
+### SPICE3 `.raw` export for all analyses
+
+- Enabled and tested `--raw-out` and `--raw-ascii` across all nine analyses (`op`, `dc`, `sim`, `ac`, `noise`, `stb`, `sp`, `hb` and non-cosim `mc`).
+
 ## [0.13.0] - 2026-12-22
 
 ### Co-simulation

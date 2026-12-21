@@ -1,0 +1,123 @@
+name: Package OSDI release archives
+
+# Supply a trusted run from this repository with two prebuilt artifacts named
+# osdi-inputs-linux-x86_64 and osdi-inputs-linux-aarch64. Each must contain
+# bsim4_ecl.osdi, psp103.osdi, bsim3v3.osdi, LICENSE (combined model terms)
+# and NOTICE (exact sources, attributions and Si2 CMC notice) at its root.
+# Each job uploads its verified tarball, receipt and manifest for release review.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version for the archive and manifest
+        required: true
+        type: string
+        default: v0.14.0
+      run_id:
+        description: Actions run ID providing both prebuilt OSDI input artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  archive:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            machine: Advanced Micro Devices X86-64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            machine: AArch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET: linux-${{ matrix.arch }}
+      SOURCE_DATE_EPOCH: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test compiler flags and the offline packager
+        run: python3 -m unittest crates/zams-osdi/pdk/test_bsim4_ecl.py scripts/tests/test_build_osdi_archive.py
+      - name: Verify source run before downloading models
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg run "$RUN_ID" '
+              (.id | tostring) == $run and
+              .repository.full_name == $repo and
+              .head_repository.full_name == $repo and
+              (.event | type == "string" and length > 0) and
+              .event != "pull_request" and .event != "pull_request_target"
+            '
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: osdi-inputs-${{ env.TARGET }}
+          path: staged
+      - name: Verify ELF machine and portable baseline ISA
+        shell: bash
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          test "linux-$(uname -m)" = "$TARGET"
+          for model in bsim4_ecl psp103 bsim3v3; do
+            header=$(LC_ALL=C readelf -h "staged/$model.osdi")
+            grep -Eq 'Type: +DYN ' <<< "$header"
+            grep -Eq "Machine: +$MACHINE$" <<< "$header"
+            # Inspect instruction boundaries only. On x86-64 VEX/EVEX prefixes
+            # cover AVX through AVX-512, including scalar vfmadd and ymm/zmm ops.
+            LC_ALL=C objdump -d -w "staged/$model.osdi" | awk -v model="$model" -v target="$TARGET" '
+              /^[[:space:]]*[[:xdigit:]]+:/ {
+                seen = 1
+                if (target == "linux-x86_64") {
+                  # Skip optional segment and address-size prefixes.
+                  i = 2
+                  while ($i ~ /^(26|2e|36|3e|64|65|67)$/) i++
+                  if ($i !~ /^(c4|c5|62)$/) next
+                } else {
+                  # Armv8-A has no SVE vector or predicate registers.
+                  sub(/<.*/, "")
+                  if ($0 !~ /[^[:alnum:]_][zp][0-9]+([^[:alnum:]_]|$)/) next
+                }
+                if (!bad) print model ".osdi exceeds the " target " baseline: " $0 > "/dev/stderr"
+                bad = 1
+              }
+              END {
+                if (!seen) print model ".osdi has no disassembly" > "/dev/stderr"
+                exit (!seen || bad)
+              }'
+          done
+      - name: Compare two independent builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_osdi_archive.py --input-dir staged --output-dir dist \
+            --version "$VERSION" --target "$TARGET" --verify-reproducible
+      - name: Verify archive SHA-256 and manifest
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          archive="zams-osdi-bundle-$VERSION-$TARGET.tar.gz"
+          sha256sum --check --strict "$archive.sha256"
+          python3 ../scripts/build_osdi_archive.py --check-bundle "$archive"
+          tar -xOzf "$archive" manifest.json | cmp - manifest.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: zams-osdi-bundle-${{ env.VERSION }}-${{ env.TARGET }}
+          path: dist/
+          if-no-files-found: error

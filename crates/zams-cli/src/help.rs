@@ -1,6 +1,9 @@
 //! Top-level command help and spelling suggestions.
 use std::fmt::Write;
 
+pub(crate) const RAW_ASCII_HELP: &str =
+    "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
+
 pub(crate) const RAW_HELP: &str = "SPICE3 raw output
   --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
   --raw-ascii           Write an ASCII Values section. Requires --raw-out.
@@ -90,7 +93,7 @@ Zams circuit and mixed-signal simulator
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
         Decks print summaries and measurements. Use -o/--out for raw, fst, zwf, vcd, csv or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
-        Use --raw-out FILE.raw with sim, dc or ac for SPICE3 binary output. Add --raw-ascii for text.");
+        Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.");
     text
 }
 

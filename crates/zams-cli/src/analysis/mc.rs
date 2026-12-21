@@ -47,7 +47,7 @@ struct Batches {
 }
 
 impl Batches {
-    fn write_trials(&self, path: &Path, labels: &[String]) -> Result<()> {
+    fn write_trials(&self, file: RawOutput<'_>, labels: &[String]) -> Result<()> {
         // MC reduces each run to a single scalar snapshot. There is no
         // time or frequency sweep axis in that report.
         let signals: Vec<_> = labels.iter().map(String::as_str).collect();
@@ -57,12 +57,12 @@ impl Batches {
             .map(|row| raw::RawPlot {
                 title: "Zams Monte Carlo",
                 analysis: raw::RawAnalysis::Op,
-                encoding: raw::Encoding::Binary,
+                encoding: file.encoding,
                 signals: &signals,
                 rows: std::slice::from_ref(row),
             })
             .collect();
-        Ok(raw::mc_multi_plot(path, &trials)?)
+        Ok(raw::mc_multi_plot(file.path, &trials)?)
     }
 }
 
@@ -427,8 +427,8 @@ pub(super) fn run(
     table: &mut Table,
     spool: &Spool,
 ) -> Result<Vec<PathBuf>> {
-    let path = lti::raw_path(&deck, flags)?;
-    if path.is_some() && plan.template.point_count() != 1 {
+    let output = raw_output(&deck, flags)?;
+    if output.is_some() && plan.template.point_count() != 1 {
         return Err("MC --raw-out requires a single deck point".into());
     }
     let analysis = flags.get("--analysis").map_or("op", String::as_str);
@@ -591,8 +591,8 @@ pub(super) fn run(
             request.bind(&deck, &c)?;
         }
     }
-    if let Some(path) = path {
-        batches.write_trials(path, &labels)?;
+    if let Some(file) = output {
+        batches.write_trials(file, &labels)?;
     }
     Ok(batches.paths)
 }

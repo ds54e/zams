@@ -36,7 +36,7 @@
 
 ### UC Berkeley BSIM Research Group, Berkeley BSIM4 4.8.3
 
-The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the Zams source and Linux binary distributions.
+The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the Zams source, Linux and Windows binary distributions.
 
 The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL-2.0.txt) accompanies this distribution. The upstream model notice follows.
 

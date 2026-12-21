@@ -131,7 +131,21 @@ fn strict_schema_models_digests_and_portable_paths() {
         assert_eq!(parsed.entries.len(), 3);
     }
     let digest = sha256_file(&f.src.join("osdi/psp103.osdi")).unwrap();
+    let license = format!(r#"{{"name":"LICENSE","sha256":"{digest}"}}"#);
     for bad in [
+        src.replace(r#""target":"#, r#""version":"","target":"#),
+        src.replace(r#""target":"#, r#""version":14,"target":"#),
+        src.replacen(r#""name":"#, r#""license":" ","name":"#, 1),
+        src.replacen(r#""name":"#, r#""upstream_source":"","name":"#, 1),
+        src.replacen(r#""name":"#, r#""size_bytes":-1,"name":"#, 1),
+        src.replacen(r#""name":"#, r#""size_bytes":1.5,"name":"#, 1),
+        src.replacen(
+            r#""name":"#,
+            r#""size_bytes":18446744073709551616,"name":"#,
+            1,
+        ),
+        src.replace("bsim3v3.osdi", "NOTICE"),
+        src.replace("]}", &format!(",{license},{license}]}}")),
         src.replace("bundle/1", "bundle/2"),
         src.replace("linux-x86_64", "linux-x86"),
         src.replace("bsim3v3.osdi", "bsim4_ecl.osdi"),
@@ -152,6 +166,104 @@ fn strict_schema_models_digests_and_portable_paths() {
     ] {
         assert!(OsdiBundleManifest::parse(&bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn python_packager_round_trip_through_cli() {
+    let mut f = Fixture::new();
+    for name in MODELS {
+        fs::rename(f.src.join("osdi").join(name), f.src.join(name)).unwrap();
+    }
+    fs::write(f.src.join("LICENSE"), "Fixture license").unwrap();
+    fs::write(f.src.join("NOTICE"), "Fixture notice").unwrap();
+    let dist = f.root.join("dist");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let build = Command::new(python)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build_osdi_archive.py"))
+        .arg("--input-dir")
+        .arg(&f.src)
+        .arg("--output-dir")
+        .arg(&dist)
+        .args([
+            "--version",
+            "v0.14.0",
+            "--target",
+            "linux-x86_64",
+            "--verify-reproducible",
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    f.archive = dist.join("zams-osdi-bundle-v0.14.0-linux-x86_64.tar.gz");
+    let receipt = fs::read_to_string(f.archive.with_extension("gz.sha256")).unwrap();
+    let digest = receipt.split_whitespace().next().unwrap();
+    assert_eq!(digest, sha256_file(&f.archive).unwrap());
+    let install = || {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["pdk", "install"])
+            .args(f.install_args(digest))
+            .output()
+            .unwrap()
+    };
+    let result = install();
+    assert!(result.status.success(), "{result:?}");
+    let root = current_bundle_dir(&f.dest).unwrap();
+    assert_eq!(root, f.dest.join(digest));
+    let json = fs::read_to_string(dist.join("manifest.json")).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("manifest.json")).unwrap(),
+        json
+    );
+    let manifest = OsdiBundleManifest::parse(&json).unwrap();
+    assert_eq!(manifest.version.as_deref(), Some("v0.14.0"));
+    assert_eq!(manifest.entries.len(), 5);
+    for name in MODELS.into_iter().chain(["LICENSE", "NOTICE"]) {
+        let entry = manifest.entries.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(entry.path, Path::new(name));
+        assert_eq!(entry.sha256, sha256_file(&f.src.join(name)).unwrap());
+        assert_eq!(sha256_file(&root.join(name)).unwrap(), entry.sha256);
+        if MODELS.contains(&name) {
+            assert_eq!(
+                sha256_file(&root.join("osdi").join(name)).unwrap(),
+                entry.sha256
+            );
+        }
+    }
+    assert!(install().status.success());
+    let alias = root.join("osdi/psp103.osdi");
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"\0fixture PSP103.osdi").unwrap();
+    let result = install();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
+
+    // A fresh archive checksum must not mask bad member hashes or lengths.
+    f.archive = f.root.join("bundle.tar.gz");
+    let path = f.src.join("manifest.json");
+    fs::write(&path, &json).unwrap();
+    // Even a byte-identical alias must not be accepted from the archive.
+    let extra = f.src.join("osdi/psp103.osdi");
+    fs::copy(f.src.join("psp103.osdi"), &extra).unwrap();
+    assert!(f.failure(&f.pack()).contains("unexpected file"));
+    fs::remove_file(extra).unwrap();
+    for name in MODELS.into_iter().chain(["LICENSE", "NOTICE"]) {
+        let file = f.src.join(name);
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&file, &bytes).unwrap();
+        let error = f.failure(&f.pack());
+        assert!(
+            error.contains("SHA-256 mismatch") && error.contains(name),
+            "{error}"
+        );
+        bytes[0] ^= 1;
+        fs::write(file, bytes).unwrap();
+    }
+    let size = manifest.entries[0].size_bytes.unwrap();
+    let bad_size = json.replacen(&format!(r#""size_bytes": {size}"#), r#""size_bytes": 0"#, 1);
+    fs::write(path, bad_size).unwrap();
+    assert!(f.failure(&f.pack()).contains("size_bytes mismatch"));
+    assert_eq!(current_bundle_dir(&f.dest).unwrap(), root);
 }
 
 #[test]
