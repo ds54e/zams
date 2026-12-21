@@ -33,7 +33,4 @@ callgrind.out.*
 *.log
 .DS_Store
 
-# Local dev factory worktrees, locks, targets, and atlases
-.farm
-
 crates/*/Cargo.lock

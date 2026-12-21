@@ -7,7 +7,77 @@ use std::{
 };
 
 type Values = BTreeMap<String, f64>;
-pub(super) type Definitions = BTreeMap<String, String>;
+
+// Headers are collected from the assignment list in card order. Keep that
+// order separate from the sorted map used for deterministic dependency walks.
+// Body declarations and sweep bindings have no argument precedence.
+#[derive(Default)]
+pub(super) struct Definitions {
+    expressions: BTreeMap<String, String>,
+    positions: BTreeMap<String, usize>,
+}
+
+impl Definitions {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    // An implicit M is an instance argument too. It can use an earlier
+    // override, but must not introduce a binding in the callee's body.
+    pub(super) fn multiplier(
+        &self,
+        rhs: &str,
+        caller: &ScopedValues,
+        child: &ScopedValues,
+    ) -> Result<f64> {
+        evaluate(rhs, |key| {
+            if !self.precedes(key, "m") {
+                if let Some(value) = caller.get(key) {
+                    return Ok(value);
+                }
+            }
+            self.get(key)
+                .and_then(|_| child.get(key))
+                .ok_or_else(|| error(format!("undefined parameter {key}")))
+        })
+    }
+
+    fn precedes(&self, key: &str, formal: &str) -> bool {
+        matches!((self.positions.get(key), self.positions.get(formal)),
+            (Some(i), Some(j)) if i < j && self.contains_key(key))
+    }
+}
+
+impl FromIterator<(String, String)> for Definitions {
+    fn from_iter<T: IntoIterator<Item = (String, String)>>(iter: T) -> Self {
+        let mut defs = Self::new();
+        for (i, (key, rhs)) in iter.into_iter().enumerate() {
+            defs.positions.insert(key.clone(), i);
+            defs.expressions.insert(key, rhs);
+        }
+        defs
+    }
+}
+
+impl Extend<(String, String)> for Definitions {
+    fn extend<T: IntoIterator<Item = (String, String)>>(&mut self, iter: T) {
+        self.expressions.extend(iter);
+    }
+}
+
+impl std::ops::Deref for Definitions {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.expressions
+    }
+}
+
+impl std::ops::DerefMut for Definitions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.expressions
+    }
+}
 
 /// Immutable bindings shared by declarations, instances and primitive cache keys.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -113,6 +183,9 @@ fn binary(a: Operand, b: Operand, op: impl FnOnce(f64, f64) -> f64) -> Result<Op
 struct Parser<'a, F> {
     rest: &'a str,
     lookup: F,
+    // Inactive branches are parsed for syntax only. In particular, they
+    // must not enqueue dependencies on the resolver's active path.
+    active: bool,
 }
 
 impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
@@ -125,12 +198,77 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             false
         }
     }
-    fn comparison(&mut self, depth: usize) -> Result<Operand> {
-        let lhs = self.sum(depth)?;
-        if self.eat("==") {
-            return binary(lhs, self.sum(depth)?, |a, b| f64::from(a == b));
+    fn expression(&mut self, depth: usize) -> Result<Operand> {
+        let mut v = self.conjunction(depth)?;
+        while self.eat("||") {
+            let active = self.active;
+            self.active = active && v == Some(0.);
+            let rhs = self.conjunction(depth)?;
+            self.active = active;
+            v = match v {
+                Some(0.) => rhs.map(|x| f64::from(x != 0.)),
+                Some(_) => Some(1.),
+                None => None,
+            };
         }
-        Ok(lhs)
+        if self.eat("?") {
+            return self.branches(v, ":", depth + 1);
+        }
+        Ok(v)
+    }
+
+    fn branches(&mut self, test: Operand, separator: &str, depth: usize) -> Result<Operand> {
+        // With a deferred condition, defer both arms until the next visit.
+        let active = self.active;
+        self.active = active && test.is_some_and(|x| x != 0.);
+        let yes = self.expression(depth)?;
+        if !self.eat(separator) {
+            return Err(error(format!(
+                "expression syntax: expected {separator} in conditional"
+            )));
+        }
+        self.active = active && test == Some(0.);
+        let no = self.expression(depth)?;
+        self.active = active;
+        Ok(test.and_then(|x| if x != 0. { yes } else { no }))
+    }
+
+    fn conjunction(&mut self, depth: usize) -> Result<Operand> {
+        let mut v = self.comparison(depth)?;
+        while self.eat("&&") {
+            let active = self.active;
+            self.active = active && v.is_some_and(|x| x != 0.);
+            let rhs = self.comparison(depth)?;
+            self.active = active;
+            v = match v {
+                Some(0.) => Some(0.),
+                Some(_) => rhs.map(|x| f64::from(x != 0.)),
+                None => None,
+            };
+        }
+        Ok(v)
+    }
+
+    fn comparison(&mut self, depth: usize) -> Result<Operand> {
+        let mut lhs = self.sum(depth)?;
+        loop {
+            let op: fn(f64, f64) -> bool = if self.eat("==") {
+                |a, b| a == b
+            } else if self.eat("!=") {
+                |a, b| a != b
+            } else if self.eat("<=") {
+                |a, b| a <= b
+            } else if self.eat(">=") {
+                |a, b| a >= b
+            } else if self.eat("<") {
+                |a, b| a < b
+            } else if self.eat(">") {
+                |a, b| a > b
+            } else {
+                return Ok(lhs);
+            };
+            lhs = binary(lhs, self.sum(depth)?, |a, b| f64::from(op(a, b)))?;
+        }
     }
     fn sum(&mut self, depth: usize) -> Result<Operand> {
         let mut v = self.product(depth)?;
@@ -180,10 +318,106 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             Ok(v)
         }
     }
+    fn function(&mut self, name: &str, depth: usize) -> Result<Operand> {
+        let first = self.expression(depth)?;
+        let result = match name {
+            "if" => {
+                if !self.eat(",") {
+                    return Err(error("expected if(condition, true, false)"));
+                }
+                self.branches(first, ",", depth)?
+            }
+            "agauss" => {
+                // The GF180 nominal wrappers declare mismatch draws even when
+                // the multiplier is zero. Validate all arguments without sampling.
+                let mut mean = first;
+                for _ in 0..2 {
+                    if !self.eat(",") {
+                        return Err(error("expected agauss(mean, deviation, sigma)"));
+                    }
+                    mean = self.expression(depth)?.and(mean);
+                }
+                if !self.active {
+                    None
+                } else {
+                    match (self.lookup)("sw_stat_mismatch")? {
+                        Some(0.) => mean,
+                        None => None,
+                        _ => {
+                            return Err(error(
+                                "agauss requires disabled mismatch in nominal simulation",
+                            ))
+                        }
+                    }
+                }
+            }
+            "limit" => {
+                if !self.eat(",") {
+                    return Err(error("expected limit(value, lower, upper)"));
+                }
+                let lo = self.expression(depth)?;
+                if !self.eat(",") {
+                    return Err(error("expected limit(value, lower, upper)"));
+                }
+                let hi = self.expression(depth)?;
+                match (first, lo, hi) {
+                    (Some(x), Some(lo), Some(hi)) if lo <= hi => Some(x.clamp(lo, hi)),
+                    (Some(_), Some(_), Some(_)) => return Err(error("invalid limit bounds")),
+                    _ => None,
+                }
+            }
+            "pwr" | "pwrs" | "pow" | "atan2" | "hypot" | "min" | "max" => {
+                let op: fn(f64, f64) -> f64 = match name {
+                    "pwr" => |x, y| x.abs().powf(y),
+                    "pwrs" => |x, y| x.abs().powf(y).copysign(x),
+                    "pow" => f64::powf,
+                    "atan2" => f64::atan2,
+                    "hypot" => f64::hypot,
+                    "min" => f64::min,
+                    _ => f64::max,
+                };
+                if !self.eat(",") {
+                    return Err(error(format!("expected second argument for {name}")));
+                }
+                let mut v = binary(first, self.expression(depth)?, op)?;
+                while matches!(name, "min" | "max") && self.eat(",") {
+                    v = binary(v, self.expression(depth)?, op)?;
+                }
+                v
+            }
+            _ => {
+                let op: fn(f64) -> f64 = match name {
+                    "sqrt" => f64::sqrt,
+                    "abs" => f64::abs,
+                    "sgn" => |x| if x == 0. { 0. } else { x.signum() },
+                    "int" => f64::trunc,
+                    "nint" => f64::round,
+                    "floor" => f64::floor,
+                    "ceil" => f64::ceil,
+                    "ln" | "log" => f64::ln,
+                    "log10" => f64::log10,
+                    "exp" => f64::exp,
+                    "sin" => f64::sin,
+                    "cos" => f64::cos,
+                    "tan" => f64::tan,
+                    "atan" => f64::atan,
+                    "tanh" => f64::tanh,
+                    _ => return Err(error(format!("unknown expression function {name}"))),
+                };
+                first.map(|x| finite(op(x))).transpose()?
+            }
+        };
+        if !self.eat(")") {
+            return Err(error(format!(
+                "expression syntax: expected ) after {name} arguments"
+            )));
+        }
+        Ok(result)
+    }
     fn atom(&mut self, depth: usize) -> Result<Operand> {
         for (open, close) in [("(", ")"), ("{", "}"), ("'", "'")] {
             if self.eat(open) {
-                let v = self.comparison(depth + 1)?;
+                let v = self.expression(depth + 1)?;
                 if !self.eat(close) {
                     return Err(error(format!("expression syntax: expected {close}")));
                 }
@@ -201,41 +435,11 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
                 .count();
             self.rest = &s[n..];
-            // The GF180 nominal wrappers declare mismatch draws even when
-            // the multiplier is zero. Never sample from a solver worker.
-            if s[..n].eq_ignore_ascii_case("agauss") && self.eat("(") {
-                let mut mean = self.comparison(depth + 1)?;
-                for _ in 0..2 {
-                    if !self.eat(",") {
-                        return Err(error("expected agauss(mean, deviation, sigma)"));
-                    }
-                    // Defer all three arguments together so a forward reference
-                    // cannot hide errors in the deviation or sigma expression.
-                    mean = self.comparison(depth + 1)?.and(mean);
-                }
-                if !self.eat(")") {
-                    return Err(error("expected ) after agauss arguments"));
-                }
-                return match (self.lookup)("sw_stat_mismatch")? {
-                    Some(0.) => Ok(mean),
-                    None => Ok(None),
-                    _ => Err(error(
-                        "agauss requires disabled mismatch in nominal simulation",
-                    )),
-                };
+            if self.eat("(") {
+                return self.function(&s[..n].to_ascii_lowercase(), depth + 1);
             }
-            let sqrt = s[..n].eq_ignore_ascii_case("sqrt");
-            if (sqrt || s[..n].eq_ignore_ascii_case("int")) && self.eat("(") {
-                let v = self.comparison(depth + 1)?;
-                if !self.eat(")") {
-                    return Err(error(format!(
-                        "expression syntax: expected ) after {} argument",
-                        &s[..n]
-                    )));
-                }
-                return v
-                    .map(|x| finite(if sqrt { x.sqrt() } else { x.trunc() }))
-                    .transpose();
+            if !self.active {
+                return Ok(None);
             }
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
@@ -261,16 +465,18 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             .take_while(|b| b.is_ascii_alphabetic())
             .count();
         self.rest = &s[n..];
-        finite(
-            number(&s[..n])
-                .map_err(|_| error(format!("expression syntax: invalid number {}", &s[..n])))?,
-        )
-        .map(Some)
+        let v = number(&s[..n])
+            .map_err(|_| error(format!("expression syntax: invalid number {}", &s[..n])))?;
+        self.active.then(|| finite(v)).transpose()
     }
 }
 fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Result<Operand> {
-    let mut parser = Parser { rest: s, lookup };
-    let v = parser.comparison(0)?;
+    let mut parser = Parser {
+        rest: s,
+        lookup,
+        active: true,
+    };
+    let v = parser.expression(0)?;
     if !parser.rest.is_empty() {
         return Err(error(format!("expression syntax near {:?}", parser.rest)));
     }
@@ -278,7 +484,8 @@ fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Res
 }
 fn evaluate(s: &str, mut lookup: impl FnMut(&str) -> Result<f64>) -> Result<f64> {
     // Only the dependency walk can return a deferred operand.
-    Ok(evaluate_partial(s, |name| lookup(name).map(Some))?.expect("all operands resolved"))
+    evaluate_partial(s, |name| lookup(name).map(Some))?
+        .ok_or_else(|| error("unresolved parameter expression"))
 }
 
 pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
@@ -298,8 +505,9 @@ struct Resolver<'a> {
 }
 impl Resolver<'_> {
     // Evaluate a definition immediately if its operands are available.
-    // Otherwise schedule all missing locals and evaluate it once more on
-    // Finish. No parser frame survives the walk to a dependency.
+    // Otherwise schedule missing locals and retry on Finish. A newly
+    // resolved condition can expose more dependencies on the next pass.
+    // No parser frame survives the walk to a dependency.
     fn visit<'a>(&mut self, mut roots: impl Iterator<Item = &'a str>) -> Result<()> {
         enum Work<'a> {
             Visit(&'a str),
@@ -325,7 +533,7 @@ impl Resolver<'_> {
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
             let value = evaluate_partial(expr, |key| {
-                if override_expr.is_some() {
+                if override_expr.is_some() && !self.overrides.precedes(key, name) {
                     if let Some(v) = self.caller.get(key) {
                         return Ok(Some(v));
                     }
@@ -406,9 +614,8 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
     })
 }
 
-/// Caller names in override expressions refer to the caller's instance. Other
-/// references resolve against the effective local definitions, including forward
-/// references and overridden defaults.
+/// Earlier arguments shadow the caller in an override expression. Self and
+/// forward references still see the caller first, then the local definitions.
 pub(super) fn resolve(
     lexical: &ScopedValues,
     caller: &ScopedValues,
@@ -433,6 +640,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn power_precedence_and_spice_functions() -> Result<()> {
+        let values = ScopedValues::default().child([("x".into(), 2.)].into());
+        for (expr, expected) in [
+            ("-x**2", -4.),
+            ("(-x)^2", 4.),
+            ("2^-2**2", 0.0625),
+            ("2**3^2", 512.),
+            ("2^3**2", 512.),
+            ("PWRS(-x,2)", -4.),
+            ("pwr(-x,3)", 8.),
+            ("pwrs(-4,.5)", -2.),
+            ("pow(-2,3)", -8.),
+            ("sgn(-0)", 0.),
+            ("sgn(-x)-SGN(x)", -2.),
+            ("limit(12,0,3)", 3.),
+            ("limit(-3,0,2)", 0.),
+            ("limit(x,1,3)", 2.),
+            ("max(1,min(5,x,7),-1)", 2.),
+            ("int(-1.9)", -1.),
+            ("nint(-1.5)", -2.),
+            ("floor(-1.2)", -2.),
+            ("ceil(-1.2)", -1.),
+            ("atan2(1,0)", std::f64::consts::FRAC_PI_2),
+            ("hypot(3,4)", 5.),
+            ("log(10)", 10_f64.ln()),
+            ("ln(2)", 2_f64.ln()),
+            ("log10(100)", 2.),
+        ] {
+            assert_eq!(value(expr, &values)?, expected, "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guard_dependencies_follow_only_the_selected_branch() -> Result<()> {
+        let deck = crate::parse_spice_str(
+            "conditional
+             .param a={z ? a : y ? b : missing} b={z ? 1/0 : c} c=7 y=1 z=0
+             .param d={y ? z ? 3 : 4 : 5} e=if(z,log(-1),max(a,d))
+             .param f={0 && missing || a>=b && b!=0 ? 8 : 1/0}",
+            None,
+        )?;
+        for (name, expected) in [("a", 7.), ("d", 4.), ("e", 7.), ("f", 8.)] {
+            assert_eq!(deck.parameters[name], expected);
+        }
+        let cycle = crate::parse_spice_str("cycle\n.param a={z ? b : 0} b=a z=1", None);
+        assert!(cycle.unwrap_err().to_string().contains("circular .param"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_functions_and_conditionals_are_errors() {
+        for expr in [
+            "sqrt()",
+            "hypot(1)",
+            "max(1,)",
+            "pwr(2,3,4)",
+            "log(-1)",
+            "log10(0)",
+            "limit(1,3,2)",
+            "limit(1,2)",
+            "sgn(0/0)",
+            "pow(-1,.5)",
+            "pwrs(0,-1)",
+            "1 ? 2",
+            "1 ? 2 : ",
+            "0 ? (1+) : 3",
+            "if(0, sqrt(,1), 2)",
+            "if(1,2,3,4)",
+        ] {
+            assert!(value(expr, &ScopedValues::default()).is_err(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn long_conditional_cycle_uses_the_dependency_worklist() {
+        let mut defs = Definitions::new();
+        for i in 0..10_000 {
+            defs.insert(format!("p{i}"), format!("1 ? p{} : 0", i + 1));
+        }
+        defs.insert("p10000".into(), "p0".into());
+        let err = definition_value("p0", &defs).unwrap_err();
+        assert!(err.to_string().contains("circular .param dependency at p0"));
+    }
+
+    #[test]
     fn nominal_mismatch_resolves_arguments_and_rejects_enabled_draws() -> Result<()> {
         let deck = "nominal\n.param sw_stat_mismatch=0 x=agauss(2,1/z,3) z=4";
         assert_eq!(crate::parse_spice_str(deck, None)?.parameters["x"], 2.);
@@ -455,6 +748,9 @@ mod tests {
             ("(", ")"),
             ("{", "}"),
             ("sqrt(", ")"),
+            ("max(1,", ")"),
+            ("1?1:", ""),
+            ("1?", ":0"),
             ("-", ""),
             ("+", ""),
             ("1^", ""),
@@ -522,7 +818,7 @@ mod tests {
         let weak = Arc::downgrade(root);
         let mut keys = std::collections::HashSet::new();
         for i in 0..1000 {
-            let overrides = Definitions::from([("p0".into(), i.to_string())]);
+            let overrides = [("p0".into(), i.to_string())].into_iter().collect();
             let child = resolve(
                 &parent,
                 &parent,

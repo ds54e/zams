@@ -17,7 +17,7 @@ mod panel;
 mod solve_plan;
 mod triplets;
 pub use helix::HelixLu;
-pub(crate) use helix::Symbolic;
+pub(crate) use helix::{JacobianChanges, Symbolic};
 pub(crate) use solve_plan::Reach;
 use std::fmt::Write;
 use std::ops::Range;
@@ -193,8 +193,27 @@ pub struct LuStats {
     pub factor_calls: u64,
     /// Successful fixed-pivot updates.
     pub refactor_calls: u64,
+    /// Successful fixed-pivot updates, by number of columns recomputed.
+    pub refactor_identity: u64,
+    pub refactor_partial: u64,
+    pub refactor_full: u64,
+    /// Successful updates requiring a fresh pivot search (outside refactor_calls).
+    pub refactor_repivot: u64,
     /// Columns numerically updated by successful partial refactors.
     pub updated_columns: u64,
+}
+
+impl LuStats {
+    fn record_refactor(&mut self, updated: u64, n: usize) {
+        self.refactor_calls += 1;
+        if updated == 0 {
+            self.refactor_identity += 1;
+        } else if updated < n as u64 {
+            self.refactor_partial += 1;
+        } else {
+            self.refactor_full += 1;
+        }
+    }
 }
 
 pub trait SparseLuBackend<T = f64>: Sized + Send {
@@ -308,21 +327,95 @@ pub(crate) fn dc_blocks(matrix: &Matrix) -> Result<Vec<Vec<(usize, usize)>>> {
         .collect())
 }
 
-// A sweep can trigger the same rank check at every bias. Retain only
-// small systems, with one private workspace per calling thread. The live
-// pattern determines the blocks, never the numeric matching or pivots.
+// Retain at most one live graph per thread. Also cap the stored entries
+// and factor fill, since even sparse inputs can produce dense factors.
+pub(crate) const VERIFY_ROWS: usize = 65_536;
+pub(crate) const VERIFY_ENTRIES: usize = 2_097_152;
+
 #[derive(Default)]
 struct VerificationScratch {
-    local: Vec<usize>,
-    pattern: Option<CscPattern>,
-    values: Vec<f64>,
-    masks: Vec<u64>,
-    blocks: Vec<Vec<(usize, usize)>>,
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+    reciprocal: Vec<usize>,
+    blocks: Option<Vec<VerificationBlock>>,
+    ends: Vec<usize>,
+    lanes: Vec<BlockWork>,
+}
+
+#[derive(Default)]
+struct BlockWork {
     matching: ordering::MatchingScratch,
-    factor: Option<(CscPattern, GpLu)>,
+    values: Vec<f64>,
     rhs: Vec<f64>,
     work: Vec<f64>,
     probe: Vec<f64>,
+}
+
+struct VerificationBlock {
+    pairs: Vec<(usize, usize)>,
+    pattern: CscPattern,
+    // In matched row order, NONE marks a coupling to an earlier block.
+    slots: Vec<usize>,
+    factor: Option<Box<GpLu>>,
+    certificate: BlockCertificate,
+}
+
+// The owning block fixes the ordered row/column pairs and CSC slots.
+// bind() drops all certificates if any live CSR row or column changes.
+#[derive(Default)]
+struct BlockCertificate {
+    original: Vec<f64>,
+    scales: ordering::Assignment,
+    norm: f64,
+    rcond: f64,
+    valid: bool,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl VerificationBlock {
+    fn bind(a: &Matrix, pairs: Vec<(usize, usize)>, local: &mut [usize]) -> Result<Self> {
+        let n = pairs.len();
+        for (k, &(_, j)) in pairs.iter().enumerate() {
+            local[j] = k;
+        }
+        let mut slots = Vec::new();
+        let PatternMap {
+            pattern,
+            csr_to_csc,
+        } = CscPattern::from_rows(
+            n,
+            pairs
+                .iter()
+                .map(|&(i, _)| a.row(i).iter().filter(|&&(j, _)| local[j] != NONE).count())
+                .sum(),
+            |k| {
+                a.row(pairs[k].0)
+                    .iter()
+                    .filter_map(|&(j, _)| (local[j] != NONE).then_some(local[j]))
+            },
+        )?;
+        let mut targets = csr_to_csc.into_iter();
+        for &(i, _) in &pairs {
+            for &(j, _) in a.row(i) {
+                slots.push(if local[j] == NONE {
+                    NONE
+                } else {
+                    targets.next().unwrap()
+                });
+            }
+        }
+        for &(_, j) in &pairs {
+            local[j] = NONE;
+        }
+        Ok(Self {
+            pairs,
+            pattern,
+            slots,
+            factor: None,
+            certificate: BlockCertificate::default(),
+        })
+    }
 }
 
 thread_local! {
@@ -330,29 +423,89 @@ thread_local! {
 }
 
 impl VerificationScratch {
+    fn bind(&mut self, a: &Matrix) {
+        // Row lengths alone or a digest could alias a different graph.
+        if self.offsets.len() == a.dim() + 1
+            && self.offsets.windows(2).enumerate().all(|(i, p)| {
+                let row = a.row(i);
+                row.len() == p[1] - p[0]
+                    && row
+                        .iter()
+                        .zip(&self.indices[p[0]..p[1]])
+                        .all(|(&(j, _), &old)| j == old)
+            })
+        {
+            return;
+        }
+        self.blocks = None;
+        self.lanes.clear();
+        self.reciprocal.clear();
+        self.offsets.clear();
+        self.indices.clear();
+        self.offsets.push(0);
+        for i in 0..a.dim() {
+            self.indices.extend(a.row(i).iter().map(|&(j, _)| j));
+            self.offsets.push(self.indices.len());
+        }
+    }
+
     fn prepare(&mut self, a: &Matrix) -> Result<()> {
-        if a.dim() > 64 {
-            self.blocks = dc_blocks(a)?;
-            return Ok(());
-        }
-        // Live matrices have sorted, unique coordinates. A changed zero
-        // pattern can split a block even at unchanged dimension and nnz.
-        let mut masks = [0u64; 64];
-        for (i, mask) in masks[..a.dim()].iter_mut().enumerate() {
-            for &(j, _) in a.row(i) {
-                if j >= a.dim() || *mask & (1 << j) != 0 {
-                    return Err(error("out-of-range or duplicate CSR column"));
-                }
-                *mask |= 1 << j;
+        if self.blocks.is_none() {
+            let mut local = vec![NONE; a.dim()];
+            self.blocks = Some(
+                dc_blocks(a)?
+                    .into_iter()
+                    .filter(|pairs| pairs.len() > 1)
+                    .map(|pairs| VerificationBlock::bind(a, pairs, &mut local))
+                    .collect::<Result<_>>()?,
+            );
+            self.ends.clear();
+            let mut total = 0;
+            for block in self.blocks.as_ref().unwrap() {
+                total += block.slots.len();
+                self.ends.push(total);
             }
-        }
-        if self.masks != masks[..a.dim()] {
-            self.blocks = dc_blocks(a)?;
-            self.masks.clear();
-            self.masks.extend_from_slice(&masks[..a.dim()]);
         }
         Ok(())
     }
+}
+
+fn with_verification<T>(a: &Matrix, run: impl FnOnce(&mut VerificationScratch) -> T) -> T {
+    let retain = a.dim() <= VERIFY_ROWS && a.nnz() <= VERIFY_ENTRIES;
+    let mut scratch = if retain { VERIFICATION.take() } else { None }.unwrap_or_default();
+    scratch.bind(a);
+    let result = run(&mut scratch);
+    if retain {
+        VERIFICATION.set(Some(scratch));
+    }
+    result
+}
+
+// Bind the reciprocal row offsets once. Eligibility still depends on the
+// exact current values, including one-sided and positive couplings.
+pub(crate) fn reciprocal_rows(a: &Matrix) -> Vec<bool> {
+    with_verification(a, |scratch| {
+        if scratch.reciprocal.is_empty() {
+            for i in 0..a.dim() {
+                scratch.reciprocal.extend(a.row(i).iter().map(|&(j, _)| {
+                    a.row(j)
+                        .binary_search_by_key(&i, |entry| entry.0)
+                        .unwrap_or(NONE)
+                }));
+            }
+        }
+        let mut eligible = vec![true; a.dim()];
+        for i in 0..a.dim() {
+            let reverse = &scratch.reciprocal[scratch.offsets[i]..scratch.offsets[i + 1]];
+            for (&(j, v), &slot) in a.row(i).iter().zip(reverse) {
+                if i != j && (v > 0. || a.row(j).get(slot).map_or(0., |p| p.1) != v) {
+                    eligible[i] = false;
+                    eligible[j] = false;
+                }
+            }
+        }
+        eligible
+    })
 }
 
 // Use the live nonzeros, not a union of all possible Newton stamps. In
@@ -367,23 +520,77 @@ pub(crate) fn verify_blocks(
     require_rank: bool,
     policy: RankPolicy,
 ) -> Result<()> {
-    let small = a.dim() <= 64;
-    let mut scratch = if small { VERIFICATION.take() } else { None }.unwrap_or_default();
-    let result = check_blocks(
-        a,
-        b,
-        x,
-        residual,
-        referenced,
-        (require_rank, policy),
-        &mut scratch,
-    );
-    if small {
-        VERIFICATION.set(Some(scratch));
-    }
-    result
+    verify_blocks_with_workers(a, b, x, residual, referenced, require_rank, policy, 1)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_blocks_with_workers(
+    a: &Matrix,
+    b: &[f64],
+    x: &[f64],
+    residual: &[f64],
+    referenced: &[crate::linear::Reference],
+    require_rank: bool,
+    policy: RankPolicy,
+    workers: usize,
+) -> Result<()> {
+    with_verification(a, |scratch| {
+        scratch.prepare(a)?;
+        let blocks = scratch.blocks.as_mut().unwrap();
+        let ends = &scratch.ends;
+        let Some(&total) = ends.last() else {
+            return Ok(());
+        };
+        let count = crate::linear::workers_for(workers.min(blocks.len()), total, 256);
+        if scratch.lanes.len() < count {
+            scratch.lanes.resize_with(count, BlockWork::default);
+        }
+        // Split only between blocks. Contiguous, increasing ranges and
+        // the pool's ordered errors preserve the first failure in BTF order.
+        let mut rest = blocks.as_mut_slice();
+        let jobs = scratch.lanes[..count]
+            .iter_mut()
+            .enumerate()
+            .map(|(i, lane)| {
+                let start = ends.len() - rest.len();
+                let end = if i + 1 == count {
+                    ends.len()
+                } else {
+                    let target = (i + 1) * total / count;
+                    (ends.partition_point(|&v| v < target) + 1)
+                        .clamp(start + 1, ends.len() - (count - i - 1))
+                };
+                let (group, tail) = std::mem::take(&mut rest).split_at_mut(end - start);
+                rest = tail;
+                (group, lane)
+            });
+        let result = crate::linear::parallel_jobs(jobs, count, |(group, lane)| {
+            check_blocks(
+                a,
+                b,
+                x,
+                residual,
+                referenced,
+                (require_rank, policy),
+                group,
+                lane,
+            )
+        });
+        let fill: usize = scratch
+            .blocks
+            .iter()
+            .flatten()
+            .filter_map(|block| block.factor.as_ref())
+            .map(|lu| lu.l.entries.capacity() + lu.u.entries.capacity())
+            .sum();
+        if fill > VERIFY_ENTRIES {
+            scratch.blocks = None;
+        }
+        result
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_blocks(
     a: &Matrix,
     b: &[f64],
@@ -391,87 +598,64 @@ fn check_blocks(
     residual: &[f64],
     referenced: &[crate::linear::Reference],
     (require_rank, policy): (bool, RankPolicy),
-    scratch: &mut VerificationScratch,
+    blocks: &mut [VerificationBlock],
+    scratch: &mut BlockWork,
 ) -> Result<()> {
-    scratch.prepare(a)?;
-    let VerificationScratch {
-        blocks,
+    let BlockWork {
         matching,
-        factor,
         rhs,
         work,
         probe,
-        local,
-        pattern,
         values: v,
         ..
     } = scratch;
-    local.clear();
-    local.resize(a.dim(), NONE);
-    for pairs in blocks.iter() {
+    for block in blocks {
+        let VerificationBlock {
+            pairs,
+            pattern,
+            slots,
+            factor,
+            certificate,
+        } = block;
         let n = pairs.len();
-        if n == 1 {
-            // A matched scalar has equilibrated condition number one.
-            continue;
-        }
-        for (k, &(_, j)) in pairs.iter().enumerate() {
-            local[j] = k;
-        }
-        // Count local entries while forming the RHS, omitting numeric
-        // zeros exactly as Matrix::add does for a live block.
-        let pattern = pattern.get_or_insert_with(|| CscPattern {
-            n,
-            col_ptr: Vec::new(),
-            row_idx: Vec::new(),
-        });
-        pattern.n = n;
-        let ptr = &mut pattern.col_ptr;
-        ptr.clear();
-        ptr.resize(n + 1, 0);
+        v.resize(pattern.row_idx.len(), 0.);
         rhs.clear();
         rhs.reserve(n);
-        for &(i, _) in pairs {
-            // Subtract already solved BTF couplings, retaining cancellation
-            // bits just as for the full residual.
+        let mut targets = slots.iter();
+        for &(i, _) in pairs.iter() {
+            // Preserve the original CSR order for compensated subtraction.
             let mut sum = b[i];
             let mut tail = 0.;
-            for &(j, v) in a.row(i) {
-                if local[j] != NONE {
-                    ptr[local[j] + 1] += usize::from(v != 0.);
+            for &(j, value) in a.row(i) {
+                let slot = *targets.next().unwrap();
+                if slot != NONE {
+                    v[slot] = value;
                 } else {
-                    let t = -v * x[j];
+                    let t = -value * x[j];
                     let (next, low) = crate::linear::two_sum(sum, t);
-                    tail += low + (-v).mul_add(x[j], -t);
+                    tail += low + (-value).mul_add(x[j], -t);
                     sum = next;
                 }
             }
             rhs.push(sum + tail);
         }
-        for j in 0..n {
-            ptr[j + 1] += ptr[j];
+        // Off-block couplings were subtracted afresh above. Only the
+        // complete, unscaled diagonal block is an input to MC64 and GP.
+        let hit = certificate.valid && same_stamp(&certificate.original, v);
+        if !hit {
+            certificate.valid = false;
+            // Refill this block's existing assignment vectors, including
+            // on the first coefficient change after a cache hit.
+            std::mem::swap(&mut certificate.scales, &mut matching.assignment);
+            let assigned = ordering::weighted_into(pattern, v, matching);
+            std::mem::swap(&mut certificate.scales, &mut matching.assignment);
+            assigned.ok_or_else(|| error("singular numeric block"))?;
         }
-        pattern.row_idx.resize(ptr[n], 0);
-        v.resize(ptr[n], 0.);
-        // Scatter in local row order so each CSC column is already sorted.
-        // The write cursors finish at the next column's start.
-        for (k, &(i, _)) in pairs.iter().enumerate() {
-            for &(j, value) in a.row(i) {
-                if local[j] != NONE && value != 0. {
-                    let slot = &mut ptr[local[j]];
-                    pattern.row_idx[*slot] = k;
-                    v[*slot] = value;
-                    *slot += 1;
-                }
-            }
+        #[cfg(test)]
+        if hit {
+            certificate.hits += 1;
         }
-        ptr.rotate_right(1);
-        ptr[0] = 0;
-        for &(_, j) in pairs {
-            local[j] = NONE;
-        }
-        ordering::weighted_into(pattern, v, matching)
-            .ok_or_else(|| error("singular numeric block"))?;
-        let scales = &matching.assignment;
+        let scales = &certificate.scales;
         let mut rmax = 0_f64;
         let mut bmax = 0_f64;
         for (k, &(i, _)) in pairs.iter().enumerate() {
@@ -498,46 +682,41 @@ fn check_blocks(
         let relative = if rmax == 0. { 0. } else { rmax / bmax };
         // For B=RAC the unknown is C^-1 x. Form R(b-Ax) from the
         // compensated original residual, never from rounded B times C^-1 x.
-        let mut norm = 0_f64;
-        for j in 0..n {
-            let mut sum = 0.;
-            for s in pattern.column(j) {
-                v[s] *= scales.row_scale[pattern.row_idx[s]];
-                v[s] *= scales.col_scale[j];
-                sum += v[s].abs();
-            }
-            norm = norm.max(sum);
-        }
-        // A full factor resets the numeric workspace even after a singular
-        // pivot. Match both row slots and column boundaries before reuse.
-        if factor
-            .as_ref()
-            .is_none_or(|(p, _)| p.col_ptr != pattern.col_ptr || p.row_idx != pattern.row_idx)
-        {
-            *factor = None;
-            let lu = GpLu::analyze(pattern)?;
-            let key = CscPattern {
-                n,
-                col_ptr: std::mem::take(&mut pattern.col_ptr),
-                row_idx: std::mem::take(&mut pattern.row_idx),
-            };
-            *factor = Some((key, lu));
-        }
-        let (_, lu) = factor.as_mut().unwrap();
         work.resize(n, 0.);
-        probe.resize(n, 0.);
-        let rcond = if lu.factor(v).is_err() {
-            0.
-        } else {
-            let inv = inverse_norm_1(probe, |z, transpose| {
-                if transpose {
-                    lu.solve_transpose(z, work)
-                } else {
-                    lu.solve(z, work)
+        if !hit {
+            certificate.original.clone_from(v);
+            let mut norm = 0_f64;
+            for j in 0..n {
+                let mut sum = 0.;
+                for s in pattern.column(j) {
+                    v[s] *= scales.row_scale[pattern.row_idx[s]];
+                    v[s] *= scales.col_scale[j];
+                    sum += v[s].abs();
                 }
-            });
-            (norm * inv).recip()
-        };
+                norm = norm.max(sum);
+            }
+            if factor.is_none() {
+                *factor = Some(Box::new(GpLu::analyze(pattern)?));
+            }
+            let lu = factor.as_mut().unwrap();
+            lu.load(v)?;
+            certificate.norm = norm;
+            certificate.rcond = if lu.factor_fresh_loaded().is_err() {
+                0.
+            } else {
+                probe.resize(n, 0.);
+                let inv = inverse_norm_1(probe, |z, transpose| {
+                    if transpose {
+                        lu.solve_transpose(z, work)
+                    } else {
+                        lu.solve(z, work)
+                    }
+                });
+                (norm * inv).recip()
+            };
+        }
+        let lu = factor.as_ref().unwrap();
+        let (norm, rcond) = (certificate.norm, certificate.rcond);
         // A one-way load outside this block can prevent restoring its
         // common voltage. Only exempt nodes verified on the full stamp.
         let grounded = pairs.iter().all(|&(i, j)| {
@@ -608,6 +787,9 @@ fn check_blocks(
         {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
         }
+        // A failed or short-circuited verification never publishes new
+        // factors. Rank policy and weak-cut tests run even on exact hits.
+        certificate.valid = lu.valid && rcond.is_finite() && rcond > 0.;
     }
     Ok(())
 }
@@ -867,28 +1049,35 @@ pub(crate) fn inverse_norm_1(probe: &mut [f64], mut solve: impl FnMut(&mut [f64]
 }
 
 impl GpLu {
+    fn factor_fresh_loaded(&mut self) -> Result<()> {
+        if !self.valid {
+            return self.factor_loaded();
+        }
+        // Recompute every column, certifying the fresh pivot (including
+        // ties). While the prefix agrees, U already holds the exact DFS
+        // elimination order and L holds all remaining candidates.
+        let _stage = crate::profiling::Stage::Factor.enter();
+        self.valid = false;
+        let mut ratio = 1_f64;
+        for k in 0..self.symbolic.ordered.n {
+            let Some(r) = self.fixed_column::<false>(k, true) else {
+                self.factor_suffix::<false>(k, ratio)?;
+                self.stats.refactor_repivot += 1;
+                return Ok(());
+            };
+            ratio = ratio.min(r);
+        }
+        self.finish_factor(ratio);
+        self.stats.refactor_repivot += 1;
+        Ok(())
+    }
+
     pub(crate) fn update_stage(&mut self, iter: usize, value: impl Fn(usize) -> f64) -> Result<()> {
         if !self.valid || iter == REPIVOT_ITER {
             for (slot, dst) in self.values.iter_mut().enumerate() {
                 *dst = value(slot);
             }
-            if !self.valid {
-                return self.factor_loaded();
-            }
-            // Recompute every column, certifying the fresh pivot (including
-            // ties). While the prefix agrees, U already holds the exact DFS
-            // elimination order and L holds all remaining candidates.
-            let _stage = crate::profiling::Stage::Factor.enter();
-            self.valid = false;
-            let mut ratio = 1_f64;
-            for k in 0..self.symbolic.ordered.n {
-                let Some(r) = self.fixed_column::<false>(k, true) else {
-                    return self.factor_suffix::<false>(k, ratio);
-                };
-                ratio = ratio.min(r);
-            }
-            self.finish_factor(ratio);
-            return Ok(());
+            return self.factor_fresh_loaded();
         }
         let mut ratio = 1_f64;
         let mut updated = 0;
@@ -927,6 +1116,7 @@ impl GpLu {
                         self.factor_loaded()?;
                     }
                     self.stats.repivots += 1;
+                    self.stats.refactor_repivot += 1;
                     return Ok(());
                 }
                 any_lower_changed |= self.lower_changed[k];
@@ -934,7 +1124,7 @@ impl GpLu {
             }
             ratio = ratio.min(self.pivot_ratio[k]);
         }
-        self.stats.refactor_calls += 1;
+        self.stats.record_refactor(updated, self.symbolic.ordered.n);
         self.stats.updated_columns += updated;
         self.stats.min_pivot_ratio = ratio;
         Ok(())
@@ -1376,6 +1566,7 @@ impl ComplexGpLu {
         }
         self.factor_with_pivots::<true>()?;
         self.stats.repivots += 1;
+        self.stats.refactor_repivot += 1;
         Ok(())
     }
 
@@ -1419,6 +1610,32 @@ fn pivot_warning_threshold(n: usize) -> f64 {
 }
 
 impl GpLu {
+    // The pivoted fallback stores the original unscaled matrix. Follow
+    // both row permutations just as in substitute, using absolute values
+    // to bound all RHS satisfying |b| <= scales in a single pass.
+    fn schur_pivot_margin(&self, scales: &[f64], limit: f64, work: &mut [f64]) -> bool {
+        for (v, &i) in work.iter_mut().zip(&self.row_perm) {
+            *v = scales[self.symbolic.original_row[i]].abs();
+        }
+        for k in 0..work.len() {
+            let v = work[k];
+            for &(i, l) in self.l.column(k) {
+                work[self.inv_row_perm[i]] += l.abs() * v;
+            }
+        }
+        for k in (0..work.len()).rev() {
+            let pivot = self.u_diag[k].abs();
+            let bound = work[k] / pivot;
+            if !pivot.is_normal() || !bound.is_finite() || bound >= limit {
+                return false;
+            }
+            for &(i, u) in self.u.column(k) {
+                work[i] += u.abs() * bound;
+            }
+        }
+        true
+    }
+
     // A pivot may be healthy relative to the *remaining* column even
     // when elimination cancelled every significant bit of that column.
     fn rank_warning(&self, n: usize) -> bool {
@@ -1537,6 +1754,7 @@ impl GpLu {
                         residual,
                         None,
                         policy,
+                        1,
                         |r| {
                             let mut d = r.to_vec();
                             self.solve(&mut d, work);
@@ -1569,7 +1787,7 @@ fn passes_threshold(magnitude: f64, max: f64) -> bool {
 // Magnitudes sort by unsigned IEEE bits. Infinities and all NaNs sort
 // above every finite magnitude, so one final check covers the entire scan.
 #[inline]
-fn max_abs(initial: f64, values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn max_abs(initial: f64, values: impl Iterator<Item = f64>) -> f64 {
     f64::from_bits(values.fold(initial.abs().to_bits(), |m, v| m.max(v.abs().to_bits())))
 }
 
@@ -1723,12 +1941,14 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
                 // The failed update changed only the factors and workspace.
                 self.factor_loaded()?;
                 self.stats.repivots += 1;
+                self.stats.refactor_repivot += 1;
                 return Ok(RefactorStatus::Repivoted);
             };
             ratio = ratio.min(r);
         }
         self.stats.min_pivot_ratio = ratio;
-        self.stats.refactor_calls += 1;
+        self.stats
+            .record_refactor(self.symbolic.ordered.n as u64, self.symbolic.ordered.n);
         Ok(RefactorStatus::Reused)
     }
 
@@ -1775,6 +1995,118 @@ impl<T: Scalar> GilbertPeierls<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_verification_reuses_symbolics_but_rechecks_graph_and_pivots() -> Result<()> {
+        const N: usize = 7101;
+        let stamp = |other, v: f64| {
+            let mut a = Matrix::new(N);
+            for i in 0..N {
+                a.add(i, i, 1.);
+            }
+            for (i, j) in [(0, other), (42, 43)] {
+                a.add(i, j, -v);
+                a.add(j, i, -1.);
+            }
+            a.freeze();
+            a
+        };
+        let zero = vec![0.; N];
+        let refs = vec![crate::linear::Reference::Ordinary; N];
+        let verify =
+            |a: &Matrix| verify_blocks(a, &zero, &zero, &zero, &refs, true, RankPolicy::Strict);
+        let plans = || {
+            let scratch = VERIFICATION.take().unwrap();
+            let result = scratch
+                .blocks
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|block| block.factor.as_ref().unwrap().symbolic.clone())
+                .collect::<Vec<_>>();
+            VERIFICATION.set(Some(scratch));
+            result
+        };
+        let a = stamp(1, 0.5);
+        verify(&a)?;
+        let first = plans();
+        assert_eq!(first.len(), 2);
+        assert!(!reciprocal_rows(&a)[0]);
+        let singular = stamp(1, 1.);
+        assert!(reciprocal_rows(&singular)[0]);
+        assert!(verify(&singular).is_err());
+        verify(&stamp(1, 0.75))?;
+        assert!(first.iter().zip(plans()).all(|(a, b)| Arc::ptr_eq(a, &b)));
+        // Same dimension and nnz, but the first edge now ends at row 2.
+        verify(&stamp(2, 0.5))?;
+        assert!(first.iter().zip(plans()).all(|(a, b)| !Arc::ptr_eq(a, &b)));
+        let mut changed = stamp(2, 0.5);
+        changed.add(0, 2, 0.5);
+        assert_eq!(changed.get(0, 2), 0.);
+        assert!(!reciprocal_rows(&changed)[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn block_certificates_check_every_coefficient_and_revisit_weak_ties() -> Result<()> {
+        use crate::linear::Reference;
+        let mut a = Matrix::new(2);
+        for i in 0..2 {
+            a.add(i, i, 2.);
+            a.add(i, 1 - i, -1.);
+        }
+        a.freeze();
+        let verify = |a: &Matrix, refs: &[Reference], r: &[f64]| {
+            verify_blocks(a, &[1.; 2], &[0.; 2], r, refs, true, RankPolicy::Strict)
+        };
+        let hits =
+            |a: &Matrix| with_verification(a, |s| s.blocks.as_ref().unwrap()[0].certificate.hits);
+        let ordinary = [Reference::Ordinary; 2];
+        verify(&a, &ordinary, &[0.; 2])?;
+        let before = hits(&a);
+        verify(&a, &ordinary, &[0.; 2])?;
+        assert_eq!(hits(&a), before + 1);
+        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let value = a.checked_entry_mut(i, j).unwrap();
+            *value = value.next_up();
+            verify(&a, &ordinary, &[0.; 2])?;
+            assert_eq!(hits(&a), before + 1);
+        }
+        assert!(verify(&a, &[Reference::WeakTie(0); 2], &[0.25, 0.]).is_err());
+        assert_eq!(hits(&a), before + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_verification_keeps_first_btf_failure() -> Result<()> {
+        use crate::linear::Reference;
+        const N: usize = 2560;
+        let mut a = Matrix::new(N);
+        for i in 0..N {
+            a.add(i, i, 2.);
+            a.add(i, i ^ 1, -1.);
+        }
+        a.freeze();
+        let b = vec![1.; N];
+        let zero = vec![0.; N];
+        let refs = vec![Reference::WeakTie(0); N];
+        let verify = |workers, r: &[f64]| {
+            verify_blocks_with_workers(&a, &b, &zero, r, &refs, true, RankPolicy::Strict, workers)
+        };
+        let blocks = dc_blocks(&a)?;
+        let mut r = zero.clone();
+        r[blocks[0][0].0] = 0.125;
+        let first = verify(1, &r).unwrap_err();
+        r[blocks.last().unwrap()[0].0] = 0.75;
+        for workers in [1, 12, 20] {
+            VERIFICATION.take();
+            verify(workers, &zero)?;
+            assert_eq!(with_verification(&a, |s| s.lanes.len()), workers);
+            assert_eq!(verify(workers, &r).unwrap_err(), first);
+            verify(workers, &zero)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn stamp_comparison_checks_every_lane_and_tail_bit() {

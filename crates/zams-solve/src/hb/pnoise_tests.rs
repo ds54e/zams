@@ -278,6 +278,79 @@ fn voltage_driven_diode_branch_shot_noise_matches_bessel_i0() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn zero_bias_diode_branch_shot_noise() -> Result<()> {
+    // #479: V1 d 0 SIN(0 0.05 1G), D1 d 0 dmod, .model dmod D(IS=1e-12).
+    // Pair opposite half cycles: mean |exp(a sin θ) - 1| is
+    // (2/π) ∫₀^{π/2} sinh(a sin θ) dθ. Integrate its Taylor series.
+    let q = 1.602176634e-19;
+    let vt = KB * TEMP / q;
+    let a = 0.05 / vt;
+    let mut term = a;
+    let mut sum = term;
+    for j in 1..=12 {
+        term *= (a / f64::from(2 * j + 1)).powi(2);
+        sum += term;
+    }
+    let expected = 2. * q * 1e-12 * (2. / PI) * sum;
+    close(expected, 5.845_208_168_700_735e-31, 5e-6); // shooting
+    for degrees in [0., 37.] {
+        let mut b = CircuitBuilder::new();
+        let d = b.node("d");
+        let drive = AnalyticWaveform::parse("sin", &[0., 0.05, 1e9, 0., 0., degrees], 2e-12, 5e-9)?;
+        let branch = b.voltage(d, GROUND, Source::Analytic(drive));
+        b.diode(d, GROUND, 1e-12, vt);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let orbit = c.harmonic_balance(1e9, 31)?;
+            let point = c.hb_pnoise(&orbit, 1e7, branch, |_, x| {
+                Ok(c.diode_white_noise(0, x)
+                    .map(|(p, n, psd)| NoiseSource::between(p, n, NoiseSpectrum::White(psd)))
+                    .collect())
+            })?;
+            close(point.output_psd, expected, 1e-10);
+            close(point.half_band_psd, expected, 1e-10);
+            Ok([point.output_psd.to_bits(), point.half_band_psd.to_bits()])
+        };
+        assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn crossing_diodes_do_not_mask_aliased_white_noise_on_the_same_rows() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let d = b.node("d");
+    let branch = b.voltage(d, GROUND, tone(0., 0.05, 0.)?);
+    for _ in 0..2 {
+        b.diode(d, GROUND, 1e-12, KB * TEMP / 1.602176634e-19);
+    }
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(F0, 15)?;
+    let m = orbit.pnoise_sample_count() as f64;
+    let run = |modulation: f64| {
+        c.hb_pnoise(&orbit, F0 / 4., branch, |t, x| {
+            let mut sources = c.periodic_device_noise(t, x)?;
+            let density = 1e-30 * (1. + modulation * (TAU * m * F0 * t).cos());
+            sources.push(NoiseSource::between(
+                d,
+                GROUND,
+                NoiseSpectrum::White(density),
+            ));
+            Ok(sources)
+        })
+    };
+    close(
+        run(0.)?.output_psd,
+        2. * 5.845_184_490_302_837e-31 + 1e-30,
+        1e-10,
+    );
+    let err = run(0.5).unwrap_err();
+    assert!(err.to_string().contains("unresolved HB PNoise"), "{err}");
+    Ok(())
+}
+
 // A noiseless unilateral mixer. At unit output conductance a current at
 // the unit-terminated input has instantaneous gain 1 + B*cos(ωt + phase).
 const B: f64 = 0.6;
@@ -1795,4 +1868,73 @@ fn filtered_mixer_white_noise_cross_spectrum_includes_outer_band_correlation() -
     };
     assert_eq!(run(1)?, run(20)?);
     Ok(())
+}
+
+#[test]
+fn mixer_cross_spectrum_obeys_coherence_bound_and_probe_reversal() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [lo, input, out] = ["lo", "input", "out"].map(|name| b.node(name));
+    b.voltage(lo, GROUND, tone(0., 1., 123.)?);
+    b.resistor(input, GROUND, 1.);
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, T / TAU);
+    b.device(Box::new(Mixer([lo, input, out])));
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance(F0, 1)?;
+        let mut bits = Vec::new();
+        for ratio in [0.125, 0.75] {
+            let read = |a, b| {
+                c.hb_pnoise_cross(&orbit, ratio * F0, (a, GROUND), (b, GROUND), |_, _| {
+                    Ok(vec![NoiseSource::between(
+                        input,
+                        GROUND,
+                        NoiseSpectrum::White(1.),
+                    )])
+                })
+            };
+            let ab = read(input, out)?;
+            let ba = read(out, input)?;
+            // Only the center band is shared. Each converted sideband
+            // contributes B²/4 extra input power at the output filter.
+            let h = Z::new(1., 0.) / Z::new(1., ratio);
+            for (s, rev, extra) in [
+                (ab.output_psd, ba.output_psd, 0.5 * B * B),
+                (ab.half_band_psd, ba.half_band_psd, 0.),
+            ] {
+                let [[a, cross], [lower, d]] = s;
+                assert_eq!((a.im, d.im), (0., 0.));
+                close(a.re, 1., 1e-12);
+                close(d.re, h.norm2() * (1. + extra), 1e-12);
+                assert!((cross - h.conj()).abs() < 1e-12);
+                assert_eq!(lower, cross.conj());
+                assert!((rev[0][1] - lower).abs() < 1e-12);
+                assert!(cross.norm2() <= a.re * d.re * (1. + 32. * f64::EPSILON));
+                for z in s.into_iter().flatten() {
+                    bits.extend([z.re.to_bits(), z.im.to_bits()]);
+                }
+            }
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn coherent_weak_modes_preserve_the_rank_one_psd_bound() {
+    // A quarter-cycle shift relates both probes for every independent
+    // mode. Each weak power is below half an ulp of the strong mode.
+    let mut covariance = Covariance::default();
+    let mut add = |gain| covariance.add_mode([Z::new(gain, 0.), Z::new(0., gain)]);
+    add(1.);
+    for _ in 0..1024 {
+        add(2_f64.powi(-27));
+    }
+    let [[a, cross], [lower, b]] = covariance.matrix();
+    assert_eq!(lower, cross.conj());
+    assert!(cross.norm2() <= a.re * b.re, "{a:?} {cross:?} {b:?}");
+    let power = 1. + 2_f64.powi(-44);
+    assert_eq!((a.re, b.re, cross.im), (power, power, -power));
 }

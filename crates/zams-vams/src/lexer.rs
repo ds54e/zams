@@ -625,10 +625,14 @@ impl<'a> Lexer<'a> {
             (b'{', _) => TokenKind::LBrace,
             (b'}', _) => TokenKind::RBrace,
             _ => {
+                // Diagnostics must be sliceable at both ends of a UTF-8 token.
+                while !self.src.is_char_boundary(self.pos) {
+                    self.bump();
+                }
                 self.errors.push(Diagnostic::error(
                     "VAMS-LEX004",
                     Span::new(start_line, start_col, start_pos, self.pos),
-                    format!("unexpected character '{}'", b as char),
+                    format!("unexpected character '{}'", &self.src[start_pos..self.pos]),
                 ));
                 return None;
             }

@@ -331,6 +331,43 @@ mod tests {
     use zams_vams::compile_typed_vams;
 
     #[test]
+    fn binding_delay_before_idt_keeps_charge_and_state_columns_distinct() {
+        let ir = compile_typed_vams(
+            "module m(inout electrical p);
+             analog I(p) <+ idt(V(p)) + ddt(absdelay(limexp(V(p)), 1n));
+             endmodule",
+            &Default::default(),
+        )
+        .unwrap();
+        let mut builder = CircuitBuilder::new();
+        let p = builder.node("p");
+        let device = TypedDevice::bind(&mut builder, Arc::new(ir), vec![p], 300.).unwrap();
+        // The tap inserts launch and output between the voltage and the state.
+        let mut stamp = LocalStamp::default();
+        device.evaluate(
+            &EvalPoint {
+                x: &[1., 0., 3., 5., 0.],
+                time: 2e-9,
+                init_lim: false,
+                enable_lim: false,
+                tran: true,
+            },
+            &mut stamp,
+        );
+        let e = 1_f64.exp();
+        assert_eq!(stamp.f, [5., -e, 0., -1., -5. + e + 1.]);
+        assert_eq!(stamp.q, [3., 0., 0., 5., -8.]);
+        assert_eq!(&stamp.jf[5..10], &[-e, 0., 0., 0., e]);
+        assert_eq!(&stamp.jq[..5], &[0., 0., 1., 0., -1.]);
+        assert_eq!(&stamp.jq[15..20], &[0., 0., 0., 1., 0.]);
+        for (i, &slope) in stamp.jq.iter().enumerate() {
+            if slope != 0. {
+                assert!(device.charge_entry(i / 5, i % 5));
+            }
+        }
+    }
+
+    #[test]
     fn transient_typed_white_noise_has_thermal_rc_variance() -> zams_solve::Result<()> {
         use zams_solve::{Config, Method, Simulator};
         const R: f64 = 1024.;

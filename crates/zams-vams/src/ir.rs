@@ -601,6 +601,22 @@ impl AnalogEvent {
         let empty = Parameters::new();
         let available = |e: &&Expr| params.is_some() || check_constant(e, &empty).is_ok();
         let params = params.unwrap_or(&empty);
+        // Validate constant inputs before reporting any backend limitation.
+        // The event backend handles time-varying expressions.
+        let input = match self {
+            Self::Timer { start, .. } => {
+                Some((start, "timer start must be finite and nonnegative"))
+            }
+            Self::Cross { expr, .. } => Some((expr, "cross expression must be finite")),
+            Self::Above { expr, .. } => Some((expr, "above expression must be finite")),
+            _ => None,
+        };
+        if let Some((expr, requirement)) = input.filter(|(e, _)| check_constant(e, params).is_ok())
+        {
+            check_constant_bound(expr, params, requirement, |v| {
+                !matches!(self, Self::Timer { .. }) || v >= 0.
+            })?;
+        }
         let (name, dir, time_tol, expr_tol) = match self {
             Self::Cross {
                 dir,
@@ -1036,7 +1052,7 @@ impl EmitScope<'_> {
             _ if args.len() != 1 && crate::typed::is_unary_math(name) => {
                 return Err(wrong_arity(name, "one argument"));
             }
-            ("pow", _) if args.len() != 2 => {
+            _ if args.len() != 2 && crate::typed::is_binary_math(name) => {
                 return Err(wrong_arity(name, "two arguments"));
             }
             _ if crate::typed::is_laplace(name) => {
@@ -1196,6 +1212,9 @@ fn render_operand(
         }
         Expr::Call { name, args, span } => {
             let tolerance = scope.validate_call(name, args, *span)?;
+            if name == "analysis" {
+                kind = NumericKind::Integer;
+            }
             let rendered: Vec<String> = args
                 .iter()
                 .enumerate()

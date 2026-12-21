@@ -178,7 +178,8 @@ impl Compiler {
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut elements = Vec::with_capacity(cards.len());
                 for card in cards {
-                    let w = fields(&card.args)?;
+                    let w = fields(&card.args)
+                        .map_err(|e| super::super::located(card.source.as_ref(), e))?;
                     let at = |e| {
                         let e = if card.kind.is_none() {
                             error(format!("{} {}: {e}", card.cmd, card.args))
@@ -623,6 +624,61 @@ mod tests {
     }
 
     #[test]
+    fn global_and_formal_collisions_keep_the_actuals_defining_path() -> Result<()> {
+        let t = template(
+            ".subckt outer p
+              .subckt inner rail
+              R1 rail V.DD 1
+              R2 rail 0 2
+              .ends
+              Xa mid inner
+              Xb p inner
+              R3 mid rail 3
+             .ends
+             Xtop out outer
+             .global Rail,V.DD",
+        )?;
+        for deck in [t.point(0)?, t.point_flat(0)?] {
+            let e = deck.elements();
+            assert_eq!(e[0].nodes, ["xtop.mid", "v%2edd"]);
+            assert_eq!(e[1].nodes, ["xtop.mid", "0"]);
+            assert_eq!(e[2].nodes, ["out", "v%2edd"]);
+            assert_eq!(e[3].nodes, ["out", "0"]);
+            assert_eq!(e[4].nodes, ["xtop.mid", "rail"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_multiplier_obeys_argument_order_without_shadowing_local_m() -> Result<()> {
+        let t = template(
+            ".param copies=5
+             .subckt outer p
+              .subckt leaf p copies=1
+              .param m=60
+              R1 p 0 m
+              C1 p 0 plate m=0
+              C2 p 0 plate m={copies}
+              .model plate C(cap=1p)
+              .ends
+              Xa p leaf copies=2 m=copies
+              Xb p leaf m=copies copies=2
+             .ends
+             Xtop out outer m=3",
+        )?;
+        for deck in [t.point(0)?, t.point_flat(0)?] {
+            let e = deck.elements();
+            assert_eq!(e[0].args, ["10"]);
+            assert_eq!(e[1].args, ["xtop.xa.plate", "m", "0"]);
+            assert_eq!(e[2].args, ["xtop.xa.plate", "m", "12"]);
+            assert_eq!(e[3].args, ["4"]);
+            assert_eq!(e[4].args, ["xtop.xb.plate", "m", "0"]);
+            assert_eq!(e[5].args, ["xtop.xb.plate", "m", "30"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_subcircuit_calls_match_flat() -> Result<()> {
         check_duplicate_calls("X1 a cell\nX2 b cell", "x1.r1")
     }
@@ -658,6 +714,10 @@ mod tests {
     #[test]
     fn late_hierarchy_errors_match_flat_diagnostics_exactly() -> Result<()> {
         for (cards, expected) in [
+            (
+                "R1 p 0 {1+",
+                "array.sp:2: expression syntax: unclosed group",
+            ),
             (
                 "V.S p 0 1\nv.s p 0 2",
                 "empty or duplicate source name 'x%2ea%25.v%2es'",

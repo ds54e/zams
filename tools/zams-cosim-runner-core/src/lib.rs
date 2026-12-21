@@ -11,7 +11,7 @@ mod wire;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub use cli::{run, run_stdio, Design, Language, PROTOCOL};
+pub use cli::{run, run_stdio, Design, Engine, Language, PROTOCOL};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -131,6 +131,25 @@ pub trait DigitalBackend {
     fn output(&self, port: usize) -> Result<Logic>;
 }
 
+// A loader can select among different simulator types at run time.
+impl<B: DigitalBackend + ?Sized> DigitalBackend for Box<B> {
+    fn design_id(&self) -> &str {
+        (**self).design_id()
+    }
+    fn ports(&self) -> &[Port] {
+        (**self).ports()
+    }
+    fn settle(&mut self, inputs: &[u64]) -> Result<()> {
+        (**self).settle(inputs)
+    }
+    fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
+        (**self).commit(edges)
+    }
+    fn output(&self, port: usize) -> Result<Logic> {
+        (**self).output(port)
+    }
+}
+
 fn identifier(name: &str) -> Result<()> {
     let mut bytes = name.bytes();
     if !bytes
@@ -157,8 +176,15 @@ impl Layout {
         let mut outputs = Vec::new();
         for (id, port) in ports.iter().enumerate() {
             identifier(&port.name)?;
-            if !(1..=64).contains(&port.width) || ids.insert(port.name.clone(), id).is_some() {
-                return Err(format!("invalid width or duplicate port {}", port.name).into());
+            if !(1..=64).contains(&port.width) {
+                return Err(format!(
+                    "invalid width {} on {}: expected 1..=64 bits",
+                    port.width, port.name
+                )
+                .into());
+            }
+            if ids.insert(port.name.clone(), id).is_some() {
+                return Err(format!("duplicate port {}", port.name).into());
             }
             match port.direction {
                 Direction::Input => inputs.push(id),
@@ -212,18 +238,20 @@ impl<B: DigitalBackend> Machine<B> {
 
     // Settle the full new input vector, sample immediate feedback, commit
     // sequential updates, then settle again for the postponed DRIVE.
-    fn step(&mut self, inputs: Vec<u64>, split: Option<&[usize]>) -> Result<Option<String>> {
-        self.backend.settle(&inputs)?;
-        let immediate = split.map(|ids| self.drives(ids)).transpose()?;
-        let edges = Edges::new(&self.layout.ports, &self.inputs, &inputs, self.first);
+    fn step(&mut self, inputs: &[u64], split: Option<(&[usize], &mut String)>) -> Result<()> {
+        self.backend.settle(inputs)?;
+        if let Some((ids, immediate)) = split {
+            self.drives(ids, immediate)?;
+        }
+        let edges = Edges::new(&self.layout.ports, &self.inputs, inputs, self.first);
         self.backend.commit(&edges)?;
         if let Some(error) = edges.trigger_error.into_inner() {
             return Err(error.into());
         }
-        self.backend.settle(&inputs)?;
-        self.inputs = inputs;
+        self.backend.settle(inputs)?;
+        self.inputs.copy_from_slice(inputs);
         self.first = false;
-        Ok(immediate)
+        Ok(())
     }
 }
 

@@ -453,6 +453,10 @@ pub(crate) struct Model {
 #[repr(align(64))]
 pub struct OsdiLibrary {
     pub(crate) eval_batch: Option<EvalBatch>,
+    pub(crate) bsim4_overwrite: bool,
+    pub(crate) mx_hot: bool,
+    pub(crate) bypass_offset: usize,
+    pub(crate) bypass_words: usize,
     pub(crate) explicit_residuals: bool,
     pub(crate) stateless_instance: bool,
     pub(crate) time_independent_charge: bool,
@@ -757,13 +761,23 @@ impl OsdiLibrary {
     /// byte length of a detachable instance tail. The preceding pointer
     /// selects external storage when non-null. Setup must fully initialize
     /// the tail as plain, bitwise comparable data aligned to u64. Subsequent
-    /// callbacks must use the replacement pointer read-only. OSDI does not
+    /// callbacks must use the replacement pointer read-only. An optional
+    /// ZAMS_OSDI_BYPASS_WORDS_V1 declares an instance prefix of initialized
+    /// doubles holding the entire batch anchor. V2 declares the same data
+    /// with ZAMS_OSDI_BYPASS_WORDS_V2 and a byte offset given by
+    /// ZAMS_OSDI_BYPASS_OFFSET_V2. Identically configured
+    /// instances may copy it verbatim between batch calls. OSDI does not
     /// describe private pointers, external mutable state, or an instance destructor.
     /// Native code may not retain temporary arguments or change registered callbacks.
     /// If exported, ZAMS_OSDI_EVAL_BATCH_V1 must follow the BatchLane ABI
     /// in abi.rs, treat common parameters as read-only, and implement eval
     /// followed by the requested additive loads in lane order. It must stop
     /// on fatal, finish or stop before loading that lane or touching later ones.
+    /// ZAMS_OSDI_BSIM4_OVERWRITE_V1=1 additionally promises complete
+    /// publication under the EVAL_OVERWRITE contract in abi.rs.
+    /// ZAMS_OSDI_MX_HOT_V1 declares the size and layout of MxHot.
+    /// With EVAL_MX_HOT the callback must keep the corresponding host
+    /// reference synchronized or clear its capabilities on invalidation.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
         // SAFETY: the caller provides the native library contract above.
         unsafe { Self::load_inner(path.as_ref(), None) }
@@ -953,8 +967,41 @@ impl OsdiLibrary {
                     .check(fs::metadata(image).map_err(load_error)?)
                     .map_err(load_error)?;
             }
+            let (bypass_offset, bypass_words) = match models.as_slice() {
+                [m] if stateless_instance && eval_batch.is_some() => {
+                    let (off, words) = match marker(b"ZAMS_OSDI_BYPASS_WORDS_V2") {
+                        Some(words) => {
+                            let off = marker(b"ZAMS_OSDI_BYPASS_OFFSET_V2")
+                                .ok_or_else(|| invalid("missing batch anchor offset"))?;
+                            (off as usize, words as usize)
+                        }
+                        None => (
+                            0,
+                            marker(b"ZAMS_OSDI_BYPASS_WORDS_V1").unwrap_or(0) as usize,
+                        ),
+                    };
+                    if !off.is_multiple_of(align_of::<f64>())
+                        || off > m.inst_bytes
+                        || words > (m.inst_bytes - off) / size_of::<f64>()
+                    {
+                        return Err(invalid("batch anchor exceeds instance"));
+                    }
+                    (off, words)
+                }
+                _ => (0, 0),
+            };
+            let bsim4_overwrite = stateless_instance
+                && eval_batch.is_some()
+                && marker(b"ZAMS_OSDI_BSIM4_OVERWRITE_V1") == Some(1)
+                && matches!(models.as_slice(), [m] if m.states == 12 && m.nodes.len() == 11
+                    && m.jac.len() == 62 && m.jac.iter().all(|j| j.react_ptr_off != u32::MAX));
             let library = Arc::new(Self {
                 version,
+                mx_hot: bsim4_overwrite
+                    && marker(b"ZAMS_OSDI_MX_HOT_V1") == Some(size_of::<MxHot>() as u32),
+                bsim4_overwrite,
+                bypass_offset,
+                bypass_words,
                 eval_batch,
                 // Opt-in for DSOs whose F and Q are independent of Jacobian flags.
                 explicit_residuals: lib

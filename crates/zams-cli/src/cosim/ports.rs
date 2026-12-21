@@ -6,12 +6,18 @@ use hierarchy::check_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
 fn ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
+}
+
+// Only the first backslash introduces an escaped identifier. Any
+// subsequent backslashes are part of its case-sensitive name.
+fn sv_name(word: &str) -> &str {
+    word.strip_prefix('\\').unwrap_or(word)
 }
 
 // Keep punctuation and identifiers, skipping trivia and attribute instances.
@@ -83,7 +89,14 @@ fn boundary(words: &[&str], stops: &[&str]) -> usize {
         .unwrap_or(words.len())
 }
 
-fn declared_name<'a>(mut words: &[&'a str]) -> Option<&'a str> {
+fn declared_name<'a>(words: &[&'a str]) -> Option<&'a str> {
+    declared_index(words).map(|i| sv_name(words[i]))
+}
+
+// Keep the actual name position. The same identifier may occur earlier
+// in a type or range, or later in an initializer.
+fn declared_index(mut words: &[&str]) -> Option<usize> {
+    let len = words.len();
     let mut name = None;
     while let Some((&word, rest)) = words.split_first() {
         words = rest;
@@ -97,9 +110,7 @@ fn declared_name<'a>(mut words: &[&'a str]) -> Option<&'a str> {
                 };
                 words = rest.get(boundary(rest, &[end]) + 1..).unwrap_or_default();
             }
-            w if w.starts_with(ident) || w.starts_with('\\') => {
-                name = Some(w.trim_start_matches('\\'))
-            }
+            w if w.starts_with(ident) || w.starts_with('\\') => name = Some(len - rest.len() - 1),
             _ => (),
         }
     }
@@ -275,7 +286,7 @@ fn inactive_branch_len(words: &[&str], is_module: impl Fn(&str) -> bool) -> Opti
                 _ => (),
             }
         }
-    } else if is_module(first.trim_start_matches('\\')) && instance_follows(rest) {
+    } else if is_module(sv_name(first)) && instance_follows(rest) {
         let end = boundary(rest, &[";"]);
         return (end < rest.len()).then_some(prefix + end + 1);
     }
@@ -308,7 +319,7 @@ fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> 
                 }
                 if let Some((&name, body)) = body.split_first() {
                     modules.insert(
-                        name.trim_start_matches('\\'),
+                        sv_name(name),
                         (
                             directive || unit || body.contains(&"timeunit"),
                             after_header_imports_and_parameters(body),
@@ -341,7 +352,7 @@ fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> 
             if !timed && w == "#" && timing_delay(body, i) {
                 delayed.insert(name);
             }
-            let child = w.trim_start_matches('\\');
+            let child = sv_name(w);
             if modules.contains_key(child) && instance_follows(&body[i + 1..]) {
                 todo.push(child);
             }
@@ -393,16 +404,15 @@ fn matches_shape(dim: &[&str], size: usize, header: &[&str]) -> bool {
     }
 }
 
-// Xezim 0.11.7 resolves unpacked inouts in the parent
-// but returns NaNs on child reads. Resolve locally,
-// passing just the host voltage bits through inputs.
+// Xezim 0.11.8 still resolves unpacked EEnet inouts in the parent but
+// returns NaNs on child reads. Resolve locally and pass host voltage bits.
 fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) -> Result<String> {
     use std::fmt::Write;
     writeln!(locals, "zams_ee_pkg::EEnet {name}[0:{}];", size - 1).unwrap();
     let mut inputs = String::from("input wire [63:0] ");
     for k in 0..size {
         let pin = format!("__zams_{name}_{k}");
-        if words.contains(&pin.as_str()) {
+        if words.iter().any(|w| sv_name(w) == pin) {
             return Err(format!("COSIM-UDN-PORT: generated input {pin} already exists").into());
         }
         if k != 0 {
@@ -437,10 +447,7 @@ fn record_port_refs<'a>(
             expr = rest.get(boundary(rest, &["]"]) + 1..).unwrap_or_default();
         } else if token.starts_with(ident) || token.starts_with('\\') {
             found = true;
-            internal
-                .entry(token.trim_start_matches('\\'))
-                .or_default()
-                .push(name);
+            internal.entry(sv_name(token)).or_default().push(name);
         }
     }
     found
@@ -594,17 +601,24 @@ fn check_module<'a>(
         if matches!(rest.first(), Some(&"static" | &"automatic")) {
             rest = &rest[1..];
         }
-        if rest.first().map(|s| s.trim_start_matches('\\')) != Some(top) {
+        if rest.first().map(|s| sv_name(s)) != Some(top) {
             continue;
         }
-        let header = &rest[1..];
-        rest = after_header_imports_and_parameters(header);
+        let module = rest[1..]
+            .split_inclusive(|w| *w == "endmodule")
+            .next()
+            .filter(|decl| decl.last() == Some(&"endmodule"))
+            .ok_or_else(|| format!("COSIM-DIRECTION: missing endmodule for {top}"))?;
+        rest = after_header_imports_and_parameters(module);
+        if !matches!(rest.first(), Some(&"(" | &";")) {
+            return Err(format!("COSIM-DIRECTION: malformed module header for {top}").into());
+        }
         // Instance overrides may change parameterized widths. The harness
         // checks $bits on the actual instance after simulator elaboration.
         let parameters = if leaf.is_some_and(|l| l.overridden) {
             &[][..]
         } else {
-            &header[..header.len() - rest.len()]
+            &module[..module.len() - rest.len()]
         };
 
         let mut internal = BTreeMap::new();
@@ -624,16 +638,12 @@ fn check_module<'a>(
                     let first = &ports[..boundary(ports, &[","])];
                     !first.starts_with(&["."])
                         && !first.starts_with(&["{"])
-                        && declared_name(first).is_some_and(|name| {
-                            first
-                                .first()
-                                .is_some_and(|w| w.trim_start_matches('\\') != name)
-                        })
+                        && declared_name(first)
+                            .is_some_and(|name| first.first().is_some_and(|w| sv_name(w) != name))
                 };
-            let body = &rest[..rest
-                .iter()
-                .position(|w| *w == "endmodule")
-                .unwrap_or(rest.len())];
+            let body = rest
+                .strip_suffix(&["endmodule"])
+                .ok_or("missing endmodule")?;
             if leaf.is_some() && (!ansi || body != [";"] || ports.contains(&"=")) {
                 return Err(format!("expected an empty ANSI analog stub for {top}").into());
             }
@@ -646,8 +656,9 @@ fn check_module<'a>(
                 let comma = boundary(ports, &[","]);
                 let port = &ports[..comma];
                 ports = ports.get(comma + 1..).unwrap_or_default();
-                if let Some(name) = declared_name(port) {
-                    if mapped.contains_key(name) && !declared.insert(name) {
+                if let Some(index) = declared_index(port) {
+                    let name = sv_name(port[index]);
+                    if !declared.insert(name) && mapped.contains_key(name) {
                         return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
                     }
                     if !ansi {
@@ -674,10 +685,9 @@ fn check_module<'a>(
                         }
                         _ => port,
                     };
-                    let pos = tail
-                        .iter()
-                        .position(|w| w.trim_start_matches('\\') == name)
-                        .unwrap_or(tail.len());
+                    let pos = index
+                        .checked_sub(port.len() - tail.len())
+                        .ok_or_else(|| format!("COSIM-DIRECTION: missing port name in {top}"))?;
                     let inherited = pos == 0 && port == tail;
                     if !inherited {
                         kind = &tail[..pos];
@@ -687,7 +697,7 @@ fn check_module<'a>(
                     let dimension = tail.get(pos + 1..).unwrap_or_default();
                     let mapping = mapped.get(name).map(|m| m.0);
                     if let Some(leaf) = leaf.filter(|_| mapping.is_some()) {
-                        if !dimension.is_empty() || tail.get(pos) != Some(&name) {
+                        if !dimension.is_empty() {
                             return Err(format!(
                                 "unsupported analog port declaration {top}.{name}"
                             )
@@ -707,24 +717,19 @@ fn check_module<'a>(
                     if mapping == Some("inout")
                         || (mapping == Some("acmi") && direction == "inout" && kind == ["wire"])
                     {
-                        if direction != "inout"
-                            || kind != ["wire"]
-                            || !dimension.is_empty()
-                            || tail.get(pos) != Some(&name)
-                        {
+                        if direction != "inout" || kind != ["wire"] || !dimension.is_empty() {
                             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
                         }
                         if mapping == Some("acmi") {
                             validate_direction(name, direction, Some(kind), parameters)?;
                         } else {
-                            let decl = lower::wire(name, body, words, lower, &mut locals)?;
+                            let decl = lower::wire(name, body, module, lower, &mut locals)?;
                             lower::replace(lower, port, decl);
                             lowered = true;
                         }
                     } else if let Some(size) = size {
                         if direction != "inout"
                             || !matches_shape(dimension, size, parameters)
-                            || tail.get(pos) != Some(&name)
                             || !matches!(
                                 kind,
                                 ["EEnet"] | ["zams_ee_pkg", ":", ":", "EEnet"] | ["interconnect"]
@@ -737,9 +742,9 @@ fn check_module<'a>(
                             validate_direction(name, direction, Some(kind), parameters)?;
                         } else if portable || size > 0 {
                             let inputs = if portable {
-                                lower::eenet(name, size, body, words, lower, &mut locals)?
+                                lower::eenet(name, size, body, module, lower, &mut locals)?
                             } else {
-                                array_inputs(name, size, words, &mut locals)?
+                                array_inputs(name, size, module, &mut locals)?
                             };
                             lower::replace(lower, port, inputs);
                             lowered = true;
@@ -793,7 +798,12 @@ fn check_module<'a>(
             } else {
                 "COSIM-DIRECTION"
             };
-            return Err(format!("{code}: missing mapped port {top}.{name}").into());
+            let hint = declared
+                .iter()
+                .find(|port| port.eq_ignore_ascii_case(name))
+                .map(|port| format!(" (SV names are case-sensitive, found {port})"))
+                .unwrap_or_default();
+            return Err(format!("{code}: missing mapped port {top}.{name}{hint}").into());
         }
         if internal.is_empty() {
             return Ok(checked);
@@ -837,7 +847,7 @@ fn check_module<'a>(
                 "real" | "realtime"
                     if block_depth != 0
                         || !matches!(
-                            words.get(words.len() - rest.len() - 2),
+                            module.get(module.len() - rest.len() - 2),
                             Some(&";" | &"wire" | &"var" | &"end" | &"endfunction" | &"endtask")
                         ) =>
                 {
@@ -848,13 +858,10 @@ fn check_module<'a>(
                     loop {
                         let i = boundary(rest, &[",", ";"]);
                         let decl = &rest[..i];
-                        if let Some(name) = declared_name(decl) {
+                        if let Some(pos) = declared_index(decl) {
+                            let name = sv_name(decl[pos]);
                             // A default initializer or unpacked dimension is
                             // not part of the type inherited by the next port.
-                            let pos = decl
-                                .iter()
-                                .position(|w| w.trim_start_matches('\\') == name)
-                                .unwrap();
                             if pos > 0 {
                                 kind = &decl[..pos];
                             }
@@ -966,7 +973,7 @@ fn struct_names<'a>(words: &[&'a str]) -> BTreeSet<&'a str> {
             if !name.starts_with(ident) && !name.starts_with('\\') {
                 break;
             }
-            names.insert(name.trim_start_matches('\\'));
+            names.insert(sv_name(name));
             let end = boundary(rest, &[",", ";", ")"]);
             let [",", more @ ..] = &rest[end..] else {
                 break;
@@ -1008,7 +1015,7 @@ fn contains_driver(branch: &[&str], names: &BTreeSet<&str>) -> bool {
         if branch[i..].starts_with(&["'", "{"]) {
             return true;
         }
-        if !names.contains(word.trim_start_matches('\\')) {
+        if !names.contains(sv_name(word)) {
             return false;
         }
         // Reading a field such as pad[k].V yields a scalar.
@@ -1020,9 +1027,29 @@ fn contains_driver(branch: &[&str], names: &BTreeSet<&str>) -> bool {
     })
 }
 
-// Xezim 0.11.7 can collapse a conditional between struct drivers to
-// all-zero (a legal HIZ). Allow conditionals inside scalar arguments.
-fn reject_struct_conditionals(words: &[&str]) -> Result<()> {
+/// Both older and current Xezim releases support `-V`.
+fn xezim_version(bin: &Path) -> Option<(u32, u32, u32)> {
+    let output = Command::new(bin).arg("-V").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_xezim_version(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
+    let version = banner.lines().next()?.strip_prefix("xezim version ")?;
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut parts = version.split('.');
+    let mut number = || parts.next()?.parse().ok();
+    let version = (number()?, number()?, number()?);
+    parts.next().is_none().then_some(version)
+}
+
+// Before Xezim 0.11.8 (#1861), a struct conditional could silently
+// collapse to all-zero (a legal HIZ). Portable lowering needs direct calls.
+fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Result<()> {
     if !words.contains(&"?") {
         return Ok(());
     }
@@ -1035,6 +1062,13 @@ fn reject_struct_conditionals(words: &[&str]) -> Result<()> {
         let (yes, rest) = tail.split_at(branch_end(tail));
         let no = rest.strip_prefix(&[":"]).unwrap_or_default();
         if contains_driver(yes, &names) || contains_driver(&no[..branch_end(no)], &names) {
+            // Probe the selected executable only for a struct-valued conditional.
+            if native_xezim
+                .and_then(xezim_version)
+                .is_some_and(|version| version >= (0, 11, 8))
+            {
+                return Ok(());
+            }
             return Err("COSIM-UDN-TERNARY: pass enable to ee_thv or ee_isrc instead of selecting struct drivers with ?:".into());
         }
     }
@@ -1177,7 +1211,18 @@ pub(super) fn validate(
         sources,
         backend,
         include_args,
-        |inputs, words, confirm_scales| validate_ports(inputs, words, confirm_scales, top, map),
+        |inputs, words, confirm_scales| {
+            if !map.udn_shapes.is_empty() {
+                let native_xezim = match backend {
+                    Backend::Sv(DigitalBackend::Xezim(bin)) if !map.portable_udn => {
+                        Some(bin.as_path())
+                    }
+                    _ => None,
+                };
+                reject_struct_conditionals(words, native_xezim)?;
+            }
+            validate_ports(inputs, words, confirm_scales, top, map)
+        },
     )
 }
 
@@ -1210,9 +1255,6 @@ fn validate_ports(
         mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
     let udn = &map.udn_shapes;
-    if !udn.is_empty() {
-        reject_struct_conditionals(words)?;
-    }
     let Checked { lower, real, .. } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
     // Rewrite only the selected top's mapped pads in a scratch copy.
     // Keep original directives (preprocessing consumes timescales).
@@ -1236,9 +1278,14 @@ fn validate_ports(
         original.sort_unstable_by_key(|(token, _)| token.as_ptr());
         let src = &inputs[index];
         let mut text = src.clone();
+        let mut limit = src.len();
         for (token, replacement) in original.into_iter().rev() {
             let offset = token.as_ptr() as usize - src.as_ptr() as usize;
+            if offset + token.len() > limit {
+                return Err("overlapping SV port edits".into());
+            }
             text.replace_range(offset..offset + token.len(), &replacement);
+            limit = offset;
         }
         Some((index, text))
     };
@@ -1398,6 +1445,32 @@ mod tests {
     }
 
     #[test]
+    fn xezim_release_requires_a_complete_numeric_banner() {
+        assert_eq!(
+            parse_xezim_version("xezim version 0.11.8\ngit 535e2ee\ntag 0.11.8\n"),
+            Some((0, 11, 8))
+        );
+        assert_eq!(
+            parse_xezim_version("xezim version 0.11.10"),
+            Some((0, 11, 10))
+        );
+        assert_eq!(
+            parse_xezim_version("xezim version 0.11.7"),
+            Some((0, 11, 7))
+        );
+        for banner in [
+            "",
+            "other version 1.0.0",
+            "xezim version unknown\ntag 0.11.8",
+            "xezim version 0.12",
+            "xezim version 0.11.8-rc1",
+            "xezim version 0.11.8.1",
+        ] {
+            assert_eq!(parse_xezim_version(banner), None, "{banner}");
+        }
+    }
+
+    #[test]
     fn struct_conditionals_are_checked_in_each_expression() {
         for src in [
             "generate if (N == 1) assign p = (en ? ee_thv(1,v,r) : ee_isrc(0,i));",
@@ -1410,7 +1483,7 @@ mod tests {
             "assign p = sel ? a ? b : c : zams_ee_pkg::ee_isrc(1, i);",
             "assign p = f(3, a ? b[7:0] : (en ? ee_host(v) : c), 4);",
         ] {
-            let err = reject_struct_conditionals(&tokens(src)).unwrap_err();
+            let err = reject_struct_conditionals(&tokens(src), None).unwrap_err();
             assert!(err.to_string().contains("COSIM-UDN-TERNARY"), "{src}");
         }
         for src in [
@@ -1419,7 +1492,7 @@ mod tests {
             "EEnet p[0:1]; assign p[0] = ee_host(sel ? p[1].V : f(a, b));",
             "assign p = f(a ? b : c, ee_thv(1,v,r));",
         ] {
-            reject_struct_conditionals(&tokens(src)).unwrap();
+            reject_struct_conditionals(&tokens(src), None).unwrap();
         }
     }
 
@@ -1559,5 +1632,63 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("COSIM-INOUT"));
             }
         }
+    }
+
+    #[test]
+    fn malformed_module_headers_and_unterminated_bodies_are_errors() {
+        let mapped = Mappings::from([("q", ("d2a", "output", 1))]);
+        for src in [
+            "module dut(output q);",
+            "module dut(output q); /* endmodule",
+            "module dut(output q); initial $display(\"endmodule",
+            "module dut(output q; endmodule",
+            "module dut #(parameter N=2 (output q); endmodule",
+            "module dut(output q, input); endmodule",
+            "module dut(output q, input q); endmodule",
+        ] {
+            assert!(
+                check(&tokens(src), "dut", &mapped, &BTreeMap::new()).is_err(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_sv_names_preserve_case_and_literal_backslashes() -> Result<()> {
+        let mapped = Mappings::from([("Pad", ("d2a", "output", 1))]);
+        check(
+            &tokens(r"module dut(output \Pad ); endmodule"),
+            "dut",
+            &mapped,
+            &BTreeMap::new(),
+        )?;
+        let err = check(
+            &tokens("module dut(output pad); endmodule"),
+            "dut",
+            &mapped,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("case-sensitive, found pad"));
+        assert!(check(
+            &tokens(r"module dut(output \\Pad ); endmodule"),
+            "dut",
+            &mapped,
+            &BTreeMap::new()
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn type_and_port_may_share_a_name_in_separate_scopes() -> Result<()> {
+        let mapped = Mappings::from([("p", ("d2a", "output", 2))]);
+        check(
+            &tokens("typedef logic [1:0] p; module dut(output p p); endmodule"),
+            "dut",
+            &mapped,
+            &BTreeMap::new(),
+        )?;
+        Ok(())
     }
 }

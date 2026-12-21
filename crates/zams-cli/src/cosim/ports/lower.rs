@@ -1,6 +1,6 @@
 //! Token edits for the selected ANSI module only. Keep expressions in the DUT
 //! so parameter values, delay controls and event scheduling stay in its scope.
-use super::{boundary, Result};
+use super::{boundary, sv_name, Result};
 use std::fmt::Write;
 
 type Edits<'a> = Vec<(&'a str, String)>;
@@ -22,12 +22,12 @@ pub(super) fn wire<'a>(
     let out = format!("{name}__out");
     let oe = format!("{name}__oe");
     for pin in [&out, &oe] {
-        if words.contains(&pin.as_str()) {
+        if words.iter().any(|w| sv_name(w) == pin) {
             return Err(format!("COSIM-INOUT: generated port {pin} already exists").into());
         }
     }
     for (i, &word) in body.iter().enumerate() {
-        if word != name || body[..i].ends_with(&["."]) {
+        if sv_name(word) != name || body[..i].ends_with(&["."]) {
             continue;
         }
         let tail = &body[i + 1..];
@@ -54,7 +54,7 @@ pub(super) fn eenet<'a>(
     locals: &mut String,
 ) -> Result<String> {
     let prefix = format!("__zams_ee_{name}_");
-    if words.iter().any(|w| w.starts_with(&prefix)) {
+    if words.iter().any(|w| sv_name(w).starts_with(&prefix)) {
         return Err(format!("COSIM-UDN-PORT: generated prefix {prefix} already in use").into());
     }
     let mut next_driver = 0;
@@ -68,7 +68,7 @@ pub(super) fn eenet<'a>(
         writeln!(locals, "real {prefix}{field}{dim};").unwrap();
     }
     for (i, &word) in body.iter().enumerate() {
-        if word != name || body[..i].ends_with(&["."]) {
+        if sv_name(word) != name || body[..i].ends_with(&["."]) {
             continue;
         }
         let tail = &body[i + 1..];
@@ -228,6 +228,24 @@ endmodule"#;
         assert!(text.contains("zams_ee_pkg::ee_isrc(1, __zams_ee_q_V)"));
         assert!(text.contains("__zams_ee_resolve #(2)"));
         assert!(text.contains("assign __zams_ee_q_0_g = 0; assign __zams_ee_q_0_j = 0;"));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_pad_redirects_escaped_drivers_and_checks_local_conflicts() -> Result<()> {
+        let map = r#"{"inout":[{"port":"pad","node":"p"}]}"#;
+        let text = lower(
+            r"module other(output pad__oe); endmodule
+            module dut(inout wire \pad ); assign \pad = 1'bz; endmodule",
+            map,
+        )?;
+        assert!(text.contains("assign pad__out = 1'bz"));
+        assert!(text.contains("assign pad__oe = (pad__out !== 1'bz)"));
+        let collision = r"module dut(inout wire pad, output \pad__oe ); endmodule";
+        assert!(lower(collision, map)
+            .unwrap_err()
+            .to_string()
+            .contains("pad__oe already exists"));
         Ok(())
     }
 }

@@ -95,7 +95,7 @@ impl TypedAnalogIr {
                     varying: true,
                     jump: Some(span),
                 },
-                Op::Integer(_, a, b) | Op::PowSlope(_, a, b) => Signal {
+                Op::Math(_, a, b) | Op::Integer(_, a, b) | Op::PowSlope(_, a, b) => Signal {
                     varying: signals[a].varying || signals[b].varying,
                     jump: signals[a].jump.or(signals[b].jump),
                 },
@@ -157,9 +157,16 @@ impl TypedAnalogIr {
         let Op::Voltage(p, n) = self.ops[voltage].0 else {
             unreachable!()
         };
-        // Lowering emits both arms after cond. Their only shared external
-        // operand is register zero (the implicit missing contribution).
-        for i in cond + 1..=yes.max(no) {
+        // A local used by either arm may have been defined before cond.
+        // Register order is topological, even for a shared expression DAG.
+        let mut needed = std::collections::BTreeSet::new();
+        let mut pending = vec![yes, no];
+        while let Some(i) = pending.pop() {
+            if i != 0 && needed.insert(i) {
+                pending.extend(self.ops[i].0.operands());
+            }
+        }
+        for &i in &needed {
             let op = self.ops[i].0;
             let exact = |i: usize| values[i].and_then(BoundaryValue::exact);
             let value = match op {
@@ -182,15 +189,9 @@ impl TypedAnalogIr {
                 {
                     None
                 }
-                Op::PowSlope(partial, a, b) => exact(a)
-                    .zip(exact(b))
-                    .map(|(a, b)| BoundaryValue::Exact(partial.value(a, b))),
-                Op::Integer(op, a, b) => exact(a)
-                    .zip(exact(b))
-                    .map(|(a, b)| BoundaryValue::Exact(op.value(a, b))),
-                Op::Binary(op, a, b) => exact(a)
-                    .zip(exact(b))
-                    .map(|(a, b)| BoundaryValue::Exact(op.value(a, b))),
+                Op::PowSlope(..) | Op::Integer(..) | Op::Binary(..) | Op::Math(..) => {
+                    op.constant_value(exact).map(BoundaryValue::Exact)
+                }
                 Op::Select { cond, yes, no } => match exact(cond) {
                     Some(v) => values[if v != 0. { yes } else { no }],
                     None if exact(yes).is_some() && exact(yes) == exact(no) => values[yes],
@@ -203,8 +204,8 @@ impl TypedAnalogIr {
         let yes_value = values[yes].and_then(BoundaryValue::exact);
         let meet = yes_value.is_some() && yes_value == values[no].and_then(BoundaryValue::exact);
         // Clear only the scratch registers this proof populated.
-        if let Some(written) = values.get_mut(cond + 1..=yes.max(no)) {
-            written.fill(None);
+        for i in needed {
+            values[i] = None;
         }
         meet
     }

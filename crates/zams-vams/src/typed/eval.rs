@@ -1,4 +1,4 @@
-use super::{Binary, Op, PowPartial, TypedAnalogIr, Unary};
+use super::{Binary, BinaryMath, Op, PowPartial, TypedAnalogIr, Unary};
 use crate::{Diagnostic, Span};
 use std::cell::RefCell;
 
@@ -228,9 +228,23 @@ impl Unary {
             }
             Self::Sin => (x.sin(), Some(x.cos())),
             Self::Cos => (x.cos(), Some(-x.sin())),
-            Self::Tanh => {
+            Self::Sinh => (x.sinh(), Some(x.cosh())),
+            Self::Cosh => (x.cosh(), Some(x.sinh())),
+            Self::Abs => (x.abs(), Some(if x == 0. { 0. } else { x.signum() })),
+            Self::Tanh | Self::TanhSlope => {
                 let y = x.tanh();
-                (y, Some(1. - y * y))
+                // 1 - tanh(x)^2 loses the entire slope near saturation.
+                let slope = if x.abs() < 1. {
+                    1. - y * y
+                } else {
+                    let e = (-x.abs()).exp();
+                    (2. * e / (1. + e * e)).powi(2)
+                };
+                if matches!(self, Self::Tanh) {
+                    (y, Some(slope))
+                } else {
+                    (slope, Some(-2. * y * slope))
+                }
             }
         }
     }
@@ -243,6 +257,36 @@ impl Unary {
 impl Binary {
     pub(super) fn value(self, a: f64, b: f64) -> f64 {
         Dual::from(a).binary(self, b.into()).value
+    }
+}
+
+impl BinaryMath {
+    pub(super) fn value(self, a: f64, b: f64) -> f64 {
+        match self {
+            Self::Hypot => a.hypot(b),
+            Self::Atan2 => a.atan2(b),
+            Self::Min => a.min(b),
+            Self::Max => a.max(b),
+        }
+    }
+
+    // Share the partials across Jacobian lanes and the scalar replay path.
+    fn evaluate(self, a: f64, b: f64) -> (f64, impl Fn(f64, f64) -> f64) {
+        let value = self.value(a, b);
+        let (x, y) = match self {
+            Self::Hypot => (a / value, b / value),
+            Self::Atan2 => {
+                // Half the radius is representable even at MAX, MAX.
+                let r = (0.5 * a).hypot(0.5 * b);
+                (0.25 * (b / r) / r, -0.25 * (a / r) / r)
+            }
+            // Use the symmetric derivative at a tie.
+            Self::Min | Self::Max if a == b => (0.5, 0.5),
+            Self::Min | Self::Max if a == value => (1., 0.),
+            Self::Min | Self::Max => (0., 1.),
+        };
+        let term = |slope: f64, seed: f64| if seed == 0. { 0. } else { slope * seed };
+        (value, move |da, db| term(x, da) + term(y, db))
     }
 }
 
@@ -380,6 +424,14 @@ impl Vm<'_> {
                 Op::Unary(op, arg) => registers[arg].unary(op),
                 Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
+                Op::Math(op, a, b) => {
+                    let (a, b) = (registers[a], registers[b]);
+                    let (value, tangent) = op.evaluate(a.value, b.value);
+                    Dual {
+                        value,
+                        derivative: tangent(a.derivative, b.derivative),
+                    }
+                }
                 Op::PowSlope(partial, a, b) => partial.eval(registers[a], registers[b]),
                 Op::LimExp { arg, site } => limexp(site, registers[arg]),
             };

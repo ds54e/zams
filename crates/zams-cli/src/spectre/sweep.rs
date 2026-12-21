@@ -179,8 +179,8 @@ fn scalar_axis(
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .ok_or("expected values=[...]")?;
-        for field in fields(list)? {
-            axis.push(&[field], value, at)?;
+        for field in super::front::vector_fields(list)? {
+            axis.push(&[&field], value, at)?;
         }
     } else {
         let (start, stop) = p.limits()?;
@@ -461,8 +461,15 @@ pub(super) fn take(
         // Mixed-language decks can also carry an inner SPICE grid.
         inner_grid(lines, &defs, Some(rows), false)?;
     }
-    if let Some((name, param, key, at)) = device {
+    if let (Some((name, param, key, at)), Some(rows)) = (device, &selected) {
         bind_device(lines, &name, &param, &key, &at, use_waveform)?;
+        // Unlike a design parameter, the generated coordinate has no
+        // declaration. Initial hierarchy specialization can read it before
+        // per-row overrides are applied (e.g. in a cell-local guard).
+        lines.push(Line::directive(
+            format!(".param {key}={:e}", rows.rows[0][0]),
+            at,
+        ));
     }
     Ok((selected, changed))
 }
@@ -527,7 +534,11 @@ fn bind_device(
         let mut params = Params::read(header.args).map_err(|e| located(Some(&line.origin), e))?;
         params.0.insert(param.to_ascii_lowercase(), key.into());
         found = true;
-        line.text = format!("{} {}", header.grouped(name), params.assignments());
+        line.text = format!(
+            "{} {}",
+            header.grouped(name),
+            params.ordered_assignments(header.args)?
+        );
     }
     found
         .then_some(())

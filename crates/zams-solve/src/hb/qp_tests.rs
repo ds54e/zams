@@ -1342,7 +1342,7 @@ fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()
         let grid = Torus::new(F1, F2, BOX)?;
         let count = grid.indices.len();
         let dim = c.core.init.len();
-        let (bias, _) = c.hb_drives([F1, F2])?;
+        let (bias, _) = c.hb_drives([F1, F2], BOX.orders())?;
         let (local, dc, _) = c.hb_bias(bias)?;
         let dc_jacobian = local.transient_jacobians(0., &dc)?;
         let mut blocks = Blocks::new(&dc_jacobian.0, count)?;
@@ -1469,5 +1469,113 @@ fn qp_preconditioner_parallel_substitution_matches_serial_lu_bits() -> Result<()
             assert_eq!(words, serial);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn phased_equal_tones_have_symmetric_im3_and_input_intercept() -> Result<()> {
+    // Unit terminations give y = G x + A3 x³. Extrapolate the linear
+    // fundamental and cubic IM3 in peak volts at each of two input levels.
+    let gain = 2.;
+    let f2 = F1 + 100.;
+    let intercept = (4. * gain / (3. * A3)).sqrt();
+    for peak in [0.025_f64, 0.05] {
+        let mut builder = CircuitBuilder::new();
+        let [input, out] = ["in", "out"].map(|name| builder.node(name));
+        for (hz, angle) in [(F1, 117.), (f2, 63.)] {
+            let tone = AnalyticWaveform::parse("sin", &[0., peak, hz, 0., 0., angle], 1e-9, 1.)?;
+            builder.current(GROUND, input, Source::Analytic(tone));
+        }
+        builder.resistor(input, GROUND, 1.);
+        builder.resistor(out, GROUND, 1.);
+        builder.vccs(GROUND, out, input, GROUND, gain);
+        builder.device(Box::new(Cubic {
+            nodes: [input, out],
+            charge: 0.,
+        }));
+        let c = builder.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let hb = c.harmonic_balance_qp(F1, f2, DIAMOND)?;
+            let coeff = |a, b| hb.coefficient(a, b, out).unwrap();
+            let lower = coeff(2, -1);
+            let upper = coeff(-1, 2);
+            close(
+                lower,
+                phase(81_f64.to_radians()) * (0.375 * A3 * peak.powi(3)),
+                1e-14,
+            );
+            close(upper, lower.conj(), 1e-14);
+            for (fund, im3) in [(coeff(1, 0), lower), (coeff(0, 1), upper)] {
+                // The two equal tones add 9/4 A3 V³ to each peak fundamental.
+                let linear = fund.abs() - 3. * im3.abs();
+                let iip3 = peak * (linear / im3.abs()).sqrt();
+                assert!((iip3 / intercept - 1.).abs() < 1e-10, "IIP3={iip3}");
+            }
+            Ok((
+                hb.truncation_defect.to_bits(),
+                hb.harmonics.iter().flatten().map(bits).collect::<Vec<_>>(),
+            ))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_pulse_pump_continues_all_orders_into_high_gain_mixer() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [lo, rf, out] = ["lo", "rf", "out"].map(|s| b.node(s));
+    b.current(
+        GROUND,
+        lo,
+        Source::Pulse(crate::PulseWaveform {
+            lo: -1.,
+            hi: 1.,
+            delay: 0.,
+            rise: 0.5 / F1,
+            width: 0.,
+            fall: 0.5 / F1,
+            period: 1. / F1,
+        }),
+    );
+    let tone = AnalyticWaveform::parse("sin", &[0., 1., F2, 0., 0., 90.], 1e-9, 1.)?;
+    b.current(GROUND, rf, Source::Analytic(tone));
+    for node in [lo, rf, out] {
+        b.resistor(node, GROUND, 1.);
+    }
+    b.device(Box::new(ProductMixer {
+        nodes: [lo, rf, out],
+        sample_threads: Default::default(),
+    }));
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let orbit = c.harmonic_balance_qp(
+            F1,
+            F2,
+            QpLattice::Box {
+                k1_max: 3,
+                k2_max: 1,
+            },
+        )?;
+        for h in [1, 3] {
+            let expected = -8e9 / (TAU * f64::from(h)).powi(2);
+            for side in [-1, 1] {
+                close(
+                    orbit.coefficient(h, side, out).unwrap(),
+                    Z::new(expected, 0.),
+                    1e-5,
+                );
+            }
+        }
+        Ok(orbit
+            .harmonics
+            .iter()
+            .flatten()
+            .map(bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }

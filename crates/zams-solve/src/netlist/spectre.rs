@@ -10,6 +10,11 @@ use std::{
 };
 
 impl SpiceTemplate {
+    /// Whether the Spectre hierarchy handles this SPICE model type directly.
+    pub fn spectre_builtin_model(ty: &str) -> bool {
+        spice_kind(ty).is_some()
+    }
+
     /// Detect a Spectre deck by its language header or .scs extension. Includes
     /// inherit the language. Record the canonical paths read for the selected corner.
     pub fn spectre(
@@ -41,18 +46,31 @@ impl SpiceTemplate {
             // A source sweep around a scalar DC analysis is one
             // continuation, including when the values are nonuniform.
             if sweep.is_some() {
+                if words.get(1) != Some(&"sweep") {
+                    return Err(at(error("expected a named sweep")));
+                }
                 let child = input
                     .next()
                     .filter(|l| !l.spice)
                     .ok_or_else(|| at(error("expected a DC analysis inside sweep")))?;
-                if !matches!(fields(&child.text)?.as_slice(), [_, "dc"])
-                    || !input.next().is_some_and(|l| !l.spice && l.text == "}")
+                if !matches!(
+                    fields(&child.text)
+                        .map_err(|e| located(Some(&child.origin), e))?
+                        .as_slice(),
+                    [_, "dc"]
+                ) || !input.next().is_some_and(|l| !l.spice && l.text == "}")
                 {
                     return Err(at(error(
                         "expected a single scalar DC analysis inside sweep",
                     )));
                 }
                 words[1] = "dc";
+            }
+            if !line.spice && words[0] == "parameters" && words.len() == 2 {
+                // Open the group before recording the original parameter spellings.
+                let args = arglist(&words[1..]).map_err(at)?;
+                words.truncate(1);
+                words.extend(args);
             }
             if line.spice {
                 for keyword in [".subckt", ".ends", ".model", ".global", ".param"] {
@@ -63,7 +81,7 @@ impl SpiceTemplate {
                 }
             }
             match words.as_slice() {
-                ["subckt" | ".subckt", name, ..] => {
+                ["subckt" | ".subckt", name, ..] if !line.spice || words[0] == ".subckt" => {
                     scopes[active].declare(name, Master::Subckt).map_err(at)?;
                     scopes.push(Namespace {
                         parent: Some((active, name, &line.origin)),
@@ -71,7 +89,7 @@ impl SpiceTemplate {
                     });
                     active = scopes.len() - 1;
                 }
-                ["ends" | ".ends", tail @ ..] => {
+                ["ends" | ".ends", tail @ ..] if !line.spice || words[0] == ".ends" => {
                     let Some((parent, name, _)) = scopes[active].parent else {
                         return Err(at(error("unmatched ends")));
                     };
@@ -83,7 +101,7 @@ impl SpiceTemplate {
                     }
                     active = parent;
                 }
-                ["global" | ".global", nodes @ ..] => {
+                ["global" | ".global", nodes @ ..] if !line.spice || words[0] == ".global" => {
                     // Only the first deck-level Spectre global selects ground.
                     // SPICE .global and subsequent globals just share nets.
                     if !line.spice && active == 0 && ground.is_none() {
@@ -91,16 +109,24 @@ impl SpiceTemplate {
                     }
                     global_nodes.extend(nodes.iter().map(|n| n.to_ascii_lowercase()));
                 }
-                [".model", name, ty, ..] if ty.eq_ignore_ascii_case("d") => {
-                    scopes[active].declare(name, Master::Diode).map_err(at)?
+                [".model", name, ty, rest @ ..] => {
+                    if let Some(kind) = spice_kind(ty) {
+                        let master = match kind {
+                            b'r' | b'l' => Master::Passive(
+                                kind,
+                                super::hierarchy::model_params(rest).map_err(at)?,
+                            ),
+                            _ => Master::Builtin(kind),
+                        };
+                        scopes[active].declare(name, master).map_err(at)?;
+                    }
                 }
-                ["model", name, ty, rest @ ..] => {
+                ["model", name, ty, rest @ ..] if !line.spice => {
                     let master = match *ty {
-                        "diode" => Master::Diode,
+                        "diode" => Master::Builtin(b'd'),
                         "mos1" | "nmos" | "pmos" => Master::Mos1,
                         _ => return Err(at(error(format!("unsupported Spectre model type {ty}")))),
                     };
-                    scopes[active].declare(name, master).map_err(at)?;
                     if matches!(master, Master::Mos1) {
                         if let Some(base) = super::hierarchy::bin_base(name) {
                             let params = arglist(rest).map_err(at)?;
@@ -111,6 +137,7 @@ impl SpiceTemplate {
                             }
                         }
                     }
+                    scopes[active].declare(name, master).map_err(at)?;
                 }
                 _ => (),
             }
@@ -201,7 +228,19 @@ impl SpiceTemplate {
                     .text
                     .split_once(char::is_whitespace)
                     .unwrap_or((&line.text, ""));
-                (cmd.to_ascii_lowercase(), None, args.trim().to_owned())
+                let mut args = args.trim().to_owned();
+                if let [".model", name, ty, rest @ ..] = words.as_slice() {
+                    let alias = match ty.to_ascii_lowercase().as_str() {
+                        "diode" => Some("d"),
+                        "cap" => Some("c"),
+                        "w" => Some("csw"),
+                        _ => None,
+                    };
+                    if let Some(canonical) = alias {
+                        args = format!("{name} {canonical} {}", rest.join(" "));
+                    }
+                }
+                (cmd.to_ascii_lowercase(), None, args)
             } else {
                 lower(&words, &scopes, scope, check_node).map_err(|e| located(Some(origin), e))?
             };
@@ -235,11 +274,26 @@ enum NodeRole {
     Terminal,
 }
 
-#[derive(Clone, Copy)]
 enum Master {
     Subckt,
-    Diode,
+    Builtin(u8),
+    Passive(u8, Vec<(String, String)>),
     Mos1,
+}
+
+fn spice_kind(ty: &str) -> Option<u8> {
+    Some(match ty.to_ascii_lowercase().as_str() {
+        "d" | "diode" => b'd',
+        "npn" | "pnp" => b'q',
+        "sw" => b's',
+        "csw" | "w" => b'w',
+        "r" | "res" => b'r',
+        "c" | "cap" => b'c',
+        "l" | "ind" => b'l',
+        "njf" | "pjf" => b'j',
+        "ltra" | "mtl" => b'o',
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -483,8 +537,17 @@ fn lower(
             } else {
                 &rest[..i].join(" ")
             };
+            let mut formals = BTreeSet::new();
             for node in pins.split_whitespace() {
                 check_node(node, NodeRole::Port)?;
+                if node == "0" {
+                    return Err(error("Spectre formal pin 0 would be bound to ground"));
+                }
+                if !formals.insert(node) {
+                    return Err(error(format!(
+                        "duplicate formal pin {node} in subckt {name}"
+                    )));
+                }
             }
             let defaults = Params::read(&rest[i..])?.render(None)?;
             directive(".subckt", format!("{name} {pins} {defaults}"))
@@ -502,7 +565,7 @@ fn lower(
         ["model", name, ty @ ("mos1" | "nmos" | "pmos"), rest @ ..] => {
             let mut params = Params::read(&arglist(rest)?)?;
             if let Some(level) = params.0.remove("level") {
-                if super::number(&level)? != 1. {
+                if super::number(&expression(&level)?)? != 1. {
                     return Err(error("expected MOS level 1"));
                 }
             }
@@ -605,14 +668,22 @@ fn lower(
             for n in &nodes {
                 check_node(n, NodeRole::Terminal)?;
             }
+            let grouped;
+            let rest = if matches!(rest, [group] if group.starts_with('(')) {
+                grouped = arglist(rest)?;
+                &grouped[..]
+            } else {
+                rest
+            };
             let mut p = Params::read(rest)?;
             let key = master.to_ascii_lowercase();
+            let caller = scope;
             let declared = loop {
                 if let Some(found) = scopes[scope].masters.get(&key) {
-                    break Some(*found);
+                    break Some(found);
                 }
                 if scopes[scope].mos_families.contains(&key) {
-                    break Some(Master::Mos1);
+                    break Some(&Master::Mos1);
                 }
                 let Some((parent, ..)) = scopes[scope].parent else {
                     break None;
@@ -620,7 +691,65 @@ fn lower(
                 scope = parent;
             };
             let (kind, args) = match declared {
-                Some(Master::Diode) => (b'd', master.to_string()),
+                Some(Master::Passive(kind, params)) => {
+                    // The native R and L cards take a scalar value.
+                    let (key, alias) = if *kind == b'r' {
+                        ("r", "res")
+                    } else {
+                        ("l", "ind")
+                    };
+                    let value = match params.as_slice() {
+                        [] => p.take(key)?,
+                        [(k, v)] if k == key || k == alias => {
+                            if p.0.contains_key(key) {
+                                p.take(key)?
+                            } else if caller == scope {
+                                v.clone()
+                            } else {
+                                // Never rebind a parent's expression to a child's parameters.
+                                super::expr::value(v, &Default::default())?.to_string()
+                            }
+                        }
+                        _ => {
+                            return Err(error(format!(
+                                "expected a nominal {key} value on {master}"
+                            )))
+                        }
+                    };
+                    let m = p.optional("m", "1")?;
+                    (*kind, format!("{{{value}}} m={{{m}}}"))
+                }
+                Some(Master::Builtin(b'j')) => {
+                    return Err(error(format!("unsupported SPICE JFET model {master}")));
+                }
+                Some(Master::Builtin(kind)) => {
+                    let allowed: &[&str] = match kind {
+                        b'd' | b'q' => &["area", "m"],
+                        b'c' => &["c", "cap", "l", "w", "scale", "m", "dtemp", "tc1", "tc2"],
+                        _ => &[],
+                    };
+                    let valid = match kind {
+                        b'q' => matches!(nodes.len(), 3 | 4),
+                        b's' => nodes.len() == 4,
+                        // The third W operand names the controlling branch.
+                        b'w' => nodes.len() == 3,
+                        b'o' => matches!(nodes.len(), 4 | 8 | 12 | 16),
+                        _ => nodes.len() == 2,
+                    };
+                    if !valid {
+                        return Err(error(format!("invalid terminal count for {master}")));
+                    }
+                    // Keep each expression in one field while Q resolves its
+                    // optional substrate, area and multiplier.
+                    let mut args = format!("{group} {master}");
+                    for &key in allowed {
+                        if p.0.contains_key(key) {
+                            args.push_str(&format!(" {key}={{{}}}", p.take(key)?));
+                        }
+                    }
+                    p.finish()?;
+                    return Ok((name.to_ascii_lowercase(), Some(*kind), args));
+                }
                 Some(Master::Mos1) => {
                     if nodes.len() != 4 {
                         return Err(error("MOS1 requires four terminals (D G S B)"));
@@ -632,19 +761,37 @@ fn lower(
                     ));
                 }
                 Some(Master::Subckt) => {
-                    let params = p.render(None)?;
+                    // Earlier call arguments shadow caller bindings. Render them
+                    // in card order even though lookup and validation use a map.
+                    let mut params = String::new();
+                    for pair in rest.windows(2).filter(|w| w[1] == "=") {
+                        let key = pair[0].to_ascii_lowercase();
+                        params.push_str(&format!(" {key}={}", p.take(&key)?));
+                    }
+                    p.finish()?;
                     return Ok((
                         name.to_ascii_lowercase(),
                         Some(b'x'),
-                        format!("{pins} {master} {params}"),
+                        format!("{pins} {master}{params}"),
                     ));
                 }
                 None => match *master {
-                    "resistor" => (b'r', p.take("r")?),
-                    "capacitor" => (b'c', p.take("c")?),
-                    "inductor" => (b'l', p.take("l")?),
+                    "resistor" | "capacitor" | "inductor" => {
+                        let key = match *master {
+                            "resistor" => "r",
+                            "capacitor" => "c",
+                            _ => "l",
+                        };
+                        (key.as_bytes()[0], format!("{{{}}}", p.take(key)?))
+                    }
                     "vsource" | "isource" => (master.as_bytes()[0], source(&mut p)?),
-                    "diode" => (b'd', String::new()),
+                    "diode" => {
+                        // Without a model there is only the default junction.
+                        // Scale its copies so it keeps the implicit thermal voltage.
+                        let area = p.optional("area", "1")?;
+                        let m = p.optional("m", "1")?;
+                        (b'd', format!("m={{({area})*({m})}}"))
+                    }
                     _ => {
                         return Err(error(format!(
                             "unknown or unsupported Spectre master {master}"
@@ -654,6 +801,10 @@ fn lower(
             };
             if nodes.len() != 2 {
                 return Err(error(format!("{master} requires two terminals")));
+            }
+            let mut args = args;
+            if matches!(kind, b'r' | b'c' | b'l' | b'i') && p.0.contains_key("m") {
+                args.push_str(&format!(" m={{{}}}", p.take("m")?));
             }
             p.finish()?;
             Ok((
@@ -666,5 +817,113 @@ fn lower(
             "unsupported or malformed Spectre statement: {}",
             words.join(" ")
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse_spice_str;
+    use super::Result;
+
+    #[test]
+    fn mixed_spice_models_bind_by_master_and_preserve_instance_names() -> Result<()> {
+        let deck = parse_spice_str(
+            "simulator lang=spectre
+junction (a 0) dm area=2 m=3
+transistor (a b 0) qm area=1 + 1 m=1 + 2
+contact (a b c 0) sm
+sensor (a b vref) wm
+load (a 0) rm
+plate (b 0) cm
+coil (a b) lm
+simulator lang=spice
+.MODEL DM DIODE(IS=1e-14)
+.model qm PNP bf=100
+.model sm sw ron=1
+.model wm csw ron=2
+.model rm res r=1k
+.model cm cap cap=1u
+.model lm ind l=1m
+Vref c 0 0",
+            None,
+        )?;
+        let devices = deck.elements();
+        let kinds: String = devices.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, "dqswrclv");
+        assert_eq!(devices[0].name, "junction");
+        assert_eq!(devices[0].args, ["dm", "area", "2", "m", "3"]);
+        assert_eq!(devices[1].nodes, ["a", "b", "0", "0"]);
+        assert_eq!(devices[1].args, ["qm", "2"]);
+        assert_eq!(devices[1].multiplier, 3.);
+        assert_eq!(devices[3].args, ["wm", "vref"]);
+        assert_eq!(devices[4].args, ["1000"]);
+        assert_eq!(devices[6].args, ["0.001"]);
+        assert_eq!(deck.models["dm"].model_type, "d");
+        assert_eq!(deck.models["cm"].model_type, "c");
+        Ok(())
+    }
+    #[test]
+    fn spectre_malformed_sweep_and_control_are_located() {
+        for (body, line) in [
+            (", sweep {\nop dc\n}", 2),
+            ("simulator lang=spice\n.control\nop", 3),
+            ("simulator lang=spice\n.endc", 3),
+        ] {
+            let err =
+                parse_spice_str(&format!("simulator lang=spectre\n{body}"), None).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("<input>:{line}:")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn spectre_passive_and_source_multipliers_combine_in_hierarchy() -> Result<()> {
+        let deck = parse_spice_str(
+            "simulator lang=spectre
+subckt cell (p) copies=2
+res (p 0) resistor r=1M m=copies
+cap (p 0) capacitor c=1p m=copies
+coil (p 0) inductor l=4u m=copies
+stim (0 p) isource dc=2m m=copies
+ends
+dut (out) cell m=2",
+            None,
+        )?;
+        for (element, expected) in deck.elements().iter().zip([250000., 4e-12, 1e-6, 8e-3]) {
+            assert_eq!(element.args[0].parse::<f64>().unwrap(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_grouped_declarations_comments_and_spice_device_names() -> Result<()> {
+        let deck = parse_spice_str(
+            "/* preamble */\nsimulator lang=spectre
+parameters (large=1M /* scale */ small=1m)
+v (out 0) vsource dc=large*small
+simulator lang=spice
+ends copy 0 out 0 1
+simulator lang=spectre // back
+load (copy 0) resistor r=1k
++ m=2",
+            None,
+        )?;
+        assert_eq!(deck.elements()[0].args, ["1000"]);
+        assert_eq!(deck.elements()[1].kind, 'e');
+        assert_eq!(deck.elements()[2].args, ["500"]);
+        for (body, detail) in [
+            ("parameters(a=1)\nparameters A=2", "case-distinct"),
+            ("subckt cell (0)\nends", "formal pin"),
+            ("model fet mos1 level=1M", "MOS level"),
+            ("/* unclosed", "unclosed block comment"),
+            ("+ m=2", "unexpected netlist continuation"),
+        ] {
+            let error =
+                parse_spice_str(&format!("simulator lang=spectre\n{body}"), None).unwrap_err();
+            assert!(error.to_string().contains(detail), "{error}");
+        }
+        Ok(())
     }
 }

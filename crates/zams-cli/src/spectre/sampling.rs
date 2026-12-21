@@ -228,7 +228,10 @@ impl Hierarchy {
                                 // model shadows this cell for just this instance.
                                 format!(
                                     "x{name} .spectre_call {index} {group} {master} {}",
-                                    Params::read(rest)?.render(false)?
+                                    Params::render_pairs(
+                                        Params::read(rest)?.in_order(rest)?,
+                                        false
+                                    )?
                                 )
                             }
                             _ => marker(),

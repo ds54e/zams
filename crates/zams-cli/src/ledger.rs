@@ -1,5 +1,6 @@
 //! A strobe error ledger and its device/window breakdown.
 mod device;
+mod extra;
 use crate::deck::{load_transient_deck, Probe};
 use crate::{expr::scalar, parse_flags, Result};
 use std::{io::Write, path::Path};
@@ -146,6 +147,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             windows,
         } => (value, correction, windows),
     };
+    let last = windows.last().ok_or("ledger returned no time windows")?;
+    let weights = device::weights(&deck, &nominal, &objective, last.end - last.start)?;
     writeln!(
         out,
         "Estimated {label} at {strobe:e} s = {value:.17e} +- {:.17e} {unit} (first-order estimate)",
@@ -157,8 +160,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     )?;
     write_windows(&mut out, &windows, "", 1.)?;
 
-    let last = windows.last().ok_or("ledger returned no time windows")?;
-    let weights = device::weights(&deck, &nominal, &objective, last.end - last.start)?;
     writeln!(
         out,
         "Device | Window start (s) | Window end (s) | Strobe stamp contribution ({unit})"
@@ -170,7 +171,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         for (node, weight) in device.terms {
             projection[node.0] += weight;
         }
-        let label = format!("{} | ", device.name);
+        let label = format!("{} | ", deck.display_name(&device.name));
         // A multiple of the selected readout needs no additional reverse sweep.
         let scale = objective
             .iter()

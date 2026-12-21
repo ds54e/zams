@@ -1,6 +1,58 @@
 #[allow(unused_imports)]
 use crate::osdi_dir;
-use zams_solve::{parse_spice_str, Complex64 as Z, XfSource, GROUND};
+use zams_solve::{
+    parse_spice_str, AnalyticWaveform, CircuitBuilder, Complex64 as Z, Source, XfSource, GROUND,
+};
+
+#[test]
+fn zero_bias_diode_mixer_noise_figure() -> zams_solve::Result<()> {
+    // #479: passive mixer with a 1 GHz LO and a +1 reference sideband.
+    const KB: f64 = 1.380649e-23;
+    let mut b = CircuitBuilder::new();
+    let [rf, lo, n1, out] = ["rf", "lo", "n1", "out"].map(|name| b.node(name));
+    b.rf_port(rf, GROUND, 50., 0.)?;
+    let drive = AnalyticWaveform::parse("sin", &[0., 0.05, 1e9], 2e-12, 5e-9)?;
+    b.voltage(lo, GROUND, Source::Analytic(drive));
+    b.resistor(lo, n1, 50.);
+    b.resistor(rf, n1, 50.);
+    b.diode(n1, out, 1e-14, KB * 300.15 / 1.602176634e-19);
+    b.rf_port(out, GROUND, 50., 0.)?;
+    let c = b.build()?;
+    let run = |workers| -> zams_solve::Result<_> {
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(1e9, 31)?;
+        let probe = (out, GROUND);
+        let xf = c.hb_noise_transfers(&hb, 1e7, probe)?;
+        let input = xf
+            .sources
+            .iter()
+            .position(|s| *s == XfSource::RfPort(0))
+            .unwrap();
+        let source: Vec<_> = xf
+            .points
+            .iter()
+            .map(|p| 4. * KB * 290. * 50. * p.gains[input].abs().powi(2))
+            .collect();
+        let noise = c.hb_pnoise_devices(&hb, 1e7, [probe; 2])?;
+        let total = noise.output_psd[0][0].re + source.iter().sum::<f64>();
+        let half = noise.half_band_psd[0][0].re + source[16..=46].iter().sum::<f64>();
+        let ssb = 10. * (total / source[32]).log10();
+        let dsb = 10. * (total / (source[32] + source[30])).log10();
+        // With negligible junction loading, Vd = (2/3) Vlo. For a = peak(Vd)/Vt,
+        // the shot PSD sees 50 ohms and the RF gain is (50/3) Is I₁(a)/Vt.
+        for psd in [total, half] {
+            assert!(
+                (psd / 7.868_714_539_605_601e-30 - 1.).abs() < 1e-8,
+                "{psd:e}"
+            );
+        }
+        assert!((ssb - 115.813_567_14).abs() < 1e-6, "{ssb}");
+        assert!((dsb - (ssb - 10. * 2_f64.log10())).abs() < 1e-8, "{dsb}");
+        Ok([total, half, ssb, dsb].map(f64::to_bits))
+    };
+    assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
 
 #[test]
 fn psp103_vs_ngspice47_central_difference_dft() -> Result<(), Box<dyn std::error::Error>> {

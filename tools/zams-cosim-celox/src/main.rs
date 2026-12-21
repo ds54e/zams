@@ -3,37 +3,48 @@
 mod sources;
 
 use celox::{
-    AddrLookupError, DomainKind, Edge, EventHandle, InterpBackend, PortTypeKind, RuntimeEvent,
-    Severity, SignalRef, SimBackend, Simulator, VariableKind,
+    AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,
+    SignalRef, SimBackend, Simulator, VariableKind,
 };
 use std::process::ExitCode;
-use zams_cosim_runner_core::{
-    run_stdio, Design, DigitalBackend, Direction, Edges, Logic, Port, Result,
-};
+use zams_cosim_runner_core::{run_stdio, DigitalBackend, Direction, Edges, Logic, Port, Result};
 
-type Event = <InterpBackend as SimBackend>::Event;
-
-struct Trigger {
+struct Trigger<Event> {
     pin: usize,
     event: Event,
     async_low: bool,
 }
 
-struct Celox {
-    id: String,
-    sim: Simulator<InterpBackend>,
-    ports: Vec<Port>,
-    signals: Vec<SignalRef>,
-    triggers: Vec<Trigger>,
-    moves: Vec<(Event, Edge)>,
+struct InternalClock {
+    name: String,
+    signal: SignalRef,
+    before: (u8, u8),
 }
 
-impl Celox {
-    fn load(design: &Design) -> Result<Self> {
-        let (sim, id) = sources::compile(design)?;
+impl InternalClock {
+    fn level(&self, backend: &impl SimBackend) -> Result<(u8, u8)> {
+        let (value, mask) = backend.get_four_state(self.signal);
+        Ok((u8::try_from(value)?, u8::try_from(mask)?))
+    }
+}
+
+struct Celox<B: SimBackend> {
+    id: String,
+    sim: Simulator<B>,
+    ports: Vec<Port>,
+    signals: Vec<SignalRef>,
+    triggers: Vec<Trigger<B::Event>>,
+    moves: Vec<(B::Event, Edge)>,
+    internal: Vec<InternalClock>,
+    data_pins: Vec<(usize, u64)>,
+}
+
+impl<B: SimBackend> Celox<B> {
+    fn new(sim: Simulator<B>, id: String) -> Result<Self> {
         let mut ports = Vec::new();
         let mut signals = Vec::new();
         let mut triggers = Vec::new();
+        let mut data_pins = Vec::new();
         let events = sim.event_edges();
         let mut top_triggers = vec![false; events.len()];
         // Source IDs preserve declaration order independently of storage layout.
@@ -71,7 +82,7 @@ impl Celox {
                                 || events[event.id()].kind == Some(DomainKind::ResetAsyncLow),
                         });
                     }
-                    Err(AddrLookupError::NotAnEvent { .. }) => (),
+                    Err(AddrLookupError::NotAnEvent { .. }) => data_pins.push((ports.len(), 0)),
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -82,19 +93,7 @@ impl Celox {
                 direction,
             });
         }
-        // The bridge only delivers edges on top-level inputs. Include hidden
-        // events in this check, even when Celox has no name for the domain.
-        if let Some(id) = top_triggers.iter().position(|&driven| !driven) {
-            let name = sim
-                .named_events()
-                .into_iter()
-                .find(|event| event.id == id)
-                .map_or_else(|| format!("event #{id}"), |event| event.name);
-            return Err(format!(
-                "unsupported internal clock/reset domain {name} (expected a top-level input)"
-            )
-            .into());
-        }
+        let internal = Self::internal_clocks(&sim, &top_triggers)?;
         Ok(Self {
             id,
             sim,
@@ -102,7 +101,66 @@ impl Celox {
             signals,
             triggers,
             moves: Vec::new(),
+            internal,
+            data_pins,
         })
+    }
+
+    fn internal_clocks(sim: &Simulator<B>, top: &[bool]) -> Result<Vec<InternalClock>> {
+        if top.iter().all(|&driven| driven) {
+            return Ok(Vec::new());
+        }
+        // Match the plans used by sim.edges(). Celox closes state-derived
+        // dependencies transitively. Only count domains in a top input's plan.
+        let topology = &sim.program().design.events;
+        let backend = sim.backend_ref();
+        let plans = sim.derived_tick_plans();
+        let mut reachable = vec![false; top.len()];
+        for (id, plan) in plans.iter().enumerate() {
+            if !top[id] || plan.is_none() {
+                continue;
+            }
+            let addr = topology.canonical(backend.id_to_addr_slice()[id]);
+            let derived = topology.derived_events.get(&addr).into_iter().flatten();
+            let gated = topology
+                .combinational_derived
+                .get(&addr)
+                .into_iter()
+                .flatten();
+            for target in derived.chain(gated.map(|gate| &gate.clock)) {
+                if let Some(event) = backend.resolve_event_opt(target) {
+                    reachable[event.id()] = true;
+                }
+            }
+        }
+
+        let names = sim.named_events();
+        let mut internal = Vec::new();
+        for (id, event) in sim.event_edges().iter().enumerate() {
+            if top[id] {
+                continue;
+            }
+            let name = names
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| format!("event #{id}"), |e| e.name.clone());
+            if !reachable[id]
+                || !matches!(
+                    event.kind,
+                    Some(DomainKind::ClockPosedge | DomainKind::ClockNegedge)
+                )
+            {
+                return Err(format!(
+                    "unsupported internal clock/reset domain {name} (expected a top-level input or Celox-derived clock)"
+                ).into());
+            }
+            internal.push(InternalClock {
+                name,
+                signal: event.signal,
+                before: (0, 0),
+            });
+        }
+        Ok(internal)
     }
 }
 
@@ -127,7 +185,7 @@ fn check_runtime_events(events: Vec<RuntimeEvent>) -> Result<()> {
     Ok(())
 }
 
-impl DigitalBackend for Celox {
+impl<B: SimBackend> DigitalBackend for Celox<B> {
     fn design_id(&self) -> &str {
         &self.id
     }
@@ -137,10 +195,35 @@ impl DigitalBackend for Celox {
     }
 
     fn settle(&mut self, inputs: &[u64]) -> Result<()> {
-        for (pin, port) in self.ports.iter().enumerate() {
-            if port.direction == Direction::Input {
-                self.sim.set(self.signals[pin], inputs[pin]);
+        // A gated clock may also depend on ordinary data. Check data changes
+        // with the triggers held at their previous levels, even if a clock
+        // moves in this same delivery. Only edges() can run derived domains.
+        let guard = !self.internal.is_empty()
+            && self.data_pins.iter().any(|&(pin, old)| old != inputs[pin]);
+        if guard {
+            for clock in &mut self.internal {
+                clock.before = clock.level(self.sim.backend_ref())?;
             }
+        }
+        for (pin, old) in &mut self.data_pins {
+            *old = inputs[*pin];
+            self.sim.set(self.signals[*pin], *old);
+        }
+        if guard {
+            self.sim.eval_comb()?;
+            check_runtime_events(self.sim.drain_runtime_events())?;
+            for clock in &self.internal {
+                if clock.before != clock.level(self.sim.backend_ref())? {
+                    return Err(format!(
+                        "unsupported data-driven internal clock {} changed during set/eval_comb",
+                        clock.name
+                    )
+                    .into());
+                }
+            }
+        }
+        for trigger in &self.triggers {
+            self.sim.set(self.signals[trigger.pin], inputs[trigger.pin]);
         }
         self.sim.eval_comb()?;
         check_runtime_events(self.sim.drain_runtime_events())
@@ -188,7 +271,7 @@ impl DigitalBackend for Celox {
 }
 
 fn main() -> ExitCode {
-    match run_stdio(Celox::load) {
+    match run_stdio(sources::compile) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("celox-cosim: {e}");

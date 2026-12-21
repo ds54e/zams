@@ -11,6 +11,17 @@ pub(crate) const CHUNK_ROWS: usize = 2048;
 pub(crate) const CHUNK_CSC: usize = 4096;
 pub(crate) const DENSE_MAX: usize = 32;
 
+// Independent tests within each group let the compiler check several
+// entries per branch without changing any floating-point operations.
+#[inline]
+pub(crate) fn all_finite(values: &[f64]) -> bool {
+    let (groups, tail) = values.as_chunks::<4>();
+    groups
+        .iter()
+        .all(|&[a, b, c, d]| a.is_finite() & b.is_finite() & c.is_finite() & d.is_finite())
+        && tail.iter().all(|v| v.is_finite())
+}
+
 // Error-free sum of two binary64 values (in the absence of overflow).
 pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let sum = a + b;
@@ -98,7 +109,18 @@ impl Matrix {
             }),
         }
     }
+    #[inline]
+    pub(crate) fn row_is_empty(&self, i: usize) -> bool {
+        if let Some(flat) = &self.flat {
+            flat.offsets[i] == flat.offsets[i + 1]
+        } else {
+            self.rows[i].is_empty()
+        }
+    }
     pub(crate) fn freeze(&mut self) {
+        if self.flat.is_some() {
+            return;
+        }
         let mut offsets = Vec::with_capacity(self.rows.len() + 1);
         offsets.push(0);
         for row in &self.rows {
@@ -186,10 +208,17 @@ impl Matrix {
         self.rows()
             .map(move |r| r.iter().map(|&(j, v)| v * x[j]).sum())
     }
+    pub(crate) fn product_workers(&self, workers: usize) -> usize {
+        if workers <= 1 || self.dim() <= 4 * CHUNK_ROWS {
+            return 1;
+        }
+        linear_workers(workers, self.nnz())
+    }
     pub(crate) fn product_into(&self, x: &[f64], out: &mut [f64], workers: usize) -> Result<()> {
         assert_eq!(out.len(), self.dim());
         // A short RC row costs only a handful of multiplies. Amortize
         // dispatch over more rows than the per-device LTE stencils.
+        let workers = self.product_workers(workers);
         parallel_chunks(out, 4 * CHUNK_ROWS, workers, |start, rows| {
             for (i, value) in rows.iter_mut().enumerate() {
                 *value = self.row(start + i).iter().map(|&(j, v)| v * x[j]).sum();
@@ -204,6 +233,18 @@ impl Matrix {
             row.clear();
         }
     }
+    // A block permutation can reorder columns but cannot alias them.
+    pub(crate) fn gather_block_row(&mut self, i: usize, row: &[(usize, f64)], local: &[usize]) {
+        let dst = &mut self.rows[i];
+        debug_assert!(dst.is_empty());
+        dst.extend(
+            row.iter()
+                .filter_map(|&(j, v)| (local[j] != usize::MAX && v != 0.).then_some((local[j], v))),
+        );
+        if !dst.is_sorted_by_key(|p| p.0) {
+            dst.sort_unstable_by_key(|p| p.0);
+        }
+    }
     pub(crate) fn replace_row(&mut self, i: usize, row: Vec<(usize, f64)>) {
         self.unpack();
         self.rows[i] = row
@@ -216,54 +257,24 @@ impl Matrix {
         }
     }
     pub fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
-        self.residual_check(x, b, None, |_, v| v).eta
+        self.residual_check(x, b, None, |_, v| v, 1).eta
+    }
+
+    #[cfg(test)]
+    fn dense_residual_passes(&self, x: &[f64], b: &[f64]) -> bool {
+        self.residual_passes(x, b, 1)
     }
 
     // Certify only the no-refinement case. An inconclusive bound must go
-    // through the original compensated check before making any decision.
-    fn dense_residual_passes(&self, x: &[f64], b: &[f64]) -> bool {
-        #[cfg(any(test, feature = "profiling-counters"))]
-        let _phase = crate::profiling::Phase::Residual.enter();
-        let mut scaled_residual = 0_f64;
-        let mut scaled_rhs = 0_f64;
-        for (i, row) in self.rows().enumerate() {
-            let mut sum = b[i];
-            let mut scale = sum.abs();
-            let mut max = 0_u64;
-            for &(j, a) in row {
-                // Match the high part of the compensated recurrence exactly,
-                // including products with stored signed zeros.
-                let term = -a * x[j];
-                sum += term;
-                scale += term.abs();
-                max = max.max(a.abs().to_bits());
-            }
-            // Leave room for all intermediate subtractions in two_sum.
-            if !(0.0..=f64::MAX / 4.).contains(&scale) || row.len() > DENSE_MAX {
-                return false;
-            }
-            if scale == 0. {
-                // Every rounded term was zero. Its FMA remainder also
-                // rounds to zero, even for a product halfway to minsub.
-                continue;
-            }
-
-            // By monotonicity, scale bounds every rounded partial sum and
-            // product in magnitude. Each two_sum low part and rounded FMA
-            // remainder is at most eps * max(scale, MIN_POSITIVE), with a
-            // floor of one subnormal ulp. The factor 4 covers both errors
-            // and rounding their sums into the tail (at most 32 terms).
-            let factor = 4. * row.len() as f64 * f64::EPSILON;
-            let tail = (factor * scale.max(f64::MIN_POSITIVE)).next_up();
-            let upper = (sum.abs() + tail).next_up();
-            if upper > (REFINEMENT_GATE * scale).next_down() {
-                return false;
-            }
-            // Use the same monotone scaling and the same global RHS maximum
-            // as ResidualCheck, including division for extreme exponents.
-            let scaling = RowScale::from_max(f64::from_bits(max));
-            scaled_residual = scaled_residual.max(scaling.apply(upper));
-            scaled_rhs = scaled_rhs.max(scaling.apply(b[i].abs()));
+    // through the original residual and refinement path.
+    fn residual_passes(&self, x: &[f64], b: &[f64], workers: usize) -> bool {
+        let ResidualCheck {
+            eta,
+            scaled_residual,
+            scaled_rhs,
+        } = self.measure_rows::<true>(x, b, None, |_, v| v, workers);
+        if eta > REFINEMENT_GATE {
+            return false;
         }
         if !scaled_rhs.is_finite() || !scaled_residual.is_finite() {
             return false;
@@ -277,51 +288,153 @@ impl Matrix {
         scaled_residual.next_up() <= (RELATIVE_LIMIT * scaled_rhs.next_down()).next_down()
     }
 
-    // With a residual buffer, accumulate b-Ax with error-free product and sum
-    // residuals. The callback allows checking CSC updates against live values.
     fn residual_check(
         &self,
         x: &[f64],
         b: &[f64],
-        mut residual: Option<&mut [f64]>,
-        value: impl Fn(usize, f64) -> f64,
+        residual: Option<&mut [f64]>,
+        value: impl Fn(usize, f64) -> f64 + Sync,
+        workers: usize,
+    ) -> ResidualCheck {
+        self.measure_rows::<false>(x, b, residual, value, workers)
+    }
+
+    // Keep each recurrence on one worker. Only maxima cross partitions.
+    // For packed matrices the first live CSC slot is available in O(1).
+    fn measure_rows<const SCREEN: bool>(
+        &self,
+        x: &[f64],
+        b: &[f64],
+        residual: Option<&mut [f64]>,
+        value: impl Fn(usize, f64) -> f64 + Sync,
+        workers: usize,
     ) -> ResidualCheck {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _phase = crate::profiling::Phase::Residual.enter();
-        let mut check = ResidualCheck::default();
-        let mut slot = 0;
-        for (i, row) in self.rows().enumerate() {
-            let mut scale = b[i].abs();
-            let mut max = 0_f64;
-            if let Some(r) = residual.as_deref_mut() {
-                let mut sum = b[i];
-                let mut tail = 0.;
-                for &(j, stored) in row {
-                    let a = value(slot, stored);
-                    slot += 1;
-                    max = max.max(a.abs());
-                    let term = -a * x[j];
-                    let (next, low) = two_sum(sum, term);
-                    tail += low + (-a).mul_add(x[j], -term);
-                    sum = next;
-                    scale += term.abs();
+        let n = self.dim();
+        let measure =
+            |start: usize, end: usize, mut slot: usize, mut residual: Option<&mut [f64]>| {
+                let mut check = ResidualCheck::default();
+                for i in start..end {
+                    let row = self.row(i);
+                    // The short-row bound assumes at most DENSE_MAX terms. For
+                    // longer rails use the actual compensated residual in order.
+                    if SCREEN && row.len() <= DENSE_MAX {
+                        slot += row.len();
+                        let mut sum = b[i];
+                        let mut scale = sum.abs();
+                        let mut max = 0_u64;
+                        for &(j, a) in row {
+                            // Match the high part of the compensated recurrence exactly,
+                            // including products with stored signed zeros.
+                            let term = -a * x[j];
+                            sum += term;
+                            scale += term.abs();
+                            max = max.max(a.abs().to_bits());
+                        }
+                        // Leave room for all intermediate subtractions in two_sum.
+                        if !(0.0..=f64::MAX / 4.).contains(&scale) {
+                            check.eta = f64::INFINITY;
+                            break;
+                        }
+                        if scale == 0. {
+                            // Every rounded term was zero. Its FMA remainder also
+                            // rounds to zero, even for a product halfway to minsub.
+                            continue;
+                        }
+
+                        // By monotonicity, scale bounds every rounded partial sum and
+                        // product in magnitude. Each two_sum low part and rounded FMA
+                        // remainder is at most eps * max(scale, MIN_POSITIVE), with a
+                        // floor of one subnormal ulp. The factor 4 covers both errors
+                        // and rounding their sums into the tail (at most 32 terms).
+                        let factor = 4. * row.len() as f64 * f64::EPSILON;
+                        let tail = (factor * scale.max(f64::MIN_POSITIVE)).next_up();
+                        let upper = (sum.abs() + tail).next_up();
+                        if upper > (REFINEMENT_GATE * scale).next_down() {
+                            check.eta = f64::INFINITY;
+                            break;
+                        }
+                        // Use the same monotone scaling and the same global RHS maximum
+                        // as ResidualCheck, including division for extreme exponents.
+                        let scaling = RowScale::from_max(f64::from_bits(max));
+                        check.scaled_residual = check.scaled_residual.max(scaling.apply(upper));
+                        check.scaled_rhs = check.scaled_rhs.max(scaling.apply(b[i].abs()));
+                        continue;
+                    }
+                    let mut scale = b[i].abs();
+                    let mut max = 0_f64;
+                    if residual.is_some() || SCREEN {
+                        let mut sum = b[i];
+                        let mut tail = 0.;
+                        for &(j, stored) in row {
+                            let a = value(slot, stored);
+                            slot += 1;
+                            max = max.max(a.abs());
+                            let term = -a * x[j];
+                            let (next, low) = two_sum(sum, term);
+                            tail += low + (-a).mul_add(x[j], -term);
+                            sum = next;
+                            scale += term.abs();
+                        }
+                        let r = sum + tail;
+                        if let Some(dst) = residual.as_deref_mut() {
+                            dst[i - start] = r;
+                        }
+                        check.row(b[i], r, scale, max, 0);
+                    } else {
+                        let mut ax = 0.;
+                        for &(j, stored) in row {
+                            let a = value(slot, stored);
+                            slot += 1;
+                            max = max.max(a.abs());
+                            let term = a * x[j];
+                            ax += term;
+                            scale += term.abs();
+                        }
+                        check.row(b[i], b[i] - ax, scale, max, row.len() + 1);
+                    }
                 }
-                r[i] = sum + tail;
-                check.row(b[i], r[i], scale, max, 0);
-            } else {
-                let mut ax = 0.;
-                for &(j, stored) in row {
-                    let a = value(slot, stored);
-                    slot += 1;
-                    max = max.max(a.abs());
-                    let term = a * x[j];
-                    ax += term;
-                    scale += term.abs();
-                }
-                check.row(b[i], b[i] - ax, scale, max, row.len() + 1);
-            }
+                check
+            };
+        // Keep small transient systems on the caller. Large live DC
+        // checks can partition complete rows without changing any dot product.
+        const PARTS: usize = 64;
+        let workers = workers_for(workers.min(PARTS), n, 1024);
+        if workers == 1 {
+            return measure(0, n, 0, residual);
         }
-        check
+        let mut checks = [ResidualCheck::default(); PARTS];
+        let size = n.div_ceil((2 * workers).min(PARTS));
+        let checks = &mut checks[..n.div_ceil(size)];
+        let mut rest = residual;
+        let mut offset = 0;
+        let jobs = checks.iter_mut().enumerate().map(|(part, check)| {
+            let start = part * size;
+            let end = n.min(start + size);
+            let slot = if let Some(flat) = &self.flat {
+                flat.offsets[start]
+            } else {
+                let first = offset;
+                offset += self.rows[start..end].iter().map(Vec::len).sum::<usize>();
+                first
+            };
+            let dst = rest.take().map(|r| {
+                let (dst, tail) = r.split_at_mut(end - start);
+                rest = Some(tail);
+                dst
+            });
+            (start, end, slot, dst, check)
+        });
+        parallel_jobs(jobs, workers, |(start, end, slot, dst, check)| {
+            *check = measure(start, end, slot, dst);
+            Ok(())
+        })
+        .expect("infallible row checks");
+        checks
+            .iter()
+            .copied()
+            .fold(ResidualCheck::default(), ResidualCheck::merge)
     }
 }
 
@@ -403,20 +516,63 @@ impl ResidualCheck {
     }
 }
 
-// Rebuild the numerical graph from this stamp. Structural zero slots can
-// couple homogeneous source constraints to driven blocks during pivoting.
-// HELIX computes fresh matching and row/column scales from the live values.
-// Keep this factor private: its slots cannot serve subsequent CSC updates.
-fn live_matrix(a: &Matrix, value: impl Fn(usize, f64) -> f64) -> Matrix {
-    let mut live = Matrix::new(a.dim());
+// One reusable packed numerical graph per calling thread. The guard
+// keeps nested verification independent and returns storage on errors.
+thread_local! {
+    static LIVE_ROWS: std::cell::Cell<Option<FlatRows>> = const { std::cell::Cell::new(None) };
+}
+
+struct LiveMatrix(Matrix);
+
+impl std::ops::Deref for LiveMatrix {
+    type Target = Matrix;
+    fn deref(&self) -> &Matrix {
+        &self.0
+    }
+}
+
+impl Drop for LiveMatrix {
+    fn drop(&mut self) {
+        if let Some(flat) = self.0.flat.take() {
+            if flat.offsets.len() <= crate::sparse_lu::VERIFY_ROWS + 1
+                && flat.entries.capacity() <= crate::sparse_lu::VERIFY_ENTRIES
+            {
+                LIVE_ROWS.set(Some(flat));
+            }
+        }
+    }
+}
+
+// Source rows are sorted and unique. Keep the original slot numbering
+// for CSC lookups, omitting only signed zeros from the live graph.
+fn live_matrix(a: &Matrix, value: impl Fn(usize, f64) -> f64) -> LiveMatrix {
+    let n = a.dim();
+    let mut flat = LIVE_ROWS
+        .take()
+        .filter(|f| f.offsets.len() == n + 1)
+        .unwrap_or_else(|| FlatRows {
+            rank_stamp: OnceLock::new(),
+            offsets: vec![0; n + 1].into(),
+            entries: Vec::with_capacity(a.nnz()),
+        });
+    flat.rank_stamp.take();
+    flat.entries.clear();
+    let offsets = Arc::make_mut(&mut flat.offsets);
     let mut slot = 0;
     for (i, row) in a.rows().enumerate() {
         for &(j, v) in row {
-            live.add(i, j, value(slot, v));
+            let v = value(slot, v);
             slot += 1;
+            if v != 0. {
+                flat.entries.push((j, v));
+            }
         }
+        offsets[i + 1] = flat.entries.len();
     }
-    live
+    LiveMatrix(Matrix {
+        rows: Vec::new(),
+        flat: Some(flat),
+    })
 }
 
 // Screen every shunt that reference restoration can recover.
@@ -523,15 +679,7 @@ pub(crate) enum Reference {
 fn restore_reference(a: &Matrix, b: &[f64], x: &mut [f64]) -> Vec<Reference> {
     // Independent islands have independent reference voltages. Mark both
     // ends of asymmetric couplings so a one-way load cannot be disturbed.
-    let mut eligible = vec![true; a.dim()];
-    for (i, row) in a.rows().enumerate() {
-        for &(j, v) in row {
-            if i != j && (v > 0. || a.get(j, i) != v) {
-                eligible[i] = false;
-                eligible[j] = false;
-            }
-        }
-    }
+    let eligible = crate::sparse_lu::reciprocal_rows(a);
     let mut referenced = vec![Reference::Ordinary; a.dim()];
     let mut island = Vec::new();
     let mut component = vec![usize::MAX; a.dim()];
@@ -659,7 +807,7 @@ fn restore_island(
 
 #[cold]
 fn verify_live(live: &Matrix, b: &[f64], x: &mut [f64]) -> Result<f64> {
-    verify_live_with_policy(live, b, x, RankPolicy::Strict)
+    verify_live_with_policy(live, b, x, RankPolicy::Strict, 1)
 }
 
 #[cold]
@@ -668,9 +816,19 @@ fn verify_live_with_policy(
     b: &[f64],
     x: &mut [f64],
     policy: RankPolicy,
+    workers: usize,
 ) -> Result<f64> {
     let refs = restore_reference(live, b, x);
-    check_reference(live, b, x, &mut vec![0.; live.dim()], &refs, false, policy)
+    check_reference(
+        live,
+        b,
+        x,
+        &mut vec![0.; live.dim()],
+        &refs,
+        false,
+        policy,
+        workers,
+    )
 }
 
 // A full Newton solve validates the complete CSC on update or reuse.
@@ -838,6 +996,7 @@ pub(crate) fn verify_dc_adjoint(
         &refs,
         true,
         RankPolicy::Strict,
+        1,
     )?;
     Ok(())
 }
@@ -846,6 +1005,7 @@ pub(crate) fn verify_dc_adjoint(
 // backward-error tie break on an active row. Keep the original rounding
 // if it passes, and require the same live checks for every alternate.
 #[cold]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_refined(
     live: &Matrix,
     b: &[f64],
@@ -853,15 +1013,16 @@ pub(crate) fn verify_refined(
     r: &mut [f64],
     alternate: Option<Vec<f64>>,
     policy: RankPolicy,
+    workers: usize,
     solve: impl FnOnce(&[f64]) -> Result<Vec<f64>>,
 ) -> Result<f64> {
     let refs = restore_reference(live, b, x);
-    let err = match check_reference(live, b, x, r, &refs, false, policy) {
+    let err = match check_reference(live, b, x, r, &refs, false, policy, workers) {
         Ok(eta) => return Ok(eta),
         Err(err) => err,
     };
     if let Some(mut candidate) = alternate {
-        if let Ok(eta) = verify_live_with_policy(live, b, &mut candidate, policy) {
+        if let Ok(eta) = verify_live_with_policy(live, b, &mut candidate, policy, workers) {
             x.copy_from_slice(&candidate);
             return Ok(eta);
         }
@@ -891,7 +1052,7 @@ pub(crate) fn verify_refined(
     for (delta, &old) in trial.iter_mut().zip(x.iter()) {
         *delta += old;
     }
-    if let Ok(eta) = verify_live_with_policy(live, b, &mut trial, policy) {
+    if let Ok(eta) = verify_live_with_policy(live, b, &mut trial, policy, workers) {
         x.copy_from_slice(&trial);
         return Ok(eta);
     }
@@ -923,12 +1084,13 @@ pub(crate) fn verify_refined(
             }
         }
     }
-    let eta = verify_live_with_policy(live, b, &mut trial, policy).map_err(|_| err)?;
+    let eta = verify_live_with_policy(live, b, &mut trial, policy, workers).map_err(|_| err)?;
     x.copy_from_slice(&trial);
     Ok(eta)
 }
 
 #[cold]
+#[allow(clippy::too_many_arguments)]
 fn check_reference(
     live: &Matrix,
     b: &[f64],
@@ -937,8 +1099,9 @@ fn check_reference(
     referenced: &[Reference],
     require_rank: bool,
     policy: RankPolicy,
+    workers: usize,
 ) -> Result<f64> {
-    let check = live.residual_check(x, b, Some(r), |_, v| v);
+    let check = live.residual_check(x, b, Some(r), |_, v| v, workers);
     if !check.eta.is_finite() || x.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite linear solution"));
     }
@@ -978,7 +1141,16 @@ fn check_reference(
             }
         }
     }
-    crate::sparse_lu::verify_blocks(live, b, x, r, referenced, require_rank, policy)?;
+    crate::sparse_lu::verify_blocks_with_workers(
+        live,
+        b,
+        x,
+        r,
+        referenced,
+        require_rank,
+        policy,
+        workers,
+    )?;
     Ok(check.eta)
 }
 
@@ -986,7 +1158,8 @@ fn fresh_solve(
     a: &Matrix,
     b: &[f64],
     policy: RankPolicy,
-    value: impl Fn(usize, f64) -> f64,
+    workers: usize,
+    value: impl Fn(usize, f64) -> f64 + Sync,
 ) -> Result<(Vec<f64>, f64)> {
     let live = live_matrix(a, &value);
     let mut lu = Lu::sparse(&live, 1)?;
@@ -1018,7 +1191,7 @@ fn fresh_solve(
         &mut x,
         &mut scratch,
         true,
-        |x, r| a.residual_check(x, &rhs, Some(r), &value),
+        |x, r| a.residual_check(x, &rhs, Some(r), &value, workers),
         &mut solve,
     )?;
     for v in x.iter_mut().chain(alternate.iter_mut().flatten()) {
@@ -1033,6 +1206,7 @@ fn fresh_solve(
         &mut scratch.residual,
         alternate,
         policy,
+        workers,
         |r| solve(r, scratch.candidate),
     )?;
     Ok((x, eta))
@@ -1605,7 +1779,7 @@ impl ReducedPlan {
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
 pub struct SparseFactor {
     backend: HelixLu,
-    stage_k: Option<u64>,
+    jacobian: crate::sparse_lu::JacobianChanges,
     // Only matrix-dependent checks can be reused for another RHS.
     // Keep the CSR rank and weak-reference flags separate because
     // they trigger different refinement policies.
@@ -1725,7 +1899,7 @@ impl SparseFactor {
             long_rows,
             residual_segments,
             backend,
-            stage_k: None,
+            jacobian: Default::default(),
             map: FactorMap {
                 plan: slots,
                 factor_gen: None,
@@ -1759,6 +1933,13 @@ impl SparseFactor {
             if crate::sparse_lu::same_stamp(&self.schur_scales, scales) {
                 return estimate.recip() <= schur_warning_threshold(full_dim);
             }
+        }
+        if self.backend.schur_pivot_margin(
+            scales,
+            schur_warning_threshold(full_dim),
+            &mut self.work,
+        ) {
+            return false;
         }
         let probe = &mut self.refinement.residual;
         probe.resize(scales.len(), 0.);
@@ -1796,15 +1977,14 @@ impl SparseFactor {
     // Record only a successfully factored direct transient stamp. Pivoted
     // factors need a separate copy for a chord within the same stage.
     pub(crate) fn record_stage(&mut self, k: f64, values: &[f64]) {
-        self.stage_k = Some(k.to_bits());
+        self.jacobian.commit(&self.backend, k);
         if !self.backend.has_unscaled_input() {
             self.values.copy_from_slice(values);
         }
     }
 
     pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
-        let matched =
-            self.stage_k == Some(k.to_bits()) && self.backend.matches_unscaled(values, iter);
+        let matched = self.jacobian.same_k(k) && self.backend.matches_unscaled(values, iter);
         self.map.validated.store(
             if matched { values.as_ptr() as usize } else { 0 },
             Ordering::Relaxed,
@@ -1813,13 +1993,11 @@ impl SparseFactor {
     }
 
     pub(crate) fn update_jacobian(&mut self, k: f64, values: &[f64], iter: usize) -> Result<()> {
-        let same_k = self.stage_k == Some(k.to_bits());
-        let result = if same_k {
-            self.backend
-                .update_jacobian(values, iter, &mut self.changed_columns)
-        } else {
-            self.backend.update(iter, None, |s| values[s])
-        };
+        // The driver may skip a trial, exchange scratch banks or refresh
+        // passive entries. Certify all writers at the immutable CSC boundary.
+        let result = self
+            .backend
+            .update_jacobian(k, values, iter, &mut self.jacobian);
         self.finish_csc_update(result, Some(values))
     }
 
@@ -1828,7 +2006,7 @@ impl SparseFactor {
             // A chord uses the current locked pivots within a stage.
             return self.reuse_stage(k, values, 1);
         }
-        self.stage_k == Some(k.to_bits())
+        self.jacobian.same_k(k)
             && self.backend.is_valid()
             && self.values.len() == values.len()
             && self
@@ -1853,7 +2031,7 @@ impl SparseFactor {
     }
 
     fn clear_solve_cache(&mut self) {
-        self.stage_k = None;
+        self.jacobian.invalidate();
         self.row_warnings = None;
         self.csc_warning = None;
         self.schur_inverse = None;
@@ -1951,7 +2129,12 @@ impl SparseFactor {
         columns: Option<&[usize]>,
     ) -> Result<()> {
         if let Some(v) = csc {
-            let result = self.backend.update(iter, columns, |s| v[s]);
+            let result = if let Some(writers) = columns {
+                self.backend
+                    .update_active(v, iter, writers, &mut self.jacobian)
+            } else {
+                self.backend.update(iter, None, |s| v[s])
+            };
             return self.finish_csc_update(result, columns.is_none().then_some(v));
         }
         self.invalidate_warnings();
@@ -2005,9 +2188,7 @@ impl SparseFactor {
                 .solve_activity(b, x, &mut self.work, &mut self.reach);
         }
         self.csc_candidate.clear();
-        if policy == RankPolicy::InteriorNewton
-            && !self.check_csc_warning(a, csc)
-            && x.iter().all(|v| v.is_finite())
+        if policy == RankPolicy::InteriorNewton && !self.check_csc_warning(a, csc) && all_finite(x)
         {
             self.csc_candidate.extend_from_slice(b);
             self.csc_candidate.extend_from_slice(x);
@@ -2113,7 +2294,10 @@ impl SparseFactor {
             if !warning && check.eta == 1. {
                 self.work.copy_from_slice(x);
                 project_homogeneous(flat, map, csc, b, &mut self.work);
-                if !a.residual_check(&self.work, b, None, value).refine() {
+                if !a
+                    .measure_rows::<false>(&self.work, b, None, value, workers)
+                    .refine()
+                {
                     x.copy_from_slice(&self.work);
                     return Ok(());
                 }
@@ -2128,7 +2312,7 @@ impl SparseFactor {
                 x,
                 &mut self.refinement,
                 warning,
-                |x, r| a.residual_check(x, b, Some(r), value),
+                |x, r| a.measure_rows::<false>(x, b, Some(r), value, workers),
                 &mut solve,
             )?;
             if !warning && refined.score() <= 1. {
@@ -2141,9 +2325,10 @@ impl SparseFactor {
                 &mut self.refinement.residual,
                 alternate,
                 policy,
+                workers,
                 |r| solve(r, std::mem::take(&mut self.refinement.candidate)),
             ) {
-                *x = fresh_solve(a, b, policy, value).map_err(|_| e)?.0;
+                *x = fresh_solve(a, b, policy, workers, value).map_err(|_| e)?.0;
             }
         }
         Ok(())
@@ -2160,11 +2345,14 @@ impl SparseFactor {
     ) -> Result<ResidualCheck> {
         // Keep the same segments and fold order even when both passes fit
         // on the caller.
-        let workers = if b.len() <= 4096 && flat.entries.len() < 65_536 {
-            1
+        // A few long rails in a small system rarely pay for both joins.
+        // Larger stamps can spread the same fixed 256-term segments.
+        let grain = if b.len() <= 4096 {
+            3 * CHUNK_CSC
         } else {
-            workers
+            CHUNK_CSC
         };
+        let workers = workers_for(workers, flat.entries.len(), grain);
         parallel(segments, workers, 2, |_, (range, v)| {
             *v = sum(range.clone(), 0.);
             Ok(())
@@ -2407,15 +2595,27 @@ fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
 const GENERATION: u64 = 1 << 32;
 const STOP: u64 = u64::MAX;
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CacheLine<T>(T);
+
+impl<T> std::ops::Deref for CacheLine<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 struct Dispatch {
-    epoch: AtomicU64,
+    epoch: CacheLine<AtomicU64>,
+    sticky: Sticky,
     jobs: AtomicPtr<Job>,
     indexed_len: AtomicUsize,
     seeded: AtomicUsize,
-    next: AtomicUsize,
-    remaining: AtomicUsize,
-    caller_asleep: AtomicBool,
+    next: CacheLine<AtomicUsize>,
+    remaining: CacheLine<AtomicUsize>,
+    caller_asleep: CacheLine<AtomicBool>,
     caller_lock: Mutex<()>,
     caller_wake: Condvar,
 }
@@ -2436,10 +2636,56 @@ impl Drop for HelperCompletion<'_> {
     }
 }
 
-// Only the caller can opt into a longer join. Helpers poll briefly after
-// completing a job, then park indefinitely until selected again or stopped.
+// Only the caller can opt into a longer join. Helpers yield the core
+// promptly during serial assembly and solves, even inside a wide scope.
 const BURST_GAP: Duration = Duration::from_micros(100);
 const HELPER_SPIN: Duration = Duration::from_micros(20);
+
+fn helper_spin() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("ZAMS_HELPER_SPIN_US")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_micros)
+            .unwrap_or(HELPER_SPIN)
+    })
+}
+
+// Allocate the cursor bank with the dispatcher. Switching a warmed pool
+// from ordinary jobs to sticky jobs must not allocate during a stamp.
+struct Sticky {
+    lanes: AtomicUsize,
+    ranges: [CacheLine<HomeRange>; INLINE_JOBS],
+}
+
+impl Default for Sticky {
+    fn default() -> Self {
+        Self {
+            lanes: AtomicUsize::new(0),
+            ranges: std::array::from_fn(|_| CacheLine::default()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HomeRange {
+    next: AtomicUsize,
+    end: AtomicUsize,
+}
+
+impl HomeRange {
+    fn claim(&self) -> Option<usize> {
+        // Most steal attempts find an empty range. Avoid taking exclusive
+        // ownership of the cache line in that case.
+        let end = self.end.load(Ordering::Relaxed);
+        if self.next.load(Ordering::Relaxed) >= end {
+            return None;
+        }
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        (index < end).then_some(index)
+    }
+}
 
 impl Dispatch {
     fn join(&self, burst_start: Option<Instant>) {
@@ -2467,6 +2713,7 @@ impl Dispatch {
 
     fn worker(&self, index: usize, mut seen: u64, helper: &Helper) {
         let parked = &helper.parked;
+        let budget = helper_spin();
         let mut start: Option<Instant> = None;
         loop {
             let ready = |order| {
@@ -2483,7 +2730,7 @@ impl Dispatch {
                         }
                         std::hint::spin_loop();
                     }
-                    if t.elapsed() >= HELPER_SPIN {
+                    if t.elapsed() >= budget {
                         break;
                     }
                 }
@@ -2517,18 +2764,42 @@ impl Dispatch {
             let completion = HelperCompletion(self);
             self.run_jobs(index + 1);
             drop(completion);
-            start = Some(Instant::now());
+            start = (!budget.is_zero()).then(Instant::now);
         }
     }
 
-    // Lane zero is the caller. Some passes require each participating
-    // lane to start one job. The remaining queue is open to all lanes.
+    fn prepare_sticky(&self, jobs: usize, lanes: usize) {
+        let ranges = &self.sticky.ranges[..lanes];
+        let mut start = 0;
+        for (lane, range) in ranges.iter().enumerate() {
+            range.next.store(start, Ordering::Relaxed);
+            start += jobs / lanes + usize::from(lane < jobs % lanes);
+            range.end.store(start, Ordering::Relaxed);
+        }
+    }
+
+    // Sticky lanes start at home, then visit each other range once in
+    // cyclic order. All cursors advance in ascending job order.
     fn run_jobs(&self, lane: usize) {
         let n = self.indexed_len.load(Ordering::Relaxed);
         let seeded = self.seeded.load(Ordering::Relaxed);
+        let lanes = self.sticky.lanes.load(Ordering::Relaxed);
+        let ranges = &self.sticky.ranges[..lanes];
+        let mut home = lane;
+        let mut visited = 0;
         let mut first = (lane < seeded).then_some(lane);
         loop {
-            let index = if let Some(index) = first.take() {
+            let index = if lanes != 0 {
+                if visited == lanes {
+                    break;
+                }
+                let Some(index) = ranges[home].claim() else {
+                    visited += 1;
+                    home = if home + 1 == lanes { 0 } else { home + 1 };
+                    continue;
+                };
+                index
+            } else if let Some(index) = first.take() {
                 index
             } else {
                 let job_id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -2539,7 +2810,8 @@ impl Dispatch {
             };
             // SAFETY: the epoch publishes the vector and disjoint Send slices
             // until all helpers join. Distinct lanes own the seeded prefix.
-            // The counter starts after it, so all other claims are unique too.
+            // The global counter starts after it. Sticky dispatches instead
+            // have disjoint ranges with one atomic claim counter per range.
             let job = unsafe { &mut *self.jobs.load(Ordering::Relaxed).add(index) };
             job.failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: run_partitions paired the erased pointers with this invoke.
@@ -2649,6 +2921,16 @@ pub(crate) fn wide_spin_scope(enabled: bool) -> impl Drop {
     Restore(WIDE_SPIN.replace(enabled))
 }
 
+// A worker wake and join costs more than a short streaming linear pass.
+// Keep the same segments and reduction order on the caller.
+pub(crate) fn linear_workers(workers: usize, nnz: usize) -> usize {
+    if nnz < 16_384 {
+        1
+    } else {
+        workers
+    }
+}
+
 // Budget lanes from the actual work in this pass. Require two full
 // grains before waking even one helper, regardless of the configured cap.
 pub(crate) fn workers_for(budget: usize, work: usize, grain: usize) -> usize {
@@ -2694,12 +2976,31 @@ where
     dispatch_jobs(jobs, workers, Schedule::Indexed, op)
 }
 
+// Evaluation waves and scatter streams fit the inline queue. Bound the
+// reusable cursor bank to the same number of lanes, even for long restores.
+pub(crate) fn sticky_jobs<I: Iterator>(
+    jobs: I,
+    workers: usize,
+    op: impl Fn(I::Item) -> Result<()> + Sync,
+) -> Result<()>
+where
+    I::Item: Send,
+{
+    dispatch_jobs(
+        jobs,
+        workers.min(INLINE_JOBS),
+        Schedule::Sticky,
+        |_, job| op(job),
+    )
+}
+
 const INLINE_JOBS: usize = 128;
 
 #[derive(Clone, Copy)]
 enum Schedule {
     Tiles,
     Indexed,
+    Sticky,
     Batches,
 }
 
@@ -2805,7 +3106,7 @@ fn run_partitions<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         // Only ownership varies, never the destination or reduction order.
         let (partitions, seeded) = match schedule {
             Schedule::Tiles => (items.len().min(count.saturating_mul(4)), count),
-            Schedule::Indexed => (items.len(), 0),
+            Schedule::Indexed | Schedule::Sticky => (items.len(), 0),
             // Batched solver passes rely on actual helper participation.
             Schedule::Batches => (items.len(), count),
         };
@@ -2831,6 +3132,13 @@ fn run_partitions<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
             offset += len;
         }
         let shared = &pool.shared;
+        let lanes = if matches!(schedule, Schedule::Sticky) {
+            shared.prepare_sticky(partitions, count);
+            count
+        } else {
+            0
+        };
+        shared.sticky.lanes.store(lanes, Ordering::Relaxed);
         shared.jobs.store(pool.jobs.as_mut_ptr(), Ordering::Relaxed);
         shared.indexed_len.store(partitions, Ordering::Relaxed);
         shared.seeded.store(seeded, Ordering::Relaxed);
@@ -2841,7 +3149,7 @@ fn run_partitions<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
         let started = opted_in.then(Instant::now);
         let burst = started.filter(|now| {
             pool.last_wide_join
-                .is_some_and(|last| now.duration_since(last) <= HELPER_SPIN)
+                .is_some_and(|last| now.duration_since(last) <= helper_spin())
         });
         pool.publish(epoch, count - 1);
         // Job panics stay in their slots. Guard the join against an unwind
@@ -2854,7 +3162,9 @@ fn run_partitions<T: Send, F: Fn(usize, &mut T) -> Result<()> + Sync>(
             (joined.duration_since(start) <= BURST_GAP).then_some(joined)
         });
         main.unwrap_or_else(|p| std::panic::resume_unwind(p));
-        // Every earlier index was already claimed before a lane failed.
+        // Each sticky home is drained by its owner up to at least its
+        // first failure, even if thieves fail in other ranges. Thus every
+        // job below the lowest failure has run by the time we join.
         // Slots are in ascending job ID order. Dispose of later panics
         // before propagating the first failure, even if it is a panic too.
         let mut failures = pool.jobs.drain(..).filter_map(|job| job.failure);
@@ -3605,12 +3915,14 @@ impl Factorization {
             (rank, weak)
         };
         let dense = self.is_dense();
+        let sparse = matches!(self.factors, Factors::Direct(Lu::Sparse(_)));
+        let workers = self.workers;
         if PRESCREEN
-            && dense
+            && (dense || sparse)
             && !warning
             && !weak_reference
             && x.iter().all(|v| v.is_finite())
-            && a.dense_residual_passes(&x, b)
+            && a.residual_passes(&x, b, workers)
         {
             let mut m = self.metrics;
             m.rail_solve = start.elapsed();
@@ -3618,7 +3930,8 @@ impl Factorization {
         }
         // Check dense solutions against the original stamp and RHS. A rounded
         // dot product can hide the entire residual of a cancelling KCL row.
-        let mut residual = a.residual_check(&x, b, dense.then_some(&mut scratch), |_, v| v);
+        let mut residual =
+            a.measure_rows::<false>(&x, b, dense.then_some(&mut scratch), |_, v| v, workers);
         // Schur cancellation can leave a small backward error but a
         // resolvable voltage offset. Try a compensated correction first.
         let schur = matches!(
@@ -3640,7 +3953,7 @@ impl Factorization {
                 &mut x,
                 &mut refinement,
                 refine,
-                |x, r| a.residual_check(x, b, Some(r), |_, v| v),
+                |x, r| a.measure_rows::<false>(x, b, Some(r), |_, v| v, workers),
                 |r, buffer| self.apply_into(a, r, buffer),
             )?;
         }
@@ -3657,6 +3970,7 @@ impl Factorization {
                 &mut refinement.residual,
                 alternate,
                 policy,
+                workers,
                 |r| self.apply_into(a, r, std::mem::take(&mut refinement.candidate)),
             )
         } else {
@@ -3672,7 +3986,7 @@ impl Factorization {
         // sparse solution if it passes without the extra allowance.
         let retry_schur = schur && refine && matches!(verified, Ok(eta) if eta > BACKWARD_LIMIT);
         if retry_schur || (verified.is_err() && self.sparse_numeric().is_some()) {
-            if let Ok((y, eta)) = fresh_solve(a, b, policy, |_, v| v) {
+            if let Ok((y, eta)) = fresh_solve(a, b, policy, workers, |_, v| v) {
                 if !retry_schur || eta <= BACKWARD_LIMIT {
                     let mut metrics = self.metrics;
                     metrics.sparse_fallback = true;
@@ -5397,7 +5711,7 @@ mod worker_tests {
         let wrong = target * (4. / 3.);
         let mut x = [wrong, wrong, wrong, wrong + b[3] / 3.];
         let mut r = [0.; 4];
-        assert!(a.residual_check(&x, &b, Some(&mut r), |_, v| v).eta < REFINEMENT_GATE);
+        assert!(a.residual_check(&x, &b, Some(&mut r), |_, v| v, 1).eta < REFINEMENT_GATE);
         assert_eq!(&r[..2], &[0., 0.]);
         assert_ne!(r[2] + r[3], 0.);
         assert!(verify_live(&a, &b, &mut x).is_err());
@@ -5486,7 +5800,7 @@ mod worker_tests {
         // Neither the small island nor its immediate neighbor has a residual.
         b[2] = -768.;
         let mut residual = [0.; 6];
-        a.residual_check(&x, &b, Some(&mut residual), |_, v| v);
+        a.residual_check(&x, &b, Some(&mut residual), |_, v| v, 1);
         assert_eq!(residual, [0., 0., 0., ulp, 0., 0.]);
         assert!(verify_live(&a, &b, &mut x).is_err());
         Ok(())
@@ -6009,6 +6323,28 @@ mod worker_tests {
     }
 
     #[test]
+    fn packed_live_rows_reuse_storage_and_filter_only_signed_zeros() {
+        let mut a = Matrix::new(3);
+        for i in 0..3 {
+            for j in 0..3 {
+                a.add(i, j, 1.);
+            }
+        }
+        a.freeze();
+        let values = [0., -0., 2., 1., 0., -3., f64::INFINITY, -0., f64::NAN];
+        let live = live_matrix(&a, |s, _| values[s]);
+        assert_eq!(live.row(0), &[(2, 2.)]);
+        assert_eq!(live.row(1), &[(0, 1.), (2, -3.)]);
+        assert!(live.get(2, 0).is_infinite() && live.get(2, 2).is_nan());
+        let storage = live.row(0).as_ptr();
+        drop(live);
+        let live = live_matrix(&a, |s, _| values[8 - s]);
+        assert_eq!(storage, live.row(0).as_ptr());
+        assert_eq!(live.row(2), &[(0, 2.)]);
+        assert!(live.get(0, 0).is_nan());
+    }
+
+    #[test]
     fn csc_rank_certificate_requires_exact_mapped_stamp() -> Result<()> {
         let mut a = Matrix::new(2);
         for i in 0..2 {
@@ -6094,6 +6430,50 @@ mod worker_tests {
         assert!(lu.refactor_csc(&values).is_err());
         assert!(lu.map.factor_gen.is_none());
         assert!(verify_csc_rank(&a, lu.csr_to_csc(), &values).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn schur_margin_checks_amplification_even_with_unit_pivots() -> Result<()> {
+        for workers in [1, 12, 20] {
+            for gain in [0.25, 4.] {
+                let n = 24;
+                let mut a = Matrix::new(n);
+                for i in 0..n {
+                    a.add(i, i, 1.);
+                    if i > 0 {
+                        a.add(i - 1, i, -gain);
+                    }
+                }
+                a.freeze();
+                let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+                let lu = f.sparse_numeric().unwrap();
+                lu.factor_csc(&Csc::from(&a).values)?;
+                assert!(!lu.backend.rank_warning(n));
+                assert_eq!(lu.schur_rank_warning(&[1.; 24], n), gain > 1.);
+                assert_eq!(lu.schur_inverse.is_some(), gain > 1.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_sparse_products_do_not_dispatch_even_across_row_chunks() -> Result<()> {
+        let n = 16_383;
+        let mut a = Matrix::new(n);
+        for i in 0..n {
+            a.add(i, i, 1.);
+        }
+        a.freeze();
+        let x = vec![-0.; n];
+        let mut y = vec![1.; n];
+        let epoch = || WORKERS.with_borrow(|pool| pool.shared.epoch.load(Ordering::Relaxed));
+        let before = epoch();
+        for workers in [1, 12, 20] {
+            a.product_into(&x, &mut y, workers)?;
+            assert!(crate::sparse_lu::same_stamp(&x, &y));
+            assert_eq!(epoch(), before);
+        }
         Ok(())
     }
 
@@ -6268,7 +6648,7 @@ mod worker_tests {
             let run = |workers| -> Result<_> {
                 let mut f = Factorization::with_workers(&a, &backend, workers)?;
                 let (x, _) = f.solve_with_policy(&a, &b, RankPolicy::NonlinearNewton)?;
-                let check = a.residual_check(&x, &b, None, |_, v| v);
+                let check = a.residual_check(&x, &b, None, |_, v| v, 1);
                 assert!(check.eta <= BACKWARD_LIMIT);
                 assert!(check.relative() < 1e-3);
                 // The policy belongs to the solve, even on a reused factor.
@@ -6284,7 +6664,7 @@ mod worker_tests {
         let mut wrong = [1., 1.];
         assert!(a.backward_error(&wrong, &tiny) <= BACKWARD_LIMIT);
         assert!(
-            verify_live_with_policy(&a, &tiny, &mut wrong, RankPolicy::NonlinearNewton).is_err()
+            verify_live_with_policy(&a, &tiny, &mut wrong, RankPolicy::NonlinearNewton, 1).is_err()
         );
         Ok(())
     }
@@ -6297,14 +6677,15 @@ mod worker_tests {
         assert!(solve(&singular, &[1., 0.], &Backend::Auto).is_err());
         // An exact homogeneous residual must not bypass Newton's rank check.
         let policy = RankPolicy::NonlinearNewton;
-        let err = verify_live_with_policy(&singular, &[0.; 2], &mut [0.; 2], policy).unwrap_err();
+        let err =
+            verify_live_with_policy(&singular, &[0.; 2], &mut [0.; 2], policy, 1).unwrap_err();
         assert!(err.to_string().contains("rcond=0e0"), "{err}");
 
         let a = weak_tie_matrix(2_f64.powi(-44), 2_f64.powi(-23));
         let mut x = [0.; 4];
         let refs = restore_reference(&a, &[0.; 4], &mut x);
         assert!(matches!(refs[0], Reference::WeakTie(_)));
-        let err = verify_live_with_policy(&a, &[0.; 4], &mut x, policy).unwrap_err();
+        let err = verify_live_with_policy(&a, &[0.; 4], &mut x, policy, 1).unwrap_err();
         assert!(err.to_string().contains("singular matrix block"), "{err}");
         assert!(!err.to_string().contains("rcond=0e0"), "{err}");
     }
@@ -6523,7 +6904,7 @@ mod worker_tests {
         let mut a = Matrix::new(1);
         a.add(0, 0, 10000.);
         let b = [3e-320];
-        assert!(fresh_solve(&a, &b, RankPolicy::Strict, |_, v| v).is_err());
+        assert!(fresh_solve(&a, &b, RankPolicy::Strict, 1, |_, v| v).is_err());
         for backend in [Backend::Auto, Backend::Sparse] {
             assert!(solve(&a, &b, &backend).is_err());
         }
@@ -6901,10 +7282,10 @@ mod worker_tests {
             values[map[1]] = 0.;
             let mut trial = [1e-29, 1., 1.];
             let value = |s: usize, _| values[map[s]];
-            assert_eq!(a.residual_check(&trial, &rhs, None, value).eta, 1.);
+            assert_eq!(a.residual_check(&trial, &rhs, None, value, 1).eta, 1.);
             project_homogeneous(a.flat.as_ref().unwrap(), &map, &values, &rhs, &mut trial);
             assert_eq!(trial, [0., 1., 1.]);
-            assert_eq!(a.residual_check(&trial, &rhs, None, value).eta, 0.);
+            assert_eq!(a.residual_check(&trial, &rhs, None, value, 1).eta, 0.);
             f.factor_csc(&values)?;
             let mut x = f.solve_csc(&a, &values, &rhs, workers)?;
             assert_eq!(x, trial);
@@ -6958,7 +7339,7 @@ mod worker_tests {
         f.factor_csc(&csc)?;
         let correction = f.solve_csc(&a, &csc, &rhs, 20)?;
         assert_eq!(correction, [0., rhs[1] / 37.]);
-        assert!(fresh_solve(&a, &rhs, RankPolicy::Strict, |_, _| 0.).is_err());
+        assert!(fresh_solve(&a, &rhs, RankPolicy::Strict, 1, |_, _| 0.).is_err());
         Ok(())
     }
 
@@ -7065,8 +7446,57 @@ mod worker_tests {
             &[1., 1., 0.],
             Some(&mut residual),
             |_, v| v,
+            1,
         );
         assert_eq!(residual, [delta * delta, delta, 0.]);
+    }
+
+    #[test]
+    fn sparse_prescreen_and_compensated_rows_match_serial_bits() -> Result<()> {
+        let n = 4099;
+        let mut a = Matrix::new(n);
+        for i in 0..n {
+            a.add(i, i, 2.);
+            if i != 0 {
+                a.add(0, i, 0.125);
+            }
+        }
+        let x = vec![1.; n];
+        let b = a.product(&x);
+        for packed in [false, true] {
+            if packed {
+                a.freeze();
+            }
+            let mut bad = x.clone();
+            bad[2048] = 1.01;
+            let measure = |workers| {
+                let mut r = vec![0.; n];
+                let check = a.measure_rows::<false>(
+                    &bad,
+                    &b,
+                    Some(&mut r),
+                    |i, v| v + (i % 3) as f64 * f64::EPSILON,
+                    workers,
+                );
+                r.extend([check.eta, check.scaled_residual, check.scaled_rhs]);
+                r.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            let serial = measure(1);
+            for workers in [1, 12, 20] {
+                assert!(a.residual_passes(&x, &b, workers));
+                assert!(!a.residual_passes(&bad, &b, workers));
+                assert_eq!(serial, measure(workers));
+                let mut f = Factorization::with_workers(&a, &Backend::Sparse, workers)?;
+                let reference = f
+                    .solve_checked_impl::<false>(&a, &b, Vec::new(), RankPolicy::Strict)?
+                    .0;
+                assert!(crate::sparse_lu::same_stamp(
+                    &reference,
+                    &f.solve_checked(&a, &b)?.0
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -7076,7 +7506,7 @@ mod worker_tests {
         // The high sum loses the entire RHS. Only the relative gate fires.
         let b = [2_f64.powi(-60), 0.];
         let x = [1., 1.];
-        let check = a.residual_check(&x, &b, Some(&mut [0.; 2]), |_, v| v);
+        let check = a.residual_check(&x, &b, Some(&mut [0.; 2]), |_, v| v, 1);
         assert!(check.eta < REFINEMENT_GATE && check.relative() > RELATIVE_LIMIT);
         assert!(!a.dense_residual_passes(&x, &b));
 
@@ -7541,7 +7971,16 @@ mod worker_tests {
         assert!(!WIDE_SPIN.get());
         let scope = wide_spin_scope(true);
         assert!(WIDE_SPIN.get());
-        assert!(HELPER_SPIN <= Duration::from_micros(20));
+        assert_eq!(HELPER_SPIN, Duration::from_micros(20));
+        // Work done on the caller consumes the budget before the join.
+        parallel(&mut [(); 2], 2, 1, |i, _| {
+            if i == 0 {
+                std::thread::sleep(BURST_GAP * 2);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(WORKERS.with_borrow(|pool| pool.last_wide_join.is_none()));
         {
             let _nested = wide_spin_scope(false);
             assert!(!WIDE_SPIN.get());
@@ -7644,6 +8083,48 @@ mod worker_tests {
                 expected.map(f64::to_bits),
                 "step {step}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_jobs_keep_contiguous_homes_and_steal_past_a_stalled_failure() -> Result<()> {
+        for workers in [12, 20, 4] {
+            // Lockstep lanes cannot steal. Each persistent thread should
+            // receive the same contiguous home on consecutive passes.
+            let barrier = std::sync::Barrier::new(workers);
+            let mut owners = vec![None; 3 * workers];
+            let mut previous = None;
+            for _ in 0..2 {
+                sticky_jobs(owners.iter_mut(), workers, |owner| {
+                    *owner = Some(std::thread::current().id());
+                    barrier.wait();
+                    Ok(())
+                })?;
+                for home in owners.as_chunks::<3>().0 {
+                    assert!(home.iter().all(|id| *id == home[0]));
+                }
+                assert_eq!(previous.get_or_insert_with(|| owners.clone()), &owners);
+            }
+
+            let (release, stalled) = std::sync::mpsc::channel();
+            let mut gate = Some(stalled);
+            let jobs = (0..3 * workers).map(|i| (i, if i == 0 { gate.take() } else { None }));
+            let result = sticky_jobs(jobs, workers, |(i, gate)| {
+                if i % 3 == 0 {
+                    barrier.wait();
+                }
+                if let Some(gate) = gate {
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                    return Err(error("first"));
+                }
+                if i == 1 {
+                    release.send(()).unwrap();
+                    panic!("later stolen job");
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(error("first")));
         }
         Ok(())
     }

@@ -275,15 +275,10 @@ impl TransientOptions {
         workers: usize,
         extraction: Option<Arc<crate::rc::Network>>,
     ) -> Self {
-        // sim consumes --preset before constructing TransientOptions.
-        // Neither the RC frequency nor folding distinguishes mx from ax
-        // with an explicit --rc-fmax. Require the actual CLI opt-in.
-        let args = zams_cli::env_compat::arguments().unwrap_or_default();
-        let lump_caps = fold && fmax.is_some() && Self::mx_requested(&args);
         Self {
             fold,
-            lump_caps,
-            profile_lumping: lump_caps && args.iter().any(|arg| arg == "--profile"),
+            lump_caps: false,
+            profile_lumping: false,
             fmax,
             workers,
             extraction,
@@ -292,12 +287,9 @@ impl TransientOptions {
         }
     }
 
-    fn mx_requested(args: &[String]) -> bool {
-        matches!(args.first().map(String::as_str), Some("sim" | "tran"))
-            && args.windows(2).any(|pair| pair == ["--preset", "mx"])
-            && !args
-                .windows(2)
-                .any(|pair| pair == ["--reduced-newton", "off"])
+    pub fn enable_mx_lumping(&mut self, reduced_newton: bool, profile: bool) {
+        self.lump_caps = self.fold && self.fmax.is_some() && reduced_newton;
+        self.profile_lumping = self.lump_caps && profile;
     }
 
     pub fn preserve_all(&mut self) {
@@ -529,6 +521,61 @@ impl Template<'_> {
             &mut *case.transient.as_ref().unwrap().result.lock().unwrap(),
         ))
     }
+}
+
+#[derive(Default)]
+struct CouplingNode {
+    blocked: bool,
+    non_minimum: bool,
+    cmos: bool,
+    total: f64,
+}
+
+// Nominal BSIM4 pin loads for the MX budget only. The PEX capacitors
+// exclude the device's gate, overlap and junction capacitances. Use the
+// selected bin and SI geometry before parallel folding. No extra device
+// capacitance is stamped into the circuit.
+fn bsim4_pin_loads(card: &zams_solve::ModelCard, args: &[[String; 2]]) -> [f64; 4] {
+    let geometry = |key: &str| {
+        args.iter()
+            .find(|[k, _]| k == key)
+            .and_then(|[_, v]| crate::expr::scalar(v).ok())
+            .unwrap_or(0.)
+    };
+    let model = |key: &str| {
+        card.numeric
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+    };
+    let (w, l) = (geometry("w"), geometry("l"));
+    if !(w > 0. && l > 0.) || geometry("nf") > 1. {
+        return [0.; 4];
+    }
+    let oxide = match (model("toxe"), model("epsrox")) {
+        (Some(t), Some(k)) if t > 0. && k > 0. => 8.8541878128e-12 * k * w * l / t,
+        _ => 0.,
+    };
+    let overlap = |key| w * (model(key).unwrap_or(0.) + model("cf").unwrap_or(0.));
+    let (gd, gs) = (overlap("cgdo"), overlap("cgso"));
+    let junction = |area, perimeter, cj, side, gate| {
+        let p = geometry(perimeter);
+        let field = if model("permod") == Some(1.) {
+            (p - w).max(0.)
+        } else {
+            p
+        };
+        geometry(area) * model(cj).or_else(|| model("cjs")).unwrap_or(0.)
+            + field * model(side).or_else(|| model("cjsws")).unwrap_or(0.)
+            + w * model(gate).or_else(|| model("cjswgs")).unwrap_or(0.)
+    };
+    [
+        gd + junction("ad", "pd", "cjd", "cjswd", "cjswgd"),
+        oxide + gd + gs,
+        gs + junction("as", "ps", "cjs", "cjsws", "cjswgs"),
+        0.,
+    ]
 }
 
 #[derive(Default)]
@@ -1143,23 +1190,75 @@ impl BoundLayout {
         (merged, pruned)
     }
 
-    // Only device terminals are boundary nodes. A passive RC junction
-    // remains interior even if it has enough shunt capacitance. Trace DC
-    // paths to ground without crossing insulated gates or weak bleeders.
-    fn lump_couplings(
-        &self,
-        deck: &SpiceDeck,
+    // Trace DC paths without crossing insulated gates or weak bleeders.
+    // On non-minimum-length nets require a complementary pair driven
+    // by the same gate before allowing even the smaller CMOS budget.
+    fn coupling_nodes<'a>(
+        deck: &'a SpiceDeck,
+        router: &ModelRouter,
         probes: &BTreeSet<String>,
-        indices: &HashMap<String, usize>,
-        lines: &mut [SpiceLine],
-        passives: &mut Vec<(&zams_solve::SpiceElement, f64)>,
-        stats: &mut OptimizationStats,
-    ) -> Vec<(usize, SpiceLine)> {
-        let mut boundary = HashSet::new();
+        passives: &[(&'a zams_solve::SpiceElement, f64)],
+    ) -> HashMap<&'a str, CouplingNode> {
+        let scale = deck
+            .options
+            .get("scale")
+            .map_or(1., |s| crate::expr::scalar(s).unwrap_or(f64::NAN));
+        let mut nodes = HashMap::<&str, CouplingNode>::new();
+        let mut channels = HashSet::new();
         let mut adjacent = HashMap::<&str, Vec<&str>>::new();
         for e in deck.elements() {
-            if !matches!(e.kind, 'r' | 'c') {
-                boundary.extend(e.nodes.iter().map(String::as_str));
+            if e.kind == 'c' {
+                continue;
+            }
+            let mos = e.args.split_first().and_then(|(model, args)| {
+                if e.kind != 'm' || e.nodes.len() != 4 {
+                    return None;
+                }
+                // Cached models have only a type placeholder in the bound deck.
+                let card = router
+                    .compiled
+                    .get(model)
+                    .map(AsRef::as_ref)
+                    .or_else(|| deck.models.get(model))?;
+                let (params, tail) = args.as_chunks::<2>();
+                let mut lengths = params.iter().filter(|[key, _]| key == "l");
+                let [_, value] = lengths.next()?;
+                if !tail.is_empty() || lengths.next().is_some() {
+                    return None;
+                }
+                let mut length = crate::expr::scalar(value).ok()?;
+                let mut loads = [0.; 4];
+                let pmos = match card.model_type.as_str() {
+                    "nmos" | "pmos" | "__cli_nmos1" | "__cli_pmos1" => {
+                        length *= scale;
+                        Some(card.model_type.contains("pmos"))
+                    }
+                    "bsim4" | "bsim4va" | "bsim4_ecl" | "bsim3v3" | "bsim3" => {
+                        if card.model_type.starts_with("bsim4") {
+                            loads = bsim4_pin_loads(card, params);
+                        }
+                        card.numeric
+                            .iter()
+                            .find(|(k, _)| k == "type")
+                            .map(|(_, t)| *t < 0.)
+                    }
+                    _ => return None,
+                };
+                (length.is_finite() && length > 0.).then_some((length, pmos, loads))
+            });
+            for (i, pin) in e.nodes.iter().enumerate() {
+                let node = nodes.entry(pin).or_default();
+                let Some((length, pmos, loads)) = mos else {
+                    node.blocked = true;
+                    continue;
+                };
+                node.non_minimum |= length != 0.15e-6;
+                node.total += loads[i];
+                if let (0 | 2, Some(p)) = (i, pmos) {
+                    let gate = &e.nodes[1];
+                    channels.insert((pin, gate, p));
+                    node.cmos |= channels.contains(&(pin, gate, !p));
+                }
             }
             // The flattened M includes the primitive inside each sky_mos
             // wrapper. Use its actual D/G/S order even for remapped ports.
@@ -1171,8 +1270,7 @@ impl BoundLayout {
             adjacent.entry(a).or_default().push(b);
             adjacent.entry(b).or_default().push(a);
         }
-        let mut total = HashMap::<&str, f64>::new();
-        for &(e, value) in passives.iter() {
+        for &(e, value) in passives {
             let (a, b) = (e.nodes[0].as_str(), e.nodes[1].as_str());
             if a == b {
                 continue;
@@ -1183,8 +1281,11 @@ impl BoundLayout {
                     adjacent.entry(b).or_default().push(a);
                 }
             } else {
-                *total.entry(a).or_default() += value;
-                *total.entry(b).or_default() += value;
+                for pin in [a, b] {
+                    if let Some(node) = nodes.get_mut(pin) {
+                        node.total += value;
+                    }
+                }
             }
         }
         let mut connected = HashSet::new();
@@ -1196,53 +1297,79 @@ impl BoundLayout {
                 }
             }
         }
-        let eligible = |node: &str| {
-            boundary.contains(node)
-                && connected.contains(node)
-                && !probes.contains(node)
-                && (!node.contains('%') || !probes.contains(&crate::spice_spelling(node)))
-                && !["topp", "topn", "comp"].iter().any(|s| node.contains(s))
-        };
+        nodes.retain(|&pin, node| {
+            !node.blocked
+                && (!node.non_minimum || node.cmos)
+                && node.total.is_finite()
+                && node.total > 0.
+                && connected.contains(pin)
+                && !probes.contains(pin)
+                && (!pin.contains('%') || !probes.contains(&crate::spice_spelling(pin)))
+                && !["topp", "topn", "comp", "cmp", "analog"]
+                    .iter()
+                    .any(|s| pin.contains(s))
+        });
+        nodes
+    }
+
+    fn lump_couplings(
+        &self,
+        nodes: &HashMap<&str, CouplingNode>,
+        indices: &HashMap<String, usize>,
+        lines: &mut [SpiceLine],
+        passives: &mut Vec<(&zams_solve::SpiceElement, f64)>,
+        stats: &mut OptimizationStats,
+    ) -> Vec<(usize, SpiceLine)> {
         // Each node gets one shunt, using the first removed card's local
         // pin and scope. Keep the original line numbers stable for TICER.
         let mut shunts = BTreeMap::<&str, (f64, usize, String, f64)>::new();
-        passives.retain(|&(e, c)| {
+        // Spend the shared budget on the smallest couplings first. Keep
+        // the order of all surviving cards (including TICER inputs) intact.
+        let mut candidates = Vec::new();
+        for &(e, c) in passives.iter() {
             let (a, b) = (e.nodes[0].as_str(), e.nodes[1].as_str());
             if e.kind != 'c' || a == b || is_spice_ground(a) || is_spice_ground(b) {
-                return true;
+                continue;
             }
             stats.coupling_caps += 1;
-            if c >= 20e-15
-                || e.name.contains("mim")
-                || !eligible(a)
-                || !eligible(b)
-                || c / total[a].min(total[b]) >= 0.01
-                || [a, b].iter().any(|&node| {
-                    let sum = shunts.get(node).map_or(0., |s| s.0) + c;
-                    !total[node].is_finite() || sum / total[node] > 0.04
-                })
+            let (Some(left), Some(right)) = (nodes.get(a), nodes.get(b)) else {
+                continue;
+            };
+            let digital = !left.non_minimum && !right.non_minimum;
+            let ratio = c / left.total.min(right.total);
+            if c < 20e-15 && !e.name.contains("mim") && (ratio < 0.01 || (digital && ratio <= 0.03))
             {
-                return true;
+                candidates.push((e, c, if digital { 0.15 } else { 0.04 }));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (e, c, budget) in candidates {
+            let (a, b) = (e.nodes[0].as_str(), e.nodes[1].as_str());
+            if [a, b].iter().any(|&node| {
+                let sum = shunts.get(node).map_or(0., |s| s.0) + c;
+                sum / nodes[node].total > budget
+            }) {
+                continue;
             }
             let i = indices[&e.name];
             let Ok(fields) = comma_fields(&lines[i].text) else {
-                return true;
+                continue;
             };
             let pins = match fields.as_slice() {
                 [_, p, n, _] => [*p, *n],
                 [_, group, _] if group.starts_with('(') => {
                     let mut pins = terminal_fields(group);
                     let (Some(p), Some(n), None) = (pins.next(), pins.next(), pins.next()) else {
-                        return true;
+                        continue;
                     };
                     [p, n]
                 }
-                _ => return true,
+                _ => continue,
             };
             let scope = e.name.rsplit_once('.').map_or("", |(scope, _)| scope);
             let mult = self.multipliers.get(scope).copied().unwrap_or(1.);
             if !(c / mult).is_normal() {
-                return true;
+                continue;
             }
             for (node, pin) in [a, b].into_iter().zip(pins) {
                 shunts
@@ -1252,11 +1379,11 @@ impl BoundLayout {
             }
             lines[i].text.clear();
             stats.lumped_caps += 1;
-            false
-        });
+        }
         if shunts.is_empty() {
             return Vec::new();
         }
+        passives.retain(|(e, _)| !lines[indices[&e.name]].text.is_empty());
         // These shunts are on fixed ports, so they do not enter the RC
         // elimination. Append adjacent to their source in a single pass,
         // after the caller has consumed its index into the original cards.
@@ -1308,6 +1435,7 @@ impl BoundLayout {
         mut self,
         options: &TransientOptions,
         deck: &SpiceDeck,
+        router: &ModelRouter,
         lines: &mut Vec<SpiceLine>,
         startup: &mut Startup,
     ) -> Result<OptimizationStats> {
@@ -1322,16 +1450,16 @@ impl BoundLayout {
         self.outputs
             .nodes
             .extend(options.outputs.nodes.iter().cloned());
-        let probes = options.lump_caps.then(|| {
+        let mut probes = options.lump_caps.then(|| {
             let mut protected = self.outputs.nodes.clone();
+            protected.extend(self.mim.values().flatten().cloned());
             if !options.outputs.currents.is_empty() {
                 for e in deck.elements() {
-                    if options.outputs.currents.contains(&e.name)
-                        || options
-                            .outputs
-                            .currents
-                            .contains(&crate::spice_spelling(&e.name))
-                    {
+                    let name = crate::spice_spelling(&e.name);
+                    if options.outputs.currents.iter().any(|probe| {
+                        name == *probe
+                            || name.strip_prefix(probe).is_some_and(|s| s.starts_with('.'))
+                    }) {
                         protected.extend(e.nodes.iter().cloned());
                     }
                 }
@@ -1402,6 +1530,18 @@ impl BoundLayout {
         }
         if fold || options.fmax.is_some() {
             let mut passives = Vec::new();
+            let mut has_resistors = false;
+            if let Some(rc) = extraction.filter(|_| options.fmax.is_some()) {
+                let mut resistors = rc.resistances();
+                if let Some(protected) = &mut probes {
+                    for (p, n, _) in resistors {
+                        has_resistors = true;
+                        protected.extend([p.to_owned(), n.to_owned()]);
+                    }
+                } else {
+                    has_resistors = resistors.next().is_some();
+                }
+            }
             for e in deck.elements() {
                 let path = e.name.rsplit_once('.').map_or("", |(p, _)| p);
                 if matches!(e.kind, 'r' | 'c')
@@ -1420,10 +1560,22 @@ impl BoundLayout {
                         .contains(&crate::spice_spelling(&e.name))
                 {
                     if let Ok(value) = crate::expr::scalar(&e.args[0]) {
+                        // A zero PEX capacitor contributes no charge and
+                        // must not protect both nets as an unknown device.
+                        if value == 0. && e.kind == 'c' && probes.is_some() {
+                            self.outputs.nodes.extend(e.nodes.iter().cloned());
+                            continue;
+                        }
                         if value > 0. && value.recip().is_finite() {
+                            has_resistors |= e.kind == 'r';
                             passives.push((e, value));
                             continue;
                         }
+                    }
+                }
+                if e.kind == 'c' {
+                    if let Some(protected) = &mut probes {
+                        protected.extend(e.nodes.iter().cloned());
                     }
                 }
                 self.outputs.nodes.extend(e.nodes.iter().cloned());
@@ -1444,12 +1596,18 @@ impl BoundLayout {
                 return Ok(stats);
             };
             let shunts = if let Some(probes) = probes.filter(|_| fold) {
-                self.lump_couplings(deck, &probes, &indices, lines, &mut passives, &mut stats)
+                let nodes = Self::coupling_nodes(deck, router, &probes, &passives);
+                self.lump_couplings(&nodes, &indices, lines, &mut passives, &mut stats)
             } else {
                 Vec::new()
             };
             let before = passives.len() + extraction.map_or(0, crate::rc::Network::branch_count);
             stats.branches = (before, before);
+            if !has_resistors {
+                // TICER cannot eliminate a node with zero conductance.
+                Self::insert_shunts(lines, shunts);
+                return Ok(stats);
+            }
             if let Some((net, count)) = crate::rc::Network::inline_reduction(
                 extraction,
                 &passives,
@@ -1495,8 +1653,8 @@ enum Body<'a> {
         soa: Vec<&'a SpiceLine>,
     },
     Specialized {
-        // The solver needs scalar resistor values even when ngspice can
-        // independently elaborate the original parameterized hierarchy.
+        // Some cards require solver-side processing even when ngspice
+        // can independently elaborate the original parameterized hierarchy.
         original_reference: bool,
         root: Box<Block<'a>>,
         plots: ControlPlots,
@@ -1925,7 +2083,7 @@ impl<'a> Template<'a> {
                 .as_ref()
                 .is_some_and(|name| name.contains('.'));
         let mut depth = 0;
-        let mut resistor_assignments = false;
+        let mut solver_only = false;
         let mut seen_step = false;
         let mut nested_current = false;
         let mut body_m = false;
@@ -2001,7 +2159,7 @@ impl<'a> Template<'a> {
                 // Count scoped noise cards once per active instance.
                 || (depth > 0 && (c == ".noise" || !temperature_options(&c, args)?.is_empty()))
                 || (c.starts_with(['c', 'd', 'q', 'l', 'i']) && args.contains('='));
-            resistor_assignments |= c.starts_with('r') && args.contains('=');
+            solver_only |= c.starts_with('r') && args.contains('=');
             match c.as_ref() {
                 ".subckt" => {
                     // Pin extraction can give a more specific ambiguity error
@@ -2025,6 +2183,11 @@ impl<'a> Template<'a> {
                     specialize |= depth != 0;
                 }
                 _ if startup_directive(&c, args) => specialize = true,
+                // An ordinary voltage-controlled source needs a separate
+                // solver stamp, but ngspice accepts the original card.
+                _ if c.starts_with(['e', 'g']) && plain_voltage_control(args) => {
+                    solver_only = true;
+                }
                 _ => {
                     specialize |= matches!(
                         c.as_bytes().first(),
@@ -2042,7 +2205,7 @@ impl<'a> Template<'a> {
             subcircuits::check_calls(&cards.lines)?;
         }
         let expand_reference = specialize || parameters::needs_expansion(&cards.lines);
-        let body = if expand_reference || resistor_assignments {
+        let body = if expand_reference || solver_only {
             let mut root = Block::read_block(
                 &mut cards.lines.iter(),
                 None,
@@ -2876,7 +3039,13 @@ impl<'a> Template<'a> {
                     layout
                         .outputs
                         .observe(&bound, &data.extra, &data.rf, &data.measures);
-                    let stats = layout.optimize(options, &bound, &mut out, &mut data.startup)?;
+                    let stats = layout.optimize(
+                        options,
+                        &bound,
+                        &data.router,
+                        &mut out,
+                        &mut data.startup,
+                    )?;
                     if options.profile_lumping {
                         eprintln!(
                             "profile lumped_caps={}->{}",
@@ -3149,6 +3318,15 @@ fn reference_law(expr: &Expr) -> Result<String> {
         }
         _ => return Err("unsupported ngspice behavioral expression".into()),
     })
+}
+
+fn plain_voltage_control(args: &str) -> bool {
+    let mut fields = args.split_whitespace();
+    !args.contains([',', '(', ')', '='])
+        && fields
+            .nth(4)
+            .is_some_and(|gain| crate::expr::scalar(gain).is_ok())
+        && fields.next().is_none()
 }
 
 fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> {
@@ -3527,6 +3705,14 @@ fn parse_header<'a, T>(
     pin: impl FnMut(&'a str) -> T,
     reject_duplicates: bool,
 ) -> Result<(Vec<T>, Defs)> {
+    header_with(s, pin, |fields| assignments(fields, reject_duplicates))
+}
+
+fn header_with<'a, T, A>(
+    s: &'a str,
+    pin: impl FnMut(&'a str) -> T,
+    parameters: impl FnOnce(&[&str]) -> Result<A>,
+) -> Result<(Vec<T>, A)> {
     // As in the native reader, commas separate assignments even when a
     // continuation puts the comma immediately before the parameter name.
     let t = comma_fields(s)?;
@@ -3537,7 +3723,7 @@ fn parse_header<'a, T>(
         .flat_map(|s| terminal_fields(s))
         .map(pin)
         .collect();
-    Ok((pos, assignments(&t[i..], reject_duplicates)?))
+    Ok((pos, parameters(&t[i..])?))
 }
 
 // Only the master name can be immediately followed by a terminal list.
@@ -3605,9 +3791,19 @@ fn ordered_assignments(rest: &[&str]) -> Result<OrderedParams> {
 }
 
 fn assignments(rest: &[&str], reject_duplicates: bool) -> Result<Defs> {
-    let mut defs = Defs::new();
+    indexed_assignments(rest, reject_duplicates, |_, rhs| rhs)
+}
+
+fn indexed_assignments<T>(
+    rest: &[&str],
+    reject_duplicates: bool,
+    entry: impl Fn(usize, String) -> T,
+) -> Result<BTreeMap<String, T>> {
+    let mut defs = BTreeMap::new();
+    let mut index = 0;
     visit_assignments(rest, |name, expr| {
-        let previous = defs.insert(name.to_ascii_lowercase(), expr.join(" "));
+        let previous = defs.insert(name.to_ascii_lowercase(), entry(index, expr.join(" ")));
+        index += 1;
         if reject_duplicates && previous.is_some() {
             return Err(format!("duplicate parameter {}", name.to_ascii_lowercase()).into());
         }
@@ -7826,6 +8022,24 @@ impl<'a> Expansion<'a> {
                         continue;
                     }
                 }
+                if self.ngspice && !outer.is_empty() && k != "temper" {
+                    // The private wrapper receives overrides on the X card.
+                    // Keep dependent locals symbolic too, or their numeric
+                    // values would still bypass ngspice's argument lookup.
+                    if scope.overrides.contains_key(k) {
+                        continue;
+                    }
+                    if let Some(rhs) = defaults
+                        .get(k)
+                        .filter(|rhs| !dialect_expression(rhs) && !statistical_expression(rhs))
+                    {
+                        out.push(SpiceLine {
+                            text: format!(".param {k}={rhs}"),
+                            source: None,
+                        });
+                        continue;
+                    }
+                }
                 out.push(SpiceLine {
                     text: format!(".param {k}={x:e}"),
                     source: None,
@@ -8520,9 +8734,11 @@ impl<'a> Expansion<'a> {
                         let prefix = if edit.is_some() { ".alter: " } else { "" };
                         located(l, format!("{prefix}{instance}: {message}"))
                     };
-                    let (mut pos, defs) =
-                        parse_header(a, lowercase, edit.is_some() && !self.collecting_temperature)
-                            .map_err(|e| call_error(e.to_string()))?;
+                    let (mut pos, defs) = header_with(a, lowercase, |fields| {
+                        let reject_duplicates = edit.is_some() && !self.collecting_temperature;
+                        indexed_assignments(fields, reject_duplicates, |i, rhs| (i, rhs))
+                    })
+                    .map_err(|e| call_error(e.to_string()))?;
                     let sub = pos
                         .pop()
                         .ok_or_else(|| call_error("missing subcircuit name".into()))?;
@@ -8670,8 +8886,8 @@ impl<'a> Expansion<'a> {
                             }
                         }
                     }
-                    // The argument resolver memoizes sibling expressions.
-                    // Only their evaluated bindings cross the call boundary.
+                    let reference_args = (self.ngspice && !self.collecting_temperature)
+                        .then(|| arguments.reference_args());
                     let alter_targets = arguments.into_alter_targets();
                     drop(defs);
                     let path = scope.name(instance);
@@ -8772,6 +8988,17 @@ impl<'a> Expansion<'a> {
                     } else {
                         format!("{c} {} {id}", pos.join(" "))
                     };
+                    if let Some(args) = reference_args {
+                        for (name, rhs) in args {
+                            if name == "temper" || (name == "m" && multiplier.is_some()) {
+                                continue;
+                            }
+                            // This private definition has exactly one call,
+                            // so every generated formal is explicitly set.
+                            write!(definition[0].text, " {name}=0")?;
+                            write!(call, " {name}={rhs}")?;
+                        }
+                    }
                     if let Some(m) = multiplier {
                         call.push_str(&format!(" m={m:e}"));
                     }
@@ -9196,7 +9423,7 @@ mod transient_optimization_tests {
         let cards = Cards::load(&path)?;
         let mut template = Template::new(&cards, 0)?;
         let mut opts = TransientOptions::new(true, Some(1e10), 1, None);
-        opts.lump_caps = true;
+        opts.enable_mx_lumping(true, false);
         opts.protect_outputs(probes, false);
         template.enable_optimizations(opts)?;
         let deck = template.elaborate(0, &mut cards.inputs.clone())?.0;
@@ -9205,43 +9432,47 @@ mod transient_optimization_tests {
 
     #[test]
     fn mx_lumping_requires_explicit_preset_and_reduced_newton() {
-        let enabled = |args: &str| {
-            TransientOptions::mx_requested(
-                &args
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        assert!(enabled("tran --preset mx"));
-        assert!(enabled("sim --reduced-newton on --preset mx"));
-        assert!(!enabled("sim --preset mx --reduced-newton off"));
-        assert!(!enabled("sim --preset ax --rc-fmax 10G"));
-        assert!(!enabled("sim --preset cx --rc-fmax 10G"));
+        // Folding and an explicit --rc-fmax alone also describe ax.
+        let mut options = TransientOptions::new(true, Some(1e10), 1, None);
+        assert!(!options.lump_caps);
+        options.enable_mx_lumping(false, true);
+        assert!(!options.lump_caps && !options.profile_lumping);
+        options.enable_mx_lumping(true, true);
+        assert!(options.lump_caps && options.profile_lumping);
     }
 
     #[test]
     fn mx_lumping_preserves_probes_mim_sensitive_and_floating_nodes() -> Result<()> {
-        let mut text = String::from("Va a 0 1\nCa a 0 10p\n.save v(saved)\n");
+        let mut text = String::from(
+            ".model nch nmos level=1\nMa a 0 0 0 nch l=150n\nCa a 0 10p\n.save v(saved)\n",
+        );
         for n in [
-            "out", "saved", "vTopp3", "vTopn3", "mycomp", "big", "mim", "small",
+            "out", "saved", "vTopp3", "vTopn3", "mycomp", "big", "plate", "small",
         ] {
             let value = if n == "big" { "20f" } else { "2f" };
-            writeln!(text, "V{n} {n} 0 1\nCg{n} {n} 0 10p\nC{n} a {n} {value}").unwrap();
+            writeln!(
+                text,
+                "M{n} {n} 0 0 0 nch l=0.15u\nCg{n} {n} 0 10p\nCedge{n} a {n} {value}"
+            )
+            .unwrap();
         }
+        text.push_str(".subckt cap_mim p n\nC1 p n 10p\n.ends\nX1 plate 0 cap_mim\n");
         // Both terminals must stay in the deck so TICER cannot move the
         // passives into a separate stamping network before inspection.
         text.push_str(
-            "Ifloat floated 0 0\nIguard island 0 0\nRf floated island 1\nCf floated 0 1p\nCx floated a 1f\n",
+            "Ifloat floated 0 0\nIguard island 0 0\nRf floated island 1\nCf floated 0 1p\nCedgex floated a 1f\n",
         );
         let (deck, stats) = mx_point(&text, &[crate::deck::Probe::parse("v(out)")?])?;
         assert_eq!(stats.eliminated, 0);
         assert_eq!(stats.lumped_caps, 1);
-        assert!(!deck.elements().iter().any(|e| e.name == "csmall"));
+        assert!(!deck.elements().iter().any(|e| e.name == "cedgesmall"));
         for n in [
-            "out", "saved", "vtopp3", "vtopn3", "mycomp", "big", "mim", "x",
+            "out", "saved", "vtopp3", "vtopn3", "mycomp", "big", "plate", "x",
         ] {
-            assert!(deck.elements().iter().any(|e| e.name == format!("c{n}")));
+            assert!(deck
+                .elements()
+                .iter()
+                .any(|e| e.name == format!("cedge{n}")));
         }
         Ok(())
     }
@@ -9252,37 +9483,114 @@ mod transient_optimization_tests {
 .model pch pmos level=1
 Vdd rail 0 1
 Vin input 0 0
-Mn1 a input 0 0 nch
-Mp1 a input rail rail pch
-Mn2 b a 0 0 nch
-Mp2 b a rail rail pch
+Mn1 a input 0 0 nch l=150n
+Mp1 a input rail rail pch l=150n
+Mn2 b a 0 0 nch l=150n
+Mp2 b a rail rail pch l=150n
 Ca a 0 1p
 Cb b 0 1p
-Cdust a b 1f
-Cmim a b 1f";
+Cdust a b 1f";
         // No extracted resistors are needed to reach either inverter output.
         let (deck, stats) = mx_point(chain, &[])?;
         assert_eq!(stats.lumped_caps, 1);
-        assert!(deck.elements().iter().any(|e| e.name == "cmim"));
+        assert_eq!(stats.eliminated, 0);
+        assert!(stats.network.is_none());
+        assert_eq!(
+            deck.elements()
+                .iter()
+                .filter(|e| e.name.starts_with("cmxlump"))
+                .count(),
+            2
+        );
         assert!(!deck.elements().iter().any(|e| e.name == "cdust"));
 
+        let sky = SKY.replace("l=1u", "l=0.15u");
         let mut text =
-            format!("{chain}\n{SKY}\nVs s 0 0\nCd d 0 1p\nCsky d a 1f\nCg g 0 1p\nCgate g a 1f\n");
-        text.push_str("Mstore a floating 0 bulk nch\nRweak stored 0 1e12\nRlimit driven 0 1e8\n");
+            format!("{chain}\n{sky}\nVs s 0 0\nCd d 0 1p\nCsky d a 1f\nCg g 0 1p\nCgate g a 1f\n");
+        text.push_str(
+            "Mstore a floating 0 bulk nch l=150n\nRweak stored 0 1e12\nRlimit driven 0 1e8\n",
+        );
         for node in ["floating", "bulk", "stored", "driven"] {
             writeln!(
                 text,
-                "M{node} b {node} 0 0 nch\nCload{node} {node} 0 1p\nC{node} {node} a 1f"
+                "M{node} b {node} 0 0 nch l=150n\nCload{node} {node} 0 1p\nC{node} {node} a 1f"
             )
             .unwrap();
         }
         let (deck, stats) = mx_point(&text, &[])?;
-        assert_eq!(stats.lumped_caps, 3);
+        assert_eq!(stats.lumped_caps, 2);
         let has = |name| deck.elements().iter().any(|e| e.name == name);
-        assert!(!has("cdust") && !has("csky") && !has("cdriven"));
-        for name in ["cgate", "cfloating", "cbulk", "cstored", "cmim"] {
+        assert!(!has("cdust") && !has("csky"));
+        for name in ["cgate", "cfloating", "cbulk", "cstored", "cdriven"] {
             assert!(has(name), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_lumping_reduces_sky130_cmos_dust_with_zero_pex_edges() -> Result<()> {
+        // Two inverter outputs with 0.4 fF each of gate-drain overlap.
+        // PEX rounds some edges to zero and omits the MOS pin loads.
+        let text = ".option scale=1u
+.subckt sky130_fd_pr__nfet_01v8 d g s b w=1 l=0.15
+Mn d g s b nch w={w} l={l}
+.model nch.1 nmos level=54 lmin=0 lmax=2u wmin=0 wmax=2u cgdo=2e-10
+.ends
+.subckt sky130_fd_pr__pfet_01v8 d g s b w=1 l=0.15
+Mp d g s b pch w={w} l={l}
+.model pch.1 pmos level=54 lmin=0 lmax=2u wmin=0 wmax=2u cgdo=2e-10
+.ends
+Vdd rail 0 1.8
+Xna a 0 0 0 sky130_fd_pr__nfet_01v8
+Xpa a 0 rail rail sky130_fd_pr__pfet_01v8
+Xnb b 0 0 0 sky130_fd_pr__nfet_01v8
+Xpb b 0 rail rail sky130_fd_pr__pfet_01v8
+Czero a b 0
+Cdust a b 0.01f";
+        let (deck, stats) = mx_point(text, &[])?;
+        assert_eq!((stats.coupling_caps, stats.lumped_caps), (1, 1));
+        assert!(!deck.elements().iter().any(|e| e.name == "cdust"));
+        for node in ["a", "b"] {
+            assert!(deck.elements().iter().any(|e| {
+                e.name.starts_with("cmxlump")
+                    && e.nodes == [node, "0"]
+                    && crate::expr::scalar(&e.args[0]).is_ok_and(|c| (c - 1e-17).abs() < 1e-30)
+            }));
+        }
+        for guarded in [
+            text.replace("0.01f", "0.013f"),
+            text.replace("cgdo=2e-10", "cgdo=0"),
+            text.replace(" b ", " analog/cmp "),
+            text.replace(" b ", " analog/out "),
+        ] {
+            assert_eq!(mx_point(&guarded, &[])?.1.lumped_caps, 0);
+        }
+        assert_eq!(
+            mx_point(text, &[crate::deck::Probe::parse("v(a)")?])?
+                .1
+                .lumped_caps,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mx_lumping_uses_strict_cmos_budget_for_long_inverters() -> Result<()> {
+        let text = ".model n nmos level=1
+.model p pmos level=1
+Vdd rail 0 1
+Mn a in 0 0 n l=0.5u
+Mp a in rail rail p l=0.5u
+Mn2 b a 0 0 n l=150n
+Mp2 b a rail rail p l=150n
+Ca a 0 991f
+Cb b 0 990f
+Cedge a b 10f";
+        assert_eq!(mx_point(text, &[])?.1.lumped_caps, 0);
+        let below = text.replace("990f", "991f");
+        assert_eq!(mx_point(&below, &[])?.1.lumped_caps, 1);
+        let mixed = below.replace("Mp a in", "Mp a bias");
+        assert_eq!(mx_point(&mixed, &[])?.1.lumped_caps, 0);
         Ok(())
     }
 
@@ -9296,21 +9604,69 @@ Cb b 0 990f
 Cc c 0 991f
 Climit a b 10f
 Cbelow a c 10f";
+        // Voltage source pins are analog even for edges below the old 1% limit.
         let (deck, stats) = mx_point(text, &[])?;
-        assert_eq!(stats.lumped_caps, 1);
-        assert!(deck.elements().iter().any(|e| e.name == "climit"));
-        assert!(!deck.elements().iter().any(|e| e.name == "cbelow"));
+        assert_eq!(stats.lumped_caps, 0);
+        for name in ["climit", "cbelow"] {
+            assert!(deck.elements().iter().any(|e| e.name == name));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_lumping_requires_only_minimum_length_pins_at_both_ends() -> Result<()> {
+        let src = ".model nch nmos level=1
+.option scale=1u
+Ma a 0 0 0 nch l=0.15
+Mb b a 0 0 nch l=0.15
+Ca a 0 97f
+Cb b 0 97f
+Cedge a b 3f";
+        assert_eq!(mx_point(src, &[])?.1.lumped_caps, 1);
+        for pin in ["a", "b"] {
+            let above = src.replace(&format!("{pin} 0 97f"), &format!("{pin} 0 96f"));
+            assert_eq!(mx_point(&above, &[])?.1.lumped_caps, 0);
+        }
+        for extra in [
+            "Mlong a 0 0 0 nch l=0.16",
+            "Munknown b 0 0 0 nch",
+            "Mlong x b 0 0 nch l=0.15001",
+            "Vbias a 0 1",
+            "Ianalog b 0 1u",
+            "Ranalog a 0 1k",
+            "Cmim b 0 1p",
+            ".subckt cap_mim p n\nC1 p n 10p\n.ends\nX1 b 0 cap_mim",
+        ] {
+            assert_eq!(
+                mx_point(&format!("{src}\n{extra}"), &[])?.1.lumped_caps,
+                0,
+                "{extra}"
+            );
+        }
+        for probe in ["v(a)", "v(b)", "i(ma)", "i(cedge)"] {
+            assert_eq!(
+                mx_point(src, &[crate::deck::Probe::parse(probe)?])?
+                    .1
+                    .lumped_caps,
+                0,
+                "{probe}"
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn mx_lumping_respects_both_budgets_and_scoped_multiplicity() -> Result<()> {
-        // With m=2, five edges use 40 of 1048 fF at a. A sixth would exceed 4%.
-        let mut text = String::from(".subckt dust p n\nCc (p,n) 4f\n.ends\nVa a 0 1\nCa a 0 1p\n");
+        // With m=2, five edges use 40 of 270 fF at a. A sixth exceeds 15%.
+        let mut text = String::from(".model nch nmos level=1\n.subckt dust p n\nCc (p,n) 4f\n.ends\nMa a 0 0 0 nch l=150n\nCa a 0 222f\n");
         for i in 0..6 {
-            writeln!(text, "V{i} b{i} 0 0\nCg{i} b{i} 0 1p\nX{i} a b{i} dust m=2").unwrap();
+            writeln!(
+                text,
+                "M{i} b{i} 0 0 0 nch l=150n\nCg{i} b{i} 0 1p\nX{i} a b{i} dust m=2"
+            )
+            .unwrap();
         }
-        text.push_str("Rmid a mid 1\nRend mid 0 1\nCend mid 0 1e-18\n");
+        text.push_str("Rmid other mid 1\nRend mid 0 1\nCend mid 0 1e-18\n");
         let (deck, stats) = mx_point(&text, &[])?;
         assert_eq!((stats.coupling_caps, stats.lumped_caps), (6, 5));
         let mut shunts = BTreeMap::new();
@@ -11494,6 +11850,36 @@ mod model_cache_tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ngspice_evaluates_x_arguments_even_in_private_definitions() -> Result<()> {
+        let input = cards(
+            ".param z=1
+.subckt pair a b params: z=2 ref={z/2}
+.param local={ref+1}
+Va a 0 {z}
+Vb b 0 {local}
+.ends pair
+X1 hi lo pair z=3 ref={z/2}
+Ecopy copy 0 hi 0 1",
+        );
+        let template = Template::new(&input, 0)?;
+        let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        assert!(lines
+            .iter()
+            .map(|l| &l.text)
+            .eq(input.lines.iter().map(|l| &l.text)));
+        let mut id = String::new();
+        let reference =
+            template.reference_at(0, &input, &mut BTreeSet::new(), Some(("x1", &mut id)))?;
+        assert!(!id.is_empty());
+        let call = format!("x1 hi lo {id} z=3 ref={{z/2}}");
+        assert!(reference.iter().any(|l| l.text == call));
+        assert!(reference.iter().any(|l| l.text == ".param local={ref+1}"));
+        assert!(reference.iter().any(|l| l.text == "Vb b 0 {local}"));
+        assert!(!reference.iter().any(|l| l.text.starts_with(".param ref=")));
+        Ok(())
     }
 
     #[test]

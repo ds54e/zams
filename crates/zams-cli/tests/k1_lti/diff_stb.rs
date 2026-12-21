@@ -1,5 +1,63 @@
 use super::*;
 
+#[path = "ac_sens.rs"]
+mod ac_sens;
+
+#[test]
+fn ac_coupled_stb_margin_is_independent_of_load_side() {
+    // The zero-volt probe shorts out to drv. Moving RL across it must
+    // leave the phase branch unchanged even though Cfb opens at DC.
+    for (name, load) in [("feedback.sp", "drv"), ("moved.sp", "out")] {
+        let bench = Bench::new(name);
+        let deck = format!(
+            "AC-coupled feedback
+Eamp a 0 0 fb 10
+Rout a out 1k
+Cout out 0 10n
+Vp out drv 0
+RL {load} 0 2k
+Cfb drv fb 1u
+Rfb fb 0 10k
+.stb Vp dec 100 100 1meg
+.end"
+        );
+        let rows = bench.cli(&deck, "stb", &[]);
+        let unity: Vec<_> = rows.iter().filter(|r| r[5].is_finite()).collect();
+        assert_eq!(unity.len(), 1, "{name}");
+        assert!((unity[0][5] - 157104.).abs() < 1., "{name}: {unity:?}");
+        assert!((unity[0][6] - 99.21).abs() < 0.01, "{name}: {unity:?}");
+        assert!(
+            rows.iter().all(|r| r[7].is_nan() && r[8].is_nan()),
+            "{name}"
+        );
+
+        // Request the implicit DC sample explicitly to check its margins.
+        let dc = &bench.cli(&deck, "stb", &["--start", "0"])[0];
+        assert_eq!(dc[3], 0., "{name}: {dc:?}");
+        assert!(dc[7].is_nan() && dc[8].is_nan(), "{name}: {dc:?}");
+    }
+}
+
+#[test]
+fn directed_stb_preserves_tiny_dc_gain_without_cancellation() {
+    // With the drive side unloaded, Ib is zero and T = gm * Rp.
+    let bench = Bench::new("stb-tiny-dc");
+    let rows = bench.cli(
+        "Weak feedback
+Rp p 0 1
+G1 p 0 n 0 -1e-18
+Vp p n 0
+.stb Vp lin 2 0 100",
+        "stb",
+        &[],
+    );
+    let dc = &rows[0];
+    compare(phasor(dc), real(-1e-18));
+    assert_eq!(dc[4], -180.);
+    assert_eq!(dc[7], 0.);
+    assert!((dc[8] - 360.).abs() < 1e-10);
+}
+
 // Form the modal two-port with the opposite pair shorted. In that mode the
 // return and drive voltages coincide, and their two currents sum to zero.
 fn schur_gain(y: [[Z; 4]; 4], mode: usize) -> Z {

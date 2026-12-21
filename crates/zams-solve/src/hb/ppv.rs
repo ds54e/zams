@@ -162,7 +162,7 @@ impl Circuit {
             omega,
             n,
             dc_drive,
-            drive: vec![Z::default(); dim],
+            drive: vec![vec![Z::default(); dim]],
             waves: vec![vec![]; k + 1],
         };
         let mut b = vec![vec![Z::default(); dim]; n / 2 + 1];

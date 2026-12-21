@@ -125,7 +125,7 @@ impl Block {
         slots
     }
 
-    fn inputs(&self) -> impl Iterator<Item = usize> + '_ {
+    fn inputs(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         self.entries.iter().copied().filter(|&s| s != usize::MAX)
     }
 
@@ -1235,12 +1235,25 @@ impl Rook {
     }
 }
 
+// A cutback and its parent rung can alternate. Keep the other rung's
+// five-row factors, including the permutations and Schur bounds. Neither
+// the source history nor a solved correction belongs to this cache.
+#[derive(Debug, Default)]
+struct FiveRowCache {
+    key: Vec<u64>,
+    alternate_key: Vec<u64>,
+    data: Box<[f64]>,
+    rook: Rook,
+    checked: bool,
+}
+
 // The m*m Schur terms come first for direct gather indexing.
 // Mesh: terms, n*(n+m) weights. Dense: terms, scales, LU, X, F.
 #[derive(Debug)]
 struct Output {
     data: Box<[f64]>,
     scale_offset: usize,
+    five: Option<Box<FiveRowCache>>,
     // Positive, non-ground mesh weights in local node order. A new
     // coefficient can open a link, so rebuild the mask at each pivot.
     incident: [u32; MAX_INTERIOR],
@@ -1266,6 +1279,7 @@ impl Output {
         let len = m * m + n * (n + m) + if dense { m * (m + n) } else { 0 };
         Self {
             data: vec![0.; len].into_boxed_slice(),
+            five: None,
             scale_offset: if dense { m * m } else { 0 },
             incident: [0; MAX_INTERIOR],
             rook: Rook::default(),
@@ -1429,6 +1443,42 @@ impl Output {
             Kind::Dense => self.dense(block, &[], rhs, None)?,
         }
         Ok(&self.transfer[..block.boundary.len()])
+    }
+
+    fn stamp_dense(
+        &mut self,
+        block: &Block,
+        values: &[f64],
+        rhs: &[f64],
+        k: u64,
+        policy: RankPolicy,
+    ) -> Result<()> {
+        if block.interior.len() != 5 {
+            return self.dense(block, values, rhs, Some(policy));
+        }
+        let cache = self.five.get_or_insert_with(Default::default);
+        // The block layout is immutable. Include every present interior
+        // and coupling slot, even on a bulk refresh at unchanged k.
+        let key = std::iter::once(k).chain(block.inputs().map(|s| values[s].to_bits()));
+        if cache.key.first().is_some_and(|&old| old != k) {
+            if cache.data.is_empty() {
+                cache.data = vec![0.; self.data.len()].into_boxed_slice();
+            }
+            std::mem::swap(&mut cache.key, &mut cache.alternate_key);
+            std::mem::swap(&mut cache.data, &mut self.data);
+            std::mem::swap(&mut cache.rook, &mut self.rook);
+            std::mem::swap(&mut cache.checked, &mut self.checked_scales);
+        }
+        if (self.checked_scales || policy == RankPolicy::InteriorNewton)
+            && cache.key.iter().copied().eq(key.clone())
+        {
+            return self.dense_sized::<5>(block, values, rhs, None);
+        }
+        // Publish only complete factors. An error can leave partial pivots.
+        cache.key.clear();
+        self.dense_sized::<5>(block, values, rhs, Some(policy))?;
+        self.five.as_mut().unwrap().key.extend(key);
+        Ok(())
     }
 
     fn dense(
@@ -1689,6 +1739,15 @@ pub(super) struct DirtySlots(Vec<u64>);
 impl DirtySlots {
     pub(super) fn new(len: usize) -> Self {
         Self(vec![0; len.div_ceil(64)])
+    }
+
+    pub(super) fn words_mut(&mut self) -> &mut [u64] {
+        &mut self.0
+    }
+
+    pub(super) fn reset_len(&mut self, len: usize) {
+        self.0.clear();
+        self.0.resize(len.div_ceil(64), 0);
     }
 
     pub(super) fn clear(&mut self) {
@@ -2160,7 +2219,11 @@ impl State {
                 match block.kind {
                     Kind::Dense => {
                         let changed = full || (!replay && self.dense_dirty.contains(base + offset));
-                        out.dense(block, values, rhs, changed.then_some(policy))?;
+                        if changed {
+                            out.stamp_dense(block, values, rhs, key.unwrap(), policy)?;
+                        } else {
+                            out.dense(block, values, rhs, None)?;
+                        }
                     }
                     Kind::Mesh => {
                         if load_mesh {
@@ -2245,11 +2308,12 @@ impl State {
             parallel_jobs(jobs, lanes, |(chunk, part)| {
                 let start = chunk * FACTOR_BLOCKS;
                 for i in dirty.indices(start, part.len()) {
-                    part[i].dense(
+                    part[i].stamp_dense(
                         &self.plan.blocks[start + i],
                         &self.full_values,
                         &[],
-                        Some(policy),
+                        self.reduction.unwrap().0,
+                        policy,
                     )?;
                 }
                 Ok(())
@@ -4990,6 +5054,63 @@ pub(super) mod tests {
                 .dense(&block, &values, &[0.; 5], Some(RankPolicy::Strict))
                 .is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn five_row_rungs_replay_only_matching_factors_and_always_solve_rhs() -> Result<()> {
+        let mut a = Matrix::new(6);
+        for i in 0..5 {
+            a.add(i, i, 2. + i as f64);
+            a.add(i, 5, -1.);
+            a.add(5, i, -0.25);
+        }
+        a.add(5, 5, 8.);
+        a.freeze();
+        let (plan, mut values) = dense_plan(&a, 5, 1)?;
+        let block = &plan.blocks[0];
+        let mut out = Output::new(block);
+        let slot = |i, j| plan.full.slots().1[a.slot(i, j)];
+        for (step, (k, expected)) in [(1., 1), (2., 2), (1., 2), (1., 3), (2., 3), (1., 4)]
+            .into_iter()
+            .enumerate()
+        {
+            let k: f64 = k;
+            values[slot(0, 0)] = k;
+            values[slot(5, 1)] = match step {
+                3 => -0.,
+                5 => 0.,
+                _ => -0.25,
+            };
+            let rhs = [step as f64, -0., 1., -1., 0.3, 0.];
+            out.stamp_dense(block, &values, &rhs, k.to_bits(), RankPolicy::Strict)?;
+            assert_eq!(out.factorizations, expected);
+            let mut fresh = Output::new(block);
+            fresh.dense(block, &values, &rhs, Some(RankPolicy::Strict))?;
+            assert_eq!(bits(&out.data), bits(&fresh.data));
+            assert_eq!(bits(&out.r), bits(&fresh.r));
+            assert_eq!(
+                out.transfer.map(|x| x.map(f64::to_bits)),
+                fresh.transfer.map(|x| x.map(f64::to_bits))
+            );
+        }
+        let mut out = Output::new(block);
+        for policy in [RankPolicy::InteriorNewton, RankPolicy::Strict] {
+            out.stamp_dense(block, &values, &[0.; 6], 1_f64.to_bits(), policy)?;
+        }
+        assert_eq!(out.factorizations, 2);
+        assert!(out.checked_scales);
+        values[slot(0, 0)] = 0.;
+        assert!(out
+            .stamp_dense(
+                block,
+                &values,
+                &[0.; 6],
+                1_f64.to_bits(),
+                RankPolicy::Strict
+            )
+            .is_err());
+        assert!(out.five.as_ref().unwrap().key.is_empty());
         Ok(())
     }
 

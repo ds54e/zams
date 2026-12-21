@@ -503,6 +503,8 @@ fn bsim4_replays_only_identical_fingers_in_each_original_chunk() -> Result<()> {
     // Observe actual V1 lane counts while forwarding to the unmodified adapter.
     static NATIVE: OnceLock<EvalBatch> = OnceLock::new();
     static COUNTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static PREFIX: AtomicU32 = AtomicU32::new(u32::MAX);
     unsafe extern "C" fn count(
         lanes: *mut BatchLane,
         n: u32,
@@ -512,6 +514,8 @@ fn bsim4_replays_only_identical_fingers_in_each_original_chunk() -> Result<()> {
         jac: u32,
     ) {
         COUNTS.lock().unwrap().push(n);
+        // A truncated callback leaves the next lane's initial fatal bit set.
+        let n = n.min(PREFIX.swap(u32::MAX, Ordering::Relaxed));
         // SAFETY: forward the original arguments with the library still live.
         unsafe { NATIVE.get().unwrap()(lanes, n, paras, time, flags, jac) }
     }
@@ -519,7 +523,76 @@ fn bsim4_replays_only_identical_fingers_in_each_original_chunk() -> Result<()> {
     let lib = Arc::new(lib);
     check_finger_replay(&lib, &COUNTS, false)?;
     check_finger_replay(&lib, &COUNTS, true)?;
-    check_mixed_fingers(&lib, &COUNTS)
+    check_taylor_fingers(&lib, &COUNTS, EVAL_BYPASS_AX)?;
+    check_taylor_fingers(&lib, &COUNTS, EVAL_BYPASS_MX)?;
+    check_mixed_fingers(&lib, &COUNTS)?;
+    COUNTS.lock().unwrap().clear();
+    let mut batch = (0..6)
+        .map(|_| {
+            let mut b = lib.instance("bsim4_ecl")?;
+            b.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+            b.setup(300.15, &[0, 1, 2, 3], 4)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows = [0, 1, 2, 3, 4, 5, 6];
+    let moved = [0, 7, 2, 3, 4, 5, 6];
+    let miss = [0, 8, 2, 3, 4, 5, 6];
+    let mut emitted = Vec::new();
+    for pass in 0..2 {
+        let prior = batch.iter().map(OsdiArena::snapshot).collect::<Vec<_>>();
+        if pass == 1 {
+            PREFIX.store(1, Ordering::Relaxed);
+        }
+        let result = OsdiArena::eval_batch_bits_impl(
+            batch.iter_mut().enumerate(),
+            &[
+                0.5, 0.75, -0., -0.125, -0.125, -0.125, -0.125, 0.7500001, 0.95,
+            ],
+            |i| {
+                Ok(if pass == 0 {
+                    &rows
+                } else if i % 2 == 0 {
+                    &moved
+                } else {
+                    &miss
+                })
+            },
+            0.,
+            ANALYSIS_TRAN | EVAL_BYPASS_MX,
+            1e-12,
+            MappedStamp::Newton,
+            BatchPolicy::Berkeley,
+            |i, _, bits| emitted.push((i, bits)),
+        );
+        if pass == 0 {
+            result?;
+            emitted.clear();
+        } else {
+            assert!(result.is_err());
+            let predicted = RET_TAYLOR | RET_ANCHOR_HIT | RET_UNCHANGED_JAC | RET_JAC_RESIDENT;
+            assert_eq!(
+                emitted,
+                [
+                    (0, predicted),
+                    (1, RET_TABLE | RET_JAC_RESIDENT),
+                    (2, predicted)
+                ]
+            );
+            assert_eq!(batch[3].epoch, prior[3].epoch() + 1);
+            assert_eq!(batch[3].last_eval_bits(), 0);
+            for (i, a) in batch.iter().enumerate().skip(3) {
+                let s = a.snapshot();
+                assert_eq!(s.prev_solve(), prior[i].prev_solve());
+                assert_eq!(s.state_values(), prior[i].state_values());
+                if i > 3 {
+                    assert_eq!(s.epoch(), prior[i].epoch());
+                    assert_eq!(a.last_eval_bits(), RET_TABLE | RET_JAC_RESIDENT);
+                }
+            }
+        }
+    }
+    assert_eq!(*COUNTS.lock().unwrap(), [6, 3]);
+    Ok(())
 }
 
 fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: bool) -> Result<()> {
@@ -644,6 +717,110 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
     )?;
     assert_eq!(emitted, [14, 15, 16, 17]);
     assert_eq!(std::mem::take(&mut *counts.lock().unwrap()), [1, 1]);
+    Ok(())
+}
+
+fn check_taylor_fingers(
+    lib: &Arc<OsdiLibrary>,
+    counts: &Mutex<Vec<u32>>,
+    preset: u32,
+) -> Result<()> {
+    let setup = || {
+        let mut b = lib.instance("bsim4_ecl")?;
+        b.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+        b.setup(300.15, &[0, 1, 2, 3], 4)
+    };
+    let mut pair = [setup()?, setup()?];
+    let run = |pair: &mut [OsdiArena], gate: f64, stamp, flags, expected| -> Result<_> {
+        let mut outputs = Vec::new();
+        OsdiArena::eval_batch_impl(
+            pair.iter_mut().enumerate(),
+            &[0.75, gate, 0., -0.125, -0.125, -0.125, -0.125],
+            |_| Ok(&[0, 1, 2, 3, 4, 5, 6]),
+            0.,
+            ANALYSIS_TRAN | preset | flags,
+            1e-12,
+            stamp,
+            BatchPolicy::Berkeley,
+            |_, out| outputs.push(fingerprint(out)),
+        )?;
+        let actual = std::mem::take(&mut *counts.lock().unwrap());
+        if expected == 0 {
+            assert!(actual.is_empty());
+        } else {
+            assert_eq!(actual, [expected]);
+        }
+        Ok(outputs)
+    };
+    // AX replays the leader. MX evaluates both fingers independently.
+    let mx = preset == EVAL_BYPASS_MX;
+    let lanes = if mx { 2 } else { 1 };
+    let full = [0, 0, u64::from(mx)];
+    let anchor = run(&mut pair, 1., MappedStamp::Newton, 0, lanes)?;
+    assert_eq!(anchor[0], anchor[1]);
+    for a in &mut pair {
+        assert_eq!(a.take_bsim4_hits(), full);
+    }
+    let history = pair[0].state_slice().to_vec();
+    let rollback = pair[1].snapshot_states();
+    let probe = 1. + if mx { 9.9e-5 } else { 5e-7 };
+    // Both MX lanes predict independently before the V1 call.
+    let first = run(
+        &mut pair,
+        probe,
+        MappedStamp::Residual,
+        ENABLE_LIM,
+        u32::from(!mx),
+    )?;
+    assert_eq!(first[0], first[1]);
+    for a in &mut pair {
+        assert_eq!(a.take_bsim4_hits(), [1, 0, 0]);
+    }
+    // An out-of-range cutoff must preserve the tangent across a state rollback.
+    run(&mut pair[1..], -2., MappedStamp::Residual, 0, 1)?;
+    assert_eq!(pair[1].take_bsim4_hits(), [0, 1, 0]);
+    pair[1].restore(&rollback)?;
+    let again = run(
+        &mut pair[1..],
+        probe,
+        MappedStamp::Residual,
+        ENABLE_LIM,
+        u32::from(!mx),
+    )?;
+    assert_eq!(again[0], first[0]);
+    assert_eq!(pair[1].take_bsim4_hits(), [1, 0, 0]);
+
+    // Both presets accept a slightly different, still unlimited limiter history.
+    pair[0].restore_state_values(&history);
+    let mut changed = history.clone();
+    changed[2] += 1e-7;
+    pair[1].restore_state_values(&changed);
+    run(
+        &mut pair,
+        probe,
+        MappedStamp::Residual,
+        ENABLE_LIM,
+        if mx { 0 } else { 2 },
+    )?;
+    assert_eq!(pair[0].take_bsim4_hits(), [1, 0, 0]);
+    assert_eq!(pair[1].take_bsim4_hits(), [1, 0, 0]);
+
+    // Matching pins and history alone cannot justify replay after only
+    // one finger has refreshed its Jacobian at a different bias.
+    run(&mut pair[1..], 1.1, MappedStamp::Newton, 0, 1)?;
+    assert_eq!(pair[1].take_bsim4_hits(), full);
+    for a in &mut pair {
+        a.restore_state_values(&history);
+    }
+    run(
+        &mut pair,
+        probe,
+        MappedStamp::Residual,
+        ENABLE_LIM,
+        if mx { 1 } else { 2 },
+    )?;
+    assert_eq!(pair[0].take_bsim4_hits(), [1, 0, 0]);
+    assert_eq!(pair[1].take_bsim4_hits(), full);
     Ok(())
 }
 

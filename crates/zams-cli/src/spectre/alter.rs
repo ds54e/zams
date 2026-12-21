@@ -610,7 +610,20 @@ fn update(
             };
             params.0.insert(key, value);
         }
-        line.text = format!("{prefix} {}", params.assignments());
+        // Replace existing arguments in place, then append newly introduced
+        // arguments in the order written in the altergroup.
+        let order;
+        let fields = if let Target::Device(_, Some(header)) = &target {
+            order = [
+                super::parameter_fields(args)?.as_ref(),
+                super::parameter_fields(header.args)?.as_ref(),
+            ]
+            .concat();
+            &order[..]
+        } else {
+            args
+        };
+        line.text = format!("{prefix} {}", params.ordered_assignments(fields)?);
         if !inherited_file {
             line.origin = at.origin.clone();
         }

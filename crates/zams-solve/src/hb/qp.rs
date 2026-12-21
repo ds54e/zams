@@ -69,7 +69,7 @@ fn verification_size(size: [usize; 2]) -> [usize; 2] {
     size.map(|n| 2 * n + 1)
 }
 
-/// Normalized Fourier coefficients referred to the SIN sources' time origin.
+/// Normalized Fourier coefficients referred to the sources' time origin.
 #[derive(Debug, Clone)]
 pub struct QpHarmonicBalance {
     pub frequencies_hz: [f64; 2],
@@ -542,8 +542,7 @@ impl QpSystem {
     }
 
     fn check_ac_row(&self, i: usize, row: usize) -> bool {
-        (i != 0 && self.devices.linear_rows[row])
-            || (self.is_tone(i) && self.drive[i][row] != Z::default())
+        i != 0 && (self.devices.linear_rows[row] || self.drive[i][row] != Z::default())
     }
 
     // A sampled sum of DC and AC may have lost the entire drive to rounding.
@@ -631,7 +630,7 @@ impl QpSystem {
                     self.ac_balance(i, row, &x[i], local * rotations[i].conj(), forcing[i][row])?;
                 // Unforced bins can vanish by symmetry. Normalize those
                 // against the same AC row scale as the shifted-grid check.
-                let scale = if self.is_tone(i) {
+                let scale = if self.is_tone(i) || self.drive[i][row] != Z::default() {
                     scale
                 } else {
                     s.ac_scale[row] + wave_scale[row]
@@ -715,8 +714,8 @@ impl HbNewton for QpSystem {
         let mut converged = true;
         for (i, block) in residual.iter_mut().enumerate() {
             let gain = match self.grid.indices[i] {
-                (1, 0) => gain[0],
-                (0, 1) => gain[1],
+                (1.., 0) => gain[0],
+                (0, 1..) => gain[1],
                 _ => 1.,
             };
             let rhs = self.forcing(i, &x[i], gain);
@@ -734,7 +733,7 @@ impl HbNewton for QpSystem {
                     // A mixing bin may be zero by symmetry. Keep the row
                     // roundoff floor there and enforce relative accuracy
                     // separately for each source tone.
-                    let tolerance = if !self.is_tone(i) {
+                    let tolerance = if !self.is_tone(i) && self.drive[i][row] == Z::default() {
                         roundoff
                     } else if self.devices.linear_rows[row] {
                         1e-11 * scale
@@ -794,7 +793,9 @@ impl HbNewton for QpSystem {
 }
 
 impl Circuit {
-    /// Solve projected F + dQ/dt = 0 on two independent SIN source phases.
+    /// Solve projected F + dQ/dt = 0 on two independent source phases.
+    /// SIN and periodic PULSE sources may drive either axis. The pulse
+    /// spectrum is projected through the retained order on that axis.
     /// Both frequencies are in Hz. Reject frequency collisions within the
     /// retained signed lattice and initial grids larger than 1024 samples.
     /// If joint source continuation stalls, ramp the first tone alone, then
@@ -843,12 +844,19 @@ impl Circuit {
                 (grid, samples)
             }
         };
-        let (bias, tones) = self.hb_drives([f1, f2])?;
+        let (bias, tones) = self.hb_drives([f1, f2], lattice.orders())?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
-        let mut drive = vec![vec![Z::default(); dc.len()]; grid.indices.len()];
+        let mut drive = vec![Vec::new(); grid.indices.len()];
         drive[0] = dc_drive.into_iter().map(|r| Z::new(r, 0.)).collect();
-        for (key, tone) in [(1, 0), (0, 1)].into_iter().zip(tones) {
-            drive[grid.indices.binary_search(&key).unwrap()] = tone;
+        for (axis, harmonics) in tones.into_iter().enumerate() {
+            for (j, tone) in harmonics.into_iter().enumerate() {
+                let h = (j + 1) as i32;
+                let key = if axis == 0 { (h, 0) } else { (0, h) };
+                drive[grid.indices.binary_search(&key).unwrap()] = tone;
+            }
+        }
+        for block in &mut drive {
+            block.resize(dc.len(), Z::default());
         }
         let waves = grid
             .indices

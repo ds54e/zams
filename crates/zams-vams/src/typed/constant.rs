@@ -277,7 +277,8 @@ impl ParameterValues {
                     format!("duplicate parameter declaration '{}'", p.name),
                 ));
             }
-            let number = p.resolve_default(&values, false)?;
+            let mut number = p.resolve_default(&values, false)?;
+            number.given = Some(false);
             p.check_constraints(number.value, &values, "VAMS-ELAB007", None)?;
             values.insert(p.name.clone(), number);
         }
@@ -390,6 +391,11 @@ fn fold<T: Copy + Into<Number>>(
                     return Err(invalid("$vt without a temperature is not constant".into()));
                 };
                 eval(temperature)?.value * super::eval::K_OVER_Q
+            } else if let Some(op) = super::BinaryMath::named(name) {
+                let [a, b] = args.as_slice() else {
+                    return Err(invalid(arity(name, "two arguments", args.len())));
+                };
+                op.value(eval(a)?.value, eval(b)?.value)
             } else if name == "pow" {
                 let [a, b] = args.as_slice() else {
                     return Err(invalid(arity(name, "two arguments", args.len())));

@@ -33,9 +33,11 @@ impl Binding {
 // process-only nominal. Report that error only if a call uses the alias.
 pub(super) type ProcessValues = ScopedEnv<std::result::Result<Binding, String>>;
 
+type CallDefs = BTreeMap<String, (usize, String)>;
+
 pub(super) struct Arguments<'a> {
     caller: &'a Scope,
-    defs: &'a Defs,
+    defs: &'a CallDefs,
     key: DrawKey<'a>,
     values: BTreeMap<String, Binding>,
     active: BTreeSet<String>,
@@ -43,7 +45,7 @@ pub(super) struct Arguments<'a> {
 }
 
 impl<'a> Arguments<'a> {
-    pub(super) fn new(caller: &'a Scope, defs: &'a Defs, key: DrawKey<'a>) -> Self {
+    pub(super) fn new(caller: &'a Scope, defs: &'a CallDefs, key: DrawKey<'a>) -> Self {
         Self {
             caller,
             defs,
@@ -81,6 +83,23 @@ impl<'a> Arguments<'a> {
         self.alter_targets
     }
 
+    // Replay the original X expressions in card order. A statistical draw
+    // must stay frozen to the trial value instead of sampling again in ngspice.
+    pub(super) fn reference_args(&self) -> OrderedParams {
+        let mut args: Vec<_> = self.defs.iter().collect();
+        args.sort_unstable_by_key(|(_, (index, _))| *index);
+        args.into_iter()
+            .map(|(name, (_, rhs))| {
+                let rhs = if statistical_expression(rhs) {
+                    format!("{:e}", self.values[name].value)
+                } else {
+                    rhs.clone()
+                };
+                (name.clone(), rhs)
+            })
+            .collect()
+    }
+
     pub(super) fn get(&mut self, name: &str) -> Result<Binding> {
         if let Some(binding) = self.values.get(name) {
             return Ok(binding.clone());
@@ -88,46 +107,47 @@ impl<'a> Arguments<'a> {
         if !self.active.insert(name.into()) {
             return Err(format!("circular .param dependency at {name}").into());
         }
-        let arg = self.evaluate(name, &self.defs[name], self.key.named(name));
+        let arg = self.evaluate(name, &self.defs[name].1, self.key.named(name));
         self.active.remove(name);
         let arg = arg?;
         self.values.insert(name.into(), arg.clone());
         Ok(arg)
     }
 
-    // As in native SPICE expansion, explicit caller bindings take precedence.
-    // Otherwise a sibling override (even a forward reference) shadows builtins.
-    fn lookup(&mut self, name: &str) -> Result<Binding> {
-        if !self.caller.env.contains_key(name) && self.defs.contains_key(name) {
+    fn lookup(&mut self, formal: &str, name: &str, alias: bool) -> Result<Binding> {
+        // Use card positions, since the memoized value of a forward reference
+        // may already exist. Self references still see the caller's binding.
+        if self
+            .defs
+            .get(name)
+            .is_some_and(|(i, _)| *i < self.defs[formal].0 || !self.caller.env.contains_key(name))
+        {
             // A helper used by another argument needs no matching formal.
             self.alter_targets.remove(name);
             return self.get(name);
+        }
+        // A pure alias forwards the process binding through renamed formals.
+        // Arithmetic uses the caller's sample, except that for r=r+... only
+        // the child supplies r's mismatch.
+        if let Some(Ok(binding)) = self.caller.process_values.get(name) {
+            if binding
+                .process
+                .as_deref()
+                .is_some_and(|p| alias || p == formal)
+            {
+                return Ok(binding.clone());
+            }
         }
         lookup(&self.caller.env, name).map(Binding::nominal)
     }
 
     fn evaluate(&mut self, formal: &str, rhs: &str, key: DrawKey) -> Result<Binding> {
         let expr = self.caller.expressions.parse(rhs, key)?;
-        // A pure alias forwards the process binding through renamed formals.
         if let Expr::Name(name) = expr {
-            return match self.caller.process_values.get(&name) {
-                Some(Ok(binding)) if binding.process.is_some() => Ok(binding.clone()),
-                _ => self.lookup(&name),
-            };
+            return self.lookup(formal, &name, true);
         }
-        // Arithmetic uses the caller's sample, even if the destination has
-        // a law of its own. For r=r+... only the child supplies r's mismatch.
-        eval_constant(
-            expr,
-            rhs,
-            &mut |k| match self.caller.process_values.get(k) {
-                Some(Ok(binding)) if binding.process.as_deref() == Some(formal) => {
-                    Ok(binding.value)
-                }
-                _ => Ok(self.lookup(k)?.value),
-            },
-        )
-        .map(Binding::nominal)
+        eval_constant(expr, rhs, &mut |k| Ok(self.lookup(formal, k, false)?.value))
+            .map(Binding::nominal)
     }
 }
 

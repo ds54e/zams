@@ -1,0 +1,8 @@
+simulator lang=spice
+V1 in 0 PULSE(0 1 0 1n 1n 10n 20n)
+Vctrl ctrl 0 1
+Rctrl ctrl 0 1k
+W1 in out Vctrl cmod
+.model cmod csw(it=0.5m ih=0.1m ron=100 roff=1meg)
+C1 out 0 1p
+.tran 0.5n 5n

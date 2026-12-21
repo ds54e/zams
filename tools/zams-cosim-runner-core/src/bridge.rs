@@ -22,13 +22,23 @@ impl Layout {
         for spec in specs {
             let (name, width) = spec.split_once(':').ok_or("expected PORT:WIDTH")?;
             let id = self.lookup(name, dir)?;
-            if wire::decimal(width)? != u64::from(self.ports[id].width) || !seen.insert(id) {
-                return Err(format!("duplicate binding or width mismatch for {spec}").into());
+            let expected = self.ports[id].width;
+            if wire::decimal(width).ok() != Some(u64::from(expected)) {
+                return Err(format!("width mismatch for {spec}: expected {expected} bits").into());
+            }
+            if !seen.insert(id) {
+                return Err(format!("duplicate binding for {name}").into());
             }
             ids.push(id);
         }
         if dir == Direction::Input && ids.len() != self.inputs.len() {
-            return Err("every input must have an a2d binding".into());
+            let missing = self
+                .inputs
+                .iter()
+                .filter(|id| !seen.contains(id))
+                .map(|&id| self.ports[id].name.as_str())
+                .collect::<Vec<_>>();
+            return Err(format!("missing a2d binding for {}", missing.join(", ")).into());
         }
         Ok(ids)
     }
@@ -63,22 +73,43 @@ impl Bridge {
         if self.renew {
             writeln!(out, "ZAMS_COSIM_RENEW_V1")?;
         }
+        // Reserve for the widest sense or ACK (including LF), and the
+        // full DRIVE with a 20-digit tick, optional split fields and ADC.
+        let mut line = Vec::with_capacity(width.max(21) + 1);
+        let mut levels = vec![0; layout.ports.len()];
+        let drive_width = layout.width(&outputs).max(1);
+        let mut split = self
+            .split
+            .then(|| String::with_capacity(2 * drive_width + 2));
+        let mut frame = String::with_capacity(
+            32 + drive_width + split.as_ref().map_or(0, String::capacity) + 56,
+        );
         let mut tick = 0u64;
         loop {
             writeln!(out, "ZAMS_COSIM {tick}")?;
             out.flush()?;
-            let bits = wire::line(input, width)?.ok_or("EOF awaiting sense frame")?;
-            let levels = machine
+            let bits = wire::line(input, width, &mut line)?.ok_or("EOF awaiting sense frame")?;
+            machine
                 .layout
-                .unpack(&inputs, &bits)
+                .unpack(&inputs, bits, &mut levels)
                 .map_err(|e| format!("{e} at tick {tick}"))?;
-            let before = self.split.then(|| machine.drives(&outputs)).transpose()?;
-            let immediate = machine.step(levels, self.split.then_some(&outputs))?;
+            if let Some(samples) = &mut split {
+                samples.clear();
+                samples.push(' ');
+                machine.drives(&outputs, samples)?;
+                samples.push(' ');
+            }
+            machine.step(
+                &levels,
+                split.as_mut().map(|samples| (outputs.as_slice(), samples)),
+            )?;
 
             // Validate every sampled field before emitting any part of DRIVE.
-            let mut frame = format!("ZAMS_COSIM {tick} {}", machine.drives(&outputs)?);
-            if let (Some(pre), Some(post)) = (before, immediate) {
-                write!(frame, " {pre} {post}")?;
+            frame.clear();
+            write!(frame, "ZAMS_COSIM {tick} ")?;
+            machine.drives(&outputs, &mut frame)?;
+            if let Some(samples) = &split {
+                frame.push_str(samples);
             }
             if let Some((strobe, code)) = adc {
                 let width = machine.layout.ports[code].width as usize;
@@ -95,9 +126,12 @@ impl Bridge {
             // A private grant advances only time. No new delivery or edge
             // occurs until the next public OPEN.
             let ack = loop {
-                let grant = wire::line(input, 21)?.ok_or("EOF awaiting ACK")?;
+                let grant = wire::line(input, 21, &mut line)?.ok_or("EOF awaiting ACK")?;
+                if self.period.is_some() && grant != "0" {
+                    return Err(format!("expected sampled ACK 0 at tick {tick}").into());
+                }
                 let Some(private) = grant.strip_prefix('-') else {
-                    break wire::decimal(&grant)?;
+                    break wire::decimal(grant)?;
                 };
                 let until = wire::decimal(private)?;
                 if !self.renew || until <= tick || until >= stop {
@@ -108,9 +142,6 @@ impl Bridge {
                 out.flush()?;
             };
             let next = if let Some(period) = self.period {
-                if ack != 0 {
-                    return Err("expected sampled ACK 0".into());
-                }
                 tick.saturating_add(period).min(stop)
             } else {
                 ack

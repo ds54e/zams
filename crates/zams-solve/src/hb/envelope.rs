@@ -162,7 +162,7 @@ impl Step<'_> {
                         .iter()
                         .all(|&(_, c)| c == 0.);
                 let carrier_scale = if switched_off {
-                    peak.max((system.drive[row] * self.last_drive_gain).abs())
+                    peak.max((system.drive[0][row] * self.last_drive_gain).abs())
                 } else {
                     peak
                 };
@@ -207,7 +207,7 @@ impl Step<'_> {
                 (Z::new(dc - system.dc_drive[row], 0.), e.scale[0][row])
             } else {
                 let rhs = if h == 1 {
-                    system.drive[row] * gain
+                    system.drive[0][row] * gain
                 } else {
                     Z::default()
                 };
@@ -324,7 +324,7 @@ impl Circuit {
     ) -> Result<(DrivenSystem, Spectrum, usize)> {
         let (mut driven, seed) = self.driven_hb(f0, k, unsupported)?;
         let carrier = driven.system.drive.clone();
-        for z in &mut driven.system.drive {
+        for z in &mut driven.system.drive[0] {
             *z = *z * gain;
         }
         let (initial, solves) = driven.stationary_counted(seed)?;

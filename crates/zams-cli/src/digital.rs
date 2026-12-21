@@ -11,7 +11,7 @@ use crate::{env_compat, Result, Scratch};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, LineWriter, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -118,6 +118,7 @@ pub(super) enum BoundaryRun {
 
 pub(super) const SV_FLAGS: &[&str] = &[
     "--digital-backend",
+    "--digital-engine",
     "--digital-bin",
     "--sv-backend",
     "--sv-bin",
@@ -125,7 +126,7 @@ pub(super) const SV_FLAGS: &[&str] = &[
 ];
 
 pub(super) fn unified(flags: &BTreeMap<String, String>) -> Result<bool> {
-    let Some(new) = ["--digital-backend", "--digital-bin"]
+    let Some(new) = ["--digital-backend", "--digital-bin", "--digital-engine"]
         .into_iter()
         .find(|k| flags.contains_key(*k))
     else {
@@ -137,7 +138,21 @@ pub(super) fn unified(flags: &BTreeMap<String, String>) -> Result<bool> {
     {
         return Err(format!("{new} conflicts with legacy {old}").into());
     }
+    if let Some(engine) = flags.get("--digital-engine") {
+        if !matches!(engine.as_str(), "interp" | "jit" | "auto") {
+            return Err("--digital-engine requires interp, jit or auto".into());
+        }
+    }
     Ok(true)
+}
+
+pub(super) const ENGINE_BACKENDS: &str =
+    "--digital-engine requires the veryl, celox or cmd backend";
+
+pub(super) fn engine_args(flags: &BTreeMap<String, String>, args: &mut Vec<OsString>) {
+    if let Some(engine) = flags.get("--digital-engine") {
+        args.extend(["--engine".into(), engine.into()]);
+    }
 }
 
 // Leave bare names to Command for platform-specific PATH lookup. An explicit
@@ -163,24 +178,31 @@ pub(super) fn program(
             "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN"
         }
     })?;
-    let name = env_compat::executable_path(name);
-    Ok(std::env::current_exe()
-        .ok()
-        .map(|exe| exe.with_file_name(&name))
-        .filter(|path| {
+    // Cargo builds use the short names. Companion archives prefix them with zams-.
+    let companion = match name {
+        "veryl-cosim" => Some("zams-veryl-cosim"),
+        "celox-cosim" => Some("zams-celox-cosim"),
+        _ => None,
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        for candidate in std::iter::once(name).chain(companion) {
+            let path = exe.with_file_name(env_compat::executable_path(candidate));
             let Ok(metadata) = path.metadata() else {
-                return false;
+                continue;
             };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o111 == 0 {
-                    return false;
+                    continue;
                 }
             }
-            metadata.is_file()
-        })
-        .unwrap_or(name))
+            if metadata.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    Ok(env_compat::executable_path(name))
 }
 
 pub(super) fn start_error(program: &Path, error: std::io::Error) -> String {
@@ -237,6 +259,9 @@ impl DigitalBackend {
             }
             _ => "icarus",
         };
+        if flags.contains_key("--digital-engine") && backend != "cmd" {
+            return Err(ENGINE_BACKENDS.into());
+        }
         if !matches!(backend, "icarus" | "xezim" | "cmd") {
             return Err(format!(
                 "unsupported SV backend {backend:?} (expected icarus, xezim or cmd)"
@@ -595,7 +620,10 @@ impl PreparedSv {
         let (_dir, mut child) = self
             .spawn(isolated)
             .map_err(|e| PeerStartError(e.to_string()))?;
-        let mut reply: Reply = child.stdin.take().map(|p| Box::new(p) as _);
+        let mut reply: Reply = child
+            .stdin
+            .take()
+            .map(|p| Box::new(LineWriter::new(p)) as _);
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let result = read_peer_output(stdout, max_line, |output| handle(output, &mut reply));
         drop(reply);

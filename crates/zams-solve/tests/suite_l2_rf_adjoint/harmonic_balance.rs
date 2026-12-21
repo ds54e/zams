@@ -544,3 +544,87 @@ fn injection_locked_divider_hb_and_shooting() -> Result<()> {
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+#[test]
+fn periodic_pulse_harmonics_follow_delayed_asymmetric_edges() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let out = b.node("out");
+    let pulse = Source::Pulse(PulseWaveform {
+        lo: -0.2,
+        hi: 0.8,
+        delay: 3. * T / 32.,
+        rise: T / 16.,
+        width: 7. * T / 32.,
+        fall: T / 8.,
+        period: T,
+    });
+    b.voltage(input, GROUND, pulse.clone());
+    b.resistor(input, out, 1.);
+    b.capacitor(out, GROUND, T / TAU);
+    let c = b.build()?;
+    let hb = reproducible(&c)?;
+    // Integrate the piecewise-linear source by a fine periodic trapezoid
+    // rule with every corner on the grid, then apply the RC transfer.
+    let n = 8192;
+    for (h, block) in hb.harmonics.iter().enumerate() {
+        let mut sum = Complex64::default();
+        for i in 0..n {
+            let t = T * i as f64 / n as f64;
+            let (s, c) = (-TAU * h as f64 * t / T).sin_cos();
+            sum += Complex64::new(c, s) * pulse.value(t);
+        }
+        // Linear interpolation of adjacent samples contributes sinc².
+        let u = 0.5 * TAU * h as f64 / n as f64;
+        let sinc = if h == 0 { 1. } else { u.sin() / u };
+        let expected = sum * (sinc * sinc / n as f64);
+        assert!((block[input.0] - expected).abs() < 2e-13, "h={h}");
+        let filtered = expected / Complex64::new(1., h as f64);
+        assert!((block[out.0] - filtered).abs() < 2e-13, "h={h}");
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_pulse_and_sine_on_independent_axes() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    let f2 = F0 * 1.01;
+    b.current(GROUND, out, sine(0., 0.4));
+    b.current(
+        GROUND,
+        out,
+        Source::Pulse(PulseWaveform {
+            lo: 0.,
+            hi: 1.,
+            delay: 0.,
+            rise: 0.5 / f2,
+            width: 0.,
+            fall: 0.5 / f2,
+            period: 1. / f2,
+        }),
+    );
+    b.resistor(out, GROUND, 1.);
+    let c = b.build()?;
+    let solve = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance_qp(F0, f2, QpLattice::Diamond { order: 5 })?;
+        for (&(a, b), block) in hb.indices.iter().zip(&hb.harmonics) {
+            let expected = match (a, b) {
+                (0, 0) => Complex64::new(0.5, 0.),
+                (1, 0) => Complex64::new(0., -0.2),
+                (0, h) if h % 2 == 1 => Complex64::new(-8. / (TAU * f64::from(h)).powi(2), 0.),
+                _ => Complex64::default(),
+            };
+            assert!((block[out.0] - expected).abs() < 1e-13, "({a},{b})");
+        }
+        Ok(hb
+            .harmonics
+            .iter()
+            .flatten()
+            .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(solve(1)?, solve(4)?);
+    Ok(())
+}

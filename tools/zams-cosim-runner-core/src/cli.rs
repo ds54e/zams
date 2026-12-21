@@ -7,10 +7,20 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+// Share the std-only parser so standalone and Zams resolve nested -f lists
+// and command-line definitions identically without a workspace dependency.
+#[path = "../../../crates/zams-cli/src/cosim/filelist/parse.rs"]
+mod filelist;
+
 pub const PROTOCOL: &str = "ZAMS_COSIM_RUNNER_V1";
 
 const HELP: &str = "Usage: runner --protocol
-       runner [--lang sv|veryl] --top TOP [MODE] [SOURCE ...]
+       runner [--lang sv|veryl|mixed] --top TOP [MODE] [SOURCE ...]
+  --engine interp|jit|auto  Execution engine (default auto)
+  --sv-source PATH    Repeat for mixed designs with positional Veryl sources
+  -f, -F FILE         Ordered SV filelist before explicit SV sources
+  -I, --include-dir DIR   Repeat for SV include search paths
+  -D, --define NAME[=VALUE]   Repeat for SV macros (default value 1)
   -s TOP              Alias for --top
   --emit-ports        Emit an ANSI module declaration
   --stdio             Read step, outputs, save_state, restore_state HEX, quit (default)
@@ -22,15 +32,39 @@ const HELP: &str = "Usage: runner --protocol
 pub enum Language {
     Sv,
     Veryl,
+    Mixed,
+}
+
+/// Execution policy. This is deliberately absent from the design identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Interp,
+    Jit,
+    Auto,
+}
+
+impl Engine {
+    pub fn use_jit(self, supported: bool) -> Result<bool> {
+        match self {
+            Self::Interp => Ok(false),
+            Self::Jit if !supported => Err("engine jit is unavailable on this target".into()),
+            Self::Jit | Self::Auto => Ok(supported),
+        }
+    }
 }
 
 /// Backend load request. The loader validates source count and supported
-/// languages. Without --lang, a Veryl file, manifest or directory selects Veryl.
+/// languages. Without --lang, --sv-source selects mixed, otherwise a single
+/// Veryl file, manifest or directory selects Veryl.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Design {
     pub lang: Language,
+    pub engine: Engine,
     pub top: String,
     pub sources: Vec<PathBuf>,
+    pub sv_sources: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<String>,
 }
 
 fn interface(layout: &Layout, top: &str, out: &mut impl Write) -> Result<()> {
@@ -76,7 +110,12 @@ pub fn run<B: DigitalBackend>(
         }
     }
     let mut sources = Vec::new();
+    let mut sv_sources = Vec::new();
+    let mut list = None;
+    let mut include_dirs = Vec::new();
+    let mut defines = Vec::new();
     let mut lang = None;
+    let mut engine = Engine::Auto;
     let mut top = None;
     let mut mode = None;
     let mut bridge = Bridge::default();
@@ -87,23 +126,50 @@ pub fn run<B: DigitalBackend>(
             sources.push(PathBuf::from(arg));
             continue;
         };
-        let flag = if flag == "-s" { "--top" } else { flag };
-        if !matches!(flag, "--a2d" | "--d2a") && !seen.insert(flag) {
+        let (flag, attached) = match flag {
+            "-s" => ("--top", None),
+            "-F" => ("-f", None),
+            "-I" | "-D" => (flag, None),
+            _ if flag.starts_with("-I") || flag.starts_with("-D") => (&flag[..2], Some(&flag[2..])),
+            _ => (flag, None),
+        };
+        if !matches!(
+            flag,
+            "--a2d" | "--d2a" | "--sv-source" | "-I" | "--include-dir" | "-D" | "--define"
+        ) && !seen.insert(flag)
+        {
             return Err(format!("duplicate option {flag}").into());
         }
         let mut next = || {
-            args.next()
-                .and_then(|arg| arg.to_str())
+            attached
+                .or_else(|| args.next().and_then(|arg| arg.to_str()))
                 .filter(|s| !s.starts_with('-') && !s.is_empty())
                 .ok_or_else(|| format!("missing or invalid value for {flag}"))
         };
         match flag {
+            "-f" => list = Some(filelist::FileList::read(next()?.as_ref())?),
+            "-I" | "--include-dir" => include_dirs.push(PathBuf::from(next()?)),
+            "-D" | "--define" => {
+                let value = next()?;
+                filelist::validate_define(value)?;
+                defines.push(value.to_owned());
+            }
             "--top" => top = Some(next()?.to_owned()),
+            "--sv-source" => sv_sources.push(PathBuf::from(next()?)),
+            "--engine" => {
+                engine = match next()? {
+                    "interp" => Engine::Interp,
+                    "jit" => Engine::Jit,
+                    "auto" => Engine::Auto,
+                    _ => return Err("expected --engine interp|jit|auto".into()),
+                };
+            }
             "--lang" => {
                 lang = Some(match next()? {
                     "sv" => Language::Sv,
                     "veryl" => Language::Veryl,
-                    _ => return Err("expected --lang sv|veryl".into()),
+                    "mixed" => Language::Mixed,
+                    _ => return Err("expected --lang sv|veryl|mixed".into()),
                 })
             }
             "--stdio" | "--event" | "--emit-ports" => {
@@ -124,15 +190,47 @@ pub fn run<B: DigitalBackend>(
     let top = top.ok_or("missing --top")?;
     identifier(&top)?;
     let lang = lang.unwrap_or_else(|| match sources.as_slice() {
+        _ if !sv_sources.is_empty() => Language::Mixed,
         [p] if p.extension().is_some_and(|e| e == "veryl")
             || p.ends_with("Veryl.toml")
             || p.is_dir() =>
         {
-            Language::Veryl
+            if list.is_some() {
+                Language::Mixed
+            } else {
+                Language::Veryl
+            }
         }
         _ => Language::Sv,
     });
-    let design = Design { lang, top, sources };
+    if lang != Language::Mixed && !sv_sources.is_empty() {
+        return Err("--sv-source requires --lang mixed".into());
+    }
+    if let Some(list) = list {
+        let paths = match lang {
+            Language::Veryl => return Err("-f requires SV sources".into()),
+            Language::Sv => &mut sources,
+            Language::Mixed => &mut sv_sources,
+        };
+        paths.splice(..0, list.sources);
+        include_dirs.splice(..0, list.includes);
+        defines.splice(..0, list.defines);
+    }
+    if lang == Language::Mixed && (sources.is_empty() || sv_sources.is_empty()) {
+        return Err("--lang mixed requires a Veryl source and at least one --sv-source".into());
+    }
+    if lang == Language::Veryl && (!include_dirs.is_empty() || !defines.is_empty()) {
+        return Err("SV preprocessing options require SV sources".into());
+    }
+    let design = Design {
+        lang,
+        engine,
+        top,
+        sources,
+        sv_sources,
+        include_dirs,
+        defines,
+    };
     let mode = mode.unwrap_or("--stdio");
     if mode != "--event" && bridge != Bridge::default() {
         return Err("bridge options require --event".into());

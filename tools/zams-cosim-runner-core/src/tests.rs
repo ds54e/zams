@@ -117,6 +117,75 @@ fn protocol_probe_skips_loader_and_emit_ports_preserves_declaration_order() {
 }
 
 #[test]
+fn ordered_sv_preprocessor_options_are_validated_before_loading() {
+    let args = "-s Sar11 -I one -Itwo --include-dir three --define N=4 -DTEST -D X=a=b dut.sv";
+    run(args.split_whitespace(), &b""[..], Vec::new(), |design| {
+        assert_eq!(
+            design.include_dirs,
+            ["one", "two", "three"].map(std::path::Path::new)
+        );
+        assert_eq!(design.defines, ["N=4", "TEST", "X=a=b"]);
+        Sar::load(design)
+    })
+    .unwrap();
+    for bad in [
+        "-D",
+        "--include-dir",
+        "-D=1",
+        "--define 2X",
+        "-I inc sar.veryl",
+        "--lang veryl -DFLAG",
+    ] {
+        assert!(sar(&format!("-s Sar11 {bad}"), "").is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn mixed_language_cli_contract() {
+    use std::path::Path;
+
+    for lang in ["--lang mixed", ""] {
+        let args =
+            format!("{lang} -s Sar11 --sv-source a.sv sar.veryl --sv-source b.sv core.veryl");
+        run(args.split_whitespace(), &b""[..], Vec::new(), |design| {
+            assert_eq!(design.lang, Language::Mixed);
+            assert_eq!(design.top, "Sar11");
+            assert_eq!(design.sources, ["sar.veryl", "core.veryl"].map(Path::new));
+            assert_eq!(design.sv_sources, ["a.sv", "b.sv"].map(Path::new));
+            Sar::load(design)
+        })
+        .unwrap();
+    }
+    let missing = "--lang mixed requires a Veryl source and at least one --sv-source";
+    for (args, expected) in [
+        ("--lang mixed sar.veryl", missing),
+        ("--sv-source a.sv", missing),
+        (
+            "--lang sv --sv-source a.sv sar.veryl",
+            "--sv-source requires --lang mixed",
+        ),
+        (
+            "--lang veryl --sv-source a.sv sar.veryl",
+            "--sv-source requires --lang mixed",
+        ),
+        ("--lang vhdl", "expected --lang sv|veryl|mixed"),
+    ] {
+        assert_eq!(
+            sar(&format!("-s Sar11 {args}"), "")
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+    let saved = sar("-s Sar11 --sv-source a.sv sar.veryl", "save_state\n").unwrap();
+    let restore = saved.replace("state ", "restore_state ");
+    assert!(sar(PIPE, &restore)
+        .unwrap_err()
+        .to_string()
+        .contains("incompatible checkpoint"));
+}
+
+#[test]
 fn event_bridge_bus_order_deadlines_and_adc() {
     let peer = "1010\n3\n0001\n7\n0011\n10\n0100\n17\n0110\n17\n";
     assert_eq!(
@@ -243,6 +312,9 @@ fn invalid_cli_and_layout_fail_before_open() {
     for args in [
         "--protocol --event",
         "--lang vhdl -s T",
+        "-s T --engine",
+        "-s T --engine native",
+        "-s T --engine auto --engine jit",
         "-s T --top T",
         "-s T --period 2",
         "-s T --stdio --event",
@@ -658,12 +730,14 @@ fn unknown_or_overflowing_outputs_never_publish_partial_frames() {
 fn individual_words_reach_64_bits_and_bus_can_be_wider() {
     let layout = Layout::new(&[Port::input("lo", 64), Port::input("hi", 3)]).unwrap();
     let bits = format!("101{}", "1".repeat(64));
-    let levels = layout.unpack(&layout.inputs, &bits).unwrap();
+    let mut levels = [0; 2];
+    layout.unpack(&layout.inputs, &bits, &mut levels).unwrap();
     assert_eq!(levels, [u64::MAX, 5]);
-    assert_eq!(
-        layout.pack(&layout.inputs, |id| Ok(levels[id])).unwrap(),
-        bits
-    );
+    let mut packed = String::new();
+    layout
+        .pack(&layout.inputs, &mut packed, |id| Ok(levels[id]))
+        .unwrap();
+    assert_eq!(packed, bits);
 }
 
 #[test]
@@ -681,7 +755,109 @@ fn ascending_and_descending_64_bit_ranges_put_the_left_bound_first() {
         (ascending, 0xa010_0000_0001_0000),
         (descending, 0x0000_8000_0000_0805),
     ] {
-        assert_eq!(layout.unpack(&layout.inputs, &bits).unwrap(), [word, 0]);
-        assert_eq!(layout.pack(&layout.outputs, |_| Ok(word)).unwrap(), bits);
+        let mut levels = [0; 2];
+        layout.unpack(&layout.inputs, &bits, &mut levels).unwrap();
+        assert_eq!(levels, [word, 0]);
+        let mut packed = String::new();
+        layout
+            .pack(&layout.outputs, &mut packed, |_| Ok(word))
+            .unwrap();
+        assert_eq!(packed, bits);
+    }
+}
+
+#[test]
+fn engine_selection_is_independent_of_checkpoint_identity() {
+    let saved = sar(PIPE, "step clk=1 start=1\nsave_state\n").unwrap();
+    for (flags, engine) in [
+        ("", Engine::Auto),
+        ("--engine interp", Engine::Interp),
+        ("--engine jit", Engine::Jit),
+        ("--engine auto", Engine::Auto),
+    ] {
+        let mut out = Vec::new();
+        run(
+            format!("{PIPE} {flags}").split_whitespace(),
+            &b"step clk=1 start=1\nsave_state\n"[..],
+            &mut out,
+            |design| {
+                assert_eq!(design.engine, engine);
+                Sar::load(design)
+            },
+        )
+        .unwrap();
+        assert_eq!(out, saved.as_bytes());
+    }
+    assert!(Engine::Jit.use_jit(false).is_err());
+    assert!(!Engine::Auto.use_jit(false).unwrap());
+    assert!(Engine::Auto.use_jit(true).unwrap());
+}
+
+#[test]
+fn filelist_redefinitions_precede_direct_definitions() -> Result<()> {
+    let list = std::env::temp_dir().join(format!("runner-{}-defs.f", std::process::id()));
+    std::fs::write(&list, r#"-DN=1 +define+N=2+EXPR=1\+2 rtl\ dir/top.sv"#)?;
+    let result = run(
+        ["-s", "Sar11", "-DN=3", "-F", list.to_str().unwrap()],
+        &b""[..],
+        Vec::new(),
+        |design| {
+            assert_eq!(design.defines, ["N=1", "N=2", "EXPR=1+2", "N=3"]);
+            assert_eq!(
+                design.sources,
+                [list.canonicalize()?.with_file_name("rtl dir/top.sv")]
+            );
+            Sar::load(design)
+        },
+    );
+    std::fs::remove_file(list)?;
+    result
+}
+
+#[test]
+fn sampled_ack_is_one_literal_zero_even_at_stop() {
+    let args = "-s Empty --event --stop 0 --period 2";
+    for ack in ["00\n", "0", "", "ACK 0\n", "-0\n"] {
+        let mut out = Vec::new();
+        let input = format!("0\n{ack}");
+        let result = run(args.split_whitespace(), input.as_bytes(), &mut out, |_| {
+            Ok(Fixed(vec![], Logic::X))
+        });
+        assert!(result.is_err(), "{ack:?}");
+        assert_eq!(out, b"ZAMS_COSIM 0\nZAMS_COSIM 0 0\n");
+    }
+}
+
+#[test]
+fn bindings_report_named_width_direction_and_coverage_errors_before_open() {
+    for (bindings, expected) in [
+        ("--a2d CLK:1", "unknown Input port CLK"),
+        ("--a2d clk:0", "clk:0: expected 1"),
+        ("--a2d clk:65", "clk:65: expected 1"),
+        ("--a2d clk:1 --a2d clk:1", "duplicate binding for clk"),
+        ("--a2d clk:1", "missing a2d binding for rst, start, cmp"),
+    ] {
+        let mut out = Vec::new();
+        let args = format!("-s Sar11 --event --stop 1 {bindings}");
+        let error = run(args.split_whitespace(), &b""[..], &mut out, Sar::load).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn truncated_private_renewal_never_opens_a_public_sample() {
+    let args = format!("{EVENT} --renew");
+    for reply in ["", "17", "-9", "RENEW 9\n", "7\n", "6\n"] {
+        let mut out = Vec::new();
+        let input = format!("0000\n-7\n{reply}");
+        assert!(run(
+            args.split_whitespace(),
+            input.as_bytes(),
+            &mut out,
+            Sar::load
+        )
+        .is_err());
+        assert!(out.ends_with(b"ZAMS_COSIM 7 RENEW\n"), "{reply:?}");
     }
 }

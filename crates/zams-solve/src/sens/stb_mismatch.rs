@@ -1,7 +1,7 @@
 //! Bidirectional loop-gain derivatives and moving stability margins.
 use super::ac_mismatch::{ac_projection, project_draws};
 use super::dc_mismatch::CorrelationFactor;
-use super::{difference, factor, AcMismatchParameter, Backend, Circuit, SparseLuBackend, TAU, Z};
+use super::{factor, AcMismatchParameter, Backend, Circuit, SparseLuBackend, TAU, Z};
 use crate::{error, sparse_lu::ComplexGpLu, Result, StabilityPoint};
 use std::f64::consts::{LN_10, PI};
 
@@ -98,19 +98,17 @@ impl Circuit {
                 hi[n.0] = iv * scale * -2.;
                 let mut slope = Z::default();
                 let mut derivatives = vec![Z::default(); parameters.len()];
-                let omega = TAU * hz;
                 for (x, mut h) in [(&v, hv), (&i, hi)] {
                     lu.solve_transpose(&mut h, work);
                     slope += matrix.charge_product(&h, x);
                     let dual = dc
                         .as_ref()
-                        .map(|dc| worker.sens_bias_dual(bias, dc, x, &h, omega))
+                        .map(|dc| worker.sens_bias_dual(bias, dc, x, &h, hz))
                         .transpose()?;
                     for s in &parts.stamps {
-                        derivatives[s.param] -= difference(&h, s.rows)
-                            * (Z::new(s.g, omega * s.c) * difference(x, s.control));
+                        derivatives[s.param] += s.ac_matrix(&h, x, hz);
                         if let Some(dual) = &dual {
-                            derivatives[s.param] += difference(dual, s.rows) * s.dc_rhs();
+                            derivatives[s.param] += s.ac_bias(dual);
                         }
                     }
                 }

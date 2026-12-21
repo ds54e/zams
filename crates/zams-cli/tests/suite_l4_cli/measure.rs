@@ -17,6 +17,76 @@ fn run(analysis: &str, deck: &str) -> std::process::Output {
 }
 
 #[test]
+fn issue_408_stepped_modulation_records_both_limits_at_td() {
+    let dir = test_dir::create("zams-stepped-modulation");
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (source, step) in [
+        (
+            "V1 x b AM(0 1 0.5 10k 100k 505n 0 90)\nR1 x 0 1k",
+            ".step V1 list 0 1",
+        ),
+        (
+            "I1 b x SFFM(0 1m 100k 0.5 10k 505n 0 90)\nR1 x b 1k",
+            ".step I1 list 0 1m",
+        ),
+    ] {
+        for (sweep, runs) in [("", 1), (step, 2)] {
+            let deck = format!(
+                "simulator lang=spice
+* delayed carrier measurement
+Vbias b 0 1
+{source}
+.tran 10n 1u 0 100n
+{sweep}
+.end"
+            );
+            fs::write(dir.join("lifted.scs"), &deck).unwrap();
+            cli(&[
+                "sim",
+                "--netlist",
+                "lifted.scs",
+                "--probe",
+                "v(x)",
+                "--wave-out",
+                "out.xwf",
+            ]);
+            for run in 0..runs {
+                let csv = cli(&[
+                    "wave",
+                    "slice",
+                    "out.xwf",
+                    "--probe",
+                    "v(x)",
+                    "--run",
+                    &run.to_string(),
+                    "--start",
+                    "4.99e-7",
+                    "--end",
+                    "5.06e-7",
+                ]);
+                assert_eq!(
+                    csv, "time_s,v(x)\n0.0000005,1\n0.000000505,1\n0.000000505,2\n",
+                    "{deck} run {run}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn descending_dc_sweep_interpolates_and_clips_between_samples() {
     let output = run(
         "dc",
@@ -70,4 +140,134 @@ R1 out 0 1k
         "{log}"
     );
     assert!(!log.contains("lag = "), "{log}");
+}
+
+fn assert_measurements(output: std::process::Output, expected: &[(&str, f64)]) {
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    for &(name, value) in expected {
+        let prefix = format!("{name} = ");
+        let actual = log
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name} in {log}"))
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (actual - value).abs() <= 1e-11 * value.abs().max(1.),
+            "{name} expected {value}, got {log}"
+        );
+    }
+}
+
+#[test]
+fn descending_dc_extrema_follow_sweep_order_and_clipped_bounds() {
+    let output = run(
+        "dc",
+        "Descending ramp
+Vdrive out 0 0
+R1 out 0 1k
+.dc Vdrive 4 0 -1
+.meas dc low MIN_AT v(out) from=0.25 to=2.75
+.meas dc high MAX_AT v(out) from=0.25 to=2.75
+.meas dc span PP v(out) from=0.25 to=2.75
+.meas dc tie max_at v(out,out) from=1 to=3
+.meas dc point pp v(out) from=2.5 to=2.5
+.meas dc width param='high-low'
+.end",
+    );
+    assert_measurements(
+        output,
+        &[
+            ("low", 0.25),
+            ("high", 2.75),
+            ("span", 2.5),
+            ("tie", 1.),
+            ("point", 0.),
+            ("width", 2.5),
+        ],
+    );
+}
+
+#[test]
+fn chained_params_use_final_crossings_and_deck_parameters() {
+    let output = run(
+        "tran",
+        "Piecewise linear ramp
+.param threshold=0.5 gain=2
+V1 out 0 PWL(0 0 1 1 3 0 7 1)
+R1 out 0 1k
+.tran 0.1 7
+.meas tran first when v(out)={threshold} rise=1
+.meas tran last when v(out)={threshold} rise=last
+.meas tran delta trig v(out) val={threshold} rise=last targ v(out) val={threshold} fall=last
+.meas tran gap param='last - first'
+.meas tran scaled param='gain * (gap + delta)'
+.end",
+    );
+    assert_measurements(
+        output,
+        &[
+            ("first", 0.5),
+            ("last", 5.),
+            ("delta", -3.),
+            ("gap", 4.5),
+            ("scaled", 3.),
+        ],
+    );
+}
+
+#[test]
+fn ac_complex_components_and_phase_margin_on_a_decade_grid() {
+    // A single RC pole at 1 Hz with DC gain 2. Interpolate dB and
+    // degrees against frequency between the 1 Hz and 10 Hz samples.
+    let output = run(
+        "ac",
+        "Low pass
+V1 in 0 dc 0 ac 2
+R1 in out 1
+C1 out 0 0.15915494309189535
+.ac dec 1 1 100
+.meas ac realpart find vr(out) at=1
+.meas ac imagpart find vi(out) at=1
+.meas ac mag find vm(out) at=1
+.meas ac unity when vdb(out)=0 fall=1
+.meas ac angle find vp(out) when vdb(out)=0 fall=1
+.meas ac margin param='180+angle'
+.end",
+    );
+    let u = 2_f64.log10() / (101_f64 / 2.).log10();
+    let phase = -45. + u * (45. - 10_f64.atan().to_degrees());
+    assert_measurements(
+        output,
+        &[
+            ("realpart", 1.),
+            ("imagpart", -1.),
+            ("mag", 2_f64.sqrt()),
+            ("unity", 1. + 9. * u),
+            ("angle", phase),
+            ("margin", 180. + phase),
+        ],
+    );
+}
+
+#[test]
+fn param_rejects_forward_references_and_does_not_set_a_runtime_threshold() {
+    for (cards, reason) in [
+        (
+            ".meas tran bad param='later+1'\n.meas tran later max v(out)",
+            "earlier tran measurement later",
+        ),
+        (
+            ".meas tran half param='0.5'\n.meas tran bad trig v(out) val=half targ at=1",
+            "undefined parameter half",
+        ),
+    ] {
+        let output = run(
+            "tran",
+            &format!("Ramp\nV1 out 0 PWL(0 0 1 1)\nR1 out 0 1k\n.tran .1 1\n{cards}\n.end"),
+        );
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && log.contains(reason), "{log}");
+    }
 }

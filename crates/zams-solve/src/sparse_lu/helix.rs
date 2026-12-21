@@ -56,6 +56,48 @@ pub(crate) struct Symbolic {
     gp: OnceLock<Arc<super::GpSymbolic>>,
 }
 
+// Owned by one SparseFactor, never by a symbolic plan or by a trial bank.
+// Only record_stage commits a baseline. Coverage is granted for the duration
+// of one immutable assembled CSC borrow, including passive and builtin slots.
+#[derive(Default)]
+pub(crate) struct JacobianChanges {
+    symbolic: Option<Arc<Symbolic>>,
+    generation: Option<u64>,
+    k_bits: Option<u64>,
+    complete: bool,
+    columns: Vec<usize>,
+}
+
+impl JacobianChanges {
+    pub(crate) fn commit(&mut self, lu: &HelixLu, k: f64) {
+        self.symbolic = Some(Arc::clone(&lu.symbolic));
+        self.generation = lu.factor_gen();
+        self.k_bits = Some(k.to_bits());
+        self.complete = false;
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.k_bits = None;
+        self.generation = None;
+        self.complete = false;
+    }
+
+    pub(crate) fn same_k(&self, k: f64) -> bool {
+        self.k_bits == Some(k.to_bits())
+    }
+
+    fn matches(&self, lu: &HelixLu, k: f64, iter: usize) -> bool {
+        !lu.force_factor(iter)
+            && self.same_k(k)
+            && self.generation.is_some()
+            && self.generation == lu.factor_gen()
+            && self
+                .symbolic
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &lu.symbolic))
+    }
+}
+
 pub struct HelixLu {
     pub(super) symbolic: Arc<Symbolic>,
     pub(super) row_scale: Vec<f64>,
@@ -68,7 +110,7 @@ pub struct HelixLu {
     pub(super) segment_sums: std::sync::Mutex<Vec<f64>>,
     pub(super) input: Vec<f64>,
     scale: Vec<f64>,
-    unit_scaling: bool,
+    pub(super) unit_scaling: bool,
     retry_reduced: bool,
     // A rematched compact Schur factor needs the original bits too.
     // Equality after scaling cannot certify a stage or a dirty list.
@@ -729,14 +771,21 @@ impl HelixLu {
             )
     }
 
-    // At fixed k, compare the *assembled* Jacobian with the exact CSC that
-    // produced L/U. Skip whole unchanged runs before inspecting individual
-    // columns. A broad change is cheaper to load on the ordinary parallel path.
+    // Load a candidate list when more than 65% of columns are clean.
+    // This threshold is independent of the factor propagation cutoff.
+    pub(crate) fn sparse_jacobian(count: usize, n: usize) -> bool {
+        count * 20 < n * 7
+    }
+
+    // Compare consecutive *slots* in the final CSC, mapping only differing
+    // runs back to columns. A trial activity mask can never prove equality:
+    // it may belong to a chord, to another bank or to an earlier coefficient.
     fn changed_jacobian_columns(
         &self,
         values: &[f64],
         iter: usize,
         changed: &mut Vec<usize>,
+        wide_load: bool,
     ) -> bool {
         changed.clear();
         let pattern = &self.symbolic.pattern;
@@ -749,21 +798,30 @@ impl HelixLu {
             return false;
         }
         let raw = self.raw_input.as_ref().unwrap_or(&self.input);
-        let same =
-            |range: std::ops::Range<usize>| super::same_stamp(&values[range.clone()], &raw[range]);
-        for first in (0..pattern.n).step_by(WIDTH) {
-            let end = (first + WIDTH).min(pattern.n);
-            if same(pattern.col_ptr[first]..pattern.col_ptr[end]) {
+        let mut slot = 0;
+        let mut column = 0;
+        while slot < values.len() {
+            let end = (slot + 64).min(values.len());
+            if super::same_stamp(&values[slot..end], &raw[slot..end]) {
+                slot = end;
                 continue;
             }
-            for j in first..end {
-                if !same(pattern.column(j)) {
-                    changed.push(j);
-                    if changed.len() == limit {
-                        return false;
-                    }
-                }
+            // Find the first difference, then skip the remainder of that
+            // column: numeric reloads every entry of a marked column.
+            while values[slot].to_bits() == raw[slot].to_bits() {
+                slot += 1;
             }
+            if pattern.col_ptr[column + 1] <= slot {
+                column += pattern.col_ptr[column + 1..].partition_point(|&p| p <= slot);
+            }
+            changed.push(column);
+            if changed.len() >= limit
+                && (!wide_load || !Self::sparse_jacobian(changed.len(), pattern.n))
+            {
+                return false;
+            }
+            slot = pattern.col_ptr[column + 1];
+            column += 1;
         }
         true
     }
@@ -906,6 +964,8 @@ impl HelixLu {
         stage_entry: bool,
     ) -> Result<()> {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
+        let had_factor = self.valid;
+        let previous_repivots = self.stats.repivots;
         let partial = partial && self.valid && !self.fallback;
         // Lock GP only within Newton. Even a small stamp change can restore
         // the static order that a replay with empty numeric caches will use.
@@ -968,6 +1028,9 @@ impl HelixLu {
             self.stats.nnz_off_block = 0;
             self.stats.factor_calls += lu.stats.factor_calls - before.factor_calls;
             self.stats.refactor_calls += lu.stats.refactor_calls - before.refactor_calls;
+            self.stats.refactor_identity += lu.stats.refactor_identity - before.refactor_identity;
+            self.stats.refactor_partial += lu.stats.refactor_partial - before.refactor_partial;
+            self.stats.refactor_full += lu.stats.refactor_full - before.refactor_full;
             self.stats.updated_columns += lu.stats.updated_columns - before.updated_columns;
             self.stats.repivots +=
                 u64::from(!self.fallback || lu.stats.factor_calls > before.factor_calls);
@@ -975,6 +1038,9 @@ impl HelixLu {
             self.stats.nnz_l = lu.stats.nnz_l;
             self.stats.nnz_u = lu.stats.nnz_u;
             self.stats.min_pivot_ratio = lu.stats.min_pivot_ratio;
+        }
+        if had_factor && (factor || self.stats.repivots != previous_repivots) {
+            self.stats.refactor_repivot += 1;
         }
         self.valid = true;
         Ok(())
@@ -991,7 +1057,8 @@ impl HelixLu {
         self.last_failed_col = None;
         let n = self.symbolic.perm.len();
         let limit = self.symbolic.partial_limit;
-        let columns = columns.filter(|c| partial && c.len() < limit);
+        let columns =
+            columns.filter(|c| partial && (c.len() < limit || Self::sparse_jacobian(c.len(), n)));
         let ptr = &self.symbolic.pattern.col_ptr;
         let row = &self.symbolic.pattern.row_idx;
         let rs = &self.row_scale;
@@ -1099,12 +1166,33 @@ impl HelixLu {
             }
             ok = !bad;
         } else if let Some(cols) = columns {
-            for &j in cols {
-                if load(j, ptr[j], &mut self.input[ptr[j]..ptr[j + 1]]) {
-                    self.same_static_input = false;
-                    let k = self.symbolic.col_order[j];
-                    self.dirty.push(Reverse(k));
-                    self.queued[k] = true;
+            // Input loading and dependency scheduling have separate costs.
+            // Keep the original panel cutoff even with a sparse CSC load.
+            let broad = cols.len() >= limit;
+            if broad {
+                self.scaled_input_changed.fill(false);
+                let mut count = 0;
+                for &j in cols {
+                    let changed = load(j, ptr[j], &mut self.input[ptr[j]..ptr[j + 1]]);
+                    self.scaled_input_changed[j] = changed;
+                    count += usize::from(changed);
+                }
+                self.same_static_input &= count == 0;
+                sparse_update = count < limit;
+            }
+            if sparse_update {
+                for &j in cols {
+                    let changed = if broad {
+                        self.scaled_input_changed[j]
+                    } else {
+                        load(j, ptr[j], &mut self.input[ptr[j]..ptr[j + 1]])
+                    };
+                    if changed {
+                        self.same_static_input = false;
+                        let k = self.symbolic.col_order[j];
+                        self.dirty.push(Reverse(k));
+                        self.queued[k] = true;
+                    }
                 }
             }
         } else {
@@ -1119,7 +1207,11 @@ impl HelixLu {
                     );
                 }
             };
-            let lanes = workers_for(self.workers, row.len(), crate::linear::CHUNK_CSC);
+            let lanes = workers_for(
+                crate::linear::linear_workers(self.workers, row.len()),
+                row.len(),
+                crate::linear::CHUNK_CSC,
+            );
             if lanes > 1 && n >= 2048 {
                 let mut rest = &mut self.input[..];
                 let jobs =
@@ -1278,7 +1370,7 @@ impl HelixLu {
             if factor {
                 self.stats.factor_calls += 1;
             } else {
-                self.stats.refactor_calls += 1;
+                self.stats.record_refactor(updated, n);
                 self.stats.updated_columns += updated;
             }
             Ok(true)
@@ -1330,19 +1422,83 @@ impl HelixLu {
         !self.valid || iter == super::REPIVOT_ITER
     }
 
-    // The caller has matched k. Only the complete bit comparison against
-    // the static LU input can certify a partial update at stage entry.
-    pub(crate) fn update_jacobian(
+    // The full Newton driver supplies every possible writer only for
+    // within-stage TRAL updates without other nonlinear devices or
+    // condensation. Passive entries and k are fixed by the stage. Never
+    // interpret a reduced scatter's trial mask as this contract.
+    pub(crate) fn update_active(
         &mut self,
         values: &[f64],
         iter: usize,
-        changed: &mut Vec<usize>,
+        writers: &[usize],
+        changes: &mut JacobianChanges,
     ) -> Result<()> {
-        if !self.changed_jacobian_columns(values, iter, changed) {
+        self.check_len(values)?;
+        let Some(bits) = changes.k_bits else {
+            return self.update(iter, None, |s| values[s]);
+        };
+        let k = f64::from_bits(bits);
+        if iter == 0
+            || !changes.matches(self, k, iter)
+            || writers.len() >= self.symbolic.partial_limit
+        {
             return self.update(iter, None, |s| values[s]);
         }
+        let raw = self.raw_input.as_ref().unwrap_or(&self.input);
+        changes.columns.clear();
+        for &j in writers {
+            let range = self.symbolic.pattern.column(j);
+            if !super::same_stamp(&values[range.clone()], &raw[range]) {
+                changes.columns.push(j);
+            }
+        }
+        changes.complete = true;
+        self.apply_changes(k, values, iter, changes)
+    }
+
+    pub(crate) fn update_jacobian(
+        &mut self,
+        k: f64,
+        values: &[f64],
+        iter: usize,
+        changes: &mut JacobianChanges,
+    ) -> Result<()> {
+        self.check_len(values)?;
+        changes.complete = changes.matches(self, k, iter)
+            && self.changed_jacobian_columns(
+                values,
+                iter,
+                &mut changes.columns,
+                self.symbolic.reduced,
+            );
+        self.apply_changes(k, values, iter, changes)
+    }
+
+    fn apply_changes(
+        &mut self,
+        k: f64,
+        values: &[f64],
+        iter: usize,
+        changes: &mut JacobianChanges,
+    ) -> Result<()> {
+        if !std::mem::take(&mut changes.complete) || !changes.matches(self, k, iter) {
+            return self.update(iter, None, |s| values[s]);
+        }
+        // Coverage is consumed before any fallible numeric work. No clean
+        // columns need to be loaded or compared by the factorization.
         self.column_maxima = false;
-        self.numeric(|s| values[s], true, false, Some(changed), iter == 0)
+        if changes.columns.is_empty() {
+            self.same_static_input = true;
+            self.stats.record_refactor(0, self.symbolic.pattern.n);
+            return Ok(());
+        }
+        self.numeric(
+            |s| values[s],
+            true,
+            false,
+            Some(&changes.columns),
+            iter == 0,
+        )
     }
 
     pub(crate) fn update(
@@ -1355,7 +1511,7 @@ impl HelixLu {
         self.column_maxima = false;
         // A Newton activity list says nothing about the previous trial's
         // integration coefficient or switch state.
-        let columns = columns.filter(|_| iter != 0);
+        let columns = columns.filter(|cols| iter != 0 && cols.len() < self.symbolic.partial_limit);
         self.numeric(value, !full, full, columns, iter == 0)
     }
 
@@ -1493,6 +1649,60 @@ impl HelixLu {
             })
         })
     }
+    // Bound ||A^-1 D||_inf with one nonnegative sweep. A local pivot
+    // ratio alone misses chains of well-pivoted but amplifying rows.
+    // Limit fill explicitly so the screen costs O(n) even for dense fronts.
+    pub(crate) fn schur_pivot_margin(
+        &self,
+        scales: &[f64],
+        threshold: f64,
+        work: &mut [f64],
+    ) -> bool {
+        let plan = &self.symbolic;
+        let n = plan.perm.len();
+        if self.stats.nnz_l + self.stats.nnz_u + self.stats.nnz_off_block > 33 * n {
+            return false;
+        }
+        // Keep a factor of two for roundoff in the bound and the probes.
+        let limit = 0.5 / threshold;
+        if self.fallback {
+            return self
+                .pivoted
+                .as_ref()
+                .unwrap()
+                .0
+                .schur_pivot_margin(scales, limit, work);
+        }
+        for (v, &i) in work.iter_mut().zip(&plan.row_perm) {
+            *v = scales[i].abs() * self.row_scale[i];
+        }
+        for (id, &end) in plan.block_ends.iter().enumerate().rev() {
+            let first = if id == 0 { 0 } else { plan.block_ends[id - 1] };
+            for k in first..end - 1 {
+                let v = work[k];
+                for (i, l) in self.column(k).lower() {
+                    work[i] += l.abs() * v;
+                }
+            }
+            for k in (first..end).rev() {
+                let c = self.column(k);
+                let pivot = c.values[c.diagonal].abs();
+                let bound = work[k] / pivot;
+                let scaled = bound * self.col_scale[plan.perm[k]];
+                if !pivot.is_normal() || !scaled.is_finite() || scaled >= limit {
+                    return false;
+                }
+                for (i, u) in c.upper() {
+                    work[i] += u.abs() * bound;
+                }
+                for &(i, slot) in &plan.off_block[k] {
+                    work[i] += self.input[slot].abs() * bound;
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn rank_warning(&self, n: usize) -> bool {
         if self.fallback {
             return self.pivoted.as_ref().unwrap().0.rank_warning(n);
@@ -2148,6 +2358,81 @@ mod tests {
     }
 
     #[test]
+    fn covered_writers_exclude_identical_columns_and_expire_on_stage_entry() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(1, 128));
+        let mut lu = HelixLu::from_newton_plan(HelixLu::newton_plan(&a)?, 1);
+        let mut changes = JacobianChanges::default();
+        let mut values = vec![1.; a.n];
+        lu.factor(&values)?;
+        changes.commit(&lu, 2.);
+        values[63] = 3.;
+        lu.update_active(&values, 1, &[1, 63, 64], &mut changes)?;
+        assert_eq!(changes.columns, [63]);
+        assert!(lu.matches_unscaled(&values, 1));
+        changes.commit(&lu, 2.);
+        values[0] = 4.;
+        lu.update_active(&values, 0, &[], &mut changes)?;
+        assert!(lu.matches_unscaled(&values, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn dense_rhs_rejects_before_gathering_or_seeding_reach() -> Result<()> {
+        let n = 1024;
+        let a = dense_blocks(std::iter::repeat_n(1, n));
+        let mut lu = HelixLu::from_newton_plan(HelixLu::newton_plan(&a)?, 1);
+        lu.factor(&vec![1.; n])?;
+        let mut reach = super::super::Reach::new(n);
+        let mut work = vec![f64::NAN; n];
+        assert!(!lu
+            .symbolic
+            .solve_plan
+            .prepare(&lu, &vec![2.; n], &mut work, &mut reach));
+        assert!(work.iter().all(|v| v.is_nan()));
+        assert!(lu
+            .symbolic
+            .solve_plan
+            .prepare(&lu, &vec![-0.; n], &mut work, &mut reach));
+        assert!(work.iter().all(|v| v.to_bits() == (-0_f64).to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn committed_changes_require_current_generation_coefficient_and_symbolic() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(1, 128));
+        let mut lu = HelixLu::from_newton_plan(HelixLu::reduced_plan(&a)?, 1);
+        let mut changes = JacobianChanges::default();
+        let mut values = vec![2.; a.n];
+        lu.factor(&values)?;
+        changes.commit(&lu, 1.);
+        lu.update_jacobian(1., &values, 0, &mut changes)?;
+        assert_eq!(lu.stats.refactor_identity, 1);
+        assert!(!changes.complete);
+        values[64] = 3.;
+        lu.update_jacobian(1., &values, 1, &mut changes)?;
+        assert_eq!(changes.columns, [64]);
+        assert_eq!(lu.stats.refactor_partial, 1);
+        assert!(!changes.matches(&lu, 1., 1));
+        values.fill(4.);
+        lu.update_jacobian(1., &values, 1, &mut changes)?;
+        assert!(lu.matches_unscaled(&values, 1));
+        assert_eq!(lu.stats.refactor_full, 1);
+        assert_eq!(lu.stats.refactor_calls, 3);
+        changes.commit(&lu, 1.);
+        assert!(!changes.matches(&lu, 2., 1));
+        changes.symbolic = Some(HelixLu::newton_plan(&a)?);
+        assert!(!changes.matches(&lu, 1., 1));
+        values[127] = 7.;
+        lu.update_jacobian(1., &values, 1, &mut changes)?;
+        assert!(lu.matches_unscaled(&values, 1));
+        changes.commit(&lu, 1.);
+        lu.update_jacobian(1., &values, super::super::REPIVOT_ITER, &mut changes)?;
+        assert_eq!(lu.stats.refactor_repivot, 1);
+        assert_eq!(lu.stats.refactor_calls, 4);
+        Ok(())
+    }
+
+    #[test]
     fn reduced_dirty_column_cutoff_is_exclusive_and_plan_local() -> Result<()> {
         for n in [4096, 4097] {
             let a = dense_blocks(std::iter::repeat_n(1, n));
@@ -2162,10 +2447,10 @@ mod tests {
                 lu.factor(&values)?;
                 let mut changed = Vec::new();
                 values[..limit - 1].fill(1_f64.next_up());
-                assert!(lu.changed_jacobian_columns(&values, 0, &mut changed));
+                assert!(lu.changed_jacobian_columns(&values, 0, &mut changed, false));
                 assert_eq!(changed.len(), limit - 1);
                 values[n - 1] = 2.;
-                assert!(!lu.changed_jacobian_columns(&values, 0, &mut changed));
+                assert!(!lu.changed_jacobian_columns(&values, 0, &mut changed, false));
             }
         }
         Ok(())
@@ -2192,10 +2477,12 @@ mod tests {
                 values[a.col_ptr[j] + j % width] = 2.;
             }
             assert_eq!(
-                lu.changed_jacobian_columns(&values, 0, &mut Vec::new()),
+                lu.changed_jacobian_columns(&values, 0, &mut Vec::new(), false),
                 compact
             );
-            lu.update_jacobian(&values, 0, &mut Vec::new())?;
+            let mut changes = JacobianChanges::default();
+            changes.commit(&lu, 1.);
+            lu.update_jacobian(1., &values, 0, &mut changes)?;
             let mut rhs = vec![1.; a.n];
             lu.solve(&mut rhs, &mut vec![0.; a.n]);
             assert!(rhs[..a.n / 3].iter().all(|&x| x == 0.5));
@@ -2289,6 +2576,59 @@ mod tests {
     }
 
     #[test]
+    fn reduced_dirty_hint_checks_chords_and_passive_changes_zero_ulp() -> Result<()> {
+        for (width, blocks) in [(4, 33), (33, 121)] {
+            let a = dense_blocks(std::iter::repeat_n(width, blocks));
+            let plan = HelixLu::reduced_plan(&a)?;
+            let mut values = vec![0.; a.row_idx.len()];
+            let mut mask = vec![0u64; a.n.div_ceil(64)];
+            for j in 0..a.n {
+                values[a.col_ptr[j] + j % width] = 2.;
+                if j % 3 == 0 {
+                    mask[j / 64] |= 1 << (j % 64);
+                }
+            }
+            let mut next = values.clone();
+            for j in (0..a.n).step_by(3) {
+                next[a.col_ptr[j] + j % width] = 3.;
+            }
+            // The last scatter can agree with a skipped chord and still
+            // differ from the LU, even in a column with no device activity.
+            next[a.col_ptr[65]] = -0.;
+            next[a.col_ptr[a.n - 1] + width - 1] = 2_f64.next_up();
+            let mut cold = HelixLu::from_newton_plan(plan.clone(), 1);
+            cold.factor(&next)?;
+            let solve = |lu: &HelixLu| {
+                let mut rhs = vec![0.7; a.n];
+                lu.solve(&mut rhs, &mut vec![0.; a.n]);
+                rhs
+            };
+            for workers in [1, 12, 20] {
+                let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+                lu.factor(&values)?;
+                let mut changes = JacobianChanges::default();
+                changes.commit(&lu, 1.);
+                changes
+                    .columns
+                    .extend((0..a.n).filter(|&j| mask[j / 64] & (1 << (j % 64)) != 0));
+                lu.update_jacobian(1., &next, 1, &mut changes)?;
+                assert!(changes.columns.contains(&65));
+                assert!(lu.matches_unscaled(&next, 1));
+                assert_eq!(factors(&lu), factors(&cold));
+                assert!(super::super::same_stamp(&solve(&lu), &solve(&cold)));
+                let generation = lu.factor_gen();
+                changes.commit(&lu, 1.);
+                changes.columns.clear();
+                lu.update_jacobian(1., &next, 2, &mut changes)?;
+                assert!(changes.columns.is_empty());
+                assert_eq!(lu.factor_gen(), generation);
+                assert!(lu.same_static_input());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reduced_partial_refactor_matches_cold_factors_and_solves() -> Result<()> {
         // Exercise both compact masks and panels just below their cutoffs.
         for n in [64, 65, 98] {
@@ -2316,9 +2656,10 @@ mod tests {
             for workers in [1, 12, 20] {
                 let mut warm = HelixLu::from_newton_plan(plan.clone(), workers);
                 warm.factor(&values)?;
-                let mut changed = Vec::new();
-                warm.update_jacobian(&next, 0, &mut changed)?;
-                assert_eq!(changed, columns);
+                let mut changes = JacobianChanges::default();
+                changes.commit(&warm, 1.);
+                warm.update_jacobian(1., &next, 0, &mut changes)?;
+                assert_eq!(changes.columns, columns);
                 assert!(warm.matches_unscaled(&next, 0));
                 for k in 0..n {
                     assert!(super::super::same_stamp(
@@ -3040,6 +3381,22 @@ mod tests {
     }
 
     #[test]
+    fn pivot_margin_follows_numeric_row_swaps() -> Result<()> {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let mut lu = HelixLu::analyze(&pattern, &[1., 0., 0., 1.], 1)?;
+        lu.factor(&[0., 1e-12, 1., 0.])?;
+        assert!(lu.fallback);
+        let threshold = crate::linear::schur_warning_threshold(2);
+        assert!(lu.schur_pivot_margin(&[1., 1e-12], threshold, &mut [0.; 2]));
+        assert!(!lu.schur_pivot_margin(&[1e-12, 1.], threshold, &mut [0.; 2]));
+        Ok(())
+    }
+
+    #[test]
     fn each_stage_starts_numerical_fallback_with_fresh_pivots() {
         let pattern = CscPattern {
             n: 2,
@@ -3376,12 +3733,13 @@ mod tests {
             values[lower] = 0.;
             lu.factor(&values)?;
             let mut changed = Vec::new();
-            assert!(lu.changed_jacobian_columns(&values, 0, &mut changed));
+            assert!(lu.changed_jacobian_columns(&values, 0, &mut changed, false));
             assert!(changed.is_empty());
             assert!(!lu.changed_jacobian_columns(
                 &values,
                 super::super::REPIVOT_ITER,
-                &mut changed
+                &mut changed,
+                false
             ));
             for (iter, slot, v) in [
                 (0, lower, -0.),
@@ -3390,10 +3748,13 @@ mod tests {
                 (3, lower, -0.125),
             ] {
                 values[slot] = v;
-                assert!(lu.changed_jacobian_columns(&values, iter, &mut changed));
+                assert!(lu.changed_jacobian_columns(&values, iter, &mut changed, false));
                 assert_eq!(changed, [slot / BLOCK]);
                 let before = lu.stats.updated_columns;
-                lu.update_jacobian(&values, iter, &mut changed)?;
+                let mut changes = JacobianChanges::default();
+                changes.commit(&lu, 1.);
+                lu.update_jacobian(1., &values, iter, &mut changes)?;
+                assert_eq!(changes.columns, changed);
                 assert!((1..=BLOCK as u64).contains(&(lu.stats.updated_columns - before)));
                 fresh.factor(&values)?;
                 assert!(!lu.fallback && !fresh.fallback);

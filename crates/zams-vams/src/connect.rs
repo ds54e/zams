@@ -154,8 +154,8 @@ pub(crate) fn parameters(
     overrides: &[(String, Expr)],
 ) -> Result<ParameterValues, Diagnostic> {
     let mut values = Parameters::new();
-    let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters| {
-        let number = fold_constant(expr, values).map_err(|err| {
+    let evaluate = |name: &str, ty: Option<&str>, expr: &Expr, values: &Parameters, given| {
+        let mut number = fold_constant(expr, values).map_err(|err| {
             err.diagnostic(
                 if ty == Some("integer") {
                     "VAMS-ELAB007"
@@ -165,11 +165,13 @@ pub(crate) fn parameters(
                 format!("cannot resolve connectmodule parameter '{name}'"),
             )
         })?;
+        // An alias has its own override status, independent of the RHS.
+        number.given = Some(given);
         number.declared(ty, name, expr.span())
     };
     let declarations = module.map_or(&[][..], |cm| cm.decl.params.as_slice());
     for p in declarations {
-        let number = evaluate(&p.name, p.ty.as_deref(), &p.default, &values)?;
+        let number = evaluate(&p.name, p.ty.as_deref(), &p.default, &values, false)?;
         values.insert(p.name.clone(), number);
     }
     let mut explicit = BTreeMap::new();
@@ -177,7 +179,7 @@ pub(crate) fn parameters(
         let ty = module
             .and_then(|cm| cm.params.get(name.as_str()))
             .and_then(|p| p.ty.as_deref());
-        let number = evaluate(name, ty, expr, &values)?;
+        let number = evaluate(name, ty, expr, &values, true)?;
         values.insert(name.clone(), number);
         explicit.entry(name.as_str()).or_insert(expr.span());
         // Later overrides may read a default derived from this one. Refresh
@@ -186,7 +188,7 @@ pub(crate) fn parameters(
             if explicit.contains_key(p.name.as_str()) {
                 continue;
             }
-            match evaluate(&p.name, p.ty.as_deref(), &p.default, &values) {
+            match evaluate(&p.name, p.ty.as_deref(), &p.default, &values, false) {
                 Ok(number) => {
                     values.insert(p.name.clone(), number);
                 }
@@ -393,6 +395,11 @@ fn voltage_guard<'a>(
                 level: 0.,
             })
         }
+        Expr::Unary {
+            op: UnaryOp::Pos,
+            expr,
+            ..
+        } => voltage_guard(expr, cm, values),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
@@ -620,11 +627,13 @@ impl Behavior {
                 }
                 // Evaluate the two logic states with the same numeric kinds
                 // and overrides as parameter folding, including ternaries.
+                // An auxiliary logic input may precede the data port.
                 let input = cm
                     .ports
                     .iter()
                     .find(|p| {
                         p.endpoint_dir() != Some(PortDir::Output)
+                            && references(&args[0], &p.name)
                             && p.discipline
                                 .as_deref()
                                 .is_some_and(|d| disciplines.is_logic(d))
@@ -692,6 +701,24 @@ impl Behavior {
             _ => return Err(unsupported(cm.span)),
         }
         Ok(())
+    }
+}
+
+fn references(expr: &Expr, port: &str) -> bool {
+    match expr {
+        Expr::Ident(id, _) => id == port,
+        Expr::Unary { expr, .. } => references(expr, port),
+        Expr::Binary { lhs, rhs, .. } => references(lhs, port) || references(rhs, port),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => [cond, then_expr, else_expr]
+            .iter()
+            .any(|e| references(e, port)),
+        Expr::Call { args, .. } => args.iter().any(|e| references(e, port)),
+        _ => false,
     }
 }
 

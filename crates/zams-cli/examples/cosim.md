@@ -669,6 +669,8 @@ the sense reference defaults to the drive’s `return`. The split pin
 names `v_out`, `r_out`, `g_out`, `j_out` and `v_in` are also accepted for
 `port`, `r_port`, `g_port`, `j_port` and `sense_port`, respectively.
 
+### Scalar EEnet drivers
+
 For a scalar SystemVerilog electrical net, map the top-level port once.
 The CLI compiles the backend's `zams_ee_pkg` package before the DUT when
 the map contains UDN pins.
@@ -691,10 +693,27 @@ endmodule
 
 Use a scalar ANSI `inout EEnet` or a literal `interconnect` in the top
 port list. The CLI specializes mapped interconnects in a temporary copy.
-Pass enable directly to the helpers. Xezim 0.11.7 can silently zero
-struct-valued `?:` expressions. Zero enable releases the driver.
+Zero enable releases the driver.
 Unknown enable, nonfinite active values, nonpositive active resistance
 and duplicate host drivers fail the settled exchange.
+
+Native Xezim 0.11.8 and later can select between struct-valued drivers
+with `?:`. For example, this switches between a voltage source and a
+current sink.
+
+```systemverilog
+assign pad = en ? ee_thv(1, 1.2, 50.0) : ee_isrc(1, -1e-6);
+```
+
+With portable lowering (`"portable_udn": true` or Icarus), older Xezim
+releases or an unknown version, the CLI reports `COSIM-UDN-TERNARY`.
+Use two assignments with complementary enables for a binary selector.
+Scalar `?:` expressions inside helper arguments remain supported.
+
+```systemverilog
+assign pad = ee_thv(en, 1.2, 50.0);
+assign pad = ee_isrc(!en, -1e-6);
+```
 
 The harness supplies the sole `EE_HOST` voltage from the analog solve.
 Each enabled Thevenin source adds `1/R` and `V/R` to `pad.G` and `pad.J`.
@@ -707,8 +726,8 @@ and `r(pad__j)` for voltage, conductance and current.
 For `io_udn` on Icarus, the CLI lowers direct `assign` statements using
 `ee_thv` or `ee_isrc` and reads of `.V`, `.G` and `.J` in a temporary copy
 of the top module. Use Xezim for native nettype resolution across module
-boundaries. On Xezim 0.11.7, VPI can leave resolved nets at zero, so
-`--sync auto` selects SV for UDN pins except at 1 fs, which requires VPI.
+boundaries. Xezim 0.11.8 can still leave native UDNs at zero over VPI.
+For native UDNs, `--sync auto` selects SV except at 1 fs, which requires VPI.
 
 ### Fixed EEnet arrays and a dual-LDO power mux
 
@@ -727,8 +746,9 @@ parameter default. Sizes range from 1 to 256. A single-entry `nodes`
 still requires an array. The same rules apply to `interconnect`.
 Each element has its own resolver, host and probes such as `r(pad[0])`,
 `r(pad[0]__g)` and `r(pad[0]__j)`. The drive probes show targets.
-The physical conductance and current slew over `tr_ps`. On Xezim 0.11.7
-the CLI creates a local EEnet array in a temporary copy of the top and
+The physical conductance and current slew over `tr_ps`. Xezim 0.11.8
+still returns NaNs on child reads of unpacked EEnet inout arrays.
+The CLI creates a local EEnet array in a temporary copy of the top and
 passes host voltage bits through generated inputs. This keeps the resolved
 voltage visible to the DUT. Keep array declarations literal in the source.
 

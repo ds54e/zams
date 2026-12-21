@@ -216,6 +216,145 @@ fn variance(samples: &[Vec<f64>]) -> f64 {
         / n
 }
 
+const WINDOW_LEN: usize = 1024;
+const WINDOW_COUNT: usize = 64;
+const BURN_IN: usize = 128;
+const BINS: std::ops::Range<usize> = 3..13;
+
+// Compare every printed time and voltage, including startup, before using
+// the stationary part of the serial waveform for statistical checks.
+fn deterministic_trace(bench: &Bench, deck: &str, args: &[&str], dt: f64) -> Vec<Vec<f64>> {
+    let samples = BURN_IN + WINDOW_COUNT * WINDOW_LEN;
+    let deck = format!("{deck}\n.tran {dt:e} {:e}", dt * samples as f64);
+    let run = |threads| {
+        bench.cli(
+            &deck,
+            "sim",
+            &[PROBE, args, &["--threads", threads]].concat(),
+        )
+    };
+    let mut serial = run("1");
+    let parallel = run("4");
+    assert_eq!(serial.len(), samples);
+    assert_eq!(parallel.len(), serial.len());
+    for (i, (a, b)) in serial.iter().zip(parallel).enumerate() {
+        assert_eq!((a.len(), b.len()), (2, 2));
+        assert!((a[0] / dt - (i + 1) as f64).abs() < 1e-8, "off grid at {i}");
+        for j in 0..2 {
+            assert!(a[j].is_finite());
+            assert_eq!(a[j].to_bits(), b[j].to_bits(), "row {i}, column {j}");
+        }
+    }
+    serial.split_off(BURN_IN)
+}
+
+// One-sided periodogram in V²/Hz. A periodic Hann has sum of squares 3N/8.
+// Evaluate only the requested DFT bins, all strictly between DC and Nyquist.
+fn bin_psd(rows: &[Vec<f64>], dt: f64, k: usize) -> f64 {
+    let kernel: Vec<_> = (0..WINDOW_LEN)
+        .map(|i| {
+            let angle = 2. * PI * i as f64 / WINDOW_LEN as f64;
+            let (sin, cos) = (k as f64 * angle).sin_cos();
+            super::Z::new(cos, -sin) * (0.5 - 0.5 * angle.cos())
+        })
+        .collect();
+    let mut power = 0.;
+    let (windows, remainder) = rows.as_chunks::<WINDOW_LEN>();
+    assert!(remainder.is_empty());
+    for window in windows {
+        let mut sum = super::Z::default();
+        for (row, &weight) in window.iter().zip(&kernel) {
+            sum += weight * row[1];
+        }
+        power += sum.abs().powi(2);
+    }
+    2. * dt * power / (0.375 * rows.len() as f64)
+}
+
+// An exponential periodogram ordinate has unit relative standard deviation.
+// Allow two bins per independent estimate for Hann correlation (variance
+// inflation 1 + 2*(2/3)² + 2*(1/6)²), even for widely spaced bins.
+fn psd_relative_sigma() -> f64 {
+    (2. / (WINDOW_COUNT * BINS.len()) as f64).sqrt()
+}
+
+#[test]
+fn rc_white_kt_over_c_psd_plateau_and_waveform_determinism() {
+    let bench = Bench::new("trannoise-white-spectrum");
+    let deck = "thermal RC
+R1 out 0 1k
+C1 out 0 1p
+.options method=trbdf2
+.trannoise fmax=2g seed=5461";
+    let (r, c, dt) = (1000., 1e-12, 0.25e-9);
+    let kt = 1.380649e-23 * 300.15;
+    let rows = deterministic_trace(&bench, deck, &[], dt);
+    // At the hold edges the RC is an AR(1) with rho = exp(-dt/RC).
+    // Squared samples correlate as rho^(2k), giving N_eff = N tanh(dt/RC).
+    // The exact held variance differs from kT/C by tanh(h/2)/(h/2) - 1.
+    let h = dt / (r * c);
+    let variance_sigma = (2. / (rows.len() as f64 * h.tanh())).sqrt();
+    let hold_loss = 1. - (h / 2.).tanh() / (h / 2.);
+    let measured = variance(&rows);
+    assert!(
+        (measured / (kt / c) - 1.).abs() < hold_loss + 5. * variance_sigma,
+        "variance={measured:e}, kT/C={:e}, relative sigma={variance_sigma}",
+        kt / c
+    );
+
+    // Below 0.30 of the pole, remove the small RC roll-off to estimate S(0).
+    let plateau = BINS
+        .map(|k| {
+            let f = k as f64 / (WINDOW_LEN as f64 * dt);
+            bin_psd(&rows, dt, k) * (1. + (2. * PI * f * r * c).powi(2))
+        })
+        .sum::<f64>()
+        / BINS.len() as f64;
+    let expected = 4. * kt * r;
+    assert!(
+        (plateau / expected - 1.).abs() < 5. * psd_relative_sigma(),
+        "one-sided RC plateau={plateau:e}, 4kTR={expected:e}"
+    );
+}
+
+#[test]
+fn flicker_psd_slope_and_waveform_determinism() {
+    let bench = Bench::new("trannoise-flicker-spectrum");
+    std::fs::write(
+        bench.0.join("pink.va"),
+        "module pink(inout electrical out); analog I(out) <+ flicker_noise(1e-14,1); endmodule",
+    )
+    .unwrap();
+    let deck = "flicker into 1k
+R1 out 0 1k
+.trannoise fmax=500k seed=31 flicker=yes";
+    let dt = 1e-6;
+    let rows = deterministic_trace(&bench, deck, &["--typed-vams", "pink.va"], dt);
+    // Compare identical bin patterns a decade apart. Weight both by the
+    // lower frequency to give every pair equal expected weight for 1/f.
+    // R² * 1e-14 = 1e-8 V², well above thermal noise throughout both bands.
+    let band = |factor: usize| {
+        let weighted = BINS.map(|k| {
+            let f = k as f64 / (WINDOW_LEN as f64 * dt);
+            f * bin_psd(&rows, dt, factor * k)
+        });
+        weighted.sum::<f64>() / BINS.len() as f64
+    };
+    let low = band(1);
+    let high = band(10);
+    let slope = (high / low).log10();
+    // Propagate the two independent band errors through log10(high/low).
+    let slope_sigma = 2_f64.sqrt() * psd_relative_sigma() / std::f64::consts::LN_10;
+    assert!(
+        (low / 1e-8 - 1.).abs() < 5. * psd_relative_sigma(),
+        "f S(f)={low:e}"
+    );
+    assert!(
+        (slope + 1.).abs() < 5. * slope_sigma,
+        "slope={slope}, low={low:e}, high={high:e}"
+    );
+}
+
 #[test]
 fn rc_kt_over_c_and_two_held_spectra() {
     let bench = Bench::new("trannoise-rc");

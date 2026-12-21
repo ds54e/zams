@@ -2,8 +2,9 @@
 //! Node indices and register operands are bound during elaboration. Parameters are
 //! resolved in the defining instance. Each contribution retains its branch orientation.
 //! The scalar subset includes arithmetic, powers, exp, ln, sqrt, sin, cos,
-//! tanh and limexp. `ddx(e, V(p))` differentiates a smooth scalar expression
-//! before voltage seeding, so current and charge Jacobians include its second
+//! sinh, cosh, tanh, limexp, atan2, hypot, abs, min and max.
+//! `ddx(e, V(p))` differentiates a smooth scalar expression before voltage
+//! seeding, so current and charge Jacobians include its second
 //! partials. Time-differentiated quantities may be added, subtracted and
 //! scaled by time-independent constants. `$vt` and `$temperature` are constant at a deck point.
 //! With an explicit temperature, `$vt(T)` follows the value and derivatives of T.
@@ -164,6 +165,10 @@ enum Unary {
     Sin,
     Cos,
     Tanh,
+    TanhSlope,
+    Sinh,
+    Cosh,
+    Abs,
 }
 
 impl Unary {
@@ -175,9 +180,36 @@ impl Unary {
             "sin" => Self::Sin,
             "cos" => Self::Cos,
             "tanh" => Self::Tanh,
+            "sinh" => Self::Sinh,
+            "cosh" => Self::Cosh,
+            "abs" => Self::Abs,
             _ => return None,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinaryMath {
+    Atan2,
+    Hypot,
+    Min,
+    Max,
+}
+
+impl BinaryMath {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "atan2" => Self::Atan2,
+            "hypot" => Self::Hypot,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            _ => return None,
+        })
+    }
+}
+
+pub(crate) fn is_binary_math(name: &str) -> bool {
+    name == "pow" || BinaryMath::named(name).is_some()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -208,6 +240,7 @@ enum Op {
     Laplace(usize),
     Unary(Unary, usize),
     Binary(Binary, usize, usize),
+    Math(BinaryMath, usize, usize),
     Integer(IntegerOp, usize, usize),
     /// Domain-aware scalar partials used by the symbolic power rule.
     PowSlope(PowPartial, usize, usize),
@@ -218,11 +251,35 @@ enum Op {
 }
 
 impl Op {
+    // Operand registers only. State and filter indices refer to separate tables.
+    fn operands(self) -> impl Iterator<Item = usize> {
+        let (slots, count) = match self {
+            Self::Select { cond, yes, no } => ([cond, yes, no], 3),
+            Self::Math(_, a, b)
+            | Self::Binary(_, a, b)
+            | Self::Integer(_, a, b)
+            | Self::PowSlope(_, a, b) => ([a, b, 0], 2),
+            Self::Guard { cond: a, .. } | Self::Unary(_, a) | Self::LimExp { arg: a, .. } => {
+                ([a, 0, 0], 1)
+            }
+            Self::Constant(_)
+            | Self::ThermalVoltage
+            | Self::Temperature
+            | Self::Voltage(..)
+            | Self::State(_)
+            | Self::Delayed(_)
+            | Self::Laplace(_) => ([0; 3], 0),
+        };
+        slots.into_iter().take(count)
+    }
+
     fn constant_value(self, value: impl Fn(usize) -> Option<f64>) -> Option<f64> {
         let result = match self {
             Self::Constant(x) => x,
             Self::Unary(f, a) => f.value(value(a)?),
             Self::Binary(f, a, b) => f.value(value(a)?, value(b)?),
+            Self::Math(f, a, b) => f.value(value(a)?, value(b)?),
+            Self::PowSlope(f, a, b) => f.value(value(a)?, value(b)?),
             Self::Integer(op, a, b) => op.value(value(a)?, value(b)?),
             _ => return None,
         };
@@ -242,6 +299,8 @@ impl Op {
                         },
                     _
                 )
+                | Self::Unary(Unary::Abs, _)
+                | Self::Math(BinaryMath::Min | BinaryMath::Max, ..)
                 | Self::Binary(Eq | Ne | Lt | Le | Gt | Ge | And | Or, ..)
         )
     }
@@ -402,9 +461,7 @@ pub(crate) fn check_analog_call(
     let count = args.len();
     let native = code == "VAMS-TYPE001";
     let (signature, expected) = match (name, count) {
-        ("ddt", 1..=2) | ("idt", 1..=4) | ("absdelay", 2..=3) | ("laplace_nd", 3..=4) => {
-            return Ok(())
-        }
+        ("ddt", 1..=2) | ("idt", 1..=4) | ("absdelay", 2..=3) => return Ok(()),
         ("ddt", _) if native => ("ddt", "one argument"),
         ("idt", _) if native => ("idt(u)", "exactly one argument"),
         ("absdelay", _) if native => ("absdelay(u, td)", "two arguments"),
@@ -414,12 +471,28 @@ pub(crate) fn check_analog_call(
             "one to four arguments",
         ),
         ("absdelay", _) => ("absdelay(input, td [, maxdelay])", "two or three arguments"),
-        ("laplace_nd", _) => {
+        (_, _) if is_laplace(name) && !(3..=4).contains(&count) => {
             return Err(error(span, format!(
                 "expected {name}(input, numerator, denominator [, abstol]) with three or four arguments, got {count}"
             )));
         }
-        ("cross", 1..=4) | ("timer", 1..=2) => {
+        ("analysis", 0) => (name, "at least one analysis name"),
+        ("analysis", _) => {
+            if let Some(bad) = args
+                .iter()
+                .find(|arg| !matches!(arg, Expr::StringLit(s, _) if !s.is_empty()))
+            {
+                return Err(Diagnostic::error(
+                    code,
+                    bad.span(),
+                    "analysis expects nonempty string names",
+                ));
+            }
+            return Ok(());
+        }
+        ("transition", _) if !(1..=4).contains(&count) => (name, "one to four arguments"),
+        ("slew", _) if !(1..=3).contains(&count) => (name, "one to three arguments"),
+        ("cross", 1..=4) | ("above", 1..=3) | ("timer", 1..=2) => {
             return Err(Diagnostic::error(
                 code,
                 span,
@@ -427,6 +500,7 @@ pub(crate) fn check_analog_call(
             ));
         }
         ("cross", _) => (name, "one to four arguments"),
+        ("above", _) => (name, "one to three arguments"),
         ("timer", _) => (name, "one or two arguments"),
         _ => return Ok(()),
     };
@@ -910,9 +984,10 @@ impl TypedAnalogIr {
                         col == Some(self.nodes.len() + self.integrators.len() + site)
                     }
                     Op::Unary(_, arg) | Op::LimExp { arg, .. } => depends[arg],
-                    Op::Binary(_, a, b) | Op::Integer(_, a, b) | Op::PowSlope(_, a, b) => {
-                        depends[a] || depends[b]
-                    }
+                    Op::Math(_, a, b)
+                    | Op::Binary(_, a, b)
+                    | Op::Integer(_, a, b)
+                    | Op::PowSlope(_, a, b) => depends[a] || depends[b],
                 };
             }
             for (cols, row) in inputs.iter_mut().zip(&self.contributions) {
@@ -1637,12 +1712,16 @@ impl TypedAnalogIr {
         if is_laplace(name) {
             return self.laplace(name, args, scope, span);
         }
-        if name == "pow" {
+        if is_binary_math(name) {
             let [a, b] = args else {
                 return Err(error(span, arity(name, "two arguments", args.len())));
             };
             let a = self.lower_expr(a, scope)?;
             let b = self.lower_expr(b, scope)?;
+            if let Some(op) = BinaryMath::named(name) {
+                let slot = self.emit(Op::Math(op, a.scalar_arg(span)?, b.scalar_arg(span)?), span);
+                return Ok(Parts::scalar(slot, a.constant && b.constant));
+            }
             // The math function pow() always uses real arithmetic.
             return self.binary(Binary::Pow, a.with_kind(NumericKind::Real), b, span);
         }
@@ -1821,16 +1900,50 @@ impl TypedAnalogIr {
                                 let sin = self.emit(Op::Unary(Unary::Sin, a), loc);
                                 self.emit(Op::Unary(Unary::Neg, sin), loc)
                             }
-                            Unary::Tanh => {
-                                let yy = self.diff_binary(Binary::Mul, i, i, loc);
-                                self.diff_binary(Binary::Sub, one, yy, loc)
-                            }
+                            Unary::Tanh => self.emit(Op::Unary(Unary::TanhSlope, a), loc),
+                            Unary::Sinh => self.emit(Op::Unary(Unary::Cosh, a), loc),
+                            Unary::Cosh => self.emit(Op::Unary(Unary::Sinh, a), loc),
+                            Unary::Abs | Unary::TanhSlope => unreachable!(),
                             Unary::Not
                             | Unary::BitNot
                             | Unary::IntegerNeg
                             | Unary::Round { .. } => unreachable!(),
                         };
                         self.diff_binary(Binary::Mul, da, slope, loc)
+                    }
+                }
+                Op::Math(op, a, b) => {
+                    let (da, db) = (d(a), d(b));
+                    if da == 0 && db == 0 {
+                        0
+                    } else {
+                        // Normalize before multiplication to avoid squaring large voltages.
+                        let radius = match op {
+                            BinaryMath::Hypot => i,
+                            BinaryMath::Atan2 => {
+                                // As in the VM, use half the radius and compensate
+                                // for both divisions in the angular derivative.
+                                let half = self.emit(Op::Constant(0.5), loc);
+                                let x = self.diff_binary(Binary::Mul, half, a, loc);
+                                let y = self.diff_binary(Binary::Mul, half, b, loc);
+                                self.emit(Op::Math(BinaryMath::Hypot, x, y), loc)
+                            }
+                            BinaryMath::Min | BinaryMath::Max => unreachable!(),
+                        };
+                        let u = self.diff_binary(Binary::Div, a, radius, loc);
+                        let v = self.diff_binary(Binary::Div, b, radius, loc);
+                        if matches!(op, BinaryMath::Hypot) {
+                            let x = self.diff_binary(Binary::Mul, u, da, loc);
+                            let y = self.diff_binary(Binary::Mul, v, db, loc);
+                            self.diff_binary(Binary::Add, x, y, loc)
+                        } else {
+                            let x = self.diff_binary(Binary::Mul, v, da, loc);
+                            let y = self.diff_binary(Binary::Mul, u, db, loc);
+                            let cross = self.diff_binary(Binary::Sub, x, y, loc);
+                            let quarter = self.emit(Op::Constant(0.25), loc);
+                            let cross = self.diff_binary(Binary::Mul, quarter, cross, loc);
+                            self.diff_binary(Binary::Div, cross, radius, loc)
+                        }
                     }
                 }
                 Op::Binary(op, a, b) => {
@@ -1895,9 +2008,10 @@ impl TypedAnalogIr {
                 match self.ops[i].0 {
                     Op::Constant(_) | Op::ThermalVoltage | Op::Temperature => (),
                     Op::Unary(_, a) => pending.push(a),
-                    Op::Binary(_, a, b) | Op::Integer(_, a, b) | Op::PowSlope(_, a, b) => {
-                        pending.extend([a, b])
-                    }
+                    Op::Math(_, a, b)
+                    | Op::Binary(_, a, b)
+                    | Op::Integer(_, a, b)
+                    | Op::PowSlope(_, a, b) => pending.extend([a, b]),
                     _ => return false,
                 }
             }

@@ -297,7 +297,7 @@ fn reference_samples(
     let dim = x[0].len();
     let mut scale = vec![vec![0.; dim]; x.len() + 1];
     scale[0] = system.dc_drive.iter().map(|v| v.abs()).collect();
-    scale[system.drive_bin] = system.drive.iter().map(|z| z.abs()).collect();
+    scale[system.drive_bin] = system.drive[0].iter().map(|z| z.abs()).collect();
     let mut roundoff = vec![(0_f64, 0_f64); dim];
     if mode != SampleMode::LineSearch {
         for h in 1..x.len() {
@@ -461,8 +461,7 @@ fn reference_newton(
         let mut grid = PhaseGrid::default();
         let samples = reference_samples(system, x, mode, &mut grid)?;
         let mut e = system.balance_samples(x, 1., x.len() - 1, None, samples, &mut grid)?;
-        let bin = system.drive_bin;
-        let forced = driven.forced_balance(&x[bin], 1., &mut e.residual[bin], 1e-11)?;
+        let forced = driven.forced_balance(x, 1., &mut e.residual, 1e-11)?;
         Ok::<_, crate::api::AmsError>((e, forced))
     };
     let mut guard = NewtonGuard::default();

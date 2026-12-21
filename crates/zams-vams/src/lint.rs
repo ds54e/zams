@@ -1224,7 +1224,7 @@ impl AnalogScope<'_, '_> {
                 // calls may take strings of their own (e.g. noise labels).
                 let numeric_for = if stateful {
                     Some(name.as_str())
-                } else if crate::typed::is_unary_math(name) || name == "pow" {
+                } else if crate::typed::is_unary_math(name) || crate::typed::is_binary_math(name) {
                     numeric_for
                 } else {
                     None
@@ -1658,6 +1658,11 @@ mod tests {
             ("idt(1,2,3,4,5)", "got 5"),
             ("absdelay(1)", "got 1"),
             ("laplace_nd(1,{1})", "got 2"),
+            ("laplace_zp(1,{})", "got 2"),
+            ("slew()", "got 0"),
+            ("transition()", "got 0"),
+            ("above()", "got 0"),
+            ("above(V(p))", "event guard"),
             ("cross()", "got 0"),
             ("timer(0,1,2)", "got 3"),
             ("cross(V(p))", "event guard"),

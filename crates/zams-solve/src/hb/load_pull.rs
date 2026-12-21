@@ -198,7 +198,7 @@ impl Circuit {
         let (mut driven, mut x) = self.driven_hb(f0, k, self.hb_transient_control)?;
         let system = &mut driven.system;
         system.load = Some(load);
-        system.drive.push(Z::default());
+        system.drive[0].push(Z::default());
         system.dc_drive.push(0.);
         for block in &mut x {
             block.push(Z::default());
@@ -225,7 +225,7 @@ impl Circuit {
             }
         } else {
             set_radius(&mut driven.system, 1.);
-            x[1] = driven.linear_fundamental(&mut blocks)?;
+            driven.linear_drives(&mut blocks, &mut x)?;
         }
         driven.restore_open_bias(&mut x[0]);
         driven.verify(&x)?;

@@ -1,6 +1,302 @@
 use super::*;
 
 #[test]
+fn gear2_skips_trap_ringing_on_a_rate_and_voltage_reversal() -> Result<()> {
+    let c = crate::parse_netlist("R1 a 0 1\nC1 a 0 1\n.ic V(a)=1")?;
+    let a = c.node("a").unwrap();
+    for reduced in [false, true] {
+        // Isolate ringing from truncation control at four time constants
+        // per step. Leave the reduced controller free to retry. BE gives
+        // 1/5, then BDF2 gives -1/55.
+        let mut sim = Simulator::new(
+            c.worker_clone()?,
+            Config {
+                method: Method::Gear2,
+                reduced_newton: reduced,
+                reduced_step_control: reduced,
+                initial_step: 4.,
+                min_step: if reduced { 1e-12 } else { 4. },
+                max_step: 4.,
+                trtol: Some(1e6),
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )?;
+        assert_eq!(sim.step(4.)?.0.method, Method::BackwardEuler);
+        let rate = sim.accepted.qdot[a.0];
+        let step = sim.step(8.)?.0;
+        assert_eq!(step.method, Method::Gear2);
+        assert!(opposed(step.first[a.0], step.last[a.0]));
+        assert!(opposed(rate, sim.accepted.qdot[a.0]));
+        assert!((step.last[a.0] + 1. / 55.).abs() < 1e-10);
+        assert!(sim.scratch.ringing_rows.is_none());
+        assert_eq!(sim.stats.rejection_reasons.ringing, 0);
+        assert_eq!(sim.stats.rejected, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_ladder_holds_in_budget_and_limits_growth_after_a_peak() -> Result<()> {
+    let mut sim = simulator(Config {
+        step_ladder: true,
+        reduced_newton: true,
+        reduced_step_control: true,
+        ..Default::default()
+    })?;
+    sim.controller.previous_error = 0.01;
+    assert_eq!(sim.charge_pi_growth(1.), 1.);
+    assert!(sim.charge_pi_growth(1.2) < 1.);
+    assert_eq!(sim.charge_pi_growth(0.01), 2.);
+    sim.controller.previous_error = 1.;
+    assert_eq!(sim.charge_pi_growth(0.01), STEP_RUNGS[3]);
+    Ok(())
+}
+
+#[test]
+fn reduced_tr_bdf2_reuses_stage_one_lu_on_a_slow_ramp() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_resistor()?;
+    let input = b.node("in");
+    let mid = b.node("mid");
+    let out = b.node("out");
+    b.voltage(input, GROUND, Source::Pwl(vec![(0., 1.), (1., 1.001)]));
+    b.resistor(input, mid, 100.);
+    b.resistor(mid, out, 100.);
+    b.add_osdi_instance("resistor", &[], &[], &[], &[out, GROUND], 25.)?;
+    let circuit = b.build()?;
+    let run = |reduced_step_control, osdi_workers| -> Result<_> {
+        let h = 1. / 16.;
+        let mut sim = Simulator::new(
+            circuit.worker_clone()?,
+            Config {
+                method: Method::TrBdf2,
+                backend: Backend::Sparse,
+                reduced_newton: true,
+                reduced_step_control,
+                chord_depth: 3,
+                osdi_workers,
+                initial_step: h,
+                max_step: h,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        // With the ladder off every stage one starts cold. One iteration
+        // per stage makes a reused endpoint LU an entry chord.
+        sim.advance(2. * h)?;
+        let before = sim.circuit.newton_timing().newton_iters_total();
+        let s = sim.step(1.)?.0;
+        let timing = sim.circuit.newton_timing();
+        assert_eq!(timing.condensed_rows, 1);
+        assert_eq!(timing.condense_fallbacks, 0);
+        assert_eq!(timing.newton_iters_total() - before, 2);
+        let movement = s.last[input.0] - s.stage[input.0];
+        assert!(movement > 1e-5 && movement < 1e-3);
+        assert_eq!(s.last[input.0], 1. + 0.001 * s.end);
+        // Both predictors now fit the same-k entry window.
+        assert!(sim.stats.last_linear.reused_factor);
+        Ok(sim.trajectory_hash)
+    };
+    for control in [false, true] {
+        let expected = run(control, 1)?;
+        for workers in [12, 20] {
+            assert_eq!(run(control, workers)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tr_bdf2_reuses_a_valid_tangent_across_a_large_drive_change() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_resistor()?;
+    let input = b.node("in");
+    b.voltage(input, GROUND, Source::Pwl(vec![(0., 0.), (1., 1.)]));
+    b.add_osdi_instance("resistor", &[], &[], &[], &[input, GROUND], 25.)?;
+    // Make the stamp change at each stage. A purely linear shunt would
+    // hit the identical-matrix cache even with chords disabled.
+    b.diode(GROUND, input, 1e-9, 1.);
+    let circuit = b.build()?;
+    let run = |chord_depth, osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::TrBdf2,
+            backend: Backend::Sparse,
+            chord_depth,
+            osdi_workers,
+            initial_step: 1. / 32.,
+            max_step: 1. / 32.,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+        // Compare steady-state work after startup and symbolic analysis.
+        sim.advance(2. / 32.)?;
+        let before = sim.circuit.sparse_calls().1;
+        let iters = sim.circuit.newton_timing().newton_iters_total();
+        while sim.time < 1. {
+            let s = sim.step(1.)?.0;
+            assert!(s.last[input.0] - s.stage[input.0] > 0.01);
+            assert_eq!(s.last[input.0], s.end);
+        }
+        assert_eq!(sim.stats.rejected, 0);
+        Ok((
+            sim.circuit.sparse_calls().1 - before,
+            sim.circuit.newton_timing().newton_iters_total() - iters,
+            sim.circuit.entry_chords(),
+            sim.trajectory_hash,
+        ))
+    };
+    let fresh = run(1, 1)?;
+    let reused = run(3, 1)?;
+    eprintln!("ramp fresh {fresh:?}, entry chords {reused:?}");
+    assert_eq!(reused.2, 32);
+    assert!(fresh.0 > 0);
+    assert!(2 * reused.0 <= fresh.0, "{fresh:?} vs {reused:?}");
+    assert!(reused.1 <= fresh.1);
+    assert_eq!(reused.3, fresh.3);
+    for workers in [12, 20] {
+        assert_eq!(run(3, workers)?, reused);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_gear_launch_and_pi_history_replay_across_pwl_edges() -> Result<()> {
+    let circuit = crate::parse_netlist(
+        "V1 in 0 PWL(0 0 1n 0 1.2n 1 3n 1 3.2n 0)\nR1 in out 1k\nC1 out 0 1p",
+    )?;
+    let make = |osdi_workers| {
+        Simulator::new(
+            circuit.worker_clone()?,
+            Config {
+                method: Method::Gear2,
+                reduced_newton: true,
+                reduced_step_control: true,
+                step_ladder: true,
+                chord_depth: 3,
+                osdi_workers,
+                max_step: 9e-11,
+                initial_step: 2e-12,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let trace = |sim: &mut Simulator| -> Result<_> {
+        let mut bits = Vec::new();
+        let mut launches = 0;
+        while sim.time < 5e-9 {
+            let corner = sim.circuit.is_corner(sim.time);
+            let step = sim.step(5e-9)?.0;
+            assert!(step.end - step.start <= sim.config.max_step);
+            if corner {
+                assert_eq!(step.method, Method::TrBdf2);
+                assert_eq!(sim.controller.charge_history.len(), 1);
+                launches += 1;
+            } else {
+                assert_eq!(step.method, Method::Gear2);
+            }
+            bits.push((
+                sim.trajectory_hash,
+                sim.controller.next_h.to_bits(),
+                sim.controller.previous_error.to_bits(),
+                sim.stats.rejected,
+            ));
+        }
+        assert_eq!(launches, 4);
+        assert_eq!(sim.stats.rejection_reasons.ringing, 0);
+        Ok(bits)
+    };
+    let mut live = make(1)?;
+    live.advance(1e-9)?;
+    let mut disk = Vec::new();
+    live.save_analog(&mut disk)?;
+    let checkpoint = live.checkpoint(&[])?;
+    let expected = trace(&mut live)?;
+    live.restart_analog(&disk[..])?;
+    assert_eq!(trace(&mut live)?, expected);
+    for workers in [12, 20] {
+        let mut cold = make(workers)?;
+        cold.resume(&checkpoint)?;
+        assert_eq!(trace(&mut cold)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_pwl_lookahead_splits_the_last_two_steps_and_resolves_the_ramp() -> Result<()> {
+    let circuit = crate::parse_netlist("V1 in 0 PWL(0 0 1.95 0 2 1)\nR1 in out 1k\nC1 out 0 1m")?;
+    for reduced_step_control in [false, true] {
+        let mut sim = Simulator::new(
+            circuit.worker_clone()?,
+            Config {
+                method: Method::TrBdf2,
+                reduced_newton: true,
+                reduced_step_control,
+                initial_step: 1.,
+                max_step: 1.,
+                step_ladder: true,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let first = sim.step(3.)?.0;
+        assert_eq!(first.end, if reduced_step_control { 0.975 } else { 1. });
+        assert_eq!(sim.step(3.)?.0.end, 1.95);
+        if reduced_step_control {
+            let edge = sim.step(3.)?.0;
+            assert!(edge.end <= edge.start + (2. - edge.start) * 0.01);
+            assert_eq!(sim.stats.rejected, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nonlinear_pi_holds_the_retry_size_and_replays_from_disk() -> Result<()> {
+    let mut b = crate::CircuitBuilder::with_mock_resistor()?;
+    let out = b.node("out");
+    b.add_osdi_instance("resistor", &[], &[], &[], &[out, crate::GROUND], 25.)?;
+    b.capacitor(out, crate::GROUND, 1e-12);
+    b.ic(out, 1.);
+    let mut sim = Simulator::new(
+        b.build()?,
+        Config {
+            method: Method::TrBdf2,
+            reduced_newton: true,
+            reduced_step_control: true,
+            step_ladder: true,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            rtol: 1e-6,
+            atol: 1e-10,
+            ..Default::default()
+        },
+        vec![],
+        false,
+    )?;
+    let stop = 1e-9;
+    // Start with a full time constant. The embedded estimate must reject
+    // before accepting and saving the first point of the new stencil.
+    let s = sim.step(stop)?.0;
+    assert!(sim.stats.lte_rejected > 0);
+    assert!(sim.controller.next_h <= s.end - s.start);
+    assert_eq!(sim.controller.previous_error, sim.stats.last_lte.max(1e-12));
+    let mut saved = Vec::new();
+    sim.save_analog(&mut saved)?;
+    sim.advance(stop)?;
+    let expected = (sim.trajectory_hash, sim.stats.rejected);
+    sim.restart_analog(&saved[..])?;
+    sim.advance(stop)?;
+    assert_eq!((sim.trajectory_hash, sim.stats.rejected), expected);
+    Ok(())
+}
+
+#[test]
 fn history_abort_uses_first_strict_crossing_in_stencil_order() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 

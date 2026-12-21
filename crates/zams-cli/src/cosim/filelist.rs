@@ -1,9 +1,7 @@
-//! Ordered, simulator-independent subset of HDL project filelists.
-use crate::Result;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+mod parse;
+use super::map::identifier;
+pub(super) use parse::{validate_define, FileList};
+use std::path::PathBuf;
 
 // Keep canonical paths for filesystem operations and recursion checks. HDL
 // tools expect ordinary drive paths or a UNC path with both leading slashes.
@@ -24,115 +22,11 @@ fn without_verbatim_prefix(path: &str) -> Option<PathBuf> {
     }
 }
 
-#[derive(Default, Debug)]
-pub(super) struct FileList {
-    pub sources: Vec<PathBuf>,
-    pub includes: Vec<PathBuf>,
-    pub defines: Vec<String>,
-}
-
-impl FileList {
-    pub fn read(path: &Path) -> Result<Self> {
-        let mut list = Self::default();
-        list.expand(path, &mut Vec::new())?;
-        Ok(list)
-    }
-
-    fn expand(&mut self, path: &Path, stack: &mut Vec<PathBuf>) -> Result<()> {
-        let path = path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if stack.contains(&path) || stack.len() >= 64 {
-            return Err(
-                format!("recursive or too deeply nested filelist {}", path.display()).into(),
-            );
-        }
-        let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
-        stack.push(path.clone());
-        let base = path.parent().unwrap();
-        for (index, line) in src.lines().enumerate() {
-            self.line(line, base, stack)
-                .map_err(|e| format!("{}:{}: {e}", path.display(), index + 1))?;
-        }
-        stack.pop();
-        Ok(())
-    }
-
-    fn line(&mut self, line: &str, base: &Path, stack: &mut Vec<PathBuf>) -> Result<()> {
-        let mut words = words(line)?.into_iter();
-        while let Some(word) = words.next() {
-            let mut operand = || {
-                words
-                    .next()
-                    .filter(|w| !w.starts_with(['-', '+']))
-                    .ok_or_else(|| format!("missing operand for {word}"))
-            };
-            if word == "-f" {
-                self.expand(&base.join(operand()?), stack)?;
-            } else if let Some(paths) = word.strip_prefix("+incdir+") {
-                for path in paths.split('+') {
-                    if path.is_empty() {
-                        return Err("empty +incdir+ path".into());
-                    }
-                    self.includes.push(base.join(path));
-                }
-            } else if let Some(values) = word.strip_prefix("+define+") {
-                for value in values.split('+') {
-                    self.define(value)?;
-                }
-            } else if word == "-I" {
-                self.includes.push(base.join(operand()?));
-            } else if word == "-D" {
-                self.define(&operand()?)?;
-            } else if let Some(path) = word.strip_prefix("-I") {
-                self.includes.push(base.join(path));
-            } else if let Some(value) = word.strip_prefix("-D") {
-                self.define(value)?;
-            } else if word.starts_with(['-', '+']) {
-                return Err(format!("unsupported filelist option {word:?}").into());
-            } else {
-                self.sources.push(base.join(word));
-            }
-        }
-        Ok(())
-    }
-
-    fn define(&mut self, value: &str) -> Result<()> {
-        let name = value.split_once('=').map_or(value, |(name, _)| name);
-        super::map::identifier(name)?;
-        self.defines.push(value.to_owned());
-        Ok(())
-    }
-}
-
-// Double quotes group whitespace. Leave backslashes and SV literal apostrophes intact.
-fn words(line: &str) -> Result<Vec<String>> {
-    let mut line = line.trim_start();
-    let mut words = Vec::new();
-    while !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
-        let mut quoted = false;
-        let end = line
-            .find(|c: char| {
-                if c == '"' {
-                    quoted = !quoted;
-                }
-                !quoted && c.is_whitespace()
-            })
-            .unwrap_or(line.len());
-        let word = line[..end].replace('"', "");
-        if quoted || word.is_empty() {
-            return Err("unterminated quote or empty filelist argument".into());
-        }
-        words.push(word);
-        line = line[end..].trim_start();
-    }
-    Ok(words)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse::words, *};
+    use crate::Result;
+    use std::{fs, path::Path};
 
     #[test]
     fn tool_arguments_preserve_drive_and_unc_roots() {
@@ -208,6 +102,66 @@ mod tests {
             let err = FileList::read(&path).unwrap_err();
             assert!(err.to_string().contains("bad.f:2:"), "{bad}: {err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_paths_and_literal_plus_signs_survive_nested_lists() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let base = dir.0.canonicalize()?;
+        fs::create_dir(base.join("rtl dir"))?;
+        fs::write(base.join("root.f"), r#"-DW=1 -F rtl\ dir/child.f -D W=3"#)?;
+        fs::write(
+            base.join("rtl dir/child.f"),
+            r#"+incdir+"lib+v1"+other\ headers +define+W=2+SUM="1+2"+STR=\"a\+b\"
+-f further.f \#input\ file.sv // ignored"#,
+        )?;
+        fs::write(base.join("rtl dir/further.f"), "λ.sv")?;
+        let list = FileList::read(&base.join("root.f"))?;
+        assert_eq!(
+            list.sources,
+            ["rtl dir/λ.sv", "rtl dir/#input file.sv"].map(|s| base.join(s))
+        );
+        assert_eq!(
+            list.includes,
+            ["rtl dir/lib+v1", "rtl dir/other headers"].map(|s| base.join(s))
+        );
+        assert_eq!(
+            list.defines,
+            ["W=1", "W=2", "SUM=1+2", r#"STR="a+b""#, "W=3"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_filelist_cycle_and_malformed_arguments_keep_location() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let root = dir.0.join("root.f");
+        let child = dir.0.join("child.f");
+        fs::write(&root, "-F child.f")?;
+        for bad in [
+            "-f root.f",
+            "-F",
+            "bad\0name",
+            "+incdir+ok+",
+            "+define+A++B",
+        ] {
+            fs::write(&child, format!("\n{bad}"))?;
+            let err = FileList::read(&root).unwrap_err().to_string();
+            assert!(
+                err.contains("root.f:1:") && err.contains("child.f:2:"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_windows_directory_separator_is_literal_in_quotes() -> Result<()> {
+        assert_eq!(
+            words(r#"-I "C:\rtl dir\" "\\host\share\src.sv""#)?,
+            ["-I", r"C:\rtl dir\", r"\\host\share\src.sv"]
+        );
         Ok(())
     }
 }

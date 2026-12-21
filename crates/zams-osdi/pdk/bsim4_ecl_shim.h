@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Local C99 simulator services for the UC Berkeley 4.8.3 equations.
+// Local C11 simulator services for the UC Berkeley 4.8.3 equations.
 #ifndef BSIM4_ECL_SHIM_H
 #define BSIM4_ECL_SHIM_H
 #include "osdi.h"
@@ -55,7 +55,7 @@ typedef struct {
     void *size;
     struct sBSIM4instance *instance;
     CKTnode node;
-    bool limit, init, limited;
+    bool limit, init, limited, cutoff;
 } CKTcircuit;
 typedef struct { double real,imag; } SPcomplex;
 // The dense lookup exists only while binding the compact matrix.

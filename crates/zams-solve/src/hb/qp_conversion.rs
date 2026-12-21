@@ -148,7 +148,10 @@ impl Circuit {
             });
         }
 
-        self.hb_drives(orbit.frequencies_hz)?;
+        let orders = coarse.indices.iter().fold([0, 0], |[a, b], &(i, j)| {
+            [a.max(i as usize), b.max(j.unsigned_abs() as usize)]
+        });
+        self.hb_drives(orbit.frequencies_hz, orders)?;
         let mut local = self.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
             return Err(error("QP conversion requires memoryless OSDI instances"));

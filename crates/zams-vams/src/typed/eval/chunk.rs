@@ -151,6 +151,14 @@ impl Vm<'_> {
                 }
                 Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
+                Op::Math(op, a, b) => {
+                    let (a, b) = (registers[a], registers[b]);
+                    let (value, tangent) = op.evaluate(a.value, b.value);
+                    Chunk {
+                        value,
+                        tangent: array::from_fn(|i| tangent(a.tangent[i], b.tangent[i])),
+                    }
+                }
                 Op::PowSlope(partial, a, b) => registers[a].pow_slope(partial, registers[b])?,
                 Op::LimExp { arg, site } => {
                     let x = registers[arg];

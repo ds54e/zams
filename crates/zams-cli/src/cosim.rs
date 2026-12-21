@@ -59,7 +59,7 @@ use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
 
 const HELP: &str =
-    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] (--sv FILE.sv | -f PROJECT.f | --veryl FILE.veryl) --top MODULE --connect MAP.json
+    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] [--veryl FILE.veryl] [-f PROJECT.f] [--sv FILE.sv] --top MODULE --connect MAP.json
        zams cosim --ie-report CONFIG             Print resolved views and IE cards (dry run)
        zams cosim --ie-report --connect MAP.json Print the ACMI boundary table (dry run)
   Add --netlist FILE to resolve embedded IE cards and island ownership as in simulation.
@@ -70,14 +70,19 @@ const HELP: &str =
   --mode event|sampled           Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto             Synchronization (default sv, VPI requires Unix and cc)
   --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
-  --digital-backend icarus|xezim|veryl|celox|cmd
-                                 Defaults to icarus for SV and veryl for Veryl
+  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
+                                 Defaults to icarus for SV, veryl for Veryl and celox for mixed Veryl/SV
+                                 verilator uses native SystemVerilog DPI
+  --digital-engine interp|jit|auto  Execution engine for Veryl, Celox or cmd (Veryl and Celox default to auto)
   --digital-bin PATH             Simulator or runner executable (also ZAMS_DIGITAL_BIN)
   --veryl FILE                   Controller source, Veryl.toml or project directory
                                  Omit sources to use the deck's Veryl view and --top
-  -f PROJECT.f                    Ordered SV sources, nested -f, +incdir+ and +define+
+                                 Combine with --sv or -f for mixed designs (celox or cmd)
+  -f PROJECT.f                   Ordered SV sources before --sv, including nested -f
+                                 Supports +incdir+ and +define+ on Celox, Icarus, Xezim and Verilator
   --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
-                                 Repeat in search order (Icarus, Xezim and Verilator). Alias --include-dir
+                                 Repeat in search order. Alias --include-dir
+  -D, --define NAME[=VALUE]      Define an SV macro (repeatable, default value 1)
   --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
   --wave-grid uniform|adaptive   Event mode defaults to adaptive mesh and exchange rows
                                  Sampled mode uses uniform sample_ps rows (10,000,000 max on any uniform grid)
@@ -1054,14 +1059,14 @@ impl<'a> Circuit<'a> {
         Ok(Some(row))
     }
 
-    fn sense_bits(&self) -> Result<String> {
-        let mut frame = if self.senses.is_empty() {
-            "0".into()
+    fn sense_bits(&self, frame: &mut String) -> Result<()> {
+        frame.clear();
+        if self.senses.is_empty() {
+            frame.push('0');
         } else {
-            self.senses.iter().rev().copied().map(digit).collect()
-        };
-        self.rnm.reply(&mut frame)?;
-        Ok(frame)
+            frame.extend(self.senses.iter().rev().copied().map(digit));
+        }
+        self.rnm.reply(frame)
     }
 
     fn drive(&mut self, tick: SvTick, frame: &str, log: &mut EventLog) -> Result<Settlement> {
@@ -1374,12 +1379,13 @@ impl Grant {
         }
     }
 
-    fn ack(self) -> String {
+    fn ack(self, frame: &mut String) -> &str {
+        frame.clear();
         if self.cause == Cause::Private {
-            format!("-{}", self.tick)
-        } else {
-            self.tick.to_string()
+            frame.push('-');
         }
+        write!(frame, "{}", self.tick).unwrap();
+        frame
     }
 }
 
@@ -1507,18 +1513,39 @@ const DECK_FLAGS: [&str; 6] = [
 ];
 type Flags = BTreeMap<String, String>;
 
+// Repeated definitions share a flag entry through standalone and sweep paths.
+// NUL cannot occur in an argv element, including quoted macro values.
+fn add_defines(flags: &mut Flags, definitions: Vec<String>) -> Result<()> {
+    for value in &definitions {
+        filelist::validate_define(value)?;
+    }
+    if !definitions.is_empty() {
+        flags.insert("--define".into(), definitions.join("\0"));
+    }
+    Ok(())
+}
+
+fn sv_files(flags: &Flags, include_dirs: &[PathBuf]) -> Result<filelist::FileList> {
+    let mut project = match flags.get("-f") {
+        Some(path) => filelist::FileList::read(Path::new(path))?,
+        None => filelist::FileList::default(),
+    };
+    project.sources.extend(flags.get("--sv").map(PathBuf::from));
+    project.includes.extend_from_slice(include_dirs);
+    if let Some(values) = flags.get("--define") {
+        project
+            .defines
+            .extend(values.split('\0').map(str::to_owned));
+    }
+    Ok(project)
+}
+
 fn sv_project(
     flags: &Flags,
     include_dirs: &[PathBuf],
     backend: &Backend,
 ) -> Result<(filelist::FileList, Vec<std::ffi::OsString>)> {
-    let mut project = match flags.get("-f") {
-        Some(path) => filelist::FileList::read(Path::new(path))?,
-        None => filelist::FileList::default(),
-    };
-    if let Some(source) = flags.get("--sv") {
-        project.sources.push(source.into());
-    }
+    let mut project = sv_files(flags, include_dirs)?;
     if project.sources.is_empty() {
         return Err("missing --sv source or nonempty -f filelist".into());
     }
@@ -1527,11 +1554,13 @@ fn sv_project(
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    project.includes.extend_from_slice(include_dirs);
     for path in project.sources.iter_mut().chain(&mut project.includes) {
         filelist::tool_path(path);
     }
     let mut include_args = backend.include_args(&project.sources, &project.includes)?;
+    if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+        crate::digital::engine_args(flags, &mut include_args);
+    }
     for define in std::mem::take(&mut project.defines) {
         if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
             return Err("filelist defines require icarus, xezim or verilator".into());
@@ -1699,7 +1728,20 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
     Ok(tran.1)
 }
 
-pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let mut args: Vec<_> = args
+        .into_iter()
+        .flat_map(|arg| {
+            let attached = (arg.len() > 2 && (arg.starts_with("-I") || arg.starts_with("-D")))
+                .then(|| arg[2..].to_owned());
+            let flag = if attached.is_some() {
+                arg[..2].to_owned()
+            } else {
+                arg
+            };
+            std::iter::once(flag).chain(attached)
+        })
+        .collect();
     if args.iter().any(|arg| arg == "--ie-report") {
         return ie_report::run(&args, &mut std::io::stdout().lock());
     }
@@ -1738,9 +1780,15 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
     options.extend(INCLUDE_FLAGS);
+    options.extend(["-D", "--define"]);
+    let mut definitions = Vec::new();
     let save = checkpoint::save_option(&mut args)?;
     let mut include_dirs = Vec::new();
     let Some(mut flags) = parse_flags_with(args, &options, |flag, value| {
+        if matches!(flag, "-D" | "--define") {
+            definitions.push(value.to_owned());
+            return true;
+        }
         if INCLUDE_FLAGS.contains(&flag) {
             include_dirs.push(PathBuf::from(value));
             return true;
@@ -1751,6 +1799,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
+    add_defines(&mut flags, definitions)?;
     if let Some(path) = flags.remove("--wave") {
         if flags.insert("--wave-out".into(), path).is_some() {
             return Err("choose one of --wave and --wave-out".into());
@@ -1885,7 +1934,7 @@ impl Session {
                 Backend::select(flags)?,
                 Backend::Sv(DigitalBackend::Icarus(_))
             );
-            // Xezim 0.11.7's VPI path can silently leave struct nets at zero.
+            // Native UDNs can still read as zero over VPI in Xezim 0.11.8.
             if !map.portable_udn
                 && flags.get("--sync").is_some_and(|s| s == "auto")
                 && quantum != Tick::Fs1
@@ -2005,7 +2054,7 @@ impl Session {
         } = *self;
         let required = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
         if let Some(controller) = &map.controller {
-            return controller.prepare(self, include_dirs);
+            return controller.prepare(self);
         }
         let backend = Backend::select(flags)?;
         let top = required("--top")?;
@@ -2533,6 +2582,7 @@ fn exchange(
     let scalar_only = recording.is_none();
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
+    let mut answer = String::with_capacity(circuit.senses.len().max(21));
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let raw = match output {
             PeerOutput::Line(raw) => raw,
@@ -2689,15 +2739,15 @@ fn exchange(
             }
             grant = circuit.reserve(stop, Cause::Stop, Some((tick, slice)))?;
             profile.switch(Phase::SvWaitIo);
-            let ack = grant.ack();
+            let ack = grant.ack(&mut answer);
             if let Some(save) = &mut save {
-                save.wire.record(frame, ending, &ack)?;
+                save.wire.record(frame, ending, ack)?;
             }
             private_renewals += 1;
             // A drive in a later delta of this same time slot is a public OPEN.
             allowed = Some(tick..=grant.tick);
-            if !defer(&ack)? {
-                send_reply(pipe, &ack, tick, quantum)?;
+            if !defer(ack)? {
+                send_reply(pipe, ack, tick, quantum)?;
             }
             return Ok(());
         }
@@ -2787,8 +2837,10 @@ fn exchange(
             };
             profile.switch(Phase::SvWaitIo);
             let ack = match mode {
-                Mode::Sampled => "0".into(),
-                Mode::Event => deadline.unwrap_or(Grant::new(stop, Cause::Stop)).ack(),
+                Mode::Sampled => "0",
+                Mode::Event => deadline
+                    .unwrap_or(Grant::new(stop, Cause::Stop))
+                    .ack(&mut answer),
             };
             if let Some(expected) = witness {
                 *causes.entry(Cause::Replay).or_default() += 1;
@@ -2801,7 +2853,7 @@ fn exchange(
                 }
             }
             if let Some(save) = &mut save {
-                save.wire.record(frame, ending, &ack)?;
+                save.wire.record(frame, ending, ack)?;
             }
             if let Some(staged) = staged {
                 staged.publish(
@@ -2821,8 +2873,8 @@ fn exchange(
             if mute && replay.is_some() {
                 pipe.write_all(b"!")?;
             }
-            if !defer(&ack)? {
-                send_reply(pipe, &ack, tick, quantum)?;
+            if !defer(ack)? {
+                send_reply(pipe, ack, tick, quantum)?;
             }
             replay = None;
             ipc_exchanges += 1;
@@ -2854,14 +2906,14 @@ fn exchange(
             circuit.observe(&events, &mut log)?;
             interval = row.map(|row| (row, events));
             profile.switch(Phase::SvWaitIo);
-            let senses = circuit.sense_bits()?;
+            circuit.sense_bits(&mut answer)?;
             if external {
-                controller::validate_senses(&senses, circuit.senses.len())?;
+                controller::validate_senses(&answer, circuit.senses.len())?;
             }
             if let Some(save) = &mut save {
-                save.wire.record(frame, ending, &senses)?;
+                save.wire.record(frame, ending, &answer)?;
             }
-            send_reply(pipe, &senses, tick, quantum)?;
+            send_reply(pipe, &answer, tick, quantum)?;
             allowed = Some(tick..=tick);
         }
         awaiting_drives = !awaiting_drives;
@@ -2879,6 +2931,7 @@ fn exchange(
         return Err("--sync vpi requires Unix".into());
     } else {
         let drive_width = width(&map.d2a);
+        let mut renewal = String::with_capacity(40);
         runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
             if external {
                 controller::validate_frame(
@@ -2890,10 +2943,9 @@ fn exchange(
             }
             handle(output, reply)?;
             while let Some(tick) = pending_renewal.take() {
-                handle(
-                    PeerOutput::Line(&format!("ZAMS_COSIM {tick} RENEW\n")),
-                    reply,
-                )?;
+                renewal.clear();
+                writeln!(renewal, "ZAMS_COSIM {tick} RENEW")?;
+                handle(PeerOutput::Line(&renewal), reply)?;
             }
             Ok(())
         })

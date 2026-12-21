@@ -146,3 +146,50 @@ fn idt_preserves_initial_condition_and_reset_expression() {
     check_behavioral_current("idt(V(sense, n))");
     check_behavioral_current("idt(V(sense, n), level, (V(p, n) > 0))");
 }
+
+#[test]
+fn malformed_inputs_have_sliceable_diagnostics_and_bounded_nesting() {
+    let duplicate = zams_vams::parse_vams("module m; genvar i,i; endmodule").unwrap_err();
+    assert!(duplicate[0].message.contains("duplicate genvar"));
+    for body in [
+        format!("I(p) <+ {}1;", "-".repeat(5000)),
+        format!("I(p) <+ {}1;", "1+".repeat(5000)),
+        format!("I(p) <+ {}1;", "sin(".repeat(5000)),
+        format!("{} I(p) <+ 1;", "begin ".repeat(5000)),
+        "I(p) <+ π;".into(),
+        "I(p) <+ V(p[1]);".into(),
+        "I(p) <+ laplace_nd(V(p), {1,}, {1,2});".into(),
+        "I(p) <+ idt(V(p),0,);".into(),
+        "@(above(sqrt(-1))) ;".into(),
+        "@(timer(-1n,1p)) ;".into(),
+    ] {
+        let src = format!("module m(inout electrical p); analog {body} endmodule");
+        let errors = zams_vams::parse_vams(&src).unwrap_err();
+        assert!(!errors.is_empty());
+        for error in errors {
+            assert!(
+                src.get(error.span.start..error.span.end).is_some(),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn analysis_names_survive_emission_and_invalid_queries_are_rejected() {
+    for name in ["dc", "tran", "ac", "noise"] {
+        let call = format!("analysis(\"{name}\")");
+        let va = compile(&format!("I(p) <+ {call} ? V(n) : 0;")).emit_openvaf_va();
+        assert!(va.contains(&call), "{va}");
+    }
+    for query in [
+        "analysis()",
+        "analysis(V(p))",
+        r#"analysis("dc", 1)"#,
+        r#"analysis("")"#,
+    ] {
+        let src = format!("module m(inout electrical p); analog I(p) <+ {query}; endmodule");
+        let err = compile_vams(&src, &Default::default()).unwrap_err();
+        assert!(err[0].message.contains("analysis"), "{err:?}");
+    }
+}

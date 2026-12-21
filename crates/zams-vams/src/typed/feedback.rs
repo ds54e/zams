@@ -103,11 +103,8 @@ impl TypedAnalogIr {
                         .map(|(a, b)| op.value(a, b)),
                 ),
                 Op::Binary(op, a, b) => partials[a].binary(op, partials[b]),
-                Op::PowSlope(partial, a, b) => Partial {
-                    value: partials[a]
-                        .value
-                        .zip(partials[b].value)
-                        .map(|(a, b)| partial.value(a, b)),
+                Op::Math(_, a, b) | Op::PowSlope(_, a, b) => Partial {
+                    value: op.constant_value(|r| partials[r].value),
                     slope: (partials[a].slope == Some(0.) && partials[b].slope == Some(0.))
                         .then_some(0.),
                 },

@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.10.0] - 2026-12-21
+
+### Pure-SPICE Transient & DC Acceleration (13.38×)
+
+On EX44 (Intel Core i5-13500), `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, about 3,700 transistors and 12,000 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
+
+| Simulator / preset | 1T | 6T (P-cores) | 12T | 20T | `{1T, 6T, 12T}` determinism | Accuracy |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `ngspice-47` KLU (`+OpenMP`) | 591.49 s (1.00×) | 432.36 s (1.37×) | 493 s (1.20×) | — | — | Reference |
+| `zams sim --preset ax` | **299.26 s (1.98×)** | **110.76 s (5.34×)** | **105.52 s (5.61×)** | — | `0 ULP` (`c6a59cf1`) | `0.0 LSB` |
+| `zams sim --preset mx` | **113.53 s (5.21×)** | **45.62 s (12.96×)** | **44.19 s (13.38×)** | 49.32 s (11.99×) | `0 ULP` (`0bcebd74`) | `0.0 LSB` |
+
+All seven four-conversion runs (three with `ax` and four with `mx`) reproduced the five sampled ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`, and both `ax` and `mx` produced bit-identical (`0 ULP`) output CSV waveforms across `1`, `6`, and `12` threads. Even single-threaded (`1T`), `zams sim --preset mx` runs **5.21× faster than `ngspice-47` 1T** and **3.81× faster than `ngspice-47` 6T OpenMP**. A separate one-conversion `--preset cx` run on 12T took `133.16 s` transient, matched the golden reference waveform at `0 ULP` (`6ba212a9a4f763a3`), and cut DC initialization from `4.13 s` to `2.70 s`.
+
+- The Rust `mx_hot` Taylor bank specializes predictions by device layout before calling C. The solver publishes interior table entries directly and caches each junction separately.
+- Zero-copy `eval_batch_with_bits` removes batch staging. The solver skips Schur updates when `RET_UNCHANGED_JAC` signals an unchanged Jacobian and uses sticky work-stealing to keep work local.
+- DC initialization now verifies BTF blocks in parallel and caches the resulting certificates.
+- `ax` now enables history-free bypass and frozen-gate promotion. The transient solver defers speculative rank certification and fuses the midpoint, history and balance kernels.
+
+### Co-Simulation & Companion Runners
+
+- `veryl-cosim` and `celox-cosim` now default to `--engine auto`, selecting native JIT on supported targets and interpretation elsewhere. Binary framing no longer allocates per frame.
+- Celox preprocesses SystemVerilog includes, definitions and filelists (`-I`, `-D`, `-f`). It supports guarded derived clocks and three-level mixed hierarchies such as a Veryl top, SystemVerilog middle and Veryl leaf.
+- Use `--digital-backend verilator` as an alias for `--sv-backend verilator`. Xezim 0.11.8 supports struct-valued ternary drivers on native `io_udn` ports.
+- Download [prebuilt companion runner archives](docs/cosim.md#install-prebuilt-companion-runners) for Linux or Windows, or set `cosim-runners: true` in `setup-zams` to install both runners alongside the CLI.
+
+### Fixed & Hardened
+
+- Resolved 13 bugs across subcircuit handling, source waveforms, Spectre parsing, small-signal analyses, device accounting and RF simulation (#405, #407, #408, #416, #425, #427, #428, #429, #435, #438, #479, #519, #548).
+- Hardened `.meas`, the Spectre frontend, the Verilog-AMS compiler and SPICE netlist parsing, expression evaluation and model binning.
+- Added checks for AC, noise, pole-zero and sensitivity analyses and for co-simulation protocol messages and filelists.
+
 ## [0.9.0] - 2026-12-20
 
 ### External co-simulation runners

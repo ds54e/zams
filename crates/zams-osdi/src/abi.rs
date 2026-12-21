@@ -47,6 +47,71 @@ pub const ANALYSIS_STATIC: u32 = 32768;
 pub const ANALYSIS_NODESET: u32 = 65536;
 pub const INITIAL_STEP: u32 = 1 << 17;
 pub const FINAL_STEP: u32 = 1 << 18;
+/// Berkeley V1 batch only. Permit source-relative Taylor updates within
+/// 1 µV. Transient SKY130 accepts changed limiter history after an unlimited
+/// step in the same orientation. Set `ZAMS_AX_HISTORY_FREE=0` to opt out.
+pub const EVAL_BYPASS_AX: u32 = 1 << 30;
+/// Transient SKY130 uses `ZAMS_MX_RADIUS_UV` (default 100 µV). Other MX
+/// evaluations use 100 µV. The radius is read once per adapter.
+/// On negotiated SKY130 batches, `ZAMS_MX_DORMANT_UV` also permits
+/// bounded F/Q replay for up to eight calls. It is read once per process
+/// and defaults to zero (bitwise replay only).
+pub const EVAL_BYPASS_MX: u32 = 1 << 29;
+// Opt in to private per-lane return bits without changing the V1 stride.
+pub(crate) const EVAL_REPORT_HITS: u32 = 1 << 27;
+// Negotiated Berkeley V1 only. Each lane overwrites every state and
+// compact F/Q row, plus LR/LQ on limiting. JR and JQ are separate,
+// contiguous arrays in descriptor order. RET_JAC_RESIDENT on entry
+// promises that both still contain the last acknowledged reference.
+pub(crate) const EVAL_OVERWRITE: u32 = 1 << 26;
+// Only together with negotiated overwrite. The first field of MxParas is
+// the ordinary parameter block. The lane pointers expire with the call.
+pub(crate) const EVAL_MX_HOT: u32 = 1 << 25;
+#[repr(C)]
+pub(crate) struct MxParas {
+    pub base: OsdiSimParas,
+    pub entries: *const *mut MxHot,
+}
+
+// ZAMS_OSDI_MX_HOT_V1. All fields are plain numbers, never native pointers.
+// A zero capability byte revokes the mirror without touching cold coefficients.
+#[repr(C, align(64))]
+pub(crate) struct MxHot {
+    pub caps: u8,
+    pub layout: u8,
+    pub sign: i8,
+    pub map: [u8; 11],
+    pub owned: u8,
+    pub gmin: f64,
+    pub radius: f64,
+    pub half_slope: f64,
+    pub vtm: f64,
+    pub budget: f64,
+    pub v: [f64; 11],
+    pub dv: [f64; 10],
+    pub state: [f64; 12],
+    pub f: [f64; 11],
+    pub q: [f64; 11],
+    pub jr: [f64; 45],
+    pub jq: [f64; 45],
+}
+
+// Input-only BatchLane.ret hint. The mirror proved a native bypass miss.
+pub(crate) const MX_MISS: u32 = 1 << 23;
+pub(crate) const RET_TAYLOR: u32 = 1 << 16;
+pub(crate) const RET_CUTOFF: u32 = 1 << 17;
+pub(crate) const RET_TABLE: u32 = 1 << 18;
+/// A Berkeley Jacobian evaluation reused its existing reference.
+pub const RET_ANCHOR_HIT: u32 = 1 << 19;
+/// The requested Jacobian entries came from the unchanged reference.
+pub const RET_UNCHANGED_JAC: u32 = 1 << 20;
+/// The separate host Jacobians now hold the current Berkeley reference.
+pub const RET_JAC_RESIDENT: u32 = 1 << 21;
+/// MX replayed the last published F/Q with the same tangent. With
+/// ZAMS_MX_DORMANT_UV enabled, the inputs may have moved within budget.
+pub const RET_DORMANT_EXACT: u32 = 1 << 22;
+pub(crate) const EVAL_RESET_BYPASS: u32 = 1 << 28;
+pub(crate) const EVAL_FAST_RESIDUAL: u32 = 1 << 31;
 pub const INIT_HIDDEN_STATE: u32 = 1;
 pub const EVAL_RET_FLAG_LIM: u32 = 1;
 pub const EVAL_RET_FLAG_FATAL: u32 = 2;
@@ -203,8 +268,9 @@ pub type SetupInstance =
     unsafe extern "C" fn(Data, Data, Data, f64, u32, *mut OsdiSimParas, *mut OsdiInitInfo);
 pub type Eval = unsafe extern "C" fn(Data, Data, Data, *mut OsdiSimInfo) -> u32;
 /// One lane of the optional ZAMS_OSDI_EVAL_BATCH_V1 extension. The host
-/// supplies disjoint scratch, zeroed additive targets and prebound Jacobian
-/// pointers. The adapter writes the ordinary eval return flags to `ret`.
+/// supplies disjoint scratch, prebound Jacobian pointers and, unless
+/// EVAL_OVERWRITE was negotiated, zeroed additive targets. The adapter
+/// writes the ordinary eval return flags and requested status bits to `ret`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BatchLane {

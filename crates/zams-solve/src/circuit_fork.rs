@@ -1,6 +1,7 @@
 //! Mutable solver and model storage for independent branch workers.
 use super::*;
 use crate::fingerprint::Digest;
+use crate::integrate::BypassSnapshot;
 use std::path::{Path, PathBuf};
 use zams_osdi::OsdiLibrary;
 
@@ -169,7 +170,7 @@ impl Circuit {
         // both paths currently use dense LU. Keep that decision local while
         // retaining the original topology and native arena for rollback.
         if (self.core.g.dim() <= DENSE_MAX && self.traits().nonlinear())
-            || promoted != self.dense_promoted()
+            || promoted != self.workspace.lock().unwrap().dense_promoted
             // Installing an earlier mark must leave live probe anchors intact.
             || self.affine_probe_limits(condense).is_some()
         {
@@ -193,6 +194,18 @@ impl Circuit {
             })
         } else {
             self.worker_clone()
+        }
+    }
+
+    pub(crate) fn snapshot_bypass(&self) -> Option<Arc<BypassSnapshot>> {
+        let w = self.workspace.lock().unwrap();
+        // Dereferencing WorkspaceNative would revoke live endpoint residency.
+        w.native.as_ref()?.inner.snapshot_bypass()
+    }
+
+    pub(crate) fn restore_bypass(&self, saved: Option<&BypassSnapshot>) {
+        if let Some(native) = &mut self.workspace.lock().unwrap().native {
+            native.restore_bypass(saved);
         }
     }
 
@@ -225,6 +238,7 @@ impl Circuit {
         w.linear_lu = None;
         if let Some(native) = &mut w.native {
             native.discard_trial();
+            native.pool.lock().unwrap().reset_bypass();
         }
     }
 
@@ -237,6 +251,8 @@ impl Circuit {
         self.osdi_bypass_config().is_some()
     }
 
+    /// Capture only promotion flags. Another workspace may be using the
+    /// shared arena's Taylor references between Newton evaluations.
     pub(crate) fn dense_promoted(&self) -> [bool; 2] {
         self.workspace.lock().unwrap().dense_promoted
     }

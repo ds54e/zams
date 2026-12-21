@@ -3,9 +3,13 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn invoke(args: &str, input: &str) -> Output {
+    invoke_in(std::path::Path::new("tests/hdl"), args, input)
+}
+
+fn invoke_in(dir: &std::path::Path, args: &str, input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celox-cosim"))
         .args(args.split_ascii_whitespace())
-        .current_dir("tests/hdl")
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,21 +213,11 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
             "Veryl dependencies are unsupported",
         ),
         (
-            "-s Word include.sv",
-            "include.sv:2:1: unsupported SystemVerilog preprocessor directive `include",
+            "-s DataClock derived.sv",
+            "internal clock/reset domain data_clock",
         ),
-        (
-            "-s FileMacro file_macro.sv",
-            "file_macro.sv:2:16: unsupported SystemVerilog preprocessor directive `__FILE__",
-        ),
-        (
-            "-s LineMacro line_macro.sv",
-            "line_macro.sv:2:16: unsupported SystemVerilog preprocessor directive `__LINE__",
-        ),
-        (
-            "-s Derived derived.sv",
-            "internal clock/reset domain divided",
-        ),
+        ("-s Preprocessed preprocess.sv", "divider.svh"),
+        ("-s Preprocessed -I headers preprocess.sv", "OFFSET"),
         (
             "-s DerivedReset derived.sv",
             "internal clock/reset domain reset",
@@ -240,6 +234,100 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
 }
 
 #[test]
+fn plain_sv_and_mixed_checkpoints_keep_the_w1_identity() {
+    assert_eq!(
+        run("-s Word ports.sv", "save_state\n"),
+        "state 5a43523120633333633737646165613735663964360a34313762643766653066623761613235\n"
+    );
+    assert_eq!(run(SV_TOP, "step\nsave_state\n"),
+        "outputs divided=0\nstate 5a43523120616633343734343664363230653861620a445249564520303020300a32326566353934313230363331306432\n");
+}
+
+#[test]
+fn native_preprocessing_handles_relative_includes_builtins_and_options() {
+    assert_eq!(run("-s Word include.sv", "step a=9\n"), "outputs y=9\n");
+    assert_eq!(run("-s LineMacro line_macro.sv", "step\n"), "outputs y=2\n");
+    assert_eq!(
+        run("-s FileMacro file_macro.sv", "step\n"),
+        format!("outputs y={}\n", u64::from_be_bytes(*b"macro.sv"))
+    );
+    for opts in [
+        "-I headers -D OFFSET=2 -DONE",
+        "--include-dir headers --define OFFSET=2 --define ONE",
+    ] {
+        let args = format!("-s Preprocessed {opts} preprocess.sv");
+        assert_eq!(run(&args, "step a=3\n"), "outputs y=6\n");
+    }
+}
+
+#[test]
+fn changed_header_invalidates_a_checkpoint_even_with_identical_drives() {
+    let dir = std::env::temp_dir().join(format!("celox-header-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("preprocess.sv"), include_str!("hdl/preprocess.sv")).unwrap();
+    let path = dir.join("divider.svh");
+    std::fs::write(&path, "`define UNUSED 1\n").unwrap();
+    let args = "-s Preprocessed -DOFFSET=2 -DONE preprocess.sv";
+    let saved = invoke_in(&dir, args, "step a=3\nsave_state\n");
+    assert!(saved.status.success(), "{saved:?}");
+    let output = String::from_utf8(saved.stdout).unwrap();
+    let image = output.split_once("state ").unwrap().1;
+    std::fs::write(&path, "`define UNUSED 2\n").unwrap();
+    let rejected = invoke_in(&dir, args, &format!("restore_state {image}"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
+}
+
+#[test]
+fn derived_clocks_follow_edges_and_reject_data_only_transitions() {
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let divider = format!("--engine {engine} -s Derived derived.sv");
+        let sequence = "step\nstep clk=1\nstep clk=0\nstep clk=1\nstep clk=0\nstep clk=1\n";
+        assert_eq!(
+            run(&divider, sequence),
+            "outputs q=0\noutputs q=1\noutputs q=1\noutputs q=1\noutputs q=1\noutputs q=0\n"
+        );
+        let gated = format!("--engine {engine} -s Gated derived.sv");
+        assert_eq!(run(&gated, "step enable=1\nstep clk=1\nstep clk=0\nstep enable=0\nstep clk=1\n"),
+            "outputs q=0 direct=0\noutputs q=1 direct=1\noutputs q=1 direct=1\noutputs q=1 direct=1\noutputs q=1 direct=0\n");
+        for change in ["enable=1", "enable=1 clk=0"] {
+            let rejected = invoke(&gated, &format!("step clk=1\nstep {change}\n"));
+            assert!(!rejected.status.success());
+            assert_eq!(rejected.stdout, b"outputs q=0 direct=1\n");
+            assert!(String::from_utf8_lossy(&rejected.stderr)
+                .contains("data-driven internal clock gated"));
+        }
+    }
+}
+
+#[test]
+fn three_level_veryl_sv_veryl_replays_hidden_state_and_binds_options() {
+    let args = "--lang mixed -s Outer -f hierarchy.f --define INVERT=0 hierarchy.veryl pll/rtl/divider.veryl";
+    assert_eq!(
+        run(&format!("--emit-ports {args}"), ""),
+        "module Outer(input [0:0] tick, input [0:0] clear_n, output [0:0] divided); endmodule\n"
+    );
+    let prefix = "step\nstep tick=1 clear_n=1\n";
+    let suffix = "step tick=1\nstep tick=0\nstep tick=1\nsave_state\n";
+    let saved = run(args, &format!("{prefix}save_state\n"));
+    let image = saved.split_once("state ").unwrap().1;
+    let resume = format!("restore_state {image}{suffix}");
+    let restored = run(&format!("--engine auto {args}"), &resume);
+    assert!(restored.starts_with(&format!("{DIVIDED}state ")));
+    assert_eq!(
+        run(args, &format!("{prefix}{suffix}")),
+        format!("outputs divided=0\n{restored}")
+    );
+    for extra in ["-DUNUSED=2", "-I."] {
+        let rejected = invoke(&format!("{args} {extra}"), &resume);
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
+    }
+}
+
+#[test]
 fn clocked_and_combinational_finish_abort_before_drive() {
     let args = "-s Halt halt.sv --event --stop 2 --a2d clk:1 --a2d halt:1 \
                 --a2d immediate:1 --d2a q:1";
@@ -251,5 +339,180 @@ fn clocked_and_combinational_finish_abort_before_drive() {
             b"ZAMS_COSIM 0\nZAMS_COSIM 0 1\nZAMS_COSIM 1\nZAMS_COSIM 1 0\nZAMS_COSIM 2\n"
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("$finish"));
+    }
+}
+
+const VERYL_TOP: &str = "--lang mixed -s VerylTop --sv-source child.sv mixed.veryl";
+const SV_TOP: &str = "-s SvTop --sv-source mixed.sv pll/rtl/divider.veryl";
+const DIVIDE: &str = "step\nstep tick=1 clear_n=1\nstep tick=0\nstep tick=1\n";
+const DIVIDED: &str =
+    "outputs divided=0\noutputs divided=0\noutputs divided=0\noutputs divided=1\n";
+
+#[test]
+fn mixed_veryl_top_with_sv_child_and_sv_top_with_veryl_child() {
+    assert_eq!(
+        run(
+            &format!("{VERYL_TOP} --event --stop 1 --a2d z:4 --a2d a:4 --d2a result:4"),
+            "00110010\n1\n10010001\n1\n"
+        ),
+        "ZAMS_COSIM 0\nZAMS_COSIM 0 1101\nZAMS_COSIM 1\nZAMS_COSIM 1 0010\n"
+    );
+    assert_eq!(run(SV_TOP, DIVIDE), DIVIDED);
+}
+
+#[test]
+fn mixed_emit_ports_preserve_declaration_order_for_both_top_languages() {
+    assert_eq!(
+        run(&format!("--emit-ports {VERYL_TOP}"), ""),
+        "module VerylTop(input [3:0] z, output [3:0] result, input [3:0] a); endmodule\n"
+    );
+    assert_eq!(
+        run(&format!("--emit-ports {SV_TOP}"), ""),
+        "module SvTop(input [0:0] tick, output [0:0] divided, input [0:0] clear_n); endmodule\n"
+    );
+}
+
+#[test]
+fn mixed_project_uses_emitted_module_names() {
+    for project in ["pll", "pll/Veryl.toml"] {
+        let args = format!("-s SvTop --sv-source project.sv {project}");
+        assert_eq!(run(&args, DIVIDE), DIVIDED);
+        let bare = invoke(&args.replace("project.sv", "mixed.sv"), "");
+        assert!(!bare.status.success());
+        assert!(
+            String::from_utf8_lossy(&bare.stderr).contains("Divider"),
+            "{bare:?}"
+        );
+    }
+}
+
+#[test]
+fn mixed_checkpoint_replays_across_processes_and_rejects_changed_sv_source() {
+    let saved = run(SV_TOP, "step\nstep tick=1 clear_n=1\nsave_state\n");
+    let image = saved.split_once("state ").unwrap().1;
+    let resume =
+        format!("restore_state {image}step tick=1\nstep tick=0\nstep tick=1\nsave_state\n");
+    let restored = run(SV_TOP, &resume);
+    assert!(restored.starts_with(&format!("{DIVIDED}state ")));
+    let continuous = run(
+        SV_TOP,
+        "step\nstep tick=1 clear_n=1\nstep tick=1\nstep tick=0\nstep tick=1\nsave_state\n",
+    );
+    assert_eq!(continuous, format!("outputs divided=0\n{restored}"));
+
+    // Same port layout and behavior, different SV wiring.
+    let changed = SV_TOP.replace("mixed.sv", "rewired.sv");
+    assert_eq!(run(&changed, DIVIDE), DIVIDED);
+    let rejected = invoke(&changed, &resume);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
+}
+
+#[test]
+fn mixed_rejects_unknown_modules_and_missing_sv_source() {
+    for (args, message) in [
+        ("-s SvTop --sv-source mixed.sv sar.veryl", "Divider"),
+        ("-s VerylTop --sv-source ports.sv mixed.veryl", "Child"),
+        (
+            "-s SvTop --sv-source project.sv dependencies",
+            "external Veryl dependencies are unsupported",
+        ),
+        (
+            "--lang mixed -s VerylTop mixed.veryl",
+            "--lang mixed requires a Veryl source and at least one --sv-source",
+        ),
+    ] {
+        let output = invoke(&format!("--emit-ports {args}"), "");
+        assert_eq!(output.status.code(), Some(1), "{args}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{args}: {output:?}"
+        );
+    }
+}
+
+const JIT_SUPPORTED: bool = cfg!(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+));
+
+#[test]
+fn event_stdout_matches_across_engines() {
+    let args = "-s Sar --event --stop 4 --a2d clk:1 --a2d rst_n:1 --a2d cmp:1 --d2a trial:3 --adc done trial sar.sv";
+    let input = "000\n1\n011\n2\n110\n3\n111\n4\n010\n4\n";
+    let interp = run(&format!("--engine interp {args}"), input);
+    assert!(interp.contains("ZAMS_COSIM 3 110 0 110\n"));
+    assert_eq!(run(args, input), interp);
+    assert_eq!(run(&format!("--engine auto {args}"), input), interp);
+    if JIT_SUPPORTED {
+        assert_eq!(run(&format!("--engine jit {args}"), input), interp);
+    } else {
+        let output = invoke(&format!("--engine jit {args}"), "");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("engine jit is unavailable on this target"));
+    }
+}
+
+#[test]
+fn only_auto_retries_native_build_errors() {
+    // Missing top forces a build error in both engines. Only auto should
+    // attempt both builds, and its diagnostic must stay off the wire.
+    for flags in ["", "--engine auto", "--engine interp", "--engine jit"] {
+        let output = invoke(&format!("{flags} -s Missing ports.sv"), "");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        let fallback = matches!(flags, "" | "--engine auto") && JIT_SUPPORTED;
+        assert_eq!(
+            error.contains("celox-cosim: note: native engine unavailable ("),
+            fallback,
+            "{error}"
+        );
+        assert_eq!(error.contains("), using interpreter"), fallback, "{error}");
+    }
+}
+
+#[test]
+fn checkpoint_saved_under_one_engine_restores_under_the_other() {
+    let other = if JIT_SUPPORTED { "jit" } else { "auto" };
+    // The SV wrapper hides the phase of its Veryl divider. A held-high
+    // clock after restore must not increment it a second time.
+    let prefix = "step\nstep tick=1 clear_n=1\n";
+    let suffix = "step tick=1\nstep tick=0\nstep tick=1\nsave_state\n";
+    for (from, to) in [("interp", other), (other, "interp")] {
+        let source = format!("--engine {from} {SV_TOP}");
+        let saved = run(&source, &format!("{prefix}save_state\n"));
+        let image = saved.split_once("state ").unwrap().1;
+        let restored = run(
+            &format!("--engine {to} {SV_TOP}"),
+            &format!("restore_state {image}{suffix}"),
+        );
+        assert!(restored.starts_with(&format!("{DIVIDED}state ")));
+        assert_eq!(
+            run(&source, &format!("{prefix}{suffix}")),
+            format!("outputs divided=0\n{restored}")
+        );
+    }
+}
+
+#[path = "../../zams-cosim-runner-core/tests/support/event_loop.rs"]
+mod event_loop;
+
+#[test]
+#[cfg_attr(test, ignore = "manual event loop benchmark")]
+fn bench_event_loop() {
+    if JIT_SUPPORTED {
+        event_loop::benchmark(
+            "celox",
+            env!("CARGO_BIN_EXE_celox-cosim"),
+            "tests/hdl/bench.veryl",
+        );
     }
 }

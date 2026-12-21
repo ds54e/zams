@@ -1,4 +1,5 @@
-//! Load single-ended Touchstone data as power-wave passive macromodels.
+//! Load Touchstone data as single-ended power-wave passive macromodels.
+mod mixed;
 mod parse;
 
 use crate::Result;
@@ -32,20 +33,37 @@ impl Encoding {
         }
     }
     pub(crate) fn pair(self, z: Z) -> (f64, f64) {
-        let phase = z.im.atan2(z.re).to_degrees();
-        match self {
-            Self::Ri => (z.re, z.im),
-            Self::Ma => (z.abs(), phase),
-            // v1 fields are numeric. -8000 dB decodes to exactly zero in f64.
-            Self::Db => (
-                if z == Z::default() {
-                    -8000.
-                } else {
-                    20. * z.abs().log10()
-                },
-                phase,
-            ),
-        }
+        let magnitude = match self {
+            Self::Ri => return (z.re, z.im),
+            Self::Ma => z.abs(),
+            // Touchstone fields are numeric. -8000 dB decodes to exactly zero.
+            Self::Db if z == Z::default() => -8000.,
+            Self::Db => 20. * z.abs().log10(),
+        };
+        (magnitude, z.im.atan2(z.re).to_degrees())
+    }
+
+    fn decode(self, a: f64, b: f64) -> Result<Z> {
+        let magnitude = match self {
+            Self::Ri => return Ok(Z::new(a, b)),
+            // Rounding the largest finite magnitude to dB and back can
+            // put the exponent just above the overflow threshold.
+            Self::Db if a == 20. * f64::MAX.log10() => f64::MAX,
+            Self::Db => 10f64.powf(a / 20.),
+            Self::Ma if a >= 0. => a,
+            Self::Ma => return Err("negative Touchstone magnitude".into()),
+        };
+        // Avoid turning purely real or imaginary samples into small spurious
+        // cross-components. Preserve atan2's sign at zero and +/-180 degrees.
+        let degrees = b % 360.;
+        let (sin, cos) = match degrees.abs() {
+            0. => (degrees, 1.),
+            90. => (degrees.signum(), 0.),
+            180. => (0f64.copysign(degrees), -1.),
+            270. => (-degrees.signum(), 0.),
+            _ => degrees.to_radians().sin_cos(),
+        };
+        Ok(Z::new(cos * magnitude, sin * magnitude))
     }
 }
 
@@ -200,10 +218,11 @@ impl Cache {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let data = parse::read(std::str::from_utf8(&entry.key().1)?, n)?;
-                entry.insert(Network {
+                let network = Network {
                     model: Arc::new(data.fit()?),
                     references: data.references,
-                })
+                };
+                entry.insert(network)
             }
         };
         Ok(network.clone())
@@ -236,13 +255,92 @@ impl Bound {
     }
 }
 
-struct Samples {
+#[derive(Clone, Copy, PartialEq)]
+enum Version {
+    Legacy,
+    V20,
+    V21,
+}
+
+struct Samples<'a> {
+    // Borrow the input for comments. Loading a model need not copy or
+    // allocate a separate index of potentially many inline comments.
+    source: &'a str,
+    version: Version,
     hz: Vec<f64>,
     scattering: Vec<Z>,
     references: Vec<f64>,
 }
 
-impl Samples {
+// Canonical network-only serialization. Preserve the file version, but use
+// physical ports, full RI matrices and Hz so a second read is bit-exact even
+// after unit scaling, polar decoding, Y/Z conversion or a change of basis.
+// Information and noise records are not part of the fitted samples.
+impl std::fmt::Display for Samples<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Reflowing matrix rows changes line boundaries. Keep all comments
+        // in order on dedicated lines, including embedded '!' characters.
+        for line in self.source.split(['\r', '\n']) {
+            if let Some((_, comment)) = line.split_once('!') {
+                writeln!(out, "!{comment}")?;
+            }
+        }
+        let n = self.references.len();
+        let legacy = self.version == Version::Legacy;
+        let mut references = self.references.as_slice();
+        if legacy {
+            write!(out, "# HZ S RI R")?;
+            if references.windows(2).all(|p| p[0] == p[1]) {
+                references = &references[..1];
+            }
+        } else {
+            let version = if self.version == Version::V20 {
+                "2.0"
+            } else {
+                "2.1"
+            };
+            writeln!(out, "[Version] {version}\n# HZ S RI\n[Number of Ports] {n}")?;
+            if n == 2 {
+                writeln!(out, "[Two-Port Data Order] 12_21")?;
+            }
+            writeln!(out, "[Number of Frequencies] {}", self.hz.len())?;
+            write!(out, "[Reference]")?;
+        }
+        for r in references {
+            write!(out, " {r}")?;
+        }
+        writeln!(out)?;
+        if !legacy {
+            writeln!(out, "[Matrix Format] Full\n[Network Data]")?;
+        }
+        for (hz, matrix) in self.hz.iter().zip(self.scattering.chunks_exact(n * n)) {
+            write!(out, "{hz:e}")?;
+            if n == 2 {
+                let order = if legacy { [0, 2, 1, 3] } else { [0, 1, 2, 3] };
+                for k in order {
+                    let z = matrix[k];
+                    write!(out, " {:e} {:e}", z.re, z.im)?;
+                }
+                writeln!(out)?;
+                continue;
+            }
+            for row in matrix.chunks_exact(n) {
+                for chunk in row.chunks(4) {
+                    for z in chunk {
+                        write!(out, " {:e} {:e}", z.re, z.im)?;
+                    }
+                    writeln!(out)?;
+                }
+            }
+        }
+        if !legacy {
+            writeln!(out, "[End]")?;
+        }
+        Ok(())
+    }
+}
+
+impl Samples<'_> {
     fn fit(&self) -> Result<PassiveModel> {
         let n = self.references.len();
         let zero = vec![0.; n];

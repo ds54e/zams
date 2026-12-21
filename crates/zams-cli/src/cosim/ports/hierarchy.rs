@@ -1,8 +1,8 @@
 //! Resolve only the instance paths requested by the map. Keep the actual
 //! expressions in SV, including concatenations, selects and parameter overrides.
 use super::{
-    after_header_imports_and_parameters, after_parameters, boundary, check_module, BTreeMap,
-    Checked, Mappings, Result,
+    after_header_imports_and_parameters, after_parameters, boundary, check_module, sv_name,
+    BTreeMap, Checked, Mappings, Result,
 };
 
 type Words<'a> = &'a [&'a str];
@@ -42,13 +42,23 @@ impl Leaf<'_> {
         let mut index = 0;
         let mut connected = None;
         let mut wildcard = false;
+        let named = args.starts_with(&["."]);
         while !args.is_empty() {
             let comma = boundary(args, &[","]);
             let arg = &args[..comma];
+            if arg.starts_with(&["."]) != named {
+                return Err(format!("mixed named and positional connections for {name}").into());
+            }
             match arg {
+                [".", "*"] if wildcard => return Err("duplicate wildcard connection".into()),
                 [".", "*"] => wildcard = true,
-                [".", pin, tail @ ..] if *pin == name => {
-                    if connected.replace(tail != ["(", ")"]).is_some() {
+                [".", pin, tail @ ..] if sv_name(pin) == name => {
+                    let present = match tail {
+                        [] => true, // implicit .pin
+                        ["(", expr @ .., ")"] => !expr.is_empty(),
+                        _ => return Err(format!("invalid connection for {name}").into()),
+                    };
+                    if connected.replace(present).is_some() {
                         return Err(format!("duplicate connection for {name}").into());
                     }
                 }
@@ -83,7 +93,7 @@ fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>> {
             _ => break,
         };
         modules
-            .entry(name)
+            .entry(sv_name(name))
             .and_modify(|m| *m = None)
             .or_insert(Some(decl));
         words = &words[end + 1..];
@@ -115,7 +125,7 @@ fn child<'a>(
             _ => (),
         }
         if depth != 0
-            || !modules.contains_key(word)
+            || !modules.contains_key(sv_name(word))
             || !matches!(
                 &body[..i],
                 [
@@ -140,9 +150,9 @@ fn child<'a>(
             let Some([delimiter @ ("," | ";"), tail @ ..]) = args.get(end + 1..) else {
                 break;
             };
-            if *instance == name {
+            if sv_name(instance) == name {
                 let leaf = Leaf {
-                    module: word,
+                    module: sv_name(word),
                     actuals: &args[..end],
                     overridden: rest.starts_with(&["#"]),
                 };
@@ -280,5 +290,29 @@ mod tests {
                 "{src}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn escaped_hierarchy_resolves_only_complete_connections() -> Result<()> {
+        let mapped = Mappings::from([("u.p", ("a2d", "input", 1))]);
+        let check = |args: &str| -> Result<()> {
+            let src =
+                format!(r"module \top ; \m \u ({args}); endmodule module m(output \p ); endmodule");
+            check_ports(&tokens(&src), "top", &mapped, &BTreeMap::new(), false)?;
+            Ok(())
+        };
+        check(r".\p (x)")?;
+        check(".p")?;
+        for bad in [
+            ".p(), .*",
+            ".p x",
+            ".q(y), x",
+            "x, .q(y)",
+            ".*, .*",
+            r".p(x), .\p (y)",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        Ok(())
     }
 }

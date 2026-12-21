@@ -1,5 +1,11 @@
 //! Split a linear readout into adjoint-weighted device stamps at the strobe.
-use crate::Result;
+use super::extra;
+use crate::{
+    deck::LoadedDeck,
+    devices::{Control, Extra},
+    expr::scalar,
+    Result,
+};
 use zams_solve::{
     adjoint::step_linearize, voltage, Circuit, Node, Simulator, SpiceDeck, SpiceElement, GROUND,
 };
@@ -73,11 +79,49 @@ pub(super) struct Weight {
     pub terms: Vec<(Node, f64)>,
 }
 
+fn project(
+    name: String,
+    local: Circuit,
+    rows: Vec<Node>,
+    nominal: &Simulator,
+    dual: &[f64],
+    alpha: f64,
+) -> Result<Weight> {
+    if rows.iter().any(|r| *r != GROUND && r.0 >= nominal.x.len()) {
+        return Err(format!("invalid ledger rows for {name}").into());
+    }
+    let bias: Vec<_> = rows.iter().map(|&r| voltage(&nominal.x, r)).collect();
+    let (g, c) = local.transient_jacobians(nominal.time, &bias)?;
+    let mut coefficients = vec![0.; rows.len()];
+    for (i, &row) in rows.iter().enumerate() {
+        let u = voltage(dual, row);
+        for (matrix, scale) in [(&g, u), (&c, u * alpha)] {
+            for &(j, entry) in matrix.row(i) {
+                coefficients[j] += scale * entry;
+            }
+        }
+    }
+    Weight::new(name, rows.into_iter().zip(coefficients))
+}
+
+impl Weight {
+    fn new(name: String, terms: impl IntoIterator<Item = (Node, f64)>) -> Result<Self> {
+        let terms: Vec<_> = terms
+            .into_iter()
+            .filter(|(n, weight)| *n != GROUND && *weight != 0.)
+            .collect();
+        if terms.iter().any(|(_, v)| !v.is_finite()) {
+            return Err(format!("non-finite ledger weight for {name}").into());
+        }
+        Ok(Self { name, terms })
+    }
+}
+
 /// For A = G + C/h and A^T u = objective, the readout error is
 /// sum_d (A_d^T u)^T dx. Each window supplies its own terminal state error
 /// dx. The common h fixes the attribution convention in physical units.
 pub(super) fn weights(
-    deck: &SpiceDeck,
+    deck: &LoadedDeck,
     nominal: &Simulator,
     objective: &[f64],
     h: f64,
@@ -92,37 +136,65 @@ pub(super) fn weights(
     let (mut native_index, mut switch_index, mut diode_index) = (0, 0, 0);
     let mut next_row = 0;
     for e in deck.elements() {
-        let (mut local, rows) = instance(deck, e, &full, native_index, diode_index, &mut next_row)?;
+        let (mut local, rows) = match e.kind {
+            'w' => extra::current_switch(&mut full, switch_index, &e.name, None, &mut next_row)?,
+            'f' | 'h' => {
+                // Mixed-language decks can retain these as primitives. Their
+                // controlling branch also lies outside the isolated instance.
+                let card = Extra::Linear {
+                    name: e.name.clone(),
+                    p: e.nodes[0].clone(),
+                    n: e.nodes[1].clone(),
+                    voltage: e.kind == 'h',
+                    control: Control::Current(e.args[0].clone()),
+                    gain: scalar(&e.args[1])?,
+                };
+                let (_, local, rows) =
+                    extra::instance(&(card, e.location.clone()), &full, &mut next_row)?;
+                (local, rows)
+            }
+            _ => instance(deck, e, &full, native_index, diode_index, &mut next_row)?,
+        };
         diode_index += usize::from(e.kind == 'd');
+        native_index += usize::from(crate::deck::osdi_instance(deck, e));
         if e.kind == 's' {
             local.switch_mut(0).on = full.switch_mut(switch_index).on;
-            switch_index += 1;
         }
-        if matches!(e.kind, 'm' | 'n') {
-            native_index += 1;
-        }
-        let bias: Vec<_> = rows.iter().map(|&r| voltage(&nominal.x, r)).collect();
-        let (g, c) = local.transient_jacobians(nominal.time, &bias)?;
-        let mut coefficients = vec![0.; rows.len()];
-        for (i, &row) in rows.iter().enumerate() {
-            let u = voltage(&dual, row);
-            for (matrix, scale) in [(&g, u), (&c, u * alpha)] {
-                for &(j, entry) in matrix.row(i) {
-                    coefficients[j] += scale * entry;
-                }
+        switch_index += usize::from(matches!(e.kind, 's' | 'w'));
+        result.push(project(e.name.clone(), local, rows, nominal, &dual, alpha)?);
+    }
+
+    next_row = extra::first_state(&full, &deck.extra, next_row);
+    for card in &deck.extra {
+        let (name, local, rows) = match &card.0 {
+            Extra::Nodeset(..) => continue,
+            Extra::Mutual(name, a, b, _) => {
+                // Each winding pair is unique. Only K stamps the two cross-flux
+                // entries in C, while each L already owns its diagonal and KVL.
+                let (a, b) = (extra::branch(&full, a)?, extra::branch(&full, b)?);
+                result.push(Weight::new(
+                    name.clone(),
+                    [
+                        (a, dual[b.0] * alpha * c.get(b.0, a.0)),
+                        (b, dual[a.0] * alpha * c.get(a.0, b.0)),
+                    ],
+                )?);
+                continue;
             }
-        }
-        if coefficients.iter().any(|v| !v.is_finite()) {
-            return Err(format!("non-finite ledger weight for {}", e.name).into());
-        }
-        result.push(Weight {
-            name: e.name.clone(),
-            terms: rows
-                .into_iter()
-                .zip(coefficients)
-                .filter(|(n, weight)| *n != GROUND && *weight != 0.)
-                .collect(),
-        });
+            Extra::CurrentSwitch { name, pins, .. } => {
+                let (local, rows) = extra::current_switch(
+                    &mut full,
+                    switch_index,
+                    name,
+                    Some(&pins[0]),
+                    &mut next_row,
+                )?;
+                switch_index += 1;
+                (name.clone(), local, rows)
+            }
+            _ => extra::instance(card, &full, &mut next_row)?,
+        };
+        result.push(project(name, local, rows, nominal, &dual, alpha)?);
     }
     Ok(result)
 }

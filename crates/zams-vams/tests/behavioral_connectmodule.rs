@@ -333,3 +333,28 @@ fn direct_library_binding_checks_override_values_and_port_disciplines() {
         .unwrap_err();
     assert!(error.message.contains("logic and electrical"), "{error}");
 }
+
+#[test]
+fn bidirectional_bridge_uses_referenced_logic_port_and_per_parameter_override_status() {
+    let src = "connectmodule pad(input logic en, inout electrical a, inout logic d);
+            parameter real vsup=2, copy=vsup;
+            localparam real high = $param_given(copy) ? 0.5 : ($param_given(vsup) ? copy : copy/2);
+            analog begin
+                V(a) <+ transition(d ? high : 0, 0, 1p);
+                @(above(+V(a)-vsup/2)) d = 1;
+            end
+        endconnectmodule
+        connectrules links; connect pad #(.vsup(2)) (electrical,logic); endconnectrules
+        module dig(inout logic d); endmodule
+        module top; electrical io; dig u(io); endmodule";
+    let ast = parse_vams(src).unwrap();
+    let default = ast.logic_connectmodule("pad", &Default::default()).unwrap();
+    assert_eq!(default.drive_ratios, [0., 0.5]);
+    let out = compile_vams(src, &Default::default()).unwrap();
+    let inserted = &out.inserted_connectmodules[0];
+    assert_eq!(inserted.direction, zams_api::Direction::Bidir);
+    assert_eq!(inserted.connectmodule, "pad");
+    let model = inserted.logic_model.unwrap();
+    assert_eq!(model.drive_ratios, [0., 1.]);
+    assert_eq!(model.initial_event(1.1, 2., 0.), Some(true));
+}

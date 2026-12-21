@@ -30,7 +30,10 @@ The runner rejects designs with scheduled derived clocks or resets and
 event handlers it cannot trigger from those inputs. For internal clock or
 reset domains, expose the triggers as inputs or use `--digital-backend celox`.
 
-Veryl runs in four-state interpreter mode. Each delivery settles the full
+Veryl uses four-state simulation. The default, `--engine auto`, selects JIT
+on Linux and Windows x86_64 and the interpreter elsewhere. Use
+`--engine interp` to force interpretation or `--engine jit` to require JIT.
+Each delivery settles the full
 input vector, commits all clock and asynchronous reset events together,
 then settles again. An asserted asynchronous reset also fires on the
 first delivery. Initialize registers before sampling them. Any sampled X

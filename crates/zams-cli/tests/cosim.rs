@@ -34,7 +34,7 @@ impl Bench {
         cmd.current_dir(&self.0).args(args);
         if args
             .windows(2)
-            .any(|pair| pair == ["--sv-backend", "verilator"])
+            .any(|pair| matches!(pair, ["--sv-backend" | "--digital-backend", "verilator"]))
         {
             verilator::configure(&mut cmd);
         }
@@ -2471,6 +2471,15 @@ fn verilator_dpi_preempts_deadlines_in_dut_time_units() {
     }
     assert_eq!(b.bytes("verilator.events"), b.bytes("icarus.events"));
     assert!(b.bytes("verilator.xwf2") == b.bytes("icarus.xwf2"));
+    let output = b.recording(
+        "sar.cir",
+        "sar",
+        "alias",
+        &["--digital-backend", "verilator"],
+    );
+    assert!(output.contains("SAR code 101"), "{output}");
+    assert_eq!(b.bytes("alias.events"), b.bytes("verilator.events"));
+    assert!(b.bytes("alias.xwf2") == b.bytes("verilator.xwf2"));
 }
 
 fn mock_cosim(b: &Bench) -> PathBuf {
@@ -2497,16 +2506,35 @@ fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
         "veryl" => ("veryl", "veryl", Some("ZAMS_VERYL_RUNNER")),
         "celox-sv" => ("celox", "sv", Some("ZAMS_CELOX_RUNNER")),
         "celox-veryl" => ("celox", "veryl", Some("ZAMS_CELOX_RUNNER")),
+        "celox-mixed" => ("celox", "mixed", Some("ZAMS_CELOX_RUNNER")),
         _ => unreachable!(),
     };
-    cmd.args(["--digital-backend", backend])
-        .arg(format!("--{language}"))
-        .arg(format!("{design}.{language}"));
+    if language == "mixed" {
+        // Exercise automatic backend selection and filelist expansion.
+        cmd.args(["--veryl", "core.veryl", "-f", "mixed.f"]);
+    } else {
+        cmd.args(["--digital-backend", backend])
+            .arg(format!("--{language}"))
+            .arg(format!("{design}.{language}"));
+    }
     // Without an override, exercise actual sibling/PATH discovery.
     if let Some(path) = runner.and_then(std::env::var_os).filter(|v| !v.is_empty()) {
         cmd.arg("--digital-bin")
             .arg(PathBuf::from(path).canonicalize().unwrap());
     }
+}
+
+fn mixed_wrapper(b: &Bench, source: &str, top: &str, ports: &str) {
+    let veryl = String::from_utf8(b.bytes(source)).unwrap();
+    b.put(
+        "core.veryl",
+        &veryl.replace(&format!("module {top} "), "module Core "),
+    );
+    b.put(
+        "wrapper.sv",
+        &format!("module {top}({ports}); Core core(.*); endmodule"),
+    );
+    b.put("mixed.f", "wrapper.sv\n");
 }
 
 fn startup_bench() -> Bench {
@@ -2591,23 +2619,210 @@ fn active_low_reset_and_always_star_at_time_zero() {
 }
 
 #[test]
+fn mc_cosim_accepts_filelist() {
+    let b = startup_bench();
+    b.put("project.f", "-f nested.f\n");
+    b.put("nested.f", "dut.sv\n");
+    let run = |source, path| {
+        success(b.run(&[
+            "mc",
+            "--analysis",
+            "cosim",
+            "--runs",
+            "2",
+            "--netlist",
+            "startup.cir",
+            "--top",
+            "startup",
+            "--connect",
+            "map.json",
+            "--probe",
+            "d(q),d(y)",
+            source,
+            path,
+        ]))
+    };
+    let csv = run("-f", "project.f");
+    assert_eq!(csv.matches(",ok,").count(), 2, "{csv}");
+    assert_eq!(csv, run("--sv", "dut.sv"));
+}
+
+#[test]
+fn celox_preprocessed_three_level_hierarchy_restores_the_same_wave() {
+    if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() != Ok("1") {
+        return;
+    }
+    let b = startup_bench();
+    let leaf = String::from_utf8(b.bytes("dut.veryl")).unwrap();
+    b.put(
+        "core.veryl",
+        &format!(
+            r#"{}
+        module startup (
+            clk: input clock, rst_n: input reset_async_low, din: input logic,
+            q: output logic, y: output logic,
+        ) {{
+            inst middle: $sv::Middle (clk, rst_n, din, q, y);
+        }}"#,
+            leaf.replace("module startup", "module Leaf")
+        ),
+    );
+    // Inference and execution both require the two headers and both defines.
+    b.put(
+        "map.json",
+        r#"{"acmi":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
+        {"port":"din","node":"rst_n"},{"port":"q","node":"q"},{"port":"y","node":"y"}]}"#,
+    );
+    for dir in ["rtl", "rtl/inc", "user headers"] {
+        fs::create_dir(b.0.join(dir)).unwrap();
+    }
+    b.put("mixed.f", "-f rtl/child.f\n");
+    b.put(
+        "rtl/child.f",
+        "+incdir+inc +define+BUILD_MIDDLE\nwrapper.sv\n",
+    );
+    b.put(
+        "rtl/inc/ports.svh",
+        "`define PORTS input wire clk, rst_n, din, output wire q, y\n",
+    );
+    b.put("user headers/leaf.svh", "`define CHILD `LEAF\n");
+    b.put(
+        "rtl/wrapper.sv",
+        r#"`include "ports.svh"
+`include "leaf.svh"
+`ifdef BUILD_MIDDLE
+module Middle(`PORTS);
+    `CHILD core(.*);
+endmodule
+`endif
+"#,
+    );
+    for (id, options) in [
+        (
+            "full",
+            &[
+                "-I",
+                "user headers",
+                "-D",
+                "LEAF=Leaf",
+                "--save-at",
+                "3",
+                "mixed.ckp",
+            ][..],
+        ),
+        (
+            "resumed",
+            &[
+                "--include-dir",
+                "user headers",
+                "--define",
+                "LEAF=Leaf",
+                "--restore",
+                "mixed.ckp",
+            ][..],
+        ),
+    ] {
+        let mut cmd = b.command(&[
+            "cosim",
+            "--netlist",
+            "startup.cir",
+            "--connect",
+            "map.json",
+            "--top",
+            "startup",
+            "--wave-grid",
+            "uniform",
+            "--wave",
+            &format!("{id}.xwf2"),
+            "--event-log",
+            &format!("{id}.events"),
+        ]);
+        configure_real_runner(&mut cmd, "celox-mixed", "dut");
+        success(cmd.args(options).output().unwrap());
+        check_startup_wave(&b, id);
+    }
+    assert_eq!(b.bytes("full.events"), b.bytes("resumed.events"));
+    assert!(b.bytes("full.xwf2") == b.bytes("resumed.xwf2"));
+}
+
+#[test]
+fn celox_derived_clock_and_data_driven_guard_in_cosim() {
+    if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() != Ok("1") {
+        return;
+    }
+    let b = startup_bench();
+    let run = |id: &str, clock: &str| {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"module startup(input logic clk, rst_n, din, output logic q = 1, y);
+            logic divided = 0;
+            always_ff @(posedge clk) divided <= ~divided;
+            wire derived = {clock};
+            always_ff @(posedge derived) q <= ~q;
+            assign y = !din;
+        endmodule"#
+            ),
+        );
+        let mut cmd = b.command(&[
+            "cosim",
+            "--netlist",
+            "startup.cir",
+            "--connect",
+            "map.json",
+            "--top",
+            "startup",
+            "--wave-grid",
+            "uniform",
+            "--wave",
+            &format!("{id}.xwf2"),
+            "--event-log",
+            &format!("{id}.events"),
+        ]);
+        configure_real_runner(&mut cmd, "celox-sv", "dut");
+        cmd.output().unwrap()
+    };
+    success(run("derived", "divided"));
+    check_startup_wave(&b, "derived");
+    let rejected = run("rejected", "divided | din");
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("data-driven internal clock"),
+        "{rejected:?}"
+    );
+}
+
+#[test]
 fn real_runner_sar_parity_and_cross_backend_restore() {
     let mut peers = vec!["icarus"];
     if std::env::var("ZAMS_REQUIRE_VERYL").as_deref() == Ok("1") {
         peers.push("veryl");
     }
     if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() == Ok("1") {
-        peers.extend(["celox-sv", "celox-veryl"]);
+        peers.extend(["celox-sv", "celox-veryl", "celox-mixed"]);
     }
     if peers.len() == 1 {
         return;
     }
     for mode in ["event", "sampled"] {
-        check_sar_peers(&resettable_sar(), mode, &peers, |cmd, name, _| {
+        let sar = resettable_sar();
+        mixed_wrapper(
+            &sar,
+            "sar.veryl",
+            "sar",
+            "input wire clk, rst, cmp, output wire [2:0] trial",
+        );
+        check_sar_peers(&sar, mode, &peers, |cmd, name, _| {
             configure_real_runner(cmd, name, "sar");
         });
         // CI selects this test by exact name for the real runner comparison.
         let b = startup_bench();
+        mixed_wrapper(
+            &b,
+            "dut.veryl",
+            "startup",
+            "input wire clk, rst_n, din, output wire q, y",
+        );
         for &name in &peers {
             let mut cmd = b.command(&[
                 "cosim",
@@ -2937,7 +3152,7 @@ fn zero_delay_sar_cross_backend_parity_and_bidirectional_checkpoints() {
 fn digital_options_validate_before_loading_the_deck() {
     let b = Bench::new();
     let help = success(b.run(&["cosim", "--help"]));
-    assert!(help.contains("--digital-backend icarus|xezim|veryl|celox|cmd"));
+    assert!(help.contains("--digital-backend icarus|xezim|verilator|veryl|celox|cmd"));
     assert!(help.contains("--digital-bin PATH"));
     for old in ["--sv-backend", "--sv-bin", "--veryl-runner", "--xezim-bin"] {
         assert!(!help.contains(old));
@@ -2955,12 +3170,18 @@ fn digital_options_validate_before_loading_the_deck() {
         ("-f", "veryl"),
         ("--veryl", "icarus"),
         ("--veryl", "xezim"),
-        ("--sv", "verilator"),
+        ("--veryl", "verilator"),
         ("--veryl", "unknown"),
     ] {
         let out = b.run(&["cosim", source, "missing", "--digital-backend", backend]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(backend), "{err}");
+        if backend == "verilator" {
+            assert!(
+                err.contains("--digital-backend verilator conflicts with --veryl"),
+                "{err}"
+            );
+        }
     }
 }
 
@@ -3051,6 +3272,24 @@ fn external_runner_precedence_and_missing_diagnostic() {
     fs::copy(mock, bin.join(&name)).unwrap();
     fs::remove_file(b.0.join(&name)).unwrap();
     success(report().output().unwrap());
+    fs::rename(
+        bin.join(&name),
+        bin.join(zams_cli::env_compat::executable_path("zams-veryl-cosim")),
+    )
+    .unwrap();
+    success(report().output().unwrap());
+    fs::copy(
+        mock,
+        bin.join(zams_cli::env_compat::executable_path("zams-celox-cosim")),
+    )
+    .unwrap();
+    success(
+        report()
+            .args(["--digital-backend", "celox"])
+            .env("MOCK_LANGUAGE", "veryl")
+            .output()
+            .unwrap(),
+    );
 }
 
 #[cfg(unix)]
@@ -3099,5 +3338,113 @@ exec vvp -n image
             .output()
             .unwrap();
         assert!(success(out).contains("SAR code 101"));
+    }
+}
+
+#[test]
+fn digital_engine_validation_precedes_loading_the_deck() {
+    let b = Bench::new();
+    assert!(success(b.run(&["cosim", "--help"])).contains("--digital-engine interp|jit|auto"));
+    let out = b.run(&["cosim", "--sv", "missing.sv", "--digital-engine", "auto"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("--digital-engine requires the veryl, celox or cmd backend"));
+    for (backend, engine, reason) in [
+        ("veryl", "native", "interp, jit or auto"),
+        ("icarus", "interp", "the veryl, celox or cmd backend"),
+        ("xezim", "auto", "the veryl, celox or cmd backend"),
+        ("verilator", "jit", "the veryl, celox or cmd backend"),
+    ] {
+        let out = b.run(&[
+            "cosim",
+            "--digital-backend",
+            backend,
+            "--digital-engine",
+            engine,
+        ]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(&format!("--digital-engine requires {reason}")),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn digital_engine_reaches_interface_and_event_only_when_explicit() {
+    let b = resettable_sar();
+    let mock = mock_cosim(&b);
+    // Check each invocation and remove the optional pair before calling
+    // the original V1 peer, which rejects all unknown arguments.
+    executable::write(
+        &b.0.join("runner"),
+        r#"#!/bin/sh
+set -eu
+mode=$1
+engine=
+value=no
+for arg do
+    shift
+    if [ "$value" = yes ]; then
+        engine=$arg
+        value=no
+    elif [ "$arg" = --engine ]; then
+        test -z "$engine"
+        value=yes
+    else
+        set -- "$@" "$arg"
+    fi
+done
+test "$value" = no
+test "$engine" = "$EXPECTED"
+echo "$mode $engine" >> "$LOG"
+exec "$MOCK" "$@"
+"#,
+    )
+    .unwrap();
+    for (backend, engine) in [
+        ("veryl", ""),
+        ("veryl", "interp"),
+        ("celox", "jit"),
+        ("cmd", "auto"),
+    ] {
+        let mut cmd = b.command(&[
+            "cosim",
+            "--netlist",
+            "sar.cir",
+            "--top",
+            "sar",
+            "--connect",
+            "map.json",
+            "--veryl",
+            "sar.veryl",
+            "--digital-backend",
+            backend,
+            "--digital-bin",
+            "./runner",
+            "--wave",
+            &format!("sar-{engine}.xwf2"),
+            "--event-log",
+            &format!("sar-{engine}.events"),
+        ]);
+        if !engine.is_empty() {
+            cmd.args(["--digital-engine", engine]);
+        }
+        if backend != "veryl" {
+            cmd.env("MOCK_LANGUAGE", "veryl");
+        }
+        b.put("argv", "");
+        success(
+            cmd.env("EXPECTED", engine)
+                .env("MOCK", &mock)
+                .env("LOG", b.0.join("argv"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            b.bytes("argv"),
+            format!("--emit-ports {engine}\n-s {engine}\n").as_bytes()
+        );
     }
 }

@@ -120,7 +120,6 @@ fn malformed_drivers_cannot_publish() {
         "ee_thv(1'bx,1.0,1.0)",
         "ee_isrc(1'bz,1.0)",
         "ee_host(0.0)",
-        "1 ? ee_thv(1,1.0,4.0) : ee_isrc(0,0.0)",
     ] {
         let b = bench();
         b.put(
@@ -132,17 +131,138 @@ fn malformed_drivers_cannot_publish() {
         let out = b.cosim("dut.sp", &["--xezim-bin", bin.to_str().unwrap()]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success()
-                && err.contains(if drive.contains('?') {
-                    "COSIM-UDN-TERNARY"
-                } else {
-                    "COSIM-UDN-DRIVER"
-                }),
+            !out.status.success() && err.contains("COSIM-UDN-DRIVER"),
             "{drive}: {err}"
         );
         for file in ["cosim.xwf2", "cosim.events"] {
             assert!(!b.0.join(file).exists());
         }
+    }
+}
+
+// Determine the expected behavior independently of the CLI's validation.
+fn supports_struct_ternaries(bin: &std::path::Path) -> bool {
+    let out = std::process::Command::new(bin).arg("-V").output().unwrap();
+    let banner = String::from_utf8_lossy(&out.stdout);
+    let Some(version) = banner
+        .lines()
+        .next()
+        .and_then(|s| s.strip_prefix("xezim version "))
+    else {
+        return false;
+    };
+    let parts = version
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>();
+    out.status.success() && matches!(parts.as_deref(), Ok([a, b, c]) if (*a, *b, *c) >= (0, 11, 8))
+}
+
+fn reject_ternary(bin: &str, map: &str) {
+    let b = bench();
+    b.put("map.json", map);
+    b.put(
+        "dut.sv",
+        r#"import zams_ee_pkg::*;
+module sar(inout EEnet pad);
+    assign pad = 1 ? ee_thv(1,1.0,4.0) : ee_isrc(0,0.0);
+endmodule"#,
+    );
+    let out = b.cosim("dut.sp", &["--xezim-bin", bin]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("COSIM-UDN-TERNARY"),
+        "{err}"
+    );
+    assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+}
+
+#[test]
+fn struct_ternary_requires_known_native_xezim() {
+    reject_ternary("./absent", MAP);
+    let Some(bin) = xezim::binary() else { return };
+    reject_ternary(
+        bin.to_str().unwrap(),
+        r#"{"portable_udn":true,"io_udn":[{"port":"pad","node":"pad"}]}"#,
+    );
+    if !supports_struct_ternaries(&bin) {
+        reject_ternary(bin.to_str().unwrap(), MAP);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn struct_ternary_rejects_old_unknown_and_failed_version_probes() {
+    let b = bench();
+    let bin = b.0.join("xezim");
+    for (version, status) in [("0.11.7", 0), ("unknown", 0), ("0.11.8", 1)] {
+        super::executable::write(
+            &bin,
+            &format!(
+                "#!/bin/sh\necho 'xezim version {version}'\necho 'tag 0.11.8'\nexit {status}\n"
+            ),
+        )
+        .unwrap();
+        reject_ternary(bin.to_str().unwrap(), MAP);
+    }
+}
+
+#[test]
+fn ternary_release_matches_enabled_voltage_source() {
+    check_ternary_parity(
+        "assign pad = en ? ee_thv(1,1.0,4.0) : ee_isrc(0,0.0);",
+        "assign pad = ee_thv(en,1.0,4.0);",
+        0.0,
+    );
+}
+
+#[test]
+fn ternary_source_selection_matches_complementary_enables() {
+    check_ternary_parity(
+        "assign pad = en ? ee_thv(1,1.0,4.0) : ee_isrc(1,-0.25);",
+        "assign pad = ee_thv(en,1.0,4.0); assign pad = ee_isrc(!en,-0.25);",
+        -1.0,
+    );
+}
+
+fn check_ternary_parity(ternary: &str, enabled: &str, low_voltage: f64) {
+    let Some(bin) = xezim::binary() else { return };
+    if !supports_struct_ternaries(&bin) {
+        eprintln!("Struct ternary parity requires native Xezim 0.11.8 or newer");
+        return;
+    }
+    let b = bench();
+    let args = [
+        "--xezim-bin",
+        bin.to_str().unwrap(),
+        "--sync",
+        "auto",
+        "--wave-grid",
+        "uniform",
+    ];
+    for (name, driver) in [("ternary", ternary), ("enabled", enabled)] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"`timescale 1ps/1fs
+import zams_ee_pkg::*;
+module sar(inout EEnet pad);
+    reg en = 1;
+    initial begin #3 en = 0; #6 en = 1; end
+    {driver}
+endmodule"#
+            ),
+        );
+        b.recording("dut.sp", "sar", name, &args);
+    }
+    // With a 4 ohm load, check both branches and the return to the first.
+    let v = column(&mut b.wave("ternary.xwf2"), "r(pad)");
+    assert_eq!([v[1], v[5], v[11]], [0.5, low_voltage, 0.5]);
+    for ext in ["xwf2", "events"] {
+        assert!(
+            b.bytes(&format!("ternary.{ext}")) == b.bytes(&format!("enabled.{ext}")),
+            "{ternary}: {ext} differs"
+        );
     }
 }
 

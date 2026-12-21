@@ -608,7 +608,15 @@ impl Branches {
             }
             let card = text[..end].trim_end();
             if !card.is_empty() && self.choices.select("", || -> Result<_> { Ok(0.) })? {
-                if block.local {
+                if let Some(rest) = card.strip_prefix('+').filter(|_| block.local) {
+                    // Local guards emit their cards directly into the hierarchy,
+                    // bypassing the outer reader's continuation handling.
+                    let prior = out
+                        .last_mut()
+                        .filter(|l| !l.spice)
+                        .ok_or("unexpected netlist continuation")?;
+                    crate::cards::append_continuation(&mut prior.text, rest);
+                } else if block.local {
                     out.push(Line {
                         text: card.into(),
                         spice: false,

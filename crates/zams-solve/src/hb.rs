@@ -6,6 +6,8 @@ use crate::sparse_lu::{ComplexGpLu, CscPattern, PatternMap, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "hb/drive.rs"]
+mod drive;
 #[path = "hb/preconditioner.rs"]
 mod preconditioner;
 use preconditioner::{BandSolves, MeanRows, Operator};
@@ -284,7 +286,7 @@ struct System {
     n: usize,
     omega: f64,
     dc_drive: Vec<f64>,
-    drive: Vec<Z>,
+    drive: Spectrum,
     // Additional wave-equation terms beyond the instantaneous MNA stamps.
     waves: Vec<Vec<WaveTerm>>,
 }
@@ -457,56 +459,8 @@ impl Circuit {
 
     fn hb_forcing(&self, f0: f64, k: usize) -> Result<()> {
         driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
-        self.hb_drives([f0])?;
+        self.hb_drives([f0], [k])?;
         Ok(())
-    }
-
-    fn hb_drives<const N: usize>(&self, frequencies: [f64; N]) -> Result<(Vec<f64>, [Vec<Z>; N])> {
-        self.hb_validate_devices()?;
-        if self.core.sources.is_empty() {
-            return Err(HbInputDiagnostic::EmptyExcitation.error(
-                "driven harmonic balance requires a SIN excitation, but the circuit has no sources",
-            ));
-        }
-        let mut bias = Vec::with_capacity(self.core.sources.len());
-        let mut drives = std::array::from_fn(|_| vec![Z::default(); self.core.init.len()]);
-        let mut assigned = [None; N];
-        for (p, n, source) in &self.core.sources {
-            let (index, dc, tone) = match source {
-                Source::Dc(v) => (0, *v, Z::default()),
-                Source::Analytic(w) => {
-                    let (i, dc, tone) = w.hb_tone(&frequencies)?;
-                    if N > 1 && tone != Z::default() {
-                        let hz = w.max_frequency();
-                        if assigned[i].replace(hz).is_some_and(|old| old != hz) {
-                            return Err(error(format!("distinct SIN frequencies assigned to QP axis {} (SIN frequency {hz} Hz)", frequencies[i])));
-                        }
-                    }
-                    (i, dc, tone)
-                }
-                _ => {
-                    return Err(error(
-                        "harmonic balance requires DC or single-tone SIN sources",
-                    ))
-                }
-            };
-            bias.push(dc);
-            for (row, sign) in [(*p, 1.), (*n, -1.)] {
-                let row = self.residual_row(row);
-                if row != GROUND {
-                    drives[index][row.0] += tone * sign;
-                }
-            }
-        }
-        if drives.iter().flatten().any(|z| !z.is_finite()) {
-            return Err(error("non-finite harmonic drive"));
-        }
-        if drives.iter().flatten().all(|z| *z == Z::default()) {
-            return Err(HbInputDiagnostic::EmptyExcitation.error(
-                "driven harmonic balance requires nonzero forcing from a SIN source (use autonomous HB for unforced circuits)",
-            ));
-        }
-        Ok((bias, drives))
     }
 
     fn hb_validate_devices(&self) -> Result<()> {
@@ -590,8 +544,10 @@ impl Circuit {
         Ok(workers)
     }
 
-    /// Solve a deterministic periodic circuit driven by DC and one sinusoidal
-    /// frequency (Hz). K is the highest positive harmonic, in 1..=31.
+    /// Solve a periodic circuit with DC, SIN and PULSE sources at f0 (Hz).
+    /// K is the highest positive harmonic, in 1..=31. PULSE uses its steady
+    /// periodic extension, with delay as phase and the source projected
+    /// through K before solving and checking the circuit residual.
     /// Verify through Nyquist on a denser time grid. Each retained harmonic
     /// uses its own equation scale. Omitted harmonics are measured relative
     /// to the row's largest retained AC scale, with relative tolerance 1e-6.
@@ -689,6 +645,17 @@ impl Circuit {
         k: usize,
         unsupported: Option<&str>,
     ) -> Result<(DrivenSystem, Spectrum)> {
+        // Envelope, load pull and divider use a single carrier bin.
+        if self
+            .core
+            .sources
+            .iter()
+            .any(|(_, _, s)| matches!(s, Source::Pulse(_)))
+        {
+            return Err(error(
+                "this harmonic balance analysis requires a single-tone SIN drive",
+            ));
+        }
         self.driven_hb_with_oversampling(f0, k, 1, unsupported)
     }
 
@@ -705,7 +672,7 @@ impl Circuit {
             )));
         }
         let n = driven_grid(self.core.has_behavioral_sources, f0, k, oversampling)?;
-        let (bias, [drive]) = self.hb_drives([f0])?;
+        let (bias, [drive]) = self.hb_drives([f0], [k])?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let waves = (0..=k)
             .map(|h| self.hb_wave_terms(h as f64 * f0))
@@ -772,7 +739,7 @@ impl DrivenSystem {
         } else {
             // In a linear circuit each harmonic is independent. Solve the
             // forced block directly, even when the AC swing is below a DC ulp.
-            x[1] = self.linear_fundamental(&mut blocks)?;
+            self.linear_drives(&mut blocks, &mut x)?;
         }
         let solves = blocks.linear_solves;
         drop(blocks);
@@ -780,33 +747,50 @@ impl DrivenSystem {
         Ok((x, solves))
     }
 
-    fn linear_fundamental(&self, blocks: &mut Blocks) -> Result<Vec<Z>> {
+    fn linear_drives(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
+        blocks.extend(self.system.drive.len())?;
         self.factor(blocks, std::slice::from_ref(&self.jacobian))?;
-        let mut tone = self.system.drive.clone();
-        let mut work = vec![Z::default(); tone.len()];
-        blocks.linear_solves += 1;
-        blocks.factors[1].lu.solve(&mut tone, &mut work);
-        self.forced_balance(&tone, 1., &mut work, 1e-11)?
-            .then_some(tone)
-            .ok_or_else(|| error("linear HB fundamental exceeds residual tolerance"))
+        let mut work = vec![Z::default(); x[0].len()];
+        for (bin, drive) in self.system.drives(x.len()) {
+            x[bin].copy_from_slice(drive);
+            blocks.linear_solves += 1;
+            blocks.factors[bin].lu.solve(&mut x[bin], &mut work);
+            if !self.balance_bin(bin, &x[bin], 1., &mut work, 1e-11)? {
+                return Err(error(format!(
+                    "linear HB harmonic {bin} exceeds residual tolerance"
+                )));
+            }
+        }
+        Ok(())
     }
 
-    // Replace the sampled fundamental of linear equations with (G+jωC)X
-    // plus the wave stamps. Neither the RHS nor its tolerance involves DC.
     fn forced_balance(
         &self,
+        x: &[Vec<Z>],
+        amplitude: f64,
+        residual: &mut [Vec<Z>],
+        rtol: f64,
+    ) -> Result<bool> {
+        let mut balanced = true;
+        for (bin, _) in self.system.drives(x.len()) {
+            balanced &= self.balance_bin(bin, &x[bin], amplitude, &mut residual[bin], rtol)?;
+        }
+        Ok(balanced)
+    }
+
+    // Replace sampled linear equations at each driven harmonic with
+    // (G+jhωC)X plus wave stamps, independent of the DC bias.
+    fn balance_bin(
+        &self,
+        bin: usize,
         tone: &[Z],
         amplitude: f64,
         residual: &mut [Z],
         rtol: f64,
     ) -> Result<bool> {
         let system = &self.system;
-        let forcing = harmonic_rhs(
-            &system.drive,
-            &system.waves[system.drive_bin],
-            tone,
-            amplitude,
-        );
+        let drive = &system.drive[bin - system.drive_bin];
+        let forcing = harmonic_rhs(drive, &system.waves[bin], tone, amplitude);
         let mut scales = vec![0.; tone.len()];
         system.add_branch_magnitudes(tone, &mut scales);
         let mut balanced = true;
@@ -816,7 +800,7 @@ impl DrivenSystem {
                     let (value, scale) = linear_harmonic_balance(
                         &self.jacobian,
                         row,
-                        system.omega * system.drive_bin as f64,
+                        system.omega * bin as f64,
                         tone,
                         rhs,
                     );
@@ -828,7 +812,7 @@ impl DrivenSystem {
                     *r = Z::default() - rhs.0;
                     (rhs.1 + extra, rtol)
                 }
-                Some(false) if system.drive[row] != Z::default() => {
+                Some(false) if drive[row] != Z::default() => {
                     // scaled_peak checks Newton's tighter tolerance plus sampling
                     // roundoff. Cap that allowance at the verified harmonic defect.
                     (rhs.1 + (*r + rhs.0).abs(), VERIFY_RTOL)
@@ -836,7 +820,7 @@ impl DrivenSystem {
                 Some(false) => continue,
             };
             if !r.is_finite() || !scale.is_finite() {
-                return Err(error("non-finite HB fundamental"));
+                return Err(error("non-finite HB forced harmonic"));
             }
             balanced &= r.abs() <= tolerance * scale;
         }
@@ -986,6 +970,13 @@ struct Evaluation {
 }
 
 impl System {
+    // Staged Newton projections include only the currently retained bins.
+    fn drives(&self, len: usize) -> impl Iterator<Item = (usize, &[Z])> {
+        (self.drive_bin..len)
+            .zip(self.drive.iter().map(Vec::as_slice))
+            .filter(|&(h, block)| h == self.drive_bin || block.iter().any(|&z| z != Z::default()))
+    }
+
     fn add_spectral_terms(&self, residual: &mut [Vec<Z>], x: &[Vec<Z>]) {
         if self.load.is_some() {
             // The load equation lives entirely in Fourier space.
@@ -1049,13 +1040,15 @@ impl System {
         grid: &mut PhaseGrid,
     ) -> Result<PhaseSamples> {
         grid.synthesize(x, n, self.workers[0].core.init.len());
-        let dim = self.drive.len();
+        let dim = self.dc_drive.len();
         let mut scale = vec![vec![0_f64; dim]; x.len() + 1];
         for (s, &dc) in scale[0].iter_mut().zip(&self.dc_drive) {
             *s = dc.abs();
         }
-        for (s, &tone) in scale[self.drive_bin].iter_mut().zip(&self.drive) {
-            *s = (tone * amplitude).abs();
+        for (h, drive) in self.drives(x.len()) {
+            for (s, &tone) in scale[h].iter_mut().zip(drive) {
+                *s = (tone * amplitude).abs();
+            }
         }
         let mut roundoff = vec![(0_f64, 0_f64); dim];
         if mode != SampleMode::LineSearch {
@@ -1160,8 +1153,10 @@ impl System {
         for (r, &dc) in residual[0].iter_mut().zip(&self.dc_drive) {
             r.re -= dc;
         }
-        for (r, &tone) in residual[self.drive_bin].iter_mut().zip(&self.drive) {
-            *r -= tone * amplitude;
+        for (h, drive) in self.drives(x.len()) {
+            for (r, &tone) in residual[h].iter_mut().zip(drive) {
+                *r -= tone * amplitude;
+            }
         }
         if residual.iter().flatten().any(|z| !z.is_finite())
             || scale.iter().flatten().any(|v| !v.is_finite())
@@ -1196,12 +1191,11 @@ impl DrivenSystem {
         let states = &grid.states;
         // Reuse the fine grid before releasing it. Report a constant input
         // only after the residual and coarse-grid checks, as before.
-        let mut inputs = self
-            .devices
-            .nonlinear_inputs
-            .iter()
-            .copied()
-            .filter(|&j| x[1][j] != Z::default());
+        let mut inputs = self.devices.nonlinear_inputs.iter().copied().filter(|&j| {
+            x[1..=self.system.drive.len()]
+                .iter()
+                .any(|band| band[j] != Z::default())
+        });
         let fine_constant = inputs
             .clone()
             .find(|&j| states.iter().all(|s| s[j] == states[0][j]));
@@ -1209,9 +1203,8 @@ impl DrivenSystem {
         let mut e = self
             .system
             .balance_samples(x, 1., n / 2, None, samples, &mut grid)?;
-        let bin = self.system.drive_bin;
-        if !self.forced_balance(&x[bin], 1., &mut e.residual[bin], VERIFY_RTOL)? {
-            return Err(error("HB forced fundamental exceeds residual tolerance"));
+        if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL)? {
+            return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
         let defect = scaled_peak(
             &e.residual,
@@ -1360,8 +1353,7 @@ impl HbNewton for DrivenSystem {
         grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
         let mut e = self.system.evaluate(x, amplitude, mode, None, grid)?;
-        let bin = self.system.drive_bin;
-        let forced = self.forced_balance(&x[bin], amplitude, &mut e.residual[bin], 1e-11)?;
+        let forced = self.forced_balance(x, amplitude, &mut e.residual, 1e-11)?;
         let converged = mode == SampleMode::Newton
             && forced
             && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-11) <= 1.;
@@ -1916,7 +1908,7 @@ mod tests {
             n: 16,
             omega: 3.,
             dc_drive: vec![0.],
-            drive: vec![Z::new(0.1, -0.05)],
+            drive: vec![vec![Z::new(0.1, -0.05)]],
             waves: vec![Vec::new(); 4],
         };
         let x = [

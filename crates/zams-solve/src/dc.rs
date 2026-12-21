@@ -449,6 +449,8 @@ struct Ramp {
     min: f64,
     max: f64,
     retry: bool,
+    mx_gmin: bool,
+    failed_step: Option<f64>,
 }
 
 impl Ramp {
@@ -458,6 +460,8 @@ impl Ramp {
             min,
             max,
             retry: false,
+            mx_gmin: false,
+            failed_step: None,
         }
     }
 
@@ -471,12 +475,20 @@ impl Ramp {
         if !self.retry || growth < 1. {
             self.step = (self.step * growth).clamp(self.min, self.max);
         }
+        // Keep the first retry at half width. On the second success
+        // grow only partway back to the failed (possibly clipped) width.
+        if !self.retry {
+            if let Some(attempted) = self.failed_step.take() {
+                self.step = self.step.min((0.75 * attempted).max(self.min));
+            }
+        }
         self.retry = false;
     }
 
     fn cutback(&mut self, attempted: f64) {
         self.step = (0.5 * attempted).max(self.min);
         self.retry = true;
+        self.failed_step = self.mx_gmin.then_some(attempted);
     }
 }
 
@@ -1484,8 +1496,12 @@ impl Circuit {
                         let start = Instant::now();
                         let result = self.worker_clone().and_then(|worker| {
                             worker.set_osdi_workers(inner_workers);
-                            run(&worker, next + offset, &stops[offset], start, terms)
-                                .map(|(root, steps)| (root, steps, worker.dc_stats().iterations))
+                            run(&worker, next + offset, &stops[offset], start, terms).map(
+                                |(root, steps)| {
+                                    let w = worker.workspace.lock().unwrap();
+                                    (root, steps, w.dc_stats.iterations, w.lu_calls)
+                                },
+                            )
                         });
                         if result.is_ok() || result.as_ref().is_err_and(is_fatal_osdi_error) {
                             for stop in &stops[offset + 1..count] {
@@ -1521,16 +1537,20 @@ impl Circuit {
                     self.native_restore(history)?;
                     let candidate = match result {
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                        Ok((root, steps, iters)) if self.dc_balanced(t, &root, terms)? => {
-                            Some((root, steps, iters))
+                        Ok((root, steps, iters, calls)) if self.dc_balanced(t, &root, terms)? => {
+                            Some((root, steps, iters, calls))
                         }
                         _ if self.stateful() => {
                             self.native_restore(history)?;
                             match run(self, index, stop, Instant::now(), terms) {
                                 Ok((root, steps)) => {
                                     self.native_restore(history)?;
-                                    self.dc_balanced(t, &root, terms)?
-                                        .then_some((root, steps, 0))
+                                    self.dc_balanced(t, &root, terms)?.then_some((
+                                        root,
+                                        steps,
+                                        0,
+                                        (0, 0),
+                                    ))
                                 }
                                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                                 Err(_) => None,
@@ -1538,12 +1558,16 @@ impl Circuit {
                         }
                         _ => None,
                     };
-                    if let Some((root, steps, iterations)) = candidate {
+                    if let Some((root, steps, iterations, (factors, refactors))) = candidate {
                         let mut w = self.workspace.lock().unwrap();
                         w.dc_stats.steps = steps;
                         w.dc_stats.stage = index % 5 + 1;
                         w.dc_stats.portfolio_index = Some(index);
                         w.dc_stats.iterations += iterations;
+                        // Only import the verified winner. A replay in the
+                        // caller's workspace has already counted its work.
+                        w.lu_calls.0 += factors;
+                        w.lu_calls.1 += refactors;
                         return Ok(root);
                     }
                 }
@@ -1905,6 +1929,8 @@ impl<'a> DcSearch<'a> {
             1. / 2048.
         };
         let mut ramp = Ramp::new(1., min_decades, 2.);
+        ramp.mx_gmin = matches!(self.circuit.reduced_preset, Some(ReducedPreset::Mx { .. }))
+            && std::env::var("ZAMS_MX_GMIN_MEMORY").as_deref() == Ok("1");
         for _ in 0..2048 {
             if g <= floor {
                 // A pS can still dominate a high-impedance node. If removing
@@ -2175,11 +2201,7 @@ impl<'a> DcSearch<'a> {
                 self.with_tangent(x, |j| {
                     for (k, &(i, _)) in block.iter().enumerate() {
                         rhs.push(-flow.r[i]);
-                        for &(col, v) in j.row(i) {
-                            if local[col] != usize::MAX {
-                                a.add(k, local[col], v);
-                            }
-                        }
+                        a.gather_block_row(k, j.row(i), local);
                     }
                 })?;
                 check_stop(self.stop)?;
@@ -2487,6 +2509,65 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn mx_gmin_remembers_the_clipped_failure_for_two_successes() {
+        let mut ramp = Ramp::new(1., 1. / 128., 2.);
+        ramp.mx_gmin = true;
+        ramp.cutback(0.5);
+        ramp.accepted(2);
+        assert_eq!(ramp.step, 0.25);
+        ramp.accepted(2);
+        assert_eq!(ramp.step, 0.375);
+        ramp.accepted(2);
+        assert_eq!(ramp.step, 0.75);
+        ramp.cutback(0.25);
+        ramp.accepted(2);
+        ramp.cutback(0.125);
+        ramp.accepted(2);
+        ramp.accepted(2);
+        assert_eq!(ramp.step, 0.09375);
+        ramp.cutback(1.1 * ramp.min);
+        ramp.accepted(30);
+        ramp.accepted(2);
+        assert_eq!(ramp.step, ramp.min);
+    }
+
+    #[test]
+    fn dc_recovery_imports_the_winning_workers_sparse_calls() -> Result<()> {
+        // The zero-bias tangent is singular. Compare with the same Gmin
+        // lane run on its own, before the portfolio discards its workspace.
+        struct Square([Node; 1]);
+        impl DeviceEval for Square {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+                (s.f[0], s.jf[0]) = (p.x[0] * p.x[0] - 1., 2. * p.x[0]);
+                Default::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.device(Box::new(Square([p])));
+        let c = b.build()?;
+        let worker = c.worker_clone()?;
+        let stop = AtomicBool::new(false);
+        let mut search = DcSearch::new(&worker, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let root = search.gmin(&worker.initial(), 1e-3)?;
+        let calls = worker.sparse_calls();
+        assert!(calls.0 > 0 && calls.1 > 0);
+        assert_eq!(c.dc(0., &Backend::Sparse)?, root);
+        assert_eq!(c.dc_stats().portfolio_index, Some(0));
+        assert_eq!(c.sparse_calls(), calls);
+        Ok(())
+    }
 
     #[test]
     fn reduced_dc_continuation_checks_the_released_bias() -> Result<()> {

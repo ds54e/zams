@@ -4,6 +4,7 @@
 mod checkpoint;
 
 use crate::{Node, GROUND};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Transient-only device latency. The radius bounds each local branch-voltage
@@ -33,18 +34,49 @@ impl Default for TralConfig {
 // radius with reduced Newton. Leave the default TRAL calibration unchanged.
 pub(crate) const MX_RADIUS: f64 = 2.5e-4;
 
-/// Rolling defect count per eight accepted steps. Seven two-bit counts
-/// plus the current sample suffice. Four wakes in any one sample already
-/// reach the threshold, even if all other samples were zero. A disjoint
-/// range of values holds the countdown while exact steps are cheaper.
+thread_local! {
+    // The controller passes only the defect delta to accepted(). The
+    // transient driver owns the circuit and runs acceptance on this thread.
+    static MX_DEVICES: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn with_device_count<T>(count: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MX_DEVICES.set(self.0);
+        }
+    }
+    let _restore = Restore(MX_DEVICES.replace(Some(count)));
+    run()
+}
+
+impl crate::Simulator {
+    /// Scale the mx defect governor by the assembled native device count.
+    /// Scope the count to this run, including any retries and checkpoint
+    /// restores. The countdown itself stays in the checkpointed controller.
+    pub fn with_mx_defect_governor<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        if self.config.reduced_newton && self.config.tral.is_some_and(|t| t.rho_v == MX_RADIUS) {
+            let count = self.tral_arena_stats().len();
+            with_device_count(count, || run(self))
+        } else {
+            run(self)
+        }
+    }
+}
+
+/// The pause countdown occupies a disjoint range from the seven two-bit
+/// history samples used by legacy, unscoped solver callers. Keep the same
+/// encoding so the controller can read existing checkpoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DefectGovernor(pub(crate) usize);
 
 impl DefectGovernor {
+    const PAUSE: usize = 8;
     const WINDOW: usize = 8;
     const PAUSED: usize = 1 << (2 * (Self::WINDOW - 1));
-    const PROBE_INTERVAL: usize = 256;
-    pub(crate) const MAX_STATE: usize = Self::PAUSED + Self::PROBE_INTERVAL - 2;
+    const LEGACY_PROBE_INTERVAL: usize = 256;
+    pub(crate) const MAX_STATE: usize = Self::PAUSED + Self::LEGACY_PROBE_INTERVAL - 2;
 
     pub(crate) fn paused(self) -> bool {
         self.0 >= Self::PAUSED
@@ -59,9 +91,25 @@ impl DefectGovernor {
         if self.seed_probe() {
             return Self::default();
         }
+        let devices = MX_DEVICES.get();
+        let pause = Self::PAUSED + Self::PAUSE - 1;
         if self.paused() {
-            return Self(self.0 - 1);
+            // Bound the remaining pause on older checkpoints too.
+            let remaining = if devices.is_some() {
+                self.0.min(pause)
+            } else {
+                self.0
+            };
+            return Self(remaining - 1);
         }
+        if let Some(count) = devices {
+            return if count != 0 && wakes >= count.div_ceil(8) as u64 {
+                Self(pause)
+            } else {
+                Self::default()
+            };
+        }
+        // Preserve the original rolling window for unscoped solver clients.
         let mut history = self.0;
         if wakes >= (Self::WINDOW / 2) as u64 {
             return Self::pause();
@@ -419,6 +467,54 @@ mod tests {
         assert_eq!(radius(-2.), 0.5 * MX_RADIUS);
         assert_eq!(radius(2e4), tolerances[2]);
         assert_eq!(anchor.calibrated_radius(1e-3, tolerances, 2.), 0.5e-3);
+    }
+
+    #[test]
+    fn mx_governor_counts_assembled_native_devices() -> crate::Result<()> {
+        let mut builder = crate::CircuitBuilder::with_mock_resistor()?;
+        let p = builder.node("p");
+        for _ in 0..40 {
+            builder.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 25.)?;
+        }
+        let config = crate::Config {
+            reduced_newton: true,
+            tral: Some(TralConfig {
+                rho_v: MX_RADIUS,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut sim = crate::Simulator::new(builder.build()?, config, vec![], true)?;
+        sim.with_mx_defect_governor(|_| {
+            let active = DefectGovernor::default();
+            assert!(!active.accepted(4).paused());
+            assert!(active.accepted(5).paused());
+        });
+        assert_eq!(MX_DEVICES.get(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mx_fractional_defects_pause_for_eight_acceptances() {
+        let active = DefectGovernor::default();
+        with_device_count(1024, || {
+            assert_eq!(active.accepted(4), active);
+            assert_eq!(active.accepted(127), active);
+            let mut paused = active.accepted(128);
+            for left in (1..=8).rev() {
+                assert!(paused.paused());
+                assert_eq!(paused.seed_probe(), left == 1);
+                paused = paused.accepted(0);
+            }
+            assert_eq!(paused, active);
+            with_device_count(9, || {
+                assert_eq!(active.accepted(1), active);
+                assert!(active.accepted(2).paused());
+            });
+            assert_eq!(active.accepted(2), active);
+        });
+        with_device_count(0, || assert_eq!(active.accepted(0), active));
+        with_device_count(1, || assert!(active.accepted(1).paused()));
     }
 
     #[test]

@@ -713,3 +713,26 @@ fn inactive_constant_arms_still_check_names_and_stateful_operators() {
         assert_eq!(err.span.start, src.find(expr).unwrap());
     }
 }
+
+#[test]
+fn gain_folding_preserves_shared_filter_outputs_and_their_jacobians() {
+    for filter in ["laplace_nd(V(a), {1}, {1,1})", "laplace_zp(V(a), , {-1,0})"] {
+        let src = format!(
+            "module m(inout electrical a,b); real x;
+            analog begin
+                x = {filter};
+                I(a) <+ 2*x;
+                I(b) <+ x + ddt(x);
+            end endmodule"
+        );
+        let mut ir = compile_typed_vams(&src, &Default::default()).unwrap();
+        ir.fold_laplace_gains();
+        assert_eq!(ir.laplace_sites()[0].numerator, [1.]);
+        let rows = bind(ir).evaluate(&[1., 0., 0., 3.]).unwrap().branches;
+        assert_eq!((rows[0].f, rows[1].f, rows[1].q), (6., 3., 3.));
+        assert_eq!(
+            (rows[0].df_dv[3], rows[1].df_dv[3], rows[1].dq_dv[3]),
+            (2., 1., 1.)
+        );
+    }
+}

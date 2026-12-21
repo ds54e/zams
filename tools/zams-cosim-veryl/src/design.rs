@@ -106,6 +106,10 @@ fn analyze(
 }
 
 pub fn load(design: &Design) -> Result<VerylBackend> {
+    let use_jit = design.engine.use_jit(cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )))?;
     if design.lang != Language::Veryl {
         return Err("zams-cosim-veryl requires --lang veryl".into());
     }
@@ -132,7 +136,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
     let reset = metadata.build.reset_type;
     let config = Config {
         use_4state: true,
-        use_jit: false,
+        use_jit,
         abstract_reset_active_high: matches!(reset, ResetType::AsyncHigh | ResetType::SyncHigh),
         abstract_reset_sync: matches!(reset, ResetType::SyncHigh | ResetType::SyncLow),
         ..Default::default()

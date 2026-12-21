@@ -48,6 +48,11 @@ fn protocol_and_interleaved_ports() {
         "module Sar3(input [0:0] clk, input [0:0] rst, input [0:0] cmp, output [2:0] dac, input [0:0] start, output [0:0] done, output [2:0] code); endmodule\n"
     );
     reject("--lang sv -s Sar3 sar.veryl", "", "requires --lang veryl");
+    reject(
+        "--lang mixed -s Sar3 --sv-source child.sv sar.veryl",
+        "",
+        "requires --lang veryl",
+    );
     reject("--lang veryl -s Sar3", "", "expected one");
     reject("--emit-ports -s Missing sar.veryl", "", "missing Veryl top");
 }
@@ -266,4 +271,64 @@ fn checkpoint_replays_hidden_count_and_edge_history_across_processes() {
         &restore,
         "incompatible checkpoint",
     );
+}
+
+const JIT_SUPPORTED: bool = cfg!(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+));
+
+#[test]
+fn event_stdout_matches_across_engines() {
+    let args = "-s Bench --event --stop 4 --a2d clk:1 --a2d rst:1 --d2a count:16 bench.veryl";
+    let input = "10\n1\n01\n2\n00\n3\n01\n4\n10\n4\n";
+    let interp = run(&format!("--engine interp {args}"), input);
+    assert!(interp.contains("ZAMS_COSIM 3 0000000000000010\n"));
+    assert_eq!(run(args, input), interp);
+    assert_eq!(run(&format!("--engine auto {args}"), input), interp);
+    if JIT_SUPPORTED {
+        assert_eq!(run(&format!("--engine jit {args}"), input), interp);
+    } else {
+        let output = invoke(&format!("--engine jit {args}"), "");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("engine jit is unavailable on this target"));
+    }
+}
+
+#[test]
+fn checkpoint_saved_under_one_engine_restores_under_the_other() {
+    let other = if JIT_SUPPORTED { "jit" } else { "auto" };
+    let prefix = "step\nstep rst_n=1 osc=1\n";
+    let suffix = "step osc=1\nstep osc=0\nstep osc=1\nsave_state\n";
+    for (from, to) in [("interp", other), (other, "interp")] {
+        let source = format!("--engine {from} {DIVIDER}");
+        let saved = run(&source, &format!("{prefix}save_state\n"));
+        let image = saved.split_once("state ").unwrap().1;
+        let restored = run(
+            &format!("--engine {to} {DIVIDER}"),
+            &format!("restore_state {image}{suffix}"),
+        );
+        assert!(restored.contains("outputs feedback=1\nstate "));
+        assert_eq!(
+            run(&source, &format!("{prefix}{suffix}")),
+            format!("outputs feedback=0\n{restored}")
+        );
+    }
+}
+
+#[path = "../../zams-cosim-runner-core/tests/support/event_loop.rs"]
+mod event_loop;
+
+#[test]
+#[cfg_attr(test, ignore = "manual event loop benchmark")]
+fn bench_event_loop() {
+    if JIT_SUPPORTED {
+        event_loop::benchmark(
+            "veryl",
+            env!("CARGO_BIN_EXE_veryl-cosim"),
+            "tests/rtl/bench.veryl",
+        );
+    }
 }

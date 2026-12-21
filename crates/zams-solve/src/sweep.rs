@@ -861,16 +861,19 @@ impl Circuit {
             } else {
                 None
             };
-            // For a reciprocal network, driving the current probe with a
-            // unit voltage also gives the exact adjoint transfer.
+            // Driving the probe with a test voltage detects an open even
+            // when a dependent current source injects into the island.
             let open_output = if current_output && voltage_input && out_p == drive_p {
                 open_input
-            } else if current_output && c.core.passive_rlc && c.switches.is_empty() {
+            } else if current_output {
                 c.open_dc_transfer(out_p, drive_p, drive_n)
             } else {
                 None
             };
-            let gain = open_input.or(open_output).unwrap_or(gain);
+            // Only a reciprocal network permits using that reverse transfer
+            // as the forward gain.
+            let reverse = open_output.filter(|_| c.core.passive_rlc && c.switches.is_empty());
+            let gain = open_input.or(reverse).unwrap_or(gain);
             let r_in = if voltage_input {
                 resistance(input_response, open_input.is_some())?
             } else {
@@ -908,6 +911,77 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::{api::AmsError, parse_netlist};
+
+    #[test]
+    fn wide_log_grids_cross_overflowing_frequency_ratios() -> Result<()> {
+        let sweep = AcSweep {
+            scale: AcScale::Dec,
+            points: 1,
+            start: 1e-300,
+            stop: 1e300,
+        };
+        let dec = sweep.frequencies()?;
+        assert_eq!(dec.len(), 601);
+        assert_eq!((dec[0], dec[600]), (sweep.start, sweep.stop));
+        for k in [300, 309, 500] {
+            let expected = 10_f64.powi(k as i32 - 300);
+            assert!((dec[k] / expected - 1.).abs() < 3e-13);
+        }
+        let oct = AcSweep {
+            scale: AcScale::Oct,
+            points: 1,
+            start: f64::MIN_POSITIVE,
+            stop: 2_f64.powi(1023),
+        }
+        .frequencies()?;
+        assert_eq!(oct.len(), 2046);
+        assert!(oct.windows(2).all(|w| w[1] == 2. * w[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn ac_list_and_rf_ports_preserve_descending_repeated_samples() -> Result<()> {
+        use crate::{CircuitBuilder, Source, GROUND};
+        let hz = [1e6, 1e3, 1e3, 1.];
+        let c = parse_netlist("Vin in 0 AC 1\nR1 in out 1k\nC1 out 0 1u")?;
+        let out = c.node("out").unwrap();
+        let values = c.map_ac_frequencies_ref(&hz, None, 2, &Backend::Auto, |p| p.x[out.0])?;
+        for (v, f) in values.iter().zip(hz) {
+            let expected =
+                Complex64::new(1., 0.) / Complex64::new(1., std::f64::consts::TAU * f * 1e-3);
+            assert!((*v - expected).abs() < 1e-13);
+        }
+        for short in [true, false] {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            b.rf_port(a, GROUND, 50., 0.)?;
+            if short {
+                b.voltage(a, GROUND, Source::Dc(0.));
+            }
+            let ports = b.build()?.port_sweep(&hz, &Backend::Sparse)?;
+            assert_eq!(ports.len(), hz.len());
+            for (p, f) in ports.iter().zip(hz) {
+                assert_eq!(p.frequency_hz, f);
+                let reflection = if short { -1. } else { 1. };
+                assert!((p.s[0][0] - Complex64::new(reflection, 0.)).abs() < 1e-14);
+                assert_eq!(p.y.is_none(), short);
+                assert_eq!(p.z.is_some(), short);
+                assert_eq!(p.c_b[0][0], Complex64::default());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_tf_open_probe_in_driven_ladder() -> Result<()> {
+        // The VCCS injects 2 A per volt, but presents no shunt admittance.
+        let c = parse_netlist("Vin in 0 1\nVm a 0 0\nR1 a b 1k\nR2 b c 100\nG1 0 c in 0 2")?;
+        let probe = SensOutput::Current("vm".into());
+        let tf = c.dc_transfer_function(&probe, "vin", &Backend::Sparse)?;
+        assert!((tf.gain - 2.).abs() < 1e-12, "{tf:?}");
+        assert_eq!(tf.r_out, f64::INFINITY, "{tf:?}");
+        Ok(())
+    }
 
     fn command(text: &str) -> SpiceLine {
         SpiceLine {

@@ -75,8 +75,8 @@ pub(crate) fn resolve_tolerance(
 
 impl TypedAnalogIr {
     /// Collect constant gains at the transfer before allocating solver
-    /// states. A Laplace call has a unique expression parent (it cannot
-    /// occur in ddx or a conditional). Keep explicit output tolerances on
+    /// states. A local can share the result across multiple consumers.
+    /// Keep shared outputs and explicit output tolerances on
     /// the original side of any external multiplier.
     pub fn fold_laplace_gains(&mut self) {
         if self.laplace_bound || self.laplace_sites.is_empty() {
@@ -96,6 +96,24 @@ impl TypedAnalogIr {
             }
             true
         };
+        // Moving an output to its multiplier invalidates the old register.
+        // Include direct uses as stamp roots and inputs of nested filters.
+        let mut reads = vec![0usize; self.ops.len()];
+        for slot in self
+            .ops
+            .iter()
+            .flat_map(|(op, _)| op.operands())
+            .chain(
+                self.contributions
+                    .iter()
+                    .flat_map(|row| std::iter::once(row.f).chain(row.q)),
+            )
+            .chain(self.laplace_sites.iter().map(|site| site.input))
+            .chain(self.delay_taps.iter().map(|site| site.launch))
+            .chain(self.integrators.iter().map(|eq| eq.residual))
+        {
+            reads[slot] += 1;
+        }
         let mut scaled = self.scaled_operands();
         for (slot, factor) in scaled.iter_mut().enumerate() {
             let Some((k, arg)) = *factor else {
@@ -105,7 +123,7 @@ impl TypedAnalogIr {
                 continue;
             };
             let site = &mut self.laplace_sites[index];
-            if site.tolerance.is_none() && scale(site, k) {
+            if reads[arg] == 1 && site.tolerance.is_none() && scale(site, k) {
                 self.ops[arg].0 = Op::Constant(0.);
                 self.ops[slot].0 = Op::Laplace(index);
                 site.output = slot;

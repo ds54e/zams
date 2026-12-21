@@ -44,6 +44,11 @@ fn voltage_guard<'a>(
             Ok((&b.p, b.n.as_deref().unwrap_or("0"), 0.))
         }
         Expr::Unary {
+            op: UnaryOp::Pos,
+            expr,
+            ..
+        } => voltage_guard(expr, params, check),
+        Expr::Unary {
             op: UnaryOp::Neg,
             expr,
             ..
@@ -233,14 +238,29 @@ pub fn bind_parsed_driver(
         .iter()
         .find_map(|item| match item {
             TopItem::Module(m) if m.name == name && m.instances.is_empty() => {
-                Some((&m.ports, &m.params, &m.nets, &m.analog_blocks))
+                if let Some(block) = m.generate_loops.first() {
+                    return Some(Err(Diagnostic::error(
+                        "VAMS-ELAB007",
+                        block.span,
+                        "flat event drivers do not support generate loops",
+                    )));
+                }
+                Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
             }
             TopItem::ConnectModule(m) if m.name == name => {
-                Some((&m.ports, &m.params, &m.nets, &m.analog_blocks))
+                if let Some(assignment) = m.assignments.first() {
+                    return Some(Err(Diagnostic::error(
+                        "VAMS-ELAB007",
+                        assignment.lhs_span,
+                        "flat event drivers do not support continuous assignments",
+                    )));
+                }
+                Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
             }
             _ => None,
         })
-        .ok_or_else(|| error(format!("expected a flat VAMS module named {name}")))?;
+        .ok_or_else(|| error(format!("expected a flat VAMS module named {name}")))?
+        .map_err(diagnostic)?;
     let disciplines = ast.disciplines();
     let terminals: BTreeMap<_, _> = ports
         .iter()
@@ -295,7 +315,10 @@ pub fn bind_parsed_driver(
             } else {
                 NumericKind::Real
             };
-            n.names.iter().map(move |s| (s.as_str(), kind))
+            n.names
+                .iter()
+                .filter(|s| !ports.iter().any(|p| p.name == **s))
+                .map(move |s| (s.as_str(), kind))
         })
         .collect();
     let mut stmts = vec![];
@@ -457,6 +480,57 @@ pub fn bind_parsed_driver(
 mod tests {
     use super::*;
     use zams_solve::{Config, Simulator, Source};
+
+    #[test]
+    fn flat_driver_does_not_silently_drop_behavior_or_initialize_real_ports() {
+        for (src, reason) in [
+            (
+                "module m(output electrical p);
+                for (genvar i=0; i<1; i++) begin : lane
+                    analog V(p) <+ transition(1);
+                end endmodule",
+                "generate",
+            ),
+            (
+                "connectmodule m(input electrical p, output logic q);
+                assign q = V(p) > 1; endconnectmodule",
+                "continuous assignment",
+            ),
+            (
+                "module m(x,p); input x; real x; output electrical p;
+                analog V(p) <+ transition(x); endmodule",
+                "unresolved",
+            ),
+        ] {
+            let err = bind_module(CircuitBuilder::new(), src, "m", 0)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(reason) && err.contains("<vams>:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn default_parameter_status_and_unary_plus_preserve_driver_threshold() -> Result<()> {
+        let src = "module m(input electrical clk, output electrical out);
+            parameter real level=0.75;
+            real state;
+            analog begin
+                @(cross(+V(clk) - ($param_given(level) ? 0.25 : level), 1)) state = 1;
+                V(out) <+ transition(state, 0, 1p);
+            end endmodule";
+        let mut b = CircuitBuilder::new();
+        let clk = b.node("clk");
+        let out = b.node("out");
+        b.voltage(clk, GROUND, Source::Pwl(vec![(0., 0.), (1e-9, 1.)]));
+        let (builder, guards) = bind_module(b, src, "m", 1)?;
+        let mut sim = Simulator::new(builder.build()?, Config::default(), guards, true)?;
+        let events = sim.advance(1e-9)?;
+        assert_eq!(events.len(), 1);
+        assert!((events[0].time - 7.5e-10).abs() < 1e-15);
+        assert_eq!(sim.voltage(out), 1.);
+        Ok(())
+    }
 
     #[test]
     fn driver_uses_parameter_and_assignment_kinds_in_guards_and_ramps() -> Result<()> {

@@ -6,7 +6,7 @@ use crate::{
     error,
     linear::{parallel, rank_threshold, Matrix},
     passive::eigen,
-    sparse_lu::SparseLuBackend,
+    sparse_lu::{GpLu, SparseLuBackend},
     Result,
 };
 use std::{collections::BTreeMap, f64::consts::TAU};
@@ -193,7 +193,10 @@ impl PoleZero {
             .copied()
             .filter(|&w| w < mid * 0.13)
             .unwrap_or(mid);
-        [low * 0.13, mid * 0.83, mid * 3.7].map(|mut w| {
+        // Leave room for the upper check frequency and its conversion back
+        // to radians per second even for modes near the binary64 limit.
+        let mid = mid.min(f64::MAX / 4.);
+        [low.min(mid) * 0.13, mid * 0.83, mid * 3.7].map(|mut w| {
             // Avoid sampling on imaginary-axis poles and transmission nulls.
             for &scale in &scales {
                 if (w - scale).abs() < 1e-4 * scale {
@@ -208,8 +211,15 @@ impl PoleZero {
         let mut phase = Z::new(sign, 0.);
         for (roots, power) in [(&self.zeros, 1.), (&self.poles, -1.)] {
             for &r in roots {
-                let z = s - r;
-                let norm = z.abs();
+                let mut z = s - r;
+                let mut norm = z.abs();
+                if norm.is_infinite() {
+                    // Even a finite transfer can have an individual distance
+                    // outside binary64. Leave headroom for both components.
+                    z = s * 0.25 - r * 0.25;
+                    norm = z.abs();
+                    log_abs += power * 4_f64.ln();
+                }
                 log_abs += power * norm.ln();
                 phase = phase * Z::new(z.re / norm, power * z.im / norm);
             }
@@ -481,7 +491,18 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
             shift = shift.min((diagonal.value / v.value).abs() * 0.125);
         }
     }
-    if !shift.is_finite() || shift == 0. {
+    // A very slow mode can be representable even when its time constant
+    // overflows. Use the direct pencil before inverting the shift. All
+    // exact origin modes have already been removed by the second deflation.
+    if shift < f64::MIN_POSITIVE {
+        let mut roots = direct_roots(&g, &c, workers)?;
+        if roots.contains(&Z::default()) {
+            return Err(error("pole-zero root underflow"));
+        }
+        roots.resize(order, Z::default());
+        return Ok((roots, lead));
+    }
+    if !shift.is_finite() {
         shift = 1.;
     }
     // Retry away from a coincident root. step_linearize factors G+σC by GpLu.
@@ -489,10 +510,28 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         .into_iter()
         .find_map(|s| step_linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
         .ok_or_else(|| error("no regular pole-zero shift"))?;
+    let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
+    let mut roots = direct_fast_roots(&g, &c, sigma, &mut inverse, workers);
+    for value in inverse {
+        if value == Z::default() {
+            return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
+        }
+        let root = Z::new(sigma, 0.) - ONE / value;
+        if !root.is_finite() {
+            return Err(error("non-finite pole-zero root"));
+        }
+        roots.push(root);
+    }
+    roots.resize(order, Z::default());
+    Ok((roots, lead))
+}
+
+fn solve_eigenvalues(lu: &GpLu, rhs_matrix: &Matrix, workers: usize) -> Result<Vec<Z>> {
+    let n = rhs_matrix.dim();
     // Store the transpose by columns. Its eigenvalues are identical.
     let mut a = vec![vec![Z::default(); n]; n];
     parallel(&mut a, workers, 1, |j, col| {
-        let mut rhs: Vec<_> = (0..n).map(|i| c.get(i, j)).collect();
+        let mut rhs: Vec<_> = (0..n).map(|i| rhs_matrix.get(i, j)).collect();
         lu.solve(&mut rhs, &mut vec![0.; n]);
         for (z, v) in col.iter_mut().zip(rhs) {
             if !v.is_finite() {
@@ -502,23 +541,122 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         }
         Ok(())
     })?;
-    let mut roots = eigen(a)?;
-    for root in &mut roots {
-        if !root.is_finite() || *root == Z::default() {
-            return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
-        }
-        *root = Z::new(sigma, 0.) - ONE / *root;
-        if !root.is_finite() {
-            return Err(error("non-finite pole-zero root"));
-        }
+    let values = eigen(a)?;
+    if values.iter().any(|z| !z.is_finite()) {
+        return Err(error("non-finite pole-zero eigenvalue"));
     }
-    roots.resize(order, Z::default());
-    Ok((roots, lead))
+    Ok(values)
+}
+
+fn direct_roots(g: &Matrix, c: &Matrix, workers: usize) -> Result<Vec<Z>> {
+    let lu = step_linearize(c, g, 0., &[])?;
+    let mut roots = solve_eigenvalues(&lu, g, workers)?;
+    for z in &mut roots {
+        *z = Z::default() - *z;
+    }
+    Ok(roots)
+}
+
+// Even balanced QR can lose small eigenvalues of (G + σC)^-1 C to
+// roundoff on the scale of the largest. These are the fastest modes.
+// Once more than half the significand is at risk, also solve -C^-1 G
+// directly. C is nonsingular after deflation of the infinite modes.
+fn direct_fast_roots(
+    g: &Matrix,
+    c: &Matrix,
+    sigma: f64,
+    inverse: &mut Vec<Z>,
+    workers: usize,
+) -> Vec<Z> {
+    let largest = |values: &[Z]| values.iter().map(|z| z.abs()).fold(0., f64::max);
+    let max_inverse = largest(inverse);
+    if !inverse
+        .iter()
+        .any(|z| z.abs() < f64::EPSILON.sqrt() * max_inverse)
+    {
+        return Vec::new();
+    }
+    let Ok(mut direct) = direct_roots(g, c, workers) else {
+        return Vec::new();
+    };
+    // Mapping μ back to s = σ - 1/μ amplifies absolute error by
+    // |s - σ|². Split where the two estimated QR errors are equal.
+    let cutoff = largest(&direct).sqrt() / max_inverse.sqrt();
+    direct.retain(|&s| s != Z::default() && (s - Z::new(sigma, 0.)).abs() > cutoff);
+    let slow = |mu: &Z| mu.abs() >= cutoff.recip();
+    // Keep multiplicities intact if the two solves disagree at the cut.
+    if direct.len() + inverse.iter().filter(|z| slow(z)).count() != inverse.len() {
+        return Vec::new();
+    }
+    inverse.retain(slow);
+    direct
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_fast_lowpass_has_finite_xf_check_frequencies() -> Result<()> {
+        let c = crate::parse_netlist("Vin in 0 0\nR1 in out 1e-150\nC1 out 0 1e-158")?;
+        let pz = c.pole_zero(
+            Some(XfSource::Voltage("vin".into())),
+            (c.node("out").unwrap(), crate::GROUND),
+        )?;
+        assert_eq!(pz.poles.len(), 1);
+        assert!((pz.poles[0].re / -1e308 - 1.).abs() < 1e-13);
+        assert!(pz.max_relative_error.unwrap() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_all_pass_poles_preserve_multiplicity_and_zero_transfer_errors() -> Result<()> {
+        let c = crate::parse_netlist("Vin in 0 0\nR1 in a 1k\nC1 a 0 1n\nE1 b in a in 2\nR2 b c 1k\nC2 c 0 1n\nE2 out b c b 2\nC3 out 0 0\nR3 isolated 0 1k")?;
+        let input = Some(XfSource::Voltage("vin".into()));
+        let result = c.pole_zero(input.clone(), (c.node("out").unwrap(), crate::GROUND))?;
+        // H(s) = ((1 - s RC)/(1 + s RC))².
+        assert_eq!(result.poles.len(), 2);
+        assert_eq!(result.zeros.len(), 2);
+        for (p, z) in result.poles.iter().zip(&result.zeros) {
+            assert!((*p - Z::new(-1e6, 0.)).abs() < 1e-8);
+            assert!((*z - Z::new(1e6, 0.)).abs() < 1e-8);
+        }
+        assert!((result.gain.unwrap() - 1.).abs() < 1e-13);
+        let e = c
+            .pole_zero(input, (c.node("isolated").unwrap(), crate::GROUND))
+            .unwrap_err();
+        assert!(e.to_string().contains("zero transfer"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_high_q_parallel_tank() -> Result<()> {
+        // The parallel tank has s² + s/(RC) + 1/(LC) = 0.
+        let c = crate::parse_netlist("I1 0 out 0\nR1 out 0 1e14\nL1 out 0 1u\nC1 out 0 1p")?;
+        let result = c.pole_zero(
+            Some(XfSource::Current("i1".into())),
+            (c.node("out").unwrap(), crate::GROUND),
+        )?;
+        assert_eq!(result.zeros, [Z::default()]);
+        assert_eq!(result.poles.len(), 2);
+        let [lo, hi] = result.poles[..] else {
+            unreachable!()
+        };
+        assert!((lo.re + 0.005).abs() < 1e-10, "{result:?}");
+        assert!((lo.im + 1e9).abs() < 1e-5 && hi == lo.conj(), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_slow_rc_pole() -> Result<()> {
+        let c = crate::parse_netlist("R1 out 0 1e200\nC1 out 0 1e110")?;
+        let result = c.pole_zero(None, (c.node("out").unwrap(), crate::GROUND))?;
+        assert_eq!(result.poles, [Z::new(-1e-310, 0.)]);
+        let c = crate::parse_netlist("R1 out 0 1e200\nC1 out 0 1e110\nR2 x 0 1\nC2 x 0 1")?;
+        let result = c.pole_zero(None, (c.node("out").unwrap(), crate::GROUND))?;
+        assert_eq!(result.poles, [Z::new(-1., 0.), Z::new(-1e-310, 0.)]);
+        Ok(())
+    }
 
     #[test]
     fn algebraic_pencil_retains_its_signed_determinant() -> Result<()> {

@@ -59,7 +59,7 @@ impl Tangent {
             n,
             omega: TAU * orbit.frequency_hz,
             dc_drive: vec![0.; dim],
-            drive: vec![Z::default(); dim],
+            drive: vec![vec![Z::default(); dim]],
             waves: (0..=k)
                 .map(|h| circuit.hb_wave_terms(h as f64 * orbit.frequency_hz))
                 .collect::<Result<_>>()?,

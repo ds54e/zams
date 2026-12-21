@@ -4,9 +4,12 @@ use super::{
     pac::{conversion_grid, GridTransform},
     Circuit, HarmonicBalance, GROUND, Z,
 };
+use crate::circuit::Diode;
 use crate::complex::ComplexSum;
+use crate::device::shot_noise;
 use crate::floquet::NoiseSource;
 use crate::{error, Node, PowerLaw, Result};
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 /// Time-averaged PSD and its sideband truncation diagnostic.
@@ -123,6 +126,8 @@ impl Circuit {
     /// Continuous PSD of a node or a differential pair on a stable forced orbit.
     /// The callback supplies independent white and power-law sources at each
     /// (time in seconds, instantaneous MNA bias). Passive channels are automatic.
+    /// Supply junction shot noise from [Self::diode_white_noise] as individual
+    /// two-terminal sources to enable integration across current reversals.
     /// Power-law sources must keep their order, terminals and exponent on both
     /// grids. Their powers and signed row weights may vary over the period.
     /// Both grids must agree on the complex power-law amplitudes at a common
@@ -274,7 +279,7 @@ impl Circuit {
         let gain = orbit.frequency_hz / offset_hz;
         HbPhaseNoisePoint::from_psd(
             HbPhaseNoisePoint::scale_power(full.total()[0][0].re, gain),
-            HbPhaseNoisePoint::scale_power(full.colored.diagonal[0], gain),
+            HbPhaseNoisePoint::scale_power(full.colored.powers()[0], gain),
         )
     }
 
@@ -304,7 +309,39 @@ impl Circuit {
             let mut bands: [Band; 2] = Default::default();
             let mut pairs: Vec<Vec<[[crate::noise::PairGain; 2]; 2]>> = Vec::new();
             let mut traces: Vec<Trace> = Vec::new();
-            for (i, bias) in grid.synthesize(&shifted, n)?.iter().enumerate() {
+            let states = grid.synthesize(&shifted, n)?;
+            let mut shots: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for diode in &self.core.diodes {
+                if let Some(shot) = JunctionShot::crossing(diode, &states) {
+                    shots.entry((diode.p, diode.n)).or_default().push(shot);
+                }
+            }
+            let mut project =
+                |i: usize, rows: &[(Node, f64)], amplitude: f64, mut trace: Option<&mut Trace>| {
+                    for (j, band) in bands.iter_mut().enumerate() {
+                        let gains = std::array::from_fn(|a| {
+                            let w = &weights[j][a % adjoints.len()];
+                            let mut gain = ComplexSum::default();
+                            let mut magnitude = 0.;
+                            for &(node, weight) in rows {
+                                let h = w(self.residual_row(node), i);
+                                gain.add_scaled(h, Z::new(weight, 0.));
+                                magnitude += h.value().abs() * weight.abs();
+                            }
+                            band.floor[usize::from(trace.is_some())][a] +=
+                                (32. * f64::EPSILON * magnitude * amplitude).powi(2);
+                            gain.value() * amplitude
+                        });
+                        if let Some(samples) = trace.as_deref_mut() {
+                            for (samples, gain) in samples[j].iter_mut().zip(gains) {
+                                samples.push(gain);
+                            }
+                        } else {
+                            band.white.add_mode(gains.map(Z::conj));
+                        }
+                    }
+                };
+            for (i, bias) in states.iter().enumerate() {
                 let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
                 let mut index = 0;
                 let mut pair_index = 0;
@@ -347,33 +384,29 @@ impl Circuit {
                         index += 1;
                         (law.pwr.sqrt(), Some(index - 1))
                     } else {
-                        (source.white_density(dim)?.sqrt(), None)
-                    };
-                    for (j, band) in bands.iter_mut().enumerate() {
-                        let gains = std::array::from_fn(|a| {
-                            let w = &weights[j][a % adjoints.len()];
-                            let mut gain = ComplexSum::default();
-                            let mut magnitude = 0.;
-                            for &(node, weight) in &source.rows {
-                                let h = w(self.residual_row(node), i);
-                                gain.add_scaled(h, Z::new(weight, 0.));
-                                magnitude += h.value().abs() * weight.abs();
+                        let density = source.white_density(dim)?;
+                        if let [(p, 1.), (n, -1.)] = source.rows.as_slice() {
+                            if shots.get_mut(&(*p, *n)).is_some_and(|group| {
+                                group.iter_mut().any(|shot| shot.take(i, density))
+                            }) {
+                                continue;
                             }
-                            band.floor[usize::from(trace.is_some())][a] +=
-                                (32. * f64::EPSILON * magnitude * amplitude).powi(2);
-                            gain.value() * amplitude
-                        });
-                        if let Some(id) = trace {
-                            for (samples, gain) in traces[id][j].iter_mut().zip(gains) {
-                                samples.push(gain);
-                            }
-                        } else {
-                            band.white.add_mode(gains.map(Z::conj));
                         }
-                    }
+                        (density.sqrt(), None)
+                    };
+                    project(i, &source.rows, amplitude, trace.map(|id| &mut traces[id]));
                 }
                 if index != laws.len() || pair_index != pairs.len() {
                     return Err(error("inconsistent HB power-law source count"));
+                }
+            }
+            for ((p, n), group) in shots {
+                for shot in group {
+                    let weights = shot.weights(&shifted);
+                    for i in shot.matched {
+                        let density = shot_noise(shot.current[i]) * weights[i];
+                        project(i, &[(p, 1.), (n, -1.)], density.sqrt(), None);
+                    }
                 }
             }
             for band in &mut bands {
@@ -427,6 +460,100 @@ impl Circuit {
     }
 }
 
+// Only apply product integration if the complete sampled junction noise is
+// present. The callback can omit silent sources, inject other noise between
+// the same terminals, or supply several identical parallel diodes.
+struct JunctionShot<'a> {
+    diode: &'a Diode,
+    current: Vec<f64>,
+    matched: Vec<usize>,
+}
+
+impl<'a> JunctionShot<'a> {
+    fn crossing(diode: &'a Diode, states: &[Vec<f64>]) -> Option<Self> {
+        let current: Vec<_> = states.iter().map(|x| diode.current(x)).collect();
+        if !current.iter().any(|&i| i < 0.) || !current.iter().any(|&i| i > 0.) {
+            return None;
+        }
+        Some(Self {
+            diode,
+            current,
+            matched: Vec::new(),
+        })
+    }
+
+    fn take(&mut self, i: usize, density: f64) -> bool {
+        if density == 0.
+            || self.matched.last() == Some(&i)
+            || shot_noise(self.current[i]) != density
+        {
+            return false;
+        }
+        self.matched.push(i);
+        true
+    }
+
+    // Integrate |I| as sign(I) times the smooth signed current.
+    fn weights(&self, shifted: &[Vec<Z>]) -> Vec<f64> {
+        let d = self.diode;
+        let current = &self.current;
+        let n = current.len();
+        if self.matched.len() != current.iter().filter(|&&i| shot_noise(i) != 0.).count() {
+            return vec![1.; n];
+        }
+        let row = |v: &[Z], r: Node| if r == GROUND { Z::default() } else { v[r.0] };
+        let voltage: Vec<_> = shifted.iter().map(|v| row(v, d.p) - row(v, d.n)).collect();
+        let step = TAU / n as f64;
+        let mut sign = vec![Z::default(); n];
+        sign[0].re = current[0].signum();
+        for i in 0..n {
+            let left = current[i].signum();
+            let jump = current[(i + 1) % n].signum() - left;
+            if jump == 0. {
+                continue;
+            }
+            // Locate the crossing on this grid's shifted HB orbit, including
+            // the wraparound cell. A root error enters the integral quadratically.
+            let mut lo = i as f64 * step;
+            let mut hi = (i + 1) as f64 * step;
+            for _ in 0..32 {
+                let mid = (lo + hi) * 0.5;
+                let rotation = super::phase(mid);
+                let ac = voltage[1..]
+                    .iter()
+                    .rev()
+                    .fold(Z::default(), |sum, &z| (sum + z) * rotation);
+                let v = voltage[0].re + 2. * ac.re;
+                let (v0, i0, g) = d.tangent(v);
+                if (i0 + g * (v - v0)).signum() == left {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // Exact Fourier coefficients of the step function: its derivative
+            // is a train of impulses with mass equal to each signed jump.
+            let theta = (lo + hi) * 0.5;
+            sign[0].re += jump * (1. - theta / TAU);
+            for h in 1..=(n - 1) / 2 {
+                sign[h] += super::phase(-(h as f64) * theta) * Z::new(0., -jump / (TAU * h as f64));
+                sign[n - h] = sign[h].conj();
+            }
+        }
+        // The grid dot product now integrates the trigonometric interpolant
+        // of I times the adjoint product against sign(I). Both grids must
+        // still resolve that smooth product independently. Near a jump the
+        // truncated sign series can change sign slightly before the true
+        // crossing. Keep the quadrature weights nonnegative for covariance.
+        fft(&mut sign, true);
+        current
+            .iter()
+            .zip(sign)
+            .map(|(i, s)| (s.re * i.signum()).max(0.))
+            .collect()
+    }
+}
+
 type Trace = [[Vec<Z>; 2]; 2];
 
 #[derive(Default)]
@@ -446,25 +573,42 @@ struct Band {
 #[derive(Default, Clone, Copy)]
 struct Covariance {
     diagonal: [f64; 2],
+    absorbed: [f64; 2],
     cross: ComplexSum,
 }
 
 impl Covariance {
     fn add_mode(&mut self, [a, b]: [Z; 2]) {
-        self.diagonal[0] += a.norm2();
-        self.diagonal[1] += b.norm2();
+        // Retain powers absorbed entirely by a stronger mode. Otherwise
+        // the compensated cross term can exceed both diagonal powers for
+        // coherent probes. Keep ordinary phase sums in their original order.
+        for (i, power) in [a.norm2(), b.norm2()].into_iter().enumerate() {
+            let previous = self.diagonal[i];
+            let sum = previous + power;
+            if sum == previous {
+                self.absorbed[i] += power;
+            } else if sum == power {
+                self.absorbed[i] += previous;
+            }
+            self.diagonal[i] = sum;
+        }
         self.cross.add_product(a, b.conj());
+    }
+
+    fn powers(&self) -> [f64; 2] {
+        std::array::from_fn(|i| self.diagonal[i] + self.absorbed[i])
     }
 
     fn average(&mut self, n: usize) {
         let scale = 1. / n as f64;
-        self.diagonal = self.diagonal.map(|p| p * scale);
+        self.diagonal = self.powers().map(|p| p * scale);
+        self.absorbed = [0.; 2];
         let sum = std::mem::take(&mut self.cross);
         self.cross.add_scaled(sum, Z::new(scale, 0.));
     }
 
     fn matrix(self) -> Psd {
-        let [a, b] = self.diagonal.map(|p| Z::new(p, 0.));
+        let [a, b] = self.powers().map(|p| Z::new(p, 0.));
         let cross = self.cross.value();
         [[a, cross], [cross.conj(), b]]
     }
@@ -516,7 +660,7 @@ impl Band {
 
     fn total(&self) -> Psd {
         let mut sum = self.white;
-        for (v, c) in sum.diagonal.iter_mut().zip(self.colored.diagonal) {
+        for (v, c) in sum.diagonal.iter_mut().zip(self.colored.powers()) {
             *v += c;
         }
         sum.cross.add_scaled(self.colored.cross, Z::new(1., 0.));

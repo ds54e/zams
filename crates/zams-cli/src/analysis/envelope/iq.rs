@@ -1,10 +1,50 @@
 //! Advance a complex drive in a fixed carrier reference frame.
 mod phases;
 use super::{scalar, LoadedDeck, Result, TAU, Z};
+use crate::devices::Extra;
 use zams_solve::{
     linear::{self, Backend, Matrix},
     Circuit, HarmonicBalance, Node, GROUND,
 };
+
+// A single change of fast-time origin preserves the entire BDF charge history.
+// Use native HB and its balance check for any real waveform on a fixed IQ axis.
+pub(super) fn real_gains(deck: &LoadedDeck, gains: &[Z]) -> Option<(Vec<f64>, f64)> {
+    let Some(axis) = gains.iter().find(|z| z.im != 0.) else {
+        return Some((gains.iter().map(|z| z.re).collect(), 0.));
+    };
+    // Behavioral sources need the IQ grid's extra checks at control extrema
+    // and branch crossings, including pulses between verification samples.
+    if deck
+        .extra
+        .iter()
+        .any(|(e, _)| matches!(e, Extra::Behavior { .. }))
+    {
+        return None;
+    }
+    let angle = axis.im.atan2(axis.re);
+    let undo = phases::root(-angle);
+    let real = gains
+        .iter()
+        .map(|&gain| {
+            let aligned = gain * undo;
+            let magnitude = gain.abs();
+            // Allow roundoff in the rotation, preserving reversals along the axis.
+            (aligned.im.abs() <= 4. * f64::EPSILON * magnitude)
+                .then(|| magnitude.copysign(aligned.re))
+        })
+        .collect::<Option<_>>()?;
+    Some((real, angle))
+}
+
+pub(super) fn rotate(frame: &mut HarmonicBalance, angle: f64) {
+    for (h, block) in frame.harmonics.iter_mut().enumerate().skip(1) {
+        let phase = phases::root(h as f64 * angle);
+        for z in block {
+            *z = *z * phase;
+        }
+    }
+}
 
 // The native stationary solve has already validated the SIN frequencies, delays
 // and damping. Keep the peak phasors separate from the DC-only flow evaluation.
@@ -61,13 +101,7 @@ pub(super) fn solve(
     gains: &[Z],
 ) -> Result<Vec<HarmonicBalance>> {
     let k = initial.harmonics.len() - 1;
-    let angle = gains[0].im.atan2(gains[0].re);
-    for (h, block) in initial.harmonics.iter_mut().enumerate().skip(1) {
-        let (s, co) = (h as f64 * angle).sin_cos();
-        for z in block {
-            *z = *z * Z::new(co, s);
-        }
-    }
+    rotate(&mut initial, gains[0].im.atan2(gains[0].re));
     let m = initial.fft_size + 1;
     let bias: Vec<_> = initial.harmonics[0].iter().map(|z| z.re).collect();
     let (g, cap) = c.transient_jacobians(0., &bias)?;

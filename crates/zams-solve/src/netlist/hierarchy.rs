@@ -18,6 +18,7 @@ pub(super) use expansion::{ElementView, Expansion};
 // Reading and dropping nested definitions uses the worker stack. Instance
 // expansion uses a heap stack and can accommodate longer chains of flat cells.
 // Neither limit counts the top-level deck.
+const MAX_INCLUDE_DEPTH: usize = 128;
 const MAX_DEFINITION_DEPTH: usize = 64;
 const MAX_EXPANSION_DEPTH: usize = 256;
 
@@ -137,6 +138,14 @@ fn read(
                 if stack.contains(&key) {
                     return Err(error(format!("cyclic include {}", path.display())));
                 }
+                if stack.len() >= MAX_INCLUDE_DEPTH {
+                    return Err(super::located(
+                        source.as_ref(),
+                        error(format!(
+                            "include nesting exceeds maximum depth {MAX_INCLUDE_DEPTH}"
+                        )),
+                    ));
+                }
                 let src = std::fs::read_to_string(&path)
                     .map_err(|e| error(format!("{}: {e}", path.display())))?;
                 let mut lines = logical_lines(&src, &path, false)?;
@@ -173,7 +182,7 @@ fn read(
                     lines.drain(..start);
                 }
                 stack.push(key);
-                read(lines, path.parent().unwrap(), stack, cards)?;
+                read(lines, path.parent().unwrap_or(dir), stack, cards)?;
                 stack.pop();
             }
             _ => {
@@ -206,6 +215,7 @@ fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
     out.clear();
     let mut start = 0;
     let mut closes = vec![];
+    let mut assignment = false;
     for (i, c) in s.char_indices() {
         if closes.last() == Some(&c) {
             closes.pop();
@@ -217,6 +227,7 @@ fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
         } else if matches!(c, '{' | '(' | '\'' | '"') {
             if c == '('
                 && closes.is_empty()
+                && out.last() != Some(&"=")
                 && s[start..i].starts_with(char::is_alphabetic)
                 && s[start..i]
                     .bytes()
@@ -233,11 +244,20 @@ fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
         } else if matches!(c, '}' | ')') {
             return Err(error(format!("expression syntax: unexpected {c}")));
         } else if closes.is_empty() && (c.is_whitespace() || matches!(c, ',' | '=')) {
+            // Keep comparison operators inside an ungrouped assignment RHS.
+            // The first '=' still separates the key, even for a missing value.
+            if c == '='
+                && assignment
+                && (s[start..i].ends_with(['!', '<', '>', '=']) || s[i..].starts_with("=="))
+            {
+                continue;
+            }
             if start < i {
                 out.push(&s[start..i]);
             }
             if c == '=' {
                 out.push("=");
+                assignment = true;
             }
             start = i + c.len_utf8();
         }
@@ -287,12 +307,24 @@ pub(super) fn assignments(mut w: &[&str]) -> Result<Vec<(String, String)>> {
     }
     Ok(out)
 }
+pub(super) fn parameter_card(args: &str) -> Result<Vec<(String, String)>> {
+    let params = assignments(&fields(args)?)?;
+    if params.is_empty() {
+        return Err(error("expected parameter assignment"));
+    }
+    Ok(params)
+}
+
 fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
     let n = w
         .iter()
         .enumerate()
         .position(|(i, k)| k.eq_ignore_ascii_case("params:") || w.get(i + 1) == Some(&"="))
         .unwrap_or(w.len());
+    let names = terminals(&w[..n])?;
+    if names.contains(&"=") {
+        return Err(error("unexpected assignment in subcircuit pin list"));
+    }
     let args = &w[n..];
     let args = if args
         .first()
@@ -303,10 +335,7 @@ fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
         args
     };
     Ok((
-        terminals(&w[..n])?
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect(),
+        names.iter().map(|s| s.to_ascii_lowercase()).collect(),
         assignments(args)?.into_iter().collect(),
     ))
 }
@@ -330,11 +359,24 @@ fn block(
                         )),
                     ));
                 }
-                let (mut names, mut params) = header(&fields(args)?)?;
-                if names.is_empty() {
-                    return Err(error("missing subcircuit name"));
+                let at = |e| super::located(card.source.as_ref(), e);
+                let words = fields(args).map_err(at)?;
+                let (mut names, mut params) = header(&words).map_err(at)?;
+                if names.is_empty() || args.starts_with('(') {
+                    return Err(at(error("missing subcircuit name")));
                 }
                 let child = names.remove(0);
+                if body.children.contains_key(&child) {
+                    return Err(at(error(format!("duplicate .subckt {child}"))));
+                }
+                let mut ports = BTreeSet::new();
+                for port in &names {
+                    if !ports.insert(port) {
+                        return Err(at(error(format!(
+                            "duplicate formal pin {port} in .subckt {child}"
+                        ))));
+                    }
+                }
                 let mut inner = block(cards, Some(&child), globals, depth + 1)?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
@@ -357,14 +399,24 @@ fn block(
                 return Ok(body);
             }
             ".param" | ".params" => {
-                for (key, value) in assignments(&fields(args)?)? {
+                let at = |e| super::located(card.source.as_ref(), e);
+                for (key, value) in parameter_card(args).map_err(at)? {
                     if let Some(loc) = &card.source {
                         body.origins.insert(key.clone(), loc.clone());
                     }
                     body.params.insert(key, value);
                 }
             }
-            ".global" => globals.extend(args.split_whitespace().map(str::to_ascii_lowercase)),
+            ".global" => {
+                let names = fields(args).map_err(|e| super::located(card.source.as_ref(), e))?;
+                if names.is_empty() || names.contains(&"=") {
+                    return Err(super::located(
+                        card.source.as_ref(),
+                        error("expected .global node names"),
+                    ));
+                }
+                globals.extend(names.into_iter().map(str::to_ascii_lowercase));
+            }
             ".option" | ".options" => {
                 // Temperature and binning options also apply to
                 // models and bin selections preceding the option card.
@@ -374,7 +426,7 @@ fn block(
                 while let Some((key, value)) = next_option(&mut rest).map_err(at)? {
                     let slot = match key.as_str() {
                         "tnom" if name.is_some() => &mut body.local_tnom,
-                        "scale" if name.is_none() => &mut body.geometry_scale,
+                        "scale" => &mut body.geometry_scale,
                         "wnflag" => &mut body.wnflag,
                         _ => continue,
                     };
@@ -403,12 +455,18 @@ fn block(
 
 struct Declarations<'a> {
     local_tnom: Option<f64>,
+    geometry_scale: f64,
     wnflag: bool,
     prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
     values: ScopedValues,
-    models: BTreeMap<String, String>,
+    models: BTreeMap<String, ModelBinding>,
+}
+
+struct ModelBinding {
+    name: String,
+    scaled: bool,
 }
 // Foundry schematic symbols and the corresponding sm141064 model names.
 // Resolve these aliases only after trying the spelling declared in the deck.
@@ -432,7 +490,7 @@ fn gf180_model(name: &str) -> Option<std::borrow::Cow<'static, str>> {
 }
 
 enum MosModel<'a> {
-    Exact(&'a str),
+    Exact(&'a ModelBinding),
     Family(&'a BinFamily),
 }
 
@@ -509,6 +567,18 @@ impl Scope<'_> {
     fn num(&self, s: &str) -> Result<f64> {
         value(s, &self.values)
     }
+    fn geometry_scale(&self) -> f64 {
+        self.lexical.last().map_or(1., |frame| frame.geometry_scale)
+    }
+    // Device setup applies the root scale to the whole deck. Express local
+    // geometry in those units so the same physical dimensions reach setup.
+    fn local_geometry_factor(&self) -> f64 {
+        let root = self
+            .lexical
+            .first()
+            .map_or(1., |frame| frame.geometry_scale);
+        self.geometry_scale() / root
+    }
     fn wnflag(&self) -> bool {
         // BSIM4 bins use finger width unless a lexical option requests total width.
         self.lexical.last().is_none_or(|frame| frame.wnflag)
@@ -520,7 +590,7 @@ impl Scope<'_> {
                 frame
                     .models
                     .get(key)
-                    .map(|name| MosModel::Exact(name))
+                    .map(MosModel::Exact)
                     .or_else(|| frame.families.get(key).map(MosModel::Family))
             })
         };
@@ -532,7 +602,7 @@ impl Scope<'_> {
             .iter()
             .rev()
             .find_map(|frame| frame.models.get(&key))
-            .map(String::as_str)
+            .map(|model| model.name.as_str())
             .ok_or_else(|| error(format!("unknown model {name}")))
     }
 }
@@ -673,13 +743,6 @@ impl SpiceTemplate {
             ..Default::default()
         };
         let mut expansion = Elaborator {
-            geometry_scale: self
-                .root
-                .geometry_scale
-                .as_ref()
-                .map_or(Ok(1.), |(expr, loc)| {
-                    scope.num(expr).map_err(|e| super::located(loc.as_ref(), e))
-                })?,
             compact,
             globals: &self.globals,
             compiler: Compiler::default(),
@@ -696,7 +759,6 @@ impl SpiceTemplate {
 }
 
 struct Elaborator<'a> {
-    geometry_scale: f64,
     compact: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
@@ -724,6 +786,15 @@ impl<'a> Elaborator<'a> {
                     .map_err(|e| super::located(source.as_ref(), e))?,
             ),
             None => scope.lexical.last().and_then(|frame| frame.local_tnom),
+        };
+        let geometry_scale = match &body.geometry_scale {
+            Some((expr, source)) => {
+                let at = |e| super::located(source.as_ref(), e);
+                let scale = scope.num(expr).map_err(at)?;
+                crate::device::positive_parameter(".options", "scale", scale).map_err(at)?;
+                scale
+            }
+            None => scope.geometry_scale(),
         };
         let wnflag = match &body.wnflag {
             Some((expr, source)) => scope
@@ -802,16 +873,19 @@ impl<'a> Elaborator<'a> {
                     card.bjt_model()
                         .map_err(|e| super::located(source.as_ref(), e))?;
                 }
-                let bin =
-                    bounds.map(|bounds| Bin::new(&qualified, bounds, &card, self.geometry_scale));
-                declarations.insert(key, (qualified.clone(), bin));
+                let binding = ModelBinding {
+                    name: qualified.clone(),
+                    scaled: card.scaled_mos() || card.is_mos1(),
+                };
+                let bin = bounds.map(|bounds| Bin::new(&binding, bounds, &card));
+                declarations.insert(key, (binding, bin));
                 deck.models.insert(qualified, card);
             }
         }
         // Index the effective declarations so a replaced card leaves no stale bin.
         let mut families = BTreeMap::<String, BinFamily>::new();
         let mut models = BTreeMap::new();
-        for (name, (qualified, bin)) in declarations {
+        for (name, (binding, bin)) in declarations {
             if let Some(base) = bins::base_name(&name) {
                 // Materialize only families touched by this scope. An ordinary
                 // dotted declaration also shadows the inherited member of that name.
@@ -826,10 +900,11 @@ impl<'a> Elaborator<'a> {
                     family.replace(&name, bin, scope.lexical.len());
                 }
             }
-            models.insert(name, qualified);
+            models.insert(name, binding);
         }
         scope.lexical.push(Arc::new(Declarations {
             local_tnom,
+            geometry_scale,
             wnflag,
             prefix: scope.prefix,
             families,
@@ -880,14 +955,14 @@ impl<'a> Elaborator<'a> {
                 }
                 continue;
             }
-            split_fields(args, &mut w)?;
             let at = |e| super::located(source.as_ref(), e);
+            split_fields(args, &mut w).map_err(at)?;
             let explicit = kind.is_some();
             if kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
-                let (mut names, mut params) = header(&w)?;
+                let (mut names, mut params) = header(&w).map_err(at)?;
                 let sub = names
                     .pop()
-                    .ok_or_else(|| error("missing subcircuit name"))?;
+                    .ok_or_else(|| at(error("missing subcircuit name")))?;
                 let find = |key: &str| {
                     scope
                         .lexical
@@ -945,18 +1020,25 @@ impl<'a> Elaborator<'a> {
                 // to be overridden, so a declared m there is a formal too.
                 let mut multiplier = scope.multiplier;
                 let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
-                if !formal_m {
-                    if let Some(expr) = params.remove("m") {
-                        let local = scope
-                            .num(&expr)
-                            .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
-                        multiplier = combined_multiplier(multiplier, local).map_err(at)?;
-                    }
-                }
+                let implicit_m = if formal_m { None } else { params.remove("m") };
                 if explicit {
                     if let Some(key) = params.keys().find(|k| !inner.params.contains_key(*k)) {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
+                }
+                let values = resolve(
+                    &scope.lexical[frame].values,
+                    &scope.values,
+                    &inner.params,
+                    &params,
+                    &inner.origins,
+                )
+                .map_err(at)?;
+                if let Some(expr) = implicit_m {
+                    let local = params
+                        .multiplier(&expr, &scope.values, &values)
+                        .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
+                    multiplier = combined_multiplier(multiplier, local).map_err(at)?;
                 }
                 let child = Scope {
                     source_steps: Definitions::new(),
@@ -971,14 +1053,7 @@ impl<'a> Elaborator<'a> {
                             (path, label.into())
                         }))
                         .collect(),
-                    values: resolve(
-                        &scope.lexical[frame].values,
-                        &scope.values,
-                        &inner.params,
-                        &params,
-                        &inner.origins,
-                    )
-                    .map_err(at)?,
+                    values,
                     lexical: scope.lexical[..=frame].to_vec(),
                 };
                 active.push(self.enter(deck, inner, child)?);
@@ -1248,7 +1323,7 @@ fn card(
         }
         (".option" | ".options", mut w) => {
             while let Some((key, value)) = next_option(&mut w)? {
-                if matches!(key.as_str(), "tnom" | "wnflag") && scope.prefix != 0 {
+                if matches!(key.as_str(), "tnom" | "scale" | "wnflag") && scope.prefix != 0 {
                     continue;
                 }
                 let v = if let Some(v) = value {
@@ -1566,6 +1641,9 @@ pub(super) fn ungroup_pins<'a, 's>(
 ) -> Result<(std::borrow::Cow<'a, [&'s str]>, Option<usize>)> {
     if w.first().is_some_and(|v| v.starts_with('(')) {
         let mut pins = terminals(&w[..1])?;
+        if pins.contains(&"=") {
+            return Err(error("unexpected assignment in terminal list"));
+        }
         let count = pins.len();
         pins.extend_from_slice(&w[1..]);
         Ok((pins.into(), Some(count)))
@@ -1631,15 +1709,36 @@ pub(super) fn inductor_args(args: &[&str]) -> (String, Option<String>) {
     }
 }
 
+fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
+    if scale != 1. {
+        for [key, value] in params.as_chunks_mut::<2>().0 {
+            let factor = super::mos_geometry_factor(key, scale);
+            if factor != 1. {
+                *value = (super::number(value)? * factor).to_string();
+            }
+        }
+    }
+    Ok(())
+}
+
 // Model-backed devices take an instance parameter. Merge it with a local
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
-fn model_multiplier(args: &mut Vec<String>, m: f64, default_key: &str) -> Result<()> {
+fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
     if m != 1. {
         let (params, _) = args[1..].as_chunks_mut::<2>();
         if let Some([_, value]) = params.iter_mut().find(|[k, _]| k == "m" || k == "$mfactor") {
-            *value = combined_multiplier(m, super::number(value)?)?.to_string();
+            let local = super::number(value)?;
+            // Semiconductor capacitors explicitly allow zero copies.
+            if kind != b'c' || local != 0. {
+                *value = combined_multiplier(m, local)?.to_string();
+            }
         } else {
-            args.extend([default_key.into(), m.to_string()]);
+            let key = if matches!(kind, b'm' | b'n') {
+                "$mfactor"
+            } else {
+                "m"
+            };
+            args.extend([key.into(), m.to_string()]);
         }
     }
     Ok(())
@@ -1858,9 +1957,16 @@ fn primitive(
                     wnflag = parse_wnflag(super::number(v)?)?;
                 }
             }
-            let selected = match mos.unwrap().1 {
-                MosModel::Exact(name) => name,
-                MosModel::Family(family) => family.select(model, &mut params, wnflag)?,
+            let (selected, factor) = match mos.unwrap().1 {
+                MosModel::Exact(binding) => {
+                    let factor = if binding.scaled {
+                        scope.local_geometry_factor()
+                    } else {
+                        1.
+                    };
+                    (binding.name.as_str(), factor)
+                }
+                MosModel::Family(family) => family.select(model, &params, wnflag, scope)?,
             };
             e.reserve_exact(1 + 2 * params.len());
             e.push(selected.into());
@@ -1870,14 +1976,19 @@ fn primitive(
                     e.extend([k, v]);
                 }
             }
-            model_multiplier(&mut e, m, "$mfactor")?;
+            scale_geometry(&mut e[1..], factor)?;
+            model_multiplier(&mut e, m, kind)?;
         }
         (b'c' | b'd', [model, rest @ ..])
             if scope.model(model).is_ok() && rest.first() != Some(&"=") =>
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
-            model_multiplier(&mut e, m, "m")?;
+            // Semiconductor capacitors also use the deck scale at setup.
+            if kind == b'c' {
+                scale_geometry(&mut e[1..], scope.local_geometry_factor())?;
+            }
+            model_multiplier(&mut e, m, kind)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {
             let mut params: BTreeMap<_, _> = assignments(params)?.into_iter().collect();
@@ -2067,6 +2178,76 @@ model nch.2 mos1 lmin=0 lmax=1u wmin=2u wmax=3u vto=0.25 kp=100u lambda=0 cox=0 
         )?
         .expect("Spectre language header");
         Ok([SpiceTemplate::from_lines(lines)?, spectre])
+    }
+
+    #[test]
+    fn malformed_headers_and_grouped_pins_return_errors() {
+        for source in [
+            ".param",
+            ".subckt (a b)\n.ends",
+            ".subckt cell (a=b)\n.ends",
+            ".subckt cell a\nR1 (m=2)\n.ends\nX1 p cell",
+            ".subckt cell a A\n.ends",
+            ".subckt cell a\n.ends\n.subckt CELL b\n.ends",
+            ".subckt cell p params: x=\n.ends",
+            ".subckt cell p\n.ends\nX1 p cell m=",
+            ".subckt cell p\nQ1 (m=2)\n.ends\nX1 a cell",
+            ".global",
+        ] {
+            assert!(
+                parse_spice_str(&format!("invalid\n{source}"), None).is_err(),
+                "{source}"
+            );
+        }
+        assert!(crate::parse_netlist("Q1 (m=2)").is_err());
+    }
+
+    #[test]
+    fn ungrouped_comparisons_and_function_assignments() -> Result<()> {
+        let deck = parse_spice_str(
+            "comparisons
+             .param a=2 b=a==2?3:4 c=a != b ? 5 : 0 d=b<=c?6:7
+             .model plate c cap=max(a,b)
+             C1 out 0 plate m=int(1.5)
+             R1 out 0 {c+d}",
+            None,
+        )?;
+        assert_eq!(deck.models["plate"].value("cap"), Some(3.));
+        assert_eq!(deck.elements()[0].args, ["plate", "m", "1"]);
+        assert_eq!(deck.elements()[1].args, ["11"]);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_407_local_scale_applies_to_inherited_bins_without_leaking_to_siblings() -> Result<()> {
+        let text = ".options scale=1u
+.model nch.1 nmos level=1 lmin=0 lmax=1u wmin=0 wmax=2u
+.model nch.2 nmos level=1 lmin=0 lmax=1u wmin=2u wmax=4u
+.model plate c cj=1
+.subckt cell d unit=1u
+M1 d d 0 0 nch l=1 w=3 ad=4
+M2 d d 0 0 nch.1 l=1 w=3 ad=4
+C1 d 0 plate l=1 w=3
+.options scale={unit}
+.ends
+Xnormal a cell
+Xsmall b cell unit=0.5u
+Mtop c c 0 0 nch l=1 w=3";
+        let lines = super::logical_lines(text, Path::new("scale.sp"), false)?;
+        let template = SpiceTemplate::from_lines(lines)?;
+        for deck in [template.point(0)?, template.point_flat(0)?] {
+            let elements = deck.elements();
+            assert_eq!(elements[0].args[0], "nch%2e2");
+            assert_eq!(
+                elements[3].args,
+                ["nch%2e1", "l", "0.5", "w", "1.5", "ad", "1"]
+            );
+            assert_eq!(elements[4].args, elements[3].args);
+            assert_eq!(elements[5].args, ["plate", "l", "0.5", "w", "1.5"]);
+            assert_eq!(elements[6].args[0], "nch%2e2");
+            assert_eq!(deck.options["scale"], "1u");
+        }
+        Ok(())
     }
 
     #[test]

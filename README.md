@@ -18,20 +18,20 @@
 
 ## Try it in 30 seconds
 
-Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.9.0](https://github.com/ds54e/zams/releases/tag/v0.9.0) (or use [`setup-zams@v0.9.0`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
+Download the prebuilt Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.10.0](https://github.com/ds54e/zams/releases/tag/v0.10.0) (or use [`setup-zams@v0.10.0`](.github/actions/setup-zams/action.yml) in CI, or `cargo install --locked --path crates/zams-cli`):
 
 ```bash
 set -euo pipefail
-tag=v0.9.0
+tag=v0.10.0
 asset="zams-$tag-linux-$(uname -m).tar.gz"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/SHA256SUMS"
 curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/$asset"
 awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
-zams --version  # zams 0.9.0
+zams --version  # zams 0.10.0
 ```
 
-On Windows x64, download `zams-v0.9.0-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
+On Windows x64, download `zams-v0.10.0-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
 
 Run a self-contained RF mixer conversion-gain check (zero PDK or external tools required; `hb`/`pac` are experimental):
 
@@ -51,6 +51,20 @@ Expect the two first-order conversion sidebands at `-900 kHz` and `1.1 MHz`, eac
 
 ## Benchmarks
 
+### v0.10.0 · SKY130 11-bit SAR ADC PEX (`b01_4conv.sp`)
+
+On EX44 (Intel Core i5-13500), measured against `ngspice-47` KLU 1T (`591.49 s`, `1.00×` baseline):
+
+| Simulator / preset | 1T | 6T | 12T | `{1T, 6T, 12T}` determinism | Accuracy |
+| --- | ---: | ---: | ---: | --- | --- |
+| `ngspice-47` KLU (`+OpenMP`) | 591.49 s (1.00×) | 432.36 s (1.37×) | 493 s (1.20×) | — | Reference |
+| `zams sim --preset ax` | **299.26 s (1.98×)** | **110.76 s (5.34×)** | **105.52 s (5.61×)** | `0 ULP` | `0.0 LSB` |
+| `zams sim --preset mx` | **113.53 s (5.21×)** | **45.62 s (12.96×)** | **44.19 s (13.38×)** | `0 ULP` | `0.0 LSB` |
+
+Both `ax` and `mx` match all five sampled ngspice codes (`[951, 1093, 1231, 1364, 1487]`) at `0.0 LSB` with bit-identical (`0 ULP`) waveforms across `1`, `6`, and `12` threads; a separate one-conversion `--preset cx` run matches the golden waveform at `0 ULP`. See the [full v0.10.0 results](CHANGELOG.md#0100---2026-12-21).
+
+### Earlier benchmarks
+
 From the SHA-256-sealed `v0.6.0` open-PDK report in [`docs/status.md`](docs/status.md) and the verified `v0.5.2` full-subsystem report in [`docs/subsystems.md`](docs/subsystems.md) (verify offline with `./scripts/zams-bench.sh --verify` and `sha256sum -c docs/subsystems.sha256`; simulation-to-simulation, no measured silicon data):
 
 | Comparison | Result |
@@ -67,7 +81,7 @@ For `v0.6.2`, the 64-point and 256-point coherent SAR FFT comparisons reported a
 
 ## Release scope
 
-In `v0.9.0`, `zams cosim --veryl` runs a Veryl controller with `veryl-cosim`. Select `--digital-backend celox` for SystemVerilog or Veryl on Celox. Both runners build separately from the CLI. The [runner guide](docs/cosim.md) shows how to build them and check a three-bit SAR conversion against Icarus.
+In `v0.10.0`, `zams cosim --veryl` runs a Veryl controller with `veryl-cosim`. Select `--digital-backend celox` for SystemVerilog or Veryl on Celox. The [runner guide](docs/cosim.md) shows how to install the prebuilt companions or build them from source and check a three-bit SAR conversion against Icarus.
 
 In `v0.7.0`, SPICE and Spectre decks can reference `$PDK_ROOT` directly. To export a SPICE3 waveform, add `--raw-out results.raw` to `zams sim`, `zams dc` or `zams ac`. Add `--raw-ascii` for text output.
 
@@ -89,7 +103,7 @@ See [Simulation limits](docs/limits.md) for benchmark scope, OSDI `0.5` fail-clo
 | [Co-simulation guide](crates/zams-cli/examples/cosim.md) | Pin maps, Verilog-AMS `connectrules`, 1 fs VPI sync, and FST export |
 | [Limits & provenance](docs/limits.md) · [Provenance](docs/provenance.md) | Accuracy limits, OSDI `0.5` boundaries, and `ZAMS_OSDI_DIR` bundle layout |
 | [Benchmarks](docs/status.md) · [Subsystems](docs/subsystems.md) | SHA-256-sealed 60-circuit open-PDK corpus and full-subsystem reports |
-| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Changes through `v0.9.0` and targets for `v1.0.0` |
+| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Changes through `v0.10.0` and targets for `v1.0.0` |
 | [Discussions](https://github.com/ds54e/zams/discussions) · [Issues](https://github.com/ds54e/zams/issues) · [Contributing](CONTRIBUTING.md) | Design RFCs, bug reports, local checks, and [security reporting](SECURITY.md) |
 
 ## License

@@ -228,7 +228,7 @@ mod dc_rhs {
     #[derive(Clone, Copy)]
     pub(super) struct DcRhs {
         numerator: f64,
-        divisor: f64,
+        pub(super) divisor: f64,
     }
 
     impl DcRhs {
@@ -241,7 +241,7 @@ mod dc_rhs {
         }
 
         pub(super) fn weighted(self, weight: f64) -> f64 {
-            if self.numerator == 0. {
+            if self.numerator == 0. || weight == 0. {
                 return 0.;
             }
             (weight / self.divisor) * self.numerator
@@ -262,13 +262,50 @@ pub(super) struct Stamp {
     pub(super) rows: Pair,
     pub(super) control: Pair,
     dc: DcRhs,
+    resistance: Option<f64>,
     drive: Z,
     pub(super) g: f64,
     pub(super) c: f64,
 }
+fn reactive(hz: f64, c: f64) -> f64 {
+    let omega = TAU * hz;
+    if omega.is_finite() {
+        omega * c
+    } else {
+        (hz * c) * TAU
+    }
+}
+
 impl Stamp {
     pub(super) fn dc_rhs(&self) -> f64 {
         self.dc.value()
+    }
+
+    // Contract -hᵀ(dG + jω dC)x. For a resistance, dG can overflow or
+    // underflow even when both the branch current and dV/dR are ordinary.
+    fn ac_matrix(&self, h: &[Z], x: &[Z], hz: f64) -> Z {
+        let weight = difference(h, self.rows);
+        let v = difference(x, self.control);
+        if weight == Z::default() || v == Z::default() {
+            return Z::default();
+        }
+        if let Some(r) = self.resistance {
+            let divide = |z: Z, d: f64| Z::new(z.re / d, z.im / d);
+            return divide(weight, self.dc.divisor) * divide(v, r);
+        }
+        let susceptance = reactive(hz, self.c);
+        if susceptance.is_infinite() {
+            // The derivative with respect to C contains ω itself even if
+            // ωC and the final response to a small drive both fit.
+            let product = weight * v;
+            return product * -self.g + Z::new(product.im, -product.re) * self.c * hz * TAU;
+        }
+        weight * (Z::new(-self.g, -susceptance) * v)
+    }
+
+    fn ac_bias(&self, dual: &[Z]) -> Z {
+        let weight = difference(dual, self.rows);
+        Z::new(self.dc.weighted(weight.re), self.dc.weighted(weight.im))
     }
 }
 impl Partials {
@@ -288,7 +325,7 @@ impl Partials {
             derivatives[s.param] += s.dc.weighted(weight);
         }
         for ((label, value), d) in self.labels.iter().zip(&derivatives) {
-            // An ON switch can have an ideal open circuit as its inactive state.
+            // Ideal isolation has limiting d(1/R)/dR = 0 in either state.
             let open = *value == f64::INFINITY && label.ends_with(".roff") && *d == 0.;
             if (!value.is_finite() && !open) || !d.is_finite() {
                 return Err(error(format!(
@@ -309,6 +346,7 @@ impl Partials {
             rows,
             control,
             dc: DcRhs::new(dc, 1.),
+            resistance: None,
             drive: Z::default(),
             g,
             c,
@@ -336,6 +374,7 @@ impl Partials {
             rows,
             control: terminals,
             dc: DcRhs::new(dv / r, *nominal),
+            resistance: Some(r),
             drive: Z::default(),
             g: -1. / r / nominal,
             c: 0.,
@@ -955,6 +994,7 @@ impl Circuit {
                                 rows: (p, n),
                                 control: ground,
                                 dc: DcRhs::new(0., 1.),
+                                resistance: None,
                                 drive,
                                 g: 0.,
                                 c: 0.,
@@ -987,7 +1027,7 @@ impl Circuit {
                     let s = &self.switches[i];
                     for (suffix, r, active) in [("ron", s.ron, s.on), ("roff", s.roff, !s.on)] {
                         let j = parts.label(&format!("{name}.{suffix}"), r);
-                        if !active {
+                        if !active || (suffix == "roff" && r == f64::INFINITY) {
                             continue;
                         }
                         if let Some(&row) = self.core.switch_branches.get(&i) {
@@ -1249,18 +1289,26 @@ impl Circuit {
                             lu.solve_transpose(&mut h, work);
                             last_output = Some(path.output);
                         }
-                        let omega = TAU * hz;
+                        // A zero adjoint weight can otherwise hide overflow
+                        // in a disconnected part of the forward solution.
+                        if !x.iter().chain(&h).all(|v| v.is_finite()) {
+                            return Err(error(format!(
+                                "non-finite AC sensitivity solve at {hz} Hz"
+                            )));
+                        }
                         let bias_dual = dc
                             .as_ref()
-                            .map(|dc| worker.sens_bias_dual(bias, dc, &x, &h, omega))
+                            .map(|dc| worker.sens_bias_dual(bias, dc, &x, &h, hz))
                             .transpose()?;
                         let mut derivatives = vec![Z::default(); parts.labels.len()];
                         for s in &parts.stamps {
-                            let direct =
-                                s.drive - Z::new(s.g, omega * s.c) * difference(&x, s.control);
-                            derivatives[s.param] += difference(&h, s.rows) * direct;
+                            derivatives[s.param] += if s.drive == Z::default() {
+                                s.ac_matrix(&h, &x, hz)
+                            } else {
+                                difference(&h, s.rows) * s.drive
+                            };
                             if let Some(dual) = &bias_dual {
-                                derivatives[s.param] += difference(dual, s.rows) * s.dc_rhs();
+                                derivatives[s.param] += s.ac_bias(dual);
                             }
                         }
                         point(Some(hz), difference(&x, path.output), derivatives)
@@ -1277,14 +1325,7 @@ impl Circuit {
     // For Jacobians of currents and charges, Hessian symmetry gives
     // (∂G/∂bias[j]) x = (D_x G)[:,j], likewise for C. Nonintegrable AC
     // models instead difference each bias coordinate and contract with x.
-    fn sens_bias_dual(
-        &self,
-        bias: &[f64],
-        dc: &GpLu,
-        x: &[Z],
-        h: &[Z],
-        omega: f64,
-    ) -> Result<Vec<Z>> {
+    fn sens_bias_dual(&self, bias: &[f64], dc: &GpLu, x: &[Z], h: &[Z], hz: f64) -> Result<Vec<Z>> {
         let mut gradient = vec![Z::default(); bias.len()];
         let pair = |gradient: &mut [Z], p: Node, n: Node, curvature: Z| {
             if curvature == Z::default() {
@@ -1334,16 +1375,28 @@ impl Circuit {
                 return Ok(());
             }
             let (g0, c0) = eval(&bias)?;
-            for axis in 0..if integrable { 2 } else { nodes.len() } {
-                if !integrable && nodes[axis] == GROUND {
+            // D_x is linear in x. For mixed units, difference each driven
+            // coordinate independently so a small current verification step
+            // cannot erase a voltage perturbation. For two terminals a nearly
+            // common-mode drive can likewise hide the differential step.
+            // Larger voltage-only models still need just two directions.
+            let coordinate = !integrable
+                || nodes.len() == 2
+                || nodes
+                    .iter()
+                    .zip(&x)
+                    .any(|(&n, &v)| v != Z::default() && self.source_branch(n.0));
+            for axis in 0..if coordinate { nodes.len() } else { 2 } {
+                if coordinate && (nodes[axis] == GROUND || (integrable && x[axis] == Z::default()))
+                {
                     continue;
                 }
-                let imag = integrable && axis == 1;
+                let imag = !coordinate && axis == 1;
                 let direction: Vec<_> = x
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        if !integrable {
+                        if coordinate {
                             f64::from(i == axis)
                         } else if imag {
                             v.im
@@ -1356,6 +1409,15 @@ impl Circuit {
                 if norm == 0. {
                     continue;
                 }
+                // Restore the complex drive only after the normalized derivative
+                // converges. Nonintegrable models contract with x in the stencil.
+                let weight = if coordinate && integrable {
+                    x[axis]
+                } else if imag {
+                    Z::new(0., norm)
+                } else {
+                    Z::new(norm, 0.)
+                };
                 // A one-volt reference is useful near zero voltage, but a
                 // one-amp reference can saturate a current-controlled law
                 // on both sides of several successive centered differences.
@@ -1384,6 +1446,9 @@ impl Circuit {
                         .zip(&direction)
                         .map(|(v, &u)| v + step * (u / norm))
                         .collect::<Vec<_>>();
+                    if at == bias {
+                        return Err(error("nonlinear bias sensitivity step rounded to zero"));
+                    }
                     eval(&at)
                 };
                 let mut previous: Option<Vec<Z>> = None;
@@ -1419,10 +1484,9 @@ impl Circuit {
                         }
                         let dg = (gp[k] - gm[k]) / (2. * step);
                         let dc = (cp[k] - cm[k]) / (2. * step);
-                        let dy = Z::new(dg, omega * dc);
+                        let dy = Z::new(dg, reactive(hz, dc));
                         if integrable {
-                            estimate[col] -=
-                                dual[row] * if imag { Z::new(-dy.im, dy.re) } else { dy };
+                            estimate[col] -= dual[row] * dy;
                         } else {
                             estimate[axis] -= dual[row] * dy * x[col];
                         }
@@ -1450,7 +1514,7 @@ impl Circuit {
                         if let Some(verified) = consistent.filter(|_| verifying) {
                             for (&node, &value) in nodes.iter().zip(verified) {
                                 if node != GROUND {
-                                    gradient[node.0] += value * norm;
+                                    gradient[node.0] += value * weight;
                                 }
                             }
                             break;
@@ -1482,7 +1546,7 @@ impl Circuit {
                 if !dev.has_nonlinear_resist() {
                     let v = voltage(bias, p) - voltage(bias, n);
                     if let Some(dc) = dev.ac_charge_curvature(v) {
-                        pair(&mut gradient, p, n, Z::new(0., omega * dc));
+                        pair(&mut gradient, p, n, Z::new(0., reactive(hz, dc)));
                         continue;
                     }
                 }
@@ -1580,6 +1644,138 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
+
+    #[test]
+    fn mixed_device_adjoints_match_rebiased_central_differences() -> Result<()> {
+        let nominal = [2., 0., 1.5, 10., 1e-10, 4e-6, 1000.];
+        let build = |[e, g, f, h, isat, width, quiet]: [f64; 7]| {
+            parse_netlist(&format!(
+                "Vd d 0 DC 0.3 AC 0.02 30
+Vin a 0 DC 0.45 AC 0.1
+Rin a 0 1k
+E1 gate 0 a 0 {e}
+G1 d 0 gate 0 {g}
+F1 d 0 Vin {f}
+H1 h 0 Vin {h}
+Rh h d 1k
+D1 d 0 {isat:e} 0.025
+M1 d gate 0 0 nch w={width:e} l=1u
+.model nch NMOS(level=1 vto=0.4 kp=100u lambda=0.02 cgdo=1n)
+Rquiet x 0 {quiet}"
+            ))
+        };
+        let backend = &Backend::Sparse;
+        let hz = [1e7];
+        let c = build(nominal)?;
+        let output = (c.branch("vd").unwrap(), GROUND);
+        let dc = c.dc_sensitivity(output, backend)?;
+        let ac = c.ac_sensitivity(&hz, output, backend)?;
+        let sample = |params| -> Result<_> {
+            let c = build(params)?;
+            let branch = c.branch("vd").unwrap().0;
+            Ok([
+                Z::new(c.dc(0., backend)?[branch], 0.),
+                c.map_ac_frequencies_ref(&hz, None, 1, backend, |p| p.x[branch])?[0],
+            ])
+        };
+        let names = ["e1", "g1", "f1", "h1", "d1.is", "m1.w", "rquiet"];
+        for (j, name) in names.into_iter().enumerate() {
+            let step = if nominal[j] == 0. {
+                1e-6
+            } else {
+                nominal[j] * 1e-4
+            };
+            let (mut plus, mut minus) = (nominal, nominal);
+            plus[j] += step;
+            minus[j] -= step;
+            let (high, low) = (sample(plus)?, sample(minus)?);
+            for (i, table) in [&dc, &ac].into_iter().enumerate() {
+                let column = table.parameters.iter().position(|p| p.0 == name).unwrap();
+                let d = table.points[0].derivatives[column];
+                let fd = (high[i] - low[i]) * (1. / (plus[j] - minus[j]));
+                assert!((d - fd).abs() <= 1e-6 * fd.abs(), "{name}: {d:?} vs {fd:?}");
+                if name == "g1" {
+                    // At zero transconductance the gain derivative still
+                    // measures the full controlling voltage with reversed sign.
+                    let expected = [-0.9, -0.2][i];
+                    assert!((d - Z::new(expected, 0.)).abs() < 1e-14);
+                }
+                if name == "rquiet" {
+                    assert_eq!(d, Z::default());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ac_zero_weight_does_not_hide_an_overflowing_solution() -> Result<()> {
+        let c = parse_netlist("I1 0 a AC 1e308\nR1 a 0 10\nR2 b 0 1")?;
+        let err = c
+            .ac_sensitivity(&[1.], (c.node("b").unwrap(), GROUND), &Backend::Sparse)
+            .unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_current_driven_ac_resistance() -> Result<()> {
+        for r in [1e200, 1e-200] {
+            let c = parse_netlist(&format!("I1 0 a DC 0 AC 2 90\nR1 a 0 {r:e}"))?;
+            let t = c.ac_sensitivity(&[1000.], (c.node("a").unwrap(), GROUND), &Backend::Sparse)?;
+            let j = t.parameters.iter().position(|p| p.0 == "r1").unwrap();
+            let d = t.points[0].derivatives[j];
+            assert!((d - Z::new(0., 2.)).abs() < 1e-13, "R={r:e}, dV/dR={d:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_large_frequency_resistive_sensitivity() -> Result<()> {
+        let c = parse_netlist("I1 0 a DC 0 AC 1\nR1 a 0 10")?;
+        let t = c.ac_sensitivity(
+            &[f64::MAX],
+            (c.node("a").unwrap(), GROUND),
+            &Backend::Sparse,
+        )?;
+        assert_eq!(t.points[0].derivatives.last(), Some(&Z::new(1., 0.)));
+        Ok(())
+    }
+
+    #[test]
+    fn ac_capacitor_current_at_large_frequency_and_small_drive() -> Result<()> {
+        let c = parse_netlist("V1 a 0 DC 0 AC 1e-300\nC1 a 0 1e-300")?;
+        let t = c.ac_sensitivity(
+            &[1e308],
+            (c.branch("v1").unwrap(), GROUND),
+            &Backend::Sparse,
+        )?;
+        let d = *t.points[0].derivatives.last().unwrap();
+        assert_eq!(d.re, 0.);
+        assert!((d.im / (-TAU * 1e8) - 1.).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn open_switch_has_zero_limiting_resistance_derivative() -> Result<()> {
+        for form in ["conductance", "branch"] {
+            let c = parse_netlist(&format!(
+                "V1 a 0 DC 1 AC 1\nS1 a 0 0 a 2 inf 0.5 0\n.option switch={form}"
+            ))?;
+            let port = (c.branch("v1").unwrap(), GROUND);
+            for t in [
+                c.dc_sensitivity(port, &Backend::Auto)?,
+                c.ac_sensitivity(&[1.], port, &Backend::Auto)?,
+            ] {
+                assert_eq!(t.points[0].output, Z::default());
+                for suffix in ["s1.ron", "s1.roff"] {
+                    let j = t.parameters.iter().position(|p| p.0 == suffix).unwrap();
+                    assert_eq!(t.points[0].derivatives[j], Z::default());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fixed_bjt_load_mismatch_matches_rebuilt_stage_at_one_and_twenty_workers() -> Result<()> {
@@ -1970,6 +2166,37 @@ Q1 out_p b e 0 npn_mod
             s.jf[0] = 1. + sin;
             EvalFlags::default()
         }
+    }
+
+    #[test]
+    fn numerical_diode_curvature_resolves_nearly_common_mode_drive() -> Result<()> {
+        // Exercise the numerical path independently of DiodeCharge's analytic
+        // curvature. Both quadratures have a large common-mode component.
+        let mut b = CircuitBuilder::new();
+        let (a, k) = (b.node("a"), b.node("k"));
+        let drive = Z::new(1., -2.);
+        let branch = b.named_voltage("v1", a, GROUND, Source::Dc(0.), drive)?;
+        b.record_sens_source("v1", None)?;
+        b.named_voltage("v2", k, GROUND, Source::Dc(0.), drive * 0.99998)?;
+        let mut diode = crate::device::NonlinearDiode::new(a, k, 1e-14, 0.026);
+        diode.cj = 100e-12;
+        diode.pb = 1.;
+        diode.tt = 0.;
+        let curvature = Z::new(
+            diode.isat / diode.vt.powi(2),
+            TAU * 1e7 * diode.cj * diode.mj,
+        );
+        b.device(Box::new(diode));
+        let table = b
+            .build()?
+            .ac_sensitivity(&[1e7], (branch, GROUND), &Backend::Auto)?;
+        let actual = table.points[0].derivatives[0];
+        let expected = drive * -2e-5 * curvature;
+        assert!(
+            (actual - expected).abs() < 1e-6 * expected.abs(),
+            "{actual:?}"
+        );
+        Ok(())
     }
 
     #[test]

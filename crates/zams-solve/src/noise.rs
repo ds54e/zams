@@ -234,7 +234,13 @@ impl NoiseCell {
         x: &[f64],
         held: Option<&Self>,
     ) -> crate::Result<Self> {
-        let index = Self::index_at(time, Self::width(fmax)?);
+        let width = Self::width(fmax)?;
+        // Match the transient horizon before converting to a counter or
+        // replaying the OU history from cell zero.
+        if !time.is_finite() || time < 0. || time * fmax > 5_000_000. {
+            return Err(crate::error("invalid transient noise cell time"));
+        }
+        let index = Self::index_at(time, width);
         // Keep the ordinary cell projection and integration history for a
         // quiet reference without evaluating device PSDs or drawing noise.
         if scale == 0. {
@@ -249,7 +255,9 @@ impl NoiseCell {
                 max_c2: 0.,
             });
         }
-        let held = held.filter(|cell| cell.seed == seed && cell.fmax == fmax);
+        // A quiet clock did not evaluate any descriptors. Reconstruct the
+        // bank from its counters when noise is enabled again.
+        let held = held.filter(|cell| cell.seed == seed && cell.fmax == fmax && cell.scale != 0.);
         let draw_seed = held
             .filter(|cell| cell.index == index)
             .map_or(seed, |cell| cell.draw_seed);
@@ -350,8 +358,20 @@ impl PairGain {
     }
 
     pub fn at(self, hz: f64) -> Z {
-        let x = std::f64::consts::TAU * hz * self.2;
-        self.0 + self.1 * Z::new(0., x / x.hypot(1.))
+        use std::f64::consts::TAU;
+        let omega = TAU * hz;
+        let x = if omega.is_finite() {
+            omega * self.2
+        } else {
+            (hz * self.2) * TAU
+        };
+        // The normalized gate amplitude tends to ±1 even when ωτ overflows.
+        let gain = if x.is_infinite() {
+            x.signum()
+        } else {
+            x / x.hypot(1.)
+        };
+        self.0 + self.1 * Z::new(0., gain)
     }
 }
 
@@ -359,6 +379,120 @@ impl PairGain {
 mod tests {
     use super::*;
     use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node, PowerLaw, Result};
+
+    #[test]
+    fn ranked_resistor_and_junction_noise_matches_branch_current_spectrum() -> Result<()> {
+        use crate::{linear::Backend, CircuitBuilder, DiodeModel, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        let branch = b.named_voltage("v1", a, GROUND, Source::Dc(0.025), Z::default())?;
+        b.resistor(a, GROUND, 1000.);
+        b.diode_model(
+            a,
+            GROUND,
+            DiodeModel {
+                isat: 1e-6,
+                vt: 0.025,
+                kf: 2e-15,
+                af: 1.,
+                ..Default::default()
+            },
+        )?;
+        let c = b.build()?;
+        let grid = [100., 1., 1., 10.];
+        let rows =
+            c.ranked_noise_sweep(&grid, (branch, GROUND), "v1", usize::MAX, 2, &Backend::Auto)?;
+        let thermal = 4. * 1.380649e-23 * 300.15 / 1000.;
+        let current = 1e-6 * 1_f64.exp_m1();
+        let gain = 1e-3 + 1e-6 * 1_f64.exp() / 0.025;
+        for (row, hz) in rows.iter().zip(grid) {
+            let diode = (2. * 1.602176634e-19 + 2e-15 / hz) * current;
+            assert_eq!(row.point.frequency_hz, hz);
+            assert_eq!(row.contributors.len(), 2);
+            for (name, power) in &row.contributors {
+                let expected = match name.as_ref() {
+                    "resistor[0]" => thermal,
+                    "diode[0]" => diode,
+                    _ => panic!("unexpected noise source {name}"),
+                };
+                assert!((power / expected - 1.).abs() < 1e-12);
+            }
+            assert_eq!(
+                row.point.output_psd,
+                row.contributors.iter().map(|c| c.1).sum::<f64>()
+            );
+            assert!((row.point.input_psd * gain * gain / (thermal + diode) - 1.).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn integrated_resistor_noise_uses_temp_independently_of_tnom() -> Result<()> {
+        use crate::{linear::Backend, GROUND};
+        for temp in [0., 77.] {
+            let c = crate::parse_netlist(&format!(
+                ".temp {temp}\n.option tnom=42\nI1 0 a 0\nR1 a 0 1000"
+            ))?;
+            let rows = c.noise_sweep(
+                &[10., 100., 1000.],
+                (c.node("a").unwrap(), GROUND),
+                "i1",
+                &Backend::Auto,
+            )?;
+            let power: f64 = rows
+                .windows(2)
+                .map(|p| {
+                    0.5 * (p[1].frequency_hz - p[0].frequency_hz)
+                        * (p[0].output_psd + p[1].output_psd)
+                })
+                .sum();
+            let expected = 4. * 1.380649e-23 * (temp + 273.15) * 1000. * 990.;
+            assert!(
+                (power / expected - 1.).abs() < 1e-12,
+                "{temp}: {power:e} vs {expected:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_bridge_rejects_input_referral_at_a_transfer_null() -> Result<()> {
+        use crate::linear::Backend;
+        // Equal voltage dividers reject the common input. Their independent
+        // thermal currents still contribute to the differential output.
+        let c = crate::parse_netlist(
+            "Vin in 0 0\nR1 in a 1k\nR2 a 0 1k\nR3 in b 1k\nR4 b 0 1k\nIt a b 0",
+        )?;
+        let output = (c.node("a").unwrap(), c.node("b").unwrap());
+        let row = c.noise_sweep(&[1.], output, "it", &Backend::Sparse)?[0];
+        let expected = 4. * 1.380649e-23 * 300.15 * 1000.;
+        assert!((row.output_psd / expected - 1.).abs() < 1e-13);
+        let err = c
+            .noise_sweep(&[1.], output, "vin", &Backend::Sparse)
+            .unwrap_err();
+        assert!(err.to_string().contains("zero or non-finite gain"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_correlated_noise_extreme_frequencies() {
+        let gate = Z::new(3., 0.);
+        let drain = Z::new(2., 0.);
+        for (hz, tau, expected) in [
+            (1e300, 1e10, 3.),
+            (1e308, 0., 0.),
+            (
+                1e308,
+                1e-308,
+                3. * std::f64::consts::TAU / std::f64::consts::TAU.hypot(1.),
+            ),
+        ] {
+            let value = PairGain(drain, gate, tau).at(hz);
+            assert_eq!(value.re, 2.);
+            assert!((value.im - expected).abs() < 1e-14);
+        }
+    }
+
     struct Flicker(Node);
     impl DeviceEval for Flicker {
         fn nodes(&self) -> &[Node] {
@@ -429,6 +563,118 @@ mod tests {
         let cell = freeze(0.25)?;
         assert_eq!(cell.index, 1);
         assert!(cell.current[0].is_finite());
+        for t in [-1., f64::NAN, f64::MAX] {
+            assert!(NoiseCell::freeze(&c, 173, 1., 1., t, &[1.], None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_clock_times_land_on_the_same_new_cell() -> Result<()> {
+        let mut b = crate::CircuitBuilder::new();
+        let v = b.node("v");
+        b.resistor(v, crate::GROUND, 1000.);
+        let c = b.build()?;
+        let fmax = 10e6;
+        let delta = NoiseCell::width(fmax)?;
+        let freeze =
+            |t, held: Option<&NoiseCell>| NoiseCell::freeze(&c, 173, fmax, 1., t, &[0.], held);
+        for i in [1, 3, 1024, 9_999_999] {
+            let edge = i as f64 * delta;
+            // Just outside the snap tolerance, the two sides must stay distinct.
+            let before = f64::from_bits(edge.to_bits() - 16);
+            let after = f64::from_bits(edge.to_bits() + 16);
+            assert_eq!(NoiseCell::edge_index(before, delta), None);
+            assert_eq!(NoiseCell::edge_index(after, delta), None);
+            let parent = freeze(before, None)?;
+            assert_eq!(parent.index, i - 1);
+            assert_eq!(parent.end_at(after), edge);
+            let expected = freeze(after, None)?;
+            assert_eq!(expected.index, i);
+            assert_ne!(parent.current, expected.current);
+            for t in [edge.next_down(), edge, edge.next_up()] {
+                assert_eq!(NoiseCell::edge_index(t, delta), Some(i));
+                assert_eq!(parent.end_at(t).to_bits(), t.to_bits());
+                let next = freeze(t, Some(&parent))?;
+                assert_eq!(next.index, i);
+                assert_eq!(next.current[0].to_bits(), expected.current[0].to_bits());
+                assert_eq!(next.end_at(t), (i + 1) as f64 * delta);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_white_and_flicker_draws_survive_retries_and_branching() -> Result<()> {
+        let mut b = crate::CircuitBuilder::new();
+        let white = b.node("white");
+        let pink = b.node("pink");
+        b.resistor(white, crate::GROUND, 1000.);
+        b.capacitor(pink, crate::GROUND, 1.);
+        b.device(Box::new(Flicker(pink)));
+        let c = b.build()?;
+        let freeze = |seed, t, held: Option<&NoiseCell>| {
+            NoiseCell::freeze(&c, seed, 0.5, 1., t, &[0., 1.], held)
+        };
+        let same_draw = |a: &NoiseCell, b: &NoiseCell| {
+            assert_eq!((a.index, a.draw_seed), (b.index, b.draw_seed));
+            for node in [white, pink] {
+                assert_ne!(a.current[node.0], 0.);
+                assert_eq!(a.current[node.0].to_bits(), b.current[node.0].to_bits());
+            }
+            assert_eq!(
+                a.banks[0].state.map(f64::to_bits),
+                b.banks[0].state.map(f64::to_bits)
+            );
+        };
+        let accepted = freeze(173, 7., None)?;
+        let expected = freeze(173, 8., None)?;
+        // Discard a speculative advance and retry from the accepted state.
+        same_draw(&freeze(173, 8., Some(&accepted))?, &expected);
+        for t in [7.75, 7.5, 7.125] {
+            let retry = freeze(173, t, Some(&accepted))?;
+            same_draw(&retry, &accepted);
+            same_draw(&freeze(173, 8., Some(&retry))?, &expected);
+        }
+        // A branch inherits the parent's draw until the next clock edge.
+        let branch = NoiseCell {
+            seed: 19,
+            ..accepted.clone()
+        };
+        let held = freeze(19, 7.5, Some(&branch))?;
+        same_draw(&held, &accepted);
+        let next = freeze(19, 8., Some(&held))?;
+        assert_eq!(next.draw_seed, 19);
+        assert_ne!(next.current[white.0], expected.current[white.0]);
+        assert_ne!(next.current[pink.0], expected.current[pink.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_gain_keeps_the_clock_and_skips_source_evaluation() -> Result<()> {
+        let mut b = crate::CircuitBuilder::new();
+        let v = b.node("v");
+        b.resistor(v, crate::GROUND, 1000.);
+        b.device(Box::new(Flicker(v)));
+        let c = b.build()?;
+        let freeze = |t, bias, gain, held: Option<&NoiseCell>| {
+            NoiseCell::freeze(&c, 173, 0.5, gain, t, &[bias], held)
+        };
+        let active = freeze(2., 1., 1., None)?;
+        assert_ne!(active.current[0], 0.);
+        let quiet = freeze(3., 1., 0., Some(&active))?;
+        let resumed = freeze(4., 1., 1., Some(&quiet))?;
+        assert_eq!(resumed.current, freeze(4., 1., 1., None)?.current);
+        // Squaring this finite bias would give an invalid flicker PSD.
+        assert!(freeze(3., f64::MAX, 1., Some(&active)).is_err());
+        for (t, bias) in [(2.5, 1.), (3., f64::MAX)] {
+            let quiet = freeze(t, bias, 0., Some(&active))?;
+            assert_eq!(quiet.index, t as u64);
+            assert_eq!(quiet.end_at(10.), t.floor() + 1.);
+            assert_eq!(quiet.current[0].to_bits(), 0);
+            assert_eq!(quiet.max_c2, 0.);
+            assert!(quiet.banks.is_empty());
+        }
         Ok(())
     }
 

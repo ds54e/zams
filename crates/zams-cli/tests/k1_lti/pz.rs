@@ -153,6 +153,42 @@ C4 a out 0.5n";
 }
 
 #[test]
+fn multi_decade_rc_ladder_is_accurate_in_both_element_orders() {
+    let bench = Bench::new("pz-multi-decade");
+    let mut elements = [
+        "R1 a 0 10",
+        "C1 a 0 1p",
+        "R2 a b 10meg",
+        "C2 b 0 100p",
+        "R3 b out 1k",
+        "C3 out 0 470u",
+    ];
+    // Roots of det(G + s C) evaluated in extended precision.
+    let expected = [
+        -1.00000100000001e11,
+        -1.000100212644673e7,
+        -2.12744424999593e-4,
+    ];
+    let forward = elements.join("\n");
+    elements.reverse();
+    for body in [forward, elements.join("\n")] {
+        let deck = format!("Multi-decade RC ladder\n{body}\n.pz a 0 out 0 cur pol");
+        let csv = replay(&bench, &deck, &[]);
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), expected.len(), "{csv}");
+        for (row, pole) in rows.into_iter().zip(expected) {
+            let fields: Vec<_> = row.split(',').collect();
+            assert_eq!(fields[0], "\"pole\"");
+            assert!(
+                (fields[2].parse::<f64>().unwrap() / pole - 1.).abs() < 1e-9,
+                "{deck}\n{csv}"
+            );
+            assert_eq!(fields[3].parse::<f64>().unwrap(), 0.);
+        }
+    }
+}
+
+#[test]
 fn differential_current_rf_and_scoped_sources() {
     let bench = Bench::new("pz-diff");
     let body = "Differential\nRp p 0 20\nRn n 0 30\nC1 p n 1u\nI1 p n 0";

@@ -4717,3 +4717,256 @@ b (lo) stage setting=0.5"
     assert_eq!(success(hi), "v(hi)\n3\n");
     assert_eq!(success(lo), "v(lo)\n1\n");
 }
+
+#[test]
+fn spectre_instance_arguments_keep_written_order_through_overlays() {
+    let src = "simulator lang=spectre
+parameters z=9
+subckt cell (p) a=0 z=0
+drive (p 0) vsource dc=a
+ends
+u (out) cell z=3 a=z";
+    let dc = |deck: &str| success(run("dc", deck, &["--probe", "v(out)"]));
+    for deck in [src.to_owned(), src.replace("dc=a", "dc=max(a,0)")] {
+        assert_eq!(dc(&deck), "v(out)\n3\n");
+        assert_eq!(dc(&deck.replace("z=3 a=z", "a=z z=3")), "v(out)\n9\n");
+        let bare = deck.replace(" z=3 a=z", "");
+        assert_eq!(
+            dc(&format!(
+                "{bare}\nb altergroup {{\nu (out) cell z=5 a=z\n}}"
+            )),
+            "alter,v(out)\n0,0\n1,5\n"
+        );
+        assert_eq!(
+            dc(&format!(
+                "{deck}\nb alter dev=u param=z value=5\nc altergroup {{\nu (out) cell z=7\n}}"
+            )),
+            "alter,v(out)\n0,3\n1,5\n2,7\n"
+        );
+        assert_eq!(
+            dc(&format!(
+                "{deck}\ns sweep dev=u param=z values=[4 5] {{\nrun dc\n}}"
+            )),
+            "u_z,v(out)\n4,4\n5,5\n"
+        );
+    }
+}
+
+#[test]
+fn spectre_sweep_vector_expressions_rebind_after_alter() {
+    let deck = "simulator lang=spectre
+parameters x=0 base=2
+drive (out 0) vsource dc=x
+s sweep param=x values=[base + 1, -2 base * 2] {
+run dc
+}
+b alter param=base value=4";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,x,v(out)\n0,3,3\n0,-2,-2\n0,4,4\n1,5,5\n1,-2,-2\n1,8,8\n"
+    );
+}
+
+#[test]
+fn spectre_positional_pins_keep_case_before_spice_lowering() {
+    assert_dc_error(
+        "simulator lang=spectre\nsubckt Cell (p)\nv (p 0) vsource dc=max(0,1)\nends cell\nu (out) Cell",
+        4,
+        "expected ends Cell",
+    );
+    for card in [
+        "drive out 0 vsource dc=2 mag=1",
+        "drive out 0 vsource dc=2",
+        "drive (out 0) vsource dc=2",
+    ] {
+        assert_dc_error(
+            &format!("simulator lang=spectre\n{card}\nr (OUT 0) resistor r=1k"),
+            3,
+            "case-distinct Spectre nets",
+        );
+    }
+    assert_dc_error(
+        "simulator lang=spectre\nsubckt cell Out\ndrive out 0 vsource dc=1 mag=1\nends\nu (x) cell",
+        3,
+        "case-distinct Spectre nets",
+    );
+}
+
+#[test]
+fn spectre_comments_and_guarded_continuations_preserve_lexical_context() {
+    let deck = r#"/* copyright
+simulator lang=spice
+*/
+simulator /* units */ lang=spectre
+* /* a star comment
+parameters x=1M /* kilo */ / 1k // scaled
+simulator lang=spice
+.param y=1M
+simulator lang=spectre // back
+subckt cell (p) enable=1
+if (enable) {
+ drive (p 0) vsource \
+   type=dc /* scaled */
+ + dc=x*y
+} else {
+ drive (p 0) vsource dc=2
+}
+ends
+u (out) cell"#;
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "v(out)\n1\n"
+    );
+    assert_dc_error(
+        "simulator lang=spectre\nv (out 0) vsource dc=1\n/* open\nends",
+        3,
+        "unclosed block comment",
+    );
+}
+
+#[test]
+fn spectre_section_comments_and_language_switches_are_file_local() {
+    let file = std::env::temp_dir().join(format!("spectre-comments-{}.scs", std::process::id()));
+    fs::write(&file, "library test\n/* section tt\nendsection */\nsection tt\nparameters x=2 /* first */\nendsection tt\nsection ff\nsimulator lang=spice\n.param x=4\nsimulator lang=spectre\nendsection ff\nendlibrary").unwrap();
+    let deck = format!(
+        "simulator lang=spectre\ninclude \"{}\"\n+ section=tt\nparameters twice=x*2\nv (out 0) vsource dc=twice\nfast altergroup {{\ninclude \"{}\"\n+ section=ff\n}}",
+        file.display(),
+        file.display()
+    );
+    let with_control = deck.replace(
+        "simulator lang=spectre",
+        "simulator lang=spice\n.control\nrun\n.endc\nsimulator lang=spectre",
+    );
+    let outputs = [&deck, &with_control].map(|src| run("dc", src, &["--probe", "v(out)"]));
+    fs::remove_file(file).unwrap();
+    for output in outputs {
+        assert_eq!(success(output), "alter,v(out)\n0,4\n1,8\n");
+    }
+}
+
+#[test]
+fn spectre_compact_source_sweep_uses_the_same_dc_axis() {
+    let deck = "simulator lang=spectre
+drive(out 0) vsource dc=1
+s sweep dev=drive start=0 stop=2 step=1 {
+run dc
+}";
+    let dc = |text| success(run("dc", text, &["--probe", "v(out)"]));
+    assert_eq!(dc(deck), dc(&deck.replace("drive(", "drive (")));
+}
+
+#[test]
+fn spectre_grouped_calls_and_passives_keep_parallel_copies() {
+    let deck = "simulator lang=spectre
+subckt cell (p) copies=1
+load (p 0) resistor (r=1k m=copies)
+ends
+feed (0 out) isource dc=1m
+u (out) cell (copies=2 m=2)";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "v(out)\n0.25\n"
+    );
+    assert_dc_error(
+        "simulator lang=spectre\nv (out 0) vsource dc=1\nsubckt cell (p p)\nends",
+        3,
+        "duplicate formal pin",
+    );
+    assert_dc_error(
+        "simulator lang=spectre\nv (out 0) vsource dc=1\ncap (out) capacitor c=1p ic=1",
+        3,
+        "requires two terminals",
+    );
+}
+
+#[test]
+fn spectre_invalid_units_do_not_merge_adjacent_literals_during_lowering() {
+    for card in [
+        "drive (out 0) vsource dc=1k.5 mag=1",
+        "drive (out 0) vsource type=pwl wave=[0 1M2 1n 0]",
+        "parameters bias=1mV2",
+    ] {
+        assert_dc_error(
+            &format!("simulator lang=spectre\n{card}"),
+            2,
+            "invalid Spectre number",
+        );
+    }
+}
+
+#[test]
+fn spectre_transient_parallel_copies_preserve_initial_conditions_and_waveform_timing() {
+    let sim = |card: &str| {
+        let deck = format!(
+            "simulator lang=spectre
+parameters copies=2 base=1m dt=1n
+{card}
+load (out 0) resistor r=1k
+run tran step=0.1n stop=2n skipdc=yes"
+        );
+        success(run("sim", &deck, &["--probe", "v(out)"]))
+    };
+    for (parallel, equivalent) in [
+        (
+            "c (out 0) capacitor c=1p ic=1 m=copies",
+            "c (out 0) capacitor c=2p ic=1",
+        ),
+        (
+            "l (out 0) inductor l=2u ic=base m=copies",
+            "l (out 0) inductor l=1u ic=2m",
+        ),
+        (
+            "i (0 out) isource type=pwl wave=[0 base 2 * dt 0] m=copies",
+            "i (0 out) isource type=pwl wave=[0 2m 2n 0]",
+        ),
+        (
+            "i (0 out) isource type=sine sinephase=90 ampl=base freq=1M m=copies",
+            "i (0 out) isource type=sine sinephase=90 ampl=2m freq=1M",
+        ),
+        (
+            "i (0 out) isource type=pulse val0=base val1=base*2 delay=dt rise=100p fall=100p period=4*dt width=dt m=copies",
+            "i (0 out) isource type=pulse val0=2m val1=4m delay=1n rise=100p fall=100p period=4n width=1n",
+        ),
+    ] {
+        assert_eq!(sim(parallel), sim(equivalent), "{parallel}");
+    }
+}
+
+#[test]
+fn spectre_nested_sections_and_excessive_include_depth_are_diagnostics() {
+    assert_dc_error(
+        "simulator lang=spectre\nsection tt\nsection ff\nendsection\nendsection",
+        3,
+        "invalid section",
+    );
+    let file = std::env::temp_dir().join(format!("spectre-depth-{}.scs", std::process::id()));
+    let sections = (0..130)
+        .map(|i| {
+            format!(
+                "section s{i}\ninclude \"{}\" section=s{}\nendsection\n",
+                file.display(),
+                i + 1
+            )
+        })
+        .collect::<String>();
+    fs::write(&file, sections).unwrap();
+    let deck = format!(
+        "simulator lang=spectre\ninclude \"{}\" section=s0",
+        file.display()
+    );
+    let output = run("dc", &deck, &["--probe", "v(out)"]);
+    fs::remove_file(file).unwrap();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("include depth exceeds")
+    );
+}
+
+#[test]
+fn spectre_ac_vector_expressions_use_the_same_grid_as_literals() {
+    let ac = |values: &str| {
+        let deck = format!("simulator lang=spectre\nparameters base=1k\nvin (out 0) vsource mag=1\nscan ac values=[{values}]");
+        success(run("ac", &deck, &["--probe", "v(out)"]))
+    };
+    assert_eq!(ac("base + 1, 2 * base"), ac("1001 2k"));
+}

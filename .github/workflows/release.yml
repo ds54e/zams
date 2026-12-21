@@ -14,7 +14,8 @@ jobs:
     if: github.repository == 'ds54e/zams'
     strategy:
       matrix:
-        include:
+        package: ${{ fromJSON(vars.RELEASE_COSIM_RUNNERS == 'false' && '["cli"]' || '["cli","cosim-runners"]') }}
+        platform:
           - os: linux
             arch: x86_64
             runner: ubuntu-24.04
@@ -24,47 +25,55 @@ jobs:
           - os: windows
             arch: x86_64
             runner: windows-latest
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
     env:
-      TARGET_OS: ${{ matrix.os }}
-      ARCH: ${{ matrix.arch }}
+      TARGET_OS: ${{ matrix.platform.os }}
+      ARCH: ${{ matrix.platform.arch }}
     steps:
       - name: Preserve LF line endings for SHA-256 seals
-        if: matrix.os == 'windows'
+        if: matrix.platform.os == 'windows'
         shell: bash
         run: git config --global core.autocrlf false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Build native release binaries
+      - name: Check tag and prepare native toolchain
         shell: bash
         run: |
           set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.10.0 or v0.10.0-rc.1" >&2
+            exit 1
+          fi
           rustup toolchain install 1.100.0 --profile minimal
           if [[ "$TARGET_OS" == "linux" ]]; then
             test "$(uname -m)" = "$ARCH"
-            cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
-            ./target/release/zams-bench --verify
-            ./scripts/check_docs.sh
           else
             msvc_link=$(ls "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe 2>/dev/null | sort -V | tail -n 1 || true)
             if [[ -n "$msvc_link" ]]; then
-              export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$msvc_link")"
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$msvc_link")" >> "$GITHUB_ENV"
             fi
-            RUSTFLAGS="-C target-feature=+crt-static" \
-              cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
+            echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+          fi
+      - name: Build native release binaries
+        if: matrix.package == 'cli'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            ./target/release/zams-bench --verify
+            ./scripts/check_docs.sh
+          else
             ./target/release/zams-bench.exe --verify
           fi
       - name: Package and test the archived CLI
+        if: matrix.package == 'cli'
         shell: bash
         run: |
           set -euo pipefail
           tag=$GITHUB_REF_NAME
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.9.0 or v0.9.0-rc.1" >&2
-            exit 1
-          fi
           mkdir -p dist
           if [[ "$TARGET_OS" == "linux" ]]; then
             asset="zams-$tag-linux-$ARCH.tar.gz"
@@ -96,12 +105,61 @@ jobs:
           awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
                    NF != 6 || $6 + 0 >= 0 { exit 1 }
                    END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
+      - name: Build companion runners
+        if: matrix.package == 'cosim-runners'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
+          cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
+      - name: Package and test the archived companion runners
+        if: matrix.package == 'cosim-runners'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          mkdir -p dist bundle/crates/zams-detmath unpacked
+          cp -R LICENSE LICENSES THIRD_PARTY_NOTICES.md bundle/
+          cp crates/zams-detmath/LICENSE-libm.txt bundle/crates/zams-detmath/
+          ext=""
+          if [[ "$TARGET_OS" == "windows" ]]; then ext=".exe"; fi
+          cp "tools/zams-cosim-veryl/target/release/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
+          cp "tools/zams-cosim-celox/target/release/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
+            (cd bundle && tar -czf "../dist/$asset" *)
+            tar -xzf "dist/$asset" -C unpacked
+          else
+            asset="zams-cosim-runners-$tag-windows-$ARCH.zip"
+            python -m zipfile -c "dist/$asset" bundle/*
+            python -m zipfile -e "dist/$asset" unpacked
+          fi
+          printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
+          for runner in veryl celox; do
+            bin="unpacked/zams-$runner-cosim$ext"
+            test "$("$bin" --protocol | tr -d '\r')" = "ZAMS_COSIM_RUNNER_V1"
+            args=(-s Bench --stdio tools/zams-cosim-veryl/tests/rtl/bench.veryl)
+            "$bin" "${args[@]}" < steps.txt > default.txt
+            "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
+            cmp default.txt interp.txt
+            if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then
+              "$bin" --engine jit "${args[@]}" < steps.txt > jit.txt
+              cmp default.txt jit.txt
+            fi
+          done
+      - name: Checksum the tested archive
+        shell: bash
+        run: |
+          set -euo pipefail
           cd dist
-          digest=$(sha256sum "$asset" | awk '{print $1}')
-          printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
+          for asset in *; do
+            digest=$(sha256sum "$asset" | awk '{print $1}')
+            printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
+          done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: release-${{ matrix.os }}-${{ matrix.arch }}
+          name: release-${{ matrix.package }}-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist/
           if-no-files-found: error
 
@@ -121,6 +179,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          COSIM_RUNNERS: ${{ vars.RELEASE_COSIM_RUNNERS != 'false' }}
         run: |
           set -euo pipefail
           assets=(
@@ -128,6 +187,13 @@ jobs:
             "zams-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
             "zams-$GITHUB_REF_NAME-windows-x86_64.zip"
           )
+          if [[ "$COSIM_RUNNERS" == "true" ]]; then
+            assets+=(
+              "zams-cosim-runners-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+              "zams-cosim-runners-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
+              "zams-cosim-runners-$GITHUB_REF_NAME-windows-x86_64.zip"
+            )
+          fi
           cat "${assets[@]/%/.sha256}" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           flags=()

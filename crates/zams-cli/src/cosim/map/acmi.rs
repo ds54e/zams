@@ -781,4 +781,31 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn distinct_sv_names_can_bind_one_case_insensitive_spice_pad() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("shared.sp");
+        fs::write(
+            &path,
+            "pad\nVdd VDD 0 1\nRpull VDD Pad 1k\n.tran 1p 4p\n.end",
+        )?;
+        let deck = crate::deck::load_cosim_deck(&path, &Flags::new())?;
+        let map = Map::parse(
+            r#"{"io":[
+            {"out":"D","oe":"EN","in":"Q","node":"pad"},
+            {"out":"d","oe":"en","in":"q","node":"PAD"}]}"#,
+        )?;
+        let mut groups = [islands::Island::new("", &deck, &map, 0)?];
+        let pins = islands::pins(&mut groups, &map)?;
+        assert!(pins
+            .iter()
+            .map(|p| p.port.name.as_str())
+            .eq(["D", "EN", "d", "en", "Q", "q"]));
+        let node = groups[0].observe("Pad")?;
+        for pin in pins {
+            assert_eq!(groups[0].observe(pin.local)?, node);
+        }
+        Ok(())
+    }
 }

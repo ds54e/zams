@@ -1294,7 +1294,21 @@ impl Circuit {
                 let vp = v[p.0];
                 let vn = v[n.0];
                 let return_ratio = if directed {
-                    (vp - ib) / (ib - vn)
+                    let numerator = vp - ib;
+                    let ratio = numerator / (ib - vn);
+                    // A DC open can leave a few ulps of cancellation error
+                    // that would seed phase unwrapping at -180 degrees.
+                    // Require both a negligible ratio and cancellation in
+                    // the two solves so a resolved weak gain keeps its sign.
+                    const ROUNDOFF: f64 = 8. * f64::EPSILON;
+                    if hz == 0.
+                        && ratio.abs() <= ROUNDOFF
+                        && numerator.abs() <= ROUNDOFF * vp.abs().max(ib.abs())
+                    {
+                        Z::default()
+                    } else {
+                        ratio
+                    }
                 } else {
                     // Bidirectional Tian ratio. A current injection at n gives the
                     // complementary branch response -(Y11+Y12)/S directly.

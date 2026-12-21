@@ -2535,6 +2535,107 @@ fn source_cutback_escapes_a_newton_cycle_from_the_last_accepted_bias() -> Result
 }
 
 #[test]
+fn fast_gmin_extends_only_clean_steps_and_certifies_release() -> Result<()> {
+    let mut ramp = Ramp::new(1., 1. / 128., 2.);
+    ramp.accepted(4);
+    assert_eq!(ramp.step, 2.);
+    ramp.accepted(5);
+    assert_eq!(ramp.step, 2.);
+    ramp.cutback(0.5);
+    ramp.accepted(2);
+    assert_eq!(ramp.step, 0.25);
+
+    let stop = AtomicBool::new(false);
+    let mut c = one_port(|x| (x - 1., 1.))?;
+    let mx = ReducedPreset::Mx {
+        reference_max_step: 4.,
+    };
+    for preset in [None, Some(ReducedPreset::Ax), Some(mx)] {
+        c.set_reduced_preset(preset);
+        let worker = c.worker_clone()?;
+        let mut path = DcSearch::new(&worker, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let root = path.gmin(&[0.], 1e-3)?;
+        assert_eq!(root, [1.]);
+        assert!(worker.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        assert!(matches!(
+            Equation::Dc(DcTerms::CLEAN).rank_policy(true, true, Some(0)),
+            RankPolicy::NonlinearNewton
+        ));
+    }
+    // A shunt can make a singular tangent invertible. It must never
+    // authorize accepting the same zero-residual state at release.
+    let mut singular = one_port(|_| (0., 0.))?;
+    singular.set_reduced_preset(Some(mx));
+    let mut path = DcSearch::new(&singular, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    assert!(path.gmin(&[0.], 1e-3).is_err());
+    Ok(())
+}
+
+#[test]
+fn mx_shunted_correction_keeps_refined_voltage() -> Result<()> {
+    // Raw sparse substitution loses the first voltage at the anchor.
+    let mut b = CircuitBuilder::new();
+    let [a, d] = ["a", "d"].map(|name| b.node(name));
+    b.resistor(a, GROUND, 1.);
+    b.vccs(a, GROUND, d, GROUND, 1.);
+    b.vccs(d, GROUND, a, GROUND, 1.);
+    b.current(GROUND, a, Source::Dc(1.));
+    b.nonlinear_capacitor(NonlinearCapacitor::new(a, GROUND, 0.2, 0.05));
+    let mut c = b.build()?;
+    c.set_reduced_preset(Some(ReducedPreset::Mx {
+        reference_max_step: 4.,
+    }));
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+    let g = 2_f64.powi(-58);
+    let root = path.gmin(&[0.; 2], g)?;
+    assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+    let trace = c
+        .workspace
+        .lock()
+        .unwrap()
+        .newton_scratch
+        .dc_trace
+        .take()
+        .unwrap();
+    assert_eq!(trace[1], [(-g).to_bits(), 1_f64.to_bits()]);
+    Ok(())
+}
+
+#[test]
+fn mx_gmin_releases_weak_asymmetric_access_block() -> Result<()> {
+    // The 4 pS tie on a milliohm access pair is below the strict rank
+    // threshold. Nonlinear Newton can certify the accurate correction.
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    let d = b.node("d");
+    b.resistor(a, d, 1e-3);
+    b.resistor(a, GROUND, 0.25e12);
+    b.vccs(d, GROUND, d, a, 1.);
+    b.nonlinear_capacitor(NonlinearCapacitor::new(a, d, 0.2, 0.05));
+    let mut c = b.build()?;
+    c.set_reduced_preset(Some(ReducedPreset::Mx {
+        reference_max_step: 4.,
+    }));
+    let stop = AtomicBool::new(false);
+    let mut path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+    let root = path.gmin(&[0.; 2], GMIN_RELEASE)?;
+    assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+    let w = c.workspace.lock().unwrap();
+    assert_eq!(w.matrix.get(a.0, a.0), 1000. + 4e-12);
+    let mut strict = Factorization::new(&w.matrix, &Backend::Sparse)?;
+    let rhs = [1., -1.001];
+    assert!(strict.solve(&w.matrix, &rhs).is_err());
+    strict.solve_with_policy(
+        &w.matrix,
+        &rhs,
+        Equation::Dc(DcTerms::CLEAN).rank_policy(true, true, Some(0)),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn continuation_bounds_growth_and_detects_runaway_residuals() {
     let mut ramp = Ramp::new(1., 1. / 128., 2.);
     for (iterations, expected) in [

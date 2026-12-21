@@ -16,6 +16,25 @@ pub(super) struct Wire {
     tick: u64,
     previous: [String; 3], // senses, drives (including split/RNM fields), ACK
     exchanges: u64,
+    // Full checkpoints start at OPEN 0. A raw journal fragment can begin
+    // mid-exchange and has no preceding grant to check.
+    expected: Option<Expected>,
+}
+
+enum Expected {
+    Open {
+        earliest: u64,
+        deadline: u64,
+        private: bool,
+    },
+    Drive(u64),
+}
+
+fn decimal(text: &str) -> Result<u64> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid unsigned transcript tick".into());
+    }
+    Ok(text.parse()?)
 }
 
 fn varint(mut value: u64, bytes: &mut Vec<u8>) {
@@ -36,6 +55,17 @@ impl Wire {
             },
             bytes,
             ..Self::default()
+        }
+    }
+
+    pub fn from_checkpoint(bytes: Vec<u8>) -> Self {
+        Self {
+            expected: Some(Expected::Open {
+                earliest: 0,
+                deadline: 0,
+                private: false,
+            }),
+            ..Self::from_bytes(bytes)
         }
     }
 
@@ -99,7 +129,14 @@ impl Wire {
         budget: usize,
     ) -> Result<()> {
         let (time, drives) = split(frame);
-        let tick: u64 = time.parse()?;
+        let tick = decimal(time)?;
+        if reply.is_empty()
+            || drives == Some("")
+            || frame.contains(['\r', '\n'])
+            || reply.contains(['\r', '\n'])
+        {
+            return Err("invalid transcript word".into());
+        }
         let delta = tick
             .checked_sub(self.tick)
             .ok_or("backwards transcript tick")?;
@@ -107,7 +144,7 @@ impl Wire {
         let packed = delta
             .checked_mul(8)
             .ok_or("transcript tick delta overflow")?;
-        if ending > 3 {
+        if !matches!(ending, 1 | 2) {
             return Err("invalid transcript line ending".into());
         }
         let encoded = packed | (u64::from(escaped) << 2) | ending as u64;
@@ -177,6 +214,9 @@ impl Wire {
             }
             value |= u64::from(byte & 127) << shift;
             if byte < 128 {
+                if shift != 0 && byte == 0 {
+                    return Err("overlong transcript time".into());
+                }
                 return Ok(value);
             }
         }
@@ -199,6 +239,9 @@ impl Wire {
         if !range.is_empty() {
             std::str::from_utf8(&self.bytes[range])?.clone_into(&mut self.previous[index]);
         }
+        if self.previous[index].is_empty() {
+            return Err("transcript repeats a missing word".into());
+        }
         Ok(&self.previous[index])
     }
 
@@ -218,7 +261,7 @@ impl Wire {
             .tick
             .checked_add(encoded >> 3)
             .ok_or("transcript tick overflow")?;
-        if encoded & 3 != ending as u64 {
+        if !matches!(ending, 1 | 2) || encoded & 3 != ending as u64 {
             return Err(format!("wire line ending changed at tick {}", self.tick).into());
         }
         let canonical = self.tick.to_string();
@@ -226,7 +269,11 @@ impl Wire {
             &canonical
         } else {
             let range = self.line()?;
-            std::str::from_utf8(&self.bytes[range])?
+            let spelling = std::str::from_utf8(&self.bytes[range])?;
+            if decimal(spelling)? != self.tick {
+                return Err("transcript tick spelling differs from delta".into());
+            }
+            spelling
         };
         if expected != time || (drives.is_some() && !renewal) != awaiting_drives {
             return Err(format!(
@@ -235,20 +282,53 @@ impl Wire {
             )
             .into());
         }
-        if renewal {
+        if let Some(expected) = &self.expected {
+            let valid = match *expected {
+                Expected::Drive(tick) => awaiting_drives && self.tick == tick,
+                Expected::Open {
+                    earliest,
+                    deadline,
+                    private,
+                } => {
+                    !awaiting_drives
+                        && (earliest..=deadline).contains(&self.tick)
+                        && (!renewal || (private && self.tick == deadline))
+                }
+            };
+            if !valid {
+                return Err(format!("out-of-order transcript frame {frame:?}").into());
+            }
+        }
+        if let Some(bits) = drives {
             self.count()?;
-            Ok(self.word(2)?.to_owned())
-        } else if let Some(bits) = drives {
-            self.count()?;
-            let expected = self.word(1)?;
-            if bits != expected {
+            if !renewal && bits != self.word(1)? {
                 return Err(format!(
-                    "at tick {time} expected drives {expected:?}, received {bits:?}"
+                    "at tick {time} expected drives {:?}, received {bits:?}",
+                    self.previous[1]
                 )
                 .into());
             }
-            Ok(self.word(2)?.to_owned())
+            let ack = self.word(2)?.to_owned();
+            if self.expected.is_some() && !self.done() {
+                let private = ack.starts_with('-');
+                let target = decimal(ack.strip_prefix('-').unwrap_or(&ack))?;
+                // Sampled ACK 0 carries no deadline. Only a renewal allows
+                // another OPEN in a later delta of the same time slot.
+                let deadline = if ack == "0" { u64::MAX } else { target };
+                if deadline <= self.tick || (private && !self.renewals()) {
+                    return Err(format!("invalid transcript grant {ack} at {time}").into());
+                }
+                self.expected = Some(Expected::Open {
+                    earliest: if renewal { self.tick } else { self.tick + 1 },
+                    deadline,
+                    private,
+                });
+            }
+            Ok(ack)
         } else {
+            if self.expected.is_some() {
+                self.expected = Some(Expected::Drive(self.tick));
+            }
             Ok(self.word(0)?.to_owned())
         }
     }
@@ -322,6 +402,76 @@ mod tests {
         let mut replay = Wire::from_bytes(wire.bytes);
         assert_eq!(replay.verify(&frame, 2, false)?, "1");
         assert!(replay.done());
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_and_noncanonical_frames_do_not_supply_replies() -> Result<()> {
+        let mut journal = Wire::default();
+        journal.enable_renewals(false);
+        journal.record("00", 1, "10xz")?;
+        for n in 0..journal.bytes().len() {
+            let mut wire = Wire::from_checkpoint(journal.bytes()[..n].to_vec());
+            assert!(wire.verify("00", 1, false).is_err(), "cut {n}");
+        }
+        let mut unknown = journal.bytes;
+        unknown[RENEW_V2.len()] = 3;
+        assert!(Wire::from_checkpoint(unknown)
+            .verify("00", 1, false)
+            .is_err());
+        for (bad, frame) in [
+            (b"\x01\n".as_slice(), "0"),
+            (b"\x81\x000\n", "0"),
+            (b"\x05-0\n1\n", "-0"),
+            (b"\x0501\n1\n", "01"),
+            (b"\x00x\n", "0"),
+        ] {
+            let mut wire = Wire::from_checkpoint(bad.to_vec());
+            assert!(wire.verify(frame, 1, false).is_err(), "{bad:?}");
+        }
+        for (frame, ending, reply) in [("+1", 1, "0"), ("0", 0, "0"), ("0", 1, "1\n2")] {
+            assert!(Wire::default().record(frame, ending, reply).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_enforces_grants_and_preserves_four_state_words() -> Result<()> {
+        let replay = |frames: &[(&str, &str)]| -> Result<()> {
+            let mut journal = Wire::default();
+            journal.enable_renewals(false);
+            for &(frame, reply) in frames {
+                journal.record(frame, 1, reply)?;
+            }
+            let mut wire = Wire::from_checkpoint(journal.bytes);
+            for &(frame, reply) in frames {
+                let drive = matches!(split(frame).1, Some(bits) if bits != "RENEW");
+                assert_eq!(wire.verify(frame, 1, drive)?, reply);
+            }
+            assert!(wire.done());
+            Ok(())
+        };
+        replay(&[
+            ("00", "z10x"),
+            ("0 x01z", "-7"),
+            ("7 RENEW", "10"),
+            ("7", "z10x"),
+            ("7 x01z", "10"),
+        ])?;
+        assert!(replay(&[("1", "0")]).is_err());
+        assert!(replay(&[("0", "0"), ("1 1", "2")]).is_err());
+        for (ack, next) in [
+            ("2", "0"),
+            ("2", "3"),
+            ("2", "2 RENEW"),
+            ("-2", "1 RENEW"),
+            ("-0", "1"),
+        ] {
+            assert!(
+                replay(&[("0", "0"), ("0 1", ack), (next, "3")]).is_err(),
+                "{ack} {next}"
+            );
+        }
         Ok(())
     }
 }

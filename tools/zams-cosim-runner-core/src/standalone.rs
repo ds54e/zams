@@ -20,6 +20,7 @@ fn header<B: DigitalBackend>(machine: &Machine<B>, design: &Design) -> Result<St
     let lang = match design.lang {
         Language::Sv => "sv",
         Language::Veryl => "veryl",
+        Language::Mixed => "mixed",
     };
     let mut identity = format!("{lang} {}\n", design.top);
     for p in &machine.layout.ports {
@@ -77,14 +78,20 @@ fn restore<B: DigitalBackend>(
     if header(&fresh, design)? != expected_header {
         return Err("backend changed during restore".into());
     }
+    let mut inputs = vec![0; fresh.inputs.len()];
+    let mut drives = String::new();
     for (index, record) in records.split_terminator('\n').enumerate() {
         let (bits, expected) = record
             .strip_prefix("DRIVE ")
             .and_then(|s| s.split_once(' '))
             .ok_or("invalid checkpoint record")?;
-        let inputs = fresh.layout.unpack(&fresh.layout.inputs, bits)?;
-        fresh.step(inputs, None)?;
-        if fresh.drives(&fresh.layout.outputs)? != expected {
+        fresh
+            .layout
+            .unpack(&fresh.layout.inputs, bits, &mut inputs)?;
+        fresh.step(&inputs, None)?;
+        drives.clear();
+        fresh.drives(&fresh.layout.outputs, &mut drives)?;
+        if drives != expected {
             return Err(format!("checkpoint DRIVE mismatch at step {}", index + 1).into());
         }
     }
@@ -100,7 +107,11 @@ pub(crate) fn run<B: DigitalBackend>(
 ) -> Result<()> {
     let expected_header = header(&machine, design)?;
     let mut log = expected_header.clone();
-    while let Some(line) = wire::line(input, MAX_COMMAND)? {
+    let mut command = Vec::new();
+    let mut reply = String::new();
+    let mut levels = vec![0; machine.inputs.len()];
+    let mut seen = vec![false; levels.len()];
+    while let Some(line) = wire::line(input, MAX_COMMAND, &mut command)? {
         let mut words = line.split(' ');
         match words.next() {
             Some("quit") if words.next().is_none() => break,
@@ -124,8 +135,8 @@ pub(crate) fn run<B: DigitalBackend>(
             }
             Some("step") => {
                 let layout = &machine.layout;
-                let mut levels = machine.inputs.clone();
-                let mut seen = vec![false; levels.len()];
+                levels.copy_from_slice(&machine.inputs);
+                seen.fill(false);
                 for pair in words {
                     let (name, value) = pair.split_once('=').ok_or("expected INPUT=UINT")?;
                     let id = layout.lookup(name, Direction::Input)?;
@@ -135,17 +146,20 @@ pub(crate) fn run<B: DigitalBackend>(
                     seen[id] = true;
                     levels[id] = layout.ports[id].check(wire::decimal(value)?)?;
                 }
-                let bits = layout.pack(&layout.inputs, |id| Ok(levels[id]))?;
-                machine.step(levels, None)?;
-                let drives = machine.drives(&machine.layout.outputs)?;
-                writeln!(log, "DRIVE {bits} {drives}")?;
+                log.push_str("DRIVE ");
+                layout.pack(&layout.inputs, &mut log, |id| Ok(levels[id]))?;
+                log.push(' ');
+                machine.step(&levels, None)?;
+                machine.drives(&machine.layout.outputs, &mut log)?;
+                log.push('\n');
                 if log.len() > MAX_LOG {
                     return Err("checkpoint exceeds standalone command limit".into());
                 }
             }
             _ => return Err("invalid standalone command".into()),
         }
-        let mut reply = String::from("outputs");
+        reply.clear();
+        reply.push_str("outputs");
         for &id in &machine.layout.outputs {
             write!(
                 reply,

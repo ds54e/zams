@@ -45,29 +45,27 @@ impl Session {
         tick: u64,
         ack: bool,
     ) -> Result<()> {
-        if self.vpi {
-            self.validate_vpi_reply(answer, tick, ack)?;
-        }
+        self.validate_replay_reply(answer, tick, ack)?;
         super::send_reply(pipe, answer, tick, self.quantum)
     }
 
-    fn validate_vpi_reply(&self, answer: &str, tick: u64, ack: bool) -> Result<()> {
+    fn validate_replay_reply(&self, answer: &str, tick: u64, ack: bool) -> Result<()> {
         if ack {
             if self.mode == Mode::Sampled {
                 if answer != "0" {
-                    return Err("invalid VPI sampled ACK".into());
+                    return Err("invalid replay sampled ACK".into());
                 }
             } else {
                 let digits = answer.strip_prefix('-').unwrap_or(answer);
                 if digits.len() > 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("invalid VPI grant".into());
+                    return Err("invalid replay grant".into());
                 }
                 let target: u64 = digits.parse()?;
                 if target <= tick
                     || target > self.stop.0
                     || (answer.starts_with('-') && target == self.stop.0)
                 {
-                    return Err("invalid VPI grant deadline".into());
+                    return Err("invalid replay grant deadline".into());
                 }
             }
             return Ok(());
@@ -79,13 +77,16 @@ impl Session {
             || bits.len() != senses.max(1)
             || !bits.bytes().all(|b| b"01xz".contains(&b))
         {
-            return Err("invalid VPI sense vector".into());
+            return Err("invalid replay sense vector".into());
         }
         for _ in &self.map.a2d_real {
-            rnm::hex64(fields.next().ok_or("missing VPI real word")?)?;
+            let word = rnm::hex64(fields.next().ok_or("missing replay real word")?)?;
+            if !f64::from_bits(word).is_finite() {
+                return Err("nonfinite replay real word".into());
+            }
         }
         if fields.next().is_some() {
-            return Err("extra field in VPI sense reply".into());
+            return Err("extra field in replay sense reply".into());
         }
         Ok(())
     }
@@ -232,5 +233,32 @@ mod tests {
             ErrorKind::TimedOut
         );
         assert_eq!(reader.source, b" 1\n");
+    }
+
+    #[test]
+    fn pipe_replay_rejects_malformed_words_before_writing() -> Result<()> {
+        use crate::cosim::{Clock, Flags, Map};
+        let map = Map::parse(
+            r#"{"a2d":[{"port":"p","nodes":["a","b"]}],"a2d_real":[{"port":"r","node":"c"}]}"#,
+        )?;
+        let flags = Flags::new();
+        let session = Session::new(&flags, map, 10. * crate::PS, Clock::from_flags(&flags)?)?;
+        let mut pipe = Vec::new();
+        for bad in [
+            "x 0000000000000000",
+            "xz 1",
+            "xz 7ff0000000000000",
+            "xz 0000000000000000\n1",
+        ] {
+            assert!(
+                session.send_replay_reply(&mut pipe, bad, 0, false).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(session.send_replay_reply(&mut pipe, "-2", 2, true).is_err());
+        assert!(pipe.is_empty());
+        session.send_replay_reply(&mut pipe, "xz 8000000000000000", 0, false)?;
+        assert_eq!(pipe, b"xz 8000000000000000\n");
+        Ok(())
     }
 }

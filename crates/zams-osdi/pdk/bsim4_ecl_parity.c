@@ -8,12 +8,13 @@
 
 // Observe the actual wrapper calls. Comparing two generic loads would also
 // pass memcmp if a Jacobian request accidentally disabled specialization.
-static enum { GENERIC, RHS, PLANAR, SKY130, SKY130_RHS, SKY130_RES } selected;
+static enum { GENERIC, RHS, PLANAR, SKY130, SKY130_RHS, SKY130_RES, SKY130_TABLE_RES } selected;
 #define BSIM4load_rhs(...) (selected=RHS, BSIM4load_rhs(__VA_ARGS__))
 #define BSIM4load_planar(...) (selected=PLANAR, BSIM4load_planar(__VA_ARGS__))
 #define BSIM4load_rhs_planar(...) (selected=PLANAR, BSIM4load_rhs_planar(__VA_ARGS__))
 #define BSIM4load_sky130(...) (selected=SKY130, BSIM4load_sky130(__VA_ARGS__))
 #define BSIM4load_sky130_rhs(...) (selected=SKY130_RHS, BSIM4load_sky130_rhs(__VA_ARGS__))
+#define sky130_table_res(...) (selected=SKY130_TABLE_RES, sky130_table_res(__VA_ARGS__))
 static int residual_calls;
 #define BSIM4load_sky130_res(...) (residual_calls++, selected=SKY130_RES, BSIM4load_sky130_res(__VA_ARGS__))
 static BSIM4instance *fail_noise;
@@ -27,6 +28,7 @@ static BSIM4instance *fail_noise;
 #undef BSIM4load_sky130
 #undef BSIM4load_sky130_rhs
 #undef BSIM4load_sky130_res
+#undef sky130_table_res
 #include "b4acld.c"
 
 #undef SMPmakeElt
@@ -537,7 +539,7 @@ static void check_batch(Device *dev,Card *card,OsdiSimInfo sim) {
 
 static const HotSky130 *checked_sky130_cache(Device *dev) {
     // Inspect the byte address before making any over-aligned typed access.
-    assert(sizeof(HotSky130)==9*64);
+    assert(sizeof(HotSky130)==10*64);
     assert(dev->hot.sky_offset+sizeof(HotSky130)<=sizeof dev->sky_storage);
     assert(((uintptr_t)(dev->sky_storage+dev->hot.sky_offset)&63)==0);
     return sky_constants(dev);
@@ -656,7 +658,6 @@ static void check_sky130_x4(Device *dev,Card *card,OsdiSimInfo sim) {
                     assert(!memcmp(ref->next,got->next,sizeof ref->next));
                     assert(!memcmp(ref->jr,got->jr,sizeof ref->jr));
                     assert(!memcmp(ref->jq,got->jq,sizeof ref->jq));
-                    // Every batch lane must match an isolated scalar call.
                     struct Stamp single={0};
                     BatchLane lane=batch[1][i];
                     lane.f=single.f; lane.q=single.q; lane.lr=single.lr; lane.lq=single.lq;
@@ -700,7 +701,8 @@ static void check_sky130_x4(Device *dev,Card *card,OsdiSimInfo sim) {
                     }
                     residual_calls=0;
                     ZAMS_OSDI_EVAL_BATCH_V1(shuffled,LANES,&sim.paras,0,flags,0);
-                    assert(residual_calls==expected);
+                    // cx always runs the kernel, even at identical pins.
+                    assert(residual_calls==LANES);
                     assert(!memcmp(rotated,output[1],sizeof rotated));
                     for (int j=0;j<LANES;j++)
                         assert(shuffled[j].ret==batch[1][(j+shift)%LANES].ret);
@@ -737,6 +739,682 @@ static void check_sky130_x4(Device *dev,Card *card,OsdiSimInfo sim) {
     free(wide);
 }
 
+typedef struct {
+    double f[N], q[N], lr[N], lq[N], jr[NJ], jq[NJ], next[NS];
+} Probe;
+
+static uint32_t probe_batch(Device *dev,Card *card,double *v,double *prev,double gmin,
+                            uint32_t flags,Probe *out,bool oracle) {
+    char *names[]={"gmin",NULL};
+    OsdiSimParas paras={.names=names,.vals=&gmin};
+    memset(out,0,sizeof *out);
+    for (int i=0;i<NJ;i++) {
+        dev->hot.jr[i]=out->jr+i;
+        dev->hot.jq[i]=out->jq+i;
+    }
+    BatchLane lane={.inst=dev,.model=card,.solve=v,.prev=prev,.next=out->next,
+        .f=out->f,.q=out->q,.lr=out->lr,.lq=out->lq};
+    flags|=ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL;
+    selected=GENERIC;
+    if (oracle) eval_batch(&lane,1,&paras,flags,1,false);
+    else ZAMS_OSDI_EVAL_BATCH_V1(&lane,1,&paras,0,flags,(flags&BIT_JAC)!=0);
+    return lane.ret;
+}
+
+static void check_bypass(Device *dev,Card *card) {
+    Device oracle=*dev;
+    oracle.shared=size_storage(dev);
+    Instance *x=&dev->hot;
+    const int type=x->pub.sign;
+    double v[N]={0.75,0,0,-0.125,0.75,0,0,0,-0.125,-0.125,-0.125};
+    for (int j=0;j<N;j++) v[j]*=type;
+    Probe anchor,actual,full;
+    const uint32_t lim=ENABLE_LIM|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&anchor,false));
+    assert(dev->ref.valid && ((uint32_t)dev->ref.caps&BIT_JAC)==BIT_JAC);
+    // Neither an identical cx load nor a changed cx bias may read or
+    // overwrite the cold reference, even when a reset bit is supplied.
+    Reference saved=dev->ref;
+    for (int i=0;i<2;i++) {
+        v[1]=type*i*0.75;
+        assert(!probe_batch(dev,card,v,NULL,1e-12,BIT_JAC|EVAL_RESET_BYPASS,&actual,false));
+        if (x->is_sky130) assert(selected==SKY130);
+        assert(!memcmp(&saved,&dev->ref,sizeof saved));
+        assert(!probe_batch(&oracle,card,v,NULL,1e-12,BIT_JAC,&full,true));
+        assert(!memcmp(&actual,&full,sizeof full));
+    }
+    v[1]=0.;
+    for (int i=0;i<2;i++) {
+        double shifted[N];
+        for (int j=0;j<N;j++) shifted[j]=v[j]+i*0.25;
+        assert(!probe_batch(dev,card,shifted,anchor.next,1e-12,EVAL_BYPASS_AX|BIT_JAC|lim,&actual,false));
+        if (x->is_sky130) assert(selected==GENERIC);
+        assert(!probe_batch(&oracle,card,shifted,anchor.next,1e-12,BIT_JAC|lim,&full,true));
+        assert(!memcmp(&actual,&full,sizeof full));
+    }
+    // Two probes from one exact anchor, then return to it. Check both
+    // contractions independently using the host's actual matrix slots.
+    for (int i=0;i<2;i++) {
+        double step=type*(i ? 5e-5 : 1e-6);
+        v[1]=step;
+        uint32_t preset=i ? EVAL_BYPASS_MX : EVAL_BYPASS_AX;
+        assert(!probe_batch(dev,card,v,anchor.next,1e-12,preset|lim,&actual,false));
+        assert(dev->ref.valid && ((uint32_t)dev->ref.caps&BIT_JAC)==BIT_JAC);
+        if (x->is_sky130) assert(selected==GENERIC);
+        assert(!probe_batch(&oracle,card,v,anchor.next,1e-12,lim,&full,true));
+        for (int j=0;j<x->count;j++) {
+            Entry e=x->active[j];
+            if (e.col!=1) continue;
+            check_ulp(anchor.f[e.row]+anchor.jr[e.slot]*step,actual.f[e.row]);
+            check_ulp(anchor.q[e.row]+anchor.jq[e.slot]*step,actual.q[e.row]);
+        }
+        for (int j=0;j<N;j++) assert(fabs(actual.f[j]-full.f[j])<1e-14);
+        assert(!memcmp(actual.next,full.next,11*sizeof(double)));
+        check_ulp(anchor.next[11],actual.next[11]);
+    }
+    v[1]=0;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&actual,false));
+    assert(!memcmp(&anchor,&actual,sizeof actual));
+    // Neither a partial Jacobian nor a changed gmin can supply a tangent.
+    v[1]=2e-6;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|CALC_RESIST_JACOBIAN,&actual,false));
+    assert(((uint32_t)dev->ref.caps&BIT_JAC)==CALC_RESIST_JACOBIAN);
+    v[1]+=1e-7;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&actual,false));
+    assert(dev->ref.dv[1]==v[1]);
+    assert(!probe_batch(dev,card,v,NULL,1e-8,EVAL_BYPASS_AX,&actual,false));
+    assert(dev->ref.gmin==1e-12);
+    assert(!probe_batch(&oracle,card,v,NULL,1e-8,0,&full,true));
+    assert(!memcmp(&actual,&full,sizeof full));
+    // A changed limiter history vetoes reuse, without evicting the anchor.
+    anchor.next[2]=6.;
+    assert(probe_batch(dev,card,v,anchor.next,1e-12,EVAL_BYPASS_AX|lim,&actual,false)==EVAL_RET_FLAG_LIM);
+    assert(dev->ref.valid && dev->ref.dv[1]==v[1]);
+    // Exercise both physical budgets across threshold. Check real hits on
+    // conducting devices, and compare their residuals to independent loads.
+    for (int mx=0;mx<2;mx++) {
+        uint32_t preset=mx ? EVAL_BYPASS_MX : EVAL_BYPASS_AX;
+        int active=0;
+        for (int i=0;i<=20;i++) {
+            v[1]=type*i*0.1;
+            assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&anchor,false));
+            const BSIM4instance *h=&x->device;
+            const double id=fabs(h->BSIM4m*h->BSIM4mult_i)*fabs(h->BSIM4cd);
+            const double budget=mx ? 0.05*(1e-12+5e-4*id) : 5e-14;
+            v[1]+=type*(mx ? 4.99e-5 : 9.99e-7);
+            uint32_t ret=probe_batch(dev,card,v,NULL,1e-12,preset|EVAL_REPORT_HITS,&actual,false);
+            assert(!probe_batch(&oracle,card,v,NULL,1e-12,0,&full,true));
+            assert(ret==0 || ret==RET_TAYLOR || (mx && x->is_sky130 && ret==RET_TABLE));
+            if (ret!=RET_TABLE)
+                for (int j=0;j<N;j++) assert(fabs(actual.f[j]-full.f[j])<=budget);
+            if (id>1e-6 && ret==RET_TAYLOR) active++;
+        }
+        assert(active>0);
+    }
+    // At zero Vds the current tolerance is absolute, even in strong
+    // inversion. Large gds must veto a full-radius mx perturbation.
+    v[0]=v[4]=0.;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&anchor,false));
+    v[0]=v[4]=type*4.99e-5;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_MX|EVAL_REPORT_HITS,&actual,false));
+    assert(!probe_batch(&oracle,card,v,NULL,1e-12,0,&full,true));
+    assert(!memcmp(&actual,&full,sizeof full));
+    v[0]=v[4]=0.;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&actual,false));
+    assert(!memcmp(&anchor,&actual,sizeof actual));
+}
+
+static void check_mx_slopes(Device *dev,Card *card,double *v,uint32_t residual,const Probe *jacobian,double step) {
+    for (int col=0;col<N;col++) {
+        Probe plus,minus;
+        double old=v[col];
+        v[col]=old+step;
+        assert(probe_batch(dev,card,v,NULL,1e-12,residual,&plus,false)==RET_TABLE);
+        v[col]=old-step;
+        assert(probe_batch(dev,card,v,NULL,1e-12,residual,&minus,false)==RET_TABLE);
+        v[col]=old;
+        for (int k=0;k<dev->hot.count;k++) {
+            Entry e=dev->hot.active[k];
+            if (e.col!=col) continue;
+            double jr=(plus.f[e.row]-minus.f[e.row])/(2.*step);
+            double jq=(plus.q[e.row]-minus.q[e.row])/(2.*step);
+            assert(fabs(jacobian->jr[e.slot]-jr)<1e-11);
+            assert(fabs(jacobian->jq[e.slot]-jq)<3e-22);
+        }
+    }
+}
+
+// Compare both polarities and D/S directions against independent Berkeley
+// stamps. Repeat with a warm registry and with the residual-only kernel.
+static void check_mx_table(Device *dev,Card *card) {
+    Device oracle=*dev;
+    oracle.shared=size_storage(dev);
+    const uint32_t flags=EVAL_REPORT_HITS|EVAL_RESET_BYPASS|EVAL_BYPASS_MX;
+    const uint32_t residual=flags|EVAL_FAST_RESIDUAL;
+    for (int i=-8;i<=8;i++) {
+        double d=i*0.107+0.04112, g=0.91+i*0.0871;
+        double b=fmin(0.,d)-0.09012;
+        double v[]={d,g,0.,b,d-0.002,0.003,g,g,b,b-0.01,b-0.03};
+        for (int j=0;j<N;j++) v[j]*=dev->hot.pub.sign;
+        Probe full,actual,again,jacobian;
+        assert(!probe_batch(&oracle,card,v,NULL,1e-12,BIT_JAC,&full,true));
+        assert(probe_batch(dev,card,v,NULL,1e-12,residual,&actual,false)==RET_TABLE);
+        assert(dev->ref.valid && ((uint32_t)dev->ref.caps&BIT_TABLE));
+        Reference residual_ref=dev->ref;
+        assert(probe_batch(dev,card,v,NULL,1e-12,residual|EVAL_OVERWRITE,&again,false)==RET_TABLE);
+        assert(selected==SKY130_TABLE_RES);
+        assert(!memcmp(&actual,&again,sizeof actual));
+        assert(!memcmp(&residual_ref,&dev->ref,sizeof residual_ref));
+        assert(!probe_batch(dev,card,v,NULL,1e-12,residual&~EVAL_RESET_BYPASS,&again,false));
+        assert(selected==GENERIC); // Tier 0 skipped the load.
+        assert(!memcmp(&actual,&again,sizeof actual));
+        assert(probe_batch(dev,card,v,NULL,1e-12,residual,&again,false)==RET_TABLE);
+        assert(!memcmp(&actual,&again,sizeof actual));
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC,&jacobian,false)==RET_TABLE);
+        Reference reference=dev->ref;
+        Probe published;
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC|EVAL_OVERWRITE,&published,false)
+               ==(RET_TABLE|RET_JAC_RESIDENT));
+        assert(!memcmp(&published,&jacobian,sizeof published));
+        assert(!memcmp(&reference,&dev->ref,sizeof reference));
+        // Force a residual miss with an existing Newton tangent. Poison
+        // the instance buffers and verify neither is used as scratch.
+        for (int j=0;j<N;j++) dev->hot.f[j]=dev->hot.q[j]=42.;
+        BSIM4instance saved=dev->hot.device;
+        const uint32_t direct=(residual&~EVAL_RESET_BYPASS)|EVAL_OVERWRITE;
+        assert(probe_batch(dev,card,v,NULL,1e-7,direct,&published,false)==RET_TABLE);
+        assert(selected==SKY130_TABLE_RES);
+        assert(!memcmp(&reference,&dev->ref,sizeof reference));
+        assert(!memcmp(&saved,&dev->hot.device,sizeof saved));
+        for (int j=0;j<N;j++) assert(dev->hot.f[j]==42. && dev->hot.q[j]==42.);
+        assert(probe_batch(dev,card,v,NULL,1e-7,direct&~EVAL_OVERWRITE,&again,false)==RET_TABLE);
+        assert(selected==SKY130_RES && !memcmp(&published,&again,sizeof again));
+        assert(!memcmp(&reference,&dev->ref,sizeof reference));
+        const BSIM4instance *h=&dev->hot.device;
+        check_ulp(-(h->BSIM4qgate+h->BSIM4qdrn+h->BSIM4qbulk),h->BSIM4qsrc);
+        for (int j=0;j<N;j++) {
+            // Body interpolation is linear. Bound the error against the
+            // channel current (terminal currents include series branches).
+            double id=fabs(oracle.hot.device.BSIM4cd);
+            assert(fabs(actual.f[j]-full.f[j])<1e-12+0.001*id);
+            assert(fabs(actual.q[j]-full.q[j])<1e-19+0.0011*fabs(full.q[j]));
+            assert(fabs(actual.f[j]-jacobian.f[j])<1e-17);
+            check_ulp(actual.q[j],jacobian.q[j]);
+        }
+        assert(!memcmp(actual.next,full.next,(NS-1)*sizeof(double)));
+        assert(!memcmp(jacobian.next,actual.next,sizeof actual.next));
+        assert(fabs(actual.next[NS-1]-full.next[NS-1])<1e-3);
+        check_mx_slopes(dev,card,v,residual,&jacobian,1e-6);
+        assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_FAST_RESIDUAL|EVAL_BYPASS_AX,&again,false));
+        assert(!memcmp(again.q,full.q,sizeof full.q));
+        assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_FAST_RESIDUAL,&again,false));
+        assert(!memcmp(again.q,full.q,sizeof full.q));
+    }
+    for (int i=1;i<MX_DS-1;i++) {
+        MxBasis left=mx_basis(i-1e-9,MX_DS,mx_dstep,true), right=mx_basis(i,MX_DS,mx_dstep,true);
+        for (int j=0;j<MX_DS;j++) {
+            int l=j-left.first, r=j-right.first;
+            double dl=l>=0 && l<4 ? left.dw[l] : 0.;
+            double dr=r>=0 && r<4 ? right.dw[r] : 0.;
+            assert(fabs(dl-dr)<2e-7);
+        }
+    }
+}
+
+// Compare the complete native sample to scalar reductions, including the
+// physical leakage order. Use both ghost stencils and the extended slabs.
+static void check_mx_components(Device *dev) {
+    CKTcircuit c={.instance=&dev->hot.device,.CKTtemp=dev->hot.temp};
+    const HotSky130 *hot=sky_constants(dev);
+    const double gates[]={-1.98,-1.97,-1.98+84*mx_gstep,0.923,1.97,1.98};
+    const double drains[]={0.,0.013,23*mx_dstep,0.751,1.974,1.98};
+    const double bodies[]={-1.95,-1.95+9*mx_bstep,-0.17,0.41,0.675};
+    for (int rev=0;rev<2;rev++)
+    for (size_t i=0;i<sizeof gates/sizeof *gates;i++)
+    for (size_t j=0;j<sizeof drains/sizeof *drains;j++)
+    for (size_t k=0;k<sizeof bodies/sizeof *bodies;k++) {
+        MxBias bias={gates[i],drains[j],bodies[k],rev};
+        MxSample jac,value,scalar;
+        assert(mx_channel(dev,&c,hot,bias,true,&jac));
+        assert(mx_channel(dev,&c,hot,bias,false,&value));
+        const MxSlot *slot=dev->mx_slot;
+        const double p=(bias.vb+1.95)/mx_bstep;
+        const int b=p>=MX_BS-1 ? MX_BS-2 : (int)p;
+        const int plane=b+(rev && slot->asymmetric ? MX_BS : 0);
+        mx_channel_scalar(slot->plane[plane],slot->plane[plane+1],fmin(1.,p-b),
+                          mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,true),
+                          mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,true),true,&scalar);
+        if (rev && !slot->asymmetric) {
+            MxKnot *rows[]={&scalar.value,&scalar.dg,&scalar.dd,&scalar.db};
+            for (int r=0;r<4;r++) {
+                double tmp=rows[r]->y[3];
+                rows[r]->y[3]=rows[r]->y[2];
+                rows[r]->y[2]=tmp;
+            }
+        }
+        assert(!memcmp(&jac,&scalar,sizeof jac));
+        assert(!memcmp(&value.value,&scalar.value,sizeof value.value));
+    }
+    // One nonfinite component invalidates the entire immutable plane.
+    // Later callers must see the exact fallback, never a partial stencil.
+    MxSlot invalid={0};
+    HotSky130 bad=*hot;
+    bad.BSIM4vth0=NAN;
+    assert(!mx_plane(&invalid,0,&c,&bad));
+    assert(mx_acquire(&invalid.ready[0])==MX_READY);
+    assert(!mx_plane(&invalid,0,&c,&bad));
+}
+
+// Force table loads even at repeated biases. Alternate residual and
+// Jacobian callers, change gmin, and compare a cold, full TAT calculation.
+static void check_junction_cache(Device *dev,Card *card) {
+    Device cold=*dev;
+    cold.shared=size_storage(dev);
+    cold.hot.pub.no_tat=false;
+    Instance *x=&dev->hot;
+    memset(x->junction_next,0,sizeof x->junction_next);
+    const uint32_t reset=EVAL_BYPASS_MX|EVAL_RESET_BYPASS|EVAL_REPORT_HITS;
+    const double sb[]={-0.125,0.0625,-0.125,0.0625,-0.125,-0.125,-0.125};
+    const double db[]={-0.125,0.5625,-0.125,0.5625,0.5625,-0.125,0.5625};
+    for (int i=0;i<7;i++) {
+        double v[]={0.5,0.9+i*0.01,0.,-0.125,0.5,0.,0.,0.,-0.125,sb[i],db[i]};
+        for (int j=0;j<N;j++) v[j]*=x->pub.sign;
+        uint32_t flags=reset|((i==0 || i==3 || i==6) ? EVAL_FAST_RESIDUAL : BIT_JAC);
+        double gmin=i<2 ? 1e-12 : 1e-7;
+        Probe warm,full;
+        memset(cold.hot.junction_next,0,sizeof cold.hot.junction_next);
+        assert(probe_batch(&cold,card,v,NULL,gmin,flags,&full,false)==RET_TABLE);
+        int source=x->junction_next[0],drain=x->junction_next[1];
+        assert(probe_batch(dev,card,v,NULL,gmin,flags,&warm,false)==RET_TABLE);
+        // Four distinct pairs, only two distinct values per junction.
+        assert((x->junction_next[0]==source)==(i>=2));
+        assert((x->junction_next[1]==drain)==(i>=2));
+        assert(!memcmp(&warm,&full,sizeof warm));
+    }
+    // The physical key must distinguish both signs of either zero.
+    memset(x->junction_next,0,sizeof x->junction_next);
+    Sky130Bias bias={0};
+    JunctionLookup key=junction_lookup(x,&bias);
+    assert(!key.s.hit && !key.d.hit);
+    bias.vsbs=-0.;
+    key=junction_lookup(x,&bias);
+    assert(!key.s.hit && key.d.hit);
+    key=junction_lookup(x,&bias);
+    assert(key.s.hit && key.d.hit);
+    bias.vdbs=-0.;
+    key=junction_lookup(x,&bias);
+    assert(key.s.hit && !key.d.hit);
+    memset(x->junction_next,0,sizeof x->junction_next);
+}
+
+static void check_resident_stamp(Device *dev,Card *card) {
+    const uint32_t flags=EVAL_BYPASS_MX|EVAL_REPORT_HITS|BIT_JAC;
+    double v[]={0.5,0.9,0.,-0.125,0.5,0.,0.,0.,-0.125,-0.125,-0.125};
+    for (int j=0;j<N;j++) v[j]*=dev->hot.pub.sign;
+    Probe expected,stamp;
+    assert(probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_RESET_BYPASS,&expected,false)==RET_TABLE);
+    assert(probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_RESET_BYPASS|EVAL_OVERWRITE,
+                       &stamp,false)==(RET_TABLE|RET_JAC_RESIDENT));
+    assert(!memcmp(&stamp,&expected,sizeof stamp));
+    OsdiSimParas paras={0};
+    BatchLane lane={.inst=dev,.model=card,.solve=v,.next=stamp.next,.f=stamp.f,.q=stamp.q,
+        .lr=stamp.lr,.lq=stamp.lq,.ret=RET_JAC_RESIDENT};
+    // A write to even one host slot, including inactive ones, is visible.
+    for (int i=0;i<NJ;i++) stamp.jr[i]=stamp.jq[i]=42.;
+    for (int i=0;i<N;i++) stamp.f[i]=stamp.q[i]=stamp.lr[i]=stamp.lq[i]=42.;
+    for (int i=0;i<NS;i++) stamp.next[i]=42.;
+    const uint32_t request=flags|ANALYSIS_TRAN|EVAL_OVERWRITE|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL;
+    ZAMS_OSDI_EVAL_BATCH_V1(&lane,1,&paras,0,request,1);
+    assert(lane.ret==(RET_ANCHOR_HIT|RET_UNCHANGED_JAC|RET_JAC_RESIDENT));
+    for (int i=0;i<NJ;i++) assert(stamp.jr[i]==42. && stamp.jq[i]==42.);
+    for (int i=0;i<N;i++) assert(stamp.lr[i]==42. && stamp.lq[i]==42.);
+    assert(!memcmp(stamp.f,expected.f,sizeof stamp.f));
+    assert(!memcmp(stamp.q,expected.q,sizeof stamp.q));
+    assert(!memcmp(stamp.next,expected.next,sizeof stamp.next));
+    // A reset overrides even an explicit promise of residency.
+    ZAMS_OSDI_EVAL_BATCH_V1(&lane,1,&paras,0,request|EVAL_RESET_BYPASS,1);
+    assert(lane.ret==(RET_TABLE|RET_JAC_RESIDENT));
+    assert(!memcmp(stamp.jr,expected.jr,sizeof stamp.jr));
+    assert(!memcmp(stamp.jq,expected.jq,sizeof stamp.jq));
+}
+
+static void check_mx_history(Device *dev,Card *card) {
+    const uint32_t flags=EVAL_BYPASS_MX|EVAL_REPORT_HITS;
+    const double type=dev->hot.pub.sign;
+    for (int rev=0;rev<2;rev++) {
+        // The reverse point folds to vb=0.375, beyond the old upper face.
+        double d=rev ? -0.5 : 0.5, g=rev ? 0.75 : 1.25, b=-0.125;
+        double v[]={d,g,0.,b,d,0.,g,g,b,b,b};
+        for (int j=0;j<N;j++) v[j]*=type;
+        Probe anchor,step,sample,next;
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC|EVAL_RESET_BYPASS,&anchor,false)==RET_TABLE);
+        assert(selected==GENERIC); // No exact load for an interior point.
+        Reference saved=dev->ref;
+        assert(!!((uint32_t)saved.caps&BIT_REVERSE)==rev);
+        v[1]+=type*2e-6;
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,flags|BIT_JAC|ENABLE_LIM,&step,false)==
+               (RET_TAYLOR|RET_ANCHOR_HIT|RET_UNCHANGED_JAC));
+        assert(step.next[2]!=anchor.next[2]);
+        v[1]+=type*2e-6;
+        assert(probe_batch(dev,card,v,step.next,1e-12,flags|BIT_JAC|ENABLE_LIM,&next,false)==
+               (RET_TAYLOR|RET_ANCHOR_HIT|RET_UNCHANGED_JAC));
+        assert(!memcmp(anchor.jr,next.jr,sizeof next.jr));
+        assert(!memcmp(anchor.jq,next.jq,sizeof next.jq));
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_FAST_RESIDUAL,&sample,false)==RET_TAYLOR);
+        assert(!memcmp(next.f,sample.f,sizeof next.f));
+        assert(!memcmp(next.q,sample.q,sizeof next.q));
+        assert(!memcmp(&saved,&dev->ref,sizeof saved));
+        // Even identical pins must run the limiter with changed history.
+        v[1]=type*g;
+        next.next[2]=6.;
+        assert(probe_batch(dev,card,v,next.next,1e-12,flags|ENABLE_LIM,&sample,false)==EVAL_RET_FLAG_LIM);
+        assert(!memcmp(&saved,&dev->ref,sizeof saved));
+    }
+}
+
+// Restore the same positive-Vds history on both probes. Only the first
+// probe can use the Newton tangent, so a stale charge prediction is visible.
+static void check_mx_crossings(Device *dev,Card *card) {
+    const uint32_t flags=EVAL_BYPASS_MX|EVAL_REPORT_HITS;
+    const double type=dev->hot.pub.sign;
+    for (int i=0;i<3;i++) {
+        const double step=i==0 ? 1e-11 : 1e-7;
+        const double plane=-1.95+9*mx_bstep;
+        double d=i==2 ? 0.65 : step, b=i==2 ? plane-step : -0.12;
+        double v[]={d,1.2,0.,b,d,0.,1.2,1.2,b,b,b};
+        for (int j=0;j<N;j++) v[j]*=type;
+        Probe anchor,warm,fresh;
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC|EVAL_RESET_BYPASS,&anchor,false)==RET_TABLE);
+        if (i==2) v[8]=type*(plane+step);
+        else v[0]=v[4]=-type*step;
+        const uint32_t probe=flags|ENABLE_LIM|EVAL_FAST_RESIDUAL;
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,probe,&warm,false)==RET_TABLE);
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,probe|EVAL_RESET_BYPASS,&fresh,false)==RET_TABLE);
+        assert(!memcmp(warm.q,fresh.q,sizeof warm.q));
+    }
+}
+
+static void check_mx_faces(Device *dev,Card *card) {
+    const uint32_t flags=EVAL_BYPASS_MX|EVAL_REPORT_HITS;
+    const uint32_t reset=flags|EVAL_RESET_BYPASS;
+    const double type=dev->hot.pub.sign, eps=1e-9;
+    for (int rev=0;rev<2;rev++) {
+        const int drain=rev ? dev->hot.pub.s : dev->hot.pub.d;
+        const int pins[]={1,1,drain,8,8};
+        const double faces[]={-1.98,1.98,1.98,-1.95,0.675};
+        const double widths[]={mx_gstep,-mx_gstep,-mx_dstep,0.5*mx_bstep,-0.5*mx_bstep};
+        for (int i=0;i<5;i++) {
+            const int col=pins[i];
+            double d=rev ? 0. : 0.75, s=rev ? 0.015625 : 0., g=1.25, b=-0.12;
+            double v[]={d,g,s,b,d,s,g,g,b,b,b};
+            for (int j=0;j<N;j++) v[j]*=type;
+            v[col]=type*faces[i];
+            if (col==drain) v[rev ? 2 : 0]=v[col];
+            Probe exact,face,inner,outer;
+            assert(!probe_batch(dev,card,v,NULL,1e-12,BIT_JAC,&exact,false));
+            assert(probe_batch(dev,card,v,NULL,1e-12,reset|BIT_JAC,&face,false)==RET_TABLE);
+            assert(!memcmp(exact.q,face.q,sizeof face.q));
+            // Cross in both directions with a live tangent, including the
+            // exact-to-table transition. Differentiate along the face normal.
+            double delta=type*copysign(eps,widths[i]);
+            v[col]=type*faces[i]+delta;
+            assert(probe_batch(dev,card,v,NULL,1e-12,reset|BIT_JAC,&inner,false)==RET_TABLE);
+            v[col]=type*faces[i]-delta;
+            assert(!probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC,&outer,false));
+            v[col]=type*faces[i]+delta;
+            assert(probe_batch(dev,card,v,NULL,1e-12,flags|BIT_JAC,&inner,false)==RET_TABLE);
+            for (int k=0;k<dev->hot.count;k++) {
+                Entry e=dev->hot.active[k];
+                if (e.col!=col) continue;
+                double jr=(inner.f[e.row]-outer.f[e.row])/(2.*delta);
+                double jq=(inner.q[e.row]-outer.q[e.row])/(2.*delta);
+                assert(fabs(face.jr[e.slot]-jr)<1e-9+2e-7*fabs(jr));
+                assert(fabs(face.jq[e.slot]-jq)<3e-19);
+            }
+            // Mid-fade the weight derivative is maximal. Exercise all
+            // physical columns, including the folded reference pin.
+            v[col]=type*(faces[i]+0.5*widths[i]);
+            assert(probe_batch(dev,card,v,NULL,1e-12,reset|BIT_JAC,&inner,false)==RET_TABLE);
+            check_mx_slopes(dev,card,v,reset|EVAL_FAST_RESIDUAL,&inner,5e-6);
+        }
+    }
+}
+
+static void check_mx_domain(Device *dev,Card *card) {
+    const uint32_t flags=BIT_JAC|EVAL_REPORT_HITS|EVAL_RESET_BYPASS;
+    const double type=dev->hot.pub.sign;
+    Probe exact,actual;
+    // Keep the intrinsic and external D/S nodes equal for all layouts.
+    double v[N]={0};
+    for (int edge=0;edge<2;edge++) {
+        v[1]=type*(edge ? 1.98 : -1.98);
+        v[0]=v[4]=type*(edge ? 1.98 : 0.);
+        v[8]=type*(edge ? 0.675 : -1.95);
+        assert(probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_BYPASS_MX,&actual,false)==RET_TABLE);
+        for (int j=0;j<N;j++)
+            assert(isfinite(actual.f[j]) && isfinite(actual.q[j]));
+    }
+    for (int i=0;i<5;i++) {
+        v[1]=type*(i==0 ? -1.99 : i==1 ? 1.99 : 1.);
+        v[0]=v[4]=type*(i==2 ? 1.99 : 0.75);
+        v[8]=type*(i==3 ? -1.96 : i==4 ? 0.68 : -0.12);
+        assert(!probe_batch(dev,card,v,NULL,1e-12,flags,&exact,false));
+        assert(!probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_BYPASS_MX,&actual,false));
+        assert(!memcmp(&exact,&actual,sizeof exact));
+        assert(dev->ref.valid && !((uint32_t)dev->ref.caps&BIT_TABLE));
+        const uint32_t reuse=EVAL_BYPASS_MX|EVAL_REPORT_HITS;
+        assert(probe_batch(dev,card,v,NULL,1e-12,reuse|BIT_JAC,&actual,false)==
+               (RET_ANCHOR_HIT|RET_UNCHANGED_JAC));
+        assert(selected==GENERIC && !memcmp(&exact,&actual,sizeof exact));
+        if (i==0) {
+            // Exercise both sides of the configured radius outside the table.
+            double radius=bypass_options().mx_radius;
+            v[1]=type*(-1.99+radius-1e-7);
+            assert(probe_batch(dev,card,v,NULL,1e-12,reuse,&actual,false)==RET_TAYLOR);
+            v[1]=type*(-1.99+radius+1e-7);
+            assert(!probe_batch(dev,card,v,NULL,1e-12,reuse,&actual,false));
+            assert(selected==SKY130_RHS);
+        }
+    }
+    v[8]=type*-0.12;
+    double previous[NS]={0};
+    previous[2]=6.;
+    uint32_t limited=flags|ENABLE_LIM|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
+    assert(probe_batch(dev,card,v,previous,1e-12,limited,&exact,false)==EVAL_RET_FLAG_LIM);
+    assert(probe_batch(dev,card,v,previous,1e-12,limited|EVAL_BYPASS_MX,&actual,false)==EVAL_RET_FLAG_LIM);
+    assert(!memcmp(&exact,&actual,sizeof exact));
+    v[1]=NAN;
+    assert(!probe_batch(dev,card,v,NULL,1e-12,flags|EVAL_BYPASS_MX,&actual,false));
+    assert(selected==GENERIC);
+}
+
+static void check_cutoff(Device *dev,Card *card) {
+    Device oracle=*dev;
+    oracle.shared=size_storage(dev);
+    const double type=dev->hot.pub.sign;
+    Probe full,actual;
+    for (int i=0;i<2;i++) {
+        double d=i ? 0. : 1., s=1.-d;
+        double v[]={d,-2.,s,-0.125,d,s,-2.,-2.,-0.125,-0.125,-0.125};
+        for (int j=0;j<N;j++) v[j]*=type;
+        assert(!probe_batch(&oracle,card,v,NULL,1e-12,BIT_JAC,&full,true));
+        const BSIM4instance *h=&oracle.hot.device;
+        assert(fabs(h->BSIM4cd*h->BSIM4m*h->BSIM4mult_i)<1e-15);
+        for (int mx=0;mx<2;mx++) {
+            int before=sky130_cutoff_calls;
+            uint32_t flags=EVAL_FAST_RESIDUAL|EVAL_REPORT_HITS|(mx ? EVAL_BYPASS_MX : EVAL_BYPASS_AX);
+            assert(probe_batch(dev,card,v,NULL,1e-12,flags,&actual,false)==RET_CUTOFF);
+            assert(sky130_cutoff_calls==before+1 && dev->ref.valid);
+            assert(((uint32_t)dev->ref.caps&BIT_JAC)==BIT_JAC);
+            assert(!memcmp(full.q,actual.q,sizeof full.q));
+            assert(!memcmp(full.next,actual.next,sizeof full.next));
+            for (int j=0;j<N;j++) assert(fabs(full.f[j]-actual.f[j])<1e-15);
+        }
+    }
+}
+
+// Exercise the SAR workload shape with distinct, non-interned sizes.
+// Repeat the two cards and W/L/nf combinations at nine temperatures to
+// cross two chunk boundaries. Junction and multiplier changes still share.
+static void check_mx_slots(void) {
+    OsdiInitInfo init;
+    OsdiSimParas paras={0};
+    enum { KEYS=16*9 };
+    MxSlot *slots[KEYS]={0};
+    Card card[2]={0};
+    for (int i=0;i<2;i++) {
+        card[i].given[P_rbodymod]=card[i].given[P_type]=card[i].given[P_rsh]=true;
+        card[i].value[P_rbodymod].iValue=1;
+        card[i].value[P_type].iValue=i ? -1 : 1;
+        card[i].value[P_rsh].rValue=12.5;
+        setup_model(NULL,&card[i],&paras,&init);
+        assert(!init.flags);
+    }
+    for (int i=0;i<1415;i++) {
+        Device *dev=calloc(1,OSDI_DESCRIPTORS[0].instance_size);
+        assert(dev);
+        const int ids[]={P_w,P_l,P_nf,P_m,P_ad,P_as,P_pd,P_ps,P_nrd,P_nrs};
+        const double k=i+1.;
+        const double values[]={i&1 ? 2e-6 : 4e-6,i&2 ? 0.15e-6 : 0.5e-6,i&4 ? 2. : 1.,
+                               k,k*1e-15,k*2e-15,5e-6+k*1e-8,5e-6+k*2e-8,k*0.01,k*0.02};
+        for (size_t j=0;j<sizeof ids/sizeof *ids;j++) {
+            dev->given[ids[j]]=true;
+            dev->value[ids[j]].rValue=values[j];
+        }
+        setup(NULL,dev,&card[(i>>3)&1],300.15+(i%KEYS)/16,4,&paras,&init);
+        assert(!init.flags && dev->hot.is_sky130);
+        MxSlot *slot=mx_slot(dev,sky_constants(dev),size_storage(dev));
+        assert(slot);
+        if (i<KEYS) {
+            for (int j=0;j<i;j++) assert(slots[j]!=slot);
+            slots[i]=slot;
+        } else assert(slots[i%KEYS]==slot);
+        free(dev);
+    }
+}
+
+static void check_identity_boundaries(void) {
+    bool limited=false;
+    int check=1;
+    for (int sign=-1;sign<=1;sign+=2) {
+        double edge=sign*0.01, outside=nextafter(edge,sign*INFINITY);
+        assert(identity_fetlim(edge,0.,0.) && !identity_fetlim(outside,0.,0.));
+        assert(identity_limvds(edge,0.) && !identity_limvds(outside,0.));
+        assert(identity_pnjlim(edge,0.,0.005,0.,&check) && !check);
+        assert(!identity_pnjlim(outside,0.,0.005,0.,&check));
+        check_ulp(edge,fetlim(false,&limited,edge,0.,0.));
+        check_ulp(edge,limvds(false,&limited,edge,0.));
+        check_ulp(edge,pnjlim(false,&limited,edge,0.,0.005,0.));
+        assert(!limited);
+    }
+    assert(identity_limvds(-0.5,-0.5));
+    assert(!identity_limvds(nextafter(-0.5,-INFINITY),-0.5));
+    assert(!identity_pnjlim(0.,0.,nextafter(0.005,0.),0.,&check));
+    assert(!identity_pnjlim(0.,0.,INFINITY,0.,&check));
+    assert(!identity_pnjlim(0.,0.,0.005,NAN,&check));
+    assert(!identity_fetlim(0.,NAN,0.));
+}
+
+// Install host callbacks for a known identity step. Count the calls that
+// would otherwise cross the OSDI boundary on a moved Jacobian hit.
+static int callbacks;
+static double count_drain(bool init,bool *check,double v,double old) {
+    assert(!init && !*check && identity_limvds(v,old));
+    callbacks++;
+    return v;
+}
+static double count_gate(bool init,bool *check,double v,double old,double threshold) {
+    assert(!init && !*check && identity_fetlim(v,old,threshold));
+    callbacks++;
+    return v;
+}
+static double count_junction(bool init,bool *check,double v,double old,double vt,double crit) {
+    int local;
+    assert(!init && !*check && identity_pnjlim(v,old,vt,crit,&local));
+    callbacks++;
+    return v;
+}
+
+static void check_sky130_fast(Device *dev,Card *card) {
+    Instance *x=&dev->hot;
+    const Publication *p=&x->pub;
+    const uint32_t ax=EVAL_BYPASS_AX|BIT_JAC|EVAL_REPORT_HITS;
+    const uint32_t lim=ENABLE_LIM|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
+    const int counts[]={33,39,39,45};
+    assert(x->count==counts[p->layout]);
+    for (int rev=0;rev<2;rev++) {
+        const double d=rev ? -0.41 : 0.41;
+        double v[]={d,0.73,0.,-0.1,d,0.,0.73,0.73,-0.09,-0.11,-0.12};
+        for (int j=0;j<N;j++) v[j]*=p->sign;
+        Probe anchor,actual,slow;
+        assert(!probe_batch(dev,card,v,NULL,1e-12,BIT_JAC,&slow,false));
+        assert(!probe_batch(dev,card,v,slow.next,1e-12,ax|lim|EVAL_RESET_BYPASS,&anchor,false));
+        // Real compact slopes, nonuniform displacements and signed zero rows.
+        Reference ref=dev->ref;
+        for (int i=0;i<64;i++) {
+            double dv[N], f[N], q[N], expected_f[N], expected_q[N];
+            for (int j=0;j<N;j++) {
+                dv[j]=p->sign*((17*i+11*j)%23-11)*1.1e-8;
+                if (i==63) {
+                    dv[j]=j%2 ? -0. : 0.;
+                    ref.f[j]=ref.q[j]=-0.;
+                }
+            }
+            dv[p->s]=0.;
+            generic_taylor(x,&ref,dv,expected_f,expected_q);
+            sky130_taylor(p->layout,&ref,dv,f,q);
+            assert(!memcmp(f,expected_f,sizeof f) && !memcmp(q,expected_q,sizeof q));
+        }
+
+        CKTcircuit c={.instance=&x->device,.CKTrhsOld=v,.limit=true,.CKTstates={anchor.next}};
+        Sky130Bias fast,original;
+        for (int i=-8;i<=8;i++) {
+            v[p->g]=p->sign*(0.73+i*0.00037);
+            v[p->d]=p->sign*(d-i*0.00019);
+            v[p->sb]=p->sign*(-0.11+i*0.00047);
+            assert(sky130_bias_fast(&c,sky_constants(dev),p,&fast));
+            assert(sky130_bias(&c,sky_constants(dev),p,&original) && !c.limited);
+            assert(!memcmp(&fast,&original,offsetof(Sky130Bias,check)));
+            assert(fast.check==original.check && fast.hot==original.hot && fast.pub==original.pub);
+        }
+        // Each actual restored argument can veto the proof, including the
+        // reverse Vgd, Vbd, Vdbd and reconstructed source junction drop.
+        v[p->g]=p->sign*(0.73+1e-7);
+        v[p->d]=p->sign*d;
+        v[p->sb]=p->sign*-0.11;
+        const int history[]={2,3,rev ? 0 : 1,rev ? 5 : 4,6};
+        for (int i=0;i<5;i++) {
+            double *old=anchor.next+history[i], saved=*old;
+            *old+=0.02;
+            assert(!sky130_bias_fast(&c,sky_constants(dev),p,&fast) && !c.limited);
+            *old=saved;
+        }
+        OSDI_LIM_TABLE[0].func_ptr=(void *)count_gate;
+        OSDI_LIM_TABLE[1].func_ptr=(void *)count_drain;
+        OSDI_LIM_TABLE[2].func_ptr=(void *)count_junction;
+        callbacks=0;
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,ax|lim,&actual,false)==
+               (RET_ANCHOR_HIT|RET_UNCHANGED_JAC|RET_TAYLOR));
+        assert(callbacks==0);
+        assert(!probe_batch(dev,card,v,anchor.next,1e-12,BIT_JAC|lim,&slow,false));
+        assert(callbacks==5);
+        for (int i=0;i<3;i++) OSDI_LIM_TABLE[i].func_ptr=NULL;
+        assert(!memcmp(actual.next,slow.next,(NS-1)*sizeof(double)));
+        check_ulp(anchor.next[NS-1],actual.next[NS-1]);
+        anchor.next[2]+=1e-7;
+        uint32_t expected=bypass_options().ax_history_free ? RET_TAYLOR : 0;
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,EVAL_BYPASS_AX|EVAL_REPORT_HITS|lim,
+                           &actual,false)==expected);
+        // Fail on the last callback. The fallback must publish all limited
+        // voltages, additive targets and corrections exactly once.
+        v[p->sb]=p->sign*-5.;
+        assert(!sky130_bias_fast(&c,sky_constants(dev),p,&fast) && !c.limited);
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,ax|lim,&actual,false)==EVAL_RET_FLAG_LIM);
+        assert(probe_batch(dev,card,v,anchor.next,1e-12,BIT_JAC|lim,&slow,false)==EVAL_RET_FLAG_LIM);
+        assert(!memcmp(&actual,&slow,sizeof slow));
+    }
+}
+
 // Exercise every combination of collapsed and separate access nodes.
 // Compare each generated row order against the independent generic stamps.
 static void check_sky130_layouts(int type) {
@@ -761,6 +1439,16 @@ static void check_sky130_layouts(int type) {
         assert(dev->hot.pub.no_tat);
         for (int j=0;j<N;j++) dev->hot.map[j]=j;
         for (int j=0;j<NS;j++) dev->hot.state[j]=j;
+        check_sky130_fast(dev,&card);
+        check_bypass(dev,&card);
+        check_cutoff(dev,&card);
+        check_mx_table(dev,&card);
+        check_junction_cache(dev,&card);
+        check_resident_stamp(dev,&card);
+        check_mx_history(dev,&card);
+        check_mx_crossings(dev,&card);
+        check_mx_faces(dev,&card);
+        check_mx_domain(dev,&card);
         for (int i=-8;i<=8;i++) {
             double d=i*0.125, g=i*0.17+0.55;
             double v[]={d,g,0.,-0.11,d-0.002,0.003,g,g,-0.09,-0.1,-0.12};
@@ -782,6 +1470,66 @@ static void check_sky130_layouts(int type) {
         }
         free(dev);
     }
+}
+
+// At grid points the table must reproduce the Berkeley branch values.
+// Between points differentiate the stamped residual on physical pins.
+static void check_mx_leakage(int type,bool asymmetric) {
+    Card card={0};
+    OsdiInitInfo init;
+    OsdiSimParas paras={0};
+    card.given[P_type]=card.given[P_rbodymod]=true;
+    card.value[P_type].iValue=type;
+    card.value[P_rbodymod].iValue=1;
+    const int ids[]={P_alpha0,P_alpha1,P_beta0,P_agidl,P_agisl,P_bgidl,P_egidl};
+    const double values[]={3e-8,0.85,13.86,1e-12,asymmetric ? 3e-12 : 1e-12,2e7,-0.4};
+    for (size_t j=0;j<sizeof ids/sizeof *ids;j++) {
+        card.given[ids[j]]=true;
+        card.value[ids[j]].rValue=values[j];
+    }
+    setup_model(NULL,&card,&paras,&init);
+    assert(!init.flags);
+    Device *dev=calloc(1,OSDI_DESCRIPTORS[0].instance_size);
+    assert(dev);
+    setup(NULL,dev,&card,300.15,4,&paras,&init);
+    assert(!init.flags && dev->hot.is_sky130 && !sky_constants(dev)->no_gidl);
+    for (int j=0;j<N;j++) dev->hot.map[j]=j;
+    for (int j=0;j<NS;j++) dev->hot.state[j]=j;
+    Device oracle=*dev;
+    oracle.shared=size_storage(dev);
+    const uint32_t flags=EVAL_BYPASS_MX|EVAL_REPORT_HITS|EVAL_RESET_BYPASS;
+    for (int rev=0;rev<2;rev++) for (int on=0;on<2;on++) {
+        double vd=46*mx_dstep, d=rev ? 0. : vd, s=rev ? vd : 0.;
+        double g=-1.98+(on ? 84 : 50)*mx_gstep, b=-1.95+9*mx_bstep;
+        double v[]={d,g,s,b,d,s,g,g,b,b,b};
+        for (int j=0;j<N;j++) v[j]*=type;
+        Probe full,jac,res;
+        assert(!probe_batch(&oracle,&card,v,NULL,1e-12,BIT_JAC,&full,true));
+        assert(probe_batch(dev,&card,v,NULL,1e-12,flags|BIT_JAC,&jac,false)==RET_TABLE);
+        const BSIM4instance *h=&dev->hot.device, *ref=&oracle.hot.device;
+        if (on) assert(ref->BSIM4csub>0.);
+        else assert(ref->BSIM4Igidl>0. && ref->BSIM4Igisl>0.);
+        check_current(ref->BSIM4csub,h->BSIM4csub,1e-10);
+        check_current(ref->BSIM4Igidl,h->BSIM4Igidl,1e-10);
+        check_current(ref->BSIM4Igisl,h->BSIM4Igisl,1e-10);
+        check_current(full.next[NS-1],jac.next[NS-1],1e-13);
+        v[1]+=type*0.01;
+        v[rev ? 2 : 0]-=type*0.01;
+        v[8]+=type*0.06;
+        assert(probe_batch(dev,&card,v,NULL,1e-12,flags|BIT_JAC,&jac,false)==RET_TABLE);
+        assert(probe_batch(dev,&card,v,NULL,1e-12,flags|EVAL_FAST_RESIDUAL,&res,false)==RET_TABLE);
+        for (int j=0;j<N;j++) assert(fabs(res.f[j]-jac.f[j])<1e-17);
+        check_mx_slopes(dev,&card,v,flags|EVAL_FAST_RESIDUAL,&jac,1e-6);
+        // Three simultaneous fades exercise the product rule with
+        // physical GIDL/GISL currents in both channel directions.
+        v[1]=type*(on ? 1.96 : -1.96);
+        v[rev ? 2 : 0]=type*1.96;
+        v[3]=v[8]=v[9]=v[10]=type*0.635;
+        assert(probe_batch(dev,&card,v,NULL,1e-12,flags|BIT_JAC,&jac,false)==RET_TABLE);
+        check_mx_slopes(dev,&card,v,flags|EVAL_FAST_RESIDUAL,&jac,2.5e-6);
+    }
+    check_mx_components(dev);
+    free(dev);
 }
 
 static void check_sky130_model(int type,bool alternate,bool no_gidl) {
@@ -830,6 +1578,7 @@ static void check_sky130_model(int type,bool alternate,bool no_gidl) {
     assert(hot->BSIM4ados==card.model.BSIM4ados && hot->BSIM4bdos==card.model.BSIM4bdos);
     for (int j=0;j<N;j++) dev->hot.map[j]=j;
     for (int j=0;j<NS;j++) dev->hot.state[j]=j;
+    check_junction_cache(dev,&card);
     const double partitions[]={-1.,0.,0.5,1.};
     for (int j=0;j<4;j++) {
         card.model.BSIM4xpart=partitions[j];
@@ -853,6 +1602,8 @@ static void check_sky130_model(int type,bool alternate,bool no_gidl) {
 }
 
 static void check_sky130_leakage(int type) {
+    check_mx_leakage(type,false);
+    check_mx_leakage(type,true);
     check_sky130_model(type,false,false);
     check_sky130_model(type,true,false);
     check_sky130_model(type,true,true);
@@ -909,6 +1660,7 @@ static void check_card(int type,int gate,int body,int cap,int rds,int igc,int ig
     }
     for (int j=0;j<N;j++) x->map[j]=j;
     for (int j=0;j<NS;j++) x->state[j]=j;
+    if (!gate && !body && cap==2 && !igc && !igb) check_bypass(dev,&card);
     const uint32_t analyses[]={ANALYSIS_DC,ANALYSIS_AC,ANALYSIS_TRAN,ANALYSIS_TRAN|ENABLE_LIM|INIT_LIM};
     const double biases[][4]={{-0.,0.,0.,-0.},{0.82,1.2,0.,-0.11},{-0.35,0.73,0.12,-0.4},
                                {0.02,-0.2,0.,0.04},{1.5,4.5,-0.1,0.2}};
@@ -977,8 +1729,17 @@ static void check_card(int type,int gate,int body,int cap,int rds,int igc,int ig
     free(dev);
 }
 
-int main(void) {
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--ab")) {
+        BypassOptions options=bypass_options();
+        assert(options.mx_radius==5e-5 && !options.ax_history_free);
+        check_sky130_layouts(1);
+        check_sky130_layouts(-1);
+        return 0;
+    }
+    check_identity_boundaries();
     check_math4();
+    check_mx_slots();
     check_sky130_layouts(1);
     check_sky130_layouts(-1);
     check_sky130_leakage(1);

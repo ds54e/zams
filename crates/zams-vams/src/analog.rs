@@ -272,7 +272,7 @@ impl Flow<'_> {
                     AnalogEvent::InitialStep(_) | AnalogEvent::FinalStep(_) => {}
                 }
                 if let Some(params) = self.params {
-                    crate::elab::check_event_inputs(event, params)?;
+                    event.resolve_arguments(Some(params))?;
                 }
                 // Event bodies need not execute on the current evaluation.
                 let before = self.assigned.clone();

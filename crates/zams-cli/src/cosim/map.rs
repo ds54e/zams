@@ -331,7 +331,9 @@ impl RealDrive {
         };
         Ok(Self {
             island,
-            node: node.ok_or("d2a_real requires node")?,
+            node: node
+                .filter(|n| !n.trim().is_empty())
+                .ok_or("d2a_real requires node")?,
             return_node,
             source,
             dc,
@@ -395,6 +397,9 @@ impl SenseFields {
     }
 
     fn finish(self, node: String, island: Option<String>) -> Result<RealSense> {
+        if node.trim().is_empty() {
+            return Err("real receiver requires a nonempty node".into());
+        }
         let explicit = !self.levels.is_empty() || self.slope.is_some();
         let default_abs = if explicit && self.delta_rel == 0. {
             f64::MAX
@@ -451,7 +456,7 @@ fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDriv
         fields.reference.clone_from(&drive.return_node);
     }
     if let Some(nodes) = fields.nodes.take() {
-        let base = fields.port.take().unwrap();
+        let base = fields.port.take().ok_or("io_udn requires port")?;
         identifier(&base)?;
         return nodes
             .into_iter()
@@ -760,8 +765,11 @@ impl Map {
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
         let decks = load(&map, needs_ie)?;
-        map.controller =
-            super::controller::resolve(flags, decks.values().flat_map(|deck| &deck.projects))?;
+        map.controller = super::controller::resolve(
+            flags,
+            includes,
+            decks.values().flat_map(|deck| &deck.projects),
+        )?;
         if let Some(source) = config_src {
             map.source.push('\0');
             map.source.push_str(source);
@@ -884,6 +892,14 @@ impl Map {
             .map(|p| (p, false))
             .chain(map.a2d.iter_mut().map(|p| (p, true)))
         {
+            if map.controller.is_some() && port.nodes.len() > 64 {
+                return Err(format!(
+                    "COSIM-WIDTH: controller port {} has {} bits, expected 1..=64",
+                    port.name,
+                    port.nodes.len()
+                )
+                .into());
+            }
             check_island(&map.islands, port.island())?;
             port.binding.scope_pin(scope, &port.name);
             let (electrical, ie_owners) = cards.resolve_logic(port, sense, &map.islands)?;
@@ -1351,5 +1367,46 @@ mod tests {
                 format!(r#"{{"d2a_real":[{{"node":"pad","port":"v","r_port":"r",{fields}}}]}}"#);
             assert!(Map::parse(&json).is_err(), "{fields}");
         }
+    }
+
+    #[test]
+    fn real_and_udn_maps_reject_blank_nodes_including_later_elements() {
+        for json in [
+            r#"{"d2a_real":[{"port":"p","node":" ","r_ohm":10}]}"#,
+            r#"{"a2d_real":[{"port":"q","node":""}]}"#,
+            r#"{"io_udn":[{"port":"p","nodes":["p"," "]}]}"#,
+        ] {
+            let err = Map::parse(json).err().unwrap();
+            assert!(err.to_string().contains("node"), "{err}");
+        }
+    }
+
+    #[test]
+    fn controller_width_limit_is_per_port_and_specific_to_controllers() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let core = dir.0.join("dut.veryl");
+        std::fs::write(&core, "")?;
+        let flags = super::super::Flags::from([
+            ("--top".into(), "dut".into()),
+            ("--veryl".into(), core.to_string_lossy().into_owned()),
+            ("--veryl-runner".into(), "unused".into()),
+        ]);
+        for width in [0, 64, 65] {
+            let nodes = vec![r#""n""#; width].join(",");
+            let src = format!(
+                r#"{{"d2a":[{{"port":"bus","nodes":[{nodes}]}},{{"port":"q","node":"n"}}]}}"#
+            );
+            let result = Map::elaborate(&src, &dir.0, None, &flags, &[]);
+            match width {
+                0 => assert!(result.is_err()),
+                64 => assert_eq!(result?.d2a.len(), 2),
+                _ => {
+                    let error = result.err().unwrap();
+                    assert!(error.to_string().contains("bus has 65 bits"), "{error}");
+                    assert_eq!(Map::parse(&src)?.d2a[0].nodes.len(), 65);
+                }
+            }
+        }
+        Ok(())
     }
 }

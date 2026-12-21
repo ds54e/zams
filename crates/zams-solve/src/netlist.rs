@@ -87,9 +87,17 @@ fn parse_number(
     let invalid = || error(format!("invalid scalar {}", s.to_ascii_lowercase()));
     let (n, power) = match s.as_bytes() {
         [.., b'm' | b'M', b'i' | b'I', b'l' | b'L'] => {
-            return scale_decimal(&s[..s.len() - 3], -5)
-                .map(|v| v * 2.54)
-                .map_err(|_| invalid());
+            let n = &s[..s.len() - 3];
+            let scaled = scale_decimal(n, -5).map_err(|_| invalid())?;
+            // Preserve normal stamp rounding. Near underflow, postpone the
+            // final power of ten so a representable mil cannot round to zero.
+            return if scaled.abs() < f64::MIN_POSITIVE {
+                scale_decimal(n, 15)
+                    .map(|v| v * 2.54e-20)
+                    .map_err(|_| invalid())
+            } else {
+                Ok(scaled * 2.54)
+            };
         }
         [.., b'm' | b'M', b'e' | b'E', b'g' | b'G'] => (&s[..s.len() - 3], 6),
         [.., suffix] => {
@@ -559,6 +567,7 @@ fn scalar_passive(
     let key = keys[0];
     let nominal = match (pos, v.get(key)) {
         ([s], None) => stamp_number(s).or_else(|_| eval(s))?,
+        ([_, _, ..], None) => eval(&pos.join(" "))?,
         ([], Some(x)) => *x,
         _ => return Err(error(format!("expected one {key} value"))),
     };
@@ -875,7 +884,7 @@ fn bjt_pin_count(
         ));
     }
     if let Some(pins) = grouped {
-        if matches!(pins, 3 | 4) && matches!(fields.len() - pins, 1 | 2) {
+        if matches!(pins, 3 | 4) && matches!(fields.len().checked_sub(pins), Some(1 | 2)) {
             return Ok(pins);
         }
         return Err(error(
@@ -1014,7 +1023,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             } else if s.starts_with(grouped_cards)
                 || matches!(
                     s.split_whitespace().next(),
-                    Some(".param" | ".model" | ".nodeset")
+                    Some(".param" | ".params" | ".model" | ".nodeset")
                 )
             {
                 s
@@ -1030,12 +1039,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut geometry_scale = 1.;
     let mut branch_switch = false;
     let mut params = expr::Definitions::new();
+    let mut origins = BTreeMap::new();
     let mut explicit_gmin = None;
     let mut abstol = 1e-12;
     let mut temp = None;
     let mut tnom = None;
     let mut counts = SpiceCounts::default();
-    for s in &lines {
+    for (line, s) in lines.iter().enumerate() {
         let w: Vec<_> = s.split_whitespace().collect();
         if w.first() == Some(&".end") {
             break;
@@ -1043,10 +1053,17 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         if let Some(cmd) = w.first() {
             counts.record(char::from(cmd.as_bytes()[0]));
         }
-        if w.first() == Some(&".param") {
-            params.extend(hierarchy::assignments(&hierarchy::fields(
-                &s[".param".len()..],
-            )?)?);
+        if let Some(cmd @ (".param" | ".params")) = w.first().copied() {
+            let location = SourceLine {
+                file: file.clone(),
+                line: line + 1,
+            };
+            for (name, rhs) in hierarchy::parameter_card(&s[cmd.len()..])
+                .map_err(|e| located(Some(&location), e))?
+            {
+                origins.insert(name.clone(), location.clone());
+                params.insert(name, rhs);
+            }
         }
         if let [".temp", value] = w.as_slice() {
             temp = Some(number(value)?);
@@ -1085,6 +1102,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             model_lines.push(s);
         }
     }
+    // Resolve once, including unused declarations, just as the hierarchical
+    // reader does. Repeated device values can share the resulting bindings.
+    let empty = expr::ScopedValues::default();
+    let bindings = expr::resolve(&empty, &empty, &params, &expr::Definitions::new(), &origins)?;
+    let eval = |s: &str| expr::value(s, &bindings);
     for s in model_lines {
         let fields = hierarchy::fields(s)?;
         let [_, model, kind, rest @ ..] = fields.as_slice() else {
@@ -1104,8 +1126,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 card.model_type.as_str(),
                 "ltra" | "mtl" | "c" | "d" | "npn" | "pnp" | "csw" | "sw"
             ) {
-                expr::definition_value(&value, &params)
-                    .map_err(|e| parameter_error(name, &value, e))?
+                eval(&value).map_err(|e| parameter_error(name, &value, e))?
             } else {
                 number(&value)?
             };
@@ -1146,7 +1167,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         };
         if w.is_empty()
             || w[0].starts_with('*')
-            || matches!(w[0], ".model" | ".param" | ".option" | ".options")
+            || matches!(
+                w[0],
+                ".model" | ".param" | ".params" | ".option" | ".options"
+            )
             || matches!(w.as_slice(), [".temp", _])
         {
             continue;
@@ -1160,7 +1184,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     &hierarchy::fields(s)?[1..],
                     &mut b.nodeset,
                     str::to_owned,
-                    |v| expr::definition_value(v, &params),
+                    eval,
                 );
             }
             if w[0] == ".ic" {
@@ -1202,20 +1226,17 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let m = b.node_at(n2, Some(&location));
                     let fields = hierarchy::assignments(opts)?;
                     let params = fields.iter().map(|(k, v)| {
-                        let value = expr::definition_value(v, &params)
-                            .map_err(|e| parameter_error(k, v, e))?;
+                        let value = eval(v).map_err(|e| parameter_error(k, v, e))?;
                         Ok((k.as_str(), value))
                     });
                     add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
-                (b'r', [r]) => b.resistor(p, n, stamp_number(r)?),
+                (b'r', [r]) => b.resistor(p, n, stamp_number(r).or_else(|_| eval(r))?),
                 (b'd', [model, rest @ ..])
                     if models.contains_key(model) && rest.first() != Some(&"=") =>
                 {
                     let mut values = vec![(*model).to_owned()];
-                    hierarchy::model_instance_args(b'd', rest, &mut values, |s| {
-                        expr::definition_value(s, &params)
-                    })?;
+                    hierarchy::model_instance_args(b'd', rest, &mut values, eval)?;
                     let fields: Vec<_> = values.iter().map(String::as_str).collect();
                     stamp_diode(
                         &mut b,
@@ -1228,7 +1249,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     )?;
                 }
                 (b'c', [c]) if !models.contains_key(c) => {
-                    if !b.stamp_capacitor(p, n, stamp_number(c)?) {
+                    if !b.stamp_capacitor(p, n, stamp_number(c).or_else(|_| eval(c))?) {
                         return Ok(());
                     }
                 }
@@ -1238,12 +1259,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         .position(|w| w[1] == "=")
                         .unwrap_or(args.len());
                     let (pos, rest) = args.split_at(end);
-                    let eval = |s: &str| expr::definition_value(s, &params);
                     let mut values = Vec::new();
                     hierarchy::model_instance_args(kind, rest, &mut values, eval)?;
                     let model = match (kind, pos) {
                         (b'c', [name]) => models.get(name),
-                        (b'c', [a, b]) => {
+                        (b'c', [a, b]) if models.contains_key(a) || models.contains_key(b) => {
                             let (name, cap) = if models.contains_key(a) {
                                 (a, b)
                             } else {
@@ -1273,14 +1293,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         }
                     }
                 }
-                (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, |s| {
-                    expr::definition_value(s, &params)
-                })?,
+                (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, eval)?,
                 (b'i', [.., "m", copies]) => {
-                    let multiplier = hierarchy::combined_multiplier(
-                        1.,
-                        expr::definition_value(copies, &params)?,
-                    )?;
+                    let multiplier = hierarchy::combined_multiplier(1., eval(copies)?)?;
                     let (element, excitation) =
                         hierarchy::multiplied_current(&w[..w.len() - 2], multiplier)?;
                     polar = excitation;
@@ -1317,26 +1332,25 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 (k @ (b'g' | b'e'), [cp, cn, g]) => {
                     let c = b.node_at(cp, Some(&location));
                     let d = b.node_at(cn, Some(&location));
-                    let gain = expr::definition_value(g, &params)?;
+                    let gain = eval(g)?;
                     stamp_voltage_gain(&mut b, w[0], (p, n), (c, d), gain, k == b'e')?;
                 }
                 (k @ (b'f' | b'h'), [control, g]) => {
-                    let gain = expr::definition_value(g, &params)?;
+                    let gain = eval(g)?;
                     let source = BranchControl::gain(&mut b, w[0], (p, n), gain, k == b'h')?;
                     branch_controls.push((source, *control, location.clone()));
                 }
                 (b'q', _) => {
-                    let scalar = |s: &str| expr::definition_value(s, &params);
-                    let (fields, multiplier) = bjt_fields(&w[1..], 1., scalar)?;
+                    let (fields, multiplier) = bjt_fields(&w[1..], 1., eval)?;
                     let pins = bjt_pin_count(
                         &fields,
                         grouped,
                         |s| models.contains_key(s),
-                        |s| scalar(s).is_ok(),
+                        |s| eval(s).is_ok(),
                     )?;
                     let model = fields[pins];
                     let area = fields[pins + 1..].last().map_or(Ok(1.), |s| {
-                        scalar(s).map_err(|e| parameter_error("BJT area", s, e))
+                        eval(s).map_err(|e| parameter_error("BJT area", s, e))
                     })?;
                     let e = b.node_at(fields[2], Some(&location));
                     let sub = if pins == 4 {
@@ -1352,9 +1366,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 }
                 (b'd', args) => {
                     let (args, copies) = match args {
-                        [rest @ .., "m", "=", value] => {
-                            (rest, expr::definition_value(value, &params)?)
-                        }
+                        [rest @ .., "m", "=", value] => (rest, eval(value)?),
                         _ => (args, 1.),
                     };
                     stamp_diode(
@@ -2820,6 +2832,52 @@ mod lowering_tests {
     use super::*;
     use crate::{linear::Backend, Config, Node, Simulator};
     use std::fmt::Write;
+
+    #[test]
+    fn compact_passives_resolve_parameter_expressions_and_cycles() -> Result<()> {
+        let c = parse_netlist(
+            ".param r={z ? 1/0 : hypot(3k,4k)} z=0
+             R1 p 0 r
+             R2 q 0 r * 2
+             C1 p 0 max(1p,2p)
+             I1 0 p 1m
+             I2 0 q 1m",
+        )?;
+        let dc = c.dc(0., &Backend::Auto)?;
+        assert!((dc[c.node("p").unwrap().0] - 5.).abs() < 1e-12);
+        assert!((dc[c.node("q").unwrap().0] - 10.).abs() < 1e-12);
+        let cycle = parse_netlist(".param a=b\n.params b=a\nR1 p 0 1k")
+            .err()
+            .unwrap();
+        assert!(cycle
+            .to_string()
+            .contains("<input>:1: <input>:2: circular .param"));
+        Ok(())
+    }
+
+    #[test]
+    fn suffixes_in_expressions_preserve_magnitude_and_tiny_mils() -> Result<()> {
+        let deck = parse_spice_str(
+            "units\n.param a=1M b=1mEg c=1e-319mil d={1e+3u+2m} e=3E-2K",
+            None,
+        )?;
+        for (key, expected) in [
+            ("a", 1e-3),
+            ("b", 1e6),
+            ("c", f64::from_bits(1)),
+            ("d", 0.003),
+            ("e", 30.),
+        ] {
+            assert_eq!(deck.parameters[key], expected);
+        }
+        for bad in ["1e+", "1e-u", "1A", "1us", "1kk", "1µ", "1meg2"] {
+            assert!(
+                parse_spice_str(&format!("bad\n.param x={bad}"), None).is_err(),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn engineering_literals_keep_decimal_and_stamp_rounding() -> Result<()> {

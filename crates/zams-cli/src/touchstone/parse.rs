@@ -1,5 +1,5 @@
 //! Decode complete frequency records before converting them to power waves.
-use super::{Encoding, Result, Samples, Z};
+use super::{mixed::Order, Encoding, Result, Samples, Version, Z};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,8 +24,9 @@ struct Header {
     v2: bool,
     legacy_order: bool,
     layout: Layout,
+    order: Option<Order>,
     frequencies: Option<usize>,
-    noise_frequencies: usize,
+    noise_frequencies: Option<usize>,
 }
 
 fn number(field: &str) -> Result<f64> {
@@ -56,8 +57,9 @@ impl Header {
             v2,
             legacy_order: n == 2,
             layout: Layout::Full,
+            order: None,
             frequencies: None,
-            noise_frequencies: 0,
+            noise_frequencies: None,
         };
         let mut fields = line
             .strip_prefix('#')
@@ -250,18 +252,7 @@ impl Decoder {
         self.scattering.resize(start + n * n, Z::default());
         let matrix = &mut self.scattering[start..];
         for (&(i, j), &[a, b]) in self.coords.iter().zip(self.fields[1..].as_chunks::<2>().0) {
-            let z = match self.header.encoding {
-                Encoding::Ri => Z::new(a, b),
-                Encoding::Ma | Encoding::Db => {
-                    let magnitude = match self.header.encoding {
-                        Encoding::Db => 10f64.powf(a / 20.),
-                        _ if a >= 0. => a,
-                        _ => return Err("negative Touchstone magnitude".into()),
-                    };
-                    let (sin, cos) = (b % 360.).to_radians().sin_cos();
-                    Z::new(cos * magnitude, sin * magnitude)
-                }
-            };
+            let z = self.header.encoding.decode(a, b)?;
             matrix[i * n + j] = z;
             if self.header.layout != Layout::Full {
                 matrix[j * n + i] = z;
@@ -269,6 +260,9 @@ impl Decoder {
         }
         if let Some(conversion) = &mut self.conversion {
             conversion.solve(matrix, n)?;
+        }
+        if let Some(order) = &mut self.header.order {
+            order.single_ended(matrix);
         }
         if matrix.iter().any(|z| !z.is_finite()) {
             return Err("non-finite scattering matrix".into());
@@ -293,22 +287,18 @@ impl Conversion {
             Parameter::Z => 1.,
         };
         // Legacy Y/Z is already normalized. V2 supplies siemens or ohms.
-        let scales = if header.v2 {
-            header
-                .references
-                .iter()
-                .map(|r| {
-                    let root = r.sqrt();
-                    if header.parameter == Parameter::Y {
-                        root
-                    } else {
-                        root.recip()
-                    }
-                })
-                .collect()
-        } else {
+        let mut scales = if !header.v2 {
             Vec::new()
+        } else if let Some(order) = &header.order {
+            order.roots(&header.references)
+        } else {
+            header.references.iter().map(|r| r.sqrt()).collect()
         };
+        if header.parameter == Parameter::Z {
+            for scale in &mut scales {
+                *scale = scale.recip();
+            }
+        }
         Some(Self {
             scales,
             sign,
@@ -369,10 +359,40 @@ fn keyword(line: &str) -> Result<(&str, &str)> {
         .strip_prefix('[')
         .and_then(|l| l.split_once(']'))
         .ok_or("expected a Touchstone [keyword]")?;
+    if !args.is_empty() && !args.starts_with([' ', '\t']) {
+        return Err(format!("expected whitespace after [{key}]").into());
+    }
     Ok((key, args.trim()))
 }
 
-pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
+// Both per-port lists may start on the following line and span comments.
+// Bound storage by the validated port count even on malformed long lines.
+fn port_fields<'a>(
+    key: &str,
+    mut part: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+    n: usize,
+) -> Result<Vec<&'a str>> {
+    let mut fields = Vec::with_capacity(n);
+    loop {
+        for field in part.split_whitespace() {
+            if fields.len() == n {
+                return Err(format!("[{key}] requires one argument per port").into());
+            }
+            fields.push(field);
+        }
+        if fields.len() == n {
+            return Ok(fields);
+        }
+        part = lines
+            .next()
+            .filter(|(_, s)| !s.starts_with('['))
+            .ok_or_else(|| format!("incomplete [{key}]"))?
+            .1;
+    }
+}
+
+pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
     // Only the validated extension determines the dimensions of the buffers.
     if !(1..=16).contains(&n) {
         return Err("expected .s1p through .s16p".into());
@@ -386,16 +406,18 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
             (!s.is_empty()).then_some((i + 1, s))
         });
     let (_, first) = lines.next().ok_or("empty Touchstone file")?;
-    let v2 = first.starts_with('[');
-    let options = if v2 {
+    let (version, options) = if first.starts_with('[') {
         let (key, version) = keyword(first)?;
-        if !key.eq_ignore_ascii_case("version") || version != "2.0" {
-            return Err("expected [Version] 2.0".into());
-        }
-        lines.next().ok_or("missing option line")?.1
+        let version = match (key.eq_ignore_ascii_case("version"), version) {
+            (true, "2.0") => Version::V20,
+            (true, "2.1") => Version::V21,
+            _ => return Err("expected [Version] 2.0 or 2.1".into()),
+        };
+        (version, lines.next().ok_or("missing option line")?.1)
     } else {
-        first
+        (Version::Legacy, first)
     };
+    let v2 = version != Version::Legacy;
     let mut header = Header::options(options, n, v2)?;
     // Only the first option line applies, including across keyword and
     // record continuations. Keep the original line numbers for diagnostics.
@@ -406,8 +428,8 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
         if !key.eq_ignore_ascii_case("number of ports") || value.parse::<usize>()? != n {
             return Err(format!("[Number of Ports] must match the .s{n}p extension").into());
         }
-        // Six optional/required keywords can precede [Network Data].
-        let mut seen: Vec<&str> = Vec::with_capacity(7);
+        let mut seen: Vec<&str> = Vec::with_capacity(8);
+        let mut modes = None;
         loop {
             let (line, s) = lines.next().ok_or("missing [Network Data]")?;
             let (key, value) = keyword(s)?;
@@ -421,7 +443,7 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
             } else if is("number of frequencies") {
                 header.frequencies = Some(value.parse()?);
             } else if n == 2 && is("number of noise frequencies") {
-                header.noise_frequencies = value.parse()?;
+                header.noise_frequencies = Some(value.parse()?);
             } else if n == 2 && is("two-port data order") {
                 header.legacy_order = match value {
                     "12_21" => false,
@@ -439,30 +461,21 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
                     return Err("invalid [Matrix Format]".into());
                 };
             } else if is("reference") {
-                let mut count = 0;
-                let mut part = value;
+                let fields = port_fields(key, value, &mut lines, n)?;
+                for (r, field) in header.references.iter_mut().zip(fields) {
+                    *r = resistance(field)?;
+                }
+            } else if is("mixed-mode order") {
+                modes = Some(port_fields(key, value, &mut lines, n)?);
+            } else if is("begin information") && value.is_empty() {
                 loop {
-                    for field in part.split_whitespace() {
-                        let r = resistance(field)?;
-                        if count < n {
-                            header.references[count] = r;
-                        }
-                        count += 1;
-                    }
-                    if count >= n {
+                    let (line, part) = lines.next().ok_or("missing [End Information]")?;
+                    if part.eq_ignore_ascii_case("[End Information]") {
                         break;
                     }
-                    part = lines.next().ok_or("incomplete [Reference]")?.1;
-                }
-                if count != n {
-                    return Err("[Reference] requires one resistance per port".into());
-                }
-            } else if is("begin information") && value.is_empty() {
-                if !lines
-                    .by_ref()
-                    .any(|(_, l)| l.eq_ignore_ascii_case("[End Information]"))
-                {
-                    return Err("missing [End Information]".into());
+                    if part.eq_ignore_ascii_case("[Begin Information]") {
+                        return Err(format!("line {line}: nested [Begin Information]").into());
+                    }
                 }
             } else {
                 return Err(format!(
@@ -481,6 +494,10 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
         }
         if header.frequencies.is_none() {
             return Err("missing [Number of Frequencies]".into());
+        }
+        // [Reference] can follow [Mixed-Mode Order].
+        if let Some(fields) = modes {
+            header.order = Some(Order::new(&fields, &header.references)?);
         }
     }
     let mut decoder = Decoder::new(header, text)?;
@@ -511,7 +528,9 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
         .header
         .frequencies
         .is_some_and(|count| count != decoder.hz.len())
-        || (v2 && decoder.noise_rows != decoder.header.noise_frequencies)
+        || (v2
+            && (decoder.noise.then_some(decoder.noise_rows) != decoder.header.noise_frequencies
+                || decoder.header.noise_frequencies == Some(0)))
     {
         return Err("Touchstone frequency count does not match data".into());
     }
@@ -519,6 +538,8 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples> {
         return Err("missing [End]".into());
     }
     Ok(Samples {
+        source: text,
+        version,
         hz: decoder.hz,
         scattering: decoder.scattering,
         references: decoder.header.references,

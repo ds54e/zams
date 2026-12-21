@@ -73,9 +73,22 @@ impl Participant {
     }
 
     pub fn change(&mut self, drives: &[Option<Logic>]) -> Result<Option<BoundaryChange>> {
-        let intent = self
-            .model
-            .intent(drives[self.out].unwrap(), drives[self.out + 1].unwrap())?;
+        let Some([Some(out), Some(oe), ..]) = drives.get(self.out..) else {
+            return Err(format!("missing split-pad out/OE pair at slot {}", self.out).into());
+        };
+        // Raw wires derive OE from the resolved drive net. A mismatched
+        // pair must not turn a release into an uncertain active driver.
+        if self.model.raw {
+            let expected = if *out == Logic::Z {
+                Logic::Low
+            } else {
+                Logic::High
+            };
+            if *oe != expected {
+                return Err("inconsistent raw inout drive and output enable".into());
+            }
+        }
+        let intent = self.model.intent(*out, *oe)?;
         if self.intent == intent {
             return Ok(None);
         }
@@ -147,5 +160,58 @@ impl PadWatch {
         };
         self.last_toggle = toggled.then_some((tick, after));
         self.feedback_ticks / gap.end() >= 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Logic::*;
+
+    #[test]
+    fn raw_tristate_checks_the_resolved_pair_before_changing_intent() -> Result<()> {
+        let mut pad = Participant::new(
+            IoModel {
+                raw: true,
+                ..Default::default()
+            },
+            0,
+            0,
+            0,
+        );
+        for invalid in [
+            &[][..],
+            &[None, Some(High)],
+            &[Some(Low)],
+            &[Some(Z), Some(High)],
+            &[Some(X), Some(Low)],
+        ] {
+            assert!(pad.change(invalid).is_err());
+        }
+        for (out, oe, strength) in [(Low, High, 6), (X, High, 6), (Z, Low, 0)] {
+            let bits = [Some(out), Some(oe)];
+            let change = pad.change(&bits)?.unwrap();
+            assert_eq!(Logic::from_value(&change.value)?, out);
+            assert_eq!(change.strength, [(-strength, strength)]);
+            assert!(pad.change(&bits)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_low_open_drain_never_sources_a_high_level() -> Result<()> {
+        let model = IoModel {
+            active_low: true,
+            mode: DriveMode::OpenDrain,
+            ..Default::default()
+        };
+        for oe in [Low, High, X, Z] {
+            assert_eq!(model.intent(High, oe)?, (Z, 0));
+        }
+        assert_eq!(model.intent(Low, Low)?, (Low, 6));
+        assert_eq!(model.intent(Low, High)?, (Z, 0));
+        assert_eq!(model.intent(Low, X)?, (Low, 3));
+        assert_eq!(model.intent(Z, Low)?, (Low, 3));
+        Ok(())
     }
 }

@@ -1045,6 +1045,8 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile phase="));
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile stage="));
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile rejection_reasons"));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile dc "));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("profile ringing "));
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("startup_timings="));
     let timings = json::parse(log_field(&log, "startup_timings="));
     assert_eq!(timings["osdi_load_ns"].number(), 0.);
@@ -1121,7 +1123,28 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
             ],
             log_field(other, "integrate_misc_s=").parse().unwrap(),
         );
-        if phase == "transient" {
+        let summary = lines.next().unwrap();
+        if phase == "initialization" {
+            let dc = summary.strip_prefix("profile dc ").unwrap();
+            assert_eq!(log_field(dc, "stage="), "0");
+            assert_eq!(log_field(dc, "portfolio_index="), "none");
+            for name in ["iterations=", "init_factors=", "init_refactors="] {
+                log_field(dc, name).parse::<u64>().unwrap();
+            }
+        } else {
+            let ringing = summary.strip_prefix("profile ringing ").unwrap();
+            for name in [
+                "suspects=",
+                "probe_pairs=",
+                "direct_retries=",
+                "damps=",
+                "gear_lte_rejects=",
+            ] {
+                assert_eq!(log_field(ringing, name), "0");
+            }
+            log_field(ringing, "trap_lte_rejects=")
+                .parse::<u64>()
+                .unwrap();
             assert_eq!(
                 wall,
                 log_field(&log, "transient_s=").parse::<f64>().unwrap()
@@ -1131,6 +1154,7 @@ fn profile_reports_exclusive_stages_without_changing_samples() {
     }
     assert_eq!(timings["solve_ns"].number(), solve_ns);
     assert_eq!(log_field(&log, "trajectory_hash=").len(), 16);
+    assert_eq!(log_field(&log, "damping_steps="), "0");
     let reasons = lines
         .find_map(|line| line.strip_prefix("profile rejection_reasons "))
         .unwrap();
@@ -1452,6 +1476,29 @@ fn osdi_bypass_presets_and_overrides_reach_the_circuit() {
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{options:?}: {log}");
         assert!(!log.contains("osdi_bypass="), "{log}");
+        let requested = match options {
+            ["--preset", "ax"] => Some("1e-6"),
+            ["--preset", "mx"] => Some("1e-4"),
+            _ => None,
+        };
+        assert_eq!(
+            log.contains("requested_v_bypass="),
+            requested.is_some(),
+            "{log}"
+        );
+        if let Some(value) = requested {
+            assert_eq!(log_field(&log, "requested_v_bypass="), value);
+        }
+        let mx = options == ["--preset", "mx"];
+        assert_eq!(
+            log_field(&log, "reltol="),
+            if mx { "2.5e-4" } else { "1e-4" }
+        );
+        if log.contains("in_c_bypass_hits=") || log.contains("in_c_cutoff_hits=") {
+            for key in ["in_c_bypass_hits=", "in_c_cutoff_hits="] {
+                log_field(&log, key).parse::<u64>().unwrap();
+            }
+        }
 
         // The checkpoint binds the circuit's bypass setting, even with TRAL off.
         let restart = |value: &str| {
@@ -1481,6 +1528,203 @@ fn osdi_bypass_presets_and_overrides_reach_the_circuit() {
     assert_eq!(run(&["--preset", "cx"]), run(&[]));
     run(&["--preset", "ax"]);
     run(&["--preset", "mx"]);
+}
+
+#[test]
+fn mx_overrides_strict_deck_options_and_respects_explicit_solver_flags() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Strict transient
+Vbias rail 0 1
+R1 rail out 1k
+C1 out 0 1p
+.options reltol=1e-4 method=be errpreset=conservative
+.tran 10p 4n 0 50p
+.end
+",
+    )
+    .unwrap();
+    let run = |flags: &[&str]| {
+        let output = f.run(&[SIM, &["--profile"], flags].concat());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{flags:?} {log}");
+        log
+    };
+    for (preset, depth) in [("cx", "1"), ("ax", "3")] {
+        let log = run(&["--preset", preset]);
+        assert_eq!(log_field(&log, "chord_depth="), depth);
+        assert_eq!(log_field(&log, "method="), "BackwardEuler");
+        assert_eq!(log_field(&log, "errpreset="), "Conservative");
+        assert_eq!(log_field(&log, "reltol="), "1e-4");
+        assert_eq!(log_field(&log, "max_step=").parse::<f64>().unwrap(), 50e-12);
+    }
+    let mx = run(&["--preset", "mx"]);
+    assert_eq!(log_field(&mx, "chord_depth="), "2");
+    assert_eq!(log_field(&mx, "method="), "SpiceTrap");
+    assert_eq!(log_field(&mx, "errpreset="), "Liberal");
+    assert_eq!(log_field(&mx, "reltol="), "2.5e-4");
+    assert_eq!(log_field(&mx, "max_step=").parse::<f64>().unwrap(), 300e-12);
+    assert_eq!(log_field(&mx, "tral_enabled="), "false");
+    assert_eq!(log_field(&mx, "reduced_newton="), "true");
+
+    let explicit = run(&[
+        "--reltol",
+        "1e-5",
+        "--method",
+        "gear",
+        "--preset",
+        "mx",
+        "--chord-depth",
+        "3",
+        "--errpreset",
+        "moderate",
+    ]);
+    assert_eq!(log_field(&explicit, "chord_depth="), "3");
+    assert_eq!(log_field(&explicit, "method="), "Gear2");
+    assert_eq!(log_field(&explicit, "errpreset="), "Moderate");
+    assert_eq!(log_field(&explicit, "reltol="), "1e-5");
+    assert_eq!(
+        log_field(&explicit, "max_step=").parse::<f64>().unwrap(),
+        300e-12
+    );
+}
+
+#[test]
+fn mx_ringing_retries_without_probes_and_replays_across_workers() {
+    let f = Fixture::new();
+    // The first coarse Trap step crosses zero on this free discharge.
+    fs::write(
+        f.0.join("bench.sp"),
+        "Discharge\nR1 p 0 1k\nC1 p 0 1p\n.ic V(p)=1\n.options trtol=1e6\n.tran 300n 600n\n.end",
+    )
+    .unwrap();
+    let run = |threads: &str, mode: Option<(&str, &str)>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&f.0)
+            .args([
+                "sim",
+                "--netlist",
+                "bench.sp",
+                "--probe",
+                "v(p)",
+                "--profile",
+                "--preset",
+                "mx",
+                "--threads",
+                threads,
+            ])
+            .env_remove("ZAMS_MX_RING")
+            .env_remove("ZAMS_MX_DAMP_STEPS")
+            .env_remove("ZAMS_MX_GEAR_LTE");
+        if let Some((ring, lte)) = mode {
+            cmd.env("ZAMS_MX_RING", ring)
+                .env(
+                    "ZAMS_MX_DAMP_STEPS",
+                    if ring == "probe" { "2" } else { "1" },
+                )
+                .env("ZAMS_MX_GEAR_LTE", lte);
+        }
+        let output = cmd.output().unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        let count = |key| log_field(&log, key).parse::<u64>().unwrap();
+        let probe = matches!(mode, Some(("probe", _)));
+        assert!(count("suspects=") > 0, "{log}");
+        assert_eq!(count("probe_pairs=") > 0, probe, "{log}");
+        assert_eq!(count("direct_retries=") > 0, !probe, "{log}");
+        (
+            output.stdout,
+            log_field(&log, "trajectory_hash=").to_owned(),
+        )
+    };
+    let reference = run("1", None);
+    for threads in ["1", "12", "20"] {
+        assert_eq!(run(threads, Some(("direct", "spice"))), reference);
+    }
+    run("1", Some(("probe", "strict")));
+}
+
+#[test]
+fn mx_step_multiplier_is_guarded_and_respects_preset_selection() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "Quiet RC\nVbias in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 100n",
+    )
+    .unwrap();
+    let run = |preset: &str, multiplier: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args(SIM)
+            .args(["--preset", preset, "--profile"])
+            .env("ZAMS_MX_MAX_STEP", multiplier)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        (
+            log_field(&log, "max_step=").parse::<f64>().unwrap(),
+            log_field(&log, "trajectory_hash=").to_owned(),
+        )
+    };
+    let default = run("mx", "6");
+    assert_eq!(default.0, 6e-9);
+    for invalid in ["0", "-1", "NaN", "inf", "invalid"] {
+        assert_eq!(run("mx", invalid), default);
+    }
+    assert_eq!(run("mx", "4").0, 4e-9);
+    assert_eq!(run("mx", "8").0, 8e-9);
+    for preset in ["cx", "ax"] {
+        let base = run(preset, "4");
+        assert_eq!(base.0, 1e-9);
+        assert_eq!(run(preset, "8"), base);
+    }
+}
+
+#[test]
+fn mx_lumping_profile_respects_reduced_newton_and_probes() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "PEX zero edges
+.model n nmos level=1
+Vbias g 0 1
+Ma a g 0 0 n l=150n
+Mb b g 0 0 n l=150n
+Ca a 0 98f
+Cb b 0 98f
+Czero a b 0
+Cdust a b 2f
+.tran 1p 10p
+.end
+",
+    )
+    .unwrap();
+    let run = |probe: &str, flags: &[&str]| {
+        let args = [
+            "sim",
+            "--profile",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            probe,
+        ];
+        let output = f.run(&[&args[..], flags].concat());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{flags:?} {log}");
+        log
+    };
+    let mx = ["--preset", "mx"];
+    assert_eq!(log_field(&run("v(g)", &mx), "lumped_caps="), "1->0");
+    assert_eq!(log_field(&run("v(a)", &mx), "lumped_caps="), "1->1");
+    for flags in [
+        ["--preset", "mx", "--reduced-newton", "off"],
+        ["--preset", "ax", "--rc-fmax", "10G"],
+        ["--preset", "cx", "--rc-fmax", "10G"],
+    ] {
+        assert!(!run("v(g)", &flags).contains("lumped_caps="));
+    }
 }
 
 #[cfg(unix)]

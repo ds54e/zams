@@ -1480,3 +1480,78 @@ fn unsupported_current_read_identifies_the_rhs_probe() {
         );
     }
 }
+
+#[test]
+fn continuity_proof_follows_locals_defined_before_the_guard() {
+    let src = "module m(inout electrical a,b); real x, y;
+        analog begin
+            x = V(a,b);
+            y = 2*x;
+            I(a,b) <+ x > 0 ? y : -x;
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    ir.validate_current_law().unwrap();
+    check_fd(&ir, &[0.4, 0.7]);
+    check_fd(&ir, &[0.7, 0.4]);
+    let bad = src.replace("2*x", "2*x + 1");
+    assert_eq!(
+        compile_typed_vams(&bad, &Default::default()).unwrap_err()[0].code,
+        "VAMS-TYPE004"
+    );
+}
+
+#[test]
+fn saturated_tanh_retains_the_scaled_first_and_second_derivatives() {
+    let ir = compile("I(a) <+ 1e17*tanh(V(a)) + ddt(1e17*ddx(tanh(V(a)), V(a)));");
+    for x in [-20_f64, 20.] {
+        let row = &ir.evaluate(&[x]).unwrap().branches[0];
+        let expected = 1e17 / x.cosh().powi(2);
+        close(row.df_dv[0], expected, 1e-14);
+        close(row.q, expected, 1e-14);
+        close(row.dq_dv[0], -2. * x.tanh() * expected, 1e-14);
+    }
+}
+
+#[test]
+fn compound_math_jacobians_and_symbolic_mixed_partials_match_differences() {
+    let expr = "atan2(sinh(V(a,b)),cosh(V(b))) + hypot(V(b),V(a)) * tanh(V(a))
+                + pow(2+V(a), V(b))/sqrt(1+V(b)*V(b))";
+    let ir = compile(&format!(
+        "I(a) <+ {expr} + ddt(ddx({expr}, V(a)));
+                               I(b) <+ ddx({expr}, V(b));"
+    ));
+    for bias in [[0.7, -0.4], [-0.6, 0.2]] {
+        check_fd(&ir, &bias);
+        let rows = ir.evaluate(&bias).unwrap().branches;
+        close(rows[0].q, rows[0].df_dv[0], 1e-12);
+        close(rows[1].f, rows[0].df_dv[1], 1e-12);
+        close(rows[0].dq_dv[1], rows[1].df_dv[0], 1e-12);
+    }
+}
+
+#[test]
+fn piecewise_math_selects_active_slopes_for_current_and_charge() {
+    let ir = compile(
+        "I(a,b) <+ max(V(a),V(b)) + ddt(abs(V(a,b)) + min(V(a),V(b)));
+        I(b) <+ V(a,b)>0 ? V(a,b) : -V(a,b);",
+    );
+    assert!(ir.capabilities().contains(Capabilities::PIECEWISE));
+    for bias in [[0.7, -0.4], [-0.6, 0.2]] {
+        check_fd(&ir, &bias);
+        let rows = ir.evaluate(&bias).unwrap().branches;
+        close(rows[0].f, bias[0].max(bias[1]), 1e-14);
+        close(rows[0].q, rows[0].f, 1e-14);
+        close(rows[1].f, (bias[0] - bias[1]).abs(), 1e-14);
+    }
+}
+
+#[test]
+fn atan2_slopes_remain_representable_when_the_radius_overflows() {
+    let ir = compile("I(a) <+ atan2(V(a),V(b)) + ddt(ddx(atan2(V(a),V(b)), V(a)));");
+    let x = 1.5e308;
+    let row = &ir.evaluate(&[x, x]).unwrap().branches[0];
+    close(row.f, std::f64::consts::FRAC_PI_4, 1e-15);
+    close(row.df_dv[0] * x, 0.5, 1e-15);
+    close(row.df_dv[1] * x, -0.5, 1e-15);
+    close(row.q * x, 0.5, 1e-15);
+}

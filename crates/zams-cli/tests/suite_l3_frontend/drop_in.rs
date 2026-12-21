@@ -63,6 +63,220 @@ fn volts(cmd: &mut Command) -> f64 {
 }
 
 #[test]
+fn issue_438_x_arguments_shadow_the_caller_with_or_without_a_buffer() {
+    let d = Deck::new();
+    let bias = "Bias pair
+.param bias=1
+.subckt pair a b params: bias=2 ref={bias/2}
+Va a 0 {bias}
+Vb b 0 {ref}
+.ends pair
+X1 hi lo pair bias=3 ref={bias/2}
+.tran 1n 2n
+.end
+";
+    d.write("bias.sp", bias);
+    d.write(
+        "copy.sp",
+        &bias.replace(".tran", "Ecopy copy 0 hi 0 1\n.tran"),
+    );
+    let ngspice = Command::new("ngspice").arg("--version").output().is_ok();
+    for file in ["bias.sp", "copy.sp"] {
+        let mut sim = d.cli();
+        sim.args(["sim", "--netlist", file, "--probe", "v(hi),v(lo)"]);
+        let csv = success(sim.output().unwrap());
+        assert_eq!(
+            csv,
+            "time_s,v(hi),v(lo)
+1.00000000000000006e-9,3.00000000000000000e0,1.50000000000000000e0
+2.00000000000000012e-9,3.00000000000000000e0,1.50000000000000000e0
+",
+            "{file}"
+        );
+        if ngspice {
+            // Use the executable on PATH, outside the empty fixture bundle.
+            sim.env_remove("ZAMS_OSDI_DIR");
+            assert_eq!(success(sim.arg("--verify-ngspice").output().unwrap()), csv);
+        }
+    }
+}
+
+#[test]
+fn issue_438_argument_order_is_independent_of_name_and_resolution_order() {
+    let d = Deck::new();
+    for extra in ["", "Ecopy copy 0 hi 0 1"] {
+        d.write(
+            "dut.sp",
+            &format!(
+                "Call order
+.param z=1
+.subckt cell a b c params: z=2 first=0 last=0
+Va a 0 {{z}}
+Vb b 0 {{first}}
+Vc c 0 {{last}}
+.ends
+X1 hi before after cell first={{z}} Z={{z+2}} last={{z}}
+{extra}
+.tran 1n 2n"
+            ),
+        );
+        let output = d
+            .cli()
+            .args([
+                "sim",
+                "--netlist",
+                "dut.sp",
+                "--probe",
+                "v(hi),v(before),v(after)",
+            ])
+            .output()
+            .unwrap();
+        let csv = success(output);
+        let row = csv.lines().nth(1).unwrap();
+        let values: Vec<f64> = row.split(',').skip(1).map(|v| v.parse().unwrap()).collect();
+        assert_eq!(values, [3., 1., 3.]);
+    }
+}
+
+#[test]
+fn issue_407_subckt_scale_selects_the_short_mos1_bin() {
+    let d = Deck::new();
+    let deck = "simulator lang=spectre
+subckt cell (d g)
+simulator lang=spice
+.options scale=0.9
+simulator lang=spectre
+model nch.1 mos1 type=n vto=0.5 kp=200u lambda=0 lmin=0.3u lmax=0.5u wmin=1u wmax=10u
+model nch.2 mos1 type=n vto=0.5 kp=100u lambda=0 lmin=0.5u lmax=1u wmin=1u wmax=10u
+M1 (d g 0 0) nch w=2.7u l=0.54u
+ends cell
+X1 (d g) cell
+vd (d 0) vsource dc=1
+vg (g 0) vsource dc=1
+simulator lang=spice
+.temp 27
+.options tnom=27 gmin=1e-12 reltol=1e-9 abstol=1e-18 vntol=1e-11
+.op
+.end";
+    let current = |file: &str, text: &str| {
+        d.write(file, text);
+        volts(d.cli().args(["dc", "--netlist", file, "--probe", "i(vd)"]))
+    };
+    let top = deck
+        .replace("subckt cell (d g)\n", "")
+        .replace("model nch.1", "subckt cell (d g)\nmodel nch.1");
+    let short = deck.replace("nch w=", "nch.1 w=");
+    let shrunk = current("shrink.scs", deck);
+    assert!((shrunk + 125e-6).abs() < 2e-12, "{shrunk}");
+    assert_eq!(shrunk, current("top.scs", &top));
+    assert_eq!(shrunk, current("short.scs", &short));
+
+    // Current alone only constrains W/L. Check the physical dimensions too.
+    let sens = success(
+        d.cli()
+            .args(["sens", "--netlist", "shrink.scs", "--probe", "i(vd)"])
+            .output()
+            .unwrap(),
+    );
+    for (key, expected) in [("l", 0.486e-6), ("w", 2.43e-6)] {
+        let prefix = format!("\"mos1[0].{key}\",");
+        let row = sens
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap();
+        let value: f64 = row.split_once(',').unwrap().0.parse().unwrap();
+        assert!((value - expected).abs() < 1e-20, "{sens}");
+    }
+}
+
+#[test]
+fn spectre_diode_area_and_m_match_spice() {
+    let d = Deck::new();
+    let deck = "simulator lang=spectre
+V1 (a 0) vsource dc=0.7
+D1 (a 0) dmod area=2
+model dmod diode is=1e-14
+dc1 dc";
+    let current = |file: &str, text: &str| {
+        d.write(file, text);
+        volts(d.cli().args(["dc", "--netlist", file, "--probe", "i(v1)"]))
+    };
+    let unit = current("d_ok.scs", &deck.replace(" area=2", ""));
+    let doubled = current(
+        "d_sp.sp",
+        "diode\nV1 a 0 0.7\nD1 a 0 dmod area=2\n.model dmod d is=1e-14\n.op\n.end",
+    );
+    assert!((doubled + 0.0113406).abs() < 1e-7, "{doubled}");
+    assert!((doubled - 2. * unit).abs() < 1e-12, "{unit} {doubled}");
+    assert_eq!(current("diode_area.scs", deck), doubled);
+    assert_eq!(current("diode_m.scs", &deck.replace("area", "m")), doubled);
+}
+
+#[test]
+fn spectre_mixed_bjt_matches_spice_collector_current() {
+    let d = Deck::new();
+    d.write(
+        "q_mixed.scs",
+        "simulator lang=spice
+.model qmod npn bf=100
+simulator lang=spectre
+Vc (c 0) vsource dc=2
+Vb (b 0) vsource dc=0.7
+Q1 (c b 0 0) qmod
+dc1 dc",
+    );
+    d.write(
+        "q_spice_ctrl.scs",
+        "simulator lang=spice
+.model qmod npn bf=100
+Vc c 0 2
+Vb b 0 0.7
+Q1 c b 0 0 qmod
+.op",
+    );
+    let current = |file| volts(d.cli().args(["dc", "--netlist", file, "--probe", "i(vc)"]));
+    let reference = current("q_spice_ctrl.scs");
+    assert!(reference < 0.);
+    assert_eq!(current("q_mixed.scs"), reference);
+}
+
+#[test]
+fn spectre_ac_requires_intervals_over_a_nonzero_span() {
+    let d = Deck::new();
+    let deck = "simulator lang=spectre
+parameters n=0
+V1 (in 0) vsource mag=1
+R1 (in out) resistor r=1k
+C1 (out 0) capacitor c=1u
+run ac start=1 stop=1k lin=n";
+    let ac = |text: &str| {
+        d.write("count.scs", text);
+        d.cli()
+            .args(["ac", "--netlist", "count.scs", "--probe", "v(out)"])
+            .output()
+            .unwrap()
+    };
+    for scale in ["lin", "log"] {
+        let text = deck.replace("lin=n", &format!("{scale}=n"));
+        failure(ac(&text), "invalid AC point count");
+        failure(ac(&text.replace("=n", "=0")), "invalid AC point count");
+        let csv = success(ac(&text.replace("n=0", "n=1")));
+        let hz: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').next().unwrap())
+            .collect();
+        assert_eq!(hz, ["1", "1000"]);
+        assert_eq!(
+            success(ac(&text.replace("stop=1k", "stop=1")))
+                .lines()
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn drop_in_expands_quoted_and_unquoted_paths_and_revalidates_cached_edges() {
     let d = Deck::new();
     d.write(

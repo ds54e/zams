@@ -383,6 +383,70 @@ fn close(a: f64, b: f64, tol: f64) {
 }
 
 #[test]
+fn hb_envelope_iq_rotates_each_diode_detector_harmonic() {
+    let bench = Bench::new();
+    bench.write(
+        "iq_rotation.sp",
+        "* Bandlimited diode detector with carrier reference amplitude 10 V
+.model dmod D(IS=1e-14 N=1 RS=100)
+V1 in 0 SIN(0 10 10MEG)
+Rs in n1 100
+C1 n1 0 1n
+D1 n1 out dmod
+Cj n1 out 1n
+Cload out 0 5n
+Rload out 0 2k
+.end",
+    );
+    let run = |iq: &str| {
+        let report = json::parse(&bench.report(&[
+            "hb",
+            "--netlist",
+            "iq_rotation.sp",
+            "--fund",
+            "1e7",
+            "--harmonics",
+            "31",
+            "--envelope",
+            "--dtau",
+            "2e-7",
+            "--iq",
+            iq,
+            "--probe",
+            "v(out)",
+            "--format",
+            "json",
+        ]));
+        assert_eq!(report["rows"].array().len(), 3 * 32);
+        report
+    };
+    // The rounded diagonal step is slightly below unity. Compare the full
+    // spectrum against a real step of exactly the same magnitude.
+    for (real, iq, degrees) in [
+        ("0,0;1,0;1,0", "0,0;0,1;0,1", 90_f64),
+        (
+            "0,0;0.9999904099540154,0;0.9999904099540154,0",
+            "0,0;0.7071,0.7071;0.7071,0.7071",
+            45.,
+        ),
+    ] {
+        let reference = run(real);
+        let rotated = run(iq);
+        let rows = rotated["rows"].array();
+        let fundamental = &rows[2 * 32 + 1];
+        close(fundamental.at(0), 4e-7, 1e-18);
+        close(fundamental.at(8), 0.147745148, 2e-6);
+        close(fundamental.at(9), -176.795702 + degrees, 1e-5);
+        for (base, row) in reference["rows"].array().iter().zip(rows) {
+            let (sin, cos) = (base.at(4) * degrees).to_radians().sin_cos();
+            close(row.at(6), base.at(6) * cos - base.at(7) * sin, 1e-12);
+            close(row.at(7), base.at(6) * sin + base.at(7) * cos, 1e-12);
+            close(row.at(8), base.at(8), 1e-12);
+        }
+    }
+}
+
+#[test]
 fn floquet_damped_22_tank_ring_has_only_decaying_modes() {
     let b = Bench::new();
     let mut netlist = String::from("Parallel LC tanks with reciprocal resistive links\n");

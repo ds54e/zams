@@ -12,7 +12,7 @@ use crate::{error, Result};
 use std::ops::Range;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
-const CACHE_SLOTS: usize = 64;
+const CACHE_SLOTS: usize = 512;
 const PAR_MIN_BLOCKS: usize = 2_048;
 
 /// Fixed passive RC partition, with boundary rows/columns first. Each

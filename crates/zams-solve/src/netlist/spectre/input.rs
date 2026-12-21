@@ -1,6 +1,7 @@
 //! File-relative includes and section selection, before declaration lookup.
 use super::{error, fields, located, Result, SourceLine};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,20 +13,77 @@ pub(super) struct Line {
     pub origin: SourceLine,
 }
 
-fn uncomment(raw: &str) -> &str {
-    let mut quote = None;
-    for (i, c) in raw.char_indices() {
-        if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() {
-            if matches!(c, '"' | '\'') {
-                quote = Some(c);
-            } else if raw[i..].starts_with("//") {
-                return raw[..i].trim();
+impl super::SpiceTemplate {
+    /// Strip Spectre comments on a physical line. Both readers keep the
+    /// opening line of a block comment separately for each included file.
+    pub fn spectre_line<'a>(raw: &'a str, block: &mut Option<usize>, line: usize) -> Cow<'a, str> {
+        let mut text = raw.trim();
+        let mut joined = String::new();
+        loop {
+            if block.is_some() {
+                let Some((_, tail)) = text.split_once("*/") else {
+                    text = "";
+                    break;
+                };
+                *block = None;
+                text = tail.trim_start();
+            }
+            let mut quote = None;
+            let mut chars = text.char_indices();
+            while let Some((i, c)) = chars.next() {
+                if quote.is_some() && c == '\\' {
+                    chars.next();
+                } else if quote == Some(c) {
+                    quote = None;
+                } else if quote.is_none() {
+                    if matches!(c, '"' | '\'') {
+                        quote = Some(c);
+                    } else if text[i..].starts_with("//") {
+                        text = text[..i].trim_end();
+                        break;
+                    } else if text[i..].starts_with("/*") {
+                        *block = Some(line);
+                        let prefix = text[..i].trim_end();
+                        if !prefix.is_empty() {
+                            if !joined.is_empty() {
+                                joined.push(' ');
+                            }
+                            joined.push_str(prefix);
+                        }
+                        text = &text[i + 2..];
+                        break;
+                    }
+                }
+            }
+            if block.is_none() {
+                break;
             }
         }
+        if joined.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            if !text.is_empty() {
+                joined.push(' ');
+                joined.push_str(text);
+            }
+            Cow::Owned(joined)
+        }
     }
-    raw.trim()
+
+    /// Return the first non-comment line and its zero-based physical index.
+    pub fn spectre_header(src: &str) -> Option<(usize, Cow<'_, str>)> {
+        let mut block = None;
+        src.trim_start_matches('\u{feff}')
+            .lines()
+            .enumerate()
+            .find_map(|(i, raw)| {
+                if block.is_none() && raw.trim_start().starts_with('*') {
+                    return None;
+                }
+                let text = Self::spectre_line(raw, &mut block, i + 1);
+                (!text.is_empty() && !text.starts_with('*')).then_some((i, text))
+            })
+    }
 }
 
 // A front end adding an AC clause may have wrapped each whitespace
@@ -65,17 +123,12 @@ fn fold_pwl_fragments(text: &mut String) {
 pub(super) fn detected(src: &str, path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
-        || src
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(uncomment)
-            .find(|s| !s.is_empty() && !s.starts_with('*'))
-            .is_some_and(|s| {
-                s.split_once(char::is_whitespace)
-                    .is_some_and(|(cmd, args)| {
-                        cmd == "simulator" && args.trim_start().starts_with("lang")
-                    })
-            })
+        || super::SpiceTemplate::spectre_header(src).is_some_and(|(_, s)| {
+            s.split_once(char::is_whitespace)
+                .is_some_and(|(cmd, args)| {
+                    cmd == "simulator" && args.trim_start().starts_with("lang")
+                })
+        })
 }
 
 #[derive(Default)]
@@ -148,7 +201,7 @@ impl Reader<'_> {
         mut spice: bool,
     ) -> Result<()> {
         let mut previous = None::<usize>;
-        let mut control = false;
+        let mut control = None;
         let file: Arc<Path> = path.into();
         let mut selection = Selection {
             wanted: section,
@@ -156,11 +209,28 @@ impl Reader<'_> {
         };
         let mut conditions = crate::SpiceConditions::default();
         let mut pending = None::<Line>;
-        for (i, raw) in src.trim_start_matches('\u{feff}').lines().enumerate() {
-            let text = if spice {
-                raw.split(';').next().unwrap().trim()
+        let mut block = None;
+        let mut lines = src
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .enumerate()
+            .peekable();
+        while let Some((i, raw)) = lines.next() {
+            if block.is_none() && pending.is_none() && raw.trim_start().starts_with('*') {
+                continue;
+            }
+            let native;
+            let text = if spice && block.is_none() {
+                let raw = raw.split(';').next().unwrap().trim();
+                if raw.split_whitespace().next() == Some("simulator") {
+                    native = super::SpiceTemplate::spectre_line(raw, &mut block, i + 1);
+                    native.as_ref()
+                } else {
+                    raw
+                }
             } else {
-                uncomment(raw)
+                native = super::SpiceTemplate::spectre_line(raw, &mut block, i + 1);
+                native.as_ref()
             };
             // After a Spectre backslash, '*' can multiply the preceding term.
             if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
@@ -182,6 +252,21 @@ impl Reader<'_> {
                 continue;
             }
             line.text.push_str(text);
+            // Includes are executed immediately, before a normal leading '+'
+            // could attach the section selector to the preceding statement.
+            if !spice && line.text.split_whitespace().next() == Some("include") {
+                while let Some((j, raw)) =
+                    lines.next_if(|(_, s)| block.is_none() && s.trim_start().starts_with('+'))
+                {
+                    let part = super::SpiceTemplate::spectre_line(raw, &mut block, j + 1);
+                    line.text.push(' ');
+                    line.text.push_str(part[1..].trim());
+                }
+                if line.text.ends_with('\\') {
+                    line.text.pop();
+                    continue;
+                }
+            }
             let line = pending.take().unwrap();
             let (cmd, args) = line
                 .text
@@ -190,6 +275,7 @@ impl Reader<'_> {
             let args = args.trim();
             let at = |e| located(Some(&line.origin), e);
             if selection.boundary(cmd, args, &line.origin).map_err(at)? {
+                previous = None;
                 continue;
             }
             let language_header = cmd == "simulator" && selection.section.is_none();
@@ -215,23 +301,27 @@ impl Reader<'_> {
                     };
                     previous = None;
                 }
-                _ if spice && cmd.starts_with('+') => {
+                _ if cmd.starts_with('+') => {
                     let index =
-                        previous.ok_or_else(|| at(error("unexpected SPICE continuation")))?;
+                        previous.ok_or_else(|| at(error("unexpected netlist continuation")))?;
                     self.lines[index].text.push(' ');
                     self.lines[index].text.push_str(line.text[1..].trim());
                 }
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
                 _ if spice && cmd.eq_ignore_ascii_case(".control") => {
-                    control = true;
+                    if control.replace(line.origin.clone()).is_some() {
+                        return Err(at(error("nested .control")));
+                    }
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
-                    control = false;
+                    if control.take().is_none() {
+                        return Err(at(error("unmatched .endc")));
+                    }
                     previous = None;
                 }
                 _ if spice
-                    && control
+                    && control.is_some()
                     && !matches!(
                         cmd.to_ascii_lowercase().as_str(),
                         "op" | "tran"
@@ -262,18 +352,26 @@ impl Reader<'_> {
                     });
                     previous = None;
                 }
-                _ if spice => {
+                _ => {
                     previous = Some(self.lines.len());
                     self.lines.push(line);
                 }
-                _ => self.lines.push(line),
             }
+        }
+        if let Some(start) = block {
+            return Err(error(format!(
+                "{}:{start}: unclosed block comment",
+                path.display()
+            )));
         }
         conditions
             .finish()
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         if let Some(line) = pending {
             return Err(error(format!("{}: dangling continuation", line.origin)));
+        }
+        if let Some(origin) = control {
+            return Err(error(format!("{origin}: unclosed .control")));
         }
         if let Some((name, origin)) = selection.section.or(selection.library) {
             return Err(error(format!("{origin}: unclosed {name}")));
@@ -308,6 +406,12 @@ impl Reader<'_> {
         let key = (path.clone(), section.map(str::to_owned));
         if self.stack.contains(&key) {
             return Err(error(format!("cyclic include {}", path.display())));
+        }
+        if self.stack.len() >= 128 {
+            return Err(error(format!(
+                "include depth exceeds 128 at {}",
+                path.display()
+            )));
         }
         let src = std::fs::read_to_string(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;

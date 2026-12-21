@@ -11,6 +11,12 @@ pub(super) enum Backend {
 impl Backend {
     pub(super) fn select(flags: &Flags) -> Result<Self> {
         if digital::unified(flags)? {
+            if flags
+                .get("--digital-backend")
+                .is_some_and(|b| b == "verilator")
+            {
+                return digital::program(flags, None, Some("verilator")).map(Self::Verilator);
+            }
             return DigitalBackend::from_flags(flags, None).map(Self::Sv);
         }
         // An installed Xezim (XEZIM_BIN) must not change the default for --sv.
@@ -91,4 +97,27 @@ pub(super) fn peer(
             vpi: None,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verilator_alias_selects_the_same_dpi_compiler() -> Result<()> {
+        for (backend, bin) in [
+            ("--digital-backend", "--digital-bin"),
+            ("--sv-backend", "--sv-bin"),
+        ] {
+            let flags = Flags::from([
+                (backend.into(), "verilator".into()),
+                (bin.into(), "custom-verilator".into()),
+            ]);
+            let Backend::Verilator(compiler) = Backend::select(&flags)? else {
+                panic!("{backend} did not select Verilator DPI");
+            };
+            assert_eq!(compiler, PathBuf::from("custom-verilator"));
+        }
+        Ok(())
+    }
 }

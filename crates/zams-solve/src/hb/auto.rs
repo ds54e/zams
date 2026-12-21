@@ -768,7 +768,7 @@ impl Circuit {
             n: samples,
             omega: seed.omega,
             dc_drive,
-            drive: vec![Z::default(); dc.len()],
+            drive: vec![vec![Z::default(); dc.len()]],
             waves: vec![vec![]; k + 1],
         };
         let mut oscillator = Oscillator {
@@ -1386,7 +1386,7 @@ mod tests {
                 omega: 1.,
                 n,
                 dc_drive: vec![0.; 2],
-                drive: vec![Z::default(); 2],
+                drive: vec![vec![Z::default(); 2]],
                 waves: vec![vec![]; 4],
             },
             seed: Seed {

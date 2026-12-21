@@ -415,6 +415,16 @@ impl SolvePlan {
         // Compact has a contiguous zero solution, so it avoids the
         // final diagonal walk and can afford more reachable events.
         let limit = rhs.len() / if lu.is_compact() { 8 } else { 16 };
+        // Each nonzero schedules at least its forward and backward events.
+        // With unit scales a contiguous prefix can prove the crossover
+        // before the first permutation gather or reach bitmap write.
+        // For other scales a nonzero product may underflow to zero.
+        if lu.unit_scaling
+            && rhs.iter().take(8).filter(|&&v| v != 0.).count() >= 4
+            && rhs[..limit].iter().filter(|&&v| v != 0.).count() * 2 >= limit
+        {
+            return false;
+        }
         let mut cost = 0;
         for (k, (&i, dst)) in lu.symbolic.row_perm.iter().zip(work).enumerate() {
             let scale = lu.row_scale[i];

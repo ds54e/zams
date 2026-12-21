@@ -16,7 +16,7 @@ enum NonReal {
     String(Option<CString>),
 }
 
-#[derive(Default, PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq)]
 struct Class {
     library_sha256: String,
     // Share only the canonical inputs, never the native model. Equality
@@ -29,6 +29,21 @@ struct Class {
     collapse_bits: Vec<u8>,
     num_states: usize,
     temperature: u64,
+}
+
+// Most worker draws differ only in the real instance overrides. Index
+// those directly and leave the complete card, wiring and library identity
+// to Eq. For default instances distribute the model cards instead.
+impl std::hash::Hash for Class {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.temperature.hash(state);
+        if self.real_instance_settings.is_empty() {
+            self.card.hash(state);
+            self.non_real_instance_params.hash(state);
+        } else {
+            self.real_instance_settings.hash(state);
+        }
+    }
 }
 
 const MAX_CERTIFICATES: usize = 1024;
@@ -74,7 +89,7 @@ struct WitnessScratch {
     entry: StateImage,
     evaluated: StateImage,
     bias: Vec<f64>,
-    stamp: [Vec<u64>; 6],
+    stamp: Vec<u64>,
     charge_rows: Vec<qualification::ChargeRow>,
 }
 
@@ -539,12 +554,15 @@ impl OsdiArena {
                 return Err(OsdiError::ChargeNotConserved { max_col_sum });
             }
             self.check_total_charge(charge_rows)?;
-            for (saved, values) in stamp.iter_mut().zip(self.witness_values()) {
-                if values.iter().any(|v| !v.is_finite()) {
-                    return Err(invalid("nonfinite transient qualification witness"));
-                }
-                saved.clear();
-                saved.extend(values.iter().map(|v| v.to_bits()));
+            // The two residuals, limiter scratch and both Jacobians are a
+            // single initialized prefix. Check replay in the same bit order,
+            // including the discarded ground row and both signed zeros.
+            stamp.clear();
+            for values in self.witness_values() {
+                stamp.extend(values.iter().map(|v| v.to_bits()));
+            }
+            if stamp.iter().any(|&bits| !f64::from_bits(bits).is_finite()) {
+                return Err(invalid("nonfinite transient qualification witness"));
             }
 
             // Replay the evaluated snapshot through the native loaders. This
@@ -553,13 +571,17 @@ impl OsdiArena {
             self.restore_image(entry);
             self.restore_image(evaluated);
             self.load_stamp(ANALYSIS_TRAN, EvalMode::Newton);
-            if !self
-                .witness_values()
-                .into_iter()
-                .zip(stamp.iter())
-                .all(|(values, saved)| values.iter().map(|v| v.to_bits()).eq(saved.iter().copied()))
-            {
-                return Err(invalid("transient qualification snapshot replay mismatch"));
+            let mut saved = stamp.as_slice();
+            for values in self.witness_values() {
+                let (expected, rest) = saved.split_at(values.len());
+                if !values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(expected.iter().copied())
+                {
+                    return Err(invalid("transient qualification snapshot replay mismatch"));
+                }
+                saved = rest;
             }
             Ok(max_col_sum)
         })();
@@ -567,14 +589,10 @@ impl OsdiArena {
         result
     }
 
-    fn witness_values(&self) -> [&[f64]; 6] {
-        let l = &self.model().layout;
+    fn witness_values(&self) -> [&[f64]; 3] {
         // Include the loader's discarded ground row and next-state values.
         [
-            self.storage.values(l.residual[0]),
-            self.storage.values(l.residual[1]),
-            self.storage.values(l.jac[0]),
-            self.storage.values(l.jac[1]),
+            self.storage.values(self.stamp_buffer(EvalMode::Newton)),
             self.state_values(),
             self.storage.values(self.prev_solve()),
         ]

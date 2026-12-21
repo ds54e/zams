@@ -19,6 +19,7 @@ enum Format {
 pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     let mut flags = super::Flags::new();
     let mut includes = Vec::new();
+    let mut definitions = Vec::new();
     let mut iter = args.iter().map(String::as_str);
     let mut report = false;
     let mut config_path = None;
@@ -34,14 +35,17 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 });
             }
             "--connect" | "--netlist" | "--config" | "--top" | "--sv" | "--veryl"
-            | "--digital-backend" | "--digital-bin" | "--veryl-runner" | "-f" | "--sv-backend"
-            | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir" | "--sv-include" => {
+            | "--digital-backend" | "--digital-engine" | "--digital-bin" | "--veryl-runner"
+            | "-f" | "--sv-backend" | "--sv-bin" | "--xezim-bin" | "-I" | "--include-dir"
+            | "--sv-include" | "-D" | "--define" => {
                 let value = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.starts_with('-'))
                     .ok_or_else(|| format!("missing path for {key}"))?;
                 if matches!(key, "-I" | "--include-dir" | "--sv-include") {
                     includes.push(value.into());
+                } else if matches!(key, "-D" | "--define") {
+                    definitions.push(value.to_owned());
                 } else if flags.insert(key.into(), value.into()).is_some() {
                     return Err(format!("duplicate {key}").into());
                 }
@@ -56,6 +60,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             _ => return Err(format!("unexpected --ie-report argument {key}").into()),
         }
     }
+    super::add_defines(&mut flags, definitions)?;
     super::controller::validate(&flags)?;
     let format = format.unwrap_or(Format::Table);
     match config_path {

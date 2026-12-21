@@ -1,5 +1,5 @@
 //! Geometry metadata belongs to the lexical model declaration, not the OSDI card.
-use super::{error, ModelCard, Result, Scope};
+use super::{error, ModelBinding, ModelCard, Result, Scope};
 use crate::circuit::Bsim;
 use std::collections::BTreeMap;
 use zams_osdi::binning::{select_bin, BinBounds, ModelBin};
@@ -15,16 +15,16 @@ pub(super) struct Bin {
     name: String,
     bounds: BinBounds,
     bsim4: bool,
-    scale: Option<f64>,
+    scaled: bool,
 }
 
 impl Bin {
-    pub(super) fn new(name: &str, bounds: BinBounds, card: &ModelCard, scale: f64) -> Self {
+    pub(super) fn new(binding: &ModelBinding, bounds: BinBounds, card: &ModelCard) -> Self {
         Self {
-            name: name.into(),
+            name: binding.name.clone(),
             bounds,
             bsim4: Bsim::from_card(&card.model_type, &card.numeric) == Some(Bsim::Bsim4),
-            scale: (card.scaled_mos() || card.is_mos1()).then_some(scale),
+            scaled: binding.scaled,
         }
     }
 
@@ -76,12 +76,14 @@ impl BinFamily {
         }
     }
 
+    /// Return the qualified model and the geometry factor left to apply before setup.
     pub(super) fn select(
         &self,
         base: &str,
-        params: &mut [(String, String)],
+        params: &[(String, String)],
         wnflag: bool,
-    ) -> Result<&str> {
+        scope: &Scope,
+    ) -> Result<(&str, f64)> {
         let value = |key: &str| params.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         let dimension = |key: &str| -> Result<f64> {
             let value =
@@ -90,8 +92,8 @@ impl BinFamily {
         };
         // All visible members share one input unit, even in a mixed family.
         let (mut l, mut w) = (dimension("l")?, dimension("w")?);
-        let scale = self.bins.values().find_map(|(_, b)| b.scale).unwrap_or(1.);
-        crate::device::positive_parameter(base, "scale", scale)?;
+        let scaled = self.bins.values().any(|(_, bin)| bin.scaled);
+        let scale = if scaled { scope.geometry_scale() } else { 1. };
         l *= scale;
         w *= scale;
         if let Some(nf) = value("nf") {
@@ -118,28 +120,45 @@ impl BinFamily {
         });
         let selected =
             select_bin(bins, l, w).map_err(|e| error(format!("{e} for {base} at L={l} W={w}")))?;
-        // Level cards apply scale at setup. A native member expects SI, so
-        // convert its drawn geometry here, keeping total W independent of NF.
-        if scale != 1.
+        // Level cards apply the deck scale at setup. A native member of
+        // a mixed family expects SI geometry, with total W independent of NF.
+        let factor = if scaled
             && self
                 .bins
                 .values()
-                .any(|(_, b)| b.name == selected && b.scale.is_none())
+                .any(|(_, b)| b.scaled && b.name == selected)
         {
-            for (key, value) in params {
-                let factor = super::super::mos_geometry_factor(key, scale);
-                if factor != 1. {
-                    *value = (super::super::number(value)? * factor).to_string();
-                }
-            }
-        }
-        Ok(selected)
+            scope.local_geometry_factor()
+        } else {
+            scale
+        };
+        Ok((selected, factor))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evaluated_bounds_select_shared_corner_and_outer_edges() -> Result<()> {
+        let deck = crate::parse_spice_str(
+            "shared corner
+             .param edge=1u
+             .model n.1 bsim4 lmin=0 lmax=edge wmin=0 wmax=edge
+             .model n.2 bsim4 lmin=0 lmax=edge wmin=edge wmax=2u
+             .model n.3 bsim4 lmin=edge lmax=2u wmin=0 wmax=edge
+             .model n.4 bsim4 lmin=min(1u,2u) lmax=2u wmin=edge wmax=2u
+             M1 d g 0 0 n l=1u w=2u nf=2
+             M2 d g 0 0 n l=2u w=4u nf=2
+             M3 d g 0 0 n l=999n w=2u nf=2
+             M4 d g 0 0 n l=1u w=1.998u nf=2",
+            None,
+        )?;
+        let selected: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        assert_eq!(selected, ["n%2e4", "n%2e4", "n%2e2", "n%2e3"]);
+        Ok(())
+    }
 
     #[test]
     fn bsim3_bins_keep_drawn_width_and_native_size_coefficients() -> Result<()> {
@@ -282,7 +301,7 @@ mod tests {
                 Some(Bin {
                     name: name.into(),
                     bsim4: false,
-                    scale: None,
+                    scaled: false,
                     bounds: BinBounds::new(length.start, length.end, width.start, width.end)
                         .unwrap(),
                 }),
@@ -290,11 +309,14 @@ mod tests {
             );
         }
         let select = |l: f64, w: f64| {
-            family.select(
-                "m",
-                &mut [("l".into(), l.to_string()), ("w".into(), w.to_string())],
-                true,
-            )
+            family
+                .select(
+                    "m",
+                    &[("l".into(), l.to_string()), ("w".into(), w.to_string())],
+                    true,
+                    &Scope::default(),
+                )
+                .map(|(name, _)| name)
         };
         assert_eq!(select(3., 2.)?, "m.2");
         assert_eq!(select(3_f64.next_up(), 2_f64.next_down())?, "m.2");

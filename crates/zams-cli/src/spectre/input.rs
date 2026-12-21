@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use zams_solve::SourceLine;
+use zams_solve::{SourceLine, SpiceTemplate};
 
 #[derive(Clone)]
 pub(super) struct Line {
@@ -70,35 +70,13 @@ impl Line {
     }
 }
 
-fn uncomment(raw: &str) -> &str {
-    let mut quote = None;
-    let mut chars = raw.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if quote.is_some() && c == '\\' {
-            chars.next();
-        } else if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() {
-            if matches!(c, '"' | '\'') {
-                quote = Some(c);
-            } else if raw[i..].starts_with("//") {
-                return raw[..i].trim();
-            }
-        }
-    }
-    raw.trim()
-}
-
 // A SPICE-only deck can use the language header in place of its title.
 // Leave .alter guards and includes to the per-case SPICE expander. A later
 // language switch still needs the mixed-language reader.
 pub(crate) fn spice_alter_header(src: &str) -> Option<usize> {
-    let mut lines = src.trim_start_matches('\u{feff}').lines().enumerate();
-    let (index, header) = lines
-        .by_ref()
-        .map(|(i, line)| (i, uncomment(line)))
-        .find(|(_, line)| !line.is_empty() && !line.starts_with('*'))?;
-    let ("simulator", args) = super::split(header) else {
+    let (index, header) = SpiceTemplate::spectre_header(src)?;
+    let lines = src.lines().enumerate().skip(index + 1);
+    let ("simulator", args) = super::split(&header) else {
         return None;
     };
     if fields(args).ok()?.as_slice() != ["lang", "=", "spice"] {
@@ -121,17 +99,12 @@ pub(crate) fn spice_alter_header(src: &str) -> Option<usize> {
 pub(super) fn detected(src: &str, path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
-        || src
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(uncomment)
-            .find(|s| !s.is_empty() && !s.starts_with('*'))
-            .is_some_and(|s| {
-                s.split_once(char::is_whitespace)
-                    .is_some_and(|(cmd, args)| {
-                        cmd == "simulator" && args.trim_start().starts_with("lang")
-                    })
-            })
+        || SpiceTemplate::spectre_header(src).is_some_and(|(_, s)| {
+            s.split_once(char::is_whitespace)
+                .is_some_and(|(cmd, args)| {
+                    cmd == "simulator" && args.trim_start().starts_with("lang")
+                })
+        })
 }
 
 #[derive(Default)]
@@ -224,18 +197,39 @@ impl Flat {
         runs: &[crate::cards::ControlRun],
         ordinal: usize,
     ) -> Result<()> {
-        if runs.is_empty() && ordinal == 0 {
-            self.lines.retain(|l| l.text != crate::cards::RUN);
+        let mask = if runs.is_empty() && ordinal == 0 {
+            None
         } else if ordinal < runs.len() {
-            let mut keep = crate::cards::control_mask(
+            Some(crate::cards::control_mask(
                 self.lines.iter().map(|l| l.text.as_str()),
                 runs,
                 ordinal,
-            )
-            .into_iter();
-            self.lines.retain(|_| keep.next().unwrap());
+            ))
         } else {
             return Err("structural condition changes the control schedule".into());
+        };
+        // Section replacement uses flattened line offsets. Removing a run
+        // marker before or inside an include moves its boundaries.
+        let mut removed = Vec::new();
+        let mut index = 0;
+        self.lines.retain(|line| {
+            let keep = mask
+                .as_ref()
+                .map_or_else(|| line.text != crate::cards::RUN, |m| m[index]);
+            if !keep {
+                removed.push(index);
+            }
+            index += 1;
+            keep
+        });
+        let remap = |i| i - removed.partition_point(|&deleted| deleted < i);
+        for span in self
+            .sections
+            .iter_mut()
+            .map(|s| &mut s.span)
+            .chain(&mut self.control_blocks)
+        {
+            *span = remap(span.start)..remap(span.end);
         }
         Ok(())
     }
@@ -267,7 +261,7 @@ pub(super) fn plots(
 // alongside the end of the uncommented Spectre prefix.
 struct ParsedLine {
     raw: Box<str>,
-    spectre_len: usize,
+    spectre_len: Option<usize>,
 }
 
 #[derive(Default)]
@@ -290,7 +284,8 @@ impl IncludeCache {
                 let raw = raw.trim();
                 ParsedLine {
                     raw: raw.into(),
-                    spectre_len: uncomment(raw).len(),
+                    spectre_len: (!raw.contains("/*"))
+                        .then(|| SpiceTemplate::spectre_line(raw, &mut None, 0).len()),
                 }
             })
             .collect();
@@ -365,17 +360,30 @@ impl<'i> Reader<'i> {
         let mut branches = super::structural::Branches::default();
         let mut pending = None::<(usize, String)>;
         let mut output = crate::cards::OutputCard::default();
-        let mut lines = lines.enumerate();
+        let mut block = None;
+        let mut lines = lines.enumerate().peekable();
         while let Some((i, (raw, spectre))) = lines.next() {
-            let text = if spice {
+            if block.is_none() && pending.is_none() && raw.trim_start().starts_with('*') {
+                continue;
+            }
+            let native;
+            let text = if spice && block.is_none() {
                 let clean = crate::cards::physical_card(
                     raw,
                     previous.map(|i| self.flat.lines[i].text.as_str()),
                 );
                 self.flat.translated |= clean.len() != raw.trim().len();
+                if super::split(clean).0 == "simulator" && clean.contains("/*") {
+                    native = SpiceTemplate::spectre_line(clean, &mut block, i + 1);
+                    native.as_ref()
+                } else {
+                    clean
+                }
+            } else if let Some(clean) = spectre.filter(|_| block.is_none()) {
                 clean
             } else {
-                spectre.unwrap_or_else(|| uncomment(raw))
+                native = SpiceTemplate::spectre_line(raw, &mut block, i + 1);
+                native.as_ref()
             };
             // After a Spectre backslash, a leading '*' is multiplication.
             if text.is_empty() || (text.starts_with('*') && (spice || pending.is_none())) {
@@ -399,6 +407,22 @@ impl<'i> Reader<'i> {
             } else {
                 (i + 1, Cow::Borrowed(text))
             };
+            // Includes and inline headers are parsed immediately. Fold their
+            // continuation before opening a file or checking the pin group.
+            if !spice && matches!(super::split(&text).0, "include" | "inline") {
+                while let Some((j, (raw, _))) =
+                    lines.next_if(|(_, (s, _))| block.is_none() && s.trim_start().starts_with('+'))
+                {
+                    let part = SpiceTemplate::spectre_line(raw, &mut block, j + 1);
+                    crate::cards::append_continuation(text.to_mut(), &part[1..]);
+                    self.flat.translated = true;
+                }
+                if text.ends_with('\\') {
+                    text.to_mut().pop();
+                    pending = Some((start, text.into_owned()));
+                    continue;
+                }
+            }
             if output.continuation(&text)? {
                 continue;
             }
@@ -593,6 +617,12 @@ impl<'i> Reader<'i> {
                 }
             }
         }
+        if let Some(start) = block {
+            return Err(error(format!(
+                "{}:{start}: unclosed block comment",
+                path.display()
+            )));
+        }
         output.finish()?;
         branches.finish(&mut self.flat.lines)?;
         conditions
@@ -624,15 +654,24 @@ impl<'i> Reader<'i> {
             return Err(error(message));
         }
         let (path, section) = &key;
+        if self.stack.len() >= 128 {
+            return Err(error(format!(
+                "include depth exceeds 128 at {}",
+                path.display()
+            )));
+        }
         let source = self.cache.lines(path)?;
         self.inputs.insert(path.clone());
         let owner = !self.in_section_include && !spice && section.is_some();
         let start = self.flat.lines.len();
         self.in_section_include |= owner;
         self.stack.push(key.clone());
-        let lines = source
-            .iter()
-            .map(|line| (line.raw.as_ref(), Some(&line.raw[..line.spectre_len])));
+        let lines = source.iter().map(|line| {
+            (
+                line.raw.as_ref(),
+                line.spectre_len.map(|end| &line.raw[..end]),
+            )
+        });
         self.read(
             lines,
             path,

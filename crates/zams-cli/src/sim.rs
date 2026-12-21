@@ -55,6 +55,8 @@ With .option savecurrents, omitting --probe selects all available named branch c
   --cache-dir DIR      Set the compilation cache directory
   --openvaf-bin FILE   Select the compiler when compiling --vams
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
+  --method METHOD      Override the transient method (trap, gear, be, trbdf2)
+  --reltol VALUE       Override the relative tolerance for Newton and transient LTE
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --threads N          Analog solver worker budget, 1..20 (default 1)
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
@@ -72,21 +74,27 @@ Native model paths in the deck and on the command line must point to trusted lib
 Transient solver options (omit on|off to enable a switch)
   --preset cx|ax|mx        cx preserves defaults. ax and mx fold parallel devices,
                            prune floating capacitor stubs and enable reduced Newton.
-                           ax disables TRAL. mx enables TRAL with a 250 uV radius
-                           and TICER at 10 GHz. With reduced Newton, reltol <= 1e-4
-                           and no noise, adaptive mx scales tmax (default tstep)
-                           by 4 when tmax <= tstop/4096, otherwise by 2 when
-                           tmax <= tstop/2048. Explicit flags take precedence.
+                           Both default to TRAL off. mx selects SpiceTrap, liberal
+                           LTE, reltol at least 2.5e-4 and TICER at 10 GHz. It scales
+                           the deck max step by 6 for adaptive reduced Newton without noise.
+                           Edge resolution retains the fourfold reference.
+                           Explicit command-line flags take precedence.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
                            (default off, ax/mx on)
   --step-ladder [on|off]   Round adaptive steps to eight levels per octave (defaults to --reduced-newton)
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax/mx 3)
-  --tral [on|off]          Enable transient device latency (default on where supported)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx 2)
+  --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
-Use the same solver options when restarting a checkpoint.";
+MX environment controls (defaults in parentheses)
+  ZAMS_MX_MAX_STEP (6)          Multiplier for the quiet step ceiling
+  ZAMS_MX_PRED_GEAR (0)         Predictive Gear threshold, 0 disables prediction
+  ZAMS_MX_SOFT_CROSSING (1)     Tiny arrival limit in state tolerances, 0 disables
+  ZAMS_MX_CHARGE_TRTOL_MULT (1) Charge LTE multiplier on smooth Trap intervals
+  ZAMS_MX_FAST_PI (1)           Faster low-error step growth, 0 disables
+Use the same solver options and environment controls when restarting a checkpoint.";
 
 pub(super) fn is_switch(flag: &str) -> bool {
     matches!(
@@ -124,6 +132,7 @@ pub(crate) struct TransientStart {
     iterations: u64,
     sparse: (u64, u64),
     lte: u64,
+    damping: u64,
     residuals: u64,
     chords: u64,
 }
@@ -135,6 +144,7 @@ impl TransientStart {
             iterations: timing.newton_iters_total(),
             sparse: sim.circuit.sparse_calls(),
             lte: sim.stats.lte_rejected,
+            damping: sim.stats.damping_steps,
             residuals: timing.osdi_residual_evals,
             chords: timing.chord_solves,
         }
@@ -185,6 +195,8 @@ fn parse_sim_flags(
             "--osdi",
             "--openvaf-bin",
             "--osdi-dir",
+            "--method",
+            "--reltol",
             "--errpreset",
             "--preset",
             "--rc-fmax",
@@ -213,24 +225,73 @@ enum Preset {
 }
 
 impl Preset {
-    fn configure_steps(self, config: &mut zams_solve::Config, stop: f64) {
-        config.reduced_step_control = self != Self::Cx && config.reduced_newton;
-        // Leave at least 1024 intervals even on a flat trajectory. Apply
-        // this before the measurement and Fourier sampling limits.
-        if self == Self::Mx
-            && config.reduced_step_control
-            && config.adaptive
-            && config.noise_fmax.is_none()
-            && config.white_noise_seed.is_none()
-            && config.rtol <= 1e-4
-            && config.max_step <= stop / 2048.
-        {
-            config.max_step *= if config.max_step <= stop / 4096. {
-                4.
-            } else {
-                2.
-            };
+    fn v_bypass(self) -> f64 {
+        match self {
+            Self::Cx => 0.,
+            Self::Ax => 1e-6,
+            Self::Mx => 1e-4,
         }
+    }
+
+    fn configure_deck(
+        self,
+        deck: &mut zams_solve::SpiceDeck,
+        flags: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        // Request the native batch threshold before building the circuit.
+        // Leave cx's exact default and checkpoint options untouched. The
+        // independent TRAL radius and Newton tolerances are not substitutes.
+        if self != Self::Cx {
+            deck.options
+                .insert("v_bypass".into(), format!("{:e}", self.v_bypass()));
+        }
+        // Resolve overrides before building the circuit so native Newton
+        // bypass and transient LTE see the same effective tolerance.
+        for (flag, key) in [
+            ("--method", "method"),
+            ("--errpreset", "errpreset"),
+            ("--reltol", "reltol"),
+        ] {
+            if let Some(value) = flags.get(flag) {
+                deck.options.insert(key.into(), value.clone());
+            }
+        }
+        if self == Self::Mx && !flags.contains_key("--reltol") {
+            let rtol = deck.transient_config()?.rtol;
+            if !rtol.is_finite() || rtol <= 0. {
+                return Err("invalid Newton tolerance".into());
+            }
+            deck.options
+                .insert("reltol".into(), format!("{:e}", rtol.max(2.5e-4)));
+        }
+        Ok(())
+    }
+
+    fn configure_steps(self, config: &mut zams_solve::Config) -> Option<zams_solve::ReducedPreset> {
+        use zams_solve::ReducedPreset;
+        config.reduced_step_control = self != Self::Cx && config.reduced_newton;
+        if !config.reduced_step_control {
+            return None;
+        }
+        if self == Self::Ax {
+            return Some(ReducedPreset::Ax);
+        }
+        if !config.adaptive || config.noise_fmax.is_some() || config.white_noise_seed.is_some() {
+            return None;
+        }
+        // Apply before measurement, Fourier and source sampling limits.
+        // Preserve the original fourfold ceiling for edge resolution.
+        const REFERENCE: f64 = 4.;
+        static MULTIPLIER: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+            std::env::var("ZAMS_MX_MAX_STEP")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.)
+                .unwrap_or(6.)
+        });
+        let reference_max_step = config.max_step * REFERENCE;
+        config.max_step *= *MULTIPLIER;
+        Some(ReducedPreset::Mx { reference_max_step })
     }
 }
 
@@ -246,10 +307,17 @@ fn apply_preset(
     let mx = preset == Preset::Mx;
     let mut tral = TralConfig::default();
     if preset != Preset::Cx {
+        // MX reserves a third chord for strongly contracting probe chains.
         flags
             .entry("--chord-depth".into())
-            .or_insert_with(|| "3".into());
+            .or_insert_with(|| if mx { "2" } else { "3" }.into());
         if mx {
+            flags
+                .entry("--method".into())
+                .or_insert_with(|| "trap".into());
+            flags
+                .entry("--errpreset".into())
+                .or_insert_with(|| "liberal".into());
             tral.rho_v = 2.5e-4;
             flags
                 .entry("--tral-certify".into())
@@ -258,9 +326,7 @@ fn apply_preset(
         flags
             .entry("--reduced-newton".into())
             .or_insert_with(|| "on".into());
-        flags
-            .entry("--tral".into())
-            .or_insert_with(|| if mx { "on" } else { "off" }.into());
+        flags.entry("--tral".into()).or_insert_with(|| "off".into());
     }
     let fmax = flags
         .get("--rc-fmax")
@@ -398,6 +464,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         declared: mut destinations,
     } = control::requests(&cards, &flags)?;
     if let Some(mut options) = optimizations {
+        if preset == Preset::Mx {
+            options.enable_mx_lumping(reduced_newton, profile);
+        }
         options.protect_outputs(&probes, !requests.is_empty() && !explicit_probes);
         if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
             options.preserve_all();
@@ -471,6 +540,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut timings = StartupTimings::default();
         let point_start = profile.then(Instant::now);
         let mut deck = plan.point(point, &plan.models)?;
+        preset.configure_deck(&mut deck, &flags)?;
         if fold || fmax.is_some() {
             let stats = plan.template.take_optimizations(point)?;
             if fold {
@@ -516,7 +586,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             timings.qualify = start.elapsed();
         }
         let build_start = profile.then(Instant::now);
-        let circuit = deck.finish_circuit(builder)?;
+        let mut circuit = deck.finish_circuit(builder)?;
+        if preset == Preset::Mx {
+            circuit.tighten_initial_dc();
+        }
         if let Some(start) = build_start {
             timings.build = start.elapsed();
         }
@@ -622,7 +695,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut config = deck.noise_config(&circuit, &flags, stop)?;
         config.reduced_newton = reduced_newton;
-        preset.configure_steps(&mut config, stop);
+        circuit.set_reduced_preset(preset.configure_steps(&mut config));
         let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -642,9 +715,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .reference_lines(point, &cards, &mut Default::default())
             })
             .transpose()?;
-        if let Some(errpreset) = flags.get("--errpreset") {
-            config.errpreset = errpreset.parse()?;
-        }
         config.condense = condense.unwrap_or(config.condense);
         config.step_ladder = step_ladder;
         config.chord_depth = chord_depth.unwrap_or(config.chord_depth);
@@ -666,6 +736,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 Ok((start_transient(&deck, circuit, config, &resistances)?, None))
             }
         })?;
+        if profile {
+            let dc = sim.circuit.dc_stats();
+            let portfolio = dc
+                .portfolio_index
+                .map_or_else(|| "none".to_owned(), |i| i.to_string());
+            let (factors, refactors) = sim.circuit.sparse_calls();
+            eprintln!(
+                "profile dc stage={} portfolio_index={portfolio} iterations={} gmin_steps={} cutbacks={} iters={} init_factors={factors} init_refactors={refactors}",
+                dc.stage, dc.iterations, dc.steps.gmin, dc.steps.cutbacks, dc.iterations,
+            );
+        }
         // Initialization can disable TRAL for an individual sweep point.
         let tral_enabled = sim.config.tral.is_some();
         if certify && !tral_enabled {
@@ -861,9 +942,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut previous_time = start_time;
         let (mut dt_min, mut dt_max, mut lte_peak) = (f64::INFINITY, 0_f64, 0_f64);
         let mut dt_hit_max_step = 0_u64;
-        let ((), transient) = timed(profile, "transient", || {
+        let solve = |sim: &mut Simulator| {
             advance(
-                &mut sim,
+                sim,
                 stop,
                 &jumps,
                 &resistances,
@@ -952,7 +1033,29 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     Ok(())
                 },
             )
-        })?;
+        };
+        let ((), transient) = timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+        if profile {
+            let r = sim.ringing_profile();
+            eprintln!(
+                "profile ringing suspects={} probe_pairs={} direct_retries={} damps={} gear_lte_rejects={} trap_lte_rejects={}",
+                r.suspects, r.probe_pairs, r.direct_retries, r.damps, r.gear_lte_rejects, r.trap_lte_rejects,
+            );
+            eprintln!(
+                "profile ringing_reasons ring_high_lte_only={} ring_significant_crossing={} ring_charge_defect={} ring_crossing_and_defect={} ring_diffusion={} ring_first_after_gear={} ring_repeat_same_row={} ring_retry_h_ratio={} ring_retry_newton_iters={} ring_retry_refactors={} predicted_gear={} ring_seeded={}",
+                r.ring_high_lte_only, r.ring_significant_crossing, r.ring_charge_defect,
+                r.ring_crossing_and_defect, r.ring_diffusion, r.ring_first_after_gear,
+                r.ring_repeat_same_row, r.ring_retry_h_ratio_sum / r.ring_gear_retries.max(1) as f64,
+                r.ring_retry_newton_iters, r.ring_retry_refactors, r.predicted_gear, r.ring_seeded,
+            );
+            if preset == Preset::Mx {
+                let [le1, to4, to16, to64, gt64] = r.ring_arrivals;
+                eprintln!(
+                    "profile mx_crossings ring_arrival_le1={le1} ring_arrival_1_4={to4} ring_arrival_4_16={to16} ring_arrival_16_64={to64} ring_arrival_gt64={gt64} ring_soft_damps={}",
+                    r.ring_soft_damps,
+                );
+            }
+        }
         if let Some(plot) = plot {
             plot.finish()?;
         }
@@ -973,7 +1076,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 if json.is_some() {
                     write!(diagnostics, r#","startup_timings":{record}"#)?;
                 }
+                // Native backends publish their own in_c_bypass_hits and
+                // in_c_cutoff_hits on the timing read when available.
                 let stats = sim.circuit.newton_timing();
+                if preset != Preset::Cx {
+                    eprintln!("profile requested_v_bypass={:e}", preset.v_bypass());
+                }
                 let latency = sim.tral_stats();
                 let reduced = if sim.config.reduced_newton {
                     " reduced_newton=true"
@@ -1021,8 +1129,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 let steps = sim.stats.accepted - accepted;
                 let dt_mean = (sim.time - start_time) / steps.max(1) as f64;
                 eprintln!(
-                    "profile dt_min={:.6e} dt_mean={dt_mean:.6e} dt_max={dt_max:.6e} max_step={:.6e} dt_hit_max_step={dt_hit_max_step} lte_peak={lte_peak:.6e} lte_rejected={} reltol={:e}",
-                    dt_min.min(dt_max), sim.config.max_step, reasons.lte, sim.config.rtol,
+                    "profile dt_min={:.6e} dt_mean={dt_mean:.6e} dt_max={dt_max:.6e} max_step={:.6e} dt_hit_max_step={dt_hit_max_step} lte_peak={lte_peak:.6e} lte_rejected={} damping_steps={} reltol={:e} method={:?} errpreset={:?}",
+                    dt_min.min(dt_max), sim.config.max_step, reasons.lte, sim.stats.damping_steps - init.damping, sim.config.rtol,
+                    sim.config.method, sim.config.errpreset,
                 );
                 let digest = sim
                     .trajectory_digest()
@@ -1067,7 +1176,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut spectra = Vec::new();
         if let Some(initial) = four_initial {
             for r in four {
-                let s = r.finish(&mut sim, &initial)?;
+                let s = sim.with_mx_defect_governor(|sim| r.finish(sim, &initial))?;
                 eprintln!(".four {} at {} Hz, THD = {:.10}%", s.label, s.hz, s.thd);
                 let mut harmonics = Vec::new();
                 for (k, hz, amplitude, phase) in s.harmonics() {
@@ -1738,13 +1847,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_bypass_preset_requests_are_independent_of_reltol() -> Result<()> {
+        let original = zams_solve::parse_spice_str(
+            "bypass\nR1 a 0 1k\n.option reltol=1e-4\n.tran 10p 1u\n.end\n",
+            None,
+        )?;
+        for (preset, expected) in [(Preset::Cx, 0.), (Preset::Ax, 1e-6), (Preset::Mx, 1e-4)] {
+            let mut deck = original.clone();
+            preset.configure_deck(&mut deck, &Default::default())?;
+            if preset == Preset::Cx {
+                assert_eq!(deck.options, original.options);
+            }
+            let requested = deck
+                .options
+                .get("v_bypass")
+                .map(|s| s.parse::<f64>())
+                .transpose()?;
+            assert_eq!(requested.unwrap_or(0.), expected);
+            let rtol = if preset == Preset::Mx { 2.5e-4 } else { 1e-4 };
+            assert_eq!(deck.transient_config()?.rtol, rtol);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_transient_defaults_and_deck_overrides() -> Result<()> {
+        use zams_solve::{ErrPreset, Method};
+        let config = |args: &str, options: &str| -> Result<_> {
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            let (preset, _, _) = apply_preset(&mut flags)?;
+            let mut deck = zams_solve::parse_spice_str(
+                &format!("defaults\nR1 a 0 1k\n{options}\n.tran 10p 1u\n.end\n"),
+                None,
+            )?;
+            preset.configure_deck(&mut deck, &flags)?;
+            let mut config = deck.transient_config()?;
+            config.reduced_newton = newton_and_step_ladder(&flags)?.0;
+            preset.configure_steps(&mut config);
+            Ok((
+                config.method,
+                config.errpreset,
+                config.rtol,
+                config.max_step,
+            ))
+        };
+        for preset in ["--preset cx", "--preset ax"] {
+            assert_eq!(
+                config(preset, "")?,
+                (Method::SpiceTrap, ErrPreset::Moderate, 1e-4, 10e-12)
+            );
+        }
+        assert_eq!(
+            config("--preset mx", "")?,
+            (Method::SpiceTrap, ErrPreset::Liberal, 2.5e-4, 60e-12)
+        );
+        let options = ".option method=be errpreset=conservative reltol=1e-5";
+        assert_eq!(
+            config("--preset mx", options)?,
+            (Method::SpiceTrap, ErrPreset::Liberal, 2.5e-4, 60e-12)
+        );
+        assert_eq!(
+            config("--preset ax", options)?,
+            (Method::BackwardEuler, ErrPreset::Conservative, 1e-5, 10e-12)
+        );
+        assert_eq!(
+            config("--preset mx", ".options reltol=1e-3")?,
+            (Method::SpiceTrap, ErrPreset::Liberal, 1e-3, 60e-12)
+        );
+        assert!(config("--preset mx", ".options reltol=-1").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_reduced_mx_relaxes_tight_deck_step_limits() -> Result<()> {
         for tran in ["1p 4n", "10p 4n 0 1p", "1p 4n 0 10p"] {
             let deck = zams_solve::parse_spice_str(
                 &format!("step policy\nR1 a 0 1k\n.option reltol=1e-4\n.tran {tran}\n.end\n"),
                 None,
             )?;
-            let (_, stop) = deck.tran.unwrap();
             let base = deck.transient_config()?;
             for args in [
                 "",
@@ -1759,24 +1940,28 @@ mod tests {
                 let mut flags =
                     parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
                 let (preset, _, _) = apply_preset(&mut flags)?;
-                let mut config = base.clone();
+                let mut point = deck.clone();
+                preset.configure_deck(&mut point, &flags)?;
+                let mut config = point.transient_config()?;
                 config.reduced_newton = newton_and_step_ladder(&flags)?.0;
-                preset.configure_steps(&mut config, stop);
+                preset.configure_steps(&mut config);
                 assert_eq!(
                     config.reduced_step_control,
                     config.reduced_newton
                         && (args.contains("--preset ax") || args.contains("--preset mx"))
                 );
-                let relax = matches!(args, "--preset mx" | "--preset mx --tral off")
-                    && !tran.ends_with("0 10p");
+                let relax = matches!(args, "--preset mx" | "--preset mx --tral off");
                 let expected = if relax {
-                    2. * base.max_step
+                    6. * base.max_step
                 } else {
                     base.max_step
                 };
                 assert_eq!(config.max_step, expected, "{args} .tran {tran}");
                 assert_eq!(config.initial_step.to_bits(), base.initial_step.to_bits());
-                assert_eq!(config.rtol.to_bits(), 1e-4_f64.to_bits());
+                assert_eq!(
+                    config.rtol,
+                    if preset == Preset::Mx { 2.5e-4 } else { 1e-4 }
+                );
             }
         }
         Ok(())
@@ -1790,17 +1975,21 @@ mod tests {
             reduced_newton: true,
             ..Default::default()
         };
-        for (stop, mx) in [
-            (8192., 4.),
-            (4096., 4.),
-            (4096_f64.next_down(), 2.),
-            (2048., 2.),
-            (2047., 1.),
-        ] {
+        for rtol in [1e-4, 2.5e-4, 5e-4, 1e-3] {
             for preset in [Preset::Cx, Preset::Ax, Preset::Mx] {
                 let mut config = base.clone();
-                preset.configure_steps(&mut config, stop);
-                assert_eq!(config.max_step, if preset == Preset::Mx { mx } else { 1. });
+                config.rtol = rtol;
+                let policy = preset.configure_steps(&mut config);
+                assert_eq!(config.max_step, if preset == Preset::Mx { 6. } else { 1. });
+                if preset == Preset::Mx {
+                    // Edge resolution still uses the fourfold reference,
+                    // even when quiet intervals take sixfold steps.
+                    let Some(zams_solve::ReducedPreset::Mx { reference_max_step }) = policy else {
+                        panic!("missing MX step policy");
+                    };
+                    assert_eq!(reference_max_step, 4.);
+                    assert_eq!(4096. / reference_max_step, 1024.);
+                }
             }
         }
         for mut config in [
@@ -1813,10 +2002,6 @@ mod tests {
                 ..base.clone()
             },
             Config {
-                rtol: 1e-3,
-                ..base.clone()
-            },
-            Config {
                 white_noise_seed: Some(42),
                 ..base.clone()
             },
@@ -1825,7 +2010,7 @@ mod tests {
                 ..base
             },
         ] {
-            Preset::Mx.configure_steps(&mut config, 8192.);
+            Preset::Mx.configure_steps(&mut config);
             assert_eq!(config.max_step, 1.);
         }
     }
@@ -1867,6 +2052,10 @@ mod tests {
         );
         assert_eq!(
             parse("--preset mx")?,
+            ((true, Some(1e10)), (true, true), Some(false))
+        );
+        assert_eq!(
+            parse("--preset mx --tral on")?,
             ((true, Some(1e10)), (true, true), Some(true))
         );
         assert_eq!(
@@ -1980,7 +2169,7 @@ mod tests {
         assert_eq!(parse("--preset ax")?, (Some("3".into()), radius, None));
         assert_eq!(
             parse("--preset mx")?,
-            (Some("3".into()), 2.5e-4, Some(false))
+            (Some("2".into()), 2.5e-4, Some(false))
         );
         assert_eq!(
             parse("--chord-depth 1 --preset mx --tral-certify on")?,

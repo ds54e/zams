@@ -12,7 +12,8 @@ pub(crate) fn check_defaults(params: &[ParamDecl], typed: bool, errors: &mut Vec
     let mut values = Parameters::new();
     for p in &params[..=last] {
         match p.resolve_default(&values, typed) {
-            Ok(number) => {
+            Ok(mut number) => {
+                number.given = Some(false);
                 if let Err(d) = p.check_constraints(number.value, &values, code, None) {
                     errors.push(d);
                 }

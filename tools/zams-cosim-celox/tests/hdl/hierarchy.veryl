@@ -1,0 +1,7 @@
+module Outer (
+    tick: input clock,
+    clear_n: input reset_async_low,
+    divided: output logic,
+) {
+    inst middle: $sv::Middle (tick, clear_n, divided);
+}

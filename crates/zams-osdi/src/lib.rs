@@ -31,8 +31,8 @@ pub use noise::{
 mod purity;
 mod scatter;
 pub use arena::{
-    InstanceBuilder, InstanceEvalOutput, InstanceTemplate, MappedStamp, OsdiArena, OsdiModel,
-    OsdiStateSnapshot, ParamProbe, ParamScope, QualificationCache,
+    InstanceBuilder, InstanceEvalOutput, InstanceTemplate, MappedStamp, OsdiArena,
+    OsdiBypassSnapshot, OsdiModel, OsdiStateSnapshot, ParamProbe, ParamScope, QualificationCache,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};

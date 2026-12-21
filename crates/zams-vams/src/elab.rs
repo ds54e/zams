@@ -571,31 +571,6 @@ fn terminal_code(typed: bool) -> &'static str {
 pub(crate) type BranchResolver<'a> =
     dyn Fn(&BranchAccess) -> Result<(String, String, Option<usize>), Diagnostic> + 'a;
 
-// An unsupported event or event body can otherwise hide invalid operands.
-// Check constant inputs with the instance's actual parameters, leaving
-// time-varying expressions to the event backend.
-pub(crate) fn check_event_inputs(
-    event: &AnalogEvent,
-    params: &Parameters,
-) -> Result<(), Diagnostic> {
-    let input = match event {
-        AnalogEvent::Timer { start, .. } => {
-            Some((start, "timer start must be finite and nonnegative"))
-        }
-        AnalogEvent::Cross { expr, .. } => Some((expr, "cross expression must be finite")),
-        _ => None,
-    };
-    if let Some((expr, requirement)) = input.filter(|(e, _)| check_constant(e, params).is_ok()) {
-        let value =
-            fold_constant(expr, params).map_err(|e| e.diagnostic("VAMS-ELAB007", requirement))?;
-        if matches!(event, AnalogEvent::Timer { .. }) && value.value < 0. {
-            return Err(Diagnostic::error("VAMS-ELAB007", expr.span(), requirement));
-        }
-    }
-    event.resolve_arguments(Some(params))?;
-    Ok(())
-}
-
 // Once aliases and port connections are resolved, V(a,a) is identically
 // zero. Only a provably zero voltage contribution is safe to discard.
 pub(crate) fn check_shorted_branch(
@@ -844,16 +819,14 @@ impl<'a> ElabContext<'a> {
         for p in &m.params {
             let override_value = overrides.remove(&p.name);
             let resolved = match &override_value {
-                Some(Override { value, span, .. }) => {
-                    crate::typed::constant::check_constant(&p.default, &mod_params)
-                        .map_err(|bad| {
-                            bad.diagnostic(
-                                "VAMS-ELAB007",
-                                format!("cannot resolve default for parameter '{}'", p.name),
-                            )
-                        })
-                        .and_then(|()| value.declared(p.ty.as_deref(), &p.name, *span))
-                }
+                Some(Override { value, span, .. }) => check_constant(&p.default, &mod_params)
+                    .map_err(|bad| {
+                        bad.diagnostic(
+                            "VAMS-ELAB007",
+                            format!("cannot resolve default for parameter '{}'", p.name),
+                        )
+                    })
+                    .and_then(|()| value.declared(p.ty.as_deref(), &p.name, *span)),
                 None => p.resolve_default(&mod_params, self.typed.is_some()),
             };
             let mut number = match resolved {
@@ -1857,6 +1830,7 @@ mod tests {
             ("timer(t, 1n)", "-1n", "t", "timer start"),
             ("timer(1/t)", "0", "/", "timer start"),
             ("cross(sqrt(t), 1)", "-1", "sqrt", "cross expression"),
+            ("above(sqrt(t))", "-1", "sqrt", "above expression"),
         ] {
             let src = format!(
                 "module leaf #(parameter real t=1)(); analog begin @({event}) ; end endmodule

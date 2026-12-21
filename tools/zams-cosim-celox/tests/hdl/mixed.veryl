@@ -1,0 +1,9 @@
+module VerylTop (
+    z: input logic<4>,
+    result: output logic<4>,
+    a: input logic<4>,
+) {
+    var sum: logic<4>;
+    inst child: $sv::Child (lhs: z, rhs: a, total: sum);
+    assign result = sum ^ 4'b1000;
+}

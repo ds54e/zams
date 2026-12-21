@@ -373,7 +373,7 @@ fn split_real_edits_keep_the_eight_round_limit_at_one_physical_time() -> Result<
             hash: zams_solve::FNV_OFFSET,
         };
         assert_eq!(
-            c.sense_bits().unwrap_err().to_string(),
+            c.sense_bits(&mut String::new()).unwrap_err().to_string(),
             "uninitialized RNM sense"
         );
         for value in c.rnm.values() {

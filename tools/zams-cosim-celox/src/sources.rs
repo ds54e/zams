@@ -1,9 +1,12 @@
-use celox::{InterpBackend, Simulator};
-use celox_sv_syntax::{lex, SourceMap};
+use super::Celox;
+use celox::Simulator;
+use celox_sv_syntax::{lex, Options, Preprocessor, SourceMap};
+use std::collections::HashSet;
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use veryl_metadata::Metadata;
-use zams_cosim_runner_core::{Design, Language, Result};
+use zams_cosim_runner_core::{Design, DigitalBackend, Engine, Language, Result};
 
 // Match Zams project discovery without generating a build tree or lockfile.
 fn project_files(root: &Path, metadata: &Metadata) -> Result<Vec<PathBuf>> {
@@ -34,90 +37,216 @@ fn project_files(root: &Path, metadata: &Metadata) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-// Checkpoints omit filenames, so reject preprocessing (including `__FILE__)
-// at the frontend's token boundaries before Celox can expand anything.
-fn check_sv(path: &Path, text: &str) -> Result<()> {
+// Preserve the original identity for ordinary sources, even when a comment,
+// string or escaped identifier contains a backtick.
+fn has_directive(path: &Path, text: &str) -> Result<bool> {
     if !text.contains('`') {
-        return Ok(());
+        return Ok(false);
     }
     let mut map = SourceMap::default();
     let file = map.add(path, text);
-    let tokens = lex(&map, file)?;
-    for (i, token) in tokens.iter().enumerate() {
-        if !token.text.starts_with('`') {
-            continue;
-        }
-        // A name improves the diagnostic but is never required for rejection.
-        let name = if token.text == "`" {
-            tokens.get(i + 1).and_then(|t| t.identifier()).unwrap_or("")
-        } else {
-            ""
-        };
-        let (_, line, column) = map.logical_location(token.origin.spelling);
-        return Err(format!(
-            "{}:{line}:{column}: unsupported SystemVerilog preprocessor directive {}{name}. Pass preprocessed SV.",
-            path.display(), token.text
-        )
-        .into());
+    Ok(lex(&map, file)?.iter().any(|t| t.text.starts_with('`')))
+}
+
+fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+// Use the native preprocessor behind celox_sv_analyzer::syntax::preprocess_sources.
+// The analyzer is transitive only in the locked workspace. Keep the source map
+// here so even a header's unexpanded definitions participate in the journal.
+fn preprocess_sources(
+    design: &Design,
+    texts: &[(String, &Path)],
+    hash: &mut blake3::Hasher,
+) -> Result<String> {
+    let mut unit = Preprocessor::new(Options {
+        include_paths: design.include_dirs.clone(),
+        ..Options::default()
+    });
+    hash.update(&(design.include_dirs.len() as u64).to_le_bytes());
+    for dir in &design.include_dirs {
+        field(hash, dir.as_os_str().as_encoded_bytes());
     }
-    Ok(())
-}
-
-// Hash exactly the buffers compiled, including the manifest before the sources.
-fn read(path: &Path, hash: &mut blake3::Hasher) -> Result<String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    hash.update(&(text.len() as u64).to_le_bytes());
-    hash.update(text.as_bytes());
-    Ok(text)
-}
-
-pub fn compile(design: &Design) -> Result<(Simulator<InterpBackend>, String)> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"celox-0.16.1-interpreter-v1");
-    let (paths, metadata) = match (design.lang, design.sources.as_slice()) {
-        (Language::Veryl, [p]) if p.is_dir() || p.ends_with("Veryl.toml") => {
-            let path = if p.is_dir() {
-                p.join("Veryl.toml")
-            } else {
-                p.clone()
-            };
-            let metadata: Metadata = read(&path, &mut hash)?.parse()?;
-            metadata.check()?;
-            if !metadata.dependencies.is_empty() {
-                return Err("external Veryl dependencies are unsupported".into());
+    hash.update(&(design.defines.len() as u64).to_le_bytes());
+    for definition in &design.defines {
+        field(hash, definition.as_bytes());
+        let (name, value) = definition.split_once('=').unwrap_or((definition, "1"));
+        unit.preprocess(&format!("`define {name} {value}\n"), "<command-line>")?;
+    }
+    let mut expanded = String::new();
+    let mut seen = HashSet::new();
+    for (text, path) in texts {
+        let result = unit.preprocess(text, path)?;
+        for token in &result.observations {
+            let id = token.origin.spelling.file;
+            if seen.insert(id) {
+                let file = unit.sources.file(id);
+                field(hash, file.path.as_os_str().as_encoded_bytes());
+                field(hash, file.text.as_bytes());
             }
-            let manifest = path.canonicalize()?;
-            let root = manifest.parent().ok_or("missing project directory")?;
-            (project_files(root, &metadata)?, Some(metadata))
         }
-        _ => (design.sources.clone(), None),
+        for warning in &result.warnings {
+            let (file, line, col) = unit.sources.logical_location(warning.span);
+            eprintln!(
+                "{}:{line}:{col}: warning: {:?}",
+                file.display(),
+                warning.kind
+            );
+        }
+        // Match Celox's compilation-unit boundaries, including a newline
+        // after any unterminated single-line comment.
+        writeln!(
+            expanded,
+            "\n`line 1 {:?} 0\n{}",
+            path.to_string_lossy(),
+            result.text()
+        )?;
+    }
+    field(hash, expanded.as_bytes());
+    Ok(expanded)
+}
+
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+fn read_sources(paths: &[PathBuf]) -> Result<Vec<(String, &Path)>> {
+    paths
+        .iter()
+        .map(|path| Ok((read(path)?, path.as_path())))
+        .collect()
+}
+
+fn sv_sources<'a>(
+    design: &Design,
+    paths: &'a [PathBuf],
+    hash: &mut blake3::Hasher,
+) -> Result<Vec<(String, &'a Path)>> {
+    let texts = read_sources(paths)?;
+    let mut active = !design.defines.is_empty() || !design.include_dirs.is_empty();
+    for (text, path) in &texts {
+        if active {
+            break;
+        }
+        active = has_directive(path, text)?;
+    }
+    // W1 reserved this marker in the mixed format only. Keep the original
+    // single-language byte stream intact unless preprocessing is active.
+    if design.lang == Language::Mixed || active {
+        hash.update(&u64::from(active).to_le_bytes());
+        hash.update(&(texts.len() as u64).to_le_bytes());
+    }
+    for (text, _) in &texts {
+        field(hash, text.as_bytes());
+    }
+    if !active {
+        return Ok(texts);
+    }
+    let first = paths.first().ok_or("expected an SV source")?;
+    let expanded = preprocess_sources(design, &texts, hash)?;
+    Ok(vec![(expanded, first)])
+}
+
+fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
+    texts
+        .iter()
+        .map(|(text, path)| (text.as_str(), *path))
+        .collect()
+}
+
+pub fn compile(design: &Design) -> Result<Box<dyn DigitalBackend>> {
+    let mut hash = blake3::Hasher::new();
+    let project = match (design.lang, design.sources.as_slice()) {
+        (Language::Veryl | Language::Mixed, [p]) if p.is_dir() => Some(p.join("Veryl.toml")),
+        (Language::Veryl | Language::Mixed, [p]) if p.ends_with("Veryl.toml") => Some(p.clone()),
+        _ => None,
+    };
+    let mixed = design.lang == Language::Mixed;
+    if mixed {
+        hash.update(b"celox-0.16.1-mixed-v1");
+        hash.update(&[u8::from(project.is_some())]);
+    } else {
+        // Preserve the single-language checkpoint format.
+        hash.update(b"celox-0.16.1-interpreter-v1");
+    }
+    let (paths, metadata) = if let Some(path) = project {
+        let manifest = read(&path)?;
+        field(&mut hash, manifest.as_bytes());
+        let metadata: Metadata = manifest.parse()?;
+        metadata.check()?;
+        if !metadata.dependencies.is_empty() {
+            return Err("external Veryl dependencies are unsupported".into());
+        }
+        let manifest = path.canonicalize()?;
+        let root = manifest.parent().ok_or("missing project directory")?;
+        (project_files(root, &metadata)?, Some(metadata))
+    } else {
+        let metadata = if mixed {
+            // Loose Veryl modules are visible to SV under their bare names.
+            let mut md = Metadata::create_default("zams")?;
+            md.build.omit_project_prefix = true;
+            Some(md)
+        } else {
+            None
+        };
+        (design.sources.clone(), metadata)
     };
     if paths.is_empty() {
         return Err("expected at least one HDL source".into());
     }
-    let mut texts = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let text = read(path, &mut hash)?;
-        if design.lang == Language::Sv {
-            check_sv(path, &text)?;
-        }
-        texts.push(text);
-    }
-    let sources = texts
-        .iter()
-        .zip(&paths)
-        .map(|(s, p)| (s.as_str(), p.as_path()))
-        .collect();
-    let mut builder = match design.lang {
-        Language::Sv => Simulator::from_sv_sources(sources, &design.top),
-        Language::Veryl => Simulator::from_sources(sources, &design.top),
+    let (veryl_paths, sv_paths) = match design.lang {
+        Language::Sv => (&[][..], paths.as_slice()),
+        Language::Veryl => (paths.as_slice(), &[][..]),
+        Language::Mixed => (paths.as_slice(), design.sv_sources.as_slice()),
     };
-    if let Some(metadata) = metadata {
-        builder = builder.with_metadata(metadata);
+    let veryl_texts = read_sources(veryl_paths)?;
+    if mixed {
+        hash.update(&(veryl_texts.len() as u64).to_le_bytes());
     }
+    for (text, _) in &veryl_texts {
+        field(&mut hash, text.as_bytes());
+    }
+    let sv_texts = sv_sources(design, sv_paths, &mut hash)?;
+    let id = hash.finalize().to_string();
 
-    let sim = builder.four_state(true).build_interpreter()?;
-    Ok((sim, hash.finalize().to_string()))
+    // The builder is consumed by each build. Reuse the exact hashed sources
+    // even if auto has to retry with the interpreter.
+    let builder = || {
+        let mut builder = match design.lang {
+            Language::Sv => Simulator::from_sv_sources(sources(&sv_texts), &design.top),
+            Language::Veryl => Simulator::from_sources(sources(&veryl_texts), &design.top),
+            Language::Mixed => Simulator::from_mixed_sources(
+                sources(&veryl_texts),
+                sources(&sv_texts),
+                &design.top,
+            ),
+        };
+        if let Some(metadata) = &metadata {
+            builder = builder.with_metadata(metadata.clone());
+        }
+        builder.four_state(true)
+    };
+    if design.engine.use_jit(cfg!(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))? {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        match builder().build_native() {
+            Ok(sim) => return Ok(Box::new(Celox::new(sim, id)?)),
+            Err(err) if design.engine == Engine::Auto => {
+                eprintln!(
+                    "celox-cosim: note: native engine unavailable ({err}), using interpreter"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(Box::new(Celox::new(builder().build_interpreter()?, id)?))
 }
 
 #[cfg(test)]
@@ -134,20 +263,10 @@ mod tests {
 initial $display("escaped \" `ifndef FLAG `__LINE__");
 wire \signal`name ;
 "#;
-        check_sv(path, prefix).unwrap();
+        assert!(!has_directive(path, prefix).unwrap());
         for name in ["include", "ifdef", "ifndef", "define"] {
             let text = format!("{prefix}/* before */ `{name} FLAG");
-            let error = check_sv(path, &text).unwrap_err().to_string();
-            assert!(error.contains(&format!("directive `{name}")), "{error}");
-        }
-    }
-
-    #[test]
-    fn sv_rejects_unknown_macros_operators_and_trailing_backticks() {
-        for token in ["`USER_MACRO", "`timescale", "``", "`\"", "`;", "`"] {
-            let text = format!("// comment\n  {token}");
-            let error = check_sv(Path::new("example.sv"), &text).unwrap_err();
-            assert!(error.to_string().starts_with("example.sv:2:3:"), "{error}");
+            assert!(has_directive(path, &text).unwrap());
         }
     }
 

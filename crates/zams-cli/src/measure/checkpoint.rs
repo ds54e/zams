@@ -1,11 +1,18 @@
 //! Persist the small streaming accumulator for each resolved measurement.
-use super::{Kind, Reading, Result, Scaled, WindowIntegral};
+use super::{Extrema, Kind, Reading, Result, Scaled, WindowIntegral};
 
 // Unversioned accumulators could integrate a fictitious ramp across a jump.
 const VERSION: &[u8] = b"ZAMSMEAS2";
 
 fn version(readings: &[Reading]) -> &'static [u8] {
     if readings.iter().any(|r| {
+        let spec = r.accumulator.spec;
+        spec.analysis == "ac"
+            || matches!(&spec.kind, Kind::Window(op, ..) if !matches!(op.as_str(), "integ" | "avg"))
+    }) {
+        // Preserve AC gaps, extremum coordinates and scaled RMS sums.
+        b"ZAMSMEAS5"
+    } else if readings.iter().any(|r| {
         matches!(r.accumulator.spec.kind, Kind::Delay(..))
             || r.accumulator.spec.uses_scaled_window()
     }) {
@@ -63,12 +70,22 @@ pub(crate) fn encode(readings: &[Reading]) -> Result<Vec<u8>> {
                 data.extend(delta.to_le_bytes());
             }
         }
+        if r.spec.analysis == "ac" {
+            data.extend(reading.prev_defined.map(u8::from));
+        }
         if r.spec.uses_scaled_window() {
             data.push(r.window.is_some() as u8);
             if let Some(window) = &r.window {
                 for value in [window.length, window.area] {
                     data.extend(value.mantissa.to_le_bytes());
                     data.extend(i16::try_from(value.exponent)?.to_le_bytes());
+                }
+            }
+        } else if matches!(r.spec.kind, Kind::Window(..)) {
+            data.push(r.extrema.is_some() as u8);
+            if let Some(e) = r.extrema {
+                for v in [e.min.0, e.min.1, e.max.0, e.max.1] {
+                    data.extend(v.to_le_bytes());
                 }
             }
         }
@@ -124,6 +141,15 @@ pub(crate) fn restore(readings: &mut [Reading], mut data: &[u8]) -> Result<()> {
         if matches!(r.spec.kind, Kind::Delay(..)) {
             r.edge_residuals = [float(&mut data)?, float(&mut data)?];
         }
+        if r.spec.analysis == "ac" {
+            for flag in &mut reading.prev_defined {
+                *flag = match data.split_off_first() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => return Err("invalid AC measurement state".into()),
+                };
+            }
+        }
         if r.spec.uses_scaled_window() {
             r.window = match data.split_off_first() {
                 Some(0) => None,
@@ -132,6 +158,15 @@ pub(crate) fn restore(readings: &mut [Reading], mut data: &[u8]) -> Result<()> {
                     area: scaled(&mut data)?,
                 }),
                 _ => return Err("invalid measurement window".into()),
+            };
+        } else if matches!(r.spec.kind, Kind::Window(..)) {
+            r.extrema = match data.split_off_first() {
+                Some(0) => None,
+                Some(1) => Some(Extrema {
+                    min: (float(&mut data)?, float(&mut data)?),
+                    max: (float(&mut data)?, float(&mut data)?),
+                }),
+                _ => return Err("invalid measurement extrema".into()),
             };
         }
     }
@@ -250,6 +285,62 @@ mod tests {
         assert!(resumed[0].value().is_none());
         assert!(encode(&[])?.is_empty());
         restore(&mut [], &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn restart_preserves_clipped_extrema_and_scaled_rms() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        builder.node("n");
+        let circuit = builder.build()?;
+        for (op, expected) in [
+            ("max_at", 2.),
+            ("min_at", 3.5),
+            ("pp", 1.),
+            ("rms", (26_f64 / 9.).sqrt()),
+        ] {
+            let spec = Measure::parse(
+                &format!("tran m {op} v(n) from=0.5 to=3.5"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            let mut original = [spec.start(&circuit)?];
+            for (t, x) in [(0., 0.), (1., 2.), (2., 2.)] {
+                original[0].record(t, [x, 0.]);
+            }
+            let mut resumed = [spec.start(&circuit)?];
+            restore(&mut resumed, &encode(&original)?)?;
+            for rows in [&mut original, &mut resumed] {
+                rows[0].record(3.5, [1., 0.]);
+                let value = rows[0].finish()?.1;
+                assert!((value - expected).abs() < 1e-14, "{op}: {value}");
+            }
+            assert_eq!(encode(&original)?, encode(&resumed)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_preserves_a_phase_gap_before_a_nonzero_phasor() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        builder.node("n");
+        let circuit = builder.build()?;
+        let spec = Measure::parse(
+            "ac m find vp(n) at=1.5",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        let mut original = [spec.start(&circuit)?];
+        original[0].record_ac(1., [None, Some(0.)]);
+        let mut resumed = [spec.start(&circuit)?];
+        restore(&mut resumed, &encode(&original)?)?;
+        for rows in [&mut original, &mut resumed] {
+            rows[0].record_ac(2., [Some(90.), Some(0.)]);
+            assert_eq!(rows[0].finish()?.1, 90.);
+        }
+        assert_eq!(encode(&original)?, encode(&resumed)?);
         Ok(())
     }
 }

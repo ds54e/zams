@@ -1,0 +1,10 @@
+pub module Bench (
+    clk: input clock_posedge,
+    rst: input reset_async_high,
+    count: output logic<16>,
+) {
+    always_ff (clk, rst) {
+        if_reset { count = 0; }
+        else { count = count + 16'd1; }
+    }
+}

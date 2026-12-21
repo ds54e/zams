@@ -2,7 +2,7 @@
 
 This standalone Rust workspace uses only the standard library. An HDL runner
 implements `DigitalBackend` and calls `run_stdio(load)`. The loader receives
-`Design { lang, top, sources }` and returns a fresh deterministic instance.
+`Design { lang, engine, top, sources, sv_sources, include_dirs, defines }` and returns a fresh deterministic instance.
 Use `run(args, input, output, load)` for buffered streams or tests. Arguments
 exclude the executable name. The loader owns HDL compilation and source checks.
 
@@ -24,7 +24,16 @@ printf '0010101011\n0\n' |
 ## Wire contract
 
 `--protocol` prints `ZAMS_COSIM_RUNNER_V1` without loading a design.
-`--lang sv|veryl` overrides inference. `--emit-ports` prints one ANSI module
+`--lang sv|veryl|mixed` overrides inference. Mixed designs take positional
+Veryl sources and one or more `--sv-source PATH` options in compilation order.
+With no explicit language, `--sv-source` selects mixed mode.
+`-f FILE` (alias `-F`) prepends SV files, include directories and definitions from a
+filelist. Nested lists use the declaring list’s directory for both flags.
+The CLI accepts repeated `-I DIR` / `--include-dir DIR` and
+`-D NAME[=VALUE]` / `--define NAME[=VALUE]` for SV and mixed designs.
+`--engine interp|jit|auto` defaults to `auto`. The loader resolves the
+execution policy independently of the design identity.
+`--emit-ports` prints one ANSI module
 declaration. Use `--top TOP` or `-s TOP`. The bridge uses printable ASCII,
 single spaces and LF. Its first public tick is zero.
 

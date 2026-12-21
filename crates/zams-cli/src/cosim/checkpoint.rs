@@ -217,7 +217,7 @@ impl Circuit<'_> {
         } else {
             frame
         };
-        let mut fields = frame.split_whitespace();
+        let mut fields = frame.split(' ');
         let bits = fields.next().ok_or("missing checkpoint DRIVE")?;
         let matches = if self.drives.is_empty() {
             bits == "0"
@@ -256,7 +256,14 @@ impl Circuit<'_> {
         }
         if !self.io.is_empty() {
             // The pre- and post-delivery captures precede the real drive words.
-            fields.nth(1).ok_or("missing split-pad capture")?;
+            for _ in 0..2 {
+                let capture = fields.next().ok_or("missing split-pad capture")?;
+                if capture.len() != self.drives.len()
+                    || !capture.bytes().all(|b| b"01xz".contains(&b))
+                {
+                    return Err("invalid checkpoint split-pad capture".into());
+                }
+            }
         }
         self.rnm.restore_latches(&mut input, fields)?;
         for group in self.scalars.groups.iter_mut().filter(|g| !g.is_empty()) {
@@ -474,7 +481,7 @@ impl Replay {
             bridge,
             wave,
             events,
-            wire: Wire::from_bytes(bytes),
+            wire: Wire::from_checkpoint(bytes),
             temp,
         })
     }
@@ -642,6 +649,7 @@ mod tests {
         assert_ne!(key(1)?, key(1000)?);
         for (option, value) in [
             ("--digital-backend", "celox"),
+            ("--digital-engine", "jit"),
             ("--digital-bin", "/other/runner"),
             ("--sv-backend", "xezim"),
             ("--sv-bin", "iverilog"),
@@ -652,6 +660,19 @@ mod tests {
                 key(1000)?,
                 identity(&deck, "{}", Mode::Event, false, &config, 1000, &overrides)?
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_logic_preserves_all_four_states_and_rejects_unknown_tags() -> Result<()> {
+        for bit in [Logic::Low, Logic::High, Logic::X, Logic::Z] {
+            let encoded = [digit(bit) as u8];
+            assert_eq!(logic(&mut encoded.as_slice())?, bit);
+            assert_eq!(Logic::from_value(&bit.value())?, bit);
+        }
+        for mut bytes in [&b""[..], b"2", b"?", b"\xff"] {
+            assert!(logic(&mut bytes).is_err());
         }
         Ok(())
     }

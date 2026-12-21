@@ -182,9 +182,13 @@ pub(super) fn run(
         let (trace, work) = if !(traits.nl_charge || traits.nl_static || traits.osdi) {
             let (trace, work) = linear::solve(&circuit, fund, k, dt, &gains)?;
             (trace, Some(work))
-        } else if gains.iter().all(|z| z.im == 0.) {
-            let real: Vec<_> = gains.iter().map(|z| z.re).collect();
-            let (trace, work) = circuit.hb_envelope_with_work(fund, k, dt, &real)?;
+        } else if let Some((real, angle)) = iq::real_gains(deck, &gains) {
+            let (mut trace, work) = circuit.hb_envelope_with_work(fund, k, dt, &real)?;
+            if angle != 0. {
+                for frame in &mut trace {
+                    iq::rotate(frame, angle);
+                }
+            }
             (trace, Some(work))
         } else {
             let initial = circuit

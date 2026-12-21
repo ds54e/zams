@@ -106,6 +106,15 @@ fn retained_harmonics(
 pub(super) fn split_frame(bits: &str) -> Result<(&str, &str, &str)> {
     let (prefix, code) = bits.rsplit_once(' ').ok_or("missing ADC code")?;
     let (pins, strobe) = prefix.rsplit_once(' ').ok_or("missing ADC strobe")?;
+    // Check framing even when the code is not being sampled. X/Z are
+    // valid on an idle bus. The aperture requires known bits at the edge.
+    let logic = |word: &str| word.bytes().all(|b| b"01xz".contains(&b));
+    if strobe.len() != 1 || !logic(strobe) {
+        return Err("invalid ADC strobe field".into());
+    }
+    if !(1..=53).contains(&code.len()) || !logic(code) {
+        return Err("invalid ADC code field".into());
+    }
     Ok((pins, strobe, code))
 }
 
@@ -568,5 +577,15 @@ mod tests {
         for v in [sinad, sfdr, -thd] {
             assert!((v - db).abs() < 1e-7);
         }
+    }
+
+    #[test]
+    fn adc_framing_is_checked_even_with_an_idle_strobe() -> Result<()> {
+        assert_eq!(split_frame("01 0 xz")?, ("01", "0", "xz"));
+        for bad in ["0 0 ", "0 0 2", "0 00 1", "0  1", "0 0 1\r"] {
+            assert!(split_frame(bad).is_err(), "{bad:?}");
+        }
+        assert!(split_frame(&format!("0 0 {}", "1".repeat(54))).is_err());
+        Ok(())
     }
 }

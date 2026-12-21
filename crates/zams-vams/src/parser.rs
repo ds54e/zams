@@ -83,6 +83,7 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
     system_code: &'static str,
     genvars: BTreeSet<String>,
+    nesting: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -92,6 +93,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             genvars: BTreeSet::new(),
+            nesting: 0,
             errors: Vec::new(),
             system_code: if typed {
                 "VAMS-TYPE001"
@@ -105,6 +107,27 @@ impl<'a> Parser<'a> {
         self.tokens
             .get(self.pos)
             .unwrap_or_else(|| self.tokens.last().expect("lexer emits Eof"))
+    }
+
+    fn too_deep<T>(&mut self) -> Option<T> {
+        self.errors.push(Diagnostic::error(
+            "VAMS-PAR019",
+            self.peek().span,
+            "analog statement or expression nesting limit exceeded",
+        ));
+        // Do not re-enter the same production during recovery.
+        self.pos = self.tokens.len() - 1;
+        None
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.nesting >= 64 {
+            return self.too_deep();
+        }
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        result
     }
 
     fn peek_kind(&self) -> &TokenKind {
@@ -695,8 +718,14 @@ impl<'a> Parser<'a> {
                 TokenKind::Genvar => {
                     self.bump();
                     loop {
-                        let (var, _) = self.expect_ident("genvar")?;
-                        self.genvars.insert(var);
+                        let (var, span) = self.expect_ident("genvar")?;
+                        if !self.genvars.insert(var.clone()) {
+                            self.errors.push(Diagnostic::error(
+                                "VAMS-PAR017",
+                                span,
+                                format!("duplicate genvar declaration '{var}'"),
+                            ));
+                        }
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -1401,6 +1430,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_analog_stmt(&mut self) -> Option<AnalogStmt> {
+        self.nested(Self::parse_statement_body)
+    }
+
+    fn parse_statement_body(&mut self) -> Option<AnalogStmt> {
         // Keep the body in the current statement context, including any
         // enclosing if/else, even when an extra 'analog' precedes it.
         while *self.peek_kind() == TokenKind::Analog {
@@ -1641,6 +1674,32 @@ impl<'a> Parser<'a> {
                 else_branch: fallback.map(Box::new),
                 span,
             });
+        }
+        // Each case expands into a chain of if statements. Bound the
+        // combined depth even when a late item is itself another case.
+        let mut pending = vec![(fallback.as_ref()?, 1)];
+        while let Some((stmt, depth)) = pending.pop() {
+            if depth > 128 {
+                return self.too_deep();
+            }
+            match stmt {
+                AnalogStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    pending.push((then_branch, depth + 1));
+                    if let Some(no) = else_branch {
+                        pending.push((no, depth + 1));
+                    }
+                }
+                AnalogStmt::Block { stmts, .. } => {
+                    pending.extend(stmts.iter().map(|s| (s, depth + 1)))
+                }
+                AnalogStmt::Event { body, .. } => pending.push((body, depth + 1)),
+                AnalogStmt::For(header) => pending.push((&header.body, depth + 1)),
+                _ => {}
+            }
         }
         fallback
     }
@@ -1934,7 +1993,7 @@ impl<'a> Parser<'a> {
 
     // Expression parser (precedence climbing)
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.parse_ternary()
+        self.nested(Self::parse_ternary)
     }
 
     fn parse_ternary(&mut self) -> Option<Expr> {
@@ -1959,6 +2018,7 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, minimum: u8) -> Option<Expr> {
         let mut lhs = self.parse_unary()?;
+        let mut operators = 0;
         loop {
             let (op, precedence) = match self.peek_kind() {
                 TokenKind::OrOr => (BinaryOp::Or, 1),
@@ -1988,15 +2048,24 @@ impl<'a> Parser<'a> {
             if precedence < minimum {
                 break;
             }
+            operators += 1;
+            if operators > 128 {
+                return self.too_deep();
+            }
             let span = self.bump().span;
             // All binary operators associate to the left.
-            let rhs = self.parse_binary(precedence + 1)?;
+            let rhs = self.nested(|p| p.parse_binary(precedence + 1))?;
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
             };
+        }
+        // Left-associative chains grow the AST without growing the parser
+        // stack. Parentheses can join several such chains into a deeper tree.
+        if operators > 0 && !expression_fits(&lhs, 128) {
+            return self.too_deep();
         }
         Some(lhs)
     }
@@ -2011,7 +2080,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             let span = self.bump().span;
-            let mut expr = self.parse_unary()?;
+            let mut expr = self.nested(Self::parse_unary)?;
             // The sign is a separate token. Recover the exact signed minimum
             // and preserve explicit word complements such as ~4294967295.
             // A decimal point, suffix or exponent still denotes a real.
@@ -2197,13 +2266,34 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn expression_fits(expr: &Expr, depth: usize) -> bool {
+    let Some(rest) = depth.checked_sub(1) else {
+        return false;
+    };
+    let fits = |e: &Expr| expression_fits(e, rest);
+    match expr {
+        Expr::Unary { expr, .. } => fits(expr),
+        Expr::Binary { lhs, rhs, .. } => fits(lhs) && fits(rhs),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => fits(cond) && fits(then_expr) && fits(else_expr),
+        Expr::Call { args, .. } | Expr::Array(args, _) => args.iter().all(fits),
+        _ => true,
+    }
+}
+
 // Integer scalars promote to real. Nested calls have their own signatures
 // (for example a noise label can be a string).
 fn non_numeric_operand(expr: &Expr) -> Option<(Span, &'static str)> {
     match expr {
         Expr::StringLit(_, span) => Some((*span, "string")),
         Expr::Array(_, span) => Some((*span, "array")),
-        Expr::Call { name, args, .. } if crate::typed::is_unary_math(name) || name == "pow" => {
+        Expr::Call { name, args, .. }
+            if crate::typed::is_unary_math(name) || crate::typed::is_binary_math(name) =>
+        {
             args.iter().find_map(non_numeric_operand)
         }
         Expr::Unary { expr, .. } => non_numeric_operand(expr),
