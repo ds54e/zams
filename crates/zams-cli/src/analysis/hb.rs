@@ -8,12 +8,16 @@ pub(super) use sensitivity::harmonics;
 mod sp;
 pub(super) mod summary;
 use super::{Flags, LoadedDeck, Result, Table};
+use crate::wave::raw::{self, Encoding::Binary, Sample};
 use crate::{expr::scalar, four::Spectrum, measure::Signal};
-pub(crate) use autonomous::{period_estimate, pss};
+pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
+use std::path::Path;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
+    "--raw-out",
+    "-o",
     "--sp",
     "--offsets",
     "--sidebands",
@@ -48,6 +52,8 @@ pub(super) const FLAGS: &[&str] = &[
 ];
 
 pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
+                  in binary SPICE3 format for one deck point.
   --sp            Compute the driven single-tone power-wave conversion matrix.
   --offsets DF,...  Offset frequencies in Hz, 0 < DF < FUND/2 (default FUND/4).
   --sidebands M,...  Ordered distinct indices in -K..K (default +1,-1).
@@ -274,6 +280,10 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    let path = super::lti::raw_path(deck, flags)?;
+    if path.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {
+        return Err("--raw-out requires an HB spectrum or autonomous phase noise".into());
+    }
     if flags.contains_key("--flicker") && mode != "--pnoise" {
         return Err("--flicker requires HB PNoise".into());
     }
@@ -313,7 +323,11 @@ pub(super) fn run(
     }
     if auto {
         if matches!(mode, "--pnoise" | "--sens") {
-            return phase_noise::run(deck, flags, table, workers, mode == "--pnoise");
+            phase_noise::run(deck, flags, table, workers, mode == "--pnoise")?;
+            if let Some(path) = path {
+                write_phase_noise(path, table, flags)?;
+            }
+            return Ok(());
         }
         if mode != "--spectrum"
             || super::lti::sweep_override(flags)
@@ -336,7 +350,7 @@ pub(super) fn run(
             workers,
             &mut table.diagnostics,
         )?;
-        return spectrum(label, &hb, p, n, summary, table);
+        return spectrum(label, &hb, p, n, summary, table, path);
     }
     if flags.contains_key("--cross-check") || flags.contains_key("--initial-amplitude") {
         return Err("--cross-check and --initial-amplitude require autonomous HB".into());
@@ -380,7 +394,7 @@ pub(super) fn run(
         let quasiperiodic = circuit.harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)?;
         deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
         if mode == "--spectrum" {
-            return qp_spectrum(&quasiperiodic, p, n, &label, table);
+            return qp_spectrum(&quasiperiodic, p, n, &label, table, path);
         }
         Orbit::Two(quasiperiodic)
     } else {
@@ -412,7 +426,7 @@ pub(super) fn run(
             return sensitivity::report(deck, &label, &harmonics, result, floor, table);
         }
         if mode == "--spectrum" {
-            return spectrum(label, &periodic, p, n, summary, table);
+            return spectrum(label, &periodic, p, n, summary, table, path);
         }
         Orbit::One(periodic)
     };
@@ -423,6 +437,119 @@ pub(super) fn run(
     }
 }
 
+// The phase report retains round-trip precision in its leading numeric
+// fields. Source sensitivities repeat those fields for each source.
+fn write_phase_noise(path: &Path, table: &Table, flags: &Flags) -> Result<()> {
+    let repeats = flags.get("--sens").map_or(1, |s| s.split(',').count());
+    let explicit_psd = table.columns.get(3).is_some_and(|s| s == "phase_psd");
+    let mut samples = Vec::new();
+    for row in table.rows.lines().step_by(repeats) {
+        let mut fields = row.trim_start_matches([',', '[']).split(',');
+        let hz = fields.next().ok_or("missing phase noise offset")?.parse()?;
+        let db = match fields.next().ok_or("missing phase noise level")? {
+            "null" => f64::NEG_INFINITY,
+            level => level.parse()?,
+        };
+        let psd = if explicit_psd {
+            fields.nth(1).ok_or("missing phase PSD")?.parse()?
+        } else {
+            // L(df) is half the one-sided phase PSD.
+            2. * 10f64.powf(db / 10.)
+        };
+        samples.push([Sample::Real(hz), Sample::Real(psd), Sample::Real(db)]);
+    }
+    let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
+    let plot = raw::pnoise_plot("Zams periodic phase noise", Binary, &rows);
+    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+}
+
+pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
+    let Some(path) = super::lti::raw_path(deck, &flags)?.map(Path::to_owned) else {
+        return autonomous::pss(deck, flags);
+    };
+    period_estimate(&mut flags)?;
+    let (label, hb, (p, n)) = autonomous::solve(
+        deck,
+        &deck.circuit()?,
+        &flags,
+        crate::analysis::threads(&flags)?,
+        &mut std::io::stderr().lock(),
+    )?;
+    let waveform = write_orbit(&path, &label, &hb, p, n)?;
+    let swing = waveform
+        .iter()
+        .map(|&(_, x)| x)
+        .fold(f64::NEG_INFINITY, f64::max)
+        - waveform
+            .iter()
+            .map(|&(_, x)| x)
+            .fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e}",
+        hb.frequency_hz.recip(),
+        hb.frequency_hz,
+        swing / 2.
+    );
+    crate::periodic::write_pss(&flags, label, waveform.into_iter())
+}
+
+fn write_orbit(
+    path: &Path,
+    label: &str,
+    hb: &HarmonicBalance,
+    p: Node,
+    n: Node,
+) -> Result<Vec<(f64, f64)>> {
+    let bins: Vec<_> = hb
+        .harmonics
+        .iter()
+        .map(|block| differential(block, p, n))
+        .collect();
+    let period = hb.frequency_hz.recip();
+    let count = (16 * hb.fft_size).max(256);
+    let mut waveform = Vec::with_capacity(count + 1);
+    for i in 0..count {
+        let phase = i as f64 / count as f64;
+        let value = bins
+            .iter()
+            .enumerate()
+            .skip(1)
+            .fold(bins[0].re, |sum, (h, z)| {
+                let (sin, cos) = (std::f64::consts::TAU * h as f64 * phase).sin_cos();
+                sum + 2. * (cos * z.re - sin * z.im)
+            });
+        waveform.push((period * phase, value));
+    }
+    waveform.push((period, waveform[0].1));
+    let samples: Vec<_> = waveform
+        .iter()
+        .map(|&(t, x)| [Sample::Real(t), Sample::Real(x)])
+        .collect();
+    let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
+    let label = label.replace(' ', "");
+    let signals = [label.as_str()];
+    let plot = raw::pss_plot("Zams periodic steady state", Binary, &signals, &rows);
+    raw::write_raw_plots_atomic(path, &[plot])?;
+    Ok(waveform)
+}
+
+fn write_spectrum(
+    path: &Path,
+    label: &str,
+    bins: impl Iterator<Item = (f64, Complex64)>,
+) -> Result<()> {
+    // Use the original normalized coefficients, before positive-frequency
+    // bins are doubled for the peak-amplitude table.
+    let samples: Vec<_> = bins
+        .map(|(hz, z)| [Sample::Real(hz), Sample::Complex(z.re, z.im)])
+        .collect();
+    let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
+    let label = label.replace(' ', "");
+    let probes = [label.as_str()];
+    let plot = raw::hb_plot("Zams harmonic balance", Binary, &probes, &rows);
+    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+}
+
 fn spectrum(
     label: String,
     hb: &HarmonicBalance,
@@ -430,6 +557,7 @@ fn spectrum(
     n: Node,
     summary: bool,
     table: &mut Table,
+    path: Option<&Path>,
 ) -> Result<()> {
     let bins: Vec<_> = hb
         .harmonics
@@ -439,6 +567,16 @@ fn spectrum(
         .collect();
     let ac_peak = bins[1..].iter().map(|z| z.abs()).fold(0., f64::max);
     let spectrum = Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?;
+    if let Some(path) = path {
+        write_spectrum(
+            path,
+            &spectrum.label,
+            hb.harmonics
+                .iter()
+                .enumerate()
+                .map(|(h, block)| (h as f64 * hb.frequency_hz, differential(block, p, n))),
+        )?;
+    }
     if summary {
         summary::distortion(table, &spectrum)
     } else {
@@ -470,6 +608,7 @@ fn qp_spectrum(
     n: Node,
     label: &str,
     table: &mut Table,
+    path: Option<&Path>,
 ) -> Result<()> {
     let [first, second] = orbit.frequencies_hz;
     table.columns(
@@ -486,10 +625,17 @@ fn qp_spectrum(
         .map(String::from),
     )?;
     let probe = quoted(label, table.json);
-    for (&(a, b), block) in orbit.indices.iter().zip(&orbit.harmonics) {
+    let bins = orbit
+        .indices
+        .iter()
+        .zip(&orbit.harmonics)
+        .map(|(&(a, b), block)| {
+            let hz = f64::from(a).mul_add(first, f64::from(b) * second);
+            (a, b, hz, differential(block, p, n))
+        });
+    for (a, b, hz, coefficient) in bins.clone() {
         let dc = (a, b) == (0, 0);
-        let z = differential(block, p, n) * if dc { 1. } else { 2. };
-        let hz = f64::from(a).mul_add(first, f64::from(b) * second);
+        let z = coefficient * if dc { 1. } else { 2. };
         let amp = if dc { z.re } else { z.abs() };
         if !amp.is_finite() {
             return Err("non-finite QP HB spectrum".into());
@@ -503,6 +649,9 @@ fn qp_spectrum(
             "{probe},{a},{b},{hz},{},{},{amp},{phase}",
             z.re, z.im
         ));
+    }
+    if let Some(path) = path {
+        write_spectrum(path, label, bins.map(|(_, _, hz, z)| (hz, z)))?;
     }
     Ok(())
 }
@@ -782,4 +931,43 @@ pub(super) fn rf_noise(
     let [p, n] = &deck.rf.ports[1].pins;
     let label = format!("v({p},{n})");
     noise::run(deck, flags, table, workers, &label, true)
+}
+
+#[test]
+fn raw_pss_orbit_closes_on_the_first_sample() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let input = dir.0.join("lc.sp");
+    std::fs::write(
+        &input,
+        "Parallel LC oscillator
+L1 tank 0 50n
+C1 tank 0 200p
+Rloss tank 0 1meg
+Blimit tank 0 I=-2u*v(tank)+1.3333333333333333u*v(tank)*v(tank)*v(tank)
+.hb auto 50meg 15 v(tank)
+.end",
+    )?;
+    let flags = Flags::new();
+    let deck = crate::deck::load_deck(&input, &flags)?;
+    let export = |workers| -> Result<_> {
+        let path = dir.0.join(format!("orbit-{workers}.raw"));
+        let (label, hb, (p, n)) =
+            autonomous::solve(&deck, &deck.circuit()?, &flags, workers, &mut Vec::new())?;
+        let wave = write_orbit(&path, &label, &hb, p, n)?;
+        assert_eq!(wave[0].0, 0.);
+        assert_eq!(wave.last().unwrap(), &(hb.frequency_hz.recip(), wave[0].1));
+        assert!(wave[0].1 > 0.9);
+        let bytes = std::fs::read(path)?;
+        let (header, data) = bytes.split_at(bytes.len() - wave.len() * 16);
+        let header = std::str::from_utf8(header)?;
+        assert!(header.contains("Plotname: Periodic Steady State Analysis\nFlags: real\n"));
+        assert!(header.ends_with("\t0\ttime\ttime\n\t1\tv(tank)\tvoltage\nBinary:\n"));
+        for (point, (t, x)) in data.as_chunks::<16>().0.iter().zip(wave) {
+            assert_eq!(point[..8], t.to_le_bytes());
+            assert_eq!(point[8..], x.to_le_bytes());
+        }
+        Ok(bytes)
+    };
+    assert_eq!(export(1)?, export(4)?);
+    Ok(())
 }

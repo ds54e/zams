@@ -1,13 +1,21 @@
-//! Zero-delay Celox peer. The shared harness owns the wire protocol, input
-//! history and the validated DRIVE journal, including fresh loads on restore.
+//! Zero-delay Celox peer. Both transports share the same elaboration,
+//! combinational settling and simultaneous edge dispatch.
+mod cli;
 mod sources;
+mod v2;
 
 use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,
     SignalRef, SimBackend, Simulator, VariableKind,
 };
 use std::process::ExitCode;
-use zams_cosim_runner_core::{run_stdio, DigitalBackend, Direction, Edges, Logic, Port, Result};
+use zams_cosim_runner_core::{DigitalBackend, Direction, Edges, Logic, Port, Result};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    V1,
+    V2,
+}
 
 struct Trigger<Event> {
     pin: usize,
@@ -33,16 +41,19 @@ struct Celox<B: SimBackend> {
     sim: Simulator<B>,
     ports: Vec<Port>,
     signals: Vec<SignalRef>,
+    real: Vec<bool>,
     triggers: Vec<Trigger<B::Event>>,
     moves: Vec<(B::Event, Edge)>,
     internal: Vec<InternalClock>,
-    data_pins: Vec<(usize, u64)>,
+    data_pins: Vec<usize>,
+    previous_data: Vec<u64>,
 }
 
 impl<B: SimBackend> Celox<B> {
-    fn new(sim: Simulator<B>, id: String) -> Result<Self> {
+    fn new(sim: Simulator<B>, id: String, protocol: Protocol) -> Result<Self> {
         let mut ports = Vec::new();
         let mut signals = Vec::new();
+        let mut real = Vec::new();
         let mut triggers = Vec::new();
         let mut data_pins = Vec::new();
         let events = sim.event_edges();
@@ -59,14 +70,19 @@ impl<B: SimBackend> Celox<B> {
                 }
                 _ => continue,
             };
+            let is_real = s.info.type_kind == PortTypeKind::Real;
+            if protocol == Protocol::V1 && (is_real || s.info.width > 64) {
+                return Err(format!("expected 1..64 packed logic bits on {}", s.name).into());
+            }
             if !s.info.array_dims.is_empty()
-                || !(1..=64).contains(&s.info.width)
+                || s.info.width == 0
+                || (is_real && s.info.width != 64)
                 || matches!(
                     s.info.type_kind,
-                    PortTypeKind::Real | PortTypeKind::ShortReal | PortTypeKind::String
+                    PortTypeKind::ShortReal | PortTypeKind::String
                 )
             {
-                return Err(format!("expected 1..64 packed logic bits on {}", s.name).into());
+                return Err(format!("unsupported port type on {}", s.name).into());
             }
             if direction == Direction::Input {
                 match sim.try_event(&s.name) {
@@ -82,13 +98,14 @@ impl<B: SimBackend> Celox<B> {
                                 || events[event.id()].kind == Some(DomainKind::ResetAsyncLow),
                         });
                     }
-                    Err(AddrLookupError::NotAnEvent { .. }) => data_pins.push((ports.len(), 0)),
+                    Err(AddrLookupError::NotAnEvent { .. }) => data_pins.push(ports.len()),
                     Err(e) => return Err(e.into()),
                 }
             }
             signals.push(s.signal);
+            real.push(is_real);
             ports.push(Port {
-                width: s.info.width as u32,
+                width: u32::try_from(s.info.width)?,
                 name: s.name,
                 direction,
             });
@@ -97,8 +114,10 @@ impl<B: SimBackend> Celox<B> {
         Ok(Self {
             id,
             sim,
+            previous_data: vec![0; ports.len()],
             ports,
             signals,
+            real,
             triggers,
             moves: Vec::new(),
             internal,
@@ -185,29 +204,22 @@ fn check_runtime_events(events: Vec<RuntimeEvent>) -> Result<()> {
     Ok(())
 }
 
-impl<B: SimBackend> DigitalBackend for Celox<B> {
-    fn design_id(&self) -> &str {
-        &self.id
-    }
-
-    fn ports(&self) -> &[Port] {
-        &self.ports
-    }
-
-    fn settle(&mut self, inputs: &[u64]) -> Result<()> {
+impl<B: SimBackend> Celox<B> {
+    fn settle_with(
+        &mut self,
+        guard: bool,
+        set: impl Fn(&mut Simulator<B>, SignalRef, usize),
+    ) -> Result<()> {
         // A gated clock may also depend on ordinary data. Check data changes
         // with the triggers held at their previous levels, even if a clock
         // moves in this same delivery. Only edges() can run derived domains.
-        let guard = !self.internal.is_empty()
-            && self.data_pins.iter().any(|&(pin, old)| old != inputs[pin]);
         if guard {
             for clock in &mut self.internal {
                 clock.before = clock.level(self.sim.backend_ref())?;
             }
         }
-        for (pin, old) in &mut self.data_pins {
-            *old = inputs[*pin];
-            self.sim.set(self.signals[*pin], *old);
+        for &pin in &self.data_pins {
+            set(&mut self.sim, self.signals[pin], pin);
         }
         if guard {
             self.sim.eval_comb()?;
@@ -223,22 +235,22 @@ impl<B: SimBackend> DigitalBackend for Celox<B> {
             }
         }
         for trigger in &self.triggers {
-            self.sim.set(self.signals[trigger.pin], inputs[trigger.pin]);
+            set(&mut self.sim, self.signals[trigger.pin], trigger.pin);
         }
         self.sim.eval_comb()?;
         check_runtime_events(self.sim.drain_runtime_events())
     }
 
-    fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
+    fn commit_levels(&mut self, first: bool, levels: impl Fn(usize) -> (bool, bool)) -> Result<()> {
         self.moves.clear();
         for trigger in &self.triggers {
             let pin = trigger.pin;
-            let edge = if edges.rising(pin) {
-                Edge::Rising
-            } else if edges.falling(pin) || (trigger.async_low && edges.async_reset(pin, false)) {
-                Edge::Falling
-            } else {
-                continue;
+            let (old, new) = levels(pin);
+            let edge = match (old, new) {
+                (false, true) => Edge::Rising,
+                (true, false) => Edge::Falling,
+                (false, false) if first && trigger.async_low => Edge::Falling,
+                _ => continue,
             };
             // settle() already exposed the new levels for --split. Celox
             // detects transitions from stored levels, so re-arm just these
@@ -252,6 +264,34 @@ impl<B: SimBackend> DigitalBackend for Celox<B> {
             check_runtime_events(self.sim.drain_runtime_events())?;
         }
         Ok(())
+    }
+}
+
+impl<B: SimBackend> DigitalBackend for Celox<B> {
+    fn design_id(&self) -> &str {
+        &self.id
+    }
+
+    fn ports(&self) -> &[Port] {
+        &self.ports
+    }
+
+    fn settle(&mut self, inputs: &[u64]) -> Result<()> {
+        let guard = !self.internal.is_empty()
+            && self
+                .data_pins
+                .iter()
+                .any(|&pin| self.previous_data[pin] != inputs[pin]);
+        if guard {
+            self.previous_data.copy_from_slice(inputs);
+        }
+        self.settle_with(guard, |sim, signal, pin| sim.set(signal, inputs[pin]))
+    }
+
+    fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
+        self.commit_levels(edges.first, |pin| {
+            (edges.previous[pin] != 0, edges.current[pin] != 0)
+        })
     }
 
     fn output(&self, port: usize) -> Result<Logic> {
@@ -276,7 +316,7 @@ const CELOX_WALK_STACK_BYTES: usize = 16 * 1024 * 1024;
 fn main() -> ExitCode {
     let runner = std::thread::Builder::new()
         .stack_size(CELOX_WALK_STACK_BYTES)
-        .spawn(|| run_stdio(sources::compile).map_err(|e| e.to_string()));
+        .spawn(|| cli::run().map_err(|e| e.to_string()));
     let result = runner.map_err(|e| e.to_string()).and_then(|thread| {
         thread
             .join()

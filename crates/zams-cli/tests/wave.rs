@@ -7,8 +7,9 @@ use zams_cli::xwf2::Writer;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
-struct Fixture(PathBuf);
-impl Fixture {
+type Fixture = WaveFixture<false>;
+struct WaveFixture<const FLAT: bool>(PathBuf);
+impl<const FLAT: bool> WaveFixture<FLAT> {
     fn new() -> Self {
         // The GTKWave compiler runs in a different working directory.
         Self(std::path::absolute(test_dir::create("xwf2 wave")).unwrap())
@@ -21,12 +22,16 @@ impl Fixture {
         .unwrap()
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .arg("wave")
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap()
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.arg("wave").args(args);
+        if FLAT
+            && args
+                .windows(2)
+                .any(|p| matches!(p, ["--format", "fst" | "vcd"]))
+        {
+            cmd.args(["--trace-layout", "flat"]);
+        }
+        cmd.current_dir(&self.0).output().unwrap()
     }
     fn success(&self, args: &[&str]) -> Vec<u8> {
         let o = self.run(args);
@@ -34,7 +39,7 @@ impl Fixture {
         o.stdout
     }
 }
-impl Drop for Fixture {
+impl<const FLAT: bool> Drop for WaveFixture<FLAT> {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -50,6 +55,8 @@ fn invalid_wave_inputs_fail_with_a_single_diagnostic_and_no_report() {
     w.finish().unwrap();
     f.writer("empty", &["time_s", "rail"]).finish().unwrap();
     fs::write(f.0.join("zero"), []).unwrap();
+    fs::write(f.0.join("legacy1"), b"XEZIMWF1").unwrap();
+    fs::write(f.0.join("legacy2"), b"XEZIMWF2").unwrap();
     for (cmd, options) in [
         ("eye", &["--ui", "1"][..]),
         ("fft", &["--sample-rate", "1"]),
@@ -67,6 +74,8 @@ fn invalid_wave_inputs_fail_with_a_single_diagnostic_and_no_report() {
         let flags = [options, &["--probe", "rail"]].concat();
         check("empty", &flags, "empty waveform");
         check("zero", &flags, "empty or truncated");
+        check("legacy1", &flags, "expected ZAMSWF2");
+        check("legacy2", &flags, "expected ZAMSWF2");
         check("flat", options, "missing --probe");
         check(
             "flat",
@@ -308,7 +317,7 @@ fn slice_and_export_preserve_window_endpoints_and_runs() {
     );
     assert_eq!(
         fs::read(f.0.join("b.csv")).unwrap(),
-        b"time_s,v(out),step\n2,3,1\n2,3,2\n"
+        b"run,step,time_s,v(out)\n0,1,2,3\n1,2,2,3\n"
     );
     for args in [
         vec!["slice", "a", "--out", "a"],
@@ -336,7 +345,7 @@ fn export_selects_each_physical_column_once_across_runs() {
     let csv = f.success(&["export", "a", "--format", "csv", "--probe", probes]);
     assert_eq!(
         csv,
-        b"time_s,\"v(x,y)\",v(A.out),step,v(a.out)\n0,6,3,1,5\n0,6,4,1,5\n0,6,3,2,5\n0,6,4,2,5\n"
+        b"run,step,time_s,\"v(x,y)\",v(A.out),v(a.out)\n0,1,0,6,3,5\n0,1,0,6,4,5\n1,2,0,6,3,5\n1,2,0,6,4,5\n"
     );
     let fst = |selection| {
         f.success(&[
@@ -378,14 +387,14 @@ fn export_includes_decimal_tick_bounds_without_rounding_neighboring_cuts() {
     assert_eq!(
         csv("11ps", "21ps"),
         format!(
-            "time_s,v(out)\n{0},1\n{1},2\n{1},3\n{first},5\n{last},6\n",
+            "run,time_s,v(out)\n0,{0},1\n0,{1},2\n0,{1},3\n1,{first},5\n1,{last},6\n",
             11e-12, 21e-12
         )
         .as_bytes()
     );
     assert_eq!(
         csv("1.1000000000000002e-11", "2.0999999999999996e-11"),
-        b"time_s,v(out)\n"
+        b"run,time_s,v(out)\n"
     );
     f.success(&[
         "export", "a", "--format", "fst", "--run", "1", "--start", "11ps", "--end", "21ps",
@@ -1329,8 +1338,11 @@ fn soa_uses_recorded_ground_samples_including_differential_probes() {
 mod cdr;
 #[path = "wave/eye.rs"]
 mod eye;
-#[path = "wave/fst.rs"]
-mod fst;
+mod fst {
+    // The binary oracles use the legacy zams.* names and wire-first handles.
+    type Fixture = super::WaveFixture<true>;
+    include!("wave/fst.rs");
+}
 #[path = "wave/raw.rs"]
 mod raw;
 
@@ -1366,13 +1378,25 @@ fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {
         vcd,
         format!(
             "$timescale 1fs $end\n$scope module cosim $end\n\
-         $var wire 1 s1 \\d(pin[1]) $end\n$var real 64 s2 \\v(mid) $end\n\
+         $scope module analog $end\n$var real 64 s2 \\v(mid) $end\n$upscope $end\n\
+         $scope module digital $end\n$var wire 1 s1 \\pin[1] $end\n$upscope $end\n\
          $upscope $end\n$enddefinitions $end\n#0\nxs1\nr1.25e-1 s2\n\
          #{}\n0s1\n#{}\n1s1\n0s1\nzs1\n#{}\nr-2.5e-1 s2\n#{}\n1s1\nr5e-1 s2\n",
             ps * 1000 + 125,
             ps * 1000 + 500,
             (ps + 1) * 1000,
             (ps + 2) * 1000
+        )
+    );
+    let flat = run(&["--trace-layout", "flat"]);
+    assert!(flat.status.success());
+    assert_eq!(
+        String::from_utf8(flat.stdout).unwrap(),
+        format!(
+            "$timescale 1fs $end\n$scope module cosim $end\n\
+             $var wire 1 s1 \\d(pin[1]) $end\n$var real 64 s2 \\v(mid) $end\n\
+             $upscope $end\n$enddefinitions $end\n{}",
+            vcd.split_once("$enddefinitions $end\n").unwrap().1
         )
     );
     // Removing one fixed-point LSB leaves the VCD projection identical.
@@ -1506,18 +1530,31 @@ fn export_escapes_trace_names_and_quotes_original_csv_labels() {
             "{vcd}"
         );
     }
-    let vars = encoded.map(|name| (name, zams_cli::fst::Kind::Real));
-    let mut expected = Cursor::new(Vec::new());
-    let mut writer = zams_cli::fst::Writer::new(&mut expected, &vars).unwrap();
-    writer.row(0, &[1., 2., 3.]).unwrap();
-    writer.finish().unwrap();
-    for extra in [&[][..], &["--events", "edges"]] {
-        let args = ["export", "a", "--format", "fst", "--out", "a.fst"];
-        f.success(&[&args[..], extra].concat());
-        assert_eq!(
-            fs::read(f.0.join("a.fst")).unwrap(),
-            expected.get_ref().as_slice()
-        );
+    use zams_cli::fst::{Decl::*, Kind::Real, Writer as Fst};
+    for layout in [&[][..], &["--trace-layout", "flat"]] {
+        let mut expected = Cursor::new(Vec::new());
+        let mut writer = if layout.is_empty() {
+            Fst::new_scoped(
+                &mut expected,
+                [Scope("cosim"), Scope("analog")]
+                    .into_iter()
+                    .chain(encoded.map(|name| Var(name, Real)))
+                    .chain([Upscope, Upscope]),
+            )
+        } else {
+            Fst::new(&mut expected, &encoded.map(|name| (name, Real)))
+        }
+        .unwrap();
+        writer.row(0, &[1., 2., 3.]).unwrap();
+        writer.finish().unwrap();
+        for extra in [&[][..], &["--events", "edges"]] {
+            let args = ["export", "a", "--format", "fst", "--out", "a.fst"];
+            f.success(&[&args[..], extra, layout].concat());
+            assert_eq!(
+                fs::read(f.0.join("a.fst")).unwrap(),
+                expected.get_ref().as_slice()
+            );
+        }
     }
 }
 
@@ -2036,38 +2073,55 @@ fn sar_fft_256_preserves_phase_and_one_sided_power_across_xwf2_blocks() {
 
 #[test]
 fn xwf2_fst_export_preserves_sar_codes_and_clock_across_blocks() {
-    use zams_cli::fst::{Kind, Writer as Fst};
+    use zams_cli::fst::{Decl::*, Kind::*, Writer as Fst};
     let (f, codes) = sar_recording();
-    assert!(f
-        .success(&[
-            "export",
-            "sar.xwf2",
-            "--run",
-            "1",
-            "--probe",
-            "code,d(clk)",
-            "--start",
-            "0.5u",
-            "--end",
-            "256.5u",
-            "--format",
-            "fst",
-            "--out",
-            "sar.fst",
-        ])
-        .is_empty());
-    let vars = [("code", Kind::Real), ("d(clk)", Kind::Wire)];
-    let mut expected = Cursor::new(Vec::new());
-    let mut writer = Fst::new(&mut expected, &vars).unwrap();
-    for (i, code) in codes.into_iter().enumerate() {
-        writer
-            .row((i as u64 + 1) * 1_000_000_000, &[code, (i % 2) as f64])
-            .unwrap();
+    let args = [
+        "export",
+        "sar.xwf2",
+        "--run",
+        "1",
+        "--probe",
+        "code,d(clk)",
+        "--start",
+        "0.5u",
+        "--end",
+        "256.5u",
+        "--format",
+        "fst",
+        "--out",
+        "sar.fst",
+    ];
+    for layout in [&[][..], &["--trace-layout", "flat"]] {
+        assert!(f.success(&[&args[..], layout].concat()).is_empty());
+        let mut expected = Cursor::new(Vec::new());
+        let mut writer = if layout.is_empty() {
+            Fst::new_scoped(
+                &mut expected,
+                [
+                    Scope("cosim"),
+                    Scope("analog"),
+                    Var("code", Real),
+                    Upscope,
+                    Scope("digital"),
+                    Var("clk", Wire),
+                    Upscope,
+                    Upscope,
+                ],
+            )
+        } else {
+            Fst::new(&mut expected, &[("code", Real), ("d(clk)", Wire)])
+        }
+        .unwrap();
+        for (i, &code) in codes.iter().enumerate() {
+            writer
+                .row((i as u64 + 1) * 1_000_000_000, &[code, (i % 2) as f64])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let actual = fs::read(f.0.join("sar.fst")).unwrap();
+        assert_eq!(actual.len(), expected.get_ref().len());
+        assert!(actual == expected.into_inner());
     }
-    writer.finish().unwrap();
-    let actual = fs::read(f.0.join("sar.fst")).unwrap();
-    assert_eq!(actual.len(), expected.get_ref().len());
-    assert!(actual == expected.into_inner());
 }
 
 #[test]

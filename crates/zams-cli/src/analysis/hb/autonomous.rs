@@ -1,6 +1,7 @@
 //! Free-running HB, phase-referenced reconstruction and independent time-domain checks.
 use super::{differential, parse_signal, prepare, Flags, LoadedDeck, Result};
 use std::{f64::consts::TAU, io::Write};
+use zams_api::AmsError;
 use zams_solve::{
     floquet::{AutonomousOrbit, AutonomousShooting, Boundary, PeriodicOrbit, Shooting, WarmStart},
     AutoHb, Circuit, Complex64, Config, HarmonicBalance, Method, Node, Simulator, GROUND,
@@ -9,6 +10,13 @@ use zams_solve::{
 type Probe = (Node, Node);
 const SHOOT_ATOL: f64 = 1e-12;
 const SHOOT_RTOL: f64 = 1e-7;
+
+fn is_autonomous_hb_retryable(error: &AmsError) -> bool {
+    matches!(error, AmsError::ProtocolViolation(s) if
+        s.starts_with("autonomous HB Newton")
+            || s.starts_with("amplitude ladder failed")
+            || s == "periodic GMRES failed to converge")
+}
 
 pub(super) fn solve(
     deck: &LoadedDeck,
@@ -40,10 +48,7 @@ pub(super) fn solve(
     // Newton brackets. This matters near very narrow crystal resonances.
     if !flags.contains_key("--initial-amplitude") {
         for step in 1..=16 {
-            if !matches!(&result, Err(zams_api::AmsError::ProtocolViolation(s)) if
-                s.starts_with("autonomous HB Newton") || s.starts_with("amplitude ladder failed")
-                || s == "periodic GMRES failed to converge")
-            {
+            if !result.as_ref().is_err_and(is_autonomous_hb_retryable) {
                 break;
             }
             result = circuit.harmonic_balance_auto(AutoHb {
@@ -173,7 +178,7 @@ fn shoot(
     // converged correction tolerance. Replay and spectral limits still apply.
     for factor in [4., 16., 64.] {
         if count <= 1024
-            || !matches!(&shot, Err(zams_api::AmsError::ProtocolViolation(s))
+            || !matches!(&shot, Err(AmsError::ProtocolViolation(s))
             if s.starts_with("autonomous shooting did not close"))
         {
             break;
@@ -351,6 +356,25 @@ fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)
         return Err(format!("autonomous Floquet check failed: phase multiplier {phase_mu:?}, transverse radius {radius:e}").into());
     }
     Ok((phase_mu, radius))
+}
+
+#[test]
+fn autonomous_hb_retries_only_selected_solver_failures() {
+    for message in [
+        "autonomous HB Newton failed",
+        "amplitude ladder failed near 0.1 V",
+        "periodic GMRES failed to converge",
+    ] {
+        assert!(is_autonomous_hb_retryable(&AmsError::ProtocolViolation(
+            message.into()
+        )));
+    }
+    assert!(!is_autonomous_hb_retryable(&AmsError::ProtocolViolation(
+        "periodic GMRES failed to converge: unrelated context".into()
+    )));
+    assert!(!is_autonomous_hb_retryable(&AmsError::InvalidTime(
+        "autonomous HB Newton failed"
+    )));
 }
 
 #[test]

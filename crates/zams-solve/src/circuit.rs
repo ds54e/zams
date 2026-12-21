@@ -49,7 +49,9 @@ pub use tline::{DelayTap, Tline};
 #[path = "diagnosis.rs"]
 mod diagnosis;
 use diagnosis::Kvl;
-pub use diagnosis::{ConflictTerm, ConstraintAnalysis, IdealConflict, SourceLine};
+pub use diagnosis::{
+    ConflictTerm, ConstraintAnalysis, IdealConflict, InitialDcEvidence, SourceLine,
+};
 #[path = "dc.rs"]
 mod dc;
 #[cfg_attr(
@@ -2394,7 +2396,7 @@ impl CircuitBuilder {
         let mut gmin_nodes = Vec::new();
         if traits.nonlinear() || !self.devices.is_empty() {
             gmin_nodes.extend(self.names.values().copied());
-            gmin_nodes.extend(self.private_nodes);
+            gmin_nodes.extend_from_slice(&self.private_nodes);
             gmin_nodes.extend(
                 self.diodes
                     .iter()
@@ -2620,6 +2622,7 @@ impl CircuitBuilder {
             damping_devices: self.damping_devices,
             smooth: self.smooth,
             physical_unknowns,
+            private_nodes: self.private_nodes,
             caps: self.caps,
             shorts: vec![],
             names: self.names,
@@ -2848,6 +2851,7 @@ struct Core {
     recipes: Arc<[(osdi::ArenaRecipe, zams_osdi::PurityReport)]>,
     checkpoint_key: std::sync::OnceLock<Result<(u64, u64)>>,
     physical_unknowns: usize,
+    private_nodes: Vec<Node>,
     caps: Vec<(Node, Node)>,
     shorts: Vec<(Node, Node)>,
     names: BTreeMap<String, Node>,
@@ -7379,7 +7383,7 @@ struct Workspace {
     rhs: Vec<f64>,
     injection_tails: InjectionTails,
 }
-// Coordinate stencils are shared by assembly and the failure-only structural check.
+// Coordinate stencils are shared by assembly and structural diagnostics.
 #[derive(Debug)]
 enum SwitchStamp<T> {
     Conductance([T; 4]),
@@ -7438,14 +7442,24 @@ impl ContactStencils {
             diodes: pn,
         }
     }
-    fn flow_pattern(&self, core: &Core) -> Matrix {
+    // Assembly needs slots for every future drive. Only an InitialDc witness
+    // can discard the open legs before merging them with other stamps.
+    fn flow_pattern(&self, core: &Core, initial: Option<&Circuit>) -> Matrix {
         let mut pattern = core.g.clone();
+        for (i, legs) in self.drivers.iter().enumerate() {
+            let conductances = initial.map(|c| c.drivers[i].conductances(0.));
+            for (side, st) in legs.iter().enumerate() {
+                if conductances.is_none_or(|g| g[side] > 0.) {
+                    for &(row, col) in st {
+                        stamp(&mut pattern, row, col, 1.);
+                    }
+                }
+            }
+        }
         for st in self
-            .drivers
+            .switches
             .iter()
-            .flatten()
-            .map(|st| st.as_slice())
-            .chain(self.switches.iter().map(SwitchStamp::entries))
+            .map(SwitchStamp::entries)
             .chain(self.diodes.iter().map(|st| st.as_slice()))
         {
             for &(i, j) in st {
@@ -7477,7 +7491,10 @@ impl ContactStencils {
                 }
             }
         }
-        for p in &core.norton_ports {
+        for (i, p) in core.norton_ports.iter().enumerate() {
+            if initial.is_some_and(|c| !c.initial_norton_connected(i)) {
+                continue;
+            }
             for (row, col) in p.stencil() {
                 stamp(&mut pattern, row, col, 1.);
             }
@@ -7549,7 +7566,7 @@ impl Workspace {
     ) -> Self {
         let (g, q) = (&core.g, &core.q.lin);
         let stencils = ContactStencils::new(core, switches, drivers);
-        let mut pattern = stencils.flow_pattern(core);
+        let mut pattern = stencils.flow_pattern(core, None);
         let ContactStencils {
             drivers: ds,
             switches: sw,
@@ -10215,6 +10232,10 @@ impl Circuit {
     }
     pub(crate) fn norton_ports(&self) -> &[NortonPort] {
         &self.core.norton_ports
+    }
+    fn initial_norton_connected(&self, index: usize) -> bool {
+        // Neither publication conductance nor injected current fixes voltage.
+        self.norton_drives[index].at(0.).0 > 0.
     }
     pub fn driver(&self, i: usize) -> &SsL2e {
         &self.drivers[i]

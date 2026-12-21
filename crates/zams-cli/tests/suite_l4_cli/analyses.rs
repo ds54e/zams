@@ -146,6 +146,30 @@ fn mc_replays_the_seed_and_solves_every_draw() {
     };
     let first = sample("123", "0.05", "json");
     assert_eq!(first, sample("123", "0.05", "json"));
+    let explicit = run(
+        "mc",
+        "divider.sp",
+        "v(out)",
+        &[
+            "--analysis",
+            "op",
+            "--source",
+            "Vbias",
+            "--mean",
+            "0.75",
+            "--sigma",
+            "0.05",
+            "--runs",
+            "8",
+            "--seed",
+            "123",
+            "--format",
+            "json",
+            "--jobs",
+            "auto",
+        ],
+    );
+    assert_eq!(first, success(explicit));
     assert_ne!(first, sample("124", "0.05", "json"));
     let data = json::parse(&first);
     let rows = data["rows"].array();

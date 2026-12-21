@@ -13,6 +13,20 @@ pub(super) struct ScalarRequest<'a> {
 }
 
 impl<'a> ScalarRequest<'a> {
+    fn measurement_analysis(analysis: &str) -> &str {
+        if analysis == "op" {
+            "dc"
+        } else {
+            analysis
+        }
+    }
+
+    pub(super) fn has_measures(&self, deck: &LoadedDeck) -> bool {
+        deck.measures
+            .iter()
+            .any(|m| m.analysis == Self::measurement_analysis(self.analysis))
+    }
+
     pub(super) fn new(analysis: &'a str, deck: &LoadedDeck, flags: &'a Flags) -> Result<Self> {
         let selected = flags.get("--probe");
         let mut probes = Vec::new();
@@ -45,8 +59,14 @@ impl<'a> ScalarRequest<'a> {
             probes = crate::deck::probe::list(list)
                 .map(Probe::parse)
                 .collect::<Result<_>>()?;
-        } else if !deck.measures.iter().any(|m| m.analysis == analysis) {
-            return Err(format!("MC {analysis} requires --probe or .meas {analysis}").into());
+        } else if !flags.contains_key("--spec")
+            && !deck
+                .measures
+                .iter()
+                .any(|m| m.analysis == Self::measurement_analysis(analysis))
+        {
+            let kind = Self::measurement_analysis(analysis);
+            return Err(format!("MC {analysis} requires --probe or .meas {kind}").into());
         }
         Ok(Self {
             analysis,
@@ -78,7 +98,7 @@ impl<'a> ScalarRequest<'a> {
             .chain(
                 deck.measures
                     .iter()
-                    .filter(|m| m.analysis == self.analysis)
+                    .filter(|m| m.analysis == Self::measurement_analysis(self.analysis))
                     .map(|m| m.name.clone()),
             )
             .collect()
@@ -100,7 +120,7 @@ impl<'a> ScalarRequest<'a> {
             .collect::<Result<_>>()?;
         Ok((
             nodes,
-            crate::measure::start(&deck.measures, self.analysis, c)?,
+            crate::measure::start(&deck.measures, Self::measurement_analysis(self.analysis), c)?,
         ))
     }
 
@@ -131,7 +151,8 @@ impl<'a> ScalarRequest<'a> {
         match self.analysis {
             "tran" => {
                 let (_, stop) = deck.tran.ok_or("missing .tran")?;
-                let (mut config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)?;
+                let (mut config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)
+                    .map_err(TrialInputError)?;
                 config.white_noise_seed = config
                     .white_noise_seed
                     .map(|base| crate::sim::noise::trial_seed(base, run));
@@ -159,7 +180,7 @@ impl<'a> ScalarRequest<'a> {
                     *v = Some(sim.voltage(n));
                 }
             }
-            "dc" => {
+            "dc" | "op" => {
                 // Linear networks without switches have no DC history. Avoid
                 // replaying a growing prefix for those source lists.
                 let dc_row = self.dc_row.as_ref().filter(|_| {
@@ -195,7 +216,9 @@ impl<'a> ScalarRequest<'a> {
                     previous = Some(x);
                     Ok(())
                 };
-                if let Some(point) = dc_row {
+                if self.analysis == "op" {
+                    advance(Some(0.), bias)?;
+                } else if let Some(point) = dc_row {
                     let name = deck.element_name(point.source)?;
                     for row in point.preceding {
                         advance(None, Some(deck.source_bias(name, row[0])))?;

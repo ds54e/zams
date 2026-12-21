@@ -297,7 +297,7 @@ fn invalid_requests_fail_without_output() {
         (".pz V(out,out) Vin", &[], "singular pole-zero pencil"),
         ("", &["--source", "Vin"], "--probe"),
         ("", &["--probe", "i(Vin)"], "V(out"),
-        ("", &["--threads", "21"], "--threads"),
+        ("", &["--threads", "257"], "--threads"),
     ] {
         let out = bench.output(&format!("{RC}\n{card}"), "pz", flags);
         let log = String::from_utf8_lossy(&out.stderr);

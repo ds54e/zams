@@ -1,0 +1,310 @@
+use super::{invoke, run, JIT_SUPPORTED};
+use std::io::BufReader;
+use std::process::{Command, Stdio};
+use zams_cosim_runner_core::{
+    BridgeV2, FrameV2, LogicVector, NortonNet, PortValue, ProtocolCapabilities as Caps, Result,
+};
+
+const OFFER: Caps = Caps {
+    checkpoint: false,
+    ..Caps::FULL
+};
+const FOUR: Caps = Caps {
+    four_state: true,
+    ..Caps::TWO_STATE_ONLY
+};
+const BOUNDARY: &str = "-s Boundary --a2d data:8 --a2d sample:real --a2d g_in,i_in:norton_net \
+    --d2a mirror:8 --d2a copy_sample:real --d2a g_out,i_out:norton_net";
+
+fn logic(width: u32, a: u64, b: u64) -> PortValue {
+    PortValue::Logic(LogicVector::new(width, vec![a], vec![b]).unwrap())
+}
+
+fn line(frame: FrameV2) -> String {
+    let mut bytes = vec![];
+    frame.write_line(&mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+// Compare every output byte (including the handshake) with the core codec
+// for the expected HDL results, independently of the execution engine.
+fn exchange(args: &str, caps: Caps, steps: Vec<(u64, Vec<PortValue>, Vec<PortValue>)>) {
+    let mut input = line(FrameV2::Require(caps));
+    let mut expected = line(FrameV2::Capabilities(OFFER));
+    for (tick, sense, drive) in steps {
+        input += &line(FrameV2::Sense {
+            tick,
+            values: sense,
+        });
+        expected += &line(FrameV2::Drive {
+            tick,
+            values: drive,
+        });
+    }
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let cmd = format!("--v2 --engine {engine} {args}");
+        assert_eq!(run(&cmd, &input), expected, "{cmd}");
+    }
+}
+
+#[test]
+fn probes_select_the_protocol_without_loading_hdl() {
+    for args in ["--protocol", "--protocol-version 1 --protocol"] {
+        assert_eq!(run(args, ""), "ZAMS_COSIM_RUNNER_V1\n");
+    }
+    for args in [
+        "--protocol-v2",
+        "--v2 --protocol",
+        "--protocol --protocol-version 2",
+    ] {
+        assert_eq!(run(args, ""), "ZAMS_COSIM_RUNNER_V2\n");
+    }
+    for args in [
+        "--protocol-version 3 --protocol",
+        "--protocol-version",
+        "--protocol-version 1 --v2 --protocol",
+    ] {
+        let output = invoke(args, "");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn live_host_negotiates_before_sending_and_reads_each_drive_before_eof() -> Result<()> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_celox-cosim"))
+        .args([
+            "--protocol-version",
+            "2",
+            "--stdio",
+            "-s",
+            "Masked",
+            "tests/hdl/masked.sv",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut host = BridgeV2::connect(
+        BufReader::new(child.stdout.take().unwrap()),
+        child.stdin.take().unwrap(),
+        FOUR,
+    )?;
+    assert_eq!(host.capabilities(), FOUR);
+    for (tick, select, a) in [(3, 0, 0xb5), (u64::MAX, 1, 0xa5)] {
+        host.send(&FrameV2::Sense {
+            tick,
+            values: vec![logic(1, select, 0)],
+        })?;
+        assert_eq!(
+            host.receive()?,
+            Some(FrameV2::Drive {
+                tick,
+                values: vec![logic(8, a, 0x10)]
+            })
+        );
+    }
+    drop(host);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn four_state_real_and_norton_round_trip_on_both_frontends() {
+    for lang in ["sv", "veryl"] {
+        let mut steps = Vec::new();
+        for (tick, data, sample, g_eq, i_eq) in [
+            (0, logic(8, 0x96, 0x3c), -0.0, f64::from_bits(1), -0.0),
+            (17, logic(8, 0, 0xff), f64::from_bits(1), -0.0, 0.0),
+            (33, logic(8, 0xff, 0xff), -f64::MAX, 0.0, -1.75),
+            (
+                72,
+                logic(8, 0x96, 0),
+                f64::from_bits(1.0f64.to_bits() + 1),
+                0.25,
+                1e-13,
+            ),
+        ] {
+            let values = vec![
+                data,
+                PortValue::Real(sample),
+                PortValue::Norton(NortonNet { g_eq, i_eq }),
+            ];
+            steps.push((tick, values.clone(), values));
+        }
+        exchange(&format!("{BOUNDARY} boundary.{lang}"), OFFER, steps);
+    }
+}
+
+#[test]
+fn real_ports_are_inferred_from_sv_metadata() {
+    let values = vec![
+        logic(8, 52, 0),
+        PortValue::Real(-0.0),
+        PortValue::Real(2.25),
+        PortValue::Real(-1.25),
+    ];
+    exchange(
+        "-s Boundary boundary.sv",
+        Caps {
+            real_ports: true,
+            ..Caps::TWO_STATE_ONLY
+        },
+        vec![(0, values.clone(), values)],
+    );
+    assert!(!invoke("-s Boundary boundary.sv", "").status.success());
+}
+
+#[test]
+fn wide_planes_survive_the_hdl_and_return_to_known_zero() {
+    let wide = PortValue::Logic(
+        LogicVector::new(65, vec![0x8123_4567_89ab_cdef, 0], vec![0x4321, 1]).unwrap(),
+    );
+    let zero = PortValue::Logic(LogicVector::new(65, vec![0, 0], vec![0, 0]).unwrap());
+    exchange(
+        "-s TooWide ports.sv",
+        FOUR,
+        vec![
+            (4, vec![wide.clone()], vec![wide]),
+            (9, vec![zero.clone()], vec![zero]),
+        ],
+    );
+}
+
+#[test]
+fn clocked_mask_capture_and_held_clock_use_real_hdl_state() {
+    for lang in ["sv", "veryl"] {
+        let first = logic(8, 0x95, 0x36);
+        let next = logic(8, 0xc2, 0x82);
+        exchange(
+            &format!("-s Register boundary.{lang} --a2d data:8 --a2d clk:1"),
+            FOUR,
+            vec![
+                (0, vec![first.clone(), logic(1, 1, 0)], vec![first.clone()]),
+                (1, vec![next.clone(), logic(1, 1, 0)], vec![first.clone()]),
+                (2, vec![next.clone(), logic(1, 0, 0)], vec![first]),
+                (3, vec![next.clone(), logic(1, 1, 0)], vec![next]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn mixed_hierarchy_and_async_reset_use_the_same_loop() {
+    let steps = [(0, 0, 0), (1, 1, 0), (0, 1, 0), (1, 1, 1), (1, 0, 0)]
+        .into_iter()
+        .enumerate()
+        .map(|(tick, (clk, rst_n, q))| {
+            (
+                tick as u64,
+                vec![logic(1, clk, 0), logic(1, rst_n, 0)],
+                vec![logic(1, q, 0)],
+            )
+        })
+        .collect();
+    exchange("--lang mixed -s Outer -f hierarchy.f --define INVERT=0 hierarchy.veryl pll/rtl/divider.veryl", Caps::TWO_STATE_ONLY, steps);
+}
+
+#[test]
+fn invalid_sessions_stop_before_a_drive() {
+    let sense = |values| line(FrameV2::Sense { tick: 0, values });
+    let require = line(FrameV2::Require(OFFER));
+    let two = line(FrameV2::Require(Caps::TWO_STATE_ONLY));
+    let word = "-s Word ports.sv";
+    let masked = sense(vec![logic(64, 1, 1)]);
+    for (args, input, diagnostic) in [
+        (word, masked.clone(), "capability request"),
+        (word, line(FrameV2::Require(Caps::FULL)), "checkpoint"),
+        (word, require.clone() + &require, "renegotiation"),
+        (word, two.clone() + &masked, "four_state"),
+        (
+            "-s Masked masked.sv",
+            two + &sense(vec![logic(1, 0, 0)]),
+            "four_state",
+        ),
+        (
+            word,
+            require.clone() + &sense(vec![logic(63, 0, 0)]),
+            "width mismatch",
+        ),
+        (
+            word,
+            require.clone() + &sense(vec![]),
+            "expected 1 V2 inputs",
+        ),
+        (
+            word,
+            require.clone() + &sense(vec![PortValue::Real(-0.0)]),
+            "type",
+        ),
+        (
+            word,
+            require.clone()
+                + &line(FrameV2::Drive {
+                    tick: 7,
+                    values: vec![],
+                }),
+            "expected V2 Sense",
+        ),
+        (
+            "-s Register boundary.sv",
+            require + &sense(vec![logic(1, 1, 1), logic(8, 0, 0)]),
+            "trigger input clk",
+        ),
+    ] {
+        let output = invoke(&format!("--v2 {args}"), &input);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ZAMS_COSIM_RUNNER_V2 4307\n");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn norton_only_negotiation_distinguishes_conductance_and_current() {
+    let args = "-s Driver boundary.sv --a2d g_in,i_in:norton_net --d2a g_out,i_out:norton_net";
+    let caps = Caps {
+        norton_net: true,
+        ..Caps::TWO_STATE_ONLY
+    };
+    let pair = |g_eq, i_eq| vec![PortValue::Norton(NortonNet { g_eq, i_eq })];
+    exchange(args, caps, vec![(0, pair(0.75, -0.125), pair(0.25, -0.25))]);
+
+    // G_out goes negative. Validate the entire drive before writing any of it.
+    let bad = line(FrameV2::Require(caps))
+        + &line(FrameV2::Sense {
+            tick: 1,
+            values: pair(0.25, 0.0),
+        });
+    for (input, diagnostic) in [
+        (bad, "g_eq >= 0"),
+        (
+            line(FrameV2::Require(FOUR)),
+            "norton_net was not negotiated",
+        ),
+    ] {
+        let output = invoke(&format!("--v2 {args}"), &input);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, line(FrameV2::Capabilities(OFFER)).as_bytes());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_tick_does_not_commit_or_emit_a_second_drive() {
+    let values = vec![logic(64, 123, 0)];
+    let sense = line(FrameV2::Sense {
+        tick: 10,
+        values: values.clone(),
+    });
+    let input = line(FrameV2::Require(Caps::TWO_STATE_ONLY)) + &sense + &sense;
+    let output = invoke("--v2 -s Word ports.sv", &input);
+    assert!(!output.status.success());
+    let expected = line(FrameV2::Capabilities(OFFER)) + &line(FrameV2::Drive { tick: 10, values });
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("non-advancing"));
+}

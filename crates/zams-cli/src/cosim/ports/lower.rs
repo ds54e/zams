@@ -45,7 +45,7 @@ pub(super) fn wire<'a>(
     Ok(format!("input uwire {name}, output wire {out}, {oe}"))
 }
 
-pub(super) fn eenet<'a>(
+pub(super) fn norton_net<'a>(
     name: &str,
     size: usize,
     body: &[&'a str],
@@ -53,7 +53,7 @@ pub(super) fn eenet<'a>(
     edits: &mut Edits<'a>,
     locals: &mut String,
 ) -> Result<String> {
-    let prefix = format!("__zams_ee_{name}_");
+    let prefix = format!("__zams_norton_{name}_");
     if words.iter().any(|w| sv_name(w).starts_with(&prefix)) {
         return Err(format!("COSIM-UDN-PORT: generated prefix {prefix} already in use").into());
     }
@@ -92,14 +92,16 @@ pub(super) fn eenet<'a>(
             continue;
         }
         let unsupported = || {
-            format!("COSIM-UDN-DRIVER: {name}: portable lowering requires direct assign to ee_thv or ee_isrc and .V, .G or .J reads")
+            format!("COSIM-UDN-DRIVER: {name}: portable lowering requires direct assign to norton_thv or norton_isrc and .V, .G or .J reads")
         };
         if !body[..i].ends_with(&["assign"]) {
             return Err(unsupported().into());
         }
         let rhs = rest.strip_prefix(&["="]).ok_or_else(unsupported)?;
-        let call = rhs.strip_prefix(&["zams_ee_pkg", ":", ":"]).unwrap_or(rhs);
-        let [ctor @ ("ee_thv" | "ee_isrc"), "(", args @ ..] = call else {
+        let call = rhs
+            .strip_prefix(&["zams_norton_pkg", ":", ":"])
+            .unwrap_or(rhs);
+        let [ctor @ ("norton_thv" | "norton_isrc"), "(", args @ ..] = call else {
             return Err(unsupported().into());
         };
         if !args[boundary(args, &[")"])..].starts_with(&[")", ";"]) {
@@ -107,7 +109,7 @@ pub(super) fn eenet<'a>(
         }
         // Icarus does not import compilation-unit functions into this scope.
         if rhs == call {
-            edits.push((ctor, format!("zams_ee_pkg::{ctor}")));
+            edits.push((ctor, format!("zams_norton_pkg::{ctor}")));
         }
         // Number only contributions. Preprocessing can change token offsets.
         let driver = format!("{prefix}d{next_driver}");
@@ -159,7 +161,7 @@ pub(super) fn eenet<'a>(
         } else {
             writeln!(
                 locals,
-                "__zams_ee_resolve #({}) {pin}_sum({{{}}}, {pin}_g, {pin}_j);",
+                "__zams_norton_resolve #({}) {pin}_sum({{{}}}, {pin}_g, {pin}_j);",
                 terms.len(),
                 terms.join(",")
             )
@@ -217,17 +219,17 @@ endmodule"#;
 
     #[test]
     fn portable_scalar_keeps_nested_arguments_and_excludes_the_host() -> Result<()> {
-        let src = "module dut(inout zams_ee_pkg::EEnet p, q);
-            assign p = ee_thv(en, f(a,b), en ? r : 0.0);
-            assign p = ee_isrc(1, q.V);
+        let src = "module dut(inout zams_norton_pkg::norton_net p, q);
+            assign p = norton_thv(en, f(a,b), en ? r : 0.0);
+            assign p = norton_isrc(1, q.V);
             endmodule";
         let map = r#"{"io_udn":[{"port":"q","node":"n"},{"port":"p","node":"m"}]}"#;
         let text = lower(src, map)?;
-        assert!(!text.contains("EEnet"));
-        assert!(text.contains("zams_ee_pkg::ee_thv(en, f(a,b), en ? r : 0.0)"));
-        assert!(text.contains("zams_ee_pkg::ee_isrc(1, __zams_ee_q_V)"));
-        assert!(text.contains("__zams_ee_resolve #(2)"));
-        assert!(text.contains("assign __zams_ee_q_0_g = 0; assign __zams_ee_q_0_j = 0;"));
+        assert!(!text.contains("norton_net"));
+        assert!(text.contains("zams_norton_pkg::norton_thv(en, f(a,b), en ? r : 0.0)"));
+        assert!(text.contains("zams_norton_pkg::norton_isrc(1, __zams_norton_q_V)"));
+        assert!(text.contains("__zams_norton_resolve #(2)"));
+        assert!(text.contains("assign __zams_norton_q_0_g = 0; assign __zams_norton_q_0_j = 0;"));
         Ok(())
     }
 

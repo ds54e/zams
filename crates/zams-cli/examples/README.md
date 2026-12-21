@@ -1,14 +1,6 @@
 # Zams circuit examples
 
-Run these commands from this directory with `zams` on your path. The first five circuits use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
-
-## RC ring stability
-
-```sh
-zams floquet --netlist floquet_rc.sp --period 1n --seam x3,x0 --cells 4
-```
-
-The four-tile cell repeats four times around the ring. All 16 modes decay. The slowest has a multiplier of about 0.368 over one nanosecond.
+Run these commands from this directory with `zams` on your path. The first three circuits use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
 
 ## RF mixer sidebands
 
@@ -59,9 +51,3 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 
 - [SPICE and Spectre front-end guide](spice-front.md)
 - [Co-simulation guide](cosim.md)
-- [Floquet and shooting guide](floquet.md)
-- [Forall corner-verification guide](forall.md)
-- [Multiverse exploration guide](multiverse.md)
-- [Rerun differential replay guide](rerun.md)
-- [Rescue convergence recovery guide](rescue.md)
-- [Differential beta (`dbeta`) guide](dbeta.md)

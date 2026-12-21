@@ -58,6 +58,7 @@ fn roots() -> Vec<PathBuf> {
             "/usr/share/pdk",
             "/opt/pdk",
             "/opt/IHP-Open-PDK",
+            "/foss/pdks", // IIC-OSIC-TOOLS
         ]
         .map(PathBuf::from),
     );
@@ -229,6 +230,45 @@ pub(super) fn expand(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iic_osic_tools_is_the_last_discovery_root() {
+        assert_eq!(roots().last().unwrap(), Path::new("/foss/pdks"));
+    }
+
+    #[test]
+    fn explicit_pdk_root_overrides_fallback_even_for_missing_files() {
+        // Isolate the environment from other tests running in parallel.
+        if let Some(dir) = setting("ZAMS_TEST_PDK_DIR") {
+            assert_eq!(
+                expand(&dir, "$PDK_ROOT/$PDK/model.inc").unwrap(),
+                Some(dir.join("selected/sky130A/model.inc"))
+            );
+            assert!(expand(&dir, "$PDK_ROOT/$PDK/other.inc").is_err());
+            return;
+        }
+
+        let dir = crate::Scratch::new().unwrap();
+        for root in ["selected", "fallback"] {
+            let kit = dir.0.join(root).join("sky130A");
+            std::fs::create_dir_all(&kit).unwrap();
+            std::fs::write(kit.join("model.inc"), "* model").unwrap();
+        }
+        std::fs::write(dir.0.join("fallback/sky130A/other.inc"), "* fallback").unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("ZAMS_TEST_PDK_DIR", &dir.0)
+            .env("PDK_ROOT", dir.0.join("selected"))
+            .env("PDK", "sky130A")
+            .env("VOLARE_HOME", dir.0.join("fallback"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
 
     #[test]
     fn expansion_is_single_pass_and_has_identifier_boundaries() {

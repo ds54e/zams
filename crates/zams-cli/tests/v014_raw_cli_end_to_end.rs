@@ -1,0 +1,213 @@
+//! Read the CLI's binary SPICE3 files independently of wave::raw.
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{BufRead, Read},
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+struct Plot {
+    name: String,
+    flags: String,
+    signals: Vec<String>,
+    rows: Vec<Vec<f64>>,
+}
+
+fn line(input: &mut &[u8]) -> String {
+    let mut text = String::new();
+    input.read_line(&mut text).unwrap();
+    assert_eq!(text.pop(), Some('\n'));
+    text
+}
+
+fn field(input: &mut &[u8], key: &str) -> String {
+    let text = line(input);
+    let (label, value) = text.split_once(':').unwrap();
+    assert_eq!(label, key);
+    assert!(!value.trim().is_empty());
+    value.trim().to_owned()
+}
+
+fn parse(mut input: &[u8]) -> Vec<Plot> {
+    let mut plots = Vec::new();
+    while !input.is_empty() {
+        for key in ["Title", "Date", "Command"] {
+            field(&mut input, key);
+        }
+        let name = field(&mut input, "Plotname");
+        let flags = field(&mut input, "Flags");
+        let components = match flags.as_str() {
+            "real" => 1,
+            "complex" => 2,
+            _ => panic!("unknown RAW flags {flags}"),
+        };
+        let width: usize = field(&mut input, "No. Variables").parse().unwrap();
+        let count: usize = field(&mut input, "No. Points").parse().unwrap();
+        assert!(width > 0 && count > 0);
+        assert_eq!(line(&mut input), "Variables:");
+        let mut signals = Vec::new();
+        let mut seen = HashSet::new();
+        for index in 0..width {
+            let text = line(&mut input);
+            let fields: Vec<_> = text.split_whitespace().collect();
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[0], index.to_string());
+            assert_eq!(fields[1], fields[1].to_ascii_lowercase());
+            assert!(seen.insert(fields[1].to_owned()), "duplicate {text}");
+            signals.push(fields[1].to_owned());
+        }
+        assert_eq!(line(&mut input), "Binary:");
+        // Never search the binary payload for the next header.
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            let mut row = Vec::new();
+            for _ in 0..width * components {
+                let mut word = [0; 8];
+                input.read_exact(&mut word).unwrap();
+                row.push(f64::from_le_bytes(word));
+            }
+            rows.push(row);
+        }
+        plots.push(Plot {
+            name,
+            flags,
+            signals,
+            rows,
+        });
+    }
+    assert!(!plots.is_empty());
+    plots
+}
+
+struct Bench(PathBuf);
+
+impl Bench {
+    fn new(deck: &str) -> Self {
+        let dir = test_dir::create("zams-raw-cli");
+        fs::write(dir.join("test.sp"), deck).unwrap();
+        Self(dir)
+    }
+
+    fn run(&self, cmd: &str, args: &[&str], options: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([cmd, "--netlist", "test.sp"])
+            .args(args)
+            .args(options)
+            .output()
+            .unwrap()
+    }
+
+    fn export(&self, cmd: &str, args: &[&str]) -> (Vec<Plot>, String) {
+        let baseline = self.run(cmd, args, &["--threads", "1"]);
+        assert!(baseline.status.success(), "{baseline:?}");
+        for (threads, file) in [("1", "serial.raw"), ("4", "parallel.raw")] {
+            let out = self.run(cmd, args, &["--threads", threads, "--raw-out", file]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, baseline.stdout);
+        }
+        let bytes = fs::read(self.0.join("serial.raw")).unwrap();
+        assert_eq!(bytes, fs::read(self.0.join("parallel.raw")).unwrap());
+        (parse(&bytes), String::from_utf8(baseline.stdout).unwrap())
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const DRIVEN: &str = "RC low pass
+Vin in 0 SIN(0 1 1k)
+R1 in out 1k
+C1 out 0 100n
+.hb 1k 3
+.tran 10u 2m
+.end
+";
+
+#[test]
+fn hb_exports_normalized_fourier_coefficients() {
+    let bench = Bench::new(DRIVEN);
+    let args = ["--probe", "V(Out)"];
+    let (plots, _) = bench.export("hb", &args);
+    assert_eq!(plots.len(), 1);
+    let plot = &plots[0];
+    assert_eq!(plot.name, "Harmonic Balance Analysis");
+    assert_eq!(plot.flags, "complex");
+    assert_eq!(plot.signals, ["frequency", "v(out)"]);
+    assert_eq!(plot.rows.len(), 4);
+    for (h, row) in plot.rows.iter().enumerate() {
+        assert_eq!(row[..2], [1000. * h as f64, 0.]);
+    }
+    // Y1 = (-j/2) / (1 + j*omega*RC) for a unit sine.
+    let x = std::f64::consts::TAU * 0.1;
+    let im = -0.5 / (1. + x * x);
+    assert!((plot.rows[1][2] - x * im).abs() < 1e-12);
+    assert!((plot.rows[1][3] - im).abs() < 1e-12);
+    let short = bench.run("hb", &args, &["-o", "short.raw"]);
+    assert!(short.status.success(), "{short:?}");
+    assert_eq!(
+        fs::read(bench.0.join("short.raw")).unwrap(),
+        fs::read(bench.0.join("serial.raw")).unwrap()
+    );
+}
+
+#[test]
+fn invalid_raw_output_preserves_existing_files() {
+    let bench = Bench::new(DRIVEN);
+    let args = ["--probe", "v(out)"];
+    let dest = bench.0.join("previous.raw");
+    fs::write(&dest, b"previous").unwrap();
+    let stage = bench.0.join("previous.raw.zams-raw.tmp");
+    fs::write(&stage, b"busy").unwrap();
+    for options in [
+        &["--raw-out", "previous.raw"][..],
+        &["-o", "results.csv"],
+        &["--raw-out", "test.sp"],
+        &["--raw-out", "one.raw", "-o", "two.raw"],
+        &["--raw-out"],
+    ] {
+        let out = bench.run("hb", &args, options);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    assert_eq!(fs::read(dest).unwrap(), b"previous");
+    assert_eq!(fs::read(stage).unwrap(), b"busy");
+    assert_eq!(fs::read_to_string(bench.0.join("test.sp")).unwrap(), DRIVEN);
+}
+
+#[test]
+fn hb_phase_noise_exports_one_point_per_offset() {
+    let bench = Bench::new(
+        "Parallel LC oscillator
+L1 tank 0 50n
+C1 tank 0 200p
+Rloss tank 0 1meg
+Blimit tank 0 I=-2u*v(tank)+1.3333333333333333u*v(tank)*v(tank)*v(tank)
+.hb auto 50meg 15 v(tank)
+.end
+",
+    );
+    let (plots, csv) = bench.export("hb", &["--pnoise", "10k,100k,1meg"]);
+    assert_eq!(plots.len(), 1);
+    let plot = &plots[0];
+    assert_eq!(plot.name, "Periodic Noise Analysis");
+    assert_eq!(plot.flags, "real");
+    assert_eq!(plot.signals, ["frequency", "phase_psd", "l_dbc_per_hz"]);
+    assert_eq!(plot.rows.len(), 3);
+    for (row, line) in plot.rows.iter().zip(csv.lines().skip(1)) {
+        let mut fields = line.split(',');
+        let offset: f64 = fields.next().unwrap().parse().unwrap();
+        let db: f64 = fields.next().unwrap().parse().unwrap();
+        assert_eq!(row[0], offset);
+        assert_eq!(row[2], db);
+        assert!(row[1] > 0.);
+        assert!((10. * (row[1] / 2.).log10() - db).abs() < 1e-12);
+    }
+}

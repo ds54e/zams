@@ -576,11 +576,12 @@ endmodule",
 fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     use std::io::Cursor;
     use zams_cli::fst::{
+        Decl::{Scope, Upscope, Var},
         Kind::{Real, Wire},
         Writer,
     };
 
-    let b = wire_and_eenet_pulse();
+    let b = wire_and_norton_net_pulse();
     b.recording(
         "dut.sp",
         "sar",
@@ -601,20 +602,27 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     assert_eq!(column(&mut wave, "time_s"), [0., 4e-12]);
     assert_eq!(column(&mut wave, "d(pad__out)"), [3., 3.]);
     assert_eq!(column(&mut wave, "r(bias)"), [0., 0.]);
-    let vars = [
-        ("v(0)", Real),
-        ("v(b)", Real),
-        ("v(p)", Real),
-        ("v(vdd)", Real),
-        ("d(pad__out)", Wire),
-        ("d(pad__oe)", Wire),
-        ("d(pad)", Wire),
-        ("r(bias)", Real),
-        ("r(bias__g)", Real),
-        ("r(bias__j)", Real),
+    // FST handles follow declaration order, with Norton values before the wires.
+    let declarations = [
+        Scope("cosim"),
+        Scope("analog"),
+        Var("v(0)", Real),
+        Var("v(b)", Real),
+        Var("v(p)", Real),
+        Var("v(vdd)", Real),
+        Var("r(bias)", Real),
+        Var("r(bias__g)", Real),
+        Var("r(bias__j)", Real),
+        Upscope,
+        Scope("digital"),
+        Var("pad__out", Wire),
+        Var("pad__oe", Wire),
+        Var("pad", Wire),
+        Upscope,
+        Upscope,
     ];
-    let idle = [0., 0., 0., 1., 3., 0., 0., 0., 0., 0.];
-    let active = [0., 0., 0., 1., 1., 1., 1., 1., 0.25, 0.5];
+    let idle = [0., 0., 0., 1., 0., 0., 0., 3., 0., 0.];
+    let active = [0., 0., 0., 1., 1., 0.25, 0.5, 1., 1., 1.];
     let export = ["wave", "export", "pulse.xwf2", "--format", "fst"];
     for (out, events) in [
         ("merged.fst", &["--events", "pulse.events"][..]),
@@ -622,7 +630,7 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     ] {
         success(b.run(&[&export[..], &["--out", out], events].concat()));
         let mut expected = Cursor::new(Vec::new());
-        let mut writer = Writer::new(&mut expected, &vars).unwrap();
+        let mut writer = Writer::new_scoped(&mut expected, declarations).unwrap();
         writer.row(0, &idle).unwrap();
         if !events.is_empty() {
             writer.row(1200, &active).unwrap();
@@ -635,7 +643,7 @@ fn cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples() {
     }
 }
 
-fn wire_and_eenet_pulse() -> Bench {
+fn wire_and_norton_net_pulse() -> Bench {
     let b = Bench::new();
     b.put(
         "dut.sp",
@@ -649,10 +657,10 @@ fn wire_and_eenet_pulse() -> Bench {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module sar(inout EEnet bias, inout wire pad);
+import zams_norton_pkg::*;
+module sar(inout norton_net bias, inout wire pad);
     reg en = 0;
-    assign bias = ee_thv(en, 2.0, 4.0);
+    assign bias = norton_thv(en, 2.0, 4.0);
     assign pad = en ? 1'b1 : 1'bz;
     initial begin #1.2 en = 1; #1.5 en = 0; end
 endmodule"#,
@@ -662,7 +670,7 @@ endmodule"#,
 
 #[test]
 fn chained_checkpoints_preserve_fst_pulse_between_xwf2_rows() {
-    let b = wire_and_eenet_pulse();
+    let b = wire_and_norton_net_pulse();
     let run = |name: &str, extra: &[&str], cut_fs: Option<u64>| {
         let fst = format!("{name}.fst");
         let flags = [
@@ -1606,6 +1614,8 @@ fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
         }
     }
     success(b.cosim("dut.sp", &["--min-pulse-ps", "1"]));
+    // A validated recording can be replaced on a subsequent successful run.
+    success(b.cosim("dut.sp", &["--min-pulse-ps", "1"]));
 }
 
 #[cfg(unix)]
@@ -2385,7 +2395,7 @@ fn assert_boundary_parity(b: &Bench, deck: &str, cut: &str) {
 
 #[test]
 fn raw_wire_and_portable_eenet_are_bit_exact_across_backends_and_checkpoints() {
-    use zams_solve::{EEDriver, EEnet};
+    use zams_solve::{NortonDriver, NortonNet};
     let b = Bench::new();
     b.put(
         "dut.sp",
@@ -2399,22 +2409,22 @@ fn raw_wire_and_portable_eenet_are_bit_exact_across_backends_and_checkpoints() {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module sar(inout wire pad, inout EEnet bias);
+import zams_norton_pkg::*;
+module sar(inout wire pad, inout norton_net bias);
     reg pull_low = 0;
     assign pad = pull_low ? 1'b0 : 1'bz;
     initial begin #2 pull_low = 1; #4 pull_low = 0; end
-    assign bias = ee_thv(pad, 4.0, 4.0);
-    assign bias = ee_isrc(1, 1e16);
-    assign bias = ee_thv(pad, 4.0, 4e16);
-    assign bias = ee_isrc(1, -1e16);
-    assign bias = ee_thv(pad, 4.0, 4e16);
+    assign bias = norton_thv(pad, 4.0, 4.0);
+    assign bias = norton_isrc(1, 1e16);
+    assign bias = norton_thv(pad, 4.0, 4e16);
+    assign bias = norton_isrc(1, -1e16);
+    assign bias = norton_thv(pad, 4.0, 4e16);
     // Check the DUT's own field reads after the host has returned the voltage.
     initial begin
         #9 if ($realtobits(bias.V) !== 64'h4000000000000001 ||
                $realtobits(bias.G) !== 64'h3fd0000000000001 ||
                $realtobits(bias.J) !== 64'h3ff0000000000001)
-            $fatal(1, "incorrect EEnet readback");
+            $fatal(1, "incorrect norton_net readback");
     end
 endmodule"#,
     );
@@ -2422,13 +2432,13 @@ endmodule"#,
     let mut wave = b.wave("icarus-1-cold.xwf2");
     // Each weak leg rounds away on its own. Together they raise both G and J
     // by one ULP, even with the large opposing currents in the J sum.
-    let weak_leg = EEDriver::Thevenin { v: 4., r: 4e16 };
-    let expected = EEnet::resolve(&[
-        EEDriver::Host(2.0),
-        EEDriver::Thevenin { v: 4., r: 4. },
-        EEDriver::Current(1e16),
+    let weak_leg = NortonDriver::Thevenin { v: 4., r: 4e16 };
+    let expected = NortonNet::resolve(&[
+        NortonDriver::Host(2.0),
+        NortonDriver::Thevenin { v: 4., r: 4. },
+        NortonDriver::Current(1e16),
         weak_leg,
-        EEDriver::Current(-1e16),
+        NortonDriver::Current(-1e16),
         weak_leg,
     ])
     .unwrap();

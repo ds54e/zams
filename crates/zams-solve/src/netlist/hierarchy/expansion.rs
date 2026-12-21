@@ -732,7 +732,7 @@ mod tests {
             ),
             (
                 "D1 p 0 missing",
-                "array.sp:2: d1 p 0 missing: AMS protocol violation: unknown model missing",
+                "array.sp:2: d1 p 0 missing: unknown model missing",
             ),
             (
                 ".model cm c(cj=1 cj=2)",
@@ -744,7 +744,7 @@ mod tests {
             ),
             (
                 "R1 p 0 {missing}",
-                "array.sp:2: r1 p 0 {missing}: AMS protocol violation: undefined parameter missing",
+                "array.sp:2: r1 p 0 {missing}: undefined parameter missing",
             ),
         ] {
             let t = located_array(cards)?;

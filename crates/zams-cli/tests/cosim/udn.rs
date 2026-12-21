@@ -17,9 +17,9 @@ fn dac_64_legs_match_io_real_and_restore_bit_for_bit() {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module leg(inout EEnet p, input en);
-    assign p = ee_thv(en, 1.0, 64.0);
+import zams_norton_pkg::*;
+module leg(inout norton_net p, input en);
+    assign p = norton_thv(en, 1.0, 64.0);
 endmodule
 module sar(interconnect pad);
     reg [63:0] code = '1;
@@ -72,16 +72,16 @@ endmodule"#,
 fn all_driver_permutations_preserve_picoamp_residual() {
     let Some(bin) = xezim::binary() else { return };
     let drivers = [
-        "ee_thv(1,8e16,8.0)",
-        "ee_isrc(1,-1e16)",
-        "ee_isrc(1,1e-12)",
-        "ee_thv(1,0.0,4.0)",
+        "norton_thv(1,8e16,8.0)",
+        "norton_isrc(1,-1e16)",
+        "norton_isrc(1,1e-12)",
+        "norton_thv(1,0.0,4.0)",
     ];
     let mut count = 0;
     for mut n in 0..24 {
         let b = bench();
         let mut remaining = drivers.to_vec();
-        let mut sv = String::from("import zams_ee_pkg::*; module sar(inout EEnet pad);\n");
+        let mut sv = String::from("import zams_norton_pkg::*; module sar(inout norton_net pad);\n");
         while !remaining.is_empty() {
             let m = remaining.len();
             let driver = remaining.remove(n % m);
@@ -113,19 +113,19 @@ fn all_driver_permutations_preserve_picoamp_residual() {
 fn malformed_drivers_cannot_publish() {
     let Some(bin) = xezim::binary() else { return };
     for drive in [
-        "ee_thv(1,0.0,0.0)",
-        "ee_thv(1,2.0,-1.0)",
-        "ee_thv(1,1.0,$bitstoreal(64'h7ff8000000000000))",
-        "ee_isrc(1,$bitstoreal(64'h7ff8000000000000))",
-        "ee_thv(1'bx,1.0,1.0)",
-        "ee_isrc(1'bz,1.0)",
-        "ee_host(0.0)",
+        "norton_thv(1,0.0,0.0)",
+        "norton_thv(1,2.0,-1.0)",
+        "norton_thv(1,1.0,$bitstoreal(64'h7ff8000000000000))",
+        "norton_isrc(1,$bitstoreal(64'h7ff8000000000000))",
+        "norton_thv(1'bx,1.0,1.0)",
+        "norton_isrc(1'bz,1.0)",
+        "norton_host(0.0)",
     ] {
         let b = bench();
         b.put(
             "dut.sv",
             &format!(
-                "import zams_ee_pkg::*; module sar(inout EEnet pad); assign pad={drive}; endmodule"
+                "import zams_norton_pkg::*; module sar(inout norton_net pad); assign pad={drive}; endmodule"
             ),
         );
         let out = b.cosim("dut.sp", &["--xezim-bin", bin.to_str().unwrap()]);
@@ -163,9 +163,9 @@ fn reject_ternary(bin: &str, map: &str) {
     b.put("map.json", map);
     b.put(
         "dut.sv",
-        r#"import zams_ee_pkg::*;
-module sar(inout EEnet pad);
-    assign pad = 1 ? ee_thv(1,1.0,4.0) : ee_isrc(0,0.0);
+        r#"import zams_norton_pkg::*;
+module sar(inout norton_net pad);
+    assign pad = 1 ? norton_thv(1,1.0,4.0) : norton_isrc(0,0.0);
 endmodule"#,
     );
     let out = b.cosim("dut.sp", &["--xezim-bin", bin]);
@@ -210,8 +210,8 @@ fn struct_ternary_rejects_old_unknown_and_failed_version_probes() {
 #[test]
 fn ternary_release_matches_enabled_voltage_source() {
     check_ternary_parity(
-        "assign pad = en ? ee_thv(1,1.0,4.0) : ee_isrc(0,0.0);",
-        "assign pad = ee_thv(en,1.0,4.0);",
+        "assign pad = en ? norton_thv(1,1.0,4.0) : norton_isrc(0,0.0);",
+        "assign pad = norton_thv(en,1.0,4.0);",
         0.0,
     );
 }
@@ -219,8 +219,8 @@ fn ternary_release_matches_enabled_voltage_source() {
 #[test]
 fn ternary_source_selection_matches_complementary_enables() {
     check_ternary_parity(
-        "assign pad = en ? ee_thv(1,1.0,4.0) : ee_isrc(1,-0.25);",
-        "assign pad = ee_thv(en,1.0,4.0); assign pad = ee_isrc(!en,-0.25);",
+        "assign pad = en ? norton_thv(1,1.0,4.0) : norton_isrc(1,-0.25);",
+        "assign pad = norton_thv(en,1.0,4.0); assign pad = norton_isrc(!en,-0.25);",
         -1.0,
     );
 }
@@ -245,8 +245,8 @@ fn check_ternary_parity(ternary: &str, enabled: &str, low_voltage: f64) {
             "dut.sv",
             &format!(
                 r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module sar(inout EEnet pad);
+import zams_norton_pkg::*;
+module sar(inout norton_net pad);
     reg en = 1;
     initial begin #3 en = 0; #6 en = 1; end
     {driver}
@@ -274,14 +274,14 @@ fn scalar_port_and_backend_guards_precede_launch() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(diag), "{err}");
     };
-    b.put("dut.sv", "module sar(inout EEnet pad); endmodule");
+    b.put("dut.sv", "module sar(inout norton_net pad); endmodule");
     reject("icarus", "COSIM-UDN-BACKEND");
     for port in [
         "inout wire pad",
-        "input EEnet pad",
-        "inout EEnet pad[2]",
+        "input norton_net pad",
+        "inout norton_net pad[2]",
         "interconnect [3:0] pad",
-        "inout EEnet other",
+        "inout norton_net other",
     ] {
         b.put("dut.sv", &format!("module sar({port}); endmodule"));
         reject("xezim", "COSIM-UDN-PORT");
@@ -291,13 +291,13 @@ fn scalar_port_and_backend_guards_precede_launch() {
         r#"{"io_udn":[{"port":"pad","node":"pad"}],"a2d_real":[{"port":"other","node":"pad"}]}"#,
     );
     for port in [
-        "inout EEnet other",
+        "inout norton_net other",
         "input interconnect other",
         "inout wire other",
     ] {
         b.put(
             "dut.sv",
-            &format!("module sar(inout EEnet pad,{port}); endmodule"),
+            &format!("module sar(inout norton_net pad,{port}); endmodule"),
         );
         reject("xezim", "COSIM-INOUT");
     }
@@ -310,7 +310,7 @@ fn command_peer_without_runtime_canary_is_rejected() {
     let b = bench();
     b.put(
         "dut.sv",
-        "module sar(inout zams_ee_pkg::EEnet pad); endmodule",
+        "module sar(inout zams_norton_pkg::norton_net pad); endmodule",
     );
     b.put("peer", "#!/bin/sh\necho 'ZAMS_COSIM 0'\n");
     fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -336,13 +336,13 @@ fn mixed_ports_preserve_compensation_and_independent_host_voltages() {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
+import zams_norton_pkg::*;
 module other(interconnect pad); endmodule
 module sar(inout interconnect pad, q, output [63:0] g,j, input [63:0] v);
-    assign pad=ee_isrc(1,1.0);
-    assign pad=ee_isrc(1,1e-16);
-    assign pad=ee_isrc(1,1e-16);
-    assign q=ee_thv(1,1.0,4.0);
+    assign pad=norton_isrc(1,1.0);
+    assign pad=norton_isrc(1,1e-16);
+    assign pad=norton_isrc(1,1e-16);
+    assign q=norton_thv(1,1.0,4.0);
     assign g=0;
     assign j=$realtobits(0.125);
     initial #3 $display("mixed %h %h %h", $realtobits(pad.V), $realtobits(q.V), v);
@@ -386,17 +386,17 @@ fn array_guards_before_launch() {
         "[0:$]",
         "[int]",
     ] {
-        reject(&format!("inout EEnet pad{shape}"), map);
+        reject(&format!("inout norton_net pad{shape}"), map);
     }
     for port in [
-        "inout EEnet [0:1] pad",
-        "input EEnet pad[0:1]",
+        "inout norton_net [0:1] pad",
+        "input norton_net pad[0:1]",
         "inout wire pad[0:1]",
-        "inout EEnet pad[0:1], input __zams_pad_1",
+        "inout norton_net pad[0:1], input __zams_pad_1",
     ] {
         reject(port, map);
     }
-    let port = "inout EEnet pad[0:1]";
+    let port = "inout norton_net pad[0:1]";
     reject(
         port,
         r#"{"io_udn":[{"port":"pad","node":"pad","nodes":["pad","pad"]}]}"#,
@@ -439,12 +439,12 @@ fn array_limit_readback_and_resolution() {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
+import zams_norton_pkg::*;
 module sar #(parameter int N=256) (inout interconnect bus[0:N-1], x);
-    assign x=ee_isrc(1,-1.0);
+    assign x=norton_isrc(1,-1.0);
     for (genvar k=0;k<256;k++) begin
-        assign bus[k]=ee_isrc(1,k+0.5);
-        assign bus[k]=ee_thv(1,0.5,1.0);
+        assign bus[k]=norton_isrc(1,k+0.5);
+        assign bus[k]=norton_thv(1,0.5,1.0);
     end
     initial #2 $display("read %g %g %g",bus[0].V,bus[255].V,x.V);
 endmodule"#,
@@ -475,10 +475,10 @@ fn array_invalid_driver_reports_element() {
     );
     b.put(
         "dut.sv",
-        r#"import zams_ee_pkg::*;
-module sar(inout EEnet p[0:1]);
-    assign p[0]=ee_isrc(1,1.0);
-    assign p[1]=ee_thv(1,1.0,-1.0);
+        r#"import zams_norton_pkg::*;
+module sar(inout norton_net p[0:1]);
+    assign p[0]=norton_isrc(1,1.0);
+    assign p[1]=norton_thv(1,1.0,-1.0);
 endmodule"#,
     );
     let out = b.cosim("dut.sp", &["--xezim-bin", bin.to_str().unwrap()]);

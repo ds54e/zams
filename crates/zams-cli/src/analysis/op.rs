@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use super::{dc_circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
-use crate::deck::{osdi_instance, ModelCache};
-use std::collections::BTreeSet;
+use crate::deck::{osdi_instance, ModelCache, Probe};
+use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 use zams_osdi::ModelInfo;
-use zams_solve::MosOperatingPoint;
+use zams_solve::{linear::Backend, voltage, MosOperatingPoint, Node};
 
 const MOS_COLUMNS: [&str; 9] = [
     "instance",
@@ -114,15 +115,396 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
     table.write(writer)
 }
 
+// Public names stay in request order. Group descriptor reads by instance so
+// simultaneous currents, voltages and derivatives share one frozen evaluation.
+const MOS_PARAMS: [&str; 16] = [
+    "id", "ids", "ide", "vth", "vdsat", "vdss", "vgs", "vds", "vbs", "gm", "gds", "cgg", "cgdo",
+    "cgso", "cgdol", "cgsol",
+];
+
+#[derive(Default)]
+struct Signals {
+    names: Vec<String>,
+    nodes: Vec<(usize, Node, Node)>,
+    devices: BTreeMap<usize, Vec<(usize, String)>>,
+}
+
+// ngspice prefixes flattened X-device paths with the leaf device letter.
+// Keep the deck's escaped components intact for public probe lookup.
+fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
+    let name = deck.probe_name(name).to_ascii_lowercase();
+    if name.starts_with('x') {
+        if let Some((_, leaf)) = name.rsplit_once('.') {
+            if let Some(letter @ ('m' | 'n')) = leaf.chars().next() {
+                return format!("{letter}.{name}");
+            }
+        }
+    }
+    name
+}
+
+impl Signals {
+    fn bind(deck: &LoadedDeck, c: &Circuit, defaults: &[Probe], labels: &[&str]) -> Result<Self> {
+        let mut signals = Self::default();
+        let instances = deck
+            .elements()
+            .iter()
+            .filter(|e| osdi_instance(deck, e))
+            .enumerate();
+        for probe in defaults {
+            let node = deck.resolve(probe, c)?;
+            signals
+                .nodes
+                .push((signals.names.len(), node, zams_solve::GROUND));
+            signals.names.push(probe.to_string());
+        }
+        if labels.is_empty() {
+            if !deck.save_currents() {
+                for (index, element) in instances {
+                    let device = raw_device_name(deck, &element.name);
+                    let info = c
+                        .osdi_model_info(index)
+                        .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+                    for param in MOS_PARAMS {
+                        let observable = Observable::Device {
+                            device: device.clone(),
+                            param: param.to_owned(),
+                        };
+                        if let Some(native) = observable.resolve_opvar(info) {
+                            signals.add_opvar(index, native, &observable);
+                        }
+                    }
+                }
+            }
+            return Ok(signals);
+        }
+        let mut indices = BTreeMap::new();
+        for (index, element) in instances {
+            indices.insert(element.name.clone(), index);
+            indices
+                .entry(raw_device_name(deck, &element.name))
+                .or_insert(index);
+        }
+        for label in labels {
+            let observable = Observable::parse(label)?;
+            if let Observable::Device { device, .. } = &observable {
+                let key = deck.element_name(device)?;
+                let index = *indices
+                    .get(key)
+                    .ok_or_else(|| format!("unknown OSDI instance {device}"))?;
+                let info = c
+                    .osdi_model_info(index)
+                    .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+                let native = observable
+                    .resolve_opvar(info)
+                    .ok_or_else(|| format!("unknown opvar {label} for {}", info.name))?;
+                signals.add_opvar(index, native, &observable);
+            } else {
+                let name = observable.canonical_name();
+                let (p, n) = deck.resolve_pair(&name, c)?;
+                signals.nodes.push((signals.names.len(), p, n));
+                signals.names.push(name);
+            }
+        }
+        Ok(signals)
+    }
+
+    fn add_opvar(&mut self, index: usize, native: &str, observable: &Observable) {
+        self.devices
+            .entry(index)
+            .or_default()
+            .push((self.names.len(), native.to_owned()));
+        self.names.push(observable.canonical_name());
+    }
+
+    fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
+        for &(column, p, n) in &self.nodes {
+            values[column] = voltage(x, p) - voltage(x, n);
+        }
+        for (&index, bindings) in &self.devices {
+            // dc_opvars takes a fixed-size array. Empty names have no output.
+            for group in bindings.chunks(MOS_PARAMS.len()) {
+                let names: [&str; MOS_PARAMS.len()] =
+                    std::array::from_fn(|i| group.get(i).map_or("", |(_, name)| name.as_str()));
+                let samples = c.dc_opvars(index, x, names)?;
+                for ((column, _), sample) in group.iter().zip(samples) {
+                    values[*column] =
+                        sample.ok_or_else(|| format!("missing opvar {}", self.names[*column]))?;
+                }
+            }
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("non-finite analysis result".into());
+        }
+        Ok(())
+    }
+}
+
+// Streaming RAW rows contain only named pins and branches. Use them directly
+// when they span the native devices. For models with private unknowns (PSP103
+// for example), replay the bias on a private workspace and verify the public
+// solution before publishing. Never substitute zero for an internal node.
+enum BiasState {
+    Projected(Vec<f64>),
+    Op(Vec<f64>),
+    Single {
+        source: String,
+        scale: f64,
+        history: super::DcHistory,
+    },
+    Nested(std::vec::IntoIter<zams_solve::NestedDcPoint>),
+}
+
+pub(crate) struct StreamOpvars {
+    circuit: Circuit,
+    signals: Signals,
+    inputs: Vec<Node>,
+    state: BiasState,
+}
+
+impl StreamOpvars {
+    pub(crate) fn new(
+        deck: &LoadedDeck,
+        circuit: &Circuit,
+        analysis: raw::Analysis<'_>,
+        probes: &[Probe],
+        request: &raw::Request,
+    ) -> Result<Option<Self>> {
+        if request.vectors.is_empty() && !circuit.traits().osdi {
+            return Ok(None);
+        }
+        let labels = request
+            .vectors
+            .iter()
+            .filter(|s| !s.eq_ignore_ascii_case("all"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let defaults = if request.all() { probes } else { &[] };
+        let signals = Signals::bind(deck, circuit, defaults, &labels)?;
+        if signals.devices.is_empty() {
+            return Ok(None);
+        }
+        let inputs = probes
+            .iter()
+            .map(|probe| deck.resolve(probe, circuit))
+            .collect::<Result<Vec<_>>>()?;
+        let nodes: BTreeSet<_> = inputs.iter().copied().chain([zams_solve::GROUND]).collect();
+        let x = circuit.initial();
+        let private = signals
+            .nodes
+            .iter()
+            .any(|(_, p, n)| !nodes.contains(p) || !nodes.contains(n))
+            || (0..x.len())
+                .any(|i| !nodes.contains(&Node(i)) && circuit.osdi_node_name(i).is_some());
+        let (circuit, state) = if private {
+            let mut worker = circuit.worker_clone()?;
+            let state = match analysis {
+                raw::Analysis::Op => BiasState::Op(super::dc_bias(deck, &mut worker, &mut None)?),
+                raw::Analysis::Dc(source, None) => BiasState::Single {
+                    source: source.to_owned(),
+                    scale: deck.source_bias(source, 1.).1,
+                    history: super::DcHistory::default(),
+                },
+                raw::Analysis::Dc(_, Some(_)) => {
+                    let inner = deck.dc.as_ref().ok_or("missing inner sweep")?;
+                    let outer = deck.dc2.as_ref().ok_or("missing outer sweep")?;
+                    let points = worker.dc_sweep_nested(
+                        &deck.solver_axis(inner),
+                        &deck.solver_axis(outer),
+                        &Backend::Auto,
+                    )?;
+                    BiasState::Nested(points.into_iter())
+                }
+                _ => return Ok(None),
+            };
+            (worker, state)
+        } else {
+            (circuit.clone(), BiasState::Projected(x))
+        };
+        Ok(Some(Self {
+            circuit,
+            signals,
+            inputs,
+            state,
+        }))
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.signals.names
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        axes: &[f64],
+        probes: &[f64],
+        values: &mut [f64],
+    ) -> Result<()> {
+        let c = &mut self.circuit;
+        let point;
+        let x = match &mut self.state {
+            BiasState::Projected(x) => {
+                for (&node, &value) in self.inputs.iter().zip(probes) {
+                    if node != zams_solve::GROUND {
+                        x[node.0] = value;
+                    }
+                }
+                x.as_slice()
+            }
+            BiasState::Op(x) => x.as_slice(),
+            BiasState::Nested(points) => {
+                point = points.next().ok_or("missing nested DC bias")?;
+                &point.x
+            }
+            BiasState::Single {
+                source,
+                scale,
+                history,
+            } => history.single_step(
+                axes[0],
+                super::dc_prediction_damping(c),
+                |v| (source.as_str(), v * *scale),
+                |guess, speculative, bias, previous| {
+                    if speculative {
+                        return Ok(c.try_dc_prediction(guess.unwrap(), bias, &Backend::Auto)?);
+                    }
+                    Ok(Some(c.operating_point_at_with_prev_bias(
+                        0.,
+                        guess,
+                        Some(bias),
+                        previous,
+                        &Backend::Auto,
+                    )?))
+                },
+            )?,
+        };
+        if self
+            .inputs
+            .iter()
+            .zip(probes)
+            .any(|(&node, &value)| voltage(x, node).to_bits() != value.to_bits())
+        {
+            return Err("RAW operating point differs from the solved DC bias".into());
+        }
+        self.signals.sample(c, x, values)
+    }
+}
+
+/// Solve one elaborated deck using its original bias for OP, even when it
+/// contains a .dc card. Publish only after all bias and measurement checks.
+#[allow(
+    dead_code,
+    reason = "Standalone OP/DC RAW entry point for single decks"
+)]
+pub(crate) fn write_raw(
+    mut deck: LoadedDeck,
+    command: &str,
+    flags: &super::Flags,
+    table: &mut Table,
+    workers: usize,
+) -> Result<()> {
+    let output = match (flags.get("--raw-out"), flags.get("-o")) {
+        (Some(path), None) => path,
+        (None, Some(path)) if path.ends_with(".raw") => path,
+        (Some(_), Some(_)) => return Err("duplicate RAW output".into()),
+        _ => return Err("expected --raw-out FILE or -o FILE.raw".into()),
+    };
+    let path = crate::output_path(Path::new(output))?;
+    if deck.inputs.contains(&path) {
+        return Err(format!("output would overwrite input {}", path.display()).into());
+    }
+    let sweep = match command {
+        "dc" => super::dc_sweep(&deck, flags)?,
+        "op" => None,
+        _ => return Err("expected op or dc for a bias plot".into()),
+    };
+    if let Some(sweep) = &sweep {
+        sweep.set_start(&mut deck)?;
+    }
+    let c = dc_circuit(&deck, workers)?;
+    table.osdi_warnings.extend(deck.osdi_warnings(false));
+    let labels = flags
+        .get("--probe")
+        .into_iter()
+        .flat_map(|list| crate::deck::probe::list(list))
+        .collect::<Vec<_>>();
+    let defaults = if labels.is_empty() {
+        raw::defaults(&deck, &c)
+    } else {
+        Vec::new()
+    };
+    let signals = Signals::bind(&deck, &c, &defaults, &labels)?;
+    let (axes, analysis): (&[&str], _) = match &sweep {
+        None => (&[], RawAnalysis::Op),
+        Some(SourceSweep::Single { source, label, .. }) => (
+            &[label],
+            RawAnalysis::Dc(raw::dc_axis(&deck, source)?, None),
+        ),
+        Some(SourceSweep::Nested { inner, outer }) => (
+            &NESTED_COLUMNS,
+            RawAnalysis::Dc(
+                raw::dc_axis(&deck, &inner.source)?,
+                Some(raw::dc_axis(&deck, &outer.source)?),
+            ),
+        ),
+    };
+    if signals.names.is_empty() {
+        return Err("no signals for --raw-out, specify --probe".into());
+    }
+    let width = axes.len() + signals.names.len();
+    table.columns(
+        axes.iter()
+            .map(|s| s.to_string())
+            .chain(signals.names.iter().cloned()),
+    )?;
+    let specs = if command == "dc" {
+        &deck.measures[..]
+    } else {
+        &[]
+    };
+    let mut values = vec![0.; signals.names.len()];
+    let mut samples = Vec::new();
+    biases(&deck, c, specs, sweep, table, |table, c, x, coordinates| {
+        signals.sample(c, x, &mut values)?;
+        table.numeric_row(coordinates.iter().chain(&values).copied().map(Some));
+        // RAW puts the fast axis first. Keep the original f64s for both axes.
+        samples.extend(
+            coordinates
+                .iter()
+                .rev()
+                .chain(&values)
+                .copied()
+                .map(Sample::Real),
+        );
+        Ok(())
+    })?;
+    let names = signals.names.iter().map(String::as_str).collect::<Vec<_>>();
+    let rows = samples.chunks_exact(width).collect::<Vec<_>>();
+    let plot = RawPlot {
+        title: &raw::plot_title(table.run, &deck),
+        analysis,
+        encoding: if flags.contains_key("--raw-ascii") {
+            raw::Encoding::Ascii
+        } else {
+            raw::Encoding::Binary
+        },
+        signals: &names,
+        rows: &rows,
+    };
+    raw::write_raw_plots_atomic(path, &[plot])?;
+    Ok(())
+}
+
 pub(super) fn table(
     deck: &LoadedDeck,
     command: &str,
-    selected: Option<&str>,
-    op_info: bool,
+    flags: &super::Flags,
     sweep: Option<SourceSweep>,
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
+    let selected = flags.get("--instance").map(String::as_str);
+    let op_info = flags.contains_key("--op-info");
+    let device_table = op_info || selected.is_some() || flags.contains_key("--devices");
     let specs = if command == "dc" {
         &deck.measures[..]
     } else {
@@ -134,7 +516,7 @@ pub(super) fn table(
         Some(SourceSweep::Single { label, .. }) => &[label],
     };
     let axes = axes.iter().copied().map(str::to_owned);
-    if !op_info && selected.is_none() && matches!(command, "dc" | "op") && deck.save_currents() {
+    if !device_table && matches!(command, "dc" | "op") && deck.save_currents() {
         let c = dc_circuit(deck, workers)?;
         table.osdi_warnings.extend(deck.osdi_warnings(false));
         let currents = deck.saved_currents(&c);
@@ -143,7 +525,7 @@ pub(super) fn table(
         }
         table.columns(axes.chain(currents.iter().map(|(probe, _)| probe.to_string())))?;
         return biases(deck, c, specs, sweep, table, |table, _, x, coordinates| {
-            let mut out = coordinates.to_owned();
+            let mut out = coordinate_prefix(coordinates);
             for (i, (_, node)) in currents.iter().enumerate() {
                 let value = zams_solve::voltage(x, *node);
                 if !value.is_finite() {
@@ -166,6 +548,24 @@ pub(super) fn table(
         .enumerate()
         .filter(|(_, e)| selected.is_none_or(|s| e.name.eq_ignore_ascii_case(s)))
         .peekable();
+    if instances.peek().is_none() && command == "op" && !device_table {
+        let c = dc_circuit(deck, workers)?;
+        table.osdi_warnings.extend(deck.osdi_warnings(false));
+        let probes = crate::wave::raw::defaults(deck, &c);
+        let nodes = probes
+            .iter()
+            .map(|p| deck.resolve(p, &c))
+            .collect::<Result<Vec<_>>>()?;
+        table.columns(probes.iter().map(ToString::to_string))?;
+        return biases(deck, c, specs, None, table, |table, _, x, _| {
+            let values = nodes.iter().map(|&n| zams_solve::voltage(x, n));
+            if values.clone().any(|v| !v.is_finite()) {
+                return Err("non-finite analysis result".into());
+            }
+            table.numeric_row(values.map(Some));
+            Ok(())
+        });
+    }
     if instances.peek().is_none() {
         return Err(match selected {
             Some(name) => format!("unknown OSDI instance {name}"),
@@ -190,12 +590,13 @@ pub(super) fn table(
         let fields = op_info.then(|| descriptor_fields(table.json, &element.args[0], info));
         devices.push((index, name, fields));
     }
-    let emit = |table: &mut Table, c: &Circuit, x: &[f64], coordinates: &str| -> Result<()> {
+    let emit = |table: &mut Table, c: &Circuit, x: &[f64], coordinates: &[f64]| -> Result<()> {
+        let coordinates = coordinate_prefix(coordinates);
         for (index, name, fields) in &devices {
             let op = c
                 .mos_operating_point(*index, x)
                 .map_err(|e| format!("operating point for {name}: {e}"))?;
-            mos_row(table, coordinates, name, fields.as_deref(), op);
+            mos_row(table, &coordinates, name, fields.as_deref(), op);
         }
         Ok(())
     };
@@ -233,18 +634,26 @@ fn mos_row(
     });
 }
 
+fn coordinate_prefix(coordinates: &[f64]) -> String {
+    let mut prefix = String::new();
+    for value in coordinates {
+        write!(prefix, "{value},").unwrap();
+    }
+    prefix
+}
+
 fn biases(
     deck: &LoadedDeck,
     mut c: Circuit,
     specs: &[crate::measure::Measure],
     sweep: Option<SourceSweep>,
     table: &mut Table,
-    emit: impl Fn(&mut Table, &Circuit, &[f64], &str) -> Result<()>,
+    mut emit: impl FnMut(&mut Table, &Circuit, &[f64], &[f64]) -> Result<()>,
 ) -> Result<()> {
     match sweep {
         Some(SourceSweep::Nested { inner, outer }) => {
             super::nested_dc(deck, &c, specs, &inner, &outer, table, |table, p| {
-                emit(table, &c, &p.x, &format!("{},{},", p.outer, p.inner))
+                emit(table, &c, &p.x, &[p.outer, p.inner])
             })?;
         }
         Some(SourceSweep::Single { source, values, .. }) => {
@@ -264,7 +673,7 @@ fn biases(
                     )
                 })?;
                 deck.check_swept_bias(&c, &x)?;
-                emit(table, &c, &x, &format!("{value},"))?;
+                emit(table, &c, &x, &[value])?;
                 for m in &mut measures {
                     m.sample(value, |n| zams_solve::voltage(&x, n));
                 }
@@ -279,7 +688,7 @@ fn biases(
                 resistances.operating_point(c, 0., None, None)
             })?;
             deck.check_swept_bias(&c, &x)?;
-            emit(table, &c, &x, "")?;
+            emit(table, &c, &x, &[])?;
             super::measure_dc_bias(specs, &c, &x, table)?;
         }
     }

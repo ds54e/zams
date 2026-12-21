@@ -2,16 +2,91 @@
 //! reports, in column vectors private to a worker until the ordered join.
 use super::{Result, Table};
 
+pub(super) struct Spec {
+    name: String,
+    compare: fn(f64, f64) -> bool,
+    threshold: f64,
+}
+
+impl Spec {
+    pub fn parse(text: &str) -> Result<Self> {
+        let invalid = || format!("invalid --spec {text:?}, expected 'measurement <|<=|>|>= value'");
+        let mut parts = text.split_whitespace();
+        let name = parts.next().ok_or_else(invalid)?.to_owned();
+        let compare: fn(f64, f64) -> bool = match parts.next() {
+            Some("<") => |x, limit| x < limit,
+            Some("<=") => |x, limit| x <= limit,
+            Some(">") => |x, limit| x > limit,
+            Some(">=") => |x, limit| x >= limit,
+            _ => return Err(invalid().into()),
+        };
+        let threshold = crate::expr::measurement_scalar(parts.next().ok_or_else(invalid)?)
+            .map_err(|e| format!("--spec {text:?}: {e}"))?;
+        if parts.next().is_some() {
+            return Err(invalid().into());
+        }
+        Ok(Self {
+            name,
+            compare,
+            threshold,
+        })
+    }
+
+    pub fn bind(&self, metrics: &mut Vec<String>, nominal: usize, resample: bool) -> Result<Limit> {
+        let column = match metrics
+            .iter()
+            .position(|s| self.name.eq_ignore_ascii_case(s))
+        {
+            Some(index) => index,
+            None if resample => {
+                metrics.push(self.name.clone());
+                metrics.len() - 1
+            }
+            None => return Err(format!("unknown --spec measurement {:?}", self.name).into()),
+        };
+        Ok(Limit {
+            column,
+            known: column < nominal,
+            compare: self.compare,
+            threshold: self.threshold,
+            passed: 0,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Limit {
+    column: usize,
+    known: bool,
+    compare: fn(f64, f64) -> bool,
+    threshold: f64,
+    passed: u64,
+}
+
 pub(super) struct Samples {
+    limits: Vec<Limit>,
+    joint: u64,
+    unresolved: u64,
     source: Option<Vec<f64>>,
     columns: Vec<Vec<f64>>,
 }
 
 impl Samples {
-    pub fn new(width: usize) -> Self {
+    pub fn new(width: usize, limits: &[Limit]) -> Self {
         Self {
+            limits: limits.to_vec(),
+            joint: 0,
+            unresolved: 0,
             source: None,
             columns: vec![Vec::new(); width],
+        }
+    }
+
+    pub fn observe_columns(&mut self, positions: Option<&[usize]>) {
+        for limit in &mut self.limits {
+            if !limit.known {
+                limit.known = positions.is_none_or(|p| p.contains(&limit.column));
+            }
         }
     }
 
@@ -22,6 +97,20 @@ impl Samples {
                 column.push(draw);
             }
         }
+        // Score the original trial before dropping missing cells for quantiles.
+        // An empty row is a failed solve. No limit can pass on that row.
+        self.unresolved += u64::from(values.contains(&None));
+        let mut all = true;
+        for limit in &mut self.limits {
+            let pass = values
+                .get(limit.column)
+                .copied()
+                .flatten()
+                .is_some_and(|v| (limit.compare)(v, limit.threshold));
+            limit.passed += u64::from(pass);
+            all &= pass;
+        }
+        self.joint += u64::from(all);
         for (column, value) in self.columns.iter_mut().zip(values) {
             if let Some(value) = value {
                 column.push(*value);
@@ -30,6 +119,12 @@ impl Samples {
     }
 
     pub fn append(&mut self, other: Self) {
+        self.unresolved += other.unresolved;
+        self.joint += other.joint;
+        for (limit, batch) in self.limits.iter_mut().zip(other.limits) {
+            limit.known |= batch.known;
+            limit.passed += batch.passed;
+        }
         if let Some(draws) = other.source {
             self.source.get_or_insert_default().extend(draws);
         }
@@ -38,13 +133,30 @@ impl Samples {
         }
     }
 
-    pub fn write(self, table: &mut Table, metrics: &[String], runs: u64) -> Result<()> {
+    pub fn write(
+        self,
+        table: &mut Table,
+        metrics: &[String],
+        runs: u64,
+        failed: u64,
+    ) -> Result<()> {
+        if let Some(limit) = self.limits.iter().find(|limit| !limit.known) {
+            return Err(format!("unknown --spec measurement {:?}", metrics[limit.column]).into());
+        }
         let source = self.source.map(|values| ("source_value", values));
         let metrics = metrics.iter().map(String::as_str).zip(self.columns);
         let mut fields = Vec::new();
         let mut columns = Vec::new();
         for (name, mut values) in source.into_iter().chain(metrics) {
-            for suffix in ["count", "mean", "std", "p05", "p50", "p95", "yield"] {
+            for suffix in [
+                "count",
+                "mean",
+                "std",
+                "p05",
+                "p50",
+                "p95",
+                "finite_fraction",
+            ] {
                 let label = format!("{name}_{suffix}");
                 columns.push(if !table.json && label.contains([',', '"', '\n', '\r']) {
                     crate::analysis::hb::quoted(&label, false)
@@ -59,6 +171,30 @@ impl Samples {
         }
         if columns.is_empty() {
             return Err("MC summary requires a scalar output".into());
+        }
+        let converged = runs - failed;
+        let total = runs as f64;
+        for (label, value) in [
+            ("trials", total),
+            ("converged", converged as f64),
+            ("unresolved", self.unresolved as f64),
+            ("solver_failures", failed as f64),
+            (
+                "finite_fraction",
+                (converged - self.unresolved) as f64 / total,
+            ),
+        ] {
+            columns.push(label.into());
+            fields.push(Some(value));
+        }
+        if !self.limits.is_empty() {
+            for (i, limit) in self.limits.iter().enumerate() {
+                let prefix = format!("spec_{}", i + 1);
+                columns.extend([format!("{prefix}_passed"), format!("{prefix}_yield")]);
+                fields.extend([Some(limit.passed as f64), Some(limit.passed as f64 / total)]);
+            }
+            columns.extend(["passed".into(), "yield".into()]);
+            fields.extend([Some(self.joint as f64), Some(self.joint as f64 / total)]);
         }
         table.columns = columns;
         table.numeric_row(fields);

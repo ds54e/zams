@@ -1,0 +1,163 @@
+{
+  "schema": "zams.real-corpus/1",
+  "circuits": [
+    {
+      "id": "sky130_ota",
+      "source": "SKY130",
+      "model_family": "BSIM4",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams five-transistor mirror-loaded OTA for the sky130_fd_pr 1.8 V pair.",
+      "limitations": "Ideal bias and reference voltages. Phase margin assumes unity feedback and a 1 pF load.",
+      "analysis": "op+ac", "probes": "v(out)", "points": 61,
+      "metrics": {
+        "bias_V": [1.1, 1.25], "gain_dB": [38, 42],
+        "unity_Hz": [4e7, 4.5e7], "phase_margin_deg": [85, 95]
+      },
+      "pdk_metrics": {
+        "bias_V": [1.1, 1.25], "gain_dB": [15, 19],
+        "unity_Hz": [3e6, 4e6], "phase_margin_deg": [90, 103]
+      }
+    },
+    {
+      "id": "sky130_bandgap",
+      "source": "SKY130",
+      "model_family": "BSIM4",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams CMOS bandgap with matched sky130_fd_pr PMOS mirrors and unequal junction areas.",
+      "limitations": "Ideal bias and weighted summer. The two exponential junctions stay generic in both runs.",
+      "analysis": "dc", "probes": "v(out),v(a),v(b)", "points": 12,
+      "metrics": {
+        "minimum_V": [1.18, 1.19], "maximum_V": [1.185, 1.195],
+        "span_V": [0.002, 0.005], "ptat_rise_V": [0.025, 0.035]
+      },
+      "pdk_metrics": {
+        "minimum_V": [1.17, 1.185], "maximum_V": [1.19, 1.2],
+        "span_V": [0.01, 0.02], "ptat_rise_V": [0.025, 0.035]
+      }
+    },
+    {
+      "id": "sky130_ldo",
+      "source": "SKY130",
+      "model_family": "BSIM4",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams 1.2 V PMOS regulator for a sky130_fd_pr pass device and a 50 to 500 uA load step.",
+      "limitations": "Linear error amplifier with one gate pole. No current limiting or package inductance.",
+      "analysis": "tran", "probes": "v(out)", "points": 500,
+      "metrics": {
+        "initial_V": [1.18, 1.22], "loaded_V": [1.16, 1.19],
+        "droop_V": [0.018, 0.03], "recovery_error_V": [0, 0.0001]
+      }
+    },
+    {
+      "id": "gf180_folded_ota",
+      "source": "GF180MCU",
+      "model_family": "BSIM3v3/4",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams differential NMOS pair with PMOS folds targeting GF180MCU 3.3 V devices.",
+      "limitations": "Ideal bias currents and resistive output loads. Measures the non-inverting output with one input driven.",
+      "analysis": "op+ac", "probes": "v(out)", "points": 61,
+      "metrics": {
+        "bias_V": [1.45, 1.55], "gain_dB": [15, 18],
+        "unity_Hz": [6e7, 8e7], "phase_margin_deg": [93, 103]
+      }
+    },
+    {
+      "id": "gf180_ring",
+      "source": "GF180MCU",
+      "model_family": "BSIM3v3/4",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams five-inverter loop sized for GF180MCU 3.3 V CMOS.",
+      "limitations": "Fixed 30 fF per stage and a single startup pulse. The native cards omit intrinsic gate delay.",
+      "analysis": "tran", "probes": "v(out)", "points": 1200,
+      "metrics": {"frequency_Hz": [2e9, 2.5e9], "swing_V": [3.2, 3.4]},
+      "pdk_metrics": {"frequency_Hz": [6e8, 7.5e8], "swing_V": [3.2, 3.5]}
+    },
+    {
+      "id": "sg13g2_gmid",
+      "source": "IHP SG13G2",
+      "model_family": "PSP103",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams complementary characterization bench for sg13_lv_nmos and sg13_lv_pmos.",
+      "limitations": "Fixed absolute drain voltage of 0.9 V. Centered finite differences use a 25 mV grid.",
+      "analysis": "dc", "probes": "i(vn),i(vp)", "points": 25,
+      "metrics": {
+        "n_0.6V_per_V": [9, 11], "p_0.6V_per_V": [8, 12],
+        "n_1V_per_V": [3, 3.6], "p_1V_per_V": [2.8, 3.7],
+        "n_max_A": [0.00028, 0.00046], "p_max_A": [0.00029, 0.00036]
+      }
+    },
+    {
+      "id": "sg13g2_vco",
+      "source": "IHP SG13G2",
+      "model_family": "PSP103",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams SG13G2 LV cross-coupled LC VCO with MOS-switched capacitor banks.",
+      "limitations": "One tuning code, ideal tail bias and parallel tank loss. Startup is seeded by one current pulse.",
+      "analysis": "tran", "probes": "v(out),v(neg)", "points": 2800,
+      "metrics": {
+        "frequency_Hz": [2.2e9, 2.4e9], "swing_V": [0.39, 0.52],
+        "startup_growth": [5, 15], "common_mode_error_V": [0, 0.01]
+      }
+    },
+    {
+      "id": "openrule1um_timer",
+      "source": "ISHI-kai OpenRule1um",
+      "model_family": "LEVEL=8 BSIM3v3",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams 555-style relaxation timer using the illustrative cards from examples/xschem/openrule1um_bsim3v3_inv.spice.",
+      "limitations": "A saturating comparator and positive feedback model the two thresholds. No bipolar latch or reset pin.",
+      "analysis": "tran", "probes": "v(out),v(ramp)", "points": 1200,
+      "metrics": {
+        "frequency_Hz": [7.8e5, 8.5e5], "swing_V": [2.85, 3.2],
+        "lower_trip_V": [1.15, 1.27], "upper_trip_V": [2.04, 2.15]
+      }
+    },
+    {
+      "id": "openrule1um_chain",
+      "source": "ISHI-kai OpenRule1um",
+      "model_family": "LEVEL=8 BSIM3v3",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams tapered four-stage buffer using the illustrative cards from examples/xschem/openrule1um_bsim3v3_inv.spice.",
+      "limitations": "Lumped fanout loads. The LEVEL=8 model includes additional intrinsic delay.",
+      "analysis": "tran", "probes": "v(out),v(in)", "points": 700,
+      "metrics": {"rise_delay_s": [5.8e-10, 7e-10], "fall_delay_s": [5.8e-10, 7e-10], "swing_V": [3.2, 3.4]},
+      "pdk_metrics": {"rise_delay_s": [3.8e-9, 4.4e-9], "fall_delay_s": [3.8e-9, 4.4e-9], "swing_V": [3.2, 3.5]}
+    },
+    {
+      "id": "pex_chain",
+      "source": "Tiny Tapeout / Post-Layout PEX",
+      "model_family": "MOS1 + RC",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams Tiny Tapeout-style buffer with a hand-extracted branched route described in README.md.",
+      "limitations": "Illustrative sheet resistance and line capacitance. No foundry extraction rules.",
+      "analysis": "tran", "probes": "v(out),v(in)", "points": 1000,
+      "metrics": {"rise_delay_s": [2.1e-10, 2.5e-10], "fall_delay_s": [2.3e-10, 2.7e-10], "swing_V": [1.84, 1.89]}
+    },
+    {
+      "id": "pex_dac",
+      "source": "Tiny Tapeout / Post-Layout PEX",
+      "model_family": "R-2R + RC",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams Tiny Tapeout-style four-bit ladder with estimated tap and MSB coupling capacitances.",
+      "limitations": "Ideal bit drivers, matched resistors and a high impedance receiver. Settling uses 0.1 percent of full scale.",
+      "analysis": "tran", "probes": "v(out)", "points": 1240,
+      "metrics": {
+        "code7_V": [0.786, 0.789], "code8_V": [0.899, 0.901],
+        "code15_V": [1.686, 1.689], "settling_s": [8e-9, 9.5e-9]
+      }
+    },
+    {
+      "id": "pex_hold",
+      "source": "Tiny Tapeout / Post-Layout PEX",
+      "model_family": "MOS1 + RC",
+      "license": "Apache-2.0",
+      "provenance": "Original Zams Tiny Tapeout-style transmission gate, storage plate and dynamic comparator with explicit drain coupling.",
+      "limitations": "Lumped clock and comparator feedthrough. One conversion above threshold with deterministic clocks.",
+      "analysis": "tran", "probes": "v(hold),v(out)", "points": 1600,
+      "metrics": {
+        "sample_V": [1.14, 1.16], "kickback_V": [0.023, 0.03],
+        "held_V": [1.10, 1.12], "decision_V": [0, 0.15], "reacquired_V": [0.29, 0.31]
+      }
+    }
+  ]
+}

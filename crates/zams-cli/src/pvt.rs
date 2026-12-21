@@ -1,17 +1,18 @@
 mod tuning;
 use crate::{output_path, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, thread};
 
-const HELP: &str = "Usage: zams pvt sim|upset --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
+const HELP: &str =
+    "Usage: zams pvt sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
-For pvt pss, {corner} in flag values and deck paths expands to the corner name.
+{corner} in flag values and deck paths expands to the corner name.
 --threads (1..20) controls solver workers per job.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
@@ -20,9 +21,33 @@ K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
 Each corner deck sets its model cards, supply and temperature. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
-With sim --json-out -, one corner prints the sim report directly. Multiple
-corners print a JSON object keyed by corner name, with null for failed runs.
-For multi-corner upset output files, include {corner} in each output pathname.";
+Use {corner} in output paths. Each file must be distinct from all other
+outputs and inputs, including those of other corners.
+With sim --json-out -, the corners array contains a name and a runs array
+for each corner in order. A failed corner has no runs. Single-corner --profile
+keeps the native sim report for timing comparisons.";
+
+struct Corner {
+    name: String,
+    file: String,
+    // Keep options paired so a filename such as -o cannot become a flag.
+    options: Vec<(String, String)>,
+}
+
+impl Corner {
+    fn value(&self, flag: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|(key, _)| key == flag)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn args(&self) -> impl Iterator<Item = &String> {
+        self.options.iter().flat_map(|(flag, value)| {
+            std::iter::once(flag).chain((!value.is_empty()).then_some(value))
+        })
+    }
+}
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
@@ -32,8 +57,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     let analysis = args
         .next()
-        .filter(|s| matches!(s.as_str(), "sim" | "upset" | "pss"))
-        .ok_or("pvt requires sim, upset or pss")?;
+        .filter(|s| matches!(s.as_str(), "sim" | "pss"))
+        .ok_or("pvt requires sim or pss")?;
     if matches!(
         args.as_slice().first().map(String::as_str),
         Some("--help" | "-h")
@@ -62,7 +87,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 {
                     return Err(format!("invalid or duplicate corner {val:?}").into());
                 }
-                corners.push((name.to_owned(), file.to_owned()));
+                corners.push((name.to_owned(), file.replace("{corner}", name)));
             }
             "--jobs" if jobs.is_none() => {
                 jobs = Some(
@@ -73,50 +98,72 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 );
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
-            "--autonomous" if analysis == "pss" => common.push(arg),
+            "--autonomous" if analysis == "pss" => common.push((arg, String::new())),
             flag if analysis == "sim"
                 && crate::sim::is_switch(flag)
                 && args
                     .as_slice()
                     .first()
-                    .is_none_or(|s| s.starts_with("--") || s == "-h") =>
+                    .is_none_or(|s| s.starts_with("--") || matches!(s.as_str(), "-h" | "-o")) =>
             {
-                common.push(arg)
+                common.push((arg, String::new()))
             }
-            "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" if analysis == "sim" => {
-                common.push(arg)
+            "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" | "--raw-ascii"
+            | "--incremental" | "--verify-cold"
+                if analysis == "sim" =>
+            {
+                common.push((arg, String::new()))
             }
-            "--verify-ngspice" => common.push(arg),
+            "--verify-ngspice" => common.push((arg, String::new())),
             _ => {
                 let val = args
                     .next()
                     .filter(|s| !s.starts_with("--"))
                     .ok_or_else(|| format!("missing value for {arg}"))?;
-                common.extend([arg, val]);
+                common.push((arg, val));
             }
         }
     }
     if corners.is_empty() {
         return Err("pvt requires at least one --corner".into());
     }
+    let corners: Vec<_> = corners
+        .into_iter()
+        .map(|(name, file)| {
+            let options = common
+                .iter()
+                .map(|(flag, value)| (flag.clone(), value.replace("{corner}", &name)))
+                .collect();
+            Corner {
+                name,
+                file,
+                options,
+            }
+        })
+        .collect();
+    // main maps ordinary analysis failures to status 1. Report invalid
+    // destinations as usage errors here, before starting any workers.
+    if let Err(e) = check_output_paths(&analysis, &corners) {
+        eprintln!("zams: {e}");
+        std::process::exit(2);
+    }
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     if analysis == "pss" {
-        return tuning::run(&common, &corners, jobs);
+        return tuning::run(&corners, jobs);
     }
-    check_output_paths(&analysis, &common, &corners)?;
     let executable = env::current_exe()?;
-    let execute = |(name, file): &(String, String)| {
+    let execute = |corner: &Corner| {
         Command::new(&executable)
-            .args([&analysis, "--netlist", file])
-            .args(common.iter().map(|s| s.replace("{corner}", name)))
+            .args([&analysis, "--netlist", &corner.file])
+            .args(corner.args())
             .output()
     };
-    let json = analysis == "sim" && common.windows(2).any(|p| p == ["--json-out", "-"]);
-    // Preserve sim's report for a single corner. Group multiple reports by
-    // corner name so the stream still contains exactly one JSON document.
-    let grouped = json && corners.len() > 1;
+    let json = corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    let profile = corners[0].value("--profile").is_some();
+    let grouped = json && !(profile && corners.len() == 1);
+    let mut legacy = Vec::new();
     if grouped {
-        print!("{{");
+        print!("{{{}\"corners\":[", crate::JSON_V1_PREFIX);
     }
     let mut failed = Vec::new();
     for batch in corners.chunks(jobs) {
@@ -125,17 +172,32 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .iter()
                 .map(|corner| scope.spawn(move || execute(corner)))
                 .collect();
-            for ((name, _), run) in batch.iter().zip(runs) {
+            for (corner, run) in batch.iter().zip(runs) {
+                let name = &corner.name;
                 let output = run.join().map_err(|_| "corner worker panicked")??;
                 if grouped {
-                    let separator = if name == &corners[0].0 { "" } else { "," };
-                    print!("{separator}{}:", crate::quoted(name));
-                } else if !json && (output.status.success() || !output.stdout.is_empty()) {
-                    println!("[{name}]");
-                }
-                if grouped && !output.status.success() {
-                    print!("null");
+                    if name != &corners[0].name {
+                        print!(",");
+                    }
+                    let report = output
+                        .status
+                        .success()
+                        .then(|| std::str::from_utf8(&output.stdout))
+                        .transpose()?
+                        .map(str::trim);
+                    print_corner(name, report);
+                    // Profile consumers also look up timings by corner name.
+                    if profile && !matches!(name.as_str(), "corners" | "schema_version") {
+                        legacy.push(format!(
+                            "{}:{}",
+                            crate::quoted(name),
+                            report.unwrap_or("null")
+                        ));
+                    }
                 } else {
+                    if !json && (output.status.success() || !output.stdout.is_empty()) {
+                        println!("[{name}]");
+                    }
                     io::stdout().write_all(&output.stdout)?;
                 }
                 if !output.stderr.is_empty() {
@@ -155,6 +217,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         })?;
     }
     if grouped {
+        print!("]");
+        for field in legacy {
+            print!(",{field}");
+        }
         println!("}}");
     }
     if failed.is_empty() {
@@ -164,51 +230,140 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
 }
 
-// Check the whole sweep before any child writes a witness or report. Even
-// different templates can expand to the same file in different corners.
-fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, String)]) -> Result<()> {
-    let templates: Vec<_> = args
-        .windows(2)
-        .filter(|p| {
-            matches!(
-                p[0].as_str(),
-                "--json-out" | "--out-witness" | "--wave-out" | "--save-state"
-            )
-        })
-        .filter(|p| !(analysis == "sim" && p[0] == "--json-out" && p[1] == "-"))
-        .map(|p| &p[1])
-        .collect();
-    if templates.is_empty() || corners.len() == 1 {
-        return Ok(());
+// sim emits either a single report or a schema-v1 wrapper around a step
+// array. Forward the array verbatim so a sweep is never nested as one run.
+fn print_corner(name: &str, report: Option<&str>) {
+    print!("{{\"name\":{},\"runs\":", crate::quoted(name));
+    let Some(text) = report else {
+        print!("[],\"failed\":true}}");
+        return;
+    };
+    if let Some(runs) = text
+        .strip_prefix('{')
+        .and_then(|s| s.strip_prefix(crate::JSON_V1_PREFIX))
+        .and_then(|s| s.strip_prefix("\"runs\":"))
+        .and_then(|s| s.strip_suffix('}'))
+    {
+        print!("{runs}}}");
+    } else {
+        print!("[{text}]}}");
     }
-    let mut outputs = BTreeSet::new();
-    let mut inputs = BTreeSet::new();
-    for (name, file) in corners {
-        for template in &templates {
-            let path = output_path(Path::new(&template.replace("{corner}", name)))?;
-            if !outputs.insert(path.clone()) {
-                return Err(format!(
-                    "duplicate PVT output {} (use {{corner}} in output paths)",
-                    path.display()
-                )
-                .into());
+}
+
+// A canonical path covers symlinks and not-yet-created leaves. Existing
+// files may also have several names pointing at the same inode.
+#[derive(Default)]
+struct Destinations {
+    paths: BTreeSet<PathBuf>,
+    #[cfg(unix)]
+    files: BTreeSet<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+impl Destinations {
+    fn insert(&mut self, path: &Path) -> Result<()> {
+        let dest = output_path(path)?;
+        let unique = match dest.symlink_metadata() {
+            Ok(meta) => {
+                // output_path resolves live links. A remaining link is
+                // dangling and a direct writer could follow it on creation.
+                if !meta.is_file() {
+                    return Err(
+                        format!("PVT output must be a regular file: {}", path.display()).into(),
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    self.files.insert(identity(&meta))
+                }
+                #[cfg(not(unix))]
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        };
+        if !unique || !self.paths.insert(dest.clone()) {
+            return Err(format!(
+                "duplicate PVT output {} (use {{corner}} in output paths)",
+                dest.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn check_inputs(&self, inputs: &BTreeSet<PathBuf>) -> Result<()> {
+        for path in inputs {
+            let collision = self.paths.contains(path);
+            #[cfg(unix)]
+            let collision = collision
+                || (!self.files.is_empty() && self.files.contains(&identity(&path.metadata()?)));
+            if collision {
+                return Err(format!("PVT output would overwrite input {}", path.display()).into());
             }
         }
-        // Inspect the same sweeps as the child. Other Spectre analyses
-        // can have independent axes in the same corner file.
+        Ok(())
+    }
+}
+
+fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
+    let mut outputs = Destinations::default();
+    for corner in corners {
+        for (flag, value) in &corner.options {
+            match flag.as_str() {
+                "--json-out" if analysis == "sim" && value == "-" => {}
+                "--raw-out" | "--wave-out" | "--csv-out" | "--json-out" | "-o" | "--out"
+                | "--save-state" => outputs.insert(Path::new(value))?,
+                _ => {}
+            }
+        }
+    }
+    // Only sim can write files without an explicit destination. A probe
+    // suppresses .control writers. Preserve normal per-corner diagnostics
+    // when there is no file to protect.
+    if outputs.paths.is_empty()
+        && (analysis != "sim"
+            || corners[0].value("--probe").is_some()
+            || corners
+                .iter()
+                .all(|c| matches!(Path::new(&c.file).try_exists(), Ok(false))))
+    {
+        return Ok(());
+    }
+
+    let mut inputs = BTreeSet::new();
+    for corner in corners {
+        // Select the same transient sweep as the child. Other Spectre
+        // analyses can have independent axes in the same corner file.
         let cards = crate::cards::Cards::load_with_line_meters(
-            Path::new(file),
+            Path::new(&corner.file),
             false,
             Some("tran"),
             false,
         )?;
+        if analysis == "sim" && cards.control.present {
+            let mut flags: BTreeMap<_, _> = corner.options.iter().cloned().collect();
+            flags.insert("--netlist".into(), corner.file.clone());
+            let control = crate::sim::control::requests(&cards, &flags)?;
+            // An explicit raw output was already registered above and
+            // suppresses every deck request, just as it does in sim.
+            if !flags.contains_key("--raw-out") {
+                for request in control.requests {
+                    outputs.insert(&request.file)?;
+                }
+            }
+        }
         inputs.extend(cards.inputs.iter().cloned());
         // Spectre keeps embedded SPICE cards in its templates, outside cards.lines.
         if cards.has_deferred_cards() || !cards.spectre.is_empty() {
-            let seed = args
-                .windows(2)
-                .find(|p| p[0] == "--param-seed")
-                .map(|p| crate::integer(&p[1].replace("{corner}", name)))
+            let seed = corner
+                .value("--param-seed")
+                .map(crate::integer)
                 .transpose()?
                 .unwrap_or(0);
             let template = crate::front::Template::new(&cards, seed)?;
@@ -225,24 +380,19 @@ fn check_output_paths(analysis: &str, args: &[String], corners: &[(String, Strin
                 }
             }
         }
-        for pair in args.windows(2).filter(|p| {
-            matches!(
-                p[0].as_str(),
-                "--parasitics" | "--vams" | "--typed-vams" | "--osdi" | "--restart" | "--restore"
-            )
-        }) {
-            let value = pair[1].replace("{corner}", name);
-            if pair[0] == "--osdi" {
-                for path in value.split(',') {
-                    inputs.insert(Path::new(path.trim()).canonicalize()?);
+        for (flag, value) in &corner.options {
+            match flag.as_str() {
+                "--osdi" => {
+                    for path in value.split(',') {
+                        inputs.insert(Path::new(path.trim()).canonicalize()?);
+                    }
                 }
-            } else {
-                inputs.insert(Path::new(&value).canonicalize()?);
+                "--parasitics" | "--vams" | "--typed-vams" | "--restart" | "--restore" => {
+                    inputs.insert(Path::new(value).canonicalize()?);
+                }
+                _ => {}
             }
         }
     }
-    if let Some(path) = outputs.intersection(&inputs).next() {
-        return Err(format!("PVT output would overwrite input {}", path.display()).into());
-    }
-    Ok(())
+    outputs.check_inputs(&inputs)
 }

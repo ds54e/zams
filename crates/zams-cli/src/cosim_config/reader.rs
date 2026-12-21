@@ -20,6 +20,7 @@ pub struct IeOverrides {
     rhi: Option<f64>,
     rlo: Option<f64>,
     rz: Option<f64>,
+    r_off: Option<f64>,
     low: Option<f64>,
     high: Option<f64>,
     rise: Option<f64>,
@@ -37,7 +38,14 @@ impl IeOverrides {
         match key {
             "rhi" => self.rhi = Some(j.resistance()?),
             "rlo" => self.rlo = Some(j.resistance()?),
+            "rz" if j.rest().starts_with('"') => {
+                if j.string()? != "inf" {
+                    return Err("rz requires a positive finite resistance or \"inf\"".into());
+                }
+                self.rz = Some(f64::INFINITY);
+            }
             "rz" => self.rz = Some(j.resistance()?),
+            "r_off" => self.r_off = Some(j.resistance()?),
             "low_ratio" => self.low = Some(j.finite()?),
             "high_ratio" => self.high = Some(j.finite()?),
             "tr_ps" => self.tr = Some(j.nonnegative()? * PS),
@@ -63,6 +71,7 @@ impl IeOverrides {
         m.rhi = self.rhi.unwrap_or(m.rhi);
         m.rlo = self.rlo.unwrap_or(m.rlo);
         m.rz = self.rz.unwrap_or(m.rz);
+        e.r_off = self.r_off.or(e.r_off);
         m.low_ratio = self.low.unwrap_or(m.low_ratio);
         m.high_ratio = self.high.unwrap_or(m.high_ratio);
         if !(0. <= m.low_ratio && m.low_ratio < m.high_ratio && m.high_ratio <= 1.) {

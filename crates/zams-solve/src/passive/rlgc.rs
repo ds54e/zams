@@ -693,7 +693,7 @@ impl PassiveModel {
             _ => None,
         }
     }
-    // Recreate the realization whose coefficients were bound into XAMSCKP2.
+    // Recreate the realization whose coefficients were bound into ZAMSCKP.
     // Old input cells must be interpreted by the operator that wrote them.
     pub(super) fn legacy_model(&self, version: LegacyLines) -> Result<Option<Self>> {
         let Some(p) = self.rlgc.as_deref() else {

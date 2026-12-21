@@ -516,3 +516,6 @@ fn bench_event_loop() {
         );
     }
 }
+
+#[path = "engine/v2.rs"]
+mod v2;

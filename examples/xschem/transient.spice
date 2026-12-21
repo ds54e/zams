@@ -1,0 +1,13 @@
+RC low-pass filter with a 1 us time constant
+* SPDX-FileCopyrightText: zams contributors
+* SPDX-License-Identifier: Apache-2.0
+Vin in 0 PULSE(0 1 0 10n 10n 5u 10u)
+R1 in out 1k
+C1 out 0 1n
+.tran 20n 10u
+.control
+  run
+  write transient.raw v(in) v(out)
+  quit
+.endc
+.end

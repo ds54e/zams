@@ -4,8 +4,8 @@ pub mod cosim_config;
 pub mod env_compat;
 pub mod fst;
 pub mod numeric;
+pub mod pdk_install;
 pub mod phase_counters;
-pub mod replay;
 pub mod vams;
 pub mod xwf2;
 

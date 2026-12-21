@@ -709,13 +709,13 @@ impl LoadedDeck {
         use std::io::{BufRead, BufReader, Seek};
         use zams_solve::Simulator;
         let mut image = BufReader::new(std::fs::File::open(path)?);
-        // XAMSCKP2 stores the writer's worker count after the two hashes.
+        // ZAMSCKP stores the writer's worker count after the two hashes.
         // Let the solver validate the intact image with that budget before
         // switching both the integrator and circuit to the reader's budget.
         let workers = config.osdi_workers;
         if let Some(word) = image
             .fill_buf()?
-            .strip_prefix(b"XAMSCKP2")
+            .strip_prefix(Simulator::ANALOG_CHECKPOINT_MAGIC)
             .and_then(|h| h.get(16..24))
         {
             let saved = u64::from_le_bytes(word.try_into()?);

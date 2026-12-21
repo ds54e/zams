@@ -1065,6 +1065,56 @@ impl Circuit {
         omit: Option<usize>,
         sets: &mut circuit_components::Components,
     ) {
+        // Preserve the conservative boundary assumptions of DC recovery and sweeps.
+        let clamps = if clamp_ic { self.dc_clamps() } else { &[] };
+        self.dc_components(omit, clamps, sets);
+        let ground = self.core.init.len();
+        for port in &self.core.norton_ports {
+            sets.join(port.node.0, port.return_node.0.min(ground));
+        }
+        for d in self.drivers.iter() {
+            for node in [d.pad, d.vdd, d.vss] {
+                sets.join(node.0.min(ground), ground);
+            }
+        }
+    }
+
+    pub(super) fn initial_dc_floating_nodes(&self, clamps: &[Node]) -> Vec<Node> {
+        let core = &self.core;
+        let ground = core.init.len();
+        let mut sets = circuit_components::Components::new(0);
+        self.dc_components(None, clamps, &mut sets);
+        for (i, port) in core.norton_ports.iter().enumerate() {
+            if self.initial_norton_connected(i) {
+                sets.join(port.node.0, port.return_node.0.min(ground));
+            }
+        }
+        for d in self.drivers.iter() {
+            for (rail, g) in [d.vdd, d.vss].into_iter().zip(d.conductances(0.)) {
+                if g > 0. {
+                    sets.join(d.pad.0.min(ground), rail.0.min(ground));
+                }
+            }
+        }
+        let reference = sets.root(ground);
+        let mut nodes: Vec<_> = core
+            .names
+            .values()
+            .chain(&core.private_nodes)
+            .copied()
+            .filter(|n| sets.root(n.0) != reference)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
+    fn dc_components(
+        &self,
+        omit: Option<usize>,
+        clamps: &[Node],
+        sets: &mut circuit_components::Components,
+    ) {
         let core = &self.core;
         let ground = core.init.len();
         sets.reset(ground + 1);
@@ -1087,13 +1137,8 @@ impl Circuit {
                 sets.join(s.p.0.min(ground), s.n.0.min(ground));
             }
         }
-        if clamp_ic {
-            for &node in self.dc_clamps() {
-                sets.join(node.0, ground);
-            }
-        }
-        for port in &core.norton_ports {
-            sets.join(port.node.0.min(ground), port.return_node.0.min(ground));
+        for &node in clamps {
+            sets.join(node.0, ground);
         }
         for line in &core.tlines {
             let s = line.spec;
@@ -1108,11 +1153,6 @@ impl Circuit {
         }
         for &row in core.layouts.iter().flat_map(|l| l.rows()) {
             sets.join(row, ground);
-        }
-        for d in self.drivers.iter() {
-            for node in [d.pad, d.vdd, d.vss] {
-                sets.join(node.0.min(ground), ground);
-            }
         }
         for &node in core.wave_rows.iter().flat_map(|rows| rows.iter()) {
             sets.join(node.0, ground);

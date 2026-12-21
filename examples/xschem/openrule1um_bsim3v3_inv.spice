@@ -1,0 +1,24 @@
+ISHI-kai OpenRule1um-style CMOS inverter using BSIM3v3
+* SPDX-FileCopyrightText: zams contributors
+* SPDX-License-Identifier: Apache-2.0
+* Illustrative parameters only. No PDK model data or includes.
+.model nch nmos level=8 version=3.3.0 vth0=0.65 tox=20n u0=450
+.model pch pmos level=8 version=3.3.0 vth0=-0.65 tox=20n u0=200
+Vdd vdd 0 3.3
+* Sweep the DC offset separately from the transient drive.
+Vbias bias 0 0
+Vin in bias PULSE(0 3.3 2n 500p 500p 8n 20n)
+Mn out in 0 0 nch l=1u w=4u ad=4p as=4p pd=10u ps=10u
+Mp out in vdd vdd pch l=1u w=9u ad=9p as=9p pd=20u ps=20u
+Cl out 0 100f
+* For decks with .option savecurrent, use .option savecurrents in Zams
+* for named branch currents, or select a current explicitly with i(Vdd).
+.op
+.dc Vbias 0 3.3 0.1
+.tran 100p 20n
+.control
+  run
+  write openrule1um_bsim3v3_inv.raw v(in) v(out) i(Vdd)
+  quit
+.endc
+.end

@@ -20,11 +20,8 @@ export ZAMS_OSDI_DIR="$PWD/third_party/osdi"
 ./scripts/setup_osdi_toolchain.sh --check-only
 ```
 
-Setup checks downloaded and cached archives against
-[osdi-inputs.sha256](../scripts/osdi-inputs.sha256). It also checks the
-OpenVAF executable, the OSDI 0.4 header and selected IHP files. A local
-build can vary with the host toolchain. The input checksums do not cover
-every generated binary.
+See [third-party notices](../THIRD_PARTY_NOTICES.md) for the model and
+tool licenses. Only load [trusted bundles](../SECURITY.md).
 
 | Input | Local use |
 | --- | --- |
@@ -32,9 +29,68 @@ every generated binary.
 | ngspice-47 | Build the reference simulator with KLU, OSDI and XSPICE under `local/bin`. Keep the archive for offline model builds. |
 | Berkeley BSIM4 4.8.3 in the ngspice archive | The [adapter builder](../crates/zams-osdi/pdk/prepare_bsim4_ecl.py) verifies [individual source hashes](../crates/zams-osdi/pdk/bsim4_ecl.sha256), adapts the C sources in a temporary directory and writes `osdi/bsim4_ecl.osdi`. |
 
-The [toolchain manifest](phase1_toolchain_manifest.md) records the original
-ABI measurements. See [third-party notices](../THIRD_PARTY_NOTICES.md)
-for the model and tool licenses. Only load [trusted bundles](../SECURITY.md).
+### Pinned toolchain inputs
+
+Setup checks downloaded and cached archives, the OpenVAF executable and the
+OSDI 0.4 header against [osdi-inputs.sha256](../scripts/osdi-inputs.sha256).
+That file also pins the selected IHP sources and model cards. Paths below
+are relative to `ZAMS_OSDI_DIR`.
+
+| Input | SHA-256 |
+| --- | --- |
+| `tarballs/openvaf-r-v24.0.2mob-linux-x86_64.tar.gz` | `b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110` |
+| `bin/openvaf-r` | `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| `tarballs/ngspice-47.tar.gz` | `894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f` |
+| `osdi.h` | `0f3eeb9ef3c9f0bea9b3c59f34c632555e2367f6e28722e219d8c3f1d655a16f` |
+
+### PSP103 reference build and ABI
+
+The original verification host ran Ubuntu 24.04.5 LTS on x86_64 under WSL2
+with `libLLVM.so.18.1`. OpenVAF compiled IHP SG13G2 PSP103 103.8.2 with
+`--target_cpu generic`. The following SHA-256 values identify the reference
+outputs. Local builds can vary with the host toolchain.
+
+| Reference output | SHA-256 |
+| --- | --- |
+| `local/bin/ngspice` | `0069c08054d4061a5ab973fa620095b4e059d5c6a3cf6eeaa34a8d2b1e0ae0c8` |
+| `osdi/psp103.osdi` | `8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48` |
+| `osdi/psp103_nqs.osdi` | `7a6bff2a6449f52593fa38b12f1d3adf35e56b0440693ba5b10992b74d371f25` |
+
+The x86_64 SysV C probe measured an 8-byte alignment for `OsdiDescriptor`.
+The OSDI 0.4 libraries export `OSDI_DESCRIPTOR_SIZE = 360`, the stride in
+bytes between entries in `OSDI_DESCRIPTORS`. OSDI 0.3 used 240 bytes and
+omitted the size symbol. Field offsets through `load_jacobian_tran` at byte
+232 agree across versions, but the 0.4 `load_noise` callback drops the fifth
+argument. The reference run used ngspice-47 because Ubuntu's ngspice 42
+supported only OSDI 0.3.
+
+| Model | Nodes (terminal + internal) | Collapsible | Jacobian entries (resistive / reactive) | Parameters (instance) | Opvars | States | Instance / model bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `PSP103VA` | 13 (4 + 9) | 7 | 56 (53 / 33) | 888 (35) | 236 | 0 | 7168 / 7160 |
+| `PSPNQS103VA` | 49 (4 + 45) | 7 | 272 (233 / 114) | 891 (35) | 237 | 0 | 11720 / 7176 |
+
+The reference `psp103.osdi` had no `DT_NEEDED` entries and left math symbols
+including `log`, `exp` and `pow` unresolved. On Linux the loader makes
+`libm.so.6` globally available with `RTLD_GLOBAL` before loading the model
+with `RTLD_NOW`.
+
+To repeat the descriptor measurements, run the C probe from the archived
+bundle. The base setup builds the models but omits the probe.
+
+```sh
+(cd "$ZAMS_OSDI_DIR" && ./abi/osdi_abi_probe_04 osdi/psp103.osdi osdi/psp103_nqs.osdi)
+```
+
+### Phase 1 smoke tests
+
+The archived ngspice-47 run measured 0.613125 V at 1 ns in
+`decks/res_smoke.sp`. For the 1.2 V SG13G2 inverter with a 10 fF load,
+`decks/ihp_inv_smoke.sp` and `decks/ihp_inv_flat.sp` produced bit-identical
+operating points, DC sweeps and transient measurements. The fall and rise
+times were 56.8654 ps and 52.3807 ps. The flattened `mos_tt` cards preserve
+full precision for the tested geometry only (0.5 µm NMOS and 1 µm PMOS,
+both 0.13 µm long). Run each archived deck with `ngspice -b` to reproduce
+the comparison.
 
 ## Additional inputs for live checks
 

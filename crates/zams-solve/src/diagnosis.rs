@@ -2,6 +2,7 @@
 //! unknown is a public Node, so other devices can stamp its row. Such a row
 //! no longer enforces the originating KVL in isolation.
 use super::*;
+use crate::sparse_lu::StructuralSingularity;
 use std::{collections::BTreeSet, fmt, path::Path};
 
 /// Physical source of an elaborated driver or node, with a one-based line number.
@@ -46,6 +47,19 @@ pub enum ConstraintAnalysis {
     Transient,
     /// Charge-conserving jump projection at a discontinuity.
     Jump,
+}
+
+/// Independent topological and rank evidence at the initial operating point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitialDcEvidence {
+    /// Named and private voltage nodes with no possible DC reference, sorted by
+    /// original node index. Even a weak positive shunt counts as a reference.
+    /// Devices that may sense absolute voltage are treated conservatively.
+    pub floating_nodes: Vec<Node>,
+    /// First Hall witness in original MNA indices, including branch currents.
+    /// A rank defect alone does not prove a missing voltage reference, and a
+    /// floating resistive island can have a structurally full-rank pattern.
+    pub structural_singularity: Option<StructuralSingularity>,
 }
 
 /// One original equation in a verified left-null-space witness.
@@ -188,13 +202,41 @@ impl Circuit {
         error(message)
     }
 
+    /// Inspect startup after registering the initial port drives. Uses the
+    /// active SPICE IC clamps and conductances at t=0 without solving or
+    /// changing circuit state. Conflicting clamps return a constraint error.
+    pub fn initial_dc_evidence(&self) -> Result<InitialDcEvidence> {
+        let active = self.initial_dc_clamps()?;
+        let clamps = active.as_deref().unwrap_or(&self.core.ic_nodes);
+        Ok(InitialDcEvidence {
+            floating_nodes: self.initial_dc_floating_nodes(clamps),
+            structural_singularity: self
+                .structural_witness(ConstraintAnalysis::InitialDc, clamps)?,
+        })
+    }
+
     /// Find a group of columns with too few possible rows in the analysis
     /// pattern. Nonlinear entries use declared support across biases. For a
     /// jump this checks the charge projection before differentiated recovery.
     pub fn structural_singularity(
         &self,
         analysis: ConstraintAnalysis,
-    ) -> Option<crate::sparse_lu::StructuralSingularity> {
+    ) -> Option<StructuralSingularity> {
+        let active = if analysis == ConstraintAnalysis::InitialDc {
+            self.initial_dc_clamps().ok().flatten()
+        } else {
+            None
+        };
+        self.structural_witness(analysis, active.as_deref().unwrap_or(&self.core.ic_nodes))
+            .ok()
+            .flatten()
+    }
+
+    fn structural_witness(
+        &self,
+        analysis: ConstraintAnalysis,
+        clamps: &[Node],
+    ) -> Result<Option<StructuralSingularity>> {
         use crate::sparse_lu::{match_columns, CscPattern};
         // Read symbolic support only. A device can have a zero derivative at
         // this iterate and a nonzero one at the solution.
@@ -203,17 +245,17 @@ impl Circuit {
             CscPattern::from_matrix(&w.projection.matrix)
         } else {
             let core = &self.core;
-            let mut pat =
-                ContactStencils::new(core, &self.switches, &self.drivers).flow_pattern(core);
+            let initial = analysis == ConstraintAnalysis::InitialDc;
+            let mut pat = ContactStencils::new(core, &self.switches, &self.drivers)
+                .flow_pattern(core, initial.then_some(self));
             core.stamp_device_flow_pattern(&mut pat);
             for &(keep, tie) in &core.shorts {
                 merge_row(&mut pat, keep, tie);
                 stamp(&mut pat, tie, tie, 1.);
                 stamp(&mut pat, tie, keep, -1.);
             }
-            if analysis == ConstraintAnalysis::InitialDc {
-                let active = self.initial_dc_clamps().ok().flatten();
-                for &row in active.as_deref().unwrap_or(&core.ic_nodes) {
+            if initial {
+                for &row in clamps {
                     pat.replace_row(row.0, vec![(row.0, 1.)]);
                 }
             }
@@ -221,16 +263,15 @@ impl Circuit {
                 pat.add_scaled(&core.q.pat, 1.);
             }
             CscPattern::from_matrix(&pat)
-        }
-        .ok()?;
-        match_columns(&csc.pattern).err()
+        }?;
+        Ok(match_columns(&csc.pattern).err())
     }
 
     /// Resolve a Hall witness in original MNA coordinates. Branch currents point
     /// to the defining driver. Node voltages point to their first terminal use.
     pub fn structural_origins(
         &self,
-        detail: &crate::sparse_lu::StructuralSingularity,
+        detail: &StructuralSingularity,
         analysis: ConstraintAnalysis,
         t: f64,
     ) -> String {

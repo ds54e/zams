@@ -13,7 +13,7 @@ fn help_groups_the_commands_in_six_domains() {
     let mut seen = BTreeSet::new();
     for (group, command) in groups
         .iter()
-        .zip(["sim", "hb", "cosim", "mc", "compile", "wave"])
+        .zip(["sim", "rf", "cosim", "mc", "check", "wave"])
     {
         let mut lines = group.lines();
         assert!(lines.next().unwrap().ends_with(':'));
@@ -25,21 +25,47 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert!(seen.contains("symbolic-x") && seen.contains("synthesize"));
+    assert_eq!(seen.len(), 17);
+    assert!(seen.contains("mismatch") && seen.contains("demo"));
+    for internal in ["hb", "compile", "tran"] {
+        assert!(!seen.contains(internal));
+        assert!(success(&[internal, "--help"]).starts_with("Usage: zams "));
+    }
+    assert_eq!(success(&["tran", "--help"]), success(&["sim", "--help"]));
     assert_eq!(help, success(&["-h"]));
 }
 
 #[test]
-fn sar_help_describes_the_public_demos_and_integration_methods() {
-    for command in ["dbeta", "synthesize", "multiverse", "prove"] {
-        let help = success(&[command, "--help"]);
-        for internal in ["KT5", "KT-5", "Xezim"] {
-            assert!(!help.contains(internal), "{command}: {help}");
-        }
-        if command == "prove" {
-            assert!(help.contains("backward Euler") && help.contains("SpiceTrap"));
-        }
+fn removed_commands_and_aliases_are_unknown() {
+    let help = success(&["--help"]);
+    for cmd in [
+        "dbeta",
+        "synthesize",
+        "floquet",
+        "forall",
+        "symbolic-x",
+        "ledger",
+        "margin",
+        "multiverse",
+        "prove",
+        "sar_zoom",
+        "sar",
+        "bench",
+        "verify",
+        "witness",
+        "replay",
+        "rerun",
+        "rescue",
+        "upset",
+        "lab",
+    ] {
+        assert!(!help
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(cmd)));
+        assert!(failure(&[cmd, "--help"]).contains(&format!("unknown subcommand {cmd:?}")));
     }
+    assert!(!success(&["pvt", "--help"]).contains("upset"));
+    assert!(failure(&["pvt", "upset", "--help"]).contains("pvt requires sim or pss"));
 }
 
 #[test]
@@ -69,11 +95,11 @@ fn raw_output_help_explains_the_default_and_ascii_switch() {
 #[test]
 fn unknown_commands_suggest_only_within_two_edits() {
     for (typo, expected) in [
-        ("floqet", Some("floquet")),
-        ("floquettx", Some("floquet")),
-        ("synthesiz", Some("synthesize")),
-        ("fløquet", Some("floquet")),
-        ("floquetxxx", None),
+        ("copile", Some("compile")),
+        ("compiletx", Some("compile")),
+        ("cosi", Some("cosim")),
+        ("cømpile", Some("compile")),
+        ("compilexxx", None),
     ] {
         let error = failure(&[typo]);
         assert!(error.contains(&format!("unknown subcommand {typo:?}")));
@@ -103,8 +129,12 @@ fn success(args: &[&str]) -> String {
 }
 
 fn failure(args: &[&str]) -> String {
+    failure_with_code(args, 1)
+}
+
+fn failure_with_code(args: &[&str], code: i32) -> String {
     let out = invoke(args);
-    assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+    assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
     assert!(out.stdout.is_empty(), "{args:?} {out:?}");
     let error = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -143,12 +173,7 @@ fn every_advertised_command_handles_help_and_invalid_arguments() {
         }
         let usage = success(&[name, "--help"]);
         assert_eq!(usage, success(&[name, "-h"]), "{name}");
-        let canonical = match name {
-            "tran" => "sim",
-            "synthesize" => "dbeta",
-            "symbolic-x" => "forall",
-            _ => name,
-        };
+        let canonical = if name == "tran" { "sim" } else { name };
         assert!(
             usage.starts_with(&format!("Usage: zams {canonical} ")),
             "{name}: {usage}"
@@ -156,8 +181,11 @@ fn every_advertised_command_handles_help_and_invalid_arguments() {
         if name != canonical {
             assert_eq!(usage, success(&[canonical, "--help"]));
         }
-        failure(&[name, "--unknown-option"]);
-        failure(&[name, "--netlist"]);
+        // Only check distinguishes usage errors from failed assertions.
+        let usage_code = if name == "check" { 2 } else { 1 };
+        failure_with_code(&[name, "--unknown-option"], usage_code);
+        failure_with_code(&[name, "--netlist"], usage_code);
+        // The CLI validates help and version flags before dispatch.
         failure(&[name, "--version"]);
         failure(&[name, "-V"]);
         failure(&[name, "--help", "--unknown-option"]);
@@ -170,11 +198,6 @@ fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
     for cmd in [
         &["pvt", "sim"][..],
         &["wave", "diff"],
-        &["floquet", "ring"],
-        &["floquet", "--demo"],
-        &["rescue", "--demo"],
-        &["prove", "--demo"],
-        &["multiverse", "--demo"],
         &["pdk", "doctor"],
         &["hb", "--envelope"],
         &["rf", "--engine", "envlp"],
@@ -185,16 +208,10 @@ fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
         &["pdk"][..],
         &["pvt", "unknown", "--help"],
         &["pdk", "unknown", "-h"],
-        &["floquet", "unknown", "--help"],
         &["wave", "unknown", "-h"],
         &["sim", "--netlist", "--help"],
         &["sim", "--netlist", "   "],
         &["cosim", "--save-at", "1", "state", "--help"],
-        &["rerun", "--threshold", "--help"],
-        &["rescue", "--out-rtl", "--help"],
-        &["rescue", "--out-rtl", "--unknown", "-h"],
-        &["rescue", "--unknown", "rescue.sv", "--help"],
-        &["rescue", "--out-rtl", "rescue.sv", "--help", "--demo"],
         &["compile", "--cache-dir", "-V"],
         &["compile", "bad.vams", "--help"],
         &["__bench-vacask", "--help"],
@@ -202,7 +219,7 @@ fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
     ] {
         failure(args);
     }
-    assert!(failure(&["rerun", "--verify-cold", "--verify-cold"]).contains("duplicate"));
+    assert!(failure(&["sim", "--profile", "--profile"]).contains("repeated option"));
 }
 
 #[cfg(unix)]

@@ -1,4 +1,4 @@
-use crate::{DigitalBackend, Layout, Machine, Result};
+use crate::{DigitalBackend, Layout, Machine, Result, Sample};
 use std::fmt::Write;
 use std::io::{BufRead, Read};
 
@@ -65,10 +65,62 @@ impl Layout {
         }
         Ok(())
     }
+
+    pub(crate) fn unpack_sense(
+        &self,
+        ids: &[usize],
+        bits: &str,
+        values: &mut [u64],
+        tick: u64,
+    ) -> Result<()> {
+        let Err(error) = self.unpack(ids, bits, values) else {
+            return Ok(());
+        };
+        // Only an exact-width frame can be mapped to individual ports.
+        if bits.len() == self.width(ids) {
+            let mut end = bits.len();
+            for &id in ids {
+                let port = &self.ports[id];
+                let start = end - port.width as usize;
+                for (bit, byte) in bits.as_bytes()[start..end].iter().rev().enumerate() {
+                    let value = match byte {
+                        b'x' | b'X' => "X",
+                        b'z' | b'Z' => "Z",
+                        b'?' => "unknown",
+                        _ => continue,
+                    };
+                    return Err(port.unknown_logic(Sample::Sense { tick, bit }, value));
+                }
+                end = start;
+            }
+        }
+        Err(format!("{error} at tick {tick}").into())
+    }
 }
 
 impl<B: DigitalBackend> Machine<B> {
     pub(crate) fn drives(&self, ids: &[usize], frame: &mut String) -> Result<()> {
         self.layout.pack(ids, frame, |id| self.output(id))
     }
+}
+
+// V2 carries binary frames over the same printable, LF-terminated transport.
+// Require one canonical spelling for each byte, including leading zeroes.
+pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+    fn nibble(byte: u8) -> Result<u8> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            _ => Err("invalid lowercase hex digit".into()),
+        }
+    }
+
+    let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err("incomplete hex byte".into());
+    }
+    pairs
+        .iter()
+        .map(|&[hi, lo]| Ok(nibble(hi)? << 4 | nibble(lo)?))
+        .collect()
 }

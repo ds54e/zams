@@ -227,7 +227,7 @@ fn frequency_worker_limits_apply_to_noise_and_stability() {
     let bench = Bench::new("workers");
     fs::write(bench.0.join("test.sp"), RC).unwrap();
     for command in ["noise", "stb"] {
-        for workers in ["0", "21", "many"] {
+        for workers in ["0", "257", "many"] {
             let out = Command::new(env!("CARGO_BIN_EXE_zams"))
                 .current_dir(&bench.0)
                 .args([command, "--netlist", "test.sp", "--threads", workers])

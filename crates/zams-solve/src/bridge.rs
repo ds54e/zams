@@ -7,10 +7,12 @@ mod checkpoint;
 #[cfg(test)]
 mod dense_tests;
 #[cfg(test)]
+mod eenet;
+#[cfg(test)]
 mod slice_tests;
 pub use checkpoint::BridgeCheckpoint;
-mod eenet;
-pub use eenet::{EEDriver, EEnet};
+mod norton_net;
+pub use norton_net::{NortonDriver, NortonNet};
 mod norton;
 mod prefix;
 use crate::{

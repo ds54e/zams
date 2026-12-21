@@ -1056,7 +1056,7 @@ ends";
     let reverse = format!("{body}\n{b}\n{a}");
     let get = |deck, probe, workers| mc(deck, probe, "mismatch", "128", workers);
     let ax = get(&forward, "v(ax)", "1");
-    assert_eq!(ax, get(&reverse, "v(ax)", "20"));
+    assert_eq!(ax, get(&reverse, "v(ax)", "256"));
     let bx = get(&forward, "v(bx)", "20");
     assert_eq!(bx, get(&reverse, "v(bx)", "1"));
     for (a, b) in samples(&ax).into_iter().zip(samples(&bx)) {
@@ -1067,9 +1067,16 @@ ends";
     for probe in ["v(ay)", "v(by)"] {
         assert_eq!(get(&forward, probe, "1"), get(&independent, probe, "20"));
     }
+    let out = run(
+        "mc",
+        &forward,
+        &["--probe", "v(ax)", "--runs", "1", "--threads", "257"],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--threads"));
     let missing = forward.replace("[A B]", "[A missing]");
     let out = run("mc", &missing, &["--probe", "v(ax)", "--runs", "1"]);
-    assert!(!out.status.success());
+    assert!(!out.status.success() && out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("correlate dev=missing"));
 }
 

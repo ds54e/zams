@@ -488,31 +488,6 @@ fn extracted_nport_pin_uses_its_numbered_terminal() {
 }
 
 #[test]
-fn margin_rejects_a_touchstone_nport_before_writing_a_witness() {
-    let bench = Bench::new();
-    fs::write(bench.0.join("load.s1p"), "# Hz S RI\n0 0 0").unwrap();
-    let out = bench.analysis(
-        "margin",
-        "load.sp",
-        "margin with nport\nYnet a 0 nport file=\"load.s1p\"\nVa a 0 1\n.tran 1n 10n",
-        &[
-            "--vdiff",
-            "a,0",
-            "--strobe",
-            "5e-9",
-            "--out-witness",
-            "witness.sp",
-        ],
-    );
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains("margin cannot export Touchstone nports"),
-        "{err}"
-    );
-    assert!(!bench.0.join("witness.sp").exists());
-}
-
-#[test]
 fn deep_isolation_reports_finite_noise_figures() {
     let bench = Bench::new();
     let deck = "isolation\n.temp 16.85\nP1 a 0\nP2 b 0\nGin a 0 a 0 0.02\nRout b 0 50\nGain b 0 a 0 -4e-202\n.sp lin 1 1meg 1meg";
@@ -1302,7 +1277,7 @@ Rd d 0 50
     assert_eq!(suffix, resume("20"));
     assert!(fs::read(bench.0.join("state"))
         .unwrap()
-        .starts_with(b"XAMSCKP2"));
+        .starts_with(b"ZAMSCKP\0"));
     assert!(suffix.lines().count() > 300);
     assert!(serial.ends_with(suffix.split_once('\n').unwrap().1));
     let mut worst = [0_f64; 2];

@@ -1,0 +1,29 @@
+* Single-pole OTA with a 1 V AC drive and a 100 uV input step.
+* SPDX-FileCopyrightText: zams contributors
+* SPDX-License-Identifier: Apache-2.0
+* The ideal transconductor drives Rout in parallel with Cload.
+Vdd vdd 0 1.8
+Ibias vdd 0 50u
+Vin in 0 dc 0 ac 1 pulse(0 100u 1u 10n 10n 100u 200u)
+Gm 0 out in 0 1m
+Rout out 0 1meg
+Cload out 0 10p
+
+.option savecurrents
+.op
+.ac dec 20 1 100meg
+.meas ac dc_gain find vdb(out) at=1
+.meas ac gbw when vdb(out)=0 fall=1
+.meas ac phase find vp(out) when vdb(out)=0 fall=1
+.meas ac phase_margin param='180+phase'
+.tran 1u 60u
+.meas tran settled find v(out) at=60u
+
+* Each Zams analysis writes its own table in the working directory.
+.control
+  set numdgt=17
+  set wr_singlescale
+  run
+  wrdata ota.dat v(out) i(Vdd)
+.endc
+.end

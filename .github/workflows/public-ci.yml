@@ -103,7 +103,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -117,6 +117,11 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
           rustup default 1.100.0
+      - name: Build and cache zams-xezim by runner OS, architecture and pinned commit
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/zams-cosim-xezim/cache.sh
       - name: Build and test standalone runner workspaces
         run: |
           set -euo pipefail
@@ -148,8 +153,24 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.11.0"
+          test "$(./target/debug/zams --version)" = "zams 0.12.0"
           cargo test --offline --locked -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact
+      - name: Smoke test the Xezim companion
+        if: runner.os == 'Linux'
+        env:
+          XEZIM_BIN: ${{ runner.temp }}/zams-xezim
+          ZAMS_REQUIRE_XEZIM: "1"
+        run: |
+          set -euo pipefail
+          banner=$("$XEZIM_BIN" -V)
+          test "${banner%%$'\n'*}" = "xezim version 0.11.8"
+          cargo test --offline --locked -p zams-cli --test cosim long_mixed_timescale_xezim -- --exact
+          cp target/debug/zams "$RUNNER_TEMP/zams"
+          "$RUNNER_TEMP/zams" cosim --digital-backend auto --netlist crates/zams-cli/tests/cosim/sar.cir \
+            --sv crates/zams-cli/tests/cosim/sar.sv --top sar --connect crates/zams-cli/tests/cosim/map.json \
+            --wave "$RUNNER_TEMP/sar.xwf2" --event-log "$RUNNER_TEMP/sar.events" 2>&1 | tee "$RUNNER_TEMP/sar.log"
+          grep -Fx 'zams: auto-selected xezim 0.11.8' "$RUNNER_TEMP/sar.log"
+          grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
 
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -223,13 +244,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.11.0"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.12.0"
           ./target/release/zams-bench.exe --verify
-          ./target/release/zams.exe floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
-            --period 1n --seam x3,x0 --cells 4 > floquet.csv
-          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
-                   NF != 6 || $6 + 0 >= 0 { exit 1 }
-                   END { if (NR != 17) exit 1 }' floquet.csv
+          ./target/release/zams.exe dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
+          printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
           ./target/release/zams.exe cosim --netlist crates/zams-cli/tests/cosim/sar.cir \
             --sv crates/zams-cli/tests/cosim/sar.sv --top sar \
             --connect crates/zams-cli/tests/cosim/map.json \
@@ -257,7 +275,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.11.0"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.12.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -280,18 +298,15 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.11.0"
+        run: test "$(./target/release/zams --version)" = "zams 0.12.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench
           ./target/release/zams-bench --verify
-      - name: Check the Floquet RC ring
+      - name: Check the divider DC sweep
         run: |
-          ./target/release/zams floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
-            --period 1n --seam x3,x0 --cells 4 > floquet.csv
-          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
-                   NF != 6 || $6 + 0 >= 0 { exit 1 }
-                   END { if (NR != 17) exit 1 }' floquet.csv
+          ./target/release/zams dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
+          printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
       - name: Check the three-bit SAR
         run: |
           ./target/release/zams cosim --netlist crates/zams-cli/tests/cosim/sar.cir \

@@ -782,7 +782,7 @@ C2 x p 6e-14
 }
 
 #[test]
-fn ledger_uses_the_same_temperature_adjusted_resistance_as_sim() {
+fn sim_uses_temperature_adjusted_resistance() {
     let deck = Deck::new(
         "temperature-dependent divider
 V1 in 0 3
@@ -796,16 +796,6 @@ R2 out 0 1k
     let last = csv.lines().last().unwrap().split_once(',').unwrap().1;
     let voltage = last.parse().unwrap();
     close(voltage, 1., 1e-10);
-    let report = output(deck.run("ledger", &args));
-    let estimate = report
-        .split_once(" = ")
-        .unwrap()
-        .1
-        .split_once(" +- ")
-        .unwrap()
-        .0;
-    close(estimate.parse().unwrap(), voltage, 1e-10);
-    assert!(report.contains("r1 | "), "{report}");
 }
 
 #[test]
@@ -1109,70 +1099,6 @@ fn libraries_select_relative_sections_and_preserve_per_instance_conditions() {
     let run = d.run("sim", &["--probe", "v(a)"]);
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("cyclic"));
-}
-
-#[test]
-fn unsupported_transients_reject_deck_noise() {
-    let d = Deck::new("noisy decision\nVdd rail 0 1\nR1 pin out 1k\nR2 out 0 1k\n.tran 1p 20p\n.trannoise fmax=1g");
-    for (cmd, args) in [
-        (
-            "margin",
-            &[
-                "--vdiff",
-                "out,0",
-                "--strobe",
-                "1e-11",
-                "--out-witness",
-                "witness.sp",
-            ][..],
-        ),
-        (
-            "rerun",
-            &[
-                "--rail",
-                "rail",
-                "--inputs",
-                "pin",
-                "--output",
-                "out",
-                "--threshold",
-                "0.5",
-                "base.sv",
-                "edit.sv",
-            ],
-        ),
-        (
-            "multiverse",
-            &[
-                "--load-node",
-                "pin",
-                "--vdiff",
-                "out,0",
-                "--fork",
-                "0",
-                "--phase-step",
-                "1e-12",
-                "--phases",
-                "1",
-                "--rise",
-                "1e-12",
-                "--max-load",
-                "0.01",
-                "--strobe",
-                "1e-11",
-            ],
-        ),
-        ("floquet", &["--period", "1e-11", "--seam", "pin,out"]),
-    ] {
-        let run = d.run(cmd, args);
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            !run.status.success()
-                && err.contains("does not support transient noise (trannoise_fmax)"),
-            "{cmd}: {err}"
-        );
-    }
-    assert!(!d.0.join("witness.sp").exists());
 }
 
 #[test]
@@ -1723,8 +1649,7 @@ M2 d g 0 0 mm
     assert!(lines.next().unwrap().starts_with("\"m2\","), "{table}");
     assert_eq!(lines.next(), None);
 
-    // A deck with only the native mos1-bound SPICE card has no OSDI instances,
-    // matching the Spectre-syntax control.
+    // A native-only deck reports node voltages but has no OSDI device table.
     d.write(
         "native.scs",
         "simulator lang=spectre
@@ -1735,10 +1660,16 @@ Vgs g 0 1.2
 M1 d g 0 0 nch W=10u L=1u
 .end",
     );
-    let native = d.run_netlist("native.scs", "op", &[]);
-    let err = String::from_utf8_lossy(&native.stderr);
+    let native = output(d.run_netlist("native.scs", "op", &[]));
     assert!(
-        !native.status.success() && err.contains("no OSDI instances for operating-point table"),
+        native.starts_with("v(d),v(g),i(vdd),i(vgs)\n1.8,1.2,"),
+        "{native}"
+    );
+
+    let devices = d.run_netlist("native.scs", "op", &["--devices"]);
+    let err = String::from_utf8_lossy(&devices.stderr);
+    assert!(
+        !devices.status.success() && err.contains("no OSDI instances for operating-point table"),
         "{err}"
     );
     let selected = d.run_netlist(
@@ -1915,7 +1846,7 @@ fn zoom_reads_compressed_sweep_runs() {
     let d = Deck::new("zoom\n.step param bias list 1 2\nV1 x 0 {bias}\n.tran 1n 10n\n.end");
     output(d.run("sim", &["--wave-out", "sweep.wave", "--probe", "v(x)"]));
     let image = fs::read(d.0.join("sweep.wave")).unwrap();
-    assert!(image.starts_with(b"XEZIMWF2"));
+    assert!(image.starts_with(b"ZAMSWF2\0"));
     let slice = output(
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&d.0)
@@ -1932,20 +1863,20 @@ fn zoom_reads_compressed_sweep_runs() {
             .unwrap(),
     );
     assert!(slice.contains("v(x)"));
-    output(d.run(
+    let legacy = d.run(
         "sim",
         &[
             "--wave-format",
             "xwf1",
             "--wave-out",
-            "legacy.xwf2",
+            "legacy.zwf",
             "--probe",
             "v(x)",
         ],
-    ));
-    assert!(fs::read(d.0.join("legacy.xwf2"))
-        .unwrap()
-        .starts_with(b"XEZIMWF1"));
+    );
+    assert!(!legacy.status.success() && legacy.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unsupported --wave-format xwf1"));
+    assert!(!d.0.join("legacy.zwf").exists());
     let csv = output(
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&d.0)
@@ -3267,14 +3198,9 @@ fn translated_spectre_cards_keep_node_spelling_and_local_sweep_bindings() {
 }
 
 #[test]
-fn hierarchical_ledger_and_diode_noise_match_flat_devices() {
+fn hierarchical_diode_noise_matches_flat_devices() {
     // "tap.v" needs component escaping in addition to the instance prefix.
     let d = Deck::new("internal terminals\n.subckt cell p\nR1 p tap.v 1k\nD1 tap.v 0 diode\n.model diode d(is=1p rs=470)\nC1 tap.v 0 1p\n.ends\nX1 in cell\nV1 in 0 0.5\n.tran 20p 1n");
-    let ledger = output(d.run("ledger", &["--probe", "v(x1.tap%2ev)"]));
-    assert!(
-        ledger.contains("x1.r1") && ledger.contains("x1.d1"),
-        "{ledger}"
-    );
     let noise = |deck: &Deck, probe| {
         let csv = output(deck.run(
             "pnoise",
@@ -3855,10 +3781,6 @@ fn uic_consumers_use_the_cold_start_or_reject_it_explicitly() {
     let deck = Deck::new("discharge\nR1 x 0 1k\nC1 x 0 1n ic=2\n.tran 1n 10n uic");
     let report = output(deck.run("soa", &["--probe", "v(x)", "--limit", "1"]));
     assert!(report.contains("\"violated\":true"), "{report}");
-    let ledger = output(deck.run("ledger", &["--probe", "v(x)"]));
-    let (_, estimate) = ledger.split_once(" = ").unwrap();
-    let value = estimate.split_whitespace().next().unwrap().parse().unwrap();
-    close(value, 2. * (-0.01_f64).exp(), 1e-5);
 
     let dc = deck.run("dc", &["--probe", "v(x)"]);
     let err = String::from_utf8_lossy(&dc.stderr);
@@ -4039,7 +3961,7 @@ C1 x 0 1n ic=2
     let dc = source.replace(" ic=2", "").replace(" uic", "");
     let plain = dc.replace(".meas tran initial find v(x) at=0\n", "");
     for (netlist, context) in [(source, v1.as_slice()), (&dc, measurements), (&plain, &[])] {
-        // Keep both the context length and the outer XAMSCKP2 checksum valid.
+        // Keep both the context length and the outer ZAMSCKP checksum valid.
         let mut image = saved[..start - 8].to_vec();
         image.extend((context.len() as u64).to_le_bytes());
         image.extend(context);
@@ -5991,7 +5913,7 @@ fn control_rejects_state_changes_at_the_physical_line() {
         "aLtEr V1=2",
         "altermod jd is=0",
         "alterparam a=1",
-        "reset",
+        "reset extra",
         "option reltol=1",
         "options temp=0",
         "set temp=37",
@@ -6019,10 +5941,24 @@ fn control_rejects_state_changes_at_the_physical_line() {
             "{err}"
         );
     }
-    let mixed = Deck::new("simulator lang=spectre\nsimulator lang=spice\nV1 out 0 1\n.control\ntran 1p 2p\nreset\n.endc");
+    deck.write("controls.inc", ".control\ntran 1p 2p\n.endc");
+    let baseline = output(deck.run("sim", &["--probe", "v(out)"]));
+    deck.write(
+        "controls.inc",
+        ".control\ntran 1p 2p\nreset\nlet gain = v(out)\nplot gain\n.endc",
+    );
+    assert_eq!(output(deck.run("sim", &["--probe", "v(out)"])), baseline);
+
+    let mixed = Deck::new("simulator lang=spectre\nsimulator lang=spice\nV1 out 0 1\n.control\ntran 1p 2p\nlet gain = v(out)\nplot gain\nmeas tran peak max gain\n.endc");
     let out = mixed.run("sim", &["--probe", "v(out)"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("test.sp:6:"));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.stdout.is_empty());
+    assert!(
+        err.contains("test.sp:8: unsupported .control command: meas")
+            && err.contains("uncomputed let vector gain"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -6763,8 +6699,8 @@ fn duplicate_elements_fail_before_native_or_separate_stamping() {
     assert!(!run.status.success() && run.stdout.is_empty());
     assert!(String::from_utf8_lossy(&run.stderr).contains("duplicate Spectre instance r1"));
 
-    let direct = Deck::new("ledger\nV1 n 0 1\nR1 n 0 1k\nR1 n 0 1k\n.tran 1u 5u");
-    let run = direct.run("ledger", &["--probe", "v(n)"]);
+    let direct = Deck::new("duplicate resistor\nV1 n 0 1\nR1 n 0 1k\nR1 n 0 1k\n.tran 1u 5u");
+    let run = direct.run("sim", &["--probe", "v(n)"]);
     assert!(!run.status.success() && run.stdout.is_empty());
     assert!(String::from_utf8_lossy(&run.stderr).contains("duplicate element r1"));
 }
@@ -6790,7 +6726,7 @@ fn unknown_series_resistance_never_simulates_a_lossless_inductor() {
     let deck = Deck::new(
         "inductor\nV1 in 0 1\nR1 in out 10\nL1 out 0 1m\n.tran 1u 5u\n.options rseries=10",
     );
-    for cmd in ["dc", "sim", "ledger"] {
+    for cmd in ["dc", "sim"] {
         let run = deck.run(cmd, &["--probe", "v(out)"]);
         assert!(!run.status.success() && run.stdout.is_empty());
         let err = String::from_utf8_lossy(&run.stderr);
@@ -7502,125 +7438,6 @@ R1 out 0 1k
     ] {
         close(measured(name), expected, 1e-12);
     }
-}
-
-#[test]
-fn mos_only_nodes_work_as_load_and_replay_boundaries() {
-    let inverter = "simulator lang=spectre
-global 0
-model nch mos1 type=n vto=0.5 kp=200u
-model pch mos1 type=p vto=-0.5 kp=100u
-vdd (vdd 0) vsource dc=1.8
-mp (out pin vdd vdd) pch w=2u l=1u
-mn (out pin 0 0) nch w=1u l=1u
-tr tran stop=1n";
-    let deck = Deck::new(inverter);
-    let pins = [
-        "--inputs",
-        "pin",
-        "--rail",
-        "vdd",
-        "--output",
-        "out",
-        "--threshold",
-        "0.9",
-    ];
-    for (node, reason) in [
-        ("missing", "unknown or ground boundary node"),
-        ("gnd", "unknown or ground boundary node"),
-        ("PIN", "duplicate boundary or rail node"),
-    ] {
-        let mut args = pins;
-        args[5] = node;
-        let rejected = deck.run("rerun", &[&args[..], &["base.sv", "base.sv"]].concat());
-        let log = String::from_utf8_lossy(&rejected.stderr);
-        assert!(!rejected.status.success() && log.contains(reason), "{log}");
-    }
-    deck.write(
-        "base.sv",
-        "`timescale 1ps/1ps
-module top;
-  ams_pins pins();
-  logic cmp;
-  initial begin
-    pins.exchange(1'b0, cmp);
-    #100 pins.exchange(1'b0, cmp);
-    $display(\"cmp=%b\", cmp);
-  end
-endmodule",
-    );
-    let rerun = deck.run("rerun", &[&pins[..], &["base.sv", "base.sv"]].concat());
-    assert!(output(rerun).contains("cmp=1"));
-    deck.write(
-        "check.sv",
-        "`timescale 1ps/1ps
-module top;
-  ams_pins pins();
-  logic cmp, por;
-  initial begin
-    pins.exchange(1'b0, cmp);
-    #100 pins.sample(1'b0, 1, por);
-    pins.result({cmp,por});
-  end
-endmodule",
-    );
-    deck.write(
-        "test.sp",
-        &format!("{inverter}\nmpor (por pin vdd vdd) pch w=2u l=1u\n"),
-    );
-    let check = deck.run(
-        "forall",
-        &[
-            &pins[..],
-            &[
-                "--sv",
-                "check.sv",
-                "--bits",
-                "0",
-                "--por",
-                "POR",
-                "--por-window",
-                "0.8,1",
-            ],
-        ]
-        .concat(),
-    );
-    assert!(output(check).contains(",3,0"));
-    // Tie the gate low for the standalone load sweep.
-    deck.write(
-        "test.sp",
-        &format!("{inverter}\nvin (pin 0) vsource dc=0\n"),
-    );
-    let load = deck.run(
-        "multiverse",
-        &[
-            "--load-node",
-            "out",
-            "--vdiff",
-            "out,0",
-            "--fork",
-            "2e-10",
-            "--strobe",
-            "8e-10",
-            "--phase-step",
-            "1e-10",
-            "--rise",
-            "1e-10",
-            "--max-load",
-            "1e-3",
-            "--loads",
-            "2",
-            "--phases",
-            "1",
-        ],
-    );
-    let volts: Vec<f64> = output(load)
-        .lines()
-        .skip(1)
-        .map(|row| row.split(',').nth(3).unwrap().parse().unwrap())
-        .collect();
-    assert_eq!(volts.len(), 2);
-    assert!(volts.iter().all(|&v| v > 0. && v < 1.8), "{volts:?}");
 }
 
 #[test]
@@ -8649,41 +8466,6 @@ fn check_bin_checks_elaborated_instance_geometry_on_both_axes() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn floquet_deck_loads_native_library_and_extracted_capacitance() {
-    let d = Deck::new(include_str!("../examples/floquet_rc.sp"));
-    compile_mock_mos(&d.0.join("mos.osdi"));
-    d.write("cell.dspf", "*|DSPF 1.0\n.subckt cell x0 x1 x2 x3\n*|GROUND_NET VSS\nC0 x0 VSS 1p\nC1 x1 VSS 1p\nC2 x2 VSS 1p\nC3 x3 VSS 1p\n.ends\n");
-    let args = [
-        "--period",
-        "1n",
-        "--seam",
-        "x3,x0",
-        "--cells",
-        "1",
-        "--osdi",
-        "mos.osdi",
-        "--parasitics",
-        "cell.dspf",
-    ];
-    let csv = output(d.run("floquet", &args));
-    let rate: f64 = csv
-        .lines()
-        .nth(1)
-        .unwrap()
-        .split(',')
-        .next_back()
-        .unwrap()
-        .parse()
-        .unwrap();
-    close(rate / -5e8, 1., 1e-4);
-    fs::remove_file(d.0.join("mos.osdi")).unwrap();
-    let failure = d.run("floquet", &args);
-    assert!(!failure.status.success());
-    assert!(String::from_utf8_lossy(&failure.stderr).contains("OSDI library"));
-}
-
 #[test]
 fn dc_list_measurements_match_across_languages_threads_and_mc() {
     // v(out) = x/2. Integrate over absolute distance, counting each pass
@@ -9362,73 +9144,6 @@ fn hierarchical_spef_rejects_broken_names_before_export() {
             "{record}: {err}"
         );
         assert!(!d.0.join("bad.dspf").exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn margin_library_witness_round_trips_dotted_cards_across_workers() {
-    let mut source =
-        String::from("Matched cells\n.lib cells.lib typ\nVref rail 0 1\nVg gate 0 0.7\n");
-    for i in 0..20 {
-        source.push_str(&format!("X.{i} rail gate cell\n"));
-    }
-    source.push_str(".tran 0.01 0.2\n.end");
-    let d = Deck::new(&source);
-    compile_mock_mos(&d.0.join("mos.osdi"));
-    d.write(
-        "cells.lib",
-        ".lib typ
-.subckt cell v g a=2
-.model foo.bar mos4
-.model j.1 d is=1e-14
-R.1 v q.n 1k
-M.one q.n g 0 0 foo.bar rd=0
-D.clamp 0 q.n j.1 area={a} pj=2u m=3 off
-.ends
-.endl typ",
-    );
-    let run = |workers, pair| {
-        let report = output(d.run(
-            "margin",
-            &[
-                "--osdi",
-                "mos.osdi",
-                "--axis",
-                "delvto=0.005",
-                "--threshold",
-                "0.01",
-                "--vdiff",
-                pair,
-                "--strobe",
-                "0.2",
-                "--workers",
-                workers,
-                "--out-witness",
-                "w.sp",
-            ],
-        ));
-        assert!(report.contains("parameters=20 "), "{report}");
-        (report, fs::read_to_string(d.0.join("w.sp")).unwrap())
-    };
-    let serial = run("1", "x.0.q.n,x.1.q.n");
-    assert_eq!(serial, run("20", "x%2e0.q%2en,x%2e1.q%2en"));
-    let text = serial.1;
-    assert!(
-        !text.contains("%2e") && !text.contains("%252e") && !text.contains(".lib"),
-        "{text}"
-    );
-    assert!(text.contains("d.x.0.d.clamp 0 x.0.q.n x.0.j.1 area=2 pj=0.000002 m=3 off"));
-    let replay = zams_solve::parse_spice_str(&text, None).unwrap();
-    assert_eq!(replay.models.len(), 40);
-    let diodes: Vec<_> = replay.elements().iter().filter(|e| e.kind == 'd').collect();
-    assert_eq!(diodes.len(), 20);
-    for e in diodes {
-        assert!(replay.models.contains_key(&e.args[0]));
-        assert_eq!(
-            e.args[1..],
-            ["area", "2", "pj", "0.000002", "m", "3", "off", "1"]
-        );
     }
 }
 

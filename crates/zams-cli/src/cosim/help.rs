@@ -1,0 +1,125 @@
+pub(super) const USAGE: &str =
+    "Usage: zams cosim deck.sp dut.sv --top MODULE --connect MAP.json [OPTIONS]
+       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table|json]
+       zams cosim --help map    Show the connection-map schema and examples
+
+Inputs (mix positional files and flags, one per role)
+  --netlist FILE              .sp, .cir, .scs or .spice, optional for mapped islands
+  --sv FILE, -f PROJECT.f     .sv or .v source after any .f filelist
+  --veryl FILE                .veryl or Veryl.toml, or specify a directory by flag
+  -I DIR, --sv-include DIR    SV include directory (repeatable, also --include-dir)
+  -D NAME[=VALUE], --define NAME[=VALUE]    Define a macro (repeatable)
+  --config CONFIG             JSON, amsd or IEEE view and interface-element settings
+
+Digital simulation
+  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
+                              Defaults to icarus for SV, veryl for Veryl, celox for mixed
+  --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
+  --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
+  --mode event|sampled        Event-driven (default) or fixed-period exchanges
+  --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
+  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs requires VPI)
+
+Recordings and results
+  --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
+  --event-log FILE                Transitions (default cosim.events)
+  --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
+  --vcd-out FILE, --vcd FILE      Merged voltages and transitions in VCD
+  --fst-out FILE, --fst FILE      Same trace in binary FST
+  --no-clobber                    Refuse existing files. By default, a successful
+                                  run atomically replaces each matching recording
+  --no-wave                       Keep stdout, probes and hashes. Conflicts with
+                                  recording options, --min-pulse-ps and --save-at
+  --probe LIST                    Final v(node[,ref]), d(port), r(port) and .meas tran
+  --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
+  --save-at T_PS FILE             Save a new checkpoint at or after T_PS
+  --restore FILE                  Resume from a saved checkpoint
+
+Analog simulation and reporting
+  --sweep [--format csv|json]   Scalar results at each deck corner
+  --islands [report]  --profile  --threads N (1..20)
+  --max-step SEC  --errpreset liberal|moderate|conservative
+  --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
+  --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch";
+
+pub(crate) const MAP: &str = r#"Connection-map schema for zams cosim --connect MAP.json
+
+Use a JSON object with optional schema_version 1. A minimal logic map is
+  {"schema_version":1,"vdd":"dd","sample_ps":1,
+   "d2a":[{"port":"dac","nodes":["b0","b1"]}],
+   "a2d":[{"port":"cmp","node":"out"}],"probes":["out","V(b0,b1)"]}
+
+Decks, timing and scope
+  islands        Object mapping island names to deck paths relative to MAP.json.
+                 Decks share a transient stop. Qualify nodes as island.node or set
+                 island on a binding. Keep differential probes within one island.
+  vams           Array of {island, typed, top} or {island, driver, module} entries.
+  sample_ps      Positive integer sample period in ps (default 1). Also sets the
+                 uniform waveform grid. Uniform recordings allow 10,000,000 rows.
+  probes         Array of nodes or V(node,ref) differences for the waveform.
+  instance       Override the --top scope for the map or a logic binding.
+
+Port arrays
+  d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
+                 Use port and either node or nodes (LSB first). Port paths are
+                 relative to --top, including real and inferred bindings.
+  acmi           Infer logic, real or norton_net crossings from --sv/-f and --top.
+                 Real outputs use the IE high resistance unless r_ohm is set.
+                 An empty ANSI leaf such as module rc(input vin, output vout);
+                 endmodule can stand in for analog hardware. For instance u_rc,
+                 stub inputs drive analog nodes and outputs receive their values.
+                 {"acmi":[{"port":"u_rc.vin","node":"in"},
+                          {"port":"u_rc.vout","node":"out"}]}
+  io, inout      Use port and node for a scalar ANSI inout wire driven with
+                 assign pad = en ? data : 1'bz. Reads see the analog receiver.
+                 Use out, oe, in and node for a split pad in io or acmi.
+                 drive = push_pull|open_drain, oe_polarity = high|low,
+                 x_enable = uncertain|drive|release|fatal.
+
+Interface elements (IE)
+  domains        Object mapping names to {vdd, vss} rails (also vdd_node, vss_node).
+                 With vsup=auto, explicit rails win, then the nearest enclosing
+                 instance domain, short instance name, island or unique compatible
+                 domain. Set domain or both rails to disambiguate. Defaults are
+                 vdd and 0 without domains.
+  rules          Object mapping names to IE settings. Select with rule on a pin.
+                 IE settings cascade from * through ancestors to the instance,
+                 then module, map defaults, rule and pin.
+  Settings       vdd, vss, domain, rhi, rlo, rz (ohms), low_ratio, high_ratio,
+                 min_span_v, tr_ps, trise_ps, tfall_ps, tx_ps, tx_x_ps, x_policy
+                 (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
+  Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
+  connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
+                 by name. Nominal vss and vsup (or vdd) default to 0 and 1.
+                 rout, rhi, rlo and rz use ohms. Transition times use seconds.
+                 analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
+                 analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
+
+Real and resolved nets
+  d2a_real       Use node with port and r_ohm, port and r_port, or g_port and
+                 j_port. Optional return (default ground), tr_ps, dc_v with
+                 dc_r_ohm or fixed resistance, or dc_g and dc_j.
+  a2d_real       Use port and node. Observation fields include ref_node, delta_abs,
+                 delta_rel, levels, direction (rise|fall|both) and slope.
+  io_real        Split real or packed [63:0] IEEE-754 ports. Use v_in (sense_port)
+                 with v_out and r_ohm or r_out, or with g_out and j_out.
+                 Also accepts the drive and observation fields above.
+  io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
+  portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
+                 .V, .G, .J reads. Xezim uses native nettypes unless set to true.
+
+Measurements
+  jitter         Object with node and period_ps for period, c2c and TIE RMS and
+                 matched floors. Optional ref_node, threshold_v, edge (rising or
+                 falling), start_ps and stop_ps.
+  adc_spectrum   Event-mode object with code, strobe, samples and coherent odd bin.
+                 Optional signed, harmonics, osr and window (rectangular or hann).
+  power_rails    Array of {name, node, branch} with optional ref_node and island.
+                 Measures delivered charge, energy and average power. Combine with
+                 adc_spectrum for aperture-matched Walden and Schreier FoM.
+  timing_checks  Array of {name, data, clock} with setup_ps, hold_ps, clock_edge
+                 and data_edge (rising|falling|both). Reports physical and
+                 wire-visible slack on mapped bits.
+
+Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --top MODULE.
+See examples/cosim.md for electrical parameters and worked examples."#;

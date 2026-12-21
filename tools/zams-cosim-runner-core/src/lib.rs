@@ -1,17 +1,28 @@
+#![forbid(unsafe_code)]
+
 //! Shared stdio harness for zero-delay digital controllers.
 //!
 //! Implement [`DigitalBackend`] and pass a fresh-instance factory to [`run`]
 //! or [`run_stdio`]. All indices refer to the complete declaration-order
 //! port list, including when inputs and outputs are interleaved.
+//!
+//! The CLI and [`run`] always use [`PROTOCOL`] (V1). To opt in to V2, use
+//! [`BridgeV2`] with [`wire_v2`] frames on a separate stream.
 mod bridge;
 mod cli;
 mod standalone;
 mod wire;
+pub mod wire_v2;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+pub use bridge::BridgeV2;
 pub use cli::{run, run_stdio, Design, Engine, Language, PROTOCOL};
+pub use wire_v2::{
+    CheckpointV2, FrameV2, LogicBit, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
+    PROTOCOL_V2,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -26,6 +37,12 @@ pub struct Port {
     pub name: String,
     pub direction: Direction,
     pub width: u32,
+}
+
+enum Sample {
+    Init,
+    Sense { tick: u64, bit: usize },
+    Drive(u64),
 }
 
 impl Port {
@@ -52,6 +69,31 @@ impl Port {
             );
         }
         Ok(value)
+    }
+
+    fn unknown_logic(&self, sample: Sample, value: &str) -> Box<dyn std::error::Error> {
+        let (phase, tick, bit) = match sample {
+            Sample::Init => ("INIT", 0, None),
+            Sample::Sense { tick, bit } => ("SENSE", tick, Some(bit)),
+            Sample::Drive(tick) => ("DRIVE", tick, None),
+        };
+        let location = match bit {
+            Some(index) => format!("bit={index}"),
+            None if self.width == 1 => "bit=0".to_owned(),
+            // Logic::X and Logic::Z retain no per-bit mask.
+            None => format!("word=[{}:0]", self.width - 1),
+        };
+        let direction = match self.direction {
+            Direction::Input => "input",
+            Direction::Output => "output",
+        };
+        format!(
+            "COSIM-UNKNOWN-LOGIC: {value} on two-state {direction} {name} \
+             (port={name} {location} tick={tick} phase={phase} value={value}). \
+             Initialize the register or apply a reset before sampling.",
+            name = self.name,
+        )
+        .into()
     }
 }
 
@@ -212,7 +254,13 @@ struct Machine<B> {
     backend: B,
     layout: Layout,
     inputs: Vec<u64>,
-    first: bool,
+    // No delivery yet, or the current public tick (standalone step number).
+    tick: Option<u64>,
+}
+
+struct Event<'a> {
+    tick: u64,
+    split: Option<(&'a [usize], &'a mut String)>,
 }
 
 impl<B: DigitalBackend> Machine<B> {
@@ -224,33 +272,45 @@ impl<B: DigitalBackend> Machine<B> {
             backend,
             layout,
             inputs,
-            first: true,
+            tick: None,
         })
     }
 
     fn output(&self, id: usize) -> Result<u64> {
         let port = &self.layout.ports[id];
+        let sample = self.tick.map_or(Sample::Init, Sample::Drive);
         match self.backend.output(id)? {
             Logic::Value(value) => port.check(value),
-            other => Err(format!("{other:?} on two-state output {}", port.name).into()),
+            Logic::X => Err(port.unknown_logic(sample, "X")),
+            Logic::Z => Err(port.unknown_logic(sample, "Z")),
         }
     }
 
-    // Settle the full new input vector, sample immediate feedback, commit
-    // sequential updates, then settle again for the postponed DRIVE.
-    fn step(&mut self, inputs: &[u64], split: Option<(&[usize], &mut String)>) -> Result<()> {
+    // All split samples belong to the same public DRIVE, including the
+    // capture before delivery. Standalone and replay count steps from one.
+    fn step(&mut self, inputs: &[u64], event: Option<Event<'_>>) -> Result<()> {
+        let Event { tick, mut split } = event.unwrap_or_else(|| Event {
+            tick: self.tick.unwrap_or(0) + 1,
+            split: None,
+        });
+        let first = self.tick.replace(tick).is_none();
+        if let Some((ids, samples)) = &mut split {
+            samples.clear();
+            samples.push(' ');
+            self.drives(ids, samples)?;
+            samples.push(' ');
+        }
         self.backend.settle(inputs)?;
         if let Some((ids, immediate)) = split {
             self.drives(ids, immediate)?;
         }
-        let edges = Edges::new(&self.layout.ports, &self.inputs, inputs, self.first);
+        let edges = Edges::new(&self.layout.ports, &self.inputs, inputs, first);
         self.backend.commit(&edges)?;
         if let Some(error) = edges.trigger_error.into_inner() {
             return Err(error.into());
         }
         self.backend.settle(inputs)?;
         self.inputs.copy_from_slice(inputs);
-        self.first = false;
         Ok(())
     }
 }

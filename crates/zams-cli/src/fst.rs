@@ -1,4 +1,4 @@
-//! Streaming GTKWave FST with a single module and a 1 fs time base.
+//! Streaming GTKWave FST with nested modules and a 1 fs time base.
 //! Fixed-width integers are big endian. Doubles use the header probe's endian.
 use crate::xwf2::lz4;
 use std::io::{Error, Result, Seek, SeekFrom, Write};
@@ -10,6 +10,26 @@ const HEADER: usize = 330;
 pub enum Kind {
     Real,
     Wire,
+    /// Fixed-width four-state wire. Width one uses FST scalar encoding.
+    /// For wider buses, supply MSB-first bits with [`Writer::change_vector_at`].
+    Vector(u32),
+}
+
+/// Hierarchy entries in declaration order. Each scope is a VCD module.
+#[derive(Clone, Copy)]
+pub enum Decl<'a> {
+    Scope(&'a str),
+    Upscope,
+    Var(&'a str, Kind),
+}
+
+fn write_name(hierarchy: &mut Vec<u8>, name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('\0') || name.len() > 512 {
+        return Err(Error::other("invalid FST name"));
+    }
+    hierarchy.extend_from_slice(name.as_bytes());
+    hierarchy.push(0);
+    Ok(())
 }
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -28,42 +48,30 @@ fn block(out: &mut impl Write, tag: u8, body: &[u8]) -> Result<()> {
 
 struct Signal {
     kind: Kind,
-    held: u64,
-    frame: u64,
+    offset: usize,
     index: u64,
     chain: Vec<u8>,
 }
 
 impl Signal {
-    fn change(&mut self, index: u64, value: u64, initial: bool) -> usize {
-        if initial && self.chain.is_empty() {
-            self.frame = value;
-        }
-        let before = self.chain.len();
-        let delta = index - self.index;
-        self.index = index;
-        self.held = value;
+    fn validate_scalar(&self, value: f64) -> Result<()> {
         match self.kind {
-            Kind::Real => {
-                varint(&mut self.chain, delta << 1 | 1);
-                self.chain.extend(value.to_le_bytes());
+            Kind::Wire if !matches!(value, 0. | 1. | 2. | 3.) => {
+                Err(Error::other("invalid FST wire value"))
             }
-            Kind::Wire => {
-                let code = match value {
-                    0 | 1 => delta << 2 | value << 1,
-                    2 => delta << 4 | 1,
-                    _ => delta << 4 | 3,
-                };
-                varint(&mut self.chain, code);
-            }
+            Kind::Vector(_) => Err(Error::other("use change_vector_at for FST buses")),
+            _ => Ok(()),
         }
-        self.chain.len() - before
     }
 }
 
 pub struct Writer<W> {
     out: W,
+    scopes: u64,
     signals: Vec<Signal>,
+    // Both buffers use the on-disk frame layout, indexed by Signal::offset.
+    frame: Vec<u8>,
+    held: Vec<u8>,
     pending: Vec<f64>,
     tick: u64,
     first: u64,
@@ -78,33 +86,81 @@ pub struct Writer<W> {
 }
 
 impl<W: Write + Seek> Writer<W> {
-    /// Start a new trace on an empty stream. Handles follow declaration order.
-    pub fn new(mut out: W, vars: &[(&str, Kind)]) -> Result<Self> {
-        if vars.is_empty() {
-            return Err(Error::other("FST requires at least one signal"));
-        }
-        let mut hierarchy = b"\xfe\0zams\0\0".to_vec();
-        let n = vars.len() as u64;
-        let mut geometry = n.to_be_bytes().repeat(2); // raw length, max handle
-        let mut signals = Vec::with_capacity(vars.len());
-        for &(name, kind) in vars {
-            if name.is_empty() || name.contains('\0') || name.len() > 512 {
-                return Err(Error::other("invalid FST signal name"));
-            }
-            let wire = kind == Kind::Wire;
-            geometry.push(u8::from(wire));
-            hierarchy.extend([if wire { 16 } else { 3 }, 0]); // VCD type, implicit direction
-            hierarchy.extend(name.as_bytes());
-            hierarchy.extend([0, if wire { 1 } else { 8 }, 0]); // terminator, width, no alias
+    /// Start a flat trace on an empty stream under the default `zams` module.
+    /// Handles follow declaration order.
+    pub fn new(out: W, vars: &[(&str, Kind)]) -> Result<Self> {
+        Self::new_scoped(
+            out,
+            std::iter::once(Decl::Scope("zams"))
+                .chain(vars.iter().map(|&(name, kind)| Decl::Var(name, kind)))
+                .chain([Decl::Upscope]),
+        )
+    }
+
+    /// Start a trace on an empty stream. Scopes must balance. Only variables
+    /// consume handles, starting at zero in declaration order.
+    pub fn new_scoped<'a>(
+        mut out: W,
+        declarations: impl IntoIterator<Item = Decl<'a>>,
+    ) -> Result<Self> {
+        let mut hierarchy = Vec::new();
+        let mut geometry = vec![0; 16]; // raw byte length and max handle
+        let mut signals = Vec::new();
+        let mut frame = Vec::new();
+        let mut scopes = 0;
+        let mut depth = 0usize;
+        for decl in declarations {
+            let (name, kind) = match decl {
+                Decl::Scope(name) => {
+                    hierarchy.extend([254, 0]); // FST_ST_VCD_SCOPE, FST_ST_VCD_MODULE
+                    write_name(&mut hierarchy, name)?;
+                    hierarchy.push(0); // empty component
+                    scopes += 1;
+                    depth += 1;
+                    continue;
+                }
+                Decl::Upscope => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::other("unmatched FST upscope"))?;
+                    hierarchy.push(255);
+                    continue;
+                }
+                Decl::Var(_, _) if depth == 0 => {
+                    return Err(Error::other("FST variable outside scope"))
+                }
+                Decl::Var(name, kind) => (name, kind),
+            };
+            // Geometry reserves zero for real and u32::MAX for variable length.
+            let (kind, width, fill) = match kind {
+                Kind::Real => (Kind::Real, 8, 0),
+                Kind::Wire | Kind::Vector(1) => (Kind::Wire, 1, b'0'),
+                Kind::Vector(0 | u32::MAX) => return Err(Error::other("invalid FST vector width")),
+                Kind::Vector(width) => (kind, width, b'x'),
+            };
+            let real = kind == Kind::Real;
+            varint(&mut geometry, if real { 0 } else { u64::from(width) });
+            hierarchy.extend([if real { 3 } else { 16 }, 0]); // VCD type, implicit direction
+            write_name(&mut hierarchy, name)?;
+            varint(&mut hierarchy, u64::from(width));
+            hierarchy.push(0); // no alias
             signals.push(Signal {
                 kind,
-                held: 0,
-                frame: 0,
+                offset: frame.len(),
                 index: 0,
                 chain: Vec::new(),
             });
+            frame.resize(frame.len() + width as usize, fill);
         }
-        hierarchy.push(255);
+        if depth != 0 {
+            return Err(Error::other("unclosed FST scope"));
+        }
+        if signals.is_empty() {
+            return Err(Error::other("FST requires at least one signal"));
+        }
+        let raw_len = (geometry.len() - 16) as u64;
+        geometry[..8].copy_from_slice(&raw_len.to_be_bytes());
+        geometry[8..16].copy_from_slice(&(signals.len() as u64).to_be_bytes());
         let mut packed = (hierarchy.len() as u64).to_be_bytes().to_vec();
         let mut compressor = lz4::Scratch::default();
         compressor.compress_into(&hierarchy, &mut packed);
@@ -113,7 +169,10 @@ impl<W: Write + Seek> Writer<W> {
         block(&mut out, 3, &geometry)?; // FST_BL_GEOM
         Ok(Self {
             out,
+            scopes,
             signals,
+            held: frame.clone(),
+            frame,
             pending: Vec::new(),
             tick: 0,
             first: 0,
@@ -128,18 +187,14 @@ impl<W: Write + Seek> Writer<W> {
         })
     }
 
-    /// Append a sample in femtoseconds. Wire values 0, 1, 2, 3 denote 0, 1, x, z.
+    /// Append a scalar-only sample in femtoseconds. Wire values 0, 1, 2, 3
+    /// denote 0, 1, x, z. Use sparse changes for traces containing buses.
     pub fn row(&mut self, tick: u64, values: &[f64]) -> Result<()> {
         if values.len() != self.signals.len() || tick < self.tick {
             return Err(Error::other("invalid FST row width or decreasing time"));
         }
-        if self
-            .signals
-            .iter()
-            .zip(values)
-            .any(|(s, &v)| s.kind == Kind::Wire && !matches!(v, 0. | 1. | 2. | 3.))
-        {
-            return Err(Error::other("invalid FST wire value"));
+        for (signal, &value) in self.signals.iter().zip(values) {
+            signal.validate_scalar(value)?;
         }
         if self.pending.is_empty() {
             if self.count != 0 {
@@ -168,18 +223,73 @@ impl<W: Write + Seek> Writer<W> {
 
     /// Emit a change on a zero-based handle, even at a repeated timestamp.
     pub fn change_at(&mut self, tick: u64, handle: usize, value: f64) -> Result<()> {
-        let s = self
-            .signals
-            .get(handle)
-            .ok_or_else(|| Error::other("invalid FST handle"))?;
-        let v = match s.kind {
-            Kind::Real => value.to_bits(),
-            Kind::Wire if matches!(value, 0. | 1. | 2. | 3.) => value as u64,
-            Kind::Wire => return Err(Error::other("invalid FST wire value")),
-        };
+        self.signal(handle)?.validate_scalar(value)?;
         self.time(tick)?;
-        self.chain_bytes += self.signals[handle].change(self.count - 1, v, self.sections == 0);
+        self.scalar(handle, value, true);
         Ok(())
+    }
+
+    /// Emit exactly one ASCII byte per bit, MSB first, including leading zeros.
+    /// Accepts 0, 1, x and z on any wire, including one-bit wires.
+    pub fn change_vector_at(&mut self, tick: u64, handle: usize, bits: &[u8]) -> Result<()> {
+        let width = match self.signal(handle)?.kind {
+            Kind::Wire => 1,
+            Kind::Vector(width) => width as usize,
+            Kind::Real => return Err(Error::other("FST real cannot carry bits")),
+        };
+        if bits.len() != width || !bits.iter().all(|b| matches!(b, b'0' | b'1' | b'x' | b'z')) {
+            return Err(Error::other("invalid FST vector width or value"));
+        }
+        self.time(tick)?;
+        self.record(handle, bits, true);
+        Ok(())
+    }
+
+    fn signal(&self, handle: usize) -> Result<&Signal> {
+        self.signals
+            .get(handle)
+            .ok_or_else(|| Error::other("invalid FST handle"))
+    }
+
+    fn scalar(&mut self, handle: usize, value: f64, force: bool) {
+        match self.signals[handle].kind {
+            Kind::Real => self.record(handle, &value.to_le_bytes(), force),
+            Kind::Wire => self.record(handle, &[b"01xz"[value as usize]], force),
+            Kind::Vector(_) => unreachable!("validated scalar"),
+        }
+    }
+
+    fn record(&mut self, handle: usize, value: &[u8], force: bool) {
+        let s = &mut self.signals[handle];
+        let range = s.offset..s.offset + value.len();
+        if !force && &self.held[range.clone()] == value {
+            return;
+        }
+        // The first change seeds the initial frame. Later sections always
+        // start with the previous section's held values, even at equal ticks.
+        if self.sections == 0 && s.chain.is_empty() {
+            self.frame[range.clone()].copy_from_slice(value);
+        }
+        self.held[range].copy_from_slice(value);
+        let before = s.chain.len();
+        let index = self.count - 1;
+        let delta = index - s.index;
+        s.index = index;
+        if s.kind == Kind::Wire {
+            let code = match value[0] {
+                b'0' => delta << 2,
+                b'1' => delta << 2 | 2,
+                b'x' => delta << 4 | 1,
+                b'z' => delta << 4 | 3,
+                _ => unreachable!("validated wire"),
+            };
+            varint(&mut s.chain, code);
+        } else {
+            // Low bit one selects literal bytes for both reals and vectors.
+            varint(&mut s.chain, delta << 1 | 1);
+            s.chain.extend_from_slice(value);
+        }
+        self.chain_bytes += s.chain.len() - before;
     }
 
     fn push_time(&mut self, tick: u64) -> Result<()> {
@@ -203,15 +313,11 @@ impl<W: Write + Seek> Writer<W> {
     fn commit(&mut self, next: Option<&[f64]>) -> Result<()> {
         self.push_time(self.tick)?;
         let initial = self.sections == 0 && self.count == 1;
-        for (i, (s, &sample)) in self.signals.iter_mut().zip(&self.pending).enumerate() {
-            let v = match s.kind {
-                Kind::Real => sample.to_bits(),
-                Kind::Wire => sample as u64,
-            };
-            let anchor = s.kind == Kind::Real && next.is_some_and(|row| row[i].to_bits() != v);
-            if initial || s.held != v || anchor {
-                self.chain_bytes += s.change(self.count - 1, v, initial);
-            }
+        for i in 0..self.pending.len() {
+            let sample = self.pending[i];
+            let anchor = self.signals[i].kind == Kind::Real
+                && next.is_some_and(|row| row[i].to_bits() != sample.to_bits());
+            self.scalar(i, sample, initial || anchor);
         }
         Ok(())
     }
@@ -222,21 +328,12 @@ impl<W: Write + Seek> Writer<W> {
         for word in [self.start, self.end, self.chain_bytes as u64] {
             body.extend(word.to_be_bytes());
         }
-        let len = self
-            .signals
-            .iter()
-            .map(|s| if s.kind == Kind::Wire { 1 } else { 8 })
-            .sum();
+        let len = self.frame.len() as u64;
         for word in [len, len, n] {
             varint(&mut body, word);
         }
-        for s in &mut self.signals {
-            match s.kind {
-                Kind::Real => body.extend(s.frame.to_le_bytes()),
-                Kind::Wire => body.push(b"01xz"[s.frame as usize]),
-            }
-            s.frame = s.held;
-        }
+        body.extend_from_slice(&self.frame);
+        self.frame.copy_from_slice(&self.held);
         varint(&mut body, n);
         let mut previous = body.len();
         body.push(b'4');
@@ -304,7 +401,7 @@ impl<W: Write + Seek> Writer<W> {
         let mut header = self.first.to_be_bytes().to_vec();
         header.extend(self.end.to_be_bytes());
         header.extend(std::f64::consts::E.to_le_bytes());
-        for word in [CHUNK as u64, 1, n, n, self.sections] {
+        for word in [CHUNK as u64, self.scopes, n, n, self.sections] {
             header.extend(word.to_be_bytes());
         }
         header.push(-15i8 as u8);

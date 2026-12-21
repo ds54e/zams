@@ -30,6 +30,180 @@ pub use screening::{
     RareEventBoundary, RareEventGradient, RareEventScreen, YieldEstimate, YieldLimit,
 };
 
+/// Scalar objectives on the piecewise-linear interpolant of accepted endpoints.
+/// Internal TR-BDF2 stages participate in the dynamics, not the measurement.
+/// Times are absolute seconds. Windows must be contained in the recorded interval.
+#[derive(Clone, Copy, Debug)]
+pub enum TransientObjective {
+    Terminal(Node),
+    Differential {
+        p: Node,
+        n: Node,
+    },
+    /// Unnormalized area in volt-seconds.
+    Integral {
+        node: Node,
+        t1: f64,
+        t2: f64,
+    },
+    /// Integral divided by the window duration.
+    Average {
+        node: Node,
+        t1: f64,
+        t2: f64,
+    },
+    /// First matching edge in (start, stop], using the incoming slope at a knot.
+    Crossing {
+        node: Node,
+        threshold: f64,
+        direction: CrossingDirection,
+    },
+}
+
+/// Streaming value and linearization. Only the first matching bracket needs
+/// to survive the forward pass. Window weights are local to adjacent steps.
+pub(crate) struct Measurement {
+    objective: TransientObjective,
+    value: f64,
+    crossing: Option<(f64, f64, [f64; 2])>,
+}
+
+impl Measurement {
+    pub(crate) fn new(
+        objective: TransientObjective,
+        start: f64,
+        stop: f64,
+        size: usize,
+    ) -> Result<Self> {
+        use TransientObjective::*;
+        let valid = |node: Node| node.0 < size;
+        let ok = match objective {
+            Terminal(node) => valid(node),
+            Differential { p, n } => valid(p) && (valid(n) || n == crate::GROUND),
+            Integral { node, t1, t2 } | Average { node, t1, t2 } => {
+                valid(node) && start <= t1 && t1 < t2 && t2 <= stop && (t2 - t1).is_finite()
+            }
+            Crossing {
+                node, threshold, ..
+            } => valid(node) && threshold.is_finite(),
+        };
+        if !ok {
+            return Err(error(
+                "invalid transient objective node, time window or threshold",
+            ));
+        }
+        Ok(Self {
+            objective,
+            value: 0.,
+            crossing: None,
+        })
+    }
+
+    // Integrate each linear basis function over the clipped step. Compute
+    // both distances directly to retain precision near either endpoint.
+    fn quadrature(&self, a: f64, b: f64) -> [f64; 2] {
+        use TransientObjective::*;
+        let (t1, t2, scale) = match self.objective {
+            Integral { t1, t2, .. } => (t1, t2, 1.),
+            Average { t1, t2, .. } => (t1, t2, t2 - t1),
+            _ => unreachable!(),
+        };
+        let (lo, hi) = (a.max(t1), b.min(t2));
+        if lo >= hi {
+            return [0.; 2];
+        }
+        let area = 0.5 * ((hi - lo) / scale);
+        [
+            area * (((b - lo) + (b - hi)) / (b - a)),
+            area * (((lo - a) + (hi - a)) / (b - a)),
+        ]
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        a: f64,
+        x: &[f64],
+        b: f64,
+        y: &[f64],
+        atol: f64,
+    ) -> Result<()> {
+        use TransientObjective::*;
+        match self.objective {
+            Terminal(node) => self.value = y[node.0],
+            Differential { p, n } => self.value = y[p.0] - crate::voltage(y, n),
+            Integral { node, .. } | Average { node, .. } => {
+                let [left, right] = self.quadrature(a, b);
+                self.value += left * x[node.0] + right * y[node.0];
+            }
+            Crossing {
+                node,
+                threshold,
+                direction,
+            } if self.crossing.is_none() => {
+                let (v, w) = (x[node.0], y[node.0]);
+                let rising = v < threshold && threshold <= w;
+                let falling = v > threshold && threshold >= w;
+                if (rising && direction != CrossingDirection::Falling)
+                    || (falling && direction != CrossingDirection::Rising)
+                {
+                    let dv = w - v;
+                    let inverse = -(b - a) / dv;
+                    if !dv.is_finite() || dv.abs() <= 16. * atol || !inverse.is_finite() {
+                        return Err(error("grazing or non-finite threshold crossing"));
+                    }
+                    let u = (threshold - v) / dv;
+                    self.value = if w == threshold { b } else { a + u * (b - a) };
+                    // Implicit function theorem at fixed interpolated time.
+                    self.crossing = Some((a, b, [inverse * (1. - u), inverse * u]));
+                }
+            }
+            Crossing { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn value(&self) -> Result<f64> {
+        if matches!(self.objective, TransientObjective::Crossing { .. }) && self.crossing.is_none()
+        {
+            return Err(error(
+                "no matching threshold crossing in transient interval",
+            ));
+        }
+        if !self.value.is_finite() {
+            return Err(error("non-finite transient objective"));
+        }
+        Ok(self.value)
+    }
+
+    // Seed before *any* history terms, including a two-step Gear contribution.
+    pub(crate) fn seed(&self, prev: Option<f64>, t: f64, next: Option<f64>, rhs: &mut [f64]) {
+        use TransientObjective::*;
+        match self.objective {
+            Terminal(node) if next.is_none() => rhs[node.0] = 1.,
+            Differential { p, n } if next.is_none() => {
+                rhs[p.0] = 1.;
+                if n != crate::GROUND {
+                    rhs[n.0] -= 1.;
+                }
+            }
+            Integral { node, .. } | Average { node, .. } => {
+                rhs[node.0] = prev.map_or(0., |a| self.quadrature(a, t)[1])
+                    + next.map_or(0., |b| self.quadrature(t, b)[0]);
+            }
+            Crossing { node, .. } => {
+                if let Some((a, b, [left, right])) = self.crossing {
+                    if t == a {
+                        rhs[node.0] = left;
+                    } else if t == b {
+                        rhs[node.0] = right;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Bias {
     t: f64,
     x: Arc<[f64]>,
@@ -569,6 +743,43 @@ impl AdjointTape {
     /// TR-BDF2 includes both its intermediate stage and its endpoint.
     pub fn samples(&self) -> impl ExactSizeIterator<Item = (f64, &[f64])> {
         self.biases.iter().map(|b| (b.t, b.x.as_ref()))
+    }
+
+    /// Value and parameter derivatives on accepted endpoints. Unlike
+    /// [Self::crossing_gradient], crossings here use linear interpolation
+    /// for all integration methods.
+    pub fn objective_gradient(
+        &self,
+        objective: TransientObjective,
+        params: &[TransientParameter],
+        workers: usize,
+    ) -> Result<(f64, Vec<DcMismatchDerivative>)> {
+        let n = self.injectable.len();
+        let mut measurement = Measurement::new(
+            objective,
+            self.biases[0].t,
+            self.biases.last().unwrap().t,
+            n,
+        )?;
+        let mut left = &self.biases[0];
+        for step in &self.steps {
+            let right = &self.biases[step.endpoint];
+            measurement.observe(left.t, &left.x, right.t, &right.x, self.atol)?;
+            left = right;
+        }
+        let value = measurement.value()?;
+        let mut rhs = vec![vec![0.; n]; self.biases.len()];
+        let mut prev = None;
+        for (i, k) in std::iter::once(0)
+            .chain(self.steps.iter().map(|s| s.endpoint))
+            .enumerate()
+        {
+            let t = self.biases[k].t;
+            let next = self.steps.get(i).map(|s| self.biases[s.endpoint].t);
+            measurement.seed(prev, t, next, &mut rhs[k]);
+            prev = Some(t);
+        }
+        Ok((value, self.derivatives(rhs, params, workers)?))
     }
 
     fn terminal_weights(&self, objective: &[f64]) -> Result<Vec<Vec<f64>>> {

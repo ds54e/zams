@@ -733,10 +733,7 @@ mod tests {
 
     #[test]
     fn live_openvaf_analog_control_flow() {
-        let configured = ["ZAMS_OPENVAF_BIN", "XEZIM_OPENVAF_BIN"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .find(|s| !s.is_empty());
+        let configured = std::env::var_os("ZAMS_OPENVAF_BIN").filter(|s| !s.is_empty());
         let fallback = format!("openvaf-r{}", std::env::consts::EXE_SUFFIX);
         let bin = configured.as_deref().unwrap_or(fallback.as_ref());
         let mut opts = ElaborateOptions::default();

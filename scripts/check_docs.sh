@@ -131,12 +131,14 @@ checked_docs = [
     "CONTRIBUTING.md",
     "docs/roadmap.md",
     "docs/limits.md",
+    "docs/cosim.md",
     "docs/pdk_qualification.md",
     "docs/incremental_ams.md",
     "docs/sens_checkpointed.md",
     "docs/provenance.md",
     "docs/subsystems.md",
     "crates/zams-cli/examples/README.md",
+    "crates/zams-cli/examples/cosim.md",
     "crates/zams-solve/benches/ring_vco.md",
 ]
 for rel in checked_docs:
@@ -149,6 +151,46 @@ for rel in checked_docs:
     ):
         if bad in txt:
             fail(f"Forbidden token {bad!r} in {rel}")
+
+# 7b. Keep the retired Zams UDN vocabulary out of public docs and crate sources.
+retired_udn = re.compile(
+    r'EEnet|EEstruct|EEresolv|EEDriver|EE2E|zams_ee_pkg|portable_ee|ee_thv|ee_isrc|ee_host|_eenet_'
+)
+# Existing test identifiers are part of the regression baseline. Only mask
+# the identifier itself, so the signature, body and comments remain checked.
+stable_tests = {
+    "acmi_real_pairs_and_eenet_arrays_keep_physical_boundaries",
+    "acmi_eenet_array_uses_independent_island_stamps",
+    "cosim_fst_preserves_wire_and_eenet_pulses_between_xwf2_samples",
+    "raw_wire_and_portable_eenet_are_bit_exact_across_backends_and_checkpoints",
+    "portable_scalar_eenet_matches_packed_io_real_through_partial_and_full_release",
+}
+
+def check_udn(rel: str) -> None:
+    historical = False
+    with open(rel, encoding="utf-8", errors="replace") as src:
+        for number, line in enumerate(src, 1):
+            if rel == "CHANGELOG.md" and line.startswith("## "):
+                version = re.match(r'## \[(\d+)\.(\d+)\.(\d+)\]', line)
+                historical = version and tuple(map(int, version.groups())) <= (0, 11, 0)
+            if historical or not retired_udn.search(line):
+                continue
+            if rel.endswith(".rs"):
+                decl = re.match(r'\s*fn (\w+)\s*\(', line)
+                if decl and decl[1] in stable_tests:
+                    line = line[decl.end():]
+            match = retired_udn.search(line)
+            if match:
+                fail(f"Retired UDN name {match[0]!r} in {rel}:{number}")
+
+for rel in checked_docs:
+    check_udn(rel)
+for root, dirs, files in os.walk("crates"):
+    dirs[:] = [d for d in dirs if d != "target"]
+    for name in files:
+        rel = os.path.join(root, name).replace(os.sep, "/")
+        if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
+            check_udn(rel)
 
 # 8. All Markdown links AND HTML <a href="..."> links + #anchor fragments valid in checked_docs
 md_link_re = re.compile(r'\[[^\]]+\]\(([^)]+)\)')

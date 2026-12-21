@@ -74,7 +74,7 @@ fn disk_resume_30_segments_keeps_every_stage_bit_exact() -> Result<()> {
     for segment in 1..=30 {
         let mut bytes = Vec::new();
         resumed.save_analog(&mut bytes)?;
-        assert!(bytes.starts_with(b"XAMSCKP2"));
+        assert!(bytes.starts_with(b"ZAMSCKP\0"));
         assert!(bytes.windows(8).any(|b| b == b"TLINHST1"));
         resumed = transient(TD)?.0;
         resumed.restart_analog(bytes.as_slice())?;

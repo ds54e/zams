@@ -7,10 +7,12 @@ mod dpi;
 #[cfg(all(test, unix))]
 mod event_tests;
 mod filelist;
+pub(super) mod help;
 mod ie_report;
 mod io;
 mod islands;
 mod jitter;
+mod output;
 mod timing;
 pub(crate) use islands::address;
 mod map;
@@ -31,11 +33,12 @@ use crate::{
         drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerOutput, PreparedSv, SV_FLAGS,
     },
     front::views::Config as ViewConfig,
-    output_path, parse_flags_with, Result, Scratch,
+    parse_flags_with_inputs, Result, Scratch,
 };
 use io::{PadActivity, Participant};
 pub(crate) use map::Map;
 use map::Port;
+use output::new_output;
 use profile::{Phase, Profile};
 use rnm::Rnm;
 use std::{
@@ -57,94 +60,6 @@ use zams_cli::{
 };
 use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
-
-const HELP: &str =
-    "Usage: zams cosim [--netlist FILE.cir|FILE.scs] [--veryl FILE.veryl] [-f PROJECT.f] [--sv FILE.sv] --top MODULE --connect MAP.json
-       zams cosim --ie-report CONFIG             Print resolved views and IE cards (dry run)
-       zams cosim --ie-report --connect MAP.json Print the ACMI boundary table (dry run)
-  Add --netlist FILE to resolve embedded IE cards and island ownership as in simulation.
-  --config CONFIG                Apply JSON, amsd or IEEE config to deck views and map IE cards
-  --format table|json            IE report format (default table). JSON lists instances or boundaries.
-  --sweep                        Run trial zero at each deck corner, scalar output only
-  --format csv|json              Sweep table format (default csv)
-  --mode event|sampled           Event-driven (default) or fixed-period exchanges
-  --sync sv|vpi|auto             Synchronization (default sv, VPI requires Unix and cc)
-  --tick 1ps|100fs|10fs|1fs       Exchange quantum (default 1ps, 1fs requires VPI)
-  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
-                                 Defaults to icarus for SV, veryl for Veryl and celox for mixed Veryl/SV
-                                 verilator uses native SystemVerilog DPI
-  --digital-engine interp|jit|auto  Execution engine for Veryl, Celox or cmd (Veryl and Celox default to auto)
-  --digital-bin PATH             Simulator or runner executable (also ZAMS_DIGITAL_BIN)
-  --veryl FILE                   Controller source, Veryl.toml or project directory
-                                 Omit sources to use the deck's Veryl view and --top
-                                 Combine with --sv or -f for mixed designs (celox or cmd)
-  -f PROJECT.f                   Ordered SV sources before --sv, including nested -f
-                                 Supports +incdir+ and +define+ on Celox, Icarus, Xezim and Verilator
-  --sv-include DIR, -I DIR       Add an SV include directory after the --sv file's directory
-                                 Repeat in search order. Alias --include-dir
-  -D, --define NAME[=VALUE]      Define an SV macro (repeatable, default value 1)
-  --wave-out FILE, --wave FILE   Unified XWF2 recording (default cosim.xwf2)
-  --wave-grid uniform|adaptive   Event mode defaults to adaptive mesh and exchange rows
-                                 Sampled mode uses uniform sample_ps rows (10,000,000 max on any uniform grid)
-  --event-log FILE               Boundary transitions (default cosim.events)
-  --vcd-out FILE                 Export boundary transitions and sampled voltages at 1 fs
-  --fst-out FILE.fst             Export the same merged trace as a binary FST
-  --min-pulse-ps WIDTH           Fail on a shorter completed high or low boundary pulse
-  --save-at T_PS FILE            Save at the first settled SV exchange at or after T_PS
-  --restore FILE                 Replay the saved SV prefix and resume analog simulation
-  --max-step SEC                 Override the analog transient maximum step (e.g. 20n)
-  --errpreset PRESET             Override the deck LTE budget: liberal, moderate or conservative
-  --probe LIST                   Final v(node[,ref]), d(port), r(port) scalars, followed by .meas tran
-  --islands [report]             Report structural components, DC rail cuts and vetoes per deck
-  --profile                      Print exclusive wall times in milliseconds
-  --noise-fmax HZ                Noise bandwidth (cell width = 1/(2*fmax))
-  --noise-flicker                Include causal 1/f noise as in sim
-  --noise-seed N                 Base noise seed mixed with each named island (u64, default 0)
-  --noise-scale GAIN             Nonnegative noise current multiplier (default 1)
-  --osdi FILE                    Load model libraries in order (repeat or comma-separate)
-  --parasitics FILE              Apply an extracted RC network
-  --param-seed N                 Seed for deck parameters
-  --variation all|process|mismatch  Select Spectre variation
-  --threads N                    Analog solver worker budget, 1..20 (default 20)
-Use an islands object in MAP.json to load named decks relative to the map.
-Use vams entries with island, typed and top, or island, driver and module.
-Qualify nodes as island.node. The decks share a transient stop. The JSON map binds DUT ports, e.g.
-  {\"vdd\":\"dd\",\"d2a\":[{\"port\":\"dac\",\"nodes\":[\"b0\",\"b1\"]}],
-   \"a2d\":[{\"port\":\"cmp\",\"node\":\"out\"}],\"sample_ps\":1}
-Use probes to record nodes or V(node,ref) differences within one island.
-Use acmi entries with port and node or nodes to infer logic, real and EEnet crossings
-from --sv/-f and --top. Real outputs default to the IE high resistance unless r_ohm is set.
-For an SV top, use paths relative to --top in acmi, d2a, a2d and real bindings.
-For example, map u_rc.vin and u_rc.vout to deck nodes with
-  {\"acmi\":[{\"port\":\"u_rc.vin\",\"node\":\"in\"},{\"port\":\"u_rc.vout\",\"node\":\"out\"}]}
-Instantiate an empty ANSI module such as module rc(input vin, output vout); endmodule.
-Stub inputs drive analog nodes and stub outputs receive analog values. Use simple
-module instances, logic vectors or real ports. Paths also select the instance IE card.
-Set instance on the map or logic binding to override the --top scope.
-IE fields cascade from * through ancestors to the instance, then module, map defaults, rule and pin.
-List map-relative Verilog-AMS files in connectmodules and select connectmodule by name
-on a logic pin or rule. Nominal vss and vsup (or vdd) default to 0 and 1. Driver
-parameters rout, rhi, rlo and rz use ohms. Transition times use seconds.
-  analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
-  analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
-With vsup=auto, explicit rails win. Missing rails come from the nearest enclosing
-instance domain, then a short instance name, island, or unique compatible domain.
-For ambiguous domains set domain or both rails. Without domains the defaults are vdd and 0.
-Use acmi, io or inout with port and node for a scalar ANSI inout wire.
-Drive it with assign pad = en ? data : 1'bz. Reads see the analog receiver.
-Use acmi or io entries with out, oe, in and node for a split bidirectional pad.
-Use d2a_real, a2d_real and split io_real entries for real or packed [63:0] IEEE-754 ports.
-Use io_udn with port and node (scalar) or nodes (EEnet [0:N-1], N <= 256).
-Icarus lowers direct ee_thv and ee_isrc assignments and .V, .G, .J reads.
-Xezim uses native nettypes across module boundaries by default. Set portable_udn
-to true in the map to use the same lowering as Icarus.
-Use return on real drives for a two-terminal source (default ground).
-Use jitter with node and period_ps for committed-edge period, c2c and TIE RMS and matched floors.
-In event mode, adc_spectrum captures unsigned or signed codes with a coherent odd bin.
-Use power_rails to measure delivered charge, energy and average power on committed spans.
-Combine power_rails with adc_spectrum for aperture-matched Walden and Schreier FoM.
-Use timing_checks to measure physical and wire-visible setup/hold slack on mapped bits.
-Array nodes are LSB first. See examples/cosim.md for timing and electrical parameters.";
 
 const STEP_BUDGET: usize = 256;
 
@@ -239,7 +154,7 @@ impl RealPort {
             Self::Output(_) => writeln!(decl, "wire [63:0] {bits};"),
         }
         .unwrap();
-        // EEnet inputs use the same reply words but connect via ee_host below.
+        // norton_net inputs use the same reply words but connect via norton_host below.
         let Some(name) = name else { return bits };
         if !native.contains(name) {
             writeln!(
@@ -301,32 +216,32 @@ fn harness(
     if map.portable_udn {
         decl.push_str(
             "wire [63:0] canary_g, canary_j;
-            __zams_ee_resolve #(6) canary({
-                zams_ee_pkg::ee_thv(1, 2.0, 4.0),
-                zams_ee_pkg::ee_thv(0, 1.0, 0.0),
-                zams_ee_pkg::ee_isrc(1, -0.5),
-                zams_ee_pkg::ee_isrc(1, 1e-12),
-                zams_ee_pkg::ee_isrc(1, 1e16),
-                zams_ee_pkg::ee_isrc(1, -1e16)}, canary_g, canary_j);\n",
+            __zams_norton_resolve #(6) canary({
+                zams_norton_pkg::norton_thv(1, 2.0, 4.0),
+                zams_norton_pkg::norton_thv(0, 1.0, 0.0),
+                zams_norton_pkg::norton_isrc(1, -0.5),
+                zams_norton_pkg::norton_isrc(1, 1e-12),
+                zams_norton_pkg::norton_isrc(1, 1e16),
+                zams_norton_pkg::norton_isrc(1, -1e16)}, canary_g, canary_j);\n",
         );
         checks
             .push_str("#0; if (canary_g !== $realtobits(0.25) || canary_j !== $realtobits(1e-12))");
     } else if map.udn != 0 {
         decl.push_str(
-            "import zams_ee_pkg::*;
-            EEnet canary;
-            assign canary = ee_host(3.0);
-            assign canary = ee_thv(1, 2.0, 4.0);
-            assign canary = ee_thv(0, 1.0, 0.0);
-            assign canary = ee_isrc(1, -0.5);
-            assign canary = ee_isrc(1, 1e-12);
-            assign canary = ee_isrc(1, 1e16);
-            assign canary = ee_isrc(1, -1e16);\n",
+            "import zams_norton_pkg::*;
+            norton_net canary;
+            assign canary = norton_host(3.0);
+            assign canary = norton_thv(1, 2.0, 4.0);
+            assign canary = norton_thv(0, 1.0, 0.0);
+            assign canary = norton_isrc(1, -0.5);
+            assign canary = norton_isrc(1, 1e-12);
+            assign canary = norton_isrc(1, 1e16);
+            assign canary = norton_isrc(1, -1e16);\n",
         );
         checks.push_str(
             r#"
             #0;
-            if (canary.role !== EE_HOST || $realtobits(canary.V) !== $realtobits(3.0)
+            if (canary.role !== NORTON_HOST || $realtobits(canary.V) !== $realtobits(3.0)
                 || $realtobits(canary.G) !== $realtobits(0.25)
                 || $realtobits(canary.J) !== $realtobits(1e-12))"#,
         );
@@ -334,7 +249,7 @@ fn harness(
     if map.udn != 0 {
         checks.push_str(
             r#"
-                $fatal(1, "COSIM-UDN-BACKEND: EEnet resolution failed");
+                $fatal(1, "COSIM-UDN-BACKEND: norton_net resolution failed");
             `ifndef ZAMS_VPI
             else $display("\nZAMS_COSIM_UDN_V1");
             `endif
@@ -363,7 +278,7 @@ fn harness(
                 .map_or((port.port.as_str(), "0"), |(base, index)| {
                     (base, index.trim_end_matches(']'))
                 });
-            let pin = format!("__zams_ee_{base}_{index}");
+            let pin = format!("__zams_norton_{base}_{index}");
             connections.named.push(format!(".{pin}_v(real_sense_{i})"));
             for field in ["g", "j"] {
                 let wire = format!("real_drive_{}", watched_signals.len());
@@ -385,7 +300,7 @@ fn harness(
             connections.named.push(format!(".{}({pad})", port.port));
             writeln!(
                 decl,
-                "EEnet {pad}; assign {pad} = ee_host($bitstoreal(real_sense_{i}));"
+                "norton_net {pad}; assign {pad} = norton_host($bitstoreal(real_sense_{i}));"
             )
             .unwrap();
             pad
@@ -394,7 +309,7 @@ fn harness(
         // host or duplicate host. Avoid reporting transient initialization Xs.
         for field in ["G", "J"] {
             let wire = format!("real_drive_{}", watched_signals.len());
-            writeln!(decl, "wire [63:0] {wire} = ({pad}.role === EE_HOST) ? $realtobits({pad}.{field}) : 64'h7ff8000000000000;").unwrap();
+            writeln!(decl, "wire [63:0] {wire} = ({pad}.role === NORTON_HOST) ? $realtobits({pad}.{field}) : 64'h7ff8000000000000;").unwrap();
             write!(drive_args, ", {wire}").unwrap();
             watched_signals.push(wire);
         }
@@ -1728,6 +1643,27 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
     Ok(tran.1)
 }
 
+fn input_role(arg: &str) -> Result<&'static str> {
+    let path = Path::new(arg);
+    if path.file_name().is_some_and(|name| name == "Veryl.toml") {
+        return Ok("--veryl");
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("sp" | "cir" | "scs" | "spice") => Ok("--netlist"),
+        Some("sv" | "v") => Ok("--sv"),
+        Some("veryl") => Ok("--veryl"),
+        Some("f") => Ok("-f"),
+        None => Err(format!(
+            "unknown option {arg} (expected an input file with a supported extension)"
+        )
+        .into()),
+        _ => Err(format!(
+            "unknown positional input extension for {arg:?}, use --netlist, --sv, --veryl or -f"
+        )
+        .into()),
+    }
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut args: Vec<_> = args
         .into_iter()
@@ -1743,10 +1679,28 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         })
         .collect();
     if args.iter().any(|arg| arg == "--ie-report") {
+        // Standalone reports take a positional CONFIG. In a map report every
+        // option except --ie-report takes one value.
+        if args.iter().any(|arg| arg == "--connect") {
+            let mut report = Vec::new();
+            let mut value = false;
+            for arg in args {
+                if !value && !arg.starts_with('-') {
+                    report.push(input_role(&arg)?.to_owned());
+                }
+                value = !value && arg.starts_with('-') && arg != "--ie-report";
+                report.push(arg);
+            }
+            args = report;
+        }
         return ie_report::run(&args, &mut std::io::stdout().lock());
     }
     const INCLUDE_FLAGS: &[&str] = &["--sv-include", "--include-dir", "-I"];
     let mut options = vec![
+        "--no-wave",
+        "--no-clobber",
+        "--vcd",
+        "--fst",
         "--sweep",
         "--format",
         "--tick",
@@ -1781,28 +1735,59 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     options.extend(SV_FLAGS);
     options.extend(INCLUDE_FLAGS);
     options.extend(["-D", "--define"]);
+
     let mut definitions = Vec::new();
     let save = checkpoint::save_option(&mut args)?;
     let mut include_dirs = Vec::new();
-    let Some(mut flags) = parse_flags_with(args, &options, |flag, value| {
-        if matches!(flag, "-D" | "--define") {
-            definitions.push(value.to_owned());
-            return true;
-        }
-        if INCLUDE_FLAGS.contains(&flag) {
-            include_dirs.push(PathBuf::from(value));
-            return true;
-        }
-        false
-    })?
+    let Some(mut flags) = parse_flags_with_inputs(
+        args,
+        &options,
+        |flag, value| {
+            if matches!(flag, "-D" | "--define") {
+                definitions.push(value.to_owned());
+                return true;
+            }
+            if INCLUDE_FLAGS.contains(&flag) {
+                include_dirs.push(PathBuf::from(value));
+                return true;
+            }
+            false
+        },
+        input_role,
+    )?
     else {
-        println!("{HELP}");
+        println!("{}", help::USAGE);
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
-    if let Some(path) = flags.remove("--wave") {
-        if flags.insert("--wave-out".into(), path).is_some() {
-            return Err("choose one of --wave and --wave-out".into());
+    for (alias, key) in [
+        ("--wave", "--wave-out"),
+        ("--vcd", "--vcd-out"),
+        ("--fst", "--fst-out"),
+    ] {
+        if let Some(path) = flags.remove(alias) {
+            if flags.insert(key.into(), path).is_some() {
+                return Err(format!("choose one of {alias} and {key}").into());
+            }
+        }
+    }
+    if flags.contains_key("--no-wave") {
+        if save.is_some() {
+            return Err(
+                "--no-wave conflicts with --save-at, checkpoints require recording prefixes".into(),
+            );
+        }
+        for key in [
+            "--wave-out",
+            "--wave-grid",
+            "--event-log",
+            "--vcd-out",
+            "--fst-out",
+            "--min-pulse-ps",
+        ] {
+            if flags.contains_key(key) {
+                return Err(format!("--no-wave conflicts with {key}").into());
+            }
         }
     }
     if flags.contains_key("--sweep") {
@@ -1835,9 +1820,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let end = prepare_decks(&mut decks, &map)?;
     let session = Session::new(&flags, map, end, clock)?;
     check_columns(&session.scalar_labels(&decks, &flags))?;
-    session.check_wave_grid()?;
+    if !flags.contains_key("--no-wave") {
+        session.check_wave_grid()?;
+    }
     let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
-    let recording = CliRecording::new(&flags, save, profile, &session)?;
+    let recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
     let runner = session.prepare_sv(&flags, &include_dirs)?;
     let scalars = session.run(&runner, trial, Some(recording))?;
     write_scalars(&mut std::io::stdout().lock(), scalars.values)
@@ -2068,7 +2055,7 @@ impl Session {
         let verilator = matches!(backend, Backend::Verilator(_));
         let template = if verilator {
             if map.udn != 0 {
-                return Err("Verilator DPI does not support EEnet".into());
+                return Err("Verilator DPI does not support norton_net".into());
             }
             include_str!("cosim/dpi_harness.sv.in")
         } else {
@@ -2125,13 +2112,13 @@ impl Session {
         }
         let wrapper = dir.0.join("cosim.sv");
         fs::write(&wrapper, sv)?;
-        let package = dir.0.join("zams_ee_pkg.sv");
+        let package = dir.0.join("zams_norton_pkg.sv");
         let mut sources = Vec::new();
         if map.udn != 0 {
             let source = if map.portable_udn {
-                include_str!("cosim/portable_ee.sv")
+                include_str!("cosim/portable_norton.sv")
             } else {
-                include_str!("cosim/zams_ee_pkg.sv")
+                include_str!("cosim/zams_norton_pkg.sv")
             };
             fs::write(&package, source)?;
             sources.push(package.as_path());
@@ -2163,7 +2150,8 @@ impl Session {
             }),
         );
         if map.portable_udn {
-            prepared.map_err(|e| format!("COSIM-UDN-BACKEND: compiling lowered EEnet: {e}").into())
+            prepared
+                .map_err(|e| format!("COSIM-UDN-BACKEND: compiling lowered norton_net: {e}").into())
         } else {
             prepared
         }
@@ -2205,14 +2193,8 @@ impl Session {
 }
 
 pub(crate) struct CliRecording {
-    wave_path: PathBuf,
-    event_path: PathBuf,
-    vcd_path: Option<PathBuf>,
-    fst_path: Option<PathBuf>,
-    wave_stage: Scratch,
-    event_stage: Scratch,
+    files: Option<output::Recordings>,
     save: Option<checkpoint::Save>,
-    min_pulse: Option<String>,
     profile: Option<Profile>,
 }
 
@@ -2222,6 +2204,8 @@ impl CliRecording {
         mut save: Option<checkpoint::Save>,
         profile: Profile,
         session: &Session,
+        decks: &[(String, LoadedDeck)],
+        include_dirs: &[PathBuf],
     ) -> Result<Self> {
         let quantum = session.quantum;
         let stop = session.stop;
@@ -2234,112 +2218,22 @@ impl CliRecording {
                 return Err("--save-at exceeds transient stop".into());
             }
         }
-        let min_pulse = flags.get("--min-pulse-ps").map(String::as_str);
-        if let Some(width) = min_pulse {
-            crate::wave::vcd::pulse_limit(width, quantum)?;
-        }
-
-        let wave_path = new_output(
-            "--wave-out",
-            flags.get("--wave-out").map_or("cosim.xwf2", String::as_str),
-        )?;
-        let event_path = new_output(
-            "--event-log",
-            flags
-                .get("--event-log")
-                .map_or("cosim.events", String::as_str),
-        )?;
-        if wave_path == event_path {
-            return Err("conflicting wave and event log paths".into());
-        }
-        let vcd_path = flags
-            .get("--vcd-out")
-            .map(|v| new_output("--vcd-out", v))
-            .transpose()?;
-        if vcd_path
-            .as_ref()
-            .is_some_and(|v| v == &wave_path || v == &event_path)
-        {
-            return Err("conflicting VCD and recording paths".into());
-        }
-        if flags.get("--fst-out").is_some_and(|p| p == "-") {
-            return Err("--fst-out requires a file destination".into());
-        }
-        let fst_path = flags
-            .get("--fst-out")
-            .map(|v| new_output("--fst-out", v))
-            .transpose()?;
-        if fst_path
-            .as_ref()
-            .is_some_and(|p| p == &wave_path || p == &event_path || Some(p) == vcd_path.as_ref())
-        {
-            return Err("conflicting FST and recording paths".into());
-        }
-        if let Some(save) = &save {
-            if [&wave_path, &event_path]
-                .into_iter()
-                .chain(&vcd_path)
-                .chain(&fst_path)
-                .any(|p| p == &save.path)
-            {
-                return Err("conflicting checkpoint and recording paths".into());
-            }
-        }
-        let wave_stage = Scratch::in_dir(wave_path.parent().ok_or("missing wave directory")?)?;
-        let event_stage = Scratch::in_dir(event_path.parent().ok_or("missing event directory")?)?;
+        let files = if flags.contains_key("--no-wave") {
+            None
+        } else {
+            Some(output::Recordings::new(
+                flags,
+                save.as_ref(),
+                quantum,
+                decks,
+                include_dirs,
+            )?)
+        };
         Ok(Self {
-            wave_path,
-            event_path,
-            vcd_path,
-            fst_path,
-            wave_stage,
-            event_stage,
+            files,
             save,
-            min_pulse: min_pulse.map(str::to_owned),
             profile: Some(profile),
         })
-    }
-
-    fn publish(self) -> Result<()> {
-        let Self {
-            wave_path,
-            event_path,
-            vcd_path,
-            fst_path,
-            wave_stage,
-            event_stage,
-            min_pulse,
-            ..
-        } = self;
-        let wave_file = wave_stage.0.join("wave");
-        let event_file = event_stage.0.join("events");
-        let (vcd_stage, fst_stage) = stage_traces(
-            vcd_path.as_deref(),
-            fst_path.as_deref(),
-            &wave_file,
-            &event_file,
-            min_pulse.as_deref(),
-        )?;
-        if let Some(path) = &vcd_path {
-            ensure_new("--vcd-out", path)?;
-        }
-        if let Some(path) = &fst_path {
-            ensure_new("--fst-out", path)?;
-        }
-        publish_pair(&wave_file, &wave_path, &event_file, &event_path)?;
-        for (stage, path) in vcd_stage
-            .zip(vcd_path)
-            .into_iter()
-            .chain(fst_stage.zip(fst_path))
-        {
-            fs::hard_link(stage.0.join("trace"), &path).map_err(|e| {
-                format!(
-                    "wave and event log published, publishing {}: {e}",
-                    path.display()
-                )
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -2497,8 +2391,9 @@ fn exchange(
             .map(|i| crate::sim::TransientStart::capture(circuit.bridge.solver().group(i).unwrap()))
             .collect::<Vec<_>>()
     });
-    let wave_file = recording.as_ref().map(|r| r.wave_stage.0.join("wave"));
-    let event_file = recording.as_ref().map(|r| r.event_stage.0.join("events"));
+    let files = recording.as_ref().and_then(|r| r.files.as_ref());
+    let wave_file = files.map(output::Recordings::wave);
+    let event_file = files.map(output::Recordings::events);
     let mut wave = wave_file
         .as_ref()
         .map(|p| xwf2::Writer::new(File::create(p)?, &circuit.schema()))
@@ -2763,13 +2658,23 @@ fn exchange(
                 if save.as_ref().is_some_and(|s| s.target < tick) {
                     return Err("--save-at precedes the restored boundary".into());
                 }
-                prefix.install(
-                    &mut circuit,
-                    tick,
-                    (!adaptive).then_some((period, stop)),
-                    wave.as_mut().ok_or("missing restore wave")?,
-                    &mut log,
-                )?
+                let grid = (!adaptive).then_some((period, stop));
+                if let Some(writer) = &mut wave {
+                    prefix.install(&mut circuit, tick, grid, writer, &mut log)?
+                } else {
+                    // Replay validates both prefixes and restores the event hash.
+                    // Its File-based writers are needed only during installation.
+                    let null = File::options().write(true).open(if cfg!(windows) {
+                        "NUL"
+                    } else {
+                        "/dev/null"
+                    })?;
+                    let mut sink = xwf2::Writer::new(null.try_clone()?, &circuit.schema())?;
+                    log.out = Some(BufWriter::new(null));
+                    let deliver = prefix.install(&mut circuit, tick, grid, &mut sink, &mut log)?;
+                    log.out = None;
+                    deliver
+                }
             } else {
                 profile.switch(Phase::AnalogSettle);
                 let result = circuit.drive(SvTick(tick), bits, &mut log)?;
@@ -2952,7 +2857,7 @@ fn exchange(
     };
     if need_canary {
         return Err(format!(
-            "COSIM-UDN-BACKEND: missing EEnet runtime canary ({})",
+            "COSIM-UDN-BACKEND: missing norton_net runtime canary ({})",
             result
                 .err()
                 .map_or_else(|| "SV exited".to_owned(), |e| e.to_string())
@@ -3002,9 +2907,11 @@ fn exchange(
     let Some(recording) = recording else {
         return Ok(scalars);
     };
-    wave.ok_or("missing recording wave")?.finish()?;
-    log.out.as_mut().ok_or("missing event log")?.flush()?;
-    recording.publish()?;
+    if let Some(files) = recording.files {
+        wave.ok_or("missing recording wave")?.finish()?;
+        log.out.take().ok_or("missing event log")?.flush()?;
+        files.publish()?;
+    }
     profile.report(out)?;
     if map.udn != 0 {
         let mut audit = zams_solve::Conservation::default();
@@ -3080,73 +2987,6 @@ fn exchange(
     )?;
     writeln!(out, "event_log_hash={:016x}", scalars.event_hash)?;
     Ok(scalars)
-}
-
-fn ensure_new(key: &str, path: &Path) -> Result<()> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-        Ok(_) => Err(format!("existing or conflicting {key} path {}", path.display()).into()),
-    }
-}
-
-fn new_output(key: &str, name: &str) -> Result<std::path::PathBuf> {
-    let path = Path::new(name);
-    ensure_new(key, path)?;
-    output_path(path)
-}
-
-fn stage_traces(
-    vcd_path: Option<&Path>,
-    fst_path: Option<&Path>,
-    wave: &Path,
-    events: &Path,
-    min_pulse: Option<&str>,
-) -> Result<(Option<Scratch>, Option<Scratch>)> {
-    if vcd_path.is_none() && fst_path.is_none() && min_pulse.is_none() {
-        return Ok((None, None));
-    }
-    let stage = |path: &Path| -> Result<_> {
-        let dir = Scratch::in_dir(path.parent().ok_or("missing trace directory")?)?;
-        let out = BufWriter::new(File::create(dir.0.join("trace"))?);
-        Ok((dir, out))
-    };
-    let (vcd_stage, mut writer) = vcd_path.map(stage).transpose()?.unzip();
-    let (fst_stage, fst) = fst_path.map(stage).transpose()?.unzip();
-    let mut recording = xwf2::Reader::open(File::open(wave)?)?;
-    let cols: Vec<_> = (0..recording.labels().len()).collect();
-    crate::wave::vcd::export(
-        crate::wave::vcd::Outputs {
-            vcd: writer.as_mut().map(|w| w as &mut dyn Write),
-            fst,
-        },
-        &mut recording,
-        &cols,
-        events,
-        min_pulse,
-        (None, None),
-    )?;
-    Ok((vcd_stage, fst_stage))
-}
-
-// Linking from a staging directory on the same filesystem atomically refuses
-// a destination created during simulation.
-fn publish_pair(wave: &Path, wave_path: &Path, events: &Path, event_path: &Path) -> Result<()> {
-    // Catch an existing conflict before publishing either file. Once linked,
-    // a public pathname can be replaced. There is no conditional unlink.
-    ensure_new("--event-log", event_path)?;
-    fs::hard_link(wave, wave_path)?;
-    publish_events_after_wave(events, event_path, wave_path)
-}
-
-fn publish_events_after_wave(events: &Path, event_path: &Path, wave_path: &Path) -> Result<()> {
-    fs::hard_link(events, event_path).map_err(|e| {
-        format!(
-            "wave published to {}, publishing event log: {e}",
-            wave_path.display()
-        )
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3528,17 +3368,19 @@ mod tests {
             let dir = Scratch::new()?;
             let wave = dir.0.join("recording");
             let events = dir.0.join("transitions");
+            let flags = Flags::from([
+                ("--wave-out".into(), wave.display().to_string()),
+                ("--event-log".into(), events.display().to_string()),
+            ]);
+            let files = output::Recordings::new(&flags, None, Tick::Ps, &[], &[])?;
+            fs::write(files.wave(), b"new wave")?;
+            fs::write(files.events(), b"new events")?;
             if existing {
                 fs::write(&wave, b"previous wave")?;
             }
             // An intervening directory at the second destination fails publication.
             fs::create_dir(&events)?;
-            let stage = Scratch::in_dir(&dir.0)?;
-            let w = stage.0.join("wave");
-            let e = stage.0.join("events");
-            fs::write(&w, b"new wave")?;
-            fs::write(&e, b"new events")?;
-            assert!(publish_pair(&w, &wave, &e, &events).is_err());
+            assert!(files.publish().is_err());
             if existing {
                 assert_eq!(fs::read(wave)?, b"previous wave");
             } else {
@@ -3558,14 +3400,14 @@ mod tests {
         let w = stage.0.join("wave");
         fs::write(&w, b"recording")?;
         fs::hard_link(&w, &wave)?;
+        let log = output::Output::new(output::Format::Events, events.to_str().unwrap(), false)?;
         // Interleave a competing writer between the two publication links.
         let replacement = stage.0.join("replacement");
         fs::write(&replacement, b"other writer")?;
         fs::rename(replacement, &wave)?;
         fs::write(&events, b"other events")?;
-        let e = stage.0.join("events");
-        fs::write(&e, b"our events")?;
-        let err = publish_events_after_wave(&e, &events, &wave).unwrap_err();
+        fs::write(log.file(), b"our events")?;
+        let err = log.publish_after_wave(&wave).unwrap_err();
         assert!(err.to_string().contains("wave published"));
         assert_eq!(fs::read(wave)?, b"other writer");
         assert_eq!(fs::read(events)?, b"other events");

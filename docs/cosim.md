@@ -1,18 +1,104 @@
-# Veryl and Celox co-simulation
+# Mixed-signal co-simulation
 
-Zams v0.11.0 can run a digital controller in a separate process while the
-analog solver advances the SPICE deck. Choose a runner for your RTL.
+## 60-second quickstart
+
+Use `zams cosim` to connect a SystemVerilog driver to three SPICE loads.
+On Linux, put bundled `zams-xezim` from the
+[companion archive](#install-prebuilt-companion-runners) beside `zams`.
+Icarus Verilog (`iverilog` and `vvp` on `PATH`) also runs this example.
+
+> On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
+> Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
+
+For this SystemVerilog example on native Windows, install Icarus.
+Paste the block into a POSIX shell in an empty directory. It needs no PDK.
+
+```sh
+cat > load.sp <<'SPICE'
+Pad loads
+Vdd vdd 0 1.2
+R1 vdd p 1k
+R2 vdd q 1k
+R3 pad 0 1k
+.tran 1p 10p
+.end
+SPICE
+
+cat > dut.sv <<'SV'
+`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module dut(output wire p, q, inout norton_net pad);
+  assign p = 1'bz;
+  assign q = 1'bz;
+  assign pad = norton_thv(1, 1.2, 200.0);
+endmodule
+SV
+
+cat > pins.json <<'JSON'
+{
+  "schema_version": 2,
+  "auto_connect": true,
+  "domains": {"io": {"vdd": "vdd", "r_off": 1000}},
+  "d2a": [{"port": "p", "node": "p", "rz": "inf"}],
+  "io_udn": [{"port": "pad", "node": "pad"}]
+}
+JSON
+
+zams cosim load.sp dut.sv --top dut --connect pins.json \
+  --probe 'v(p),v(q),v(pad)' --no-wave
+```
+
+Check the last three lines of output.
+
+| Probe | Expected voltage | Why |
+| --- | ---: | --- |
+| `v(p)` | 1.2 V | `"rz": "inf"` opens the logic driver in state Z. Only the pull-up remains. |
+| `v(q)` | 0.6 V | The domain's 1 kΩ `r_off` forms a divider with the 1 kΩ pull-up. |
+| `v(pad)` | 1.0 V | The enabled `norton_net` driver supplies 1.2 V through 200 Ω to a 1 kΩ load. |
+
+In a version 2 map, use a positive finite `r_off` in ohms for the domain
+and override `rz` on pins that must float. For a Norton driver, set the
+first argument of `norton_thv` to zero to release it. Remove `--no-wave`
+to record waveforms and the event log.
+
+### Optional auto-connect
+
+Pass the map with `--connect pins.json`. With `"auto_connect": true`,
+individual bindings are optional for matching names in a single deck.
+Explicit bindings take priority. Here Zams connects `q` automatically and
+uses the explicit bindings for `p` and `pad`. Preview the connections
+without running a simulation.
+
+```sh
+zams cosim load.sp dut.sv --top dut --connect pins.json --ie-report
+```
+
+Expect `auto_connected=1 explicit=2`. Matching ignores case and accepts
+`data[0]` or `data_0` for a bus bit. Map ambiguous names explicitly.
+For a fully manual map, remove `auto_connect` and add
+`{"port":"q","node":"q"}` to `d2a`.
+
+## Choose a digital backend
+
+For SystemVerilog, the default `--digital-backend auto` search order is
+`xezim -> icarus`. Zams checks `zams-xezim` beside the CLI, then `xezim`
+on `PATH` (version 0.11.8 or later), then Icarus. A compilation or
+simulation error stops the run. Use `--digital-backend icarus` to pin
+Icarus. For native Norton ports at `--tick 1fs` on Unix, auto-selection
+uses Icarus. See the [Xezim guide](../tools/zams-cosim-xezim/README.md)
+for portable mode.
 
 | Controller | Options for `zams cosim` | Executable |
 | --- | --- | --- |
+| SystemVerilog | `--sv controller.sv` | `zams-xezim`, `xezim` or Icarus |
 | Veryl | `--veryl controller.veryl` | [veryl-cosim](../tools/zams-cosim-veryl/README.md) |
 | Veryl on Celox | `--veryl controller.veryl --digital-backend celox` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 | SystemVerilog on Celox | `--sv controller.sv --digital-backend celox` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 | SystemVerilog on Verilator | `--sv controller.sv --digital-backend verilator` | `verilator` |
 | Veryl and SystemVerilog | `--veryl core.veryl --sv wrapper.sv` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 
-SystemVerilog defaults to Icarus. For Veryl, you can also pass a local
-project directory or `Veryl.toml`. See the [controller limits](limits.md#external-digital-controllers)
+For Veryl, you can also pass a local project directory or `Veryl.toml`.
+See the [controller limits](limits.md#external-digital-controllers)
 before choosing a backend.
 
 `--digital-backend verilator` is an alias for `--sv-backend verilator`.
@@ -23,16 +109,24 @@ compiler, pair the new spelling with `--digital-bin PATH`.
 
 ## SystemVerilog electrical nets with Xezim
 
+The six-field `zams_norton_pkg::norton_net` is incompatible with Cadence
+`EE_pkg` because it uses one analog voltage host and requires `R > 0` for
+each enabled Thevenin driver.
+
+Import `zams_norton_pkg::*` and declare each electrical
+pad as `inout norton_net`. Keep the existing `io_udn` or `acmi` mapping.
+The IE report labels each Norton-to-electrical crossing `N2E`.
+
 With `--digital-backend xezim`, native `io_udn` ports support struct-valued
 `?:` drivers starting in Xezim 0.11.8. The CLI checks the selected binary
 with `-V`. Older or unrecognized versions and portable lowering
 (`"portable_udn": true` or Icarus) report `COSIM-UDN-TERNARY`. Pass the
-enable to `ee_thv` or `ee_isrc` directly for compatibility. See the
-[EEnet examples](../crates/zams-cli/examples/cosim.md#scalar-eenet-drivers).
+enable to `norton_thv` or `norton_isrc` directly for compatibility. See the
+[`norton_net` examples](../crates/zams-cli/examples/cosim.md#scalar-norton_net-drivers).
 
 Xezim 0.11.8 still has two limitations. VPI can leave native UDNs at
 zero, so `--sync auto` uses SV for these ports unless the tick is 1 fs.
-Unpacked EEnet inout arrays can return NaNs in the child module, so
+Unpacked `norton_net` inout arrays can return NaNs in the child module, so
 Zams resolves them locally and passes in the host voltage bits.
 
 ## Choose an execution engine
@@ -156,21 +250,24 @@ with the full tag, including the leading `v`.
 Verify both downloads against the release's `SHA256SUMS` before extracting
 them. Place `zams-veryl-cosim` and `zams-celox-cosim` beside `zams` (all
 three have the `.exe` suffix on Windows). Zams discovers them there
-automatically. The companion archive includes licenses and third-party
-notices. Install external simulators such as Verilator separately.
+automatically. On Linux, place the bundled `zams-xezim` there too and
+check its version with `zams-xezim -V`. The companion archive includes
+licenses and third-party notices. Install external simulators such as
+Verilator separately.
 
-In GitHub Actions, opt in to install both runners with the CLI.
+In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.11.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.12.0
   with:
-    version: v0.11.0
+    version: v0.12.0
     cosim-runners: 'true'
 ```
 
 The action defaults to `cosim-runners: 'false'` for CLI-only installs.
 With the option enabled, it checks both SHA-256 digests, extracts the
-executables and checks each runner's `--protocol` before updating `PATH`.
+executables and checks the Veryl and Celox protocols. On Linux it also
+checks `zams-xezim -V` when the archive includes Xezim.
 The optional `sha256` input pins the CLI archive. If a tag has no companion
 archive, leave the option off and build the runners from source.
 

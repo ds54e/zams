@@ -139,7 +139,7 @@ fn baseline_xwf2<const N: usize>(rows: &[[f64; N]], labels: [&str; N], runs: &[u
         );
         out.extend(fnv1a(FNV_OFFSET, &out[begin..]).to_le_bytes());
     }
-    let mut out = b"XEZIMWF2".to_vec();
+    let mut out = b"ZAMSWF2\0".to_vec();
     out.extend(u32::try_from(N).unwrap().to_le_bytes());
     out.extend(8192u32.to_le_bytes());
     for name in labels {

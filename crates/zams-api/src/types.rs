@@ -27,7 +27,7 @@ impl fmt::Display for AmsError {
                 f,
                 "analog lookahead failed after the prefix ending at {before:?}: {cause}"
             ),
-            Self::ProtocolViolation(msg) => write!(f, "AMS protocol violation: {msg}"),
+            Self::ProtocolViolation(msg) => write!(f, "{msg}"),
         }
     }
 }

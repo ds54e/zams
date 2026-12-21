@@ -1,0 +1,25 @@
+pub module Boundary (
+    data: input logic<8>,
+    mirror: output logic<8>,
+    sample: input f64,
+    copy_sample: output f64,
+    g_in: input f64,
+    i_in: input f64,
+    g_out: output f64,
+    i_out: output f64,
+) {
+    assign mirror = data;
+    assign copy_sample = sample;
+    assign g_out = g_in;
+    assign i_out = i_in;
+}
+
+pub module Register (
+    clk: input clock,
+    data: input logic<8>,
+    q: output logic<8>,
+) {
+    always_ff (clk) {
+        q = data;
+    }
+}

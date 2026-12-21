@@ -1583,6 +1583,8 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // The Berkeley mode is restored before the host calls a loader.
         if (!interior && (calc_jq || (!res && c->limited && calc_lq))) x->forward=h->BSIM4mode>=0;
         if (calc_op) {
+            // The appended ng_* slots keep BSIM4ask's intrinsic voltages,
+            // polarity and multiplicity. Override only the Zams report slots.
             for (int j=0;j<NO;j++) if (oid[j]) {
                 IFvalue value;
                 if (BSIM4ask(c,&h->gen,oid[j],&value,NULL)==OK) dev->op[j]=value.rValue;

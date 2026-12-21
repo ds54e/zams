@@ -4,14 +4,12 @@ pub mod manifest;
 pub mod mock;
 pub mod noise;
 pub mod time;
-pub mod timer;
 pub mod types;
 
 pub use manifest::*;
 #[cfg(test)]
 pub use mock::*;
 pub use time::*;
-pub use timer::*;
 pub use types::*;
 
 #[cfg(test)]

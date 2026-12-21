@@ -8,226 +8,99 @@ By default, record named node voltages and branch currents, or just branch
 currents with .option savecurrents. Select signals with a comma-separated
 list such as --probe 'v(out),i(Vin)'.";
 
-struct Domain {
-    name: &'static str,
-    commands: &'static [(&'static str, &'static str)],
-}
+const COMMANDS: &[(&str, &str)] = &[
+    ("demo", "Run a built-in RC transient and voltage divider"),
+    ("sim", "Simulate a transient or check limits with --soa"),
+    ("op", "Inspect device operating points"),
+    ("dc", "Sweep DC bias or select --tf or --gm-id"),
+    ("ac", "Sweep frequency or select --xf or --pz"),
+    ("noise", "Compute input and output noise spectra"),
+    ("stb", "Measure loop stability margins"),
+    ("sens", "Compute adjoint sensitivities"),
+    ("rf", "Analyze compression, intercepts and load pull"),
+    ("cosim", "Run analog and digital simulation together"),
+    ("mc", "Run seeded Monte Carlo trials"),
+    ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
+    (
+        "pvt",
+        "Run simulations across process, voltage and temperature corners",
+    ),
+    ("check", "Check golden waveforms and determinism"),
+    ("why", "Explain singularities and conflicting drivers"),
+    (
+        "wave",
+        "Query, compare or export .zwf waveforms, or run four, fft or zoom",
+    ),
+    (
+        "pdk",
+        "Install or inspect models, compile, check-bin or analyze rc",
+    ),
+];
 
-const DOMAINS: &[Domain] = &[
-    Domain {
-        name: "Circuit simulation",
-        commands: &[
-            (
-                "sim",
-                "Simulate a SPICE transient and print a probe waveform",
-            ),
-            ("tran", "Alias for sim"),
-            (
-                "dc",
-                "Solve a SPICE operating point or independent-source sweep",
-            ),
-            ("op", "Tabulate native device operating-point variables"),
-            (
-                "gm-id",
-                "Tabulate gm/|Id| over an independent-source DC sweep",
-            ),
-            (
-                "ac",
-                "Compute the small-signal response around the DC operating point",
-            ),
-            (
-                "tf",
-                "Report DC transfer gain and input and output resistances",
-            ),
-            (
-                "xf",
-                "Sweep complex gain from every independent source to a voltage output",
-            ),
-            ("pz", "Find small-signal poles and transfer zeros"),
-            ("sens", "Tabulate DC and AC adjoint sensitivities"),
-            (
-                "noise",
-                "Compute output and input-referred noise power spectra",
-            ),
-            (
-                "stb",
-                "Measure loop margins and periodic Floquet multipliers",
-            ),
-            (
-                "soa",
-                "Monitor peak absolute voltage or branch current during a transient",
-            ),
-        ],
-    },
-    Domain {
-        name: "RF and periodic analysis",
-        commands: &[
-            (
-                "pss",
-                "Solve a forced or autonomous periodic steady-state orbit",
-            ),
-            (
-                "pac",
-                "Compute small-signal frequency conversion on a periodic orbit",
-            ),
-            (
-                "pnoise",
-                "Compute periodic white and flicker noise or autonomous oscillator phase noise",
-            ),
-            (
-                "floquet",
-                "Compute Bloch multipliers and verify clock-loop instability thresholds",
-            ),
-            (
-                "hb",
-                "Solve harmonic balance for a spectrum, PAC, PXF, or periodic noise",
-            ),
-            (
-                "rf",
-                "Extract RF compression and intercepts, or sweep load impedance and PAE",
-            ),
-            (
-                "sp",
-                "Compute RF scattering parameters, two-port noise figures and stability",
-            ),
-        ],
-    },
-    Domain {
-        name: "Mixed-signal simulation",
-        commands: &[
-            (
-                "cosim",
-                "Run closed-loop analog and SystemVerilog simulation from a JSON pin map",
-            ),
-            (
-                "rerun",
-                "Replay edited SV against a checkpointed analog transient",
-            ),
-            (
-                "forall",
-                "Explore concrete AMS boundary assignments and tick policies",
-            ),
-            ("symbolic-x", "Alias for forall"),
-        ],
-    },
-    Domain {
-        name: "Variation and reliability",
-        commands: &[
-            (
-                "pvt",
-                "Run sim, upset or oscillator tuning curves across corner decks",
-            ),
-            (
-                "mc",
-                "Sample DC, transient, AC, HB or stability scalars across seeded trials",
-            ),
-            (
-                "multiverse",
-                "Sweep transient load steps from a shared checkpoint",
-            ),
-            (
-                "acmatch",
-                "Project complex AC mismatch from statistical draw sites",
-            ),
-            (
-                "tranmatch",
-                "Project crossing time and propagation delay mismatch",
-            ),
-            (
-                "stbmatch",
-                "Project bidirectional Tian stability margin mismatch",
-            ),
-            (
-                "hbmatch",
-                "Project harmonic and distortion mismatch from statistical draws",
-            ),
-            ("dcmatch", "Project DC mismatch from statistical draw sites"),
-            ("upset", "Rank sensitivities and bracket a decision flip"),
-            (
-                "margin",
-                "Find a mismatch-driven decision flip and write a SPICE witness",
-            ),
-            (
-                "prove",
-                "Estimate SAR decision risk and replay a counterexample in ngspice-47",
-            ),
-            (
-                "rescue",
-                "Synthesize and verify a bounded SAR sampling policy",
-            ),
-            ("dbeta", "Size a SAR for worst-decision reliability"),
-            ("synthesize", "Alias for dbeta"),
-        ],
-    },
-    Domain {
-        name: "Models and diagnostics",
-        commands: &[
-            (
-                "check",
-                "Qualify transient waveforms against golden CSV and across thread counts",
-            ),
-            (
-                "pdk",
-                "Diagnose the PDK toolchain or install offline models",
-            ),
-            (
-                "compile",
-                "Compile Verilog-AMS to a native OSDI library and ams.toml",
-            ),
-            (
-                "check-bin",
-                "Compare native gm and charge across a deck geometry bin boundary",
-            ),
-            ("rc", "Inspect or reduce a DSPF/SPEF parasitic RC network"),
-            (
-                "why",
-                "Explain structural singularities and conflicting ideal drivers",
-            ),
-            (
-                "ledger",
-                "Estimate transient measurement error and report device and time-window blame",
-            ),
-        ],
-    },
-    Domain {
-        name: "Waveform analysis",
-        commands: &[
-            (
-                "wave",
-                "Measure, analyze, compare, or export indexed XWF2 recordings",
-            ),
-            (
-                "zoom",
-                "Query the minimum and maximum of a recorded XWF2 time window",
-            ),
-            ("four", "Integrate transient harmonics and report THD"),
-            ("fft", "Compute the same harmonic table with a radix-2 FFT"),
-        ],
-    },
+const INTERNAL: &[&str] = &[
+    "tran",
+    "gm-id",
+    "tf",
+    "xf",
+    "pz",
+    "soa",
+    "pss",
+    "pac",
+    "pnoise",
+    "hb",
+    "sp",
+    "acmatch",
+    "tranmatch",
+    "stbmatch",
+    "hbmatch",
+    "dcmatch",
+    "compile",
+    "check-bin",
+    "rc",
+    "zoom",
+    "four",
+    "fft",
 ];
 
 pub fn usage() -> String {
     let mut text = String::from(
         "Usage: zams COMMAND [OPTIONS]
+Usage: zams <deck.sp> [--json] [-o FILE]
+Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
-  -h, --help     Show this help
+  -h, --help     Show help
   -V, --version  Print the Zams version
 ",
     );
-    for domain in DOMAINS {
-        writeln!(text, "\n{}:", domain.name).unwrap();
-        for (name, description) in domain.commands {
-            writeln!(text, "  {name:<10} {description}").unwrap();
+    for &(name, description) in COMMANDS {
+        let group = match name {
+            "demo" => Some("Circuit simulation"),
+            "rf" => Some("RF analysis"),
+            "cosim" => Some("Mixed-signal simulation"),
+            "mc" => Some("Variation"),
+            "check" => Some("Diagnostics"),
+            "wave" => Some("Waveforms and models"),
+            _ => None,
+        };
+        if let Some(group) = group {
+            writeln!(text, "\n{group}:").unwrap();
         }
+        writeln!(text, "  {name:<10} {description}").unwrap();
     }
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
+        Decks print summaries and measurements. Use -o/--out for raw, fst, zwf, vcd, csv or json.\n\
+        With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
         Use --raw-out FILE.raw with sim, dc or ac for SPICE3 binary output. Add --raw-ascii for text.");
     text
 }
 
-// Check these switches before any command can consume one as a filename,
-// discard trailing arguments, or start work on a partial invocation.
-pub fn validate(args: &[String]) -> crate::Result<()> {
+pub fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+// Resolve the requested help topic before opening a deck or consuming an
+// option value. Retain subcommands so their parsers can reject unknown modes.
+pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
     if args.len() > 1
         && args
             .iter()
@@ -235,35 +108,108 @@ pub fn validate(args: &[String]) -> crate::Result<()> {
     {
         return Err("--version must be used alone".into());
     }
-    let Some(index) = args
-        .iter()
-        .position(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    else {
+    if !args.iter().any(|a| is_help(a)) {
+        return Ok(());
+    }
+    if args.first().is_some_and(|a| is_help(a)) && args.len() > 1 {
+        args.remove(0);
+        args.push("--help".into());
+    }
+    let Some((cmd, rest)) = args.split_first() else {
         return Ok(());
     };
-    let valid = match &args[..index] {
-        [] | [_] => true,
-        [cmd, mode] => match cmd.as_str() {
-            // The command parser validates the requested subcommand.
-            "wave" | "pdk" | "pvt" => !mode.starts_with('-'),
-            "floquet" => !mode.starts_with('-') || mode == "--demo",
-            "rescue" | "prove" | "multiverse" => mode == "--demo",
-            "hb" => mode == "--envelope",
-            _ => false,
-        },
-        [cmd, flag, value] => match (cmd.as_str(), flag.as_str()) {
-            ("rf", "--engine") => value == "envlp",
-            // Rescue callers can supply the required output path before
-            // requesting help. Never interpret another switch as that path.
-            ("rescue", "--out-rtl") => !value.starts_with('-'),
-            _ => false,
-        },
-        _ => false,
-    };
-    if !valid || index + 1 != args.len() {
-        return Err("use --help alone or after a command".into());
+    if is_help(cmd) {
+        return Ok(());
     }
+    // These commands have strict positional arguments.
+    if matches!(cmd.as_str(), "__bench-vacask" | "compile") {
+        if rest.len() != 1 || !is_help(&rest[0]) {
+            return Err("use --help alone or after a command".into());
+        }
+        return Ok(());
+    }
+    let mut operands = rest
+        .iter()
+        .filter(|a| !is_help(a))
+        .map(String::as_str)
+        .peekable();
+    let mut topic = vec![cmd.clone()];
+    if matches!(cmd.as_str(), "wave" | "pdk" | "pvt" | "mismatch") {
+        if let Some(mode) = operands.next_if(|s| !s.starts_with('-')) {
+            topic.push(mode.into());
+        }
+    }
+    while let Some(arg) = operands.next() {
+        if mode(cmd, arg).is_some() || (cmd == "hb" && arg == "--envelope") {
+            topic.push(arg.into());
+        } else if arg == "--engine" && operands.peek() == Some(&"envlp") {
+            topic.extend([arg.into(), operands.next().unwrap().into()]);
+        } else if arg.starts_with('-') && !arg.contains('=') && !can_stand_alone(arg) {
+            operands
+                .next_if(|s| !s.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {arg}"))?;
+        } else if cmd == "cosim" && !arg.starts_with('-') && !crate::batch_plan::deck_name(arg) {
+            return Err("unknown --help topic (try --help map)".into());
+        }
+    }
+    topic.push("--help".into());
+    *args = topic;
     Ok(())
+}
+
+pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
+    match (command, flag) {
+        ("sim", "--soa") => Some("soa"),
+        ("dc", "--tf") => Some("tf"),
+        ("dc", "--gm-id") => Some("gm-id"),
+        ("ac", "--xf") => Some("xf"),
+        ("ac", "--pz") => Some("pz"),
+        _ => None,
+    }
+}
+
+// Help can skip switches and analysis modes with optional operands.
+fn can_stand_alone(flag: &str) -> bool {
+    crate::sim::is_switch(flag)
+        || matches!(
+            flag,
+            "--pac"
+                | "--pxf"
+                | "--pnoise"
+                | "--nf"
+                | "--blocker"
+                | "--load-pull"
+                | "--parallel-dc"
+                | "--verbose"
+                | "--verify-cold"
+                | "--incremental"
+                | "--raw-ascii"
+                | "--json"
+                | "--p1db"
+                | "--poles-only"
+                | "--hot-s"
+                | "--mixed-mode"
+                | "--sweep"
+                | "--sp"
+                | "--spectrum"
+                | "--no-clobber"
+                | "--no-wave"
+                | "--profile"
+                | "--phase-counters"
+                | "--op-info"
+                | "--islands"
+                | "--envelope"
+                | "--adaptive"
+                | "--periodic"
+                | "--flicker"
+                | "--noise-flicker"
+                | "--uic"
+                | "--autonomous"
+                | "--cross-check"
+                | "--verify-ngspice"
+                | "--live"
+                | "--no-prune"
+        )
 }
 
 // All command names are ASCII. Count edits in the user's spelling by character.
@@ -285,11 +231,12 @@ fn edit_distance(input: &str, name: &str) -> usize {
 
 pub fn unknown(input: &str) -> String {
     let length = input.chars().count();
-    let closest = DOMAINS
+    let closest = COMMANDS
         .iter()
-        .flat_map(|domain| domain.commands)
-        .filter(|(name, _)| name.len().abs_diff(length) <= 2)
-        .map(|&(name, _)| (edit_distance(input, name), name))
+        .map(|&(name, _)| name)
+        .chain(INTERNAL.iter().copied())
+        .filter(|name| name.len().abs_diff(length) <= 2)
+        .map(|name| (edit_distance(input, name), name))
         .filter(|&(distance, _)| distance <= 2)
         .min();
     match closest {
@@ -299,3 +246,8 @@ pub fn unknown(input: &str) -> String {
         None => format!("unknown subcommand {input:?} (see --help)"),
     }
 }
+
+pub const INSTALL: &str =
+    "Usage: zams pdk install (--from-archive FILE | --url URL) --sha256 HEX [--dest DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
+Verify and install a prebuilt OSDI bundle or install a supported offline kit.";

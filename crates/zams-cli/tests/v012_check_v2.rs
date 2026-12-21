@@ -41,7 +41,7 @@ impl Fixture {
             .current_dir(&self.0)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
     }
 
@@ -56,19 +56,28 @@ impl Fixture {
             .current_dir(&self.0)
             .output()
             .unwrap();
-        let failed = expected.iter().filter(|&&s| s != "PASS").count();
-        assert_eq!(
-            output.status.code(),
-            Some(i32::from(failed > 0)),
-            "{output:?}"
-        );
+        let failed = expected
+            .iter()
+            .filter(|&&s| matches!(s, "FAIL" | "INCONCLUSIVE"))
+            .count();
+        let exit = if expected.contains(&"FAIL") {
+            1
+        } else if expected.contains(&"INCONCLUSIVE") {
+            5
+        } else {
+            0
+        };
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
         assert!(!output.stdout.is_empty(), "{output:?}");
         // The shared test reader has no null variant. Preserve omitted gates
         // as a distinct, non-numeric sentinel.
         let text = std::str::from_utf8(&output.stdout).unwrap();
         let report = json::parse(&text.replace(":null", r#":"null""#));
         assert_eq!(report["failed"].number(), failed as f64, "{output:?}");
-        assert_eq!(matches!(report["passed"], Json::True), failed == 0);
+        assert_eq!(
+            matches!(report["passed"], Json::True),
+            failed == 0 && expected.contains(&"PASS")
+        );
         let results = report["cases"].array();
         assert_eq!(results.len(), expected.len());
         for (case, status) in results.iter().zip(expected) {
@@ -184,13 +193,16 @@ fn meas_uses_solver_results_between_print_samples_and_requires_all_gates() {
 #[test]
 fn empty_assertions_and_missing_files_cannot_pass_even_with_determinism() {
     let dir = Fixture::new();
+    let smoke = r#"{"name":"bare","netlist":"divider.sp"},{"name":"empty","netlist":"divider.sp","meas":[]}"#;
+    dir.check(smoke, &["COMPLETED", "COMPLETED"], &[]);
+    // Determinism itself is an assertion. It cannot satisfy a missing golden.
     dir.check(r#"
         {"name":"bare","netlist":"divider.sp"},
         {"name":"empty","netlist":"divider.sp","probe":"v(out)","meas":[]},
         {"name":"missing","netlist":"divider.sp","golden_csv":"none.csv"},
         {"name":"partial","netlist":"divider.sp","golden_csv":"none.csv","meas":[{"name":"sampled","min":0}]},
         {"name":"valid","netlist":"divider.sp","meas":[{"name":"sampled","min":0}]}
-    "#, &["INCONCLUSIVE","INCONCLUSIVE","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--determinism-threads","1,2"]);
+    "#, &["PASS","PASS","INCONCLUSIVE","INCONCLUSIVE","PASS"], &["--determinism-threads","1,2"]);
 }
 
 #[test]

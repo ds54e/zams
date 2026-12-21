@@ -86,6 +86,7 @@ pub(super) const XEZIM_HARNESS_DEFINES: &[&str] = &[
     "AMS_STDIN_FOPEN=1",
 ];
 
+#[derive(Clone)]
 pub(super) enum DigitalBackend {
     Icarus(PathBuf),
     Xezim(PathBuf),
@@ -120,6 +121,9 @@ pub(super) const SV_FLAGS: &[&str] = &[
     "--digital-backend",
     "--digital-engine",
     "--digital-bin",
+    "--digital-protocol",
+    "--runner-a2d",
+    "--runner-d2a",
     "--sv-backend",
     "--sv-bin",
     "--xezim-bin",
@@ -155,21 +159,29 @@ pub(super) fn engine_args(flags: &BTreeMap<String, String>, args: &mut Vec<OsStr
     }
 }
 
-// Leave bare names to Command for platform-specific PATH lookup. An explicit
-// override must never silently fall through to another installed simulator.
+// An explicit executable always wins, even when it cannot be started.
+pub(super) fn program_override(
+    flags: &BTreeMap<String, String>,
+    legacy_env: Option<OsString>,
+) -> Option<PathBuf> {
+    ["--digital-bin", "--veryl-runner", "--sv-bin", "--xezim-bin"]
+        .iter()
+        .find_map(|key| flags.get(*key).map(PathBuf::from))
+        .or_else(|| {
+            env_compat::DIGITAL_BIN
+                .get()
+                .or(legacy_env)
+                .map(PathBuf::from)
+        })
+}
+
 pub(super) fn program(
     flags: &BTreeMap<String, String>,
     legacy_env: Option<OsString>,
     default: Option<&str>,
 ) -> Result<PathBuf> {
-    if let Some(path) = ["--digital-bin", "--veryl-runner", "--sv-bin", "--xezim-bin"]
-        .iter()
-        .find_map(|key| flags.get(*key))
-    {
-        return Ok(path.into());
-    }
-    if let Some(path) = env_compat::DIGITAL_BIN.get().or(legacy_env) {
-        return Ok(path.into());
+    if let Some(path) = program_override(flags, legacy_env) {
+        return Ok(path);
     }
     let name = default.ok_or_else(|| {
         if flags.contains_key("--sv-backend") {
@@ -178,31 +190,178 @@ pub(super) fn program(
             "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN"
         }
     })?;
-    // Cargo builds use the short names. Companion archives prefix them with zams-.
+    Ok(sibling(name).unwrap_or_else(|| env_compat::executable_path(name)))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+fn sibling(name: &str) -> Option<PathBuf> {
     let companion = match name {
         "veryl-cosim" => Some("zams-veryl-cosim"),
         "celox-cosim" => Some("zams-celox-cosim"),
+        "xezim" => Some("zams-xezim"),
         _ => None,
     };
-    if let Ok(exe) = std::env::current_exe() {
-        for candidate in std::iter::once(name).chain(companion) {
-            let path = exe.with_file_name(env_compat::executable_path(candidate));
-            let Ok(metadata) = path.metadata() else {
-                continue;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o111 == 0 {
-                    continue;
-                }
-            }
-            if metadata.is_file() {
-                return Ok(path);
-            }
+    let exe = std::env::current_exe().ok()?;
+    companion
+        .into_iter()
+        .chain((name != "xezim").then_some(name))
+        .map(|candidate| exe.with_file_name(env_compat::executable_path(candidate)))
+        .find(|path| executable(path))
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let name = env_compat::executable_path(name);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&name))
+        .find(|path| executable(path))
+        .and_then(|path| std::path::absolute(path).ok())
+}
+
+fn vvp_sibling(compiler: &Path) -> Option<PathBuf> {
+    compiler
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| env_compat::executable_path(dir.join("vvp")))
+        .filter(|path| executable(path))
+}
+
+/// Both older and current Xezim releases support `-V`.
+fn xezim_version(bin: &Path) -> Option<(u32, u32, u32)> {
+    let output = Command::new(bin).arg("-V").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_xezim_version(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
+    let version = banner.lines().next()?.strip_prefix("xezim version ")?;
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut parts = version.split('.');
+    let mut number = || parts.next()?.parse().ok();
+    let version = (number()?, number()?, number()?);
+    parts.next().is_none().then_some(version)
+}
+
+fn report_selection(flags: &BTreeMap<String, String>, selection: std::fmt::Arguments<'_>) {
+    // Keep checkpoint diagnostics identical across peers. A profiled run
+    // records the selection with the other key=value fields on stdout.
+    if flags.contains_key("--profile") {
+        println!("auto_backend={selection}");
+    } else {
+        eprintln!("zams: auto-selected {selection}");
+    }
+}
+
+pub(super) fn auto_controller(
+    flags: &BTreeMap<String, String>,
+    backend: &str,
+    name: &str,
+) -> Result<PathBuf> {
+    let program = sibling(name).or_else(|| on_path(name)).ok_or_else(|| {
+        format!("COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put {name} on PATH", std::env::consts::OS)
+    })?;
+    // Celox always answers --protocol with V1, even when it also supports
+    // V2. Leave the version probe to controller preparation in that case.
+    if flags.get("--digital-protocol").is_some_and(|v| v != "v1") {
+        report_selection(flags, format_args!("{backend}"));
+        return Ok(program);
+    }
+    // Controllers publish a protocol version instead of a package version.
+    let version = Command::new(&program)
+        .arg("--protocol")
+        .output()
+        .ok()
+        .filter(|out| out.status.success() && out.stdout.trim_ascii() == b"ZAMS_COSIM_RUNNER_V1")
+        .map_or("unknown version", |_| "protocol v1");
+    report_selection(flags, format_args!("{backend} ({version})"));
+    Ok(program)
+}
+
+fn discover_xezim(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {
+    for bin in sibling("xezim").into_iter().chain(on_path("xezim")) {
+        if let Some((major, minor, patch)) = xezim_version(&bin).filter(|v| *v >= (0, 11, 8)) {
+            report_selection(flags, format_args!("xezim {major}.{minor}.{patch}"));
+            return Some(DigitalBackend::Xezim(bin));
         }
     }
-    Ok(env_compat::executable_path(name))
+    None
+}
+
+fn discover_icarus(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {
+    let compiler = sibling("iverilog").or_else(|| on_path("iverilog"))?;
+    vvp_sibling(&compiler).or_else(|| on_path("vvp"))?;
+    let banner = Command::new(&compiler)
+        .arg("-V")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout)
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&banner);
+    let version = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Icarus Verilog version "))
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or("(unknown version)");
+    report_selection(flags, format_args!("icarus {version}"));
+    Some(DigitalBackend::Icarus(compiler))
+}
+
+// A CLI invocation has one design. Clock, port inference, sweeps and compilation
+// must all use the same choice, including after a tool has failed.
+pub(super) fn auto_sv(
+    flags: &BTreeMap<String, String>,
+    legacy_env: Option<OsString>,
+    needs_portable: impl FnOnce() -> Result<bool>,
+) -> Result<DigitalBackend> {
+    // A bare compiler override historically means Icarus.
+    if let Some(bin) = program_override(flags, legacy_env) {
+        return Ok(DigitalBackend::Icarus(bin));
+    }
+    static SELECTED: std::sync::OnceLock<std::result::Result<DigitalBackend, String>> =
+        std::sync::OnceLock::new();
+    let selected = SELECTED.get_or_init(|| {
+        let portable = needs_portable().map_err(|e| e.to_string())?;
+        if !portable {
+            if let Some(bin) = discover_xezim(flags) {
+                return Ok(bin);
+            }
+        }
+        if let Some(bin) = discover_icarus(flags) {
+            return Ok(bin);
+        }
+        let install = match std::env::consts::OS {
+            "linux" if portable => "run sudo apt install iverilog on Debian/Ubuntu",
+            "linux" => "install zams-xezim beside zams from the Linux companion archive or run sudo apt install iverilog on Debian/Ubuntu",
+            "macos" => "run brew install icarus-verilog",
+            "windows" => "install Icarus Verilog for Windows and add its bin directory to PATH",
+            _ => "install the Icarus Verilog package for your platform",
+        };
+        let requirement = if portable {
+            "at --tick 1fs, set portable_udn to true for Xezim or install Icarus (iverilog + vvp) for norton_net"
+        } else {
+            "need xezim >= 0.11.8 on PATH or Icarus (iverilog + vvp)"
+        };
+        Err(format!("COSIM-BACKEND-MISSING: {requirement}. {install}"))
+    });
+    selected.clone().map_err(Into::into)
 }
 
 pub(super) fn start_error(program: &Path, error: std::io::Error) -> String {
@@ -257,10 +416,13 @@ impl DigitalBackend {
             {
                 "xezim"
             }
-            _ => "icarus",
+            _ => "auto",
         };
         if flags.contains_key("--digital-engine") && backend != "cmd" {
             return Err(ENGINE_BACKENDS.into());
+        }
+        if backend == "auto" && icarus_only.is_none() && !flags.contains_key("--sv-backend") {
+            return auto_sv(flags, env_bin.map(|(_, bin)| bin), || Ok(false));
         }
         if !matches!(backend, "icarus" | "xezim" | "cmd") {
             return Err(format!(
@@ -414,12 +576,7 @@ impl DigitalBackend {
                 if let Some((lib, _)) = vpi {
                     args.splice(1..1, ["-m".into(), lib.as_os_str().to_owned()]);
                 }
-                compiler
-                    .parent()
-                    .filter(|dir| !dir.as_os_str().is_empty())
-                    .map(|dir| env_compat::executable_path(dir.join("vvp")))
-                    .filter(|vvp| vvp.is_file())
-                    .unwrap_or_else(|| "vvp".into())
+                vvp_sibling(compiler).unwrap_or_else(|| "vvp".into())
             }
             (Self::Xezim(bin), Some(modules)) => {
                 let image = dir.0.join("cosim.xezbc");
@@ -458,7 +615,7 @@ impl DigitalBackend {
         };
         Ok(PreparedSv {
             _dir: dir.into(),
-            program,
+            program: program.into(),
             args,
             xezim: matches!(self, Self::Xezim(_)),
             vpi: vpi.map(|(_, schema)| *schema),
@@ -467,10 +624,37 @@ impl DigitalBackend {
     }
 }
 
+// A host-scheduled peer drives the same scheduler callback as a line peer,
+// but owns the request/reply sequence on the child pipes.
+pub(super) type Dispatch<'a> = dyn FnMut(PeerOutput, &mut Reply) -> Result<()> + 'a;
+pub(super) trait HostProtocol: Send + Sync {
+    fn exchange(
+        &self,
+        input: BufReader<std::process::ChildStdout>,
+        output: std::process::ChildStdin,
+        handle: &mut Dispatch<'_>,
+    ) -> Result<()>;
+}
+
+#[derive(Clone)]
+struct Program {
+    path: PathBuf,
+    runner: Option<std::sync::Arc<dyn HostProtocol>>,
+}
+
+impl<P: Into<PathBuf>> From<P> for Program {
+    fn from(path: P) -> Self {
+        Self {
+            path: path.into(),
+            runner: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PreparedSv {
     _dir: std::sync::Arc<Scratch>,
-    program: PathBuf,
+    program: Program,
     args: Vec<OsString>,
     xezim: bool,
     vpi: Option<VpiSchema>,
@@ -505,6 +689,11 @@ impl PeerOutput<'_> {
             .strip_suffix('\n')
             .filter(|s| s.bytes().all(|b| matches!(b, b' '..=b'~')))
             .ok_or("expected a printable ASCII controller frame ending in LF")?;
+        if line == "ZAMS_COSIM_UDN_V1" {
+            // Only the negotiated typed adapter can signal Norton readiness.
+            // A V1 controller will reject this as an invalid tick.
+            return Ok(line);
+        }
         Ok(line
             .strip_prefix("ZAMS_COSIM ")
             .ok_or("invalid controller frame header")?)
@@ -539,7 +728,7 @@ fn read_peer_output(
     }
 }
 
-type Reply = Option<Box<dyn std::io::Write>>;
+pub(super) type Reply = Option<Box<dyn std::io::Write>>;
 
 fn finish(mut child: Child, result: Result<()>) -> Result<()> {
     if result.is_err() {
@@ -554,6 +743,11 @@ fn finish(mut child: Child, result: Result<()>) -> Result<()> {
 }
 
 impl PreparedSv {
+    pub(super) fn with_protocol(mut self, runner: impl HostProtocol + 'static) -> Self {
+        self.program.runner = Some(std::sync::Arc::new(runner));
+        self
+    }
+
     /// Command wrappers own their compilation and receive a regenerated harness.
     pub(super) fn retime_harness(&mut self, stop_fs: u64) -> bool {
         if let Some(stop) = &mut self.harness_stop_fs {
@@ -565,10 +759,10 @@ impl PreparedSv {
     }
 
     pub(super) fn command(&self, dir: &Scratch, isolated: bool) -> Result<Command> {
-        let program = if isolated && self.program.components().count() > 1 {
-            std::path::absolute(&self.program)?
+        let program = if isolated && self.program.path.components().count() > 1 {
+            std::path::absolute(&self.program.path)?
         } else {
-            self.program.clone()
+            self.program.path.clone()
         };
         let mut command = Command::new(program);
         env_compat::set_child_temp_dir(&mut command, &dir.0);
@@ -620,6 +814,14 @@ impl PreparedSv {
         let (_dir, mut child) = self
             .spawn(isolated)
             .map_err(|e| PeerStartError(e.to_string()))?;
+        if let Some(runner) = &self.program.runner {
+            let result = runner.exchange(
+                BufReader::new(child.stdout.take().unwrap()),
+                child.stdin.take().unwrap(),
+                &mut handle,
+            );
+            return finish(child, result);
+        }
         let mut reply: Reply = child
             .stdin
             .take()
@@ -637,7 +839,7 @@ impl PreparedSv {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| start_error(&self.program, e))?;
+            .map_err(|e| start_error(&self.program.path, e))?;
         Ok((dir, child))
     }
 }

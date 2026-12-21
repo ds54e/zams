@@ -1,0 +1,285 @@
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const CACHE: &[&str] = &["--incremental", "--cache-dir", "cache"];
+const VERIFY: &[&str] = &["--incremental", "--cache-dir", "cache", "--verify-cold"];
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        Self(test_dir::create("zams-sim-incremental"))
+    }
+
+    fn deck(&self, stimulus: &str) {
+        fs::write(
+            self.0.join("rc.sp"),
+            format!(
+                "RC transient
+Vin in 0 {stimulus}
+R1 in out 1k
+C1 out 0 1p
+.meas tran early find v(out) at=5n
+.meas tran mean avg v(out) from=2n to=98n
+.tran 100p 100n
+.end
+"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, threads: &str, args: &[&str], success: bool) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([
+                "sim",
+                "--netlist",
+                "rc.sp",
+                "--probe",
+                "v(in),v(out)",
+                "--threads",
+                threads,
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{args:?} {}",
+            stderr(&output)
+        );
+        output
+    }
+
+    fn cuts(&self) -> Vec<(f64, PathBuf)> {
+        let mut cuts = Vec::new();
+        let mut images = 0;
+        for item in fs::read_dir(self.0.join("cache")).unwrap() {
+            let path = item.unwrap().path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("zsim") => {
+                    let bytes = fs::read(&path).unwrap();
+                    let time = f64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    assert!(time > 0. && time < 100e-9);
+                    assert!(path.with_extension("zprefix").is_file());
+                    cuts.push((time, path));
+                }
+                Some("zprefix") => images += 1,
+                _ => (),
+            }
+        }
+        assert_eq!(images, cuts.len());
+        assert!((1..=8).contains(&images));
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+fn field<'a>(output: &'a Output, name: &str) -> &'a str {
+    stderr(output)
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(name))
+        .unwrap_or_else(|| panic!("missing {name} in {}", stderr(output)))
+}
+
+fn check_resume(output: &Output, time: f64) {
+    assert_eq!(
+        field(output, "cache_hit="),
+        if time > 0. { "true" } else { "false" }
+    );
+    assert_eq!(field(output, "prefix_time=").parse::<f64>().unwrap(), time);
+    assert_eq!(field(output, "verify_cold_0_ulp="), "true");
+}
+
+#[test]
+fn late_edit_reuses_latest_valid_endpoint_and_matches_uninterrupted_run_at_1t_and_4t() {
+    let mut outputs = Vec::new();
+    for threads in ["1", "4"] {
+        let dir = Fixture::new();
+        dir.deck("PWL(0 0 1n 1 83n 1 84n 0.5)");
+        let initial = dir.run(threads, CACHE, true);
+        assert_eq!(field(&initial, "cache_hit="), "false");
+        let cuts = dir.cuts();
+        assert_eq!(cuts.len(), 8);
+        let expected = cuts.iter().rev().find(|(t, _)| *t < 83e-9).unwrap().0;
+        assert!(expected > 70e-9 && cuts.last().unwrap().0 > 84e-9);
+
+        dir.deck("PWL(0 0 1n 1 83n 1 84n 0.25)");
+        let warm = dir.run(threads, &[VERIFY, &["--profile"]].concat(), true);
+        check_resume(&warm, expected);
+        assert_eq!(field(&warm, "checkpoints_saved="), "1");
+        assert_ne!(initial.stdout, warm.stdout);
+        let fresh = dir.run(threads, &["--profile"], true);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(
+            field(&warm, "trajectory_hash="),
+            field(&fresh, "trajectory_hash=")
+        );
+        assert!(
+            field(&warm, "accepted=").parse::<usize>().unwrap()
+                < field(&fresh, "accepted=").parse::<usize>().unwrap()
+        );
+        for name in ["early = ", "mean = "] {
+            let measurement = |out: &Output| {
+                stderr(out)
+                    .lines()
+                    .find(|s| s.starts_with(name))
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(measurement(&warm), measurement(&fresh));
+        }
+        let latest = dir.cuts().last().unwrap().0;
+        assert!(latest > expected);
+        let again = dir.run(threads, CACHE, true);
+        assert_eq!(
+            field(&again, "prefix_time=").parse::<f64>().unwrap(),
+            latest
+        );
+        assert_eq!(again.stdout, fresh.stdout);
+        outputs.push(warm.stdout);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn earlier_edit_falls_back_and_a_change_before_the_first_cut_forces_cold() {
+    let dir = Fixture::new();
+    dir.deck("PWL(0 0 1n 1 39n 1 40n 0.5)");
+    let initial = dir.run("1", VERIFY, true);
+    check_resume(&initial, 0.);
+    let expected = dir
+        .cuts()
+        .into_iter()
+        .rev()
+        .find(|(t, _)| *t < 39e-9)
+        .unwrap()
+        .0;
+    dir.deck("PWL(0 0 1n 1 39n 1 40n 0.25)");
+    let earlier = dir.run("1", VERIFY, true);
+    check_resume(&earlier, expected);
+    assert_eq!(earlier.stdout, dir.run("1", &[], true).stdout);
+
+    dir.deck("PWL(0 0 1n 0.9 39n 1 40n 0.25)");
+    let miss = dir.run("1", VERIFY, true);
+    check_resume(&miss, 0.);
+    assert_eq!(miss.stdout, dir.run("1", &[], true).stdout);
+    assert_eq!(dir.cuts().len(), 8);
+}
+
+#[test]
+fn pulse_starting_exactly_at_a_cut_requires_a_strictly_earlier_checkpoint() {
+    let dir = Fixture::new();
+    dir.deck("PULSE(0 1 92n 1n 1n 3n 200n)");
+    dir.run("1", CACHE, true);
+    let mut cuts = dir.cuts();
+    let (edge, _) = cuts.pop().unwrap();
+    dir.deck(&format!("PULSE(0 1 {edge:.17e} 1n 1n 3n 200n)"));
+    let warm = dir.run("1", VERIFY, true);
+    check_resume(&warm, cuts.last().unwrap().0);
+    assert_eq!(warm.stdout, dir.run("1", &[], true).stdout);
+}
+
+#[test]
+fn pulse_edit_replays_accepted_wave_and_skips_a_damaged_checkpoint() {
+    let dir = Fixture::new();
+    let wave = [
+        "--wave-out",
+        "out.xwf",
+        "--wave-grid",
+        "accepted",
+        "--json-out",
+        "-",
+    ];
+    dir.deck("PULSE(0 1 92n 1n 1n 3n 200n)");
+    dir.run("1", &[CACHE, &wave].concat(), true);
+    let mut cuts = dir.cuts();
+    let (_, latest) = cuts.pop().unwrap();
+    fs::write(latest.with_extension("zprefix"), b"broken").unwrap();
+    dir.deck("PULSE(0 2 92n 1n 1n 3n 200n)");
+    let hit = dir.run("1", &[VERIFY, &wave].concat(), true);
+    check_resume(&hit, cuts.last().unwrap().0);
+    let report = std::str::from_utf8(&hit.stdout).unwrap();
+    assert!(
+        report.contains(r#""cache_hit":true"#) && report.contains(r#""verify_cold_0_ulp":true"#)
+    );
+    let warm = fs::read(dir.0.join("out.xwf")).unwrap();
+    dir.run("1", &wave, true);
+    assert_eq!(warm, fs::read(dir.0.join("out.xwf")).unwrap());
+}
+
+#[test]
+fn verify_cold_rejects_a_one_ulp_prefix_error_with_a_valid_checksum() {
+    let dir = Fixture::new();
+    dir.deck("PWL(0 0 1n 1 92n 1 93n 0.5)");
+    dir.run("1", CACHE, true);
+    let (_, path) = dir.cuts().pop().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    // Skip the header and measurements, then change the first probe by one ULP.
+    let state_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    bytes[32 + state_len + 1 + 8] ^= 1;
+    bytes.truncate(bytes.len() - 64);
+    fs::write(&path, &bytes).unwrap();
+    bytes.extend(
+        zams_osdi::OsdiLibrary::file_sha256(&path)
+            .unwrap()
+            .as_bytes(),
+    );
+    fs::write(path, bytes).unwrap();
+
+    let failure = dir.run("1", &[VERIFY, &["--json-out", "-"]].concat(), false);
+    assert!(
+        stderr(&failure).contains("--verify-cold mismatch"),
+        "{failure:?}"
+    );
+    assert!(stderr(&failure).contains("verify_cold_0_ulp=false"));
+    assert!(failure.stdout.is_empty());
+}
+
+#[test]
+fn invalid_incremental_arguments_fail_before_loading_the_deck() {
+    let dir = Fixture::new();
+    for (args, expected) in [
+        (vec!["--incremental"], "requires --cache-dir"),
+        (vec!["--verify-cold"], "requires --incremental"),
+        (
+            vec!["--incremental", "--cache-dir", "--verify-cold"],
+            "missing value",
+        ),
+        (vec!["--incremental", "--incremental"], "repeated option"),
+        (
+            vec![
+                "--incremental",
+                "--cache-dir",
+                "cache",
+                "--prefix-time",
+                "1n",
+            ],
+            "unknown option",
+        ),
+        (
+            vec!["--incremental", "--cache-dir", "cache", "--restore", "file"],
+            "cannot be combined",
+        ),
+    ] {
+        let output = dir.run("1", &args, false);
+        assert!(stderr(&output).contains(expected), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+}

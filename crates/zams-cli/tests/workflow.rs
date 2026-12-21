@@ -417,6 +417,16 @@ fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
     let path = f.0.join("state");
     let mut image = checkpoint_image(hex);
     fs::write(&path, &image).unwrap();
+    let legacy = f.run(args);
+    assert!(!legacy.status.success() && legacy.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("expected ZAMSCKP"));
+
+    // Exercise the historical payload and startup checks under the new header.
+    let (body, checksum) = image.split_last_chunk_mut::<8>().unwrap();
+    assert_eq!(*checksum, fnv1a(FNV_OFFSET, body).to_le_bytes());
+    body[..8].copy_from_slice(b"ZAMSCKP\0");
+    *checksum = fnv1a(FNV_OFFSET, body).to_le_bytes();
+    fs::write(&path, &image).unwrap();
     let failed = f.run(args);
     let err = String::from_utf8_lossy(&failed.stderr);
     assert!(!failed.status.success() && failed.stdout.is_empty());
@@ -1217,8 +1227,8 @@ fn solver_options_fail_before_loading_the_deck() {
     );
     reject(
         "dc",
-        &["--parallel-dc", "off", "--threads", "21"],
-        "--threads requires an integer",
+        &["--parallel-dc", "off", "--threads", "257"],
+        "--threads requires an integer from 1 through 256 or auto",
     );
 }
 
@@ -1334,39 +1344,6 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     );
 }
 
-#[test]
-fn rescue_demo_scores_are_identical_across_working_directories() {
-    // With no spare ticks the accurate policies miss the deadline, so the
-    // search completes without invoking the external replay tools.
-    let args = [
-        "rescue",
-        "--demo",
-        "--inputs",
-        "0.190625,0.621875",
-        "--validation-inputs",
-        "0.5",
-        "--window",
-        "2",
-        "--max-extra-ticks",
-        "0",
-        "--out-rtl",
-        "rescue output.sv",
-    ];
-    let first = Fixture::new();
-    let second = Fixture::new();
-    let rtl = first.0.join("rescue output.sv");
-    fs::write(&rtl, "previous RTL").unwrap();
-    let report = first.success(&args);
-    assert_eq!(report, second.success(&args));
-    assert!(report.contains(r#""netlist":"builtin:rescue_rc.sp""#));
-    assert!(report.contains(
-        r#""policy_scores_error_lsb_and_ticks":[[2,4],[0,5],[2,5],[0,6],[2,4],[0,6],[2,5],[0,6]]"#
-    ));
-    assert!(report.contains(r#""status":"no_policy_on_grid","rtl":null"#));
-    assert_eq!(fs::read_to_string(rtl).unwrap(), "previous RTL");
-    assert!(!second.0.join("rescue output.sv").exists());
-}
-
 #[cfg(unix)]
 fn build_mock_resistor(f: &Fixture) {
     let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1380,46 +1357,6 @@ fn build_mock_resistor(f: &Fixture) {
         .status()
         .unwrap()
         .success());
-}
-
-#[cfg(unix)]
-#[test]
-fn margin_report_and_witness_are_identical_across_worker_counts() {
-    let f = Fixture::new();
-    build_mock_resistor(&f);
-    fs::write(
-        f.0.join("input deck.sp"),
-        "Divider\nV1 rail 0 1\n.model load resistor\nN1 rail out load\nN2 out 0 load\n.tran 10p 1n\n.end\n",
-    )
-    .unwrap();
-    let run = |workers| {
-        let report = f.success(&[
-            "margin",
-            "--netlist",
-            "input deck.sp",
-            "--osdi",
-            "resistor.osdi",
-            "--axis",
-            "r:model=10",
-            "--vdiff",
-            "out,0",
-            "--threshold",
-            "0.49",
-            "--strobe",
-            "1e-10",
-            "--workers",
-            workers,
-            "--out-witness",
-            "margin witness.sp",
-        ]);
-        let witness = fs::read_to_string(f.0.join("margin witness.sp")).unwrap();
-        (report, witness)
-    };
-    let serial = run("1");
-    assert!(serial.0.starts_with("parameters=2 "));
-    assert_eq!(serial.1.matches("r={1000+margin_scale*(").count(), 2);
-    fs::remove_file(f.0.join("margin witness.sp")).unwrap();
-    assert_eq!(run("2"), serial);
 }
 
 #[cfg(unix)]
@@ -1653,14 +1590,15 @@ fn mx_step_multiplier_is_guarded_and_respects_preset_selection() {
         "Quiet RC\nVbias in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 100n",
     )
     .unwrap();
-    let run = |preset: &str, multiplier: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&f.0)
+    let command = |preset: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&f.0)
             .args(SIM)
             .args(["--preset", preset, "--profile"])
-            .env("ZAMS_MX_MAX_STEP", multiplier)
-            .output()
-            .unwrap();
+            .env_remove("ZAMS_MX_MAX_STEP");
+        cmd
+    };
+    let profile = |output: Output| {
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{log}");
         (
@@ -1668,17 +1606,33 @@ fn mx_step_multiplier_is_guarded_and_respects_preset_selection() {
             log_field(&log, "trajectory_hash=").to_owned(),
         )
     };
-    let default = run("mx", "6");
+    let run = |preset: &str, multiplier: &str| {
+        command(preset)
+            .env("ZAMS_MX_MAX_STEP", multiplier)
+            .output()
+            .unwrap()
+    };
+    let default = profile(command("mx").output().unwrap());
     assert_eq!(default.0, 6e-9);
+    assert_eq!(profile(run("mx", "6")), default);
     for invalid in ["0", "-1", "NaN", "inf", "invalid"] {
-        assert_eq!(run("mx", invalid), default);
+        let output = run("mx", invalid);
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{invalid}: {log}"
+        );
+        assert!(
+            log.contains("invalid solver environment override ZAMS_MX_MAX_STEP"),
+            "{log}"
+        );
     }
-    assert_eq!(run("mx", "4").0, 4e-9);
-    assert_eq!(run("mx", "8").0, 8e-9);
+    assert_eq!(profile(run("mx", "4")).0, 4e-9);
+    assert_eq!(profile(run("mx", "8")).0, 8e-9);
     for preset in ["cx", "ax"] {
-        let base = run(preset, "4");
+        let base = profile(run(preset, "4"));
         assert_eq!(base.0, 1e-9);
-        assert_eq!(run(preset, "8"), base);
+        assert_eq!(profile(run(preset, "8")), base);
     }
 }
 
@@ -2081,7 +2035,7 @@ fn tral_certification_rejects_delay_history_before_samples() {
     )
     .unwrap();
     let base = [SIM, &["--condense", "on"]].concat();
-    let plain = f.run(&base);
+    let plain = f.run(&[&base[..], &["--verbose"]].concat());
     let log = String::from_utf8(plain.stderr).unwrap();
     assert!(
         plain.status.success() && log.contains("tral_enabled=false"),
@@ -2125,7 +2079,7 @@ fn tral_modes_report_solver_work_and_exact_endpoint() {
         (&[], true),
     ] {
         let dest = if enabled { "-" } else { "report.json" };
-        let run = f.run(&[&base[..], flags, &["--json-out", dest]].concat());
+        let run = f.run(&[&base[..], flags, &["--verbose", "--json-out", dest]].concat());
         assert!(
             run.status.success(),
             "{}",
@@ -2233,9 +2187,12 @@ fn compile_prefers_zams_compiler_and_cache_then_falls_back_to_legacy() {
         .env("HOME", &f.0)
         .env("ZAMS_OSDI_DIR", f.0.join("missing-bundle"))
         .env_remove("ZAMS_OPENVAF_BIN")
+        .env_remove("ZAMS_CACHE_DIR")
         .env("XEZIM_OPENVAF_BIN", &compiler)
         .env("XEZIM_CACHE_DIR", f.0.join("old-cache"));
-    assert!(!cmd.output().unwrap().status.success());
+    let legacy = cmd.output().unwrap();
+    assert!(!legacy.status.success() && legacy.stdout.is_empty());
+    assert!(!f.0.join("old-cache").exists());
     let run = cmd
         .env("ZAMS_OPENVAF_BIN", &compiler)
         .env("ZAMS_CACHE_DIR", &cache)
@@ -2263,8 +2220,7 @@ fn compiler_discovery_ignores_cwd_bundle_and_relative_path_entries() {
         .current_dir(&f.0)
         .env_remove("ZAMS_OSDI_DIR")
         .env_remove("ZAMS_OPENVAF_BIN")
-        .env_remove("XEZIM_OPENVAF_BIN")
-        .env_remove("XEZIM_AMS_OSDI_DIR")
+        .env("XEZIM_AMS_OSDI_DIR", f.0.join("third_party/osdi"))
         .env("XDG_CACHE_HOME", f.0.join("cache"))
         .env("PATH", "third_party/osdi/bin")
         .args(["compile", "load.vams"])
@@ -2614,43 +2570,8 @@ fn bound_integrator_checks_cover_periodic_monitor_and_replay_commands() {
                 "--frequency",
                 "1k",
             ],
-            &["floquet", "--period", "4n", "--seam", "a,b"],
             &["soa", "--probe", "v(a)", "--limit", "1"],
             &["why"],
-            &[
-                "rerun",
-                "--inputs",
-                "pad",
-                "--rail",
-                "rail",
-                "--output",
-                "b",
-                "--threshold",
-                "0.5",
-                "base.sv",
-                "edit.sv",
-            ],
-            &[
-                "multiverse",
-                "--load-node",
-                "b",
-                "--vdiff",
-                "a,b",
-                "--fork",
-                "1e-9",
-                "--strobe",
-                "8e-9",
-                "--phase-step",
-                "0",
-                "--phases",
-                "1",
-                "--loads",
-                "1",
-                "--rise",
-                "1e-9",
-                "--max-load",
-                "0.01",
-            ],
         ] {
             let run = f.run(&[args, &common].concat());
             let err = String::from_utf8_lossy(&run.stderr);
@@ -2931,7 +2852,7 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
     assert!(ci.contains("crates/zams-osdi/pdk/**"));
     for suite in [
         "--test silicon_corpus",
-        "--test dbeta",
+        "--test k1_lti --test k12_core",
         "cd crates/zams-solve",
     ] {
         let step = ci
@@ -2947,12 +2868,17 @@ fn manually_dispatched_silicon_steps_select_the_zams_bundle() {
     }
 }
 
+const DIVIDER_SMOKE: &str = "dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)'";
+
 #[test]
 fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     let public_ci = include_str!("../../../.github/workflows/public-ci.yml");
     assert!(public_ci.contains("CARGO_INCREMENTAL: \"0\""));
     assert!(!public_ci.contains("pull_request_target"));
     assert!(public_ci.contains("--offline --locked"));
+    for binary in ["zams", "zams.exe"] {
+        assert!(public_ci.contains(&format!("./target/release/{binary} {DIVIDER_SMOKE}")));
+    }
     let py_pos = public_ci
         .find("C:\\hostedtoolcache\\windows\\Python\\3.*\\x64")
         .expect("public-ci.yml must expose hostedtoolcache Python on Windows");
@@ -3059,7 +2985,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(build.contains("zams-$tag-windows-$ARCH.zip"));
     let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
-    assert!(checks.contains("--version") && checks.contains("floquet"));
+    assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
     assert!(publish.contains("needs: build") && publish.contains("contents: write"));
     let (verify, upload) = publish.split_once("gh release create").unwrap();
     assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
@@ -3575,6 +3501,7 @@ Glin 0 g in 0 1 TD={30p + 7p} m=2
         "v(out),v(tab),v(g)",
         "--tral",
         "on",
+        "--verbose",
     ];
     let result = f.run(&args);
     assert!(result.status.success(), "{result:?}");
@@ -3674,7 +3601,7 @@ Ef out 0 LAPLACE in 0 1 / 1,3.23606797749979e-6,5.23606797749979e-12,
     let resumed = resume("1");
     assert!(fs::read(f.0.join("state"))
         .unwrap()
-        .starts_with(b"XAMSCKP2"));
+        .starts_with(b"ZAMSCKP\0"));
     assert_eq!(serial, save("20"));
     assert_eq!(resumed, resume("20"));
     let rest: Vec<_> = resumed.lines().skip(1).collect();

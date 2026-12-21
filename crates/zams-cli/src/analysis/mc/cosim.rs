@@ -103,7 +103,7 @@ impl Batch<'_> {
         distribution: &Distribution,
         runs: u64,
     ) -> Result<Table> {
-        let scalars = self.session.scalar_labels(&template, self.flags);
+        let mut scalars = self.session.scalar_labels(&template, self.flags);
         let mut columns = vec!["run".to_owned()];
         if distribution.source.is_some() {
             columns.push("source_value".into());
@@ -114,57 +114,75 @@ impl Batch<'_> {
             .flags
             .contains_key("--phase-counters")
             .then(PhaseCounters::default);
-        let batches = spool.batches(point, runs, &mut table, &scalars, |trials, writer| {
-            let cache = ModelCache::default();
-            // Workers share the compiled image but own their peer stop arguments.
-            let mut worker = self.clone();
-            for run in trials {
-                let draw = distribution.draw(run);
-                let build = || -> Result<(Decks, Session)> {
-                    let mut decks = load_point(self.plans, point, Some(run), &cache)?;
+        let resample = self.plans.iter().any(|(_, plan)| plan.resample_params);
+        let batches = spool.batches(
+            point,
+            runs,
+            &mut table,
+            &mut scalars,
+            resample,
+            |trials, writer| {
+                let cache = ModelCache::default();
+                // Workers share the compiled image but own their peer stop arguments.
+                let mut worker = self.clone();
+                for run in trials {
+                    let draw = distribution.draw(run);
+                    let build = || -> Result<(Decks, Session)> {
+                        let mut decks = load_point(self.plans, point, Some(run), &cache)?;
 
-                    if let (Some((source, _, _)), Some(value)) = (&distribution.source, draw) {
-                        Self::set_draw(&mut decks, source, value)?;
-                    }
-                    let session = worker.session.for_decks(&mut decks)?;
-                    Ok((decks, session))
-                };
-                let result = match build() {
-                    Ok((decks, session)) => {
-                        writer.trial_prefix = Some(self.corner(&decks, writer.table.json).prefix);
-                        if session.scalar_labels(&decks, self.flags) != scalars {
-                            return Err(format!("MC run {run} changed the measurement columns"));
+                        if let (Some((source, _, _)), Some(value)) = (&distribution.source, draw) {
+                            Self::set_draw(&mut decks, source, value)?;
                         }
-                        worker
-                            .use_session(session)
-                            .map_err(|e| format!("MC run {run}: {e}"))?;
-                        match worker.session.bind(&decks, self.flags, false, run) {
-                            Ok(trial) => worker.session.run(&worker.runner, trial, None),
-                            Err(e) if e.is::<boundary::TrialCircuitError>() => Err(e),
-                            Err(e) => return Err(format!("MC run {run}: {e}")),
+                        let session = worker.session.for_decks(&mut decks)?;
+                        Ok((decks, session))
+                    };
+                    let result = match build() {
+                        Ok((decks, session)) => {
+                            writer.trial_prefix =
+                                Some(self.corner(&decks, writer.table.json).prefix);
+                            writer
+                                .trial_columns(run, &session.scalar_labels(&decks, self.flags))?;
+                            worker
+                                .use_session(session)
+                                .map_err(|e| format!("MC run {run}: {e}"))?;
+                            match worker.session.bind(&decks, self.flags, false, run) {
+                                Ok(trial) => worker.session.run(&worker.runner, trial, None),
+                                Err(e) if e.is::<boundary::TrialCircuitError>() => Err(e),
+                                Err(e) => return Err(format!("MC run {run}: {e}")),
+                            }
                         }
-                    }
-                    Err(e) => Err(e),
-                };
-                let (values, hashes) = match result {
-                    Ok(r) => {
-                        if let (Some(counts), Some(trial)) = (&mut writer.counters, r.counters) {
-                            counts.merge(trial);
+                        Err(e) => Err(e),
+                    };
+                    let (values, hashes) = match result {
+                        Ok(r) => {
+                            if let (Some(counts), Some(trial)) = (&mut writer.counters, r.counters)
+                            {
+                                counts.merge(trial);
+                            }
+                            (
+                                Ok(r.values.into_iter().map(|(_, v)| v).collect()),
+                                Some([r.trajectory_hash, r.event_hash]),
+                            )
                         }
-                        (
-                            Ok(r.values.into_iter().map(|(_, v)| v).collect()),
-                            Some([r.trajectory_hash, r.event_hash]),
-                        )
-                    }
-                    #[cfg(unix)]
-                    Err(e) if e.is::<boundary::PeerStartError>() => return Err(e.to_string()),
-                    Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
-                    Err(e) => (Err(e), None),
-                };
-                writer.scalar_row(run, draw, values, hashes)?;
-            }
-            Ok(())
-        })?;
+                        #[cfg(unix)]
+                        Err(e) if e.is::<boundary::PeerStartError>() => return Err(e.to_string()),
+                        Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
+                        // Digital peer and readout errors are local to this trial.
+                        // Analog solver errors also determine the command status.
+                        Err(e)
+                            if e.is::<zams_api::AmsError>()
+                                || e.downcast_ref::<boundary::TrialCircuitError>()
+                                    .is_some_and(|err| err.numerical()) =>
+                        {
+                            (Err(e), None)
+                        }
+                        Err(e) => (Err(TrialInputError(e).into()), None),
+                    };
+                    writer.scalar_row(run, draw, values, hashes)?;
+                }
+                Ok(())
+            },
+        )?;
         table.mc_files = batches.paths;
         Ok(table)
     }
@@ -303,9 +321,9 @@ fn grid(
 }
 
 pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
-    let spool = Spool::new(threads(flags)?, flags)?;
+    let spool = Spool::new(mc_workers(flags)?, flags)?;
     let runs = count(flags, "--runs")?;
-    let distribution = Distribution::new(flags, true)?;
+    let distribution = Distribution::new(flags)?;
     // The thread budget is spent on independent digital/analog trials.
     let mut flags = flags.clone();
     flags.insert("--threads".into(), "1".into());

@@ -1,4 +1,5 @@
 //! Streaming merge of a single cosim recording and its boundary event log.
+use super::layout::{Layout, TraceLayout};
 use crate::{cosim::Tick, Result};
 use std::{
     collections::BTreeMap,
@@ -8,7 +9,7 @@ use std::{
 };
 use zams_api::{PhysTime, SvTick, HALF_TICK, ONE_TICK};
 use zams_cli::{
-    fst::{Kind, Writer},
+    fst::{Decl, Kind, Writer},
     xwf2::Reader,
 };
 
@@ -263,18 +264,12 @@ pub(crate) struct Outputs<'a> {
     pub fst: Option<BufWriter<File>>,
 }
 
-trait TraceSink {
-    fn time(&mut self, fs: u64) -> Result<()>;
-    fn change(&mut self, fs: u64, col: usize, value: Value, anchor: bool) -> Result<()>;
-    fn finish(self: Box<Self>) -> Result<()>;
-}
-
 struct Vcd<'a> {
     out: &'a mut dyn Write,
     stamp: Option<u64>,
 }
 
-impl TraceSink for Vcd<'_> {
+impl Vcd<'_> {
     fn time(&mut self, fs: u64) -> Result<()> {
         if self.stamp != Some(fs) {
             writeln!(self.out, "#{fs}")?;
@@ -282,39 +277,144 @@ impl TraceSink for Vcd<'_> {
         }
         Ok(())
     }
+}
 
-    fn change(&mut self, fs: u64, col: usize, value: Value, anchor: bool) -> Result<()> {
-        if !anchor {
-            self.time(fs)?;
-            match value {
-                Value::Bit(bit) => writeln!(self.out, "{bit}s{col}")?,
-                Value::Real(bits) => writeln!(self.out, "r{:e} s{col}", f64::from_bits(bits))?,
+type Fst = Writer<BufWriter<File>>;
+
+struct Bus {
+    id: usize,
+    bits: Vec<u8>,
+    remaining: usize,
+}
+
+impl Bus {
+    fn emit(
+        &self,
+        fs: u64,
+        handle: usize,
+        vcd: &mut Option<Vcd>,
+        fst: &mut Option<Fst>,
+    ) -> Result<()> {
+        if let Some(vcd) = vcd {
+            vcd.time(fs)?;
+            vcd.out.write_all(b"b")?;
+            vcd.out.write_all(&self.bits)?;
+            writeln!(vcd.out, " s{}", self.id)?;
+        }
+        if let Some(fst) = fst {
+            fst.change_vector_at(fs, handle, &self.bits)?;
+        }
+        Ok(())
+    }
+}
+
+struct Sinks<'a> {
+    vcd: Option<Vcd<'a>>,
+    fst: Option<Fst>,
+    targets: Vec<(usize, usize)>, // source column -> handle and MSB-first offset
+    buses: Vec<Option<Bus>>,
+}
+
+impl<'a> Sinks<'a> {
+    fn new(outputs: Outputs<'a>, layout: Layout, columns: usize) -> Result<Self> {
+        let mut targets = vec![(0, 0); columns];
+        let mut buses = Vec::with_capacity(layout.vars.len());
+        for (handle, var) in layout.vars.iter().enumerate() {
+            for (offset, &col) in var.cols.iter().enumerate() {
+                targets[col] = (handle, offset);
+            }
+            buses.push(matches!(var.kind, Kind::Vector(_)).then(|| Bus {
+                id: var.id,
+                bits: vec![b'x'; var.cols.len()],
+                remaining: var.cols.len(),
+            }));
+        }
+        let mut vcd = outputs.vcd;
+        if let Some(out) = &mut vcd {
+            writeln!(out, "$timescale 1fs $end")?;
+            let mut vars = layout.vars.iter();
+            for decl in layout.declarations("cosim") {
+                match decl {
+                    Decl::Scope(name) => writeln!(out, "$scope module {name} $end")?,
+                    Decl::Upscope => writeln!(out, "$upscope $end")?,
+                    Decl::Var(name, kind) => {
+                        let (ty, width) = match kind {
+                            Kind::Real => ("real", 64),
+                            Kind::Wire => ("wire", 1),
+                            Kind::Vector(width) => ("wire", width),
+                        };
+                        let id = vars.next().unwrap().id;
+                        writeln!(out, "$var {ty} {width} s{id} \\{name} $end")?;
+                    }
+                }
+            }
+            writeln!(out, "$enddefinitions $end")?;
+        }
+        let fst = outputs
+            .fst
+            .map(|out| Writer::new_scoped(out, layout.declarations("zams")))
+            .transpose()?;
+        Ok(Self {
+            vcd: vcd.map(|out| Vcd { out, stamp: None }),
+            fst,
+            targets,
+            buses,
+        })
+    }
+
+    fn time(&mut self, fs: u64) -> Result<()> {
+        if let Some(vcd) = &mut self.vcd {
+            vcd.time(fs)?;
+        }
+        if let Some(fst) = &mut self.fst {
+            fst.time(fs)?;
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, fs: u64, col: usize, value: Value, initial: bool) -> Result<()> {
+        let (handle, offset) = self.targets[col];
+        if let Some(bus) = &mut self.buses[handle] {
+            // Seed the bus once when every bit is known. If a pin toggles
+            // sooner, preserve both edges with X for the uninitialized bits.
+            if bus.remaining != 0 {
+                if initial {
+                    bus.remaining -= 1;
+                } else {
+                    bus.emit(fs, handle, &mut self.vcd, &mut self.fst)?;
+                    bus.remaining = 0;
+                }
+            }
+            let Value::Bit(bit) = value else {
+                return Err("real value on digital bus".into());
+            };
+            bus.bits[offset] = bit as u8;
+            if bus.remaining == 0 {
+                bus.emit(fs, handle, &mut self.vcd, &mut self.fst)?;
+            }
+        } else {
+            if let Some(vcd) = &mut self.vcd {
+                vcd.time(fs)?;
+                match value {
+                    Value::Bit(bit) => writeln!(vcd.out, "{bit}s{col}")?,
+                    Value::Real(bits) => writeln!(vcd.out, "r{:e} s{col}", f64::from_bits(bits))?,
+                }
+            }
+            if let Some(fst) = &mut self.fst {
+                fst.change_at(fs, handle, value.sample())?;
             }
         }
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<()> {
-        Ok(self.out.flush()?)
-    }
-}
-
-struct Fst {
-    out: Writer<BufWriter<File>>,
-    handles: Vec<usize>,
-}
-
-impl TraceSink for Fst {
-    fn time(&mut self, fs: u64) -> Result<()> {
-        Ok(self.out.time(fs)?)
-    }
-
-    fn change(&mut self, fs: u64, col: usize, value: Value, _: bool) -> Result<()> {
-        Ok(self.out.change_at(fs, self.handles[col], value.sample())?)
-    }
-
-    fn finish(self: Box<Self>) -> Result<()> {
-        Ok(self.out.finish()?)
+    fn finish(self) -> Result<()> {
+        if let Some(vcd) = self.vcd {
+            vcd.out.flush()?;
+        }
+        if let Some(fst) = self.fst {
+            fst.finish()?;
+        }
+        Ok(())
     }
 }
 
@@ -322,7 +422,7 @@ impl TraceSink for Fst {
 // Consume and check events in physical order even when several project to one fs.
 struct Trace<'a> {
     quantum: Tick,
-    sinks: Vec<Box<dyn TraceSink + 'a>>,
+    sinks: Sinks<'a>,
     start: PhysTime,
     end: PhysTime,
     begun: bool,
@@ -333,12 +433,10 @@ impl Trace<'_> {
     fn begin(&mut self) -> Result<()> {
         if !self.begun {
             let fs = femtoseconds(self.start, self.quantum)?;
-            for sink in &mut self.sinks {
-                sink.time(fs)?;
-                for (col, v) in self.values.iter().enumerate() {
-                    if let Some((value, _)) = v {
-                        sink.change(fs, col, *value, false)?;
-                    }
+            self.sinks.time(fs)?;
+            for (col, v) in self.values.iter().enumerate() {
+                if let Some((value, _)) = v {
+                    self.sinks.change(fs, col, *value, true)?;
                 }
             }
             self.begun = true;
@@ -346,19 +444,17 @@ impl Trace<'_> {
         Ok(())
     }
 
-    fn emit(&mut self, at: PhysTime, col: usize, v: Value, anchor: bool) -> Result<()> {
-        self.begin()?;
-        let fs = femtoseconds(at, self.quantum)?;
-        for sink in &mut self.sinks {
-            sink.change(fs, col, v, anchor)?;
-        }
-        Ok(())
-    }
-
     fn anchor(&mut self, prev: PhysTime, col: usize, next: f64) -> Result<()> {
         if let Some((Value::Real(bits), changed)) = self.values[col] {
             if changed < prev && bits != next.to_bits() {
-                self.emit(prev, col, Value::Real(bits), true)?;
+                self.begin()?;
+                if let Some(fst) = &mut self.sinks.fst {
+                    fst.change_at(
+                        femtoseconds(prev, self.quantum)?,
+                        self.sinks.targets[col].0,
+                        f64::from_bits(bits),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -367,7 +463,13 @@ impl Trace<'_> {
     fn change(&mut self, at: PhysTime, col: usize, v: Value) -> Result<()> {
         if at <= self.end && self.values[col].map(|(old, _)| old) != Some(v) {
             if at >= self.start {
-                self.emit(at, col, v, false)?;
+                self.begin()?;
+                self.sinks.change(
+                    femtoseconds(at, self.quantum)?,
+                    col,
+                    v,
+                    self.values[col].is_none(),
+                )?;
             }
             self.values[col] = Some((v, at));
         }
@@ -435,45 +537,6 @@ impl<'a> Signals<'a> {
         Ok(signals)
     }
 
-    fn sinks<'w>(&self, outputs: Outputs<'w>) -> Result<Vec<Box<dyn TraceSink + 'w>>> {
-        let mut sinks: Vec<Box<dyn TraceSink + 'w>> = Vec::new();
-        let mut vars = Vec::new();
-        let mut handles = vec![0; self.labels.len()];
-        let mut vcd = outputs.vcd;
-        if let Some(out) = &mut vcd {
-            writeln!(out, "$timescale 1fs $end\n$scope module cosim $end")?;
-        }
-        for (col, label) in self
-            .labels
-            .iter()
-            .enumerate()
-            .filter(|(c, _)| self.selected[*c])
-        {
-            handles[col] = vars.len();
-            let (kind, declaration) = if label.starts_with("d(") {
-                (Kind::Wire, "wire 1")
-            } else {
-                (Kind::Real, "real 64")
-            };
-            let name = super::trace_name(label);
-            if let Some(out) = &mut vcd {
-                writeln!(out, "$var {declaration} s{col} \\{name} $end")?;
-            }
-            vars.push((name, kind));
-        }
-        if let Some(out) = vcd {
-            writeln!(out, "$upscope $end\n$enddefinitions $end")?;
-            sinks.push(Box::new(Vcd { out, stamp: None }));
-        }
-        if let Some(out) = outputs.fst {
-            sinks.push(Box::new(Fst {
-                out: super::fst_writer(out, &vars)?,
-                handles,
-            }));
-        }
-        Ok(sinks)
-    }
-
     fn event(
         &mut self,
         event: &Event,
@@ -536,6 +599,26 @@ pub(crate) fn export(
     limit: Option<&str>,
     window: (Option<f64>, Option<f64>),
 ) -> Result<()> {
+    export_with_layout(
+        outputs,
+        r,
+        cols,
+        event_file,
+        limit,
+        window,
+        TraceLayout::default(),
+    )
+}
+
+pub(super) fn export_with_layout(
+    outputs: Outputs,
+    r: &mut Reader<File>,
+    cols: &[usize],
+    event_file: &Path,
+    limit: Option<&str>,
+    window: (Option<f64>, Option<f64>),
+    layout: TraceLayout,
+) -> Result<()> {
     if r.run_count() != 1 || r.rows() == 0 {
         return Err("unified trace requires a single nonempty cosim run".into());
     }
@@ -577,15 +660,20 @@ pub(crate) fn export(
     let pwl = outputs.fst.is_some();
     let tracing = pwl || outputs.vcd.is_some();
     let mut signals = Signals::declare(&labels, quantum, r.time_column()?, cols, tracing)?;
-    let sinks = signals.sinks(outputs)?;
-    let mut trace = tracing.then(|| Trace {
-        quantum,
-        sinks,
-        start,
-        end,
-        begun: false,
-        values: vec![None; labels.len()],
-    });
+    let mut trace = if tracing {
+        let selected = (0..labels.len()).filter(|&col| signals.selected[col]);
+        let sinks = Sinks::new(outputs, layout.build(&labels, selected)?, labels.len())?;
+        Some(Trace {
+            quantum,
+            sinks,
+            start,
+            end,
+            begun: false,
+            values: vec![None; labels.len()],
+        })
+    } else {
+        None
+    };
     let mut next = events.next(&signals.pins)?;
     let mut previous = None;
     let mut first = 0;
@@ -630,13 +718,9 @@ pub(crate) fn export(
         let last = t.end.min(previous.unwrap());
         if t.start <= last {
             t.begin()?;
-            for sink in &mut t.sinks {
-                sink.time(femtoseconds(last, quantum)?)?;
-            }
+            t.sinks.time(femtoseconds(last, quantum)?)?;
         }
-        for sink in t.sinks {
-            sink.finish()?;
-        }
+        t.sinks.finish()?;
     }
     Ok(())
 }

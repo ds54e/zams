@@ -409,6 +409,7 @@ impl Circuit {
         let Some(native) = &workspace.native else {
             return;
         };
+        let native = &native.inner;
         let arenas = native.pool.lock().unwrap();
         if native.bypass.is_some()
             || !arenas.history_dependent.is_empty()
@@ -451,8 +452,8 @@ impl Circuit {
             .unwrap()
             .native
             .as_ref()
-            .is_some_and(|n| n.strict_revoked.is_some());
-        if enabled {
+            .is_some_and(|n| n.inner.strict_revoked.is_some());
+        if enabled && self.with_disk_mx(|_, _| ()).is_none() {
             // Use the cold reader's unlimited native SAMPLE, including its
             // dormant TRAL biases. This also revokes the warm stage key.
             self.replay_limiters(time, x, tral, crate::integrate::limiter_values(image))?;
@@ -6059,6 +6060,172 @@ impl Arenas {
     }
 }
 pub(super) type ArenaPool = Arc<std::sync::Mutex<Arenas>>;
+
+impl Circuit {
+    // Circuit::tral_stats dereferences WorkspaceNative, which revokes the
+    // accepted endpoint even though reading these counters needs no arena.
+    pub(crate) fn disk_tral_stats(&self) -> TralStats {
+        self.workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .map_or_else(Default::default, |n| n.inner.tral_stats)
+    }
+
+    fn with_disk_mx<T>(&self, f: impl FnOnce(&Native, &Arenas) -> T) -> Option<T> {
+        let w = self.workspace.lock().unwrap();
+        // Dereferencing WorkspaceNative or taking a speculative snapshot would
+        // revoke endpoint residency or invalidate the live affine publication.
+        let native = &w.native.as_ref()?.inner;
+        let arenas = native.pool.lock().unwrap();
+        if arenas.bsim4_preset != abi::EVAL_BYPASS_MX
+            || !arenas.devices.iter().any(OsdiArena::has_mx_bypass_layout)
+        {
+            return None;
+        }
+        Some(f(native, &arenas))
+    }
+
+    pub(crate) fn encode_disk_mx(&self, accepted: Option<&NativeImage>) -> Option<Vec<u8>> {
+        self.with_disk_mx(|native, arenas| {
+            let mut out = crate::disk_io::Encoder(Vec::new());
+            let endpoint = native.endpoint_generation == Some(arenas.generation)
+                && arenas.images[0]
+                    .as_ref()
+                    .zip(accepted)
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            out.flag(endpoint);
+            out.word(arenas.devices.len() as u64);
+            for (i, arena) in arenas.devices.iter().enumerate() {
+                if arena.has_mx_bypass_layout() {
+                    out.word(i as u64);
+                    let at = out.0.len();
+                    out.word(0);
+                    arena.encode_mx_bypass(&mut out.0);
+                    let len = (out.0.len() - at - 8) as u64;
+                    out.0[at..at + 8].copy_from_slice(&len.to_le_bytes());
+                }
+            }
+            out.0
+        })
+    }
+
+    pub(crate) fn decode_disk_mx(
+        &self,
+        section: Option<&[u8]>,
+    ) -> Result<Option<(BypassSnapshot, bool)>> {
+        use crate::disk_io::{invalid, Decoder};
+        let decoded = self.with_disk_mx(|_, arenas| {
+            let mut r = Decoder(section.ok_or_else(invalid)?);
+            let endpoint = r.flag()?;
+            if r.size()? != arenas.devices.len() {
+                return Err(invalid());
+            }
+            let mut devices = Vec::new();
+            // Walk the destination in canonical order. Missing, duplicate and
+            // foreign lanes are invalid, even when the whole file checksums.
+            for (i, arena) in arenas.devices.iter().enumerate() {
+                if arena.has_mx_bypass_layout() {
+                    if r.size()? != i {
+                        return Err(invalid());
+                    }
+                    devices.push((i, arena.decode_mx_bypass(r.blob()?).ok_or_else(invalid)?));
+                }
+            }
+            if !r.0.is_empty() {
+                return Err(invalid());
+            }
+            Ok((
+                BypassSnapshot {
+                    devices,
+                    endpoint: None,
+                },
+                endpoint,
+            ))
+        });
+        if decoded.is_none() && section.is_some() {
+            return Err(invalid());
+        }
+        decoded.transpose()
+    }
+
+    pub(crate) fn replay_disk_limiters(
+        &self,
+        time: f64,
+        x: &[f64],
+        tral: Option<&TralImage>,
+        states: &[f64],
+        mx: Option<&mut BypassSnapshot>,
+    ) -> Result<NativeImage> {
+        use crate::disk_io::invalid;
+        let Some(mx) = mx else {
+            return self.replay_limiters(time, x, tral, states.iter().copied());
+        };
+        self.check_disk_native()?;
+        if states.iter().any(|v| !v.is_finite()) {
+            return Err(invalid());
+        }
+        let _guard = self.transaction.lock().unwrap();
+        let w = self.workspace.lock().unwrap();
+        let mut arenas = w.native.as_ref().ok_or_else(invalid)?.pool.lock().unwrap();
+        let before = arenas.native_snapshot();
+        let result = (|| {
+            let mut remaining = states;
+            let mut banks = mx.devices.iter_mut().peekable();
+            let affine = tral.filter(|_| self.tral.is_some_and(|cfg| !cfg.certify));
+            let mut biases = affine
+                .map_or(&[][..], |s| &s.limiter_biases[..])
+                .iter()
+                .peekable();
+            for &(i, _) in before.iter() {
+                let arena = &mut arenas.devices[i];
+                let values = remaining
+                    .split_off(..arena.num_states())
+                    .ok_or_else(invalid)?;
+                let bias = biases.next_if(|(lane, _)| *lane == i);
+                if let Some((_, bank)) = banks.next_if(|(lane, _)| *lane == i) {
+                    arena
+                        .import_mx_limiters(bank, values)
+                        .map_err(native_error)?;
+                    continue;
+                }
+                // Other models in a mixed bank must still reproduce their
+                // limiter history from the corresponding unlimited sample.
+                let latent = affine.and_then(|a| a.anchors[i].as_ref().filter(|b| b.step < a.step));
+                let local;
+                let pins = if let Some((_, bias)) = bias {
+                    &bias[..]
+                } else if let Some(anchor) = latent {
+                    local = anchor.rows.iter().map(|row| row[0]).collect::<Vec<_>>();
+                    &local
+                } else {
+                    local = self.core.layouts[i]
+                        .rows()
+                        .iter()
+                        .map(|&r| x[r])
+                        .collect::<Vec<_>>();
+                    &local
+                };
+                if pins.iter().any(|v| !v.is_finite()) {
+                    return Err(invalid());
+                }
+                arena
+                    .eval_dae_with_gmin(pins, time, abi::ANALYSIS_TRAN, self.core.gmin, false)
+                    .map_err(native_error)?;
+                if !same_state(arena.state_slice(), values) {
+                    return Err(invalid());
+                }
+            }
+            if !remaining.is_empty() || banks.next().is_some() || biases.next().is_some() {
+                return Err(invalid());
+            }
+            Ok(arenas.native_snapshot())
+        })();
+        arenas.restore(result.as_deref().unwrap_or(&before))?;
+        result
+    }
+}
 
 impl Native {
     pub(super) fn snapshot_bypass(&self) -> Option<Arc<BypassSnapshot>> {

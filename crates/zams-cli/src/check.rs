@@ -18,20 +18,17 @@ use zams_solve::{
 };
 
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
-       zams check --netlist FILE [--probe EXPR] [--golden-csv FILE] [--max-abs-v VOLTS]
+       zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
+                  [--grid-mode strict|pwl] [--max-abs-v VOLTS] [--max-abs-a AMPS]
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
 Both modes accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
-Qualify SPICE or Spectre decks in manifest order. Example JSON manifest
-  {"schema_version":1,"cases":[
-    {"name":"tt","netlist":"tt.sp","probe":"v(out)","preset":"cx",
-     "golden_csv":"tt.csv","max_abs_v":0.001}
-  ]}
+Qualify SPICE or Spectre decks in manifest order. Use schema_version 2.
 Each case needs a unique name and a netlist. Paths are relative to the manifest.
 Use --osdi for trusted model libraries shared by all cases (repeatable).
 
-Version 2 requires a golden_csv or at least one meas bound per case.
+Example JSON manifest
   {"schema_version":2,"cases":[
     {"name":"step","netlist":"step.sp","analysis":"tran","grid_mode":"pwl",
      "golden_csv":"ref.csv","meas":[{"name":"delay","min":0,"max":1e-9},
@@ -45,15 +42,17 @@ Version 2 requires a golden_csv or at least one meas bound per case.
   meas           Check each matching .meas result (tran, dc, ac) at every point.
                  Target error limit is abs_tol + rel_tol * abs(target).
   Tolerances     max_abs_v defaults to 0.002 V (maximum). Current error uses
-                 max(1 nA, 1% of reference). AC defaults to max_abs_db 0.1 and
-                 max_abs_deg 1. Noise defaults to max_noise_pct 1 (percent).
+                 max(1 nA, 1% of reference), optionally capped by max_abs_a.
+                 AC limits are max_abs_db 0.1 and max_abs_deg 1 (wrapped).
+                 Noise uses max_noise_pct 1 (percent).
+                 Explicit limits may only tighten these tolerances.
                  Mixed units are reported separately in max_error_by_unit.
 
   --probe EXPR             Comma-separated sim probes, e.g. v(in),v(out).
                            Defaults to golden probes or all named sim signals.
-  --golden-csv FILE        Match sim CSV by probe name on the same time_s grid.
-                           Allow timestamp roundoff only, with no interpolation.
-  --max-abs-v VOLTS        Maximum absolute error (default 1e-3 V, zero allowed).
+  --golden-csv FILE        Match CSV by signal name on the selected analysis grid.
+  --max-abs-v VOLTS        Maximum voltage error (default 0.002 V, zero allowed).
+  --max-abs-a AMPS         Additional absolute current error cap.
   --threads N              Solver workers per run (1..20, default 1).
   --determinism-threads    Run at 1 and each distinct additional worker count,
                            including --threads if supplied.
@@ -70,7 +69,9 @@ Version 2 requires a golden_csv or at least one meas bound per case.
                            Speedup uses measured times with this flag. Otherwise
                            it uses the saved prefix solve time to estimate cold time.
   --json                   Print a schema v1 summary. Unmeasured gates are null.
-Exit 0 for all PASS, 1 on FAIL, INCONCLUSIVE or invalid input."#;
+COMPLETED (exit 0) means a clean smoke run without assertions. PASS (exit 0)
+requires a successful golden, meas bound, determinism or cold check.
+Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence)."#;
 
 #[derive(Default)]
 struct Case {
@@ -78,10 +79,9 @@ struct Case {
     netlist: PathBuf,
     probe: Option<String>,
     golden_csv: Option<PathBuf>,
-    max_abs_v: Option<f64>,
     preset: Option<String>,
     prefix_time: Option<f64>,
-    checks: Option<Checks>,
+    checks: Checks,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -94,6 +94,16 @@ enum Analysis {
 }
 
 impl Analysis {
+    fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "tran" | ".tran" => Ok(Self::Tran),
+            "dc" | ".dc" => Ok(Self::Dc),
+            "ac" | ".ac" => Ok(Self::Ac),
+            "noise" | ".noise" => Ok(Self::Noise),
+            _ => Err("analysis requires tran, dc, ac or noise".into()),
+        }
+    }
+
     fn command(self) -> &'static str {
         match self {
             Self::Tran => "sim",
@@ -104,18 +114,25 @@ impl Analysis {
     }
 }
 
+const MAX_ABS_V: f64 = 0.002;
+const MAX_ABS_DB: f64 = 0.1;
+const MAX_ABS_DEG: f64 = 1.;
+const MAX_NOISE_PCT: f64 = 1.;
+
 #[derive(Default)]
 struct Checks {
     analysis: Analysis,
     interpolate: Option<bool>,
     meas: Vec<Bound>,
+    max_abs_v: Option<f64>,
+    max_abs_a: Option<f64>,
     max_abs_db: Option<f64>,
     max_abs_deg: Option<f64>,
     max_noise_pct: Option<f64>,
 }
 
-fn grid_mode(json: &mut Json<'_>) -> Result<bool> {
-    match json.string()?.as_str() {
+fn grid_mode(value: &str) -> Result<bool> {
+    match value {
         "strict" | "exact" => Ok(false),
         "interpolate" | "pwl" => Ok(true),
         _ => Err("grid_mode requires strict, interpolate or pwl".into()),
@@ -184,39 +201,26 @@ fn prefix_seconds(time: f64) -> Result<f64> {
 
 fn manifest_case(json: &mut Json<'_>, base: &Path) -> Result<Case> {
     let mut case = Case::default();
+    let checks = &mut case.checks;
     json.object(|key, j| {
         match key {
             "name" => case.name = j.string()?,
             "netlist" => case.netlist = base.join(j.string()?),
             "probe" => case.probe = Some(j.string()?),
             "golden_csv" => case.golden_csv = Some(base.join(j.string()?)),
-            "max_abs_v" => case.max_abs_v = Some(sample_number("max_abs_v", j.number()?)?),
+            "analysis" => checks.analysis = Analysis::parse(&j.string()?)?,
+            "grid_mode" => checks.interpolate = Some(grid_mode(&j.string()?)?),
+            "meas" | "meas_checks" | "meas_bounds" => checks.meas.extend(j.array(Bound::parse)?),
+            "max_abs_v" => checks.max_abs_v = Some(sample_number(key, j.number()?)?),
+            "max_abs_a" => checks.max_abs_a = Some(sample_number(key, j.number()?)?),
+            "max_abs_db" => checks.max_abs_db = Some(sample_number(key, j.number()?)?),
+            "max_abs_deg" => checks.max_abs_deg = Some(sample_number(key, j.number()?)?),
+            "max_noise_pct" => checks.max_noise_pct = Some(sample_number(key, j.number()?)?),
             "prefix_time" => {
                 case.prefix_time = Some(prefix_seconds(sample_number("prefix_time", j.number()?)?)?)
             }
             "preset" => case.preset = Some(j.string()?),
-            _ => {
-                let checks = case.checks.get_or_insert_default();
-                match key {
-                    "analysis" => {
-                        checks.analysis = match j.string()?.to_ascii_lowercase().as_str() {
-                            "tran" | ".tran" => Analysis::Tran,
-                            "dc" | ".dc" => Analysis::Dc,
-                            "ac" | ".ac" => Analysis::Ac,
-                            "noise" | ".noise" => Analysis::Noise,
-                            _ => return Err("analysis requires tran, dc, ac or noise".into()),
-                        }
-                    }
-                    "grid_mode" => checks.interpolate = Some(grid_mode(j)?),
-                    "meas" | "meas_checks" | "meas_bounds" => {
-                        checks.meas.extend(j.array(Bound::parse)?)
-                    }
-                    "max_abs_db" => checks.max_abs_db = Some(j.nonnegative()?),
-                    "max_abs_deg" => checks.max_abs_deg = Some(j.nonnegative()?),
-                    "max_noise_pct" => checks.max_noise_pct = Some(j.nonnegative()?),
-                    _ => return Err(format!("unknown manifest case key {key:?}").into()),
-                }
-            }
+            _ => return Err(format!("unknown manifest case key {key:?}").into()),
         }
         Ok(())
     })?;
@@ -234,11 +238,11 @@ fn manifest(path: &Path) -> Result<Vec<Case>> {
     json.object(|key, j| {
         match key {
             "schema_version" => match j.number()? {
-                "1" => (),
+                "1" => return Err("legacy v1 check manifest: migrate to schema_version 2 and use unit-specific tolerances".into()),
                 "2" => v2 = true,
-                _ => return Err("unsupported manifest schema_version (expected 1 or 2)".into()),
+                _ => return Err("unsupported manifest schema_version (expected 2)".into()),
             },
-            "grid_mode" => interpolate = Some(grid_mode(j)?),
+            "grid_mode" => interpolate = Some(grid_mode(&j.string()?)?),
             "prefix_time" => {
                 prefix_time = Some(prefix_seconds(sample_number("prefix_time", j.number()?)?)?)
             }
@@ -247,23 +251,20 @@ fn manifest(path: &Path) -> Result<Vec<Case>> {
         }
         Ok(())
     })?;
+    if !v2 {
+        return Err("missing manifest schema_version: migrate to schema_version 2".into());
+    }
     if !json.rest().is_empty() || cases.is_empty() {
         return Err("expected one manifest with a nonempty cases array".into());
     }
     for case in &mut cases {
         case.prefix_time = case.prefix_time.or(prefix_time);
-        // JSON keys are unordered, so resolve the version after reading cases.
-        if v2 {
-            let checks = case.checks.get_or_insert_default();
-            checks.interpolate = checks.interpolate.or(interpolate);
-        } else if case.checks.is_some() || interpolate.is_some() {
-            return Err("extended check fields require manifest schema_version 2".into());
-        }
+        case.checks.interpolate = case.checks.interpolate.or(interpolate);
     }
     Ok(cases)
 }
 
-fn validate(cases: &mut [Case]) -> Result<()> {
+fn validate(cases: &[Case]) -> Result<()> {
     let mut names = BTreeSet::new();
     for case in cases {
         if case.name.trim().is_empty() || case.name.contains(char::is_control) {
@@ -275,51 +276,43 @@ fn validate(cases: &mut [Case]) -> Result<()> {
         if case.netlist.as_os_str().is_empty() {
             return Err(format!("missing netlist for {:?}", case.name).into());
         }
-        if case.checks.is_none() {
-            input(&case.netlist)?;
-        }
         if !matches!(case.preset.as_deref(), None | Some("cx" | "ax" | "mx")) {
             return Err("preset requires cx, ax or mx".into());
         }
-        if let Some(checks) = &case.checks {
-            if case.max_abs_v.is_some_and(|v| !(0.0..=0.002).contains(&v)) {
-                return Err("v2 max_abs_v must be between 0 and 0.002 V".into());
-            }
-            if (checks.analysis != Analysis::Ac
-                && (checks.max_abs_db.is_some() || checks.max_abs_deg.is_some()))
-                || (checks.analysis != Analysis::Noise && checks.max_noise_pct.is_some())
-                || (matches!(checks.analysis, Analysis::Ac | Analysis::Noise)
-                    && case.max_abs_v.is_some())
-                || (checks.analysis != Analysis::Tran && case.preset.is_some())
-            {
-                return Err(format!("incompatible tolerance or preset for {:?}", case.name).into());
-            }
-            if checks.analysis == Analysis::Noise {
-                // The noise command accepts differential voltage probes.
-                if let Some(selection) = &case.probe {
-                    crate::rf::voltage_nodes(selection)?;
+        let checks = &case.checks;
+        for (field, value, maximum) in [
+            ("max_abs_v", checks.max_abs_v, MAX_ABS_V),
+            ("max_abs_a", checks.max_abs_a, f64::MAX),
+            ("max_abs_db", checks.max_abs_db, MAX_ABS_DB),
+            ("max_abs_deg", checks.max_abs_deg, MAX_ABS_DEG),
+            ("max_noise_pct", checks.max_noise_pct, MAX_NOISE_PCT),
+        ] {
+            if let Some(value) = value {
+                if case.golden_csv.is_none() {
+                    return Err(format!("{field} requires a golden CSV").into());
                 }
-                continue;
-            }
-        } else {
-            // Only v1 preflights references. In v2 a missing file gets its own report.
-            if let Some(limit) = case.max_abs_v {
-                if limit < 0. || !limit.is_finite() || case.golden_csv.is_none() {
-                    return Err(
-                        "max_abs_v requires a golden CSV and a finite nonnegative tolerance".into(),
-                    );
+                if value < 0. {
+                    return Err(format!("{field} must be nonnegative").into());
                 }
-            }
-            if let Some(path) = &case.golden_csv {
-                let mut header = String::new();
-                BufReader::new(input(path)?).read_line(&mut header)?;
-                let (_, probes) = columns(&header)?;
-                if case.probe.is_none() {
-                    case.probe = Some(probes.join(","));
+                if value > maximum {
+                    return Err(format!("{field} cannot exceed {maximum}").into());
                 }
             }
         }
+        if (checks.analysis != Analysis::Ac
+            && (checks.max_abs_db.is_some() || checks.max_abs_deg.is_some()))
+            || (checks.analysis != Analysis::Noise && checks.max_noise_pct.is_some())
+            || (matches!(checks.analysis, Analysis::Ac | Analysis::Noise)
+                && (checks.max_abs_v.is_some() || checks.max_abs_a.is_some()))
+            || (checks.analysis != Analysis::Tran && case.preset.is_some())
+        {
+            return Err(format!("incompatible tolerance or preset for {:?}", case.name).into());
+        }
         if let Some(selection) = &case.probe {
+            if checks.analysis == Analysis::Noise {
+                crate::rf::voltage_nodes(selection)?;
+                continue;
+            }
             let mut unique = BTreeSet::new();
             for label in deck::probe::list(selection) {
                 if !unique.insert(deck::Probe::parse(label)?.to_string()) {
@@ -357,101 +350,6 @@ fn thread_counts(flags: &BTreeMap<String, String>) -> Result<Vec<usize>> {
         counts.push(1);
     }
     Ok(counts)
-}
-
-// Sweep coordinates precede time_s. Only columns after it are probe values.
-fn columns(header: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let mut fields: Vec<_> = header
-        .trim()
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    let time = fields
-        .iter()
-        .position(|s| s == "time_s")
-        .ok_or("CSV requires time_s")?;
-    if time + 1 == fields.len()
-        || fields.iter().any(String::is_empty)
-        || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
-    {
-        return Err("CSV requires distinct, nonempty columns and at least one probe".into());
-    }
-    let probes = fields.split_off(time + 1);
-    Ok((fields, probes))
-}
-
-fn compare(mut actual: impl BufRead, path: &Path) -> Result<f64> {
-    let mut sample = String::new();
-    actual.read_line(&mut sample)?;
-    let mut golden = BufReader::new(input(path)?);
-    let mut line = String::new();
-    golden.read_line(&mut line)?;
-    let (axes, probes) = columns(&sample)?;
-    let (reference_axes, reference_probes) = columns(&line)?;
-    if axes != reference_axes || probes.len() != reference_probes.len() {
-        return Err("golden CSV columns do not match the waveform".into());
-    }
-    let positions: BTreeMap<_, _> = reference_probes.iter().zip(axes.len()..).collect();
-    let indices = probes
-        .iter()
-        .map(|probe| {
-            positions
-                .get(probe)
-                .copied()
-                .ok_or_else(|| format!("missing golden CSV probe {probe}"))
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let width = axes.len() + probes.len();
-    let mut reference = Vec::with_capacity(width);
-    let mut peak = 0_f64;
-    let mut row = 1;
-    loop {
-        sample.clear();
-        if actual.read_line(&mut sample)? == 0 {
-            break;
-        }
-        row += 1;
-        line.clear();
-        if golden.read_line(&mut line)? == 0 {
-            return Err("golden CSV has fewer rows than the waveform".into());
-        }
-        reference.clear();
-        for field in line.trim_end().split(',') {
-            reference.push(sample_number("golden CSV", field.trim())?);
-        }
-        let mut values = sample.trim_end().split(',');
-        if reference.len() != width || values.clone().count() != width {
-            return Err(format!("wrong CSV field count on line {row}").into());
-        }
-        for (i, field) in values.by_ref().take(axes.len()).enumerate() {
-            let value = sample_number(&axes[i], field)?;
-            let tolerance = if i + 1 == axes.len() {
-                // Match sim's reference grid allowance for decimal step products.
-                32. * f64::EPSILON * value.abs()
-            } else {
-                0. // Sweep coordinates must match exactly.
-            };
-            if (value - reference[i]).abs() > tolerance {
-                return Err(format!(
-                    "golden CSV {} mismatch on line {row}: expected {:e}, got {value:e}",
-                    axes[i], reference[i]
-                )
-                .into());
-            }
-        }
-        for (field, &i) in values.zip(&indices) {
-            let error = (sample_number("waveform", field)? - reference[i]).abs();
-            if !error.is_finite() {
-                return Err("absolute error overflow".into());
-            }
-            peak = peak.max(error);
-        }
-    }
-    line.clear();
-    if golden.read_line(&mut line)? != 0 {
-        return Err("golden CSV has more rows than the waveform".into());
-    }
-    Ok(peak)
 }
 
 // A sweep prefix (if present) identifies independent curves. Never form
@@ -551,13 +449,16 @@ impl Metric {
         Ok(error.abs())
     }
 
-    fn limit(self, reference: f64, checks: &Checks, volts: Option<f64>) -> (f64, &'static str) {
+    fn limit(self, reference: f64, checks: &Checks) -> (f64, &'static str) {
         match self {
-            Self::Voltage => (volts.unwrap_or(0.002), "V"),
-            Self::Current => ((0.01 * reference.abs()).max(1e-9), "A"),
-            Self::Magnitude | Self::Db => (checks.max_abs_db.unwrap_or(0.1), "dB"),
-            Self::Phase => (checks.max_abs_deg.unwrap_or(1.), "deg"),
-            Self::Noise => (checks.max_noise_pct.unwrap_or(1.), "%"),
+            Self::Voltage => (checks.max_abs_v.unwrap_or(MAX_ABS_V), "V"),
+            Self::Current => {
+                let limit = (0.01 * reference.abs()).max(1e-9);
+                (limit.min(checks.max_abs_a.unwrap_or(limit)), "A")
+            }
+            Self::Magnitude | Self::Db => (checks.max_abs_db.unwrap_or(MAX_ABS_DB), "dB"),
+            Self::Phase => (checks.max_abs_deg.unwrap_or(MAX_ABS_DEG), "deg"),
+            Self::Noise => (checks.max_noise_pct.unwrap_or(MAX_NOISE_PCT), "%"),
         }
     }
 }
@@ -776,12 +677,7 @@ struct Comparison {
     failure: Option<String>,
 }
 
-fn compare_v2(
-    csv: impl BufRead,
-    path: &Path,
-    checks: &Checks,
-    volts: Option<f64>,
-) -> Result<Comparison> {
+fn compare_v2(csv: impl BufRead, path: &Path, checks: &Checks) -> Result<Comparison> {
     let mut actual = CurveReader::new(csv, checks.analysis)?;
     let mut golden = CurveReader::new(BufReader::new(input(path)?), checks.analysis)?;
     let channels = channels(&actual.header, &golden.header, checks.analysis)?;
@@ -802,7 +698,7 @@ fn compare_v2(
                 let value = sample.value(channel.actual, metric, true)?;
                 let expected = reference.value(i, metric, false)?;
                 let error = metric.error(value, expected)?;
-                let (limit, unit) = metric.limit(expected, checks, volts);
+                let (limit, unit) = metric.limit(expected, checks);
                 let peak = result.peaks.entry(unit).or_default();
                 *peak = peak.max(error);
                 if error > limit && result.failure.is_none() {
@@ -892,15 +788,9 @@ fn default_probes(path: &Path, osdi: Option<&str>, analysis: Analysis) -> Result
 
 impl Case {
     fn selection(&self, analysis: Analysis, osdi: Option<&str>) -> Result<Option<String>> {
-        if let Some(checks) = &self.checks {
-            if let Some(path) = &self.golden_csv {
-                let header = Header::read(&mut BufReader::new(input(path)?), analysis)?;
-                if self.probe.is_none() {
-                    return header.selection(analysis);
-                }
-            } else if checks.meas.is_empty() {
-                return Err("v2 case requires golden_csv or .meas bounds".into());
-            }
+        if let (None, Some(path)) = (&self.probe, &self.golden_csv) {
+            let header = Header::read(&mut BufReader::new(input(path)?), analysis)?;
+            return header.selection(analysis);
         }
         match &self.probe {
             Some(probe) => Ok(Some(probe.clone())),
@@ -977,29 +867,35 @@ impl Measurements {
         Ok(())
     }
 
-    fn check(&self, bounds: &[Bound]) -> Result<Option<String>> {
-        let mut failure = None;
-        for bound in bounds {
-            let Bound { name, min, max } = bound;
-            let values = self
-                .values
-                .get(name)
-                .ok_or_else(|| format!("missing .meas result {name}"))?;
-            if values.len() != self.points {
-                return Err(format!("expected one .meas {name} result per sweep point").into());
+    fn check(&self, bounds: &[Bound], report: &mut Report) {
+        for Bound { name, min, max } in bounds {
+            let Some(values) = self.values.get(name) else {
+                report
+                    .inconclusive
+                    .get_or_insert_with(|| format!("missing .meas result {name}"));
+                continue;
+            };
+            if self.points == 0 || values.len() != self.points {
+                report.inconclusive.get_or_insert_with(|| {
+                    format!("expected one .meas {name} result per sweep point")
+                });
+                continue;
             }
             for &value in values {
                 if !value.is_finite() {
-                    return Err(format!("non-finite .meas {name}").into());
+                    report
+                        .inconclusive
+                        .get_or_insert_with(|| format!("non-finite .meas {name}"));
+                    continue;
                 }
-                if (value < *min || value > *max) && failure.is_none() {
-                    failure = Some(format!(
-                        ".meas {name} = {value:e} outside [{min:e}, {max:e}]"
-                    ));
+                report.meas_checked = true;
+                if value < *min || value > *max {
+                    report.failure.get_or_insert_with(|| {
+                        format!(".meas {name} = {value:e} outside [{min:e}, {max:e}]")
+                    });
                 }
             }
         }
-        Ok(failure)
     }
 }
 
@@ -1636,11 +1532,32 @@ fn simulate(
     Ok(results)
 }
 
+// In a batch, a known failure takes precedence over missing evidence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Completed,
+    Pass,
+    Inconclusive,
+    Fail,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "COMPLETED",
+            Self::Pass => "PASS",
+            Self::Inconclusive => "INCONCLUSIVE",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Report {
+    meas_checked: bool,
+    inconclusive: Option<String>,
     csv_sha256: Option<String>,
     determinism_0_ulp: Option<bool>,
-    max_abs_error: Option<f64>,
     max_error_by_unit: BTreeMap<&'static str, f64>,
     cache_hit: Option<bool>,
     speedup_vs_cold: Option<f64>,
@@ -1657,19 +1574,13 @@ impl Report {
         store: Option<&PrefixCacheStore>,
         verify_cold: bool,
     ) -> Result<()> {
-        let analysis = case.checks.as_ref().map_or(Analysis::Tran, |c| c.analysis);
-        let bounds = case.checks.as_ref().map_or(&[][..], |c| c.meas.as_slice());
-        if case.checks.is_some() {
-            input(&case.netlist)?;
-        }
+        let analysis = case.checks.analysis;
+        let bounds = &case.checks.meas;
+        input(&case.netlist)?;
         let probe = case.selection(analysis, osdi)?;
-        if analysis != Analysis::Tran && store.is_some() {
-            return Err("--incremental requires a transient analysis".into());
-        }
         let scratch = Scratch::new()?;
         let path = scratch.0.join("wave.csv");
         let mut identical = true;
-        let mut comparison = Ok(None);
         let mut run = Run::new(store, case.prefix_time);
         let mut incremental_s = 0.;
         let mut cold_s = 0.;
@@ -1703,7 +1614,7 @@ impl Report {
             } else {
                 run.results = simulate(analysis, &flags, &path, !bounds.is_empty())?;
             }
-            self.failure = self.failure.take().or(run.results.check(bounds)?);
+            run.results.check(bounds, self);
             let mut csv = BufReader::new(File::open(&path)?);
             csv.skip_until(b'\n')?;
             if csv.fill_buf()?.is_empty() {
@@ -1716,7 +1627,7 @@ impl Report {
                 let cold_path = scratch.0.join("cold.csv");
                 let start = Instant::now();
                 cold.simulate(&flags, &cold_path)?;
-                self.failure = self.failure.take().or(cold.results.check(bounds)?);
+                cold.results.check(bounds, self);
                 cold_s += start.elapsed().as_secs_f64();
                 cold_identical &= compile::digest(BufReader::new(File::open(cold_path)?))? == hash;
             }
@@ -1728,21 +1639,13 @@ impl Report {
                 // determinism result for an otherwise valid simulation.
                 if let Some(golden) = &case.golden_csv {
                     csv.rewind()?;
-                    comparison = if let Some(checks) = &case.checks {
-                        compare_v2(csv, golden, checks, case.max_abs_v).map(|result| {
+                    match compare_v2(csv, golden, &case.checks) {
+                        Ok(result) => {
                             self.failure = self.failure.take().or(result.failure);
                             self.max_error_by_unit = result.peaks;
-                            // A single maximum across volts and amps (or dB
-                            // and degrees) has no physical meaning.
-                            self.max_error_by_unit
-                                .values()
-                                .next()
-                                .copied()
-                                .filter(|v| self.max_error_by_unit.len() == 1 && v.is_finite())
-                        })
-                    } else {
-                        compare(csv, golden).map(Some)
-                    };
+                        }
+                        Err(e) => self.inconclusive = Some(e.to_string()),
+                    }
                 }
             }
         }
@@ -1763,11 +1666,40 @@ impl Report {
         if threads.len() > 1 {
             self.determinism_0_ulp = Some(identical);
         }
-        self.max_abs_error = comparison?;
         Ok(())
     }
 
+    fn status(&self, name: &str, threads: &[usize]) -> Status {
+        if self.verify_cold_0_ulp == Some(false) {
+            eprintln!("{name}: 0 ULP check failed against cold CSV SHA-256");
+            Status::Fail
+        } else if self.determinism_0_ulp == Some(false) {
+            eprintln!("{name}: 0 ULP check failed across threads {threads:?}");
+            Status::Fail
+        } else if let Some(failure) = &self.failure {
+            eprintln!("{name}: {failure}");
+            Status::Fail
+        } else if let Some(reason) = &self.inconclusive {
+            eprintln!("{name}: {reason}");
+            Status::Inconclusive
+        } else if self.meas_checked
+            || !self.max_error_by_unit.is_empty()
+            || self.determinism_0_ulp == Some(true)
+            || self.verify_cold_0_ulp == Some(true)
+        {
+            Status::Pass
+        } else {
+            Status::Completed
+        }
+    }
+
     fn json(&self, name: &str, status: &str, wall_s: f64) -> String {
+        // A single maximum across different units has no physical meaning.
+        let max_abs_error = self
+            .max_error_by_unit
+            .values()
+            .next()
+            .filter(|v| self.max_error_by_unit.len() == 1 && v.is_finite());
         let mut units = String::new();
         if !self.max_error_by_unit.is_empty() {
             let fields = self
@@ -1797,8 +1729,7 @@ impl Report {
         format!(
             r#"{{"name":{},"status":"{status}","max_abs_error":{},"determinism_0_ulp":{},"csv_sha256":{},"wall_s":{wall_s}{units}{incremental}}}"#,
             quoted(name),
-            self.max_abs_error
-                .map_or("null".into(), |v| format!("{v:e}")),
+            max_abs_error.map_or("null".into(), |v| format!("{v:e}")),
             self.determinism_0_ulp
                 .map_or("null".into(), |v| v.to_string()),
             self.csv_sha256.as_deref().map_or("null".into(), quoted),
@@ -1806,7 +1737,16 @@ impl Report {
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<()> {
+struct Plan {
+    cases: Vec<Case>,
+    threads: Vec<usize>,
+    osdi: Option<String>,
+    store: Option<PrefixCacheStore>,
+    verify_cold: bool,
+    json: bool,
+}
+
+fn parse(args: Vec<String>) -> Result<Option<Plan>> {
     // Supply implicit values for check-local switches to the common parser.
     let args = args.into_iter().flat_map(|arg| {
         let switch = matches!(arg.as_str(), "--incremental" | "--verify-cold");
@@ -1819,7 +1759,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--netlist",
             "--probe",
             "--golden-csv",
+            "--analysis",
+            "--grid-mode",
             "--max-abs-v",
+            "--max-abs-a",
             "--preset",
             "--threads",
             "--determinism-threads",
@@ -1832,8 +1775,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        println!("{HELP}");
-        return Ok(());
+        return Ok(None);
     };
     let incremental = flags.contains_key("--incremental");
     let verify_cold = flags.contains_key("--verify-cold");
@@ -1848,7 +1790,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .transpose()?;
     let mut cases = match (flags.get("--manifest"), flags.get("--netlist")) {
         (Some(path), None) => {
-            for key in ["--probe", "--golden-csv", "--max-abs-v", "--preset"] {
+            for key in [
+                "--probe",
+                "--golden-csv",
+                "--analysis",
+                "--grid-mode",
+                "--max-abs-v",
+                "--max-abs-a",
+                "--preset",
+            ] {
                 if flags.contains_key(key) {
                     return Err(format!("{key} must be set per case with --manifest").into());
                 }
@@ -1864,13 +1814,25 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             netlist: path.into(),
             probe: flags.get("--probe").cloned(),
             golden_csv: flags.get("--golden-csv").map(PathBuf::from),
-            max_abs_v: flags
-                .get("--max-abs-v")
-                .map(|s| sample_number("--max-abs-v", s))
-                .transpose()?,
             preset: flags.get("--preset").cloned(),
             prefix_time: None,
-            checks: None,
+            checks: Checks {
+                analysis: flags
+                    .get("--analysis")
+                    .map(|s| Analysis::parse(s))
+                    .transpose()?
+                    .unwrap_or_default(),
+                interpolate: flags.get("--grid-mode").map(|s| grid_mode(s)).transpose()?,
+                max_abs_v: flags
+                    .get("--max-abs-v")
+                    .map(|s| sample_number("--max-abs-v", s))
+                    .transpose()?,
+                max_abs_a: flags
+                    .get("--max-abs-a")
+                    .map(|s| sample_number("--max-abs-a", s))
+                    .transpose()?,
+                ..Checks::default()
+            },
         }],
         _ => return Err("specify exactly one of --manifest and --netlist".into()),
     };
@@ -1882,9 +1844,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     for case in &mut cases {
+        if incremental && case.checks.analysis != Analysis::Tran {
+            return Err("--incremental requires a transient analysis".into());
+        }
         case.prefix_time = prefix_time.or(case.prefix_time);
     }
-    validate(&mut cases)?;
+    validate(&cases)?;
     let store = if incremental {
         let dir = flags
             .get("--cache-dir")
@@ -1894,50 +1859,60 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         None
     };
 
+    Ok(Some(Plan {
+        cases,
+        threads,
+        osdi: osdi.map(str::to_owned),
+        store,
+        verify_cold,
+        json: flags.contains_key("--json"),
+    }))
+}
+
+fn execute(plan: Plan) -> Result<Status> {
+    let Plan {
+        cases,
+        threads,
+        osdi,
+        store,
+        verify_cold,
+        json,
+    } = plan;
     let mut out = crate::result_output()?;
-    let json = flags.contains_key("--json");
     let mut reports = Vec::new();
+    let mut overall = Status::Completed;
     let mut failed = 0;
+    let mut completed = 0;
     let total = cases.len();
     for case in cases {
         let start = Instant::now();
         let mut report = Report::default();
-        let result = report.evaluate(&case, &threads, osdi, store.as_ref(), verify_cold);
+        if let Err(e) = report.evaluate(
+            &case,
+            &threads,
+            osdi.as_deref(),
+            store.as_ref(),
+            verify_cold,
+        ) {
+            report.inconclusive = Some(e.to_string());
+        }
         let wall_s = start.elapsed().as_secs_f64();
         let name = &case.name;
-        let limit = case.max_abs_v.unwrap_or(1e-3);
-        let status = if let Err(e) = result {
-            eprintln!("{name}: {e}");
-            "INCONCLUSIVE"
-        } else if report.verify_cold_0_ulp == Some(false) {
-            eprintln!("{name}: 0 ULP check failed against cold CSV SHA-256");
-            "FAIL"
-        } else if report.determinism_0_ulp == Some(false) {
-            eprintln!("{name}: 0 ULP check failed across threads {threads:?}");
-            "FAIL"
-        } else if let Some(failure) = &report.failure {
-            eprintln!("{name}: {failure}");
-            "FAIL"
-        } else if let Some(error) = report
-            .max_abs_error
-            .filter(|&v| case.checks.is_none() && v > limit)
-        {
-            eprintln!("{name}: max_abs_error {error:e} exceeds max_abs_v {limit:e}");
-            "FAIL"
-        } else {
-            "PASS"
-        };
-        failed += usize::from(status != "PASS");
+        let status = report.status(name, &threads);
+        overall = overall.max(status);
+        match status {
+            Status::Completed => completed += 1,
+            Status::Pass => (),
+            // Retain the summary's count of unsuccessful cases.
+            Status::Fail | Status::Inconclusive => failed += 1,
+        }
+        let status = status.label();
         if json {
             reports.push(report.json(name, status, wall_s));
         } else {
             write!(out, "{status} {name}")?;
-            if !report.max_error_by_unit.is_empty() {
-                for (unit, error) in &report.max_error_by_unit {
-                    write!(out, " max_abs_error={error:e}{unit}")?;
-                }
-            } else if let Some(error) = report.max_abs_error {
-                write!(out, " max_abs_error={error:e}")?;
+            for (unit, error) in &report.max_error_by_unit {
+                write!(out, " max_abs_error={error:e}{unit}")?;
             }
             if let Some(same) = report.determinism_0_ulp {
                 write!(out, " 0 ULP={same}")?;
@@ -1957,18 +1932,45 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             writeln!(out, " wall_s={wall_s:.6}")?;
         }
     }
-    let passed = failed == 0;
+    let passed = overall == Status::Pass;
     if json {
         writeln!(
             out,
-            r#"{{{JSON_V1_PREFIX}"passed":{passed},"total":{total},"failed":{failed},"cases":[{}]}}"#,
+            r#"{{{JSON_V1_PREFIX}"passed":{passed},"total":{total},"failed":{failed},"completed":{completed},"cases":[{}]}}"#,
             reports.join(",")
         )?;
-    } else {
+    } else if completed == total {
+        writeln!(out, "{completed} of {total} completed")?;
+    } else if completed == 0 {
         writeln!(out, "{} of {total} passed", total - failed)?;
+    } else {
+        writeln!(
+            out,
+            "{completed} completed, {} passed, {failed} unsuccessful",
+            total - failed - completed
+        )?;
     }
-    if !passed {
-        return Err(format!("{failed} of {total} qualification cases did not pass").into());
+    out.flush()?;
+    Ok(overall)
+}
+
+// main maps every Err to exit 1. Keep check-specific exit codes here,
+// after execute has flushed the report and dropped all scratch/cache state.
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let plan = match parse(args) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("zams: {e}");
+            std::process::exit(2);
+        }
+    };
+    match execute(plan)? {
+        Status::Completed | Status::Pass => Ok(()),
+        Status::Fail => Err("one or more qualification assertions failed".into()),
+        Status::Inconclusive => std::process::exit(5),
     }
-    Ok(())
 }

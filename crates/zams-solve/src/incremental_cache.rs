@@ -966,10 +966,10 @@ impl PrefixCacheEntry {
         if !r.0.is_empty() || golden_output_hash == 0 {
             return None;
         }
-        // XAMSCKP2: magic, layout, full params, workers, trajectory, time.
+        // ZAMSCKP: magic, layout, full params, workers, trajectory, time.
         let (payload, tail) = image.split_last_chunk::<8>()?;
         if fnv1a(FNV_OFFSET, payload).to_le_bytes() != *tail
-            || !payload.starts_with(b"XAMSCKP2")
+            || !payload.starts_with(Simulator::ANALOG_CHECKPOINT_MAGIC)
             || payload.get(32..40)? != golden_output_hash.to_le_bytes()
             || payload.get(40..48)? != time.to_le_bytes()
         {
@@ -1211,7 +1211,7 @@ impl PrefixCacheStore {
         let mut template = Vec::new();
         sim.save_analog(&mut template)?;
         let Some(destination) = template
-            .strip_prefix(b"XAMSCKP2")
+            .strip_prefix(Simulator::ANALOG_CHECKPOINT_MAGIC)
             .and_then(|p| p.first_chunk::<16>())
         else {
             return Ok(false);
@@ -1226,7 +1226,7 @@ impl PrefixCacheStore {
         if entry.time.to_bits() != time.to_bits() || header[8..16] != destination[..8] {
             return Ok(false);
         }
-        // The ordinary XAMSCKP2 parameter word includes the entire future.
+        // The ordinary ZAMSCKP parameter word includes the entire future.
         // Only after verifying the entry SHA, original disk checksum, time,
         // layout and destination prefix identity, rebind that one word in
         // the private copy. The disk reader still validates every section.

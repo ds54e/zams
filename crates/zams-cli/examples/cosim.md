@@ -33,8 +33,7 @@ as well as the plus forms above. Source directories come first in list order,
 then filelist include paths and command-line include paths. Defines apply to
 all sources. The `cmd` backend accepts source paths only.
 
-Connect maps accept an optional top-level `"schema_version": 1`. Omitting it
-preserves the v0.2.0 format. Any other version or type is an error.
+Connect maps accept an optional top-level `"schema_version": 1` or `"schema_version": 2` (v2 adds `"auto_connect": true` to match equal SPICE/RTL port names automatically while giving explicit bindings priority; see [`docs/cosim.md`](../../../docs/cosim.md)). Omitting it defaults to schema version 1. Any other version or type is an error.
 
 The analog deck can use SPICE or Spectre syntax. Its transient analysis supplies
 the stop time as a whole number of boundary ticks. The generated SystemVerilog harness
@@ -57,7 +56,7 @@ the Verilator executable. In event mode, a timed drive can interrupt the
 analog deadline. The harness settles the DUT after applying the senses
 and samples the outputs in the same time slot. Sampled mode advances to
 the next sample even if the DUT changes in between. Use two-state logic
-and real or packed binary64 ports. VPI and EEnet are unsupported on this path.
+and real or packed binary64 ports. VPI and `norton_net` are unsupported on this path.
 
 A SystemVerilog design can own the hierarchy. Instantiate an empty ANSI
 module for an analog cell and bind its ports relative to `--top`. For
@@ -74,8 +73,8 @@ nested instances, real ports and feedback.
 
 ## Choosing a digital backend
 
-Use `--digital-backend icarus|xezim|veryl|celox|cmd`. SystemVerilog
-(`--sv` or `-f`) defaults to Icarus and also supports Xezim, Celox and
+Use `--digital-backend auto|xezim|icarus|veryl|celox|cmd` (or `--backend`). SystemVerilog
+(`--sv` or `-f`) defaults to `auto`, which selects Xezim first (bundled as `zams-xezim` on Linux) and falls back to Icarus when Xezim is absent, and also supports Celox and
 command wrappers. Veryl (`--veryl`) defaults to the external Veryl runner
 and also supports Celox and command wrappers.
 
@@ -669,10 +668,10 @@ the sense reference defaults to the drive’s `return`. The split pin
 names `v_out`, `r_out`, `g_out`, `j_out` and `v_in` are also accepted for
 `port`, `r_port`, `g_port`, `j_port` and `sense_port`, respectively.
 
-### Scalar EEnet drivers
+### Scalar `norton_net` drivers
 
 For a scalar SystemVerilog electrical net, map the top-level port once.
-The CLI compiles the backend's `zams_ee_pkg` package before the DUT when
+The CLI compiles the backend's `zams_norton_pkg` package before the DUT when
 the map contains UDN pins.
 
 ```json
@@ -681,17 +680,17 @@ the map contains UDN pins.
 
 ```systemverilog
 `timescale 1ps/1fs
-import zams_ee_pkg::*;
-module dac(inout EEnet pad);
+import zams_norton_pkg::*;
+module dac(inout norton_net pad);
     logic en = 1;
     initial #50 en = 0;
-    assign pad = ee_thv(en, 1.2, 50.0);
-    assign pad = ee_isrc(1, -1e-6);
+    assign pad = norton_thv(en, 1.2, 50.0);
+    assign pad = norton_isrc(1, -1e-6);
     always @(pad.V) $display("loaded pad voltage %g", pad.V);
 endmodule
 ```
 
-Use a scalar ANSI `inout EEnet` or a literal `interconnect` in the top
+Use a scalar ANSI `inout norton_net` or a literal `interconnect` in the top
 port list. The CLI specializes mapped interconnects in a temporary copy.
 Zero enable releases the driver.
 Unknown enable, nonfinite active values, nonpositive active resistance
@@ -702,7 +701,7 @@ with `?:`. For example, this switches between a voltage source and a
 current sink.
 
 ```systemverilog
-assign pad = en ? ee_thv(1, 1.2, 50.0) : ee_isrc(1, -1e-6);
+assign pad = en ? norton_thv(1, 1.2, 50.0) : norton_isrc(1, -1e-6);
 ```
 
 With portable lowering (`"portable_udn": true` or Icarus), older Xezim
@@ -711,11 +710,11 @@ Use two assignments with complementary enables for a binary selector.
 Scalar `?:` expressions inside helper arguments remain supported.
 
 ```systemverilog
-assign pad = ee_thv(en, 1.2, 50.0);
-assign pad = ee_isrc(!en, -1e-6);
+assign pad = norton_thv(en, 1.2, 50.0);
+assign pad = norton_isrc(!en, -1e-6);
 ```
 
-The harness supplies the sole `EE_HOST` voltage from the analog solve.
+The harness supplies the sole `NORTON_HOST` voltage from the analog solve.
 Each enabled Thevenin source adds `1/R` and `V/R` to `pad.G` and `pad.J`.
 Positive current injects into the node. The host contributes to neither
 sum. The same observer, return, DC and slew options as `io_real` apply.
@@ -724,14 +723,14 @@ drive words in map order. For this example, probe `r(pad)`, `r(pad__g)`
 and `r(pad__j)` for voltage, conductance and current.
 
 For `io_udn` on Icarus, the CLI lowers direct `assign` statements using
-`ee_thv` or `ee_isrc` and reads of `.V`, `.G` and `.J` in a temporary copy
+`norton_thv` or `norton_isrc` and reads of `.V`, `.G` and `.J` in a temporary copy
 of the top module. Use Xezim for native nettype resolution across module
 boundaries. Xezim 0.11.8 can still leave native UDNs at zero over VPI.
 For native UDNs, `--sync auto` selects SV except at 1 fs, which requires VPI.
 
-### Fixed EEnet arrays and a dual-LDO power mux
+### Fixed `norton_net` arrays and a dual-LDO power mux
 
-For an unpacked ANSI port such as `inout EEnet pad[0:1]`, supply one node
+For an unpacked ANSI port such as `inout norton_net pad[0:1]`, supply one node
 per element in ascending order. The other fields apply to every element.
 
 ```json
@@ -747,8 +746,8 @@ still requires an array. The same rules apply to `interconnect`.
 Each element has its own resolver, host and probes such as `r(pad[0])`,
 `r(pad[0]__g)` and `r(pad[0]__j)`. The drive probes show targets.
 The physical conductance and current slew over `tr_ps`. Xezim 0.11.8
-still returns NaNs on child reads of unpacked EEnet inout arrays.
-The CLI creates a local EEnet array in a temporary copy of the top and
+still returns NaNs on child reads of unpacked `norton_net` inout arrays.
+The CLI creates a local `norton_net` array in a temporary copy of the top and
 passes host voltage bits through generated inputs. This keeps the resolved
 voltage visible to the DUT. Keep array declarations literal in the source.
 

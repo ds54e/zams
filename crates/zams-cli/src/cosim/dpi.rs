@@ -1,7 +1,7 @@
 //! Verilator DPI peer and sidecars for user-supplied command wrappers.
 //! Compile zams_dpi.sv before the top and link zams_dpi.cpp. The top owns
 //! settling and scheduling. One process serves one host session on stdio.
-use super::{fs, width, Map, Path, SvTick, Tick};
+use super::{fs, vpi::DriveWord, width, Map, Path, SvTick, Tick};
 
 use std::{ffi::OsString, path::PathBuf, process::Command};
 
@@ -15,6 +15,106 @@ const BUILD: &[&str] = &[
     "-O1",
 ];
 
+// Verilator stores the aval plane in the ordinary packed pins. A DUT can
+// drive zams_dpi::drive_bval and consume zams_dpi::sense_bval in the same
+// bit order (first mapped pin at bit 0). Opt in per input bit by driving
+// sense_four_state. Keep rejecting X/Z on unadapted two-state inputs.
+const PLANES: &str = r#"
+    bit [@D@:0] drive_bval;
+    bit [@A@:0] sense_bval, sense_four_state;
+
+    function automatic string open_planes(input longint unsigned tick, output bit [@A@:0] mask);
+        string payload;
+        int pos;
+        payload = zams_open(tick);
+        for (int i = 0; i < $bits(sense_bval); i++) begin
+            pos = $bits(sense_bval) - 1 - i;
+            mask[i] = payload[pos] == "x" || payload[pos] == "z";
+            if (mask[i] && sense_four_state[i])
+                payload[pos] = payload[pos] == "x" ? "1" : "0";
+        end
+        return payload;
+    endfunction
+
+    function automatic string pack_planes(input string payload,
+                                           input bit [@D@:0] mask,
+                                           input int start);
+        string result;
+        int pos;
+        result = payload;
+        if (|mask) begin
+            for (int i = 0; i < $bits(mask); i++) begin
+                pos = start + $bits(mask) - 1 - i;
+                if (mask[i]) result[pos] = result[pos] == "1" ? "x" : "z";
+            end
+        end
+        return result;
+    endfunction
+"#;
+
+// The harness formats all fields in one string. Overlay just the logic
+// fields, sampling the mask at the same delta as each aval capture. Mask-only
+// changes must also preempt event deadlines.
+fn plane_harness(mut sv: String) -> crate::Result<String> {
+    let split = sv.contains("before_reply = drives;");
+    // Only edit the generated harness. Fail on template drift so a missing
+    // capture cannot silently turn an X or Z into a known bit.
+    let mut edit = |old: &str, new: &str| -> crate::Result<()> {
+        let start = sv
+            .find(old)
+            .ok_or_else(|| format!("missing DPI harness fragment {old:?}"))?;
+        sv.replace_range(start..start + old.len(), new);
+        Ok(())
+    };
+    edit(
+        "frame = zams_open(zams_tick($time));",
+        "frame = open_planes(zams_tick($time), reply_bval);",
+    )?;
+    edit(
+        "senses = reply;",
+        "{sense_bval, senses} = {reply_bval, reply};",
+    )?;
+    edit(
+        "assign changed = ",
+        "assign changed = drive_bval != previous_bval || ",
+    )?;
+    edit(
+        "            previous = ",
+        "            previous_bval = drive_bval; previous = ",
+    )?;
+    edit("grant = zams_drive(", "grant = drive_planes(")?;
+    let mut drive = String::from("payload = pack_planes(payload, drive_bval, 0);");
+    if split {
+        edit(
+            "before_reply = drives;",
+            "{before_bval, before_reply} = {drive_bval, drives};",
+        )?;
+        edit(
+            "after_reply <= drives;",
+            "{after_bval, after_reply} <= {drive_bval, drives};",
+        )?;
+        drive.push_str(
+            r#"
+            payload = pack_planes(payload, before_bval, $bits(drives) + 1);
+            payload = pack_planes(payload, after_bval, 2 * ($bits(drives) + 1));"#,
+        );
+    }
+    edit(
+        "    string frame;",
+        &format!(
+            r#"
+    bit [$bits(reply)-1:0] reply_bval;
+    bit [$bits(drives)-1:0] previous_bval, before_bval, after_bval;
+    function automatic longint drive_planes(input longint unsigned tick, input string payload);
+        {drive}
+        return zams_drive(tick, payload);
+    endfunction
+    string frame;"#
+        ),
+    )?;
+    Ok(sv)
+}
+
 pub(super) fn build(
     compiler: &Path,
     dir: &Path,
@@ -23,6 +123,8 @@ pub(super) fn build(
     includes: &[OsString],
 ) -> crate::Result<PathBuf> {
     fs::write(dir.join("main.cpp"), include_str!("dpi_main.cpp.in"))?;
+    let wrapper = dir.join("cosim.sv");
+    fs::write(&wrapper, plane_harness(fs::read_to_string(&wrapper)?)?)?;
     // Inlining a delayed DUT into the 1 fs harness can rescale its delays
     // to the harness time unit (Verilator 5.020).
     let build = Command::new(compiler)
@@ -63,9 +165,18 @@ pub(super) fn write(
     quantum: Tick,
     period: u64,
 ) -> std::io::Result<()> {
-    let sv = include_str!("dpi.sv.in")
+    let planes = PLANES
+        .replace("@D@", &width(&map.d2a).saturating_sub(1).to_string())
+        .replace("@A@", &width(&map.a2d).saturating_sub(1).to_string());
+    let mut sv = include_str!("dpi.sv.in")
+        .replace("endpackage", &format!("{planes}endpackage"))
         .replace("@QUANTUM@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string());
+    // Verilator has no SV user-defined nettypes. Supply the same packed
+    // resolver used by Icarus for io_real and d2a_real G/J bindings.
+    if map.drive_words().any(|word| word == DriveWord::Conductance) {
+        sv.push_str(include_str!("portable_norton.sv"));
+    }
     let cpp = include_str!("dpi.cpp.in")
         .replace("@QUANTUM@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string())
@@ -74,7 +185,7 @@ pub(super) fn write(
         .replace("@SENSES@", &width(&map.a2d).to_string())
         .replace("@SPLIT@", &(!map.io.is_empty()).to_string())
         .replace("@REAL_IN@", &map.a2d_real.len().to_string())
-        .replace("@REAL_OUT@", &map.packed_drives().count().to_string())
+        .replace("@REAL_OUT@", &map.drive_words().count().to_string())
         .replace("@ADC@", &map.adc.is_some().to_string());
     fs::write(dir.join("zams_dpi.sv"), sv)?;
     fs::write(dir.join("zams_dpi.cpp"), cpp)

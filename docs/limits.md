@@ -13,8 +13,9 @@ FastSPICE, conditional on a [GO from the real B01 CCC activity profiler](roadmap
 The 18 decks in [`tests/pdk_qual/`](../tests/pdk_qual) are an **offline
 built-in-device smoke pack**. They provide no foundry qualification.
 The [foundry tests](pdk_qualification.md) use `v012_pdk_matrix` for the
-450/450 primitive cases across three PDKs and `silicon_corpus` for circuit
-comparisons. The 270 public design cases remain a v0.12.0 target.
+450/450 primitive cases and `v012_public_designs` for the 270/270 public
+design cases across three PDKs (**720/720**, zero skips in v0.12.0), plus
+`silicon_corpus` for circuit comparisons.
 
 ## Experimental previews in v0.11.0
 
@@ -88,7 +89,7 @@ Drive clocks and asynchronous resets through scalar top-level inputs. Use
 packed ports of 1–64 bits and initialize outputs before the first sample.
 A sampled X or Z stops the run, including a sample taken before a split I/O
 update. Use two-state logic or split I/O at the boundary. Raw bidirectional
-wires, real ports, EEnet and VPI synchronization are unsupported on this path.
+wires, real ports, `norton_net` and VPI synchronization are unsupported on this path.
 
 Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
 in source order. Use `-I` for include directories, `-D` for macro definitions

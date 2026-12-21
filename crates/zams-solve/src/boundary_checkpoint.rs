@@ -1,4 +1,4 @@
-//! Boundary devices at the accepted XAMSCKP2 endpoint. Static definitions
+//! Boundary devices at the accepted ZAMSCKP endpoint. Static definitions
 //! come from the fingerprint-checked destination. Only their memory travels.
 use super::*;
 use crate::disk_io::{invalid, Decoder, Encoder};

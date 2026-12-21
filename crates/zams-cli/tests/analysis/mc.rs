@@ -14,31 +14,52 @@ impl Deck {
     }
 
     fn run(&self, command: &str, args: &[&str]) -> String {
-        success(
-            Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&self.0)
-                .args([command, "--netlist", "dut.sp"])
-                .args(args)
-                .output()
-                .unwrap(),
-        )
+        self.report(command, args, false)
+    }
+
+    fn report(&self, command: &str, args: &[&str], failed: bool) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args([command, "--netlist", "dut.sp"])
+            .args(args)
+            .output()
+            .unwrap();
+        if failed {
+            failed_report(output)
+        } else {
+            success(output)
+        }
     }
 
     fn mc(&self, analysis: &str, args: &[&str]) -> String {
+        self.mc_report(analysis, args, false)
+    }
+
+    fn mc_report(&self, analysis: &str, args: &[&str], failed: bool) -> String {
         let run = |threads| {
-            self.run(
+            self.report(
                 "mc",
                 &[
                     &["--analysis", analysis, "--runs", "8", "--threads", threads][..],
                     args,
                 ]
                 .concat(),
+                failed,
             )
         };
         let serial = run("1");
         assert_eq!(serial, run("20"));
         serial
     }
+}
+
+fn failed_report(output: std::process::Output) -> String {
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("MC solver failures:"),
+        "{output:?}"
+    );
+    String::from_utf8(output.stdout).unwrap()
 }
 
 impl Drop for Deck {
@@ -347,7 +368,7 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
     let args = [
         "--source", "Vdraw", "--mean", "0.5", "--sigma", "1", "--seed", "123",
     ];
-    let csv = d.mc("tran", &args);
+    let csv = d.mc_report("tran", &args, true);
     assert_eq!(
         csv.lines().next().unwrap(),
         "run,source_value,status,hit,selected"
@@ -374,11 +395,11 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
     }
     assert_eq!(counts.iter().sum::<usize>(), 8);
     assert!(counts.iter().all(|v| *v > 0), "{csv}");
-    let json = d.mc("tran", &[&args[..], &["--format", "json"]].concat());
+    let json = d.mc_report("tran", &[&args[..], &["--format", "json"]].concat(), true);
     assert!(json.contains("\"failed\",null,null") && json.contains("\"unresolved\","));
 
     d.write("inconsistent ideal sources\nVa out 0 0\nVb out 0 1\n.tran 1n 10n\n.end");
-    let singular = d.mc("tran", &["--probe", "v(out)"]);
+    let singular = d.mc_report("tran", &["--probe", "v(out)"], true);
     assert_eq!(singular.lines().count(), 9);
     for (i, row) in singular.lines().skip(1).enumerate() {
         assert_eq!(row, format!("{i},failed,"));
@@ -432,7 +453,7 @@ R1 out 0 1k
 .meas ac db find vdb(out) at={frequency}
 .end"
         ));
-        let csv = d.mc("ac", &[]);
+        let csv = d.mc_report("ac", &[], frequency == 0);
         assert_eq!(csv.lines().count(), 9);
         for (i, row) in csv.lines().skip(1).enumerate() {
             if frequency == 0 {
@@ -935,7 +956,7 @@ Vtap tap 0 2
 .end",
     );
     let run = |report, threads| {
-        deck.run(
+        deck.report(
             "mc",
             &[
                 "--analysis",
@@ -955,6 +976,7 @@ Vtap tap 0 2
                 "--report",
                 report,
             ],
+            report == "summary",
         )
     };
     let rows = run("full", "1");
@@ -971,6 +993,8 @@ Vtap tap 0 2
     assert!((1..47).contains(&valid));
     let summary = run("summary", "1");
     assert_eq!(summary, run("summary", "20"));
+    assert!(summary.contains("v(tap)_finite_fraction"));
+    assert!(!summary.contains("yield"));
     let bits: Vec<_> = summary
         .lines()
         .nth(1)
@@ -995,7 +1019,12 @@ Vtap tap 0 2
             2.,
             2.,
             2.,
-            n / 47.
+            n / 47.,
+            47.,
+            n,
+            0.,
+            47. - n,
+            n / 47.,
         ]
         .map(f64::to_bits)
     );

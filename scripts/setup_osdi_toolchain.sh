@@ -16,7 +16,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OSDI_DIR="${ZAMS_OSDI_DIR:-${REPO_ROOT}/third_party/osdi}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 
-# Pinned upstream versions & commits (see docs/phase1_toolchain_manifest.md)
+# Pinned upstream versions & commits (see docs/provenance.md)
 OPENVAF_VERSION="v24.0.2mob"
 OPENVAF_ARCHIVE="openvaf-r-${OPENVAF_VERSION}-linux-x86_64.tar.gz"
 OPENVAF_URL="https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/${OPENVAF_VERSION}/${OPENVAF_ARCHIVE}"
@@ -100,6 +100,12 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
+case "$(uname -m)" in
+  x86_64|amd64) march=x86-64 ;;
+  aarch64|arm64) march=armv8-a ;;
+  *) echo "Unsupported OSDI bundle architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
 mkdir -p "${OSDI_DIR}"/{bin,tarballs,osdi,local,ihp_sg13g2}
 
 echo "=== [1/4] Fetching OpenVAF-Reloaded ${OPENVAF_VERSION} ==="
@@ -166,7 +172,7 @@ echo "=== [4/4] Compiling PSP103 and Berkeley BSIM4 OSDI binaries ==="
   -o "${OSDI_DIR}/osdi/psp103_nqs.osdi" \
   "${OSDI_DIR}/ihp_sg13g2/psp103/psp103_nqs.va"
 python3 "${REPO_ROOT}/crates/zams-osdi/pdk/prepare_bsim4_ecl.py" \
-  "${OSDI_DIR}" "${OSDI_DIR}/osdi/bsim4_ecl.osdi"
+  --march "$march" "${OSDI_DIR}" "${OSDI_DIR}/osdi/bsim4_ecl.osdi"
 
 # Record checksums only for outputs freshly built from the pinned inputs.
 for model in psp103 psp103_nqs bsim4_ecl; do

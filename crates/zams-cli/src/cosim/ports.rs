@@ -1,5 +1,7 @@
 //! Inspect the selected DUT and analog sub-instance ports before connecting them.
 mod hierarchy;
+pub(crate) mod inventory;
+mod legacy;
 mod lower;
 use super::{Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
@@ -22,7 +24,7 @@ fn sv_name(word: &str) -> &str {
 
 // Keep punctuation and identifiers, skipping trivia and attribute instances.
 // Escaped identifiers terminate at whitespace, including inside declarations.
-fn tokens(mut src: &str) -> Vec<&str> {
+pub(crate) fn tokens(mut src: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut attribute = false;
     while !src.is_empty() {
@@ -51,7 +53,13 @@ fn tokens(mut src: &str) -> Vec<&str> {
                     _ => (),
                 }
             }
-            src = chars.as_str();
+            // Keep the literal opaque so $readmem* paths survive preprocessing
+            // without treating anything inside the quotes as SV syntax.
+            let rest = chars.as_str();
+            if !attribute {
+                words.push(&src[..src.len() - rest.len()]);
+            }
+            src = rest;
         } else {
             let len = if src.starts_with('\\') {
                 src.find(char::is_whitespace).unwrap_or(src.len())
@@ -133,8 +141,22 @@ fn after_header_imports_and_parameters<'a, 's>(mut words: &'a [&'s str]) -> &'a 
     after_parameters(words)
 }
 
+// An instance array still requires a connection list after all dimensions.
+// In particular, a declaration such as 'wire child [3:0]' is not an instance.
 fn instance_follows(words: &[&str]) -> bool {
-    matches!(after_parameters(words), [instance, "(" | "[", ..] if instance.starts_with(ident) || instance.starts_with('\\'))
+    let Some((&name, mut tail)) = after_parameters(words).split_first() else {
+        return false;
+    };
+    if !name.starts_with(ident) && !name.starts_with('\\') {
+        return false;
+    }
+    while let ["[", rest @ ..] = tail {
+        let Some(next) = rest.get(boundary(rest, &["]"]) + 1..) else {
+            return false;
+        };
+        tail = next;
+    }
+    tail.starts_with(&["("])
 }
 
 // Built-in net declarations can put a data type and packed dimensions
@@ -404,11 +426,16 @@ fn matches_shape(dim: &[&str], size: usize, header: &[&str]) -> bool {
     }
 }
 
-// Xezim 0.11.8 still resolves unpacked EEnet inouts in the parent but
+// Xezim 0.11.8 still resolves unpacked norton_net inouts in the parent but
 // returns NaNs on child reads. Resolve locally and pass host voltage bits.
 fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) -> Result<String> {
     use std::fmt::Write;
-    writeln!(locals, "zams_ee_pkg::EEnet {name}[0:{}];", size - 1).unwrap();
+    writeln!(
+        locals,
+        "zams_norton_pkg::norton_net {name}[0:{}];",
+        size - 1
+    )
+    .unwrap();
     let mut inputs = String::from("input wire [63:0] ");
     for k in 0..size {
         let pin = format!("__zams_{name}_{k}");
@@ -421,7 +448,7 @@ fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) ->
         inputs.push_str(&pin);
         writeln!(
             locals,
-            "assign {name}[{k}] = zams_ee_pkg::ee_host($bitstoreal({pin}));"
+            "assign {name}[{k}] = zams_norton_pkg::norton_host($bitstoreal({pin}));"
         )
         .unwrap();
     }
@@ -453,14 +480,22 @@ fn record_port_refs<'a>(
     found
 }
 
-fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
+// Signed bounds must also accommodate the full usize range of parameter defaults.
+fn range_bounds(dim: &[&str], header: &[&str]) -> Option<(i128, i128)> {
     let ["[", range @ .., "]"] = dim else {
         return None;
     };
     let colon = range.iter().position(|w| *w == ":")?;
-    let left = last_index(&range[..colon], header)?;
-    let right = last_index(&range[colon + 1..], header)?;
-    left.abs_diff(right).checked_add(1)
+    let index = |expr: &[&str]| match expr {
+        ["-", value] => value.parse::<i128>().ok()?.checked_neg(),
+        _ => i128::try_from(last_index(expr, header)?).ok(),
+    };
+    Some((index(&range[..colon])?, index(&range[colon + 1..])?))
+}
+
+fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
+    let (left, right) = range_bounds(dim, header)?;
+    usize::try_from(left.abs_diff(right)).ok()?.checked_add(1)
 }
 
 fn logic_kind(kind: &[&str]) -> bool {
@@ -489,7 +524,7 @@ pub(super) enum Crossing {
     Bidir,
     R2E,
     E2R,
-    EE2E,
+    N2E,
 }
 
 #[derive(Default, Debug)]
@@ -509,6 +544,25 @@ fn check_module<'a>(
     portable: bool,
     leaf: Option<&hierarchy::Leaf<'_>>,
 ) -> Result<Checked<'a>> {
+    inspect_module(words, top, mapped, udn, portable, leaf, None)
+}
+
+fn inspect_module<'a>(
+    words: &[&'a str],
+    top: &str,
+    mapped: &Mappings<'_>,
+    udn: &BTreeMap<String, usize>,
+    portable: bool,
+    leaf: Option<&hierarchy::Leaf<'_>>,
+    mut inventory: Option<&mut inventory::Inventory>,
+) -> Result<Checked<'a>> {
+    legacy::package(words)?;
+    let check_legacy_port = |name: &str, kind: &[&str]| -> Result<()> {
+        if udn.contains_key(name) || mapped.get(name).is_some_and(|m| m.0 == "acmi") {
+            legacy::port(top, name, kind)?;
+        }
+        Ok(())
+    };
     let mut checked = Checked::default();
     let lower = &mut checked.lower;
     let mut found = BTreeSet::new();
@@ -528,13 +582,13 @@ fn check_module<'a>(
             let kind = kind.unwrap_or_default();
             if mapping == "acmi" {
                 // A scalar node and a singleton nodes array both carry one
-                // logic bit. EEnet preserves that distinction in its shape.
+                // logic bit. norton_net preserves that distinction in its shape.
                 let width = width.max(1);
                 let crossing = match (actual, kind.last().copied()) {
                     ("inout", Some("wire")) if kind == ["wire"] => Crossing::Bidir,
-                    ("inout", Some("EEnet" | "interconnect")) => Crossing::EE2E,
-                    ("input" | "output", Some("EEnet")) => {
-                        return Err(format!("EEnet requires inout on {top}.{name}").into())
+                    ("inout", Some("norton_net" | "interconnect")) => Crossing::N2E,
+                    ("input" | "output", Some("norton_net")) => {
+                        return Err(format!("norton_net requires inout on {top}.{name}").into())
                     }
                     ("input", Some("real" | "realtime")) => Crossing::E2R,
                     ("output", Some("real" | "realtime")) => Crossing::R2E,
@@ -658,7 +712,8 @@ fn check_module<'a>(
                 ports = ports.get(comma + 1..).unwrap_or_default();
                 if let Some(index) = declared_index(port) {
                     let name = sv_name(port[index]);
-                    if !declared.insert(name) && mapped.contains_key(name) {
+                    if !declared.insert(name) && (mapped.contains_key(name) || inventory.is_some())
+                    {
                         return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
                     }
                     if !ansi {
@@ -668,7 +723,10 @@ fn check_module<'a>(
                         if matches!(port, [_] | [".", _, "(", _, ")"]) {
                             direct.insert(name);
                         }
-                        if mapped.contains_key(name) && !record_port_refs(&mut internal, name, port)
+                        if (inventory.is_some()
+                            || mapped.contains_key(name)
+                            || udn.contains_key(name))
+                            && !record_port_refs(&mut internal, name, port)
                         {
                             return Err(format!("COSIM-DIRECTION: empty alias {top}.{name}").into());
                         }
@@ -695,7 +753,12 @@ fn check_module<'a>(
                     }
                     let ic = kind.first() == Some(&"interconnect");
                     let dimension = tail.get(pos + 1..).unwrap_or_default();
+                    if let Some(ports) = &mut inventory {
+                        ports.record(name, direction, kind, dimension, parameters)?;
+                        continue;
+                    }
                     let mapping = mapped.get(name).map(|m| m.0);
+                    check_legacy_port(name, kind)?;
                     if let Some(leaf) = leaf.filter(|_| mapping.is_some()) {
                         if !dimension.is_empty() {
                             return Err(format!(
@@ -709,7 +772,7 @@ fn check_module<'a>(
                     // Check the same declaration and array bounds for dry-run
                     // inference and backend lowering. Only the latter edits SV.
                     let inferred_udn =
-                        mapping == Some("acmi") && (ic || kind.last() == Some(&"EEnet"));
+                        mapping == Some("acmi") && (ic || kind.last() == Some(&"norton_net"));
                     let size = udn
                         .get(name)
                         .copied()
@@ -732,34 +795,40 @@ fn check_module<'a>(
                             || !matches_shape(dimension, size, parameters)
                             || !matches!(
                                 kind,
-                                ["EEnet"] | ["zams_ee_pkg", ":", ":", "EEnet"] | ["interconnect"]
+                                ["norton_net"]
+                                    | ["zams_norton_pkg", ":", ":", "norton_net"]
+                                    | ["interconnect"]
                             )
                             || !found.insert(name)
                         {
-                            return Err(format!("COSIM-UDN-PORT: {top}.{name} requires matching inout EEnet or interconnect (scalar or [0:N-1])").into());
+                            return Err(format!("COSIM-UDN-PORT: {top}.{name} requires matching inout norton_net or interconnect (scalar or [0:N-1])").into());
                         }
                         if inferred_udn {
                             validate_direction(name, direction, Some(kind), parameters)?;
                         } else if portable || size > 0 {
                             let inputs = if portable {
-                                lower::eenet(name, size, body, module, lower, &mut locals)?
+                                lower::norton_net(name, size, body, module, lower, &mut locals)?
                             } else {
                                 array_inputs(name, size, module, &mut locals)?
                             };
                             lower::replace(lower, port, inputs);
                             lowered = true;
                         } else if inherited && (ic || lowered) {
-                            lower.push((port[0], format!("inout zams_ee_pkg::EEnet {name}")));
+                            lower.push((
+                                port[0],
+                                format!("inout zams_norton_pkg::norton_net {name}"),
+                            ));
                             lowered = true;
                         } else if ic {
                             let direction = if port == tail { "inout " } else { "" };
-                            lower.push((kind[0], format!("{direction}zams_ee_pkg::EEnet")));
+                            lower
+                                .push((kind[0], format!("{direction}zams_norton_pkg::norton_net")));
                             lowered = true;
                         }
                     } else {
                         if mapping.is_some() && dimension.starts_with(&["["]) {
                             return Err(format!(
-                                "COSIM-WIDTH: unpacked port {top}.{name} requires EEnet"
+                                "COSIM-WIDTH: unpacked port {top}.{name} requires norton_net"
                             )
                             .into());
                         }
@@ -789,9 +858,6 @@ fn check_module<'a>(
                 lower.push((*semi, format!(";\n{locals}")));
             }
         }
-        if let Some(name) = udn.keys().find(|name| !found.contains(name.as_str())) {
-            return Err(format!("COSIM-UDN-PORT: missing ANSI port {top}.{name}").into());
-        }
         if let Some(name) = mapped.keys().find(|name| !declared.contains(**name)) {
             let code = if mapped[name].0 == "inout" {
                 "COSIM-INOUT"
@@ -805,13 +871,11 @@ fn check_module<'a>(
                 .unwrap_or_default();
             return Err(format!("{code}: missing mapped port {top}.{name}{hint}").into());
         }
-        if internal.is_empty() {
-            return Ok(checked);
-        }
         // Only module-scope port declarations count. Task/function formals
         // may reuse a DUT port's name with a different direction.
         // Non-ANSI ports can split the direction and data declarations
         // (output y; real y;). Resolve both before choosing the adapter.
+        let mut rest = if internal.is_empty() { &[][..] } else { rest };
         let mut directions = BTreeMap::new();
         let mut real_data = BTreeSet::new();
         let mut block_depth = 0usize;
@@ -865,11 +929,16 @@ fn check_module<'a>(
                             if pos > 0 {
                                 kind = &decl[..pos];
                             }
-                            if internal.contains_key(name) && decl.get(pos + 1) == Some(&"[") {
-                                return Err(format!(
-                                    "COSIM-WIDTH: unsupported unpacked port {top}.{name}"
-                                )
-                                .into());
+                            if let Some(externals) = internal.get(name) {
+                                for &external in externals {
+                                    check_legacy_port(external, kind)?;
+                                }
+                                if decl.get(pos + 1) == Some(&"[") {
+                                    return Err(format!(
+                                        "COSIM-WIDTH: unsupported unpacked port {top}.{name}"
+                                    )
+                                    .into());
+                                }
                             }
                             if matches!(word, "real" | "realtime") {
                                 real_data.insert(name);
@@ -892,6 +961,9 @@ fn check_module<'a>(
                 _ => (),
             }
         }
+        if let Some(name) = udn.keys().find(|name| !found.contains(name.as_str())) {
+            return Err(format!("COSIM-UDN-PORT: missing ANSI port {top}.{name}").into());
+        }
         for (name, externals) in internal {
             let Some(&(direction, kind)) = directions.get(name) else {
                 return Err(format!(
@@ -908,6 +980,12 @@ fn check_module<'a>(
                 } else {
                     Some(kind)
                 };
+                if let Some(ports) = &mut inventory {
+                    let kind = kind
+                        .ok_or_else(|| format!("unsupported port expression {top}.{external}"))?;
+                    ports.record(external, direction, kind, &[], parameters)?;
+                    continue;
+                }
                 let mapping = mapped[external].0;
                 if mapping == "inout"
                     || (mapping == "acmi" && matches!(direction, "inout" | "interconnect"))
@@ -952,8 +1030,8 @@ fn branch_end(words: &[&str]) -> usize {
 // Include typed variables, nets and struct-returning functions, even when
 // the constructors occur in separate statements from the selection.
 fn struct_names<'a>(words: &[&'a str]) -> BTreeSet<&'a str> {
-    let mut types = BTreeSet::from(["EEstruct", "EEnet", "interconnect"]);
-    let mut names = BTreeSet::from(["ee_thv", "ee_isrc", "ee_host", "EEresolv"]);
+    let mut types = BTreeSet::from(["norton_t", "norton_net", "interconnect"]);
+    let mut names = BTreeSet::from(["norton_thv", "norton_isrc", "norton_host", "norton_resolve"]);
     for (i, word) in words.iter().enumerate() {
         if !types.contains(word) {
             continue;
@@ -1069,7 +1147,7 @@ fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Re
             {
                 return Ok(());
             }
-            return Err("COSIM-UDN-TERNARY: pass enable to ee_thv or ee_isrc instead of selecting struct drivers with ?:".into());
+            return Err("COSIM-UDN-TERNARY: pass enable to norton_thv or norton_isrc instead of selecting struct drivers with ?:".into());
         }
     }
     Ok(())
@@ -1180,7 +1258,6 @@ pub(super) fn infer<'a>(
     controller: Option<&super::controller::Controller>,
     names: impl Iterator<Item = (&'a str, usize)>,
 ) -> Result<BTreeMap<String, Crossing>> {
-    let top = flags.get("--top").ok_or("ACMI requires --top")?;
     let mut mapped = Mappings::new();
     for (name, size) in names {
         if mapped.insert(name, ("acmi", "", size)).is_some() {
@@ -1188,6 +1265,13 @@ pub(super) fn infer<'a>(
         }
     }
     let infer = |words: &[&str]| -> Result<_> {
+        let inferred;
+        let top = if let Some(top) = flags.get("--top") {
+            top
+        } else {
+            inferred = inventory::extract(words, None)?;
+            &inferred.top
+        };
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
     };
     if let Some(controller) = controller {
@@ -1328,6 +1412,7 @@ mod tests {
             ("[M-1:0]", Some(1)),
             ("[64 - 1 : 0]", Some(64)),
             ("[7:4]", Some(4)),
+            ("[-2:1]", Some(4)),
             ("[P-1:0]", None),
             ("[0-1:0]", None),
             ("[N-1:0][1:0]", None),
@@ -1339,6 +1424,16 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn packed_width_checks_the_span_of_large_indices() {
+        let max = usize::MAX;
+        let width = |range: &str| packed_width(&tokens(range), &[], false);
+        assert_eq!(width(&format!("[{max}:{max}]")), Some(1));
+        assert_eq!(width(&format!("[{max}:1]")), Some(max));
+        assert_eq!(width(&format!("[{max}:0]")), None);
+        assert_eq!(width(&format!("[-1:{max}]")), None);
     }
 
     #[test]
@@ -1473,24 +1568,24 @@ mod tests {
     #[test]
     fn struct_conditionals_are_checked_in_each_expression() {
         for src in [
-            "generate if (N == 1) assign p = (en ? ee_thv(1,v,r) : ee_isrc(0,i));",
-            "EEstruct a=ee_thv(1,v,r), b=ee_isrc(1,i); assign p = en ? a : b;",
-            "let a = ee_thv(1,v,r); let b = ee_isrc(1,i); assign pad = en ? a : b;",
-            "localparam a = ee_thv(1,v,r), b = ee_isrc(1,i); assign pad = en ? a : b;",
-            "typedef zams_ee_pkg::EEstruct driver; driver a, b; assign p = en ? (a) : b;",
-            "function automatic EEstruct f(); return en ? ee_isrc(1,i) : ee_host(v); endfunction",
-            "assign x = a ? b : c, p = wrap((en ? zams_ee_pkg::ee_thv(1,v,r) : other));",
-            "assign p = sel ? a ? b : c : zams_ee_pkg::ee_isrc(1, i);",
-            "assign p = f(3, a ? b[7:0] : (en ? ee_host(v) : c), 4);",
+            "generate if (N == 1) assign p = (en ? norton_thv(1,v,r) : norton_isrc(0,i));",
+            "norton_t a=norton_thv(1,v,r), b=norton_isrc(1,i); assign p = en ? a : b;",
+            "let a = norton_thv(1,v,r); let b = norton_isrc(1,i); assign pad = en ? a : b;",
+            "localparam a = norton_thv(1,v,r), b = norton_isrc(1,i); assign pad = en ? a : b;",
+            "typedef zams_norton_pkg::norton_t driver; driver a, b; assign p = en ? (a) : b;",
+            "function automatic norton_t f(); return en ? norton_isrc(1,i) : norton_host(v); endfunction",
+            "assign x = a ? b : c, p = wrap((en ? zams_norton_pkg::norton_thv(1,v,r) : other));",
+            "assign p = sel ? a ? b : c : zams_norton_pkg::norton_isrc(1, i);",
+            "assign p = f(3, a ? b[7:0] : (en ? norton_host(v) : c), 4);",
         ] {
             let err = reject_struct_conditionals(&tokens(src), None).unwrap_err();
             assert!(err.to_string().contains("COSIM-UDN-TERNARY"), "{src}");
         }
         for src in [
-            "localparam a=1, b=0; assign p = ee_thv(en ? a : b, v, r);",
-            "assign x = sel ? a : b, p = ee_isrc(1, a ? i : j);",
-            "EEnet p[0:1]; assign p[0] = ee_host(sel ? p[1].V : f(a, b));",
-            "assign p = f(a ? b : c, ee_thv(1,v,r));",
+            "localparam a=1, b=0; assign p = norton_thv(en ? a : b, v, r);",
+            "assign x = sel ? a : b, p = norton_isrc(1, a ? i : j);",
+            "norton_net p[0:1]; assign p[0] = norton_host(sel ? p[1].V : f(a, b));",
+            "assign p = f(a ? b : c, norton_thv(1,v,r));",
         ] {
             reject_struct_conditionals(&tokens(src), None).unwrap();
         }
@@ -1507,8 +1602,8 @@ mod tests {
             assert_eq!(
                 edits,
                 [
-                    ("interconnect", "inout zams_ee_pkg::EEnet".into()),
-                    ("q", "inout zams_ee_pkg::EEnet q".into()),
+                    ("interconnect", "inout zams_norton_pkg::norton_net".into()),
+                    ("q", "inout zams_norton_pkg::norton_net q".into()),
                 ]
             );
             let src = format!("module dut({dir} interconnect p, q); endmodule");
@@ -1525,13 +1620,13 @@ mod tests {
         assert_eq!(pin.reference.as_deref(), Some("ss"));
         assert_eq!(map.d2a_real[0].transition, 20. * crate::PS);
         let mapped = BTreeMap::new();
-        let scalar = tokens("module dut(inout EEnet p); endmodule");
+        let scalar = tokens("module dut(inout norton_net p); endmodule");
         assert!(check(&scalar, "dut", &mapped, &map.udn_shapes).is_err());
-        let array = tokens("module dut(inout EEnet p[0:0]); timeunit 1ps; endmodule");
+        let array = tokens("module dut(inout norton_net p[0:0]); timeunit 1ps; endmodule");
         let edits = check(&array, "dut", &mapped, &map.udn_shapes)?.lower;
         let (semi, body) = edits.last().unwrap();
         assert!(std::ptr::eq(*semi, array[array.len() - 2]));
-        assert!(body.contains("assign p[0] = zams_ee_pkg::ee_host"));
+        assert!(body.contains("assign p[0] = zams_norton_pkg::norton_host"));
         Ok(())
     }
 

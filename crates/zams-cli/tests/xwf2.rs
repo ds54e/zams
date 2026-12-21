@@ -136,7 +136,7 @@ fn rejects_length_preserving_corruption_in_constant_and_internal_bounds() {
 
 #[test]
 fn reads_original_checksum_free_layout() {
-    let mut file = b"XEZIMWF2".to_vec();
+    let mut file = b"ZAMSWF2\0".to_vec();
     for field in [1u32, 8192, 1] {
         file.extend(field.to_le_bytes());
     }

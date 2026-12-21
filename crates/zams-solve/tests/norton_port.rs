@@ -730,7 +730,7 @@ fn instantaneous_norton_checkpoint_retains_legacy_bytes() -> Result<()> {
     let bytes = image.as_bytes();
     assert_eq!(
         (bytes.len(), fnv1a(FNV_OFFSET, bytes)),
-        (762, 18_003_465_703_769_718_289)
+        (762, 16_205_380_517_295_319_897)
     );
     Ok(())
 }
@@ -980,7 +980,7 @@ fn legacy_deadband_words_and_checkpoint() -> Result<()> {
     );
     // The realized step cap changes the checkpoint and event times while
     // preserving the original published words above.
-    assert_eq!(checkpoint, 0x00bb7b75e7bba25f);
+    assert_eq!(checkpoint, 0xd74a98fb51912bf2);
     assert_eq!(event_log_hash(&batch), 0x716472487cc1cf2c);
     Ok(())
 }

@@ -44,6 +44,8 @@ For a [mixed hierarchy](../../docs/cosim.md#combine-spice-veryl-and-systemverilo
 pass each SV file with `--sv-source` and the Veryl files or project as
 positional arguments. Either language can define the top.
 
+## Default V1 transport
+
 The [runner core](../zams-cosim-runner-core/README.md) defines the event
 bridge, split samples and standalone command format. Bind packed digital
 inputs and outputs of 1–64 bits. Use scalar top-level triggers. Celox also
@@ -61,3 +63,41 @@ Standalone restore recompiles a fresh instance and replays the input levels,
 checking every recorded DRIVE. The checkpoint identifies the backend,
 ordered source contents, optional manifest, language, top and port layout.
 Use deterministic RTL with all inputs supplied through the ports.
+
+## Opt in to V2
+
+`--protocol` prints `ZAMS_COSIM_RUNNER_V1` for the current Zams CLI.
+`--protocol-v2` and `--v2 --protocol` print `ZAMS_COSIM_RUNNER_V2`.
+Select the typed stream with `--v2` or `--protocol-version 2`. The same
+options work with SV, Veryl and mixed designs.
+
+```sh
+cargo run --offline --locked -- --v2 -s Boundary tests/hdl/boundary.sv \
+  --a2d data:8 --a2d sample:real --a2d g_in,i_in:norton_net \
+  --d2a mirror:8 --d2a copy_sample:real --d2a g_out,i_out:norton_net
+```
+
+Connect with runner-core's [`BridgeV2::connect`](../zams-cosim-runner-core/src/bridge.rs).
+The runner offers `four_state`, `real_ports` and `norton_net` (flags `0x07`).
+Request the features you use. A Norton pair requires only `norton_net`.
+V2 checkpoints are unavailable. The host sends one
+[`FrameV2::Sense`](../zams-cosim-runner-core/src/wire_v2.rs) per delivery,
+with strictly increasing ticks. The runner settles, commits coincident edges
+and settles again, then replies with one `Drive` at the same tick. Close stdin
+between frames to finish. The host schedules all deliveries, including when
+passing `--stdio` or `--event`. V1 OPEN, ACK and journal commands do not apply.
+
+Without bindings, each direction uses declaration order. SV `real` ports
+default to `Real` and packed ports to `Logic`. To override a direction, repeat
+`--a2d` for every input or `--d2a` for the desired outputs in wire order.
+Use each physical pin at most once.
+
+| Binding | One V2 value |
+| --- | --- |
+| `PORT:WIDTH` | Packed logic with matching width, including multiword vectors. Celox uses the wire's aval and bval polarity for both frontends. Only four-state data inputs accept X/Z. Clock and reset triggers must be known. |
+| `PORT:real` | One finite binary64 value. Use this binding for Veryl `f64` (Celox reports the type as `Other`) or a packed 64-bit carrier. |
+| `G,I:norton_net` | One pair of binary64 ports in conductance (S), injected current (A) order. Conductance must be nonnegative. This transports a Norton contribution through two unidirectional ports. Celox does not resolve SV inout nettypes. |
+
+Binary64 transfer preserves all finite bit patterns, including subnormals and
+signed zeros. The runner rejects masked binary64 outputs, unnegotiated values
+and malformed frames before sending a drive.

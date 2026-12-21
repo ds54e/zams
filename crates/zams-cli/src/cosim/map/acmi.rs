@@ -26,12 +26,14 @@ pub(super) struct Cards<'a> {
     pub defaults: &'a Settings,
     pub rules: &'a BTreeMap<String, Settings>,
     pub domains: &'a Domains,
+    pub v2: bool,
 }
 
 impl Cards<'_> {
     pub fn base(&self, scope: &str) -> Result<Electrical> {
         let card = self.config.map(|config| ie_for_scope(config, scope));
-        self.defaults.apply(Self::scoped(card), self.domains)
+        self.defaults
+            .apply(Self::scoped(card), self.domains, self.v2)
     }
 
     fn scoped(card: Option<IeCard>) -> Electrical {
@@ -136,11 +138,15 @@ impl Cards<'_> {
                 .map_err(|err| format!("connectmodule {module:?} on {name}: {err}"))?;
             e.module = Some(module.clone());
         }
-        e = self.defaults.apply(e, self.domains)?;
-        if let Some(rule) = rule {
-            e = rule.apply(e, self.domains)?;
+        Ok((e, owners))
+    }
+
+    fn settings(&self, binding: &Binding, name: &str, mut e: Electrical) -> Result<Electrical> {
+        e = self.defaults.apply(e, self.domains, self.v2)?;
+        if let Some(rule) = self.rule(binding, name)? {
+            e = rule.apply(e, self.domains, self.v2)?;
         }
-        Ok((binding.settings.apply(e, self.domains)?, owners))
+        binding.settings.apply(e, self.domains, self.v2)
     }
 
     // Real ports borrow IE resistance through resolve() but never need a supply.
@@ -150,9 +156,13 @@ impl Cards<'_> {
         sense: bool,
         islands: &BTreeMap<String, String>,
     ) -> Result<(Electrical, Vec<String>)> {
-        let (mut e, owners) =
+        let (base, owners) =
             self.resolve(&port.binding, &port.name, &port.nodes, Some(sense), islands)?;
-        if e.supply == Some(Supply::Auto) && e.mapped != [true; 2] && !self.domains.is_empty() {
+        let mut e = self.settings(&port.binding, &port.name, base.clone())?;
+        if (e.supply == Some(Supply::Auto) || self.v2 && e.supply.is_none())
+            && e.mapped != [true; 2]
+            && !self.domains.is_empty()
+        {
             // Select once per owning deck. Preserve the LSB-first pin order
             // even if a bus visits a deck more than once.
             let mut by_owner = BTreeMap::new();
@@ -163,24 +173,42 @@ impl Cards<'_> {
                     None => self.owner_of(port.island(), node, islands)?,
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) = by_owner.entry(owner) {
-                    let pair = self.auto_domain(port, &e, owner, islands)?;
-                    entry.insert(std::array::from_fn(|i| {
-                        if e.mapped[i] {
-                            e.rails[i].clone()
-                        } else {
-                            pair[i].clone()
-                        }
-                    }));
+                    let (name, domain) = self.auto_domain(port, &e, owner, islands)?;
+                    let mut selected = base.clone();
+                    selected.domain = Some(name.clone());
+                    domain.apply(&mut selected)?;
+                    let selected = self.settings(&port.binding, &port.name, selected)?;
+                    entry.insert(selected);
                 }
                 bits.push(owner);
             }
-            e.rails.clone_from(&by_owner[&bits[0]]);
+            e = by_owner[&bits[0]].clone();
             if by_owner.len() > 1 {
+                if by_owner.values().any(|other| {
+                    other.ie != e.ie || other.supply != e.supply || other.mode != e.mode
+                }) {
+                    return Err(format!(
+                        "port {} spans domains with different IE defaults",
+                        port.name
+                    )
+                    .into());
+                }
                 e.bit_rails = bits
-                    .into_iter()
-                    .map(|owner| by_owner[&owner].clone())
+                    .iter()
+                    .map(|owner| by_owner[owner].rails.clone())
+                    .collect();
+                e.bit_domains = bits
+                    .iter()
+                    .map(|owner| by_owner[owner].domain.clone())
                     .collect();
             }
+        }
+        if !matches!(e.mode, Mode::Logic | Mode::Auto) {
+            return Err(format!(
+                "COSIM-MODE: logic port {} conflicts with {:?}",
+                port.name, e.mode
+            )
+            .into());
         }
         Ok((e, owners))
     }
@@ -191,7 +219,7 @@ impl Cards<'_> {
         e: &Electrical,
         island: Option<&str>,
         islands: &BTreeMap<String, String>,
-    ) -> Result<&[String; 2]> {
+    ) -> Result<(&String, &Domain)> {
         let scope = port.instance().unwrap_or(self.scope);
         // Use the pin's local namespace for *both* declared and mapped rails.
         // A dotted rail may be a real hierarchical node, even if its first
@@ -231,14 +259,15 @@ impl Cards<'_> {
         let keys = parents
             .chain(scope.rsplit('.'))
             .chain(island.filter(|s| !s.is_empty()));
-        for pair in keys
-            .filter_map(|key| self.domains.get(key))
-            .chain(self.domains.values().filter(|_| self.domains.len() == 1))
+        for (name, domain) in keys
+            .filter_map(|key| self.domains.get_key_value(key))
+            .chain(self.domains.iter().filter(|_| self.domains.len() == 1))
         {
-            if (e.mapped[0] || identity(&pair[0])?.is_some())
+            let pair = &domain.rails;
+            if (e.mapped[0] || domain.volts.is_some() || identity(&pair[0])?.is_some())
                 && (e.mapped[1] || identity(&pair[1])?.is_some())
             {
-                return Ok(pair);
+                return Ok((name, domain));
             }
         }
 
@@ -252,23 +281,158 @@ impl Cards<'_> {
                 port.name, self.domains.keys().collect::<Vec<_>>()
             )
         };
-        for pair in self.domains.values() {
+        for (name, domain) in self.domains {
+            let pair = &domain.rails;
             let rails = [identity(&pair[0])?, identity(&pair[1])?];
             if (0..2).any(|i| rails[i].is_none() || (e.mapped[i] && rails[i] != mapped[i])) {
                 continue;
             }
+            let mut params = Electrical::default();
+            domain.apply(&mut params)?;
+            let key = (rails, params.supply, params.ie, params.mode);
             if let Some((_, first)) = &candidate {
-                if first != &rails {
+                if first != &key {
                     return Err(error("ambiguous").into());
                 }
             } else {
-                candidate = Some((pair, rails));
+                candidate = Some(((name, domain), key));
             }
         }
         candidate
             .map(|(pair, _)| pair)
             .ok_or_else(|| error("no compatible domain for").into())
     }
+}
+
+// Only discover names and shapes here. The normal ACMI pass still validates
+// the selected top, widths, directions, wire pads and Norton declarations.
+fn top_ports(src: &str, top: &str) -> Result<Option<BTreeMap<String, usize>>> {
+    let mut rest = src;
+    let mut words = Vec::new();
+    let mut found = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").ok_or("unterminated SV comment")?.1;
+        } else if let Some(string) = rest.strip_prefix('"') {
+            let mut chars = string.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => break,
+                    _ => (),
+                }
+            }
+            rest = chars.as_str();
+        } else {
+            let len = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
+                .filter(|&n| n != 0)
+                .unwrap_or_else(|| rest.chars().next().unwrap().len_utf8());
+            let (word, tail) = rest.split_at(len);
+            rest = tail;
+            if found && word == ";" {
+                break;
+            }
+            words.push(word);
+            if words.ends_with(&["module", top]) || words.ends_with(&["macromodule", top]) {
+                found = true;
+                words.clear();
+            }
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let error = || {
+        format!(
+            "COSIM-AUTO-CONNECT: expected simple top ports with literal zero-based ranges on {top}"
+        )
+    };
+    let mut header = words.as_slice();
+    if let ["#", "(", params @ ..] = header {
+        let mut depth = 1;
+        let end = params
+            .iter()
+            .position(|&word| {
+                match word {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    _ => (),
+                }
+                depth == 0
+            })
+            .ok_or_else(error)?;
+        header = &params[end + 1..];
+    }
+    let ["(", declarations @ .., ")"] = header else {
+        return Err(error().into());
+    };
+    let mut ports = BTreeMap::new();
+    let mut packed = 0;
+    for declaration in declarations.split(|w| *w == ",") {
+        let range = |n: &str| -> Result<usize> {
+            n.parse::<usize>()
+                .ok()
+                .filter(|&n| n < 65536)
+                .map(|n| n + 1)
+                .ok_or_else(|| error().into())
+        };
+        let (prefix, name, unpacked) = match declaration {
+            [prefix @ .., name, "[", "0", ":", n, "]"] => (prefix, *name, range(n)?),
+            [prefix @ .., name] => (prefix, *name, 0),
+            _ => return Err(error().into()),
+        };
+        identifier(name)?;
+        if !prefix.is_empty() {
+            let kind;
+            (kind, packed) = match prefix {
+                [kind @ .., "[", n, ":", "0", "]"] => (kind, range(n)?),
+                _ => (prefix, 0),
+            };
+            if kind
+                .iter()
+                .any(|w| matches!(*w, "[" | "]" | "(" | ")" | "=" | "." | "`"))
+            {
+                return Err(error().into());
+            }
+        }
+        if ports
+            .insert(name.to_owned(), packed.max(unpacked))
+            .is_some()
+        {
+            return Err(format!("COSIM-AUTO-CONNECT: ambiguous port {top}.{name}").into());
+        }
+    }
+    Ok(Some(ports))
+}
+
+pub(super) fn discover(
+    flags: &crate::cosim::Flags,
+    includes: &[std::path::PathBuf],
+    controller: Option<&crate::cosim::controller::Controller>,
+) -> Result<BTreeMap<String, usize>> {
+    let top = flags.get("--top").ok_or("auto_connect requires --top")?;
+    if let Some(controller) = controller {
+        return top_ports(&controller.interface()?, top)?
+            .ok_or_else(|| format!("missing top {top}").into());
+    }
+    let mut selected = None;
+    for path in crate::cosim::sv_files(flags, includes)?.sources {
+        if let Some(ports) = top_ports(&std::fs::read_to_string(&path)?, top)? {
+            if selected.replace(ports).is_some() {
+                return Err(format!("COSIM-AUTO-CONNECT: ambiguous top {top}").into());
+            }
+        }
+    }
+    selected.ok_or_else(|| format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into())
 }
 
 pub(super) struct Pin {
@@ -283,6 +447,23 @@ pub(super) struct Pin {
 }
 
 impl Pin {
+    pub(super) fn settings(&self) -> &Settings {
+        &self.binding.settings
+    }
+
+    pub fn synthesized(array: bool, name: String, nodes: Vec<String>) -> Self {
+        Self {
+            name,
+            nodes,
+            array,
+            split: None,
+            binding: Binding::default(),
+            resistance: None,
+            logic_only: None,
+            options: PadOptions::default(),
+        }
+    }
+
     pub fn parse(j: &mut Json<'_>) -> Result<Self> {
         let (mut name, mut nodes, mut resistance, mut logic_only) = (None, None, None, None);
         let (mut out, mut oe, mut input) = (None, None, None);
@@ -306,7 +487,17 @@ impl Pin {
                 "r_ohm" => resistance = Some(j.resistance()?),
                 _ if options.field(key, j)? => (),
                 _ => {
-                    if !matches!(key, "instance" | "island" | "rule") {
+                    if !matches!(
+                        key,
+                        "instance"
+                            | "island"
+                            | "rule"
+                            | "domain"
+                            | "mode"
+                            | "norton_net"
+                            | "r_on"
+                            | "r_off"
+                    ) {
                         logic_only = Some(key.to_owned());
                     }
                     binding.field(key, j)?;
@@ -425,12 +616,12 @@ impl Pin {
         if let Some(key) = logic_only {
             return Err(format!("logic field {key} on {kind:?} port {name}").into());
         }
-        if kind != Crossing::EE2E && nodes.len() != 1 {
+        if kind != Crossing::N2E && nodes.len() != 1 {
             return Err(format!("real port {name} requires one node").into());
         }
         let mut binding = binding;
         binding.scope_pin(cards.scope, &name);
-        // Only a voltage driver without r_ohm consumes the IE model. EEnet
+        // Only a voltage driver without r_ohm consumes the IE model. norton_net
         // array elements have independent Norton stamps, so differing cards
         // on their owning decks cannot make the array ambiguous.
         let node = nodes[0].clone();
@@ -441,6 +632,38 @@ impl Pin {
         {
             return Err(format!(
                 "connectmodule {module:?} on {name}: direction or discipline mismatch"
+            )
+            .into());
+        }
+        let (mut base, owners) = if kind == Crossing::R2E && resistance.is_none() {
+            cards.resolve(&binding, &name, &nodes, None, &map.islands)?
+        } else {
+            (Electrical::default(), vec![])
+        };
+        // A unique v2 domain also supplies defaults for inferred real pins.
+        // There is no rail lookup for real inputs or Norton arrays.
+        if cards.v2
+            && cards.domains.len() == 1
+            && cards.defaults.domain.is_none()
+            && cards
+                .rule(&binding, &name)?
+                .is_none_or(|r| r.domain.is_none())
+            && binding.settings.domain.is_none()
+        {
+            let (key, domain) = cards.domains.first_key_value().unwrap();
+            base.domain = Some(key.clone());
+            domain.apply(&mut base)?;
+        }
+        let resolved = cards.settings(&binding, &name, base)?;
+        let actual = if kind == Crossing::N2E {
+            Mode::Norton
+        } else {
+            Mode::Real
+        };
+        if resolved.mode != Mode::Auto && resolved.mode != actual {
+            return Err(format!(
+                "COSIM-MODE: {kind:?} port {name} conflicts with {:?}",
+                resolved.mode
             )
             .into());
         }
@@ -455,19 +678,11 @@ impl Pin {
             );
             return Ok(());
         }
-        let mut ie_owner = None;
+        let ie_owner = owners.into_iter().next();
         let source = if kind == Crossing::R2E {
-            let resistance = if let Some(r) = resistance {
-                r
-            } else {
-                let (resolved, owners) =
-                    cards.resolve(&binding, &name, &nodes, None, &map.islands)?;
-                ie_owner = owners.into_iter().next();
-                resolved.ie.model.rhi
-            };
             Source::Voltage {
                 port: name.clone(),
-                resistance,
+                resistance: resistance.unwrap_or(resolved.ie.model.rhi),
             }
         } else {
             Source::Norton {

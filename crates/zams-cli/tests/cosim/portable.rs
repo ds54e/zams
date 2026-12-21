@@ -53,7 +53,7 @@ endmodule"#;
 
 #[test]
 fn portable_array_matches_native_norton_words_and_restart() {
-    use zams_solve::{EEDriver, EEnet};
+    use zams_solve::{NortonDriver, NortonNet};
     let b = Bench::new();
     b.put("dut.sp", "pads\nRp p 0 4\nRq q 0 1\n.tran 1p 12p\n.end\n");
     b.put(
@@ -63,25 +63,25 @@ fn portable_array_matches_native_norton_words_and_restart() {
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module sar #(parameter N=2)(inout EEnet pad[0:N-1]);
+import zams_norton_pkg::*;
+module sar #(parameter N=2)(inout norton_net pad[0:N-1]);
     reg en = 1;
-    assign pad[0] = ee_thv(en, 1.0, 4.0);
-    assign pad[1] = ee_isrc(1, 1e16);
-    assign pad[1] = zams_ee_pkg::ee_isrc(en, 1e-12);
-    assign pad[1] = ee_isrc(1, -1e16);
-    assign pad[1] = ee_thv(0, 0.0, -1.0);
+    assign pad[0] = norton_thv(en, 1.0, 4.0);
+    assign pad[1] = norton_isrc(1, 1e16);
+    assign pad[1] = zams_norton_pkg::norton_isrc(en, 1e-12);
+    assign pad[1] = norton_isrc(1, -1e16);
+    assign pad[1] = norton_thv(0, 0.0, -1.0);
     initial begin
         #3 $display("read %g %g %g", pad[0].V, pad[0].G, pad[1].J);
         #4 en <= 0;
     end
 endmodule"#,
     );
-    let reference = EEnet::resolve(&[
-        EEDriver::Host(0.5),
-        EEDriver::Current(-1e16),
-        EEDriver::Current(1e16),
-        EEDriver::Current(1e-12),
+    let reference = NortonNet::resolve(&[
+        NortonDriver::Host(0.5),
+        NortonDriver::Current(-1e16),
+        NortonDriver::Current(1e16),
+        NortonDriver::Current(1e-12),
     ])
     .unwrap();
     for mode in ["sampled", "event"] {
@@ -129,7 +129,11 @@ fn portable_invalid_active_drivers_cannot_publish() {
     let b = Bench::new();
     b.put("dut.sp", "pad\nRp p 0 4\n.tran 1p 12p\n.end\n");
     b.put("map.json", r#"{"acmi":[{"port":"pad","node":"p"}]}"#);
-    for drive in ["ee_isrc(1'bx,1.0)", "ee_thv(1,1.0,0.0)", "ee_host(0.0)"] {
+    for drive in [
+        "norton_isrc(1'bx,1.0)",
+        "norton_thv(1,1.0,0.0)",
+        "norton_host(0.0)",
+    ] {
         b.put(
             "dut.sv",
             &format!("module sar(inout interconnect pad); assign pad = {drive}; endmodule"),
@@ -213,11 +217,11 @@ fn portable_scalar_eenet_matches_packed_io_real_through_partial_and_full_release
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
-module sar(inout EEnet pad);
+import zams_norton_pkg::*;
+module sar(inout norton_net pad);
     reg src = 1, sink = 1;
-    assign pad = ee_thv(src, 2.0, 4.0);
-    assign pad = ee_isrc(sink, -0.125);
+    assign pad = norton_thv(src, 2.0, 4.0);
+    assign pad = norton_isrc(sink, -0.125);
     initial begin
         #2 $display("both %g %g %g", pad.V, pad.G, pad.J);
         #1 src = 0;

@@ -73,7 +73,7 @@ pub use netlist::{
     scale_decimal, DcSweep, ModelCard, NoiseSweep, SensAnalysis, SensOutput, SpiceConditions,
     SpiceDeck, SpiceElement, SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
 };
-pub use sparse_lu::SparseLuMode;
+pub use sparse_lu::{SparseLuMode, StructuralSingularity};
 pub use zams_api as api;
 
 pub type Result<T> = std::result::Result<T, api::AmsError>;

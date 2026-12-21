@@ -12,7 +12,7 @@ pub use prune::TreeSpan;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 type Result<T> = io::Result<T>;
-const MAGIC: &[u8; 8] = b"XEZIMWF2";
+pub const MAGIC: &[u8; 8] = b"ZAMSWF2\0";
 const LEGACY_END: &[u8; 8] = b"XWF2END!";
 const BLOCK_END: &[u8; 8] = b"XWF2FNV!";
 const END: &[u8; 8] = b"XWF2MET!";
@@ -444,7 +444,10 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Self> {
         input.seek(SeekFrom::Start(0))?;
         if &bytes::<8>(&mut input)? != MAGIC {
-            return Err(invalid());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported waveform header, expected ZAMSWF2 (.zwf). Regenerate the recording with Zams",
+            ));
         }
         let columns =
             usize::try_from(u32::from_le_bytes(bytes(&mut input)?)).map_err(|_| invalid())?;

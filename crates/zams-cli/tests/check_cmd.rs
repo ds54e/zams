@@ -45,7 +45,7 @@ impl Fixture {
     }
 
     fn reject(&self, args: &[&str]) {
-        let result = self.invoke(&[&["check"], args].concat(), 1);
+        let result = self.invoke(&[&["check"], args].concat(), 2);
         let err = String::from_utf8(result.stderr).unwrap();
         assert!(result.stdout.is_empty(), "{args:?} {err}");
         assert!(
@@ -81,6 +81,10 @@ fn check_help_lists_both_modes_and_gates() {
         "--osdi PATH",
         "--golden-csv FILE",
         "--max-abs-v VOLTS",
+        "--max-abs-a AMPS",
+        "schema_version 2",
+        "COMPLETED",
+        "INCONCLUSIVE",
         "--preset cx|ax|mx",
         "golden_csv",
         "--incremental",
@@ -96,10 +100,10 @@ fn check_help_lists_both_modes_and_gates() {
 fn single_deck_default_probes_and_bad_probe() {
     let dir = Fixture::new();
     let output = dir.check(&["--netlist", "divider.sp"], 0);
-    assert!(output.contains("PASS divider") && output.contains("csv_sha256="));
+    assert!(output.contains("COMPLETED divider") && output.contains("csv_sha256="));
     let output = dir.check(
         &["--netlist", "divider.sp", "--probe", "v(unknown)", "--json"],
-        1,
+        5,
     );
     assert!(output.contains(r#""passed":false,"total":1,"failed":1"#));
     assert!(output.contains(r#""status":"INCONCLUSIVE""#));
@@ -159,9 +163,11 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
         "--preset",
         "ax",
     ];
-    let csv = dir.invoke(&[&["sim"][..], &args].concat(), 0).stdout;
+    let sim = dir.invoke(&[&["sim"][..], &args].concat(), 0);
+    assert!(sim.stderr.is_empty(), "{sim:?}");
+    assert!(sim.stdout.starts_with(b"time_s,v(in),v(out)\n"));
     let path = dir.0.join("gold.csv");
-    fs::write(&path, csv).unwrap();
+    fs::write(&path, sim.stdout).unwrap();
     let digest = zams_osdi::OsdiLibrary::file_sha256(&path).unwrap();
     let output = dir.invoke(
         &[
@@ -180,13 +186,7 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
         .concat(),
         0,
     );
-    assert_eq!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .matches("sim tstop=")
-            .count(),
-        2
-    );
+    assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with(r#"{"schema_version":1,"#));
     let report = json::parse(&text);
@@ -277,7 +277,7 @@ fn golden_sweep_coordinates_are_independent_of_voltage_tolerance_and_determinism
     dir.write("sweep.csv", csv);
     dir.check(&args, 0);
     dir.write("sweep.csv", &csv.replace("4,2e-9", "4.0001,2e-9"));
-    let text = dir.check(&args, 1);
+    let text = dir.check(&args, 5);
     assert!(text.contains(r#""status":"INCONCLUSIVE""#));
     assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":true"#));
 }
@@ -296,7 +296,7 @@ fn golden_grid_and_samples_fail_closed() {
         "time_s,v(out),v(out)\n1e-9,1,1\n2e-9,1,1\n",
     ] {
         dir.write("bad.csv", csv);
-        dir.check(
+        let text = dir.check(
             &[
                 "--netlist",
                 "divider.sp",
@@ -305,8 +305,9 @@ fn golden_grid_and_samples_fail_closed() {
                 "--golden-csv",
                 "bad.csv",
             ],
-            1,
+            5,
         );
+        assert!(text.contains("INCONCLUSIVE"), "{csv} {text}");
     }
 }
 
@@ -322,24 +323,24 @@ load (a 0) resistor r=1k
 run tran step=1n stop=2n
 ",
     );
-    dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.01\n2e-9,1\n");
+    dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.001\n2e-9,1\n");
     dir.write(
         "cases/list.json",
-        r#"{"schema_version":1,"cases":[
-        {"name":"z","netlist":"../divider.sp","golden_csv":"tt.csv","max_abs_v":0.02},
+        r#"{"schema_version":2,"cases":[
+        {"name":"z","netlist":"../divider.sp","golden_csv":"tt.csv","max_abs_v":0.002},
         {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"mx"}
     ]}"#,
     );
     let args = ["--manifest", "cases/list.json", "--threads", "2", "--json"];
     let text = dir.check(&args, 0);
-    assert!(text.contains(r#""passed":true,"total":2,"failed":0"#));
+    assert!(text.contains(r#""passed":true,"total":2,"failed":0,"completed":1"#));
     assert!(text.find(r#""name":"z""#).unwrap() < text.find(r#""name":"a\"b""#).unwrap());
     assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":null"#));
     dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.1\n2e-9,1\n");
     let text = dir.check(&args, 1);
     assert!(text.contains(r#""passed":false,"total":2,"failed":1"#));
     assert!(text.contains(r#""name":"z","status":"FAIL""#));
-    assert!(text.contains(r#""name":"a\"b","status":"PASS""#));
+    assert!(text.contains(r#""name":"a\"b","status":"COMPLETED""#));
 }
 
 #[test]
@@ -351,8 +352,6 @@ fn manifest_rejects_invalid_later_cases_before_running_any() {
         r#"{"name":"first","netlist":"divider.sp"}"#,
         r#"{"name":"bad","netlist":"divider.sp","other":true}"#,
         r#"{"name":"bad","netlist":"divider.sp","name":"other"}"#,
-        r#"{"name":"bad","netlist":"missing.sp"}"#,
-        r#"{"name":"bad","netlist":"divider.sp","golden_csv":"missing.csv"}"#,
         r#"{"name":"bad","netlist":"divider.sp","max_abs_v":0.1}"#,
         r#"{"name":"bad","netlist":"divider.sp","golden_csv":"ref.csv","max_abs_v":"0.1"}"#,
         r#"{"name":"bad","netlist":"divider.sp","golden_csv":"ref.csv","max_abs_v":-1}"#,
@@ -365,7 +364,7 @@ fn manifest_rejects_invalid_later_cases_before_running_any() {
     ] {
         dir.write(
             "list.json",
-            &format!(r#"{{"cases":[{{"name":"first","netlist":"divider.sp"}},{bad}]}}"#),
+            &format!(r#"{{"schema_version":2,"cases":[{{"name":"first","netlist":"divider.sp","golden_csv":"ref.csv"}},{bad}]}}"#),
         );
         dir.reject(&args);
     }
@@ -374,12 +373,25 @@ fn manifest_rejects_invalid_later_cases_before_running_any() {
         "{",
         r#"{"cases":[]}"#,
         r#"{"schema_version":2,"cases":[]}"#,
-        r#"{"cases":[{"name":"ok","netlist":"divider.sp"}],"extra":0}"#,
-        r#"{"cases":[{"name":"ok","netlist":"divider.sp"}]} trailing"#,
+        r#"{"cases":[{"name":"ok","netlist":"divider.sp"}]}"#,
+        r#"{"schema_version":2,"cases":[{"name":"ok","netlist":"divider.sp"}],"extra":0}"#,
+        r#"{"schema_version":2,"cases":[{"name":"ok","netlist":"divider.sp"}]} trailing"#,
     ] {
         dir.write("list.json", text);
         dir.reject(&args);
     }
+    // Missing files are per-case evidence errors in schema v2.
+    dir.write(
+        "list.json",
+        r#"{"schema_version":2,"cases":[
+        {"name":"valid","netlist":"divider.sp","golden_csv":"ref.csv"},
+        {"name":"deck","netlist":"missing.sp"},
+        {"name":"reference","netlist":"divider.sp","golden_csv":"missing.csv"}
+    ]}"#,
+    );
+    let text = dir.check(&args, 5);
+    assert!(text.contains(r#""name":"valid","status":"PASS""#));
+    assert_eq!(text.matches("INCONCLUSIVE").count(), 2);
 }
 
 #[test]
@@ -394,7 +406,7 @@ fn invalid_flags_do_not_run_a_partial_check() {
         ["--max-abs-v", "NaN"],
         ["--max-abs-v", "-1"],
         ["--threads", "0"],
-        ["--threads", "21"],
+        ["--threads", "257"],
         ["--determinism-threads", "1"],
         ["--determinism-threads", "1,1"],
         ["--determinism-threads", "1,0"],
@@ -486,7 +498,7 @@ fn incremental_manifest_midpoint_and_explicit_cut_preserve_full_golden_csv() {
     dir.write("gold.csv", "time_s,v(out)\n1e-9,1\n2e-9,1\n");
     dir.write(
         "list.json",
-        r#"{"cases":[
+        r#"{"schema_version":2,"cases":[
         {"name":"auto","netlist":"divider.sp","golden_csv":"gold.csv","max_abs_v":0},
         {"name":"early","netlist":"divider.sp","golden_csv":"gold.csv","prefix_time":5e-10},
         {"name":"midpoint","netlist":"divider.sp","golden_csv":"gold.csv","prefix_time":1e-9}
@@ -534,7 +546,7 @@ fn incremental_mx_rejects_negative_reltol() {
         "--preset",
         "mx",
     ];
-    let output = dir.invoke(&[&args[..], INCREMENTAL].concat(), 1);
+    let output = dir.invoke(&[&args[..], INCREMENTAL].concat(), 5);
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Newton tolerance"));
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""status":"INCONCLUSIVE""#));
 }
@@ -555,7 +567,7 @@ fn incremental_invalid_options_and_corrupt_checkpoint_fail_closed() {
     for bad in ["0", "-1", "NaN"] {
         dir.reject(&[&args[..], &["--prefix-time", bad]].concat());
     }
-    dir.check(&[&args[..], &["--prefix-time", "2e-9"]].concat(), 1);
+    dir.check(&[&args[..], &["--prefix-time", "2e-9"]].concat(), 5);
     dir.check(&args, 0);
     let file = checkpoints(&dir).pop().unwrap();
     for path in [file.with_extension("zcheck"), file] {
@@ -611,7 +623,7 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
     );
     dir.write(
         "list.json",
-        r#"{"prefix_time":5e-10,"cases":[
+        r#"{"schema_version":2,"prefix_time":5e-10,"cases":[
             {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"mx"}
         ]}"#,
     );

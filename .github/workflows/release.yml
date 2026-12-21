@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.11.0 or v0.11.0-rc.1" >&2
+            echo "Expected a release tag such as v0.12.0 or v0.12.0-rc.1" >&2
             exit 1
           fi
           rustup toolchain install 1.100.0 --profile minimal
@@ -100,11 +100,8 @@ jobs:
             bin="$RUNNER_TEMP/zams.exe"
           fi
           test "$("$bin" --version | tr -d '\r')" = "zams ${tag#v}"
-          "$bin" floquet --netlist crates/zams-cli/examples/floquet_rc.sp \
-            --period 1n --seam x3,x0 --cells 4 > "$RUNNER_TEMP/floquet.csv"
-          awk -F, 'NR == 1 { if ($6 != "growth_per_s") exit 1; next }
-                   NF != 6 || $6 + 0 >= 0 { exit 1 }
-                   END { if (NR != 17) exit 1 }' "$RUNNER_TEMP/floquet.csv"
+          "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
+          printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"
       - name: Build companion runners
         if: matrix.package == 'cosim-runners'
         shell: bash
@@ -113,6 +110,10 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
           cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
+      - name: Build pinned Xezim companion
+        if: matrix.package == 'cosim-runners' && matrix.platform.os == 'linux'
+        shell: bash
+        run: tools/zams-cosim-xezim/build.sh
       - name: Package and test the archived companion runners
         if: matrix.package == 'cosim-runners'
         shell: bash
@@ -127,9 +128,16 @@ jobs:
           cp "tools/zams-cosim-veryl/target/release/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
           cp "tools/zams-cosim-celox/target/release/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
           if [[ "$TARGET_OS" == "linux" ]]; then
+            cp "$RUNNER_TEMP/zams-xezim" bundle/
+            tools/zams-cosim-xezim/cache.sh --key > bundle/xezim-cache-key
+            mkdir -p bundle/LICENSES/xezim
+            cp "$RUNNER_TEMP/xezim-src/LICENSE" bundle/LICENSES/xezim/
             asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
             (cd bundle && tar -czf "../dist/$asset" *)
             tar -xzf "dist/$asset" -C unpacked
+            cmp "$RUNNER_TEMP/xezim-src/LICENSE" unpacked/LICENSES/xezim/LICENSE
+            banner=$(unpacked/zams-xezim -V)
+            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
           else
             asset="zams-cosim-runners-$tag-windows-$ARCH.zip"
             python -m zipfile -c "dist/$asset" bundle/*

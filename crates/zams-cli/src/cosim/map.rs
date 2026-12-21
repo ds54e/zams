@@ -22,13 +22,179 @@ fn port_path(name: &str) -> Result<()> {
     name.split('.').try_for_each(identifier)
 }
 
-type Domains = BTreeMap<String, [String; 2]>;
+// Match the whole terminal only. In particular, neither a hierarchy suffix
+// nor a bare decimal suffix ("data0") is a bus alias.
+fn match_key(name: &str) -> String {
+    let folded = name.to_ascii_lowercase();
+    if let Some((base, bit)) = folded.rsplit_once('_') {
+        if !base.is_empty() && !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("{base}[{bit}]");
+        }
+    }
+    folded
+}
+
+/// Map previously discovered top ports (0 = scalar, otherwise bus width) to
+/// ordered nodes. Keep SV spelling and return all problems before committing
+/// any pins. Explicit bindings have already been removed by the caller.
+pub(crate) fn synthesize_auto_connect<'a>(
+    ports: &BTreeMap<String, usize>,
+    nodes: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    use zams_cli::quote_json;
+
+    let ground = |key: &str| matches!(key, "0" | "gnd" | "vss");
+    let mut index = BTreeMap::<_, BTreeSet<_>>::new();
+    for node in nodes {
+        let key = match_key(node);
+        if !ground(&key) {
+            index.entry(key).or_default().insert(node);
+        }
+    }
+    let mut result = BTreeMap::new();
+    let mut issues = Vec::new();
+    let mut claimed = BTreeMap::<&str, String>::new();
+    for (name, &width) in ports {
+        if ground(&match_key(name)) {
+            continue;
+        }
+        let mut bits = Vec::new();
+        for i in 0..width.max(1) {
+            let port = if width == 0 {
+                name.clone()
+            } else {
+                format!("{name}[{i}]")
+            };
+            let key = match_key(&port);
+            let candidates = index.get(&key);
+            if let Some(set) = candidates.filter(|set| set.len() == 1) {
+                let node = *set.first().unwrap();
+                if let Some(first) = claimed.get(node) {
+                    issues.push(format!(
+                        r#"{{"code":"ambiguous","port":{},"node":{},"also_claimed_by":{}}}"#,
+                        quote_json(&port),
+                        quote_json(node),
+                        quote_json(first)
+                    ));
+                } else {
+                    claimed.insert(node, port);
+                    bits.push(node.to_owned());
+                }
+                continue;
+            }
+            let code = if candidates.is_some() {
+                "ambiguous"
+            } else {
+                "unmatched"
+            };
+            let names = candidates
+                .into_iter()
+                .flatten()
+                .map(|n| quote_json(n))
+                .collect::<Vec<_>>();
+            issues.push(format!(
+                r#"{{"code":"{code}","port":{},"candidates":[{}]}}"#,
+                quote_json(&port),
+                names.join(",")
+            ));
+        }
+        result.insert(name.clone(), bits);
+    }
+    if !issues.is_empty() {
+        return Err(format!("COSIM-AUTO-CONNECT: [{}]", issues.join(",")).into());
+    }
+    Ok(result)
+}
+
+type Domains = BTreeMap<String, Domain>;
+
+struct Domain {
+    rails: [String; 2],
+    volts: Option<f64>,
+    params: Parameters,
+}
+
+impl Domain {
+    fn parse(j: &mut Json<'_>) -> Result<Settings> {
+        let mut settings = Settings::default();
+        j.object(|key, j| match key {
+            "vdd" | "vss" | "vdd_node" | "vss_node" => settings.field(key, j),
+            _ => settings.parameter(key, j),
+        })?;
+        Ok(settings)
+    }
+
+    fn finish(settings: Settings, v2: bool) -> Result<Self> {
+        Ok(Self {
+            rails: [
+                settings.vdd.ok_or("domain requires vdd")?,
+                settings
+                    .vss
+                    .or_else(|| v2.then(|| "0".into()))
+                    .ok_or("domain requires vss")?,
+            ],
+            volts: settings.volts,
+            params: settings.params,
+        })
+    }
+
+    fn apply(&self, e: &mut Electrical) -> Result<()> {
+        e.set_vdd(&self.rails[0], self.volts);
+        e.rails[1].clone_from(&self.rails[1]);
+        self.params.apply(e, true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Auto,
+    Logic,
+    Real,
+    Norton,
+}
+
+// The short time keys are SI seconds. Keep them separate from the v1
+// picosecond overrides so no round trip through scaled units is needed.
+#[derive(Default, Clone)]
+struct Parameters {
+    ie: IeOverrides,
+    on: Option<f64>,
+    off: Option<f64>,
+    rise: Option<f64>,
+    fall: Option<f64>,
+    mode: Option<Mode>,
+}
+
+impl Parameters {
+    fn apply(&self, e: &mut Electrical, v2: bool) -> Result<()> {
+        if let Some(r) = self.on {
+            e.ie.model.rhi = r;
+            e.ie.model.rlo = r;
+        }
+        if let Some(r) = self.off {
+            e.ie.r_off = Some(r);
+            // In v1 this field was independent of logic Z. The v2 shorthand
+            // sets a finite release unless this layer supplies a specific rz.
+            if v2 {
+                e.ie.model.rz = r;
+            }
+        }
+        e.ie = self.ie.apply(e.ie)?;
+        e.ie.rise = self.rise.unwrap_or(e.ie.rise);
+        e.ie.fall = self.fall.unwrap_or(e.ie.fall);
+        e.mode = self.mode.unwrap_or(e.mode);
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Electrical {
     pub rails: [String; 2],
+    pub domain: Option<String>,
+    mode: Mode,
     // A packed bus shares IE parameters but its bits can use distinct live rails.
     bit_rails: Vec<[String; 2]>,
+    bit_domains: Vec<Option<String>>,
     // An explicit "vdd" or "0" must survive auto inference just like any other name.
     mapped: [bool; 2],
     pub ie: IeParams,
@@ -44,7 +210,10 @@ impl Default for Electrical {
     fn default() -> Self {
         Self {
             rails: ["vdd".into(), "0".into()],
+            domain: None,
+            mode: Mode::Auto,
             bit_rails: Vec::new(),
+            bit_domains: Vec::new(),
             mapped: [false; 2],
             ie: IeParams::default(),
             strict_thresholds: false,
@@ -62,8 +231,27 @@ impl Electrical {
         self.bit_rails.get(bit).unwrap_or(&self.rails)
     }
 
+    pub fn domain_for(&self, bit: usize) -> Option<&str> {
+        self.bit_domains.get(bit).unwrap_or(&self.domain).as_deref()
+    }
+
+    // A numeric map supply has no named high rail. A subsequent named vdd
+    // replaces it, while v1 rail names keep a fixed IE card's supply.
+    fn set_vdd(&mut self, name: &str, volts: Option<f64>) {
+        if let Some(volts) = volts {
+            self.supply = Some(Supply::Volts(volts));
+        } else if self.rails[0].is_empty() {
+            self.supply = Some(Supply::Auto);
+        }
+        name.clone_into(&mut self.rails[0]);
+    }
+
     fn declared_rails(&self) -> [Option<String>; 2] {
-        std::array::from_fn(|i| self.mapped[i].then(|| self.rails[i].clone()))
+        let mut rails = std::array::from_fn(|i| self.mapped[i].then(|| self.rails[i].clone()));
+        if matches!(self.supply, Some(Supply::Volts(_))) && self.rails[0].is_empty() {
+            rails[0] = None;
+        }
+        rails
     }
 }
 
@@ -76,11 +264,13 @@ struct Differential {
 
 #[derive(Default, Clone)]
 struct Settings {
+    v2_syntax: bool,
     module: Option<String>,
     domain: Option<String>,
     vdd: Option<String>,
     vss: Option<String>,
-    ie: IeOverrides,
+    params: Parameters,
+    volts: Option<f64>,
     differential: Differential,
 }
 
@@ -92,30 +282,89 @@ impl Settings {
             "vdiff_low" => self.differential.low = Some(j.finite()?),
             "vdiff_high" => self.differential.high = Some(j.finite()?),
             "domain" => self.domain = Some(j.string()?),
-            "vdd" | "vdd_node" => j.rail(&mut self.vdd)?,
-            "vss" | "vss_node" => j.rail(&mut self.vss)?,
-            _ => return self.ie.field(key, j),
+            "vdd" if !j.rest().starts_with('"') => {
+                self.v2_syntax = true;
+                let volts = j.finite()?;
+                if volts <= 0. || self.vdd.replace(String::new()).is_some() {
+                    return Err("vdd requires one positive voltage or rail name".into());
+                }
+                self.volts = Some(volts);
+            }
+            "vss" if !j.rest().starts_with('"') => {
+                self.v2_syntax = true;
+                if j.finite()? != 0. || self.vss.replace("0".into()).is_some() {
+                    return Err("vss requires ground (0) or a rail name".into());
+                }
+            }
+            "vdd" | "vdd_node" | "vss" | "vss_node" => {
+                let rail = if key.starts_with("vdd") {
+                    &mut self.vdd
+                } else {
+                    &mut self.vss
+                };
+                j.rail(rail)?;
+                if rail.as_ref().is_some_and(|name| name.trim().is_empty()) {
+                    return Err("empty supply rail name".into());
+                }
+            }
+            _ => return self.parameter(key, j),
         }
         Ok(())
     }
 
-    fn apply(&self, mut e: Electrical, domains: &Domains) -> Result<Electrical> {
+    fn parameter(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
+        match key {
+            "r_on" => self.params.on = Some(j.resistance()?),
+            "r_off" => self.params.off = Some(j.resistance()?),
+            "t_rise" => self.params.rise = Some(j.nonnegative()?),
+            "t_fall" => self.params.fall = Some(j.nonnegative()?),
+            "mode" | "norton_net" => {
+                let mode = if key == "norton_net" {
+                    if j.boolean()? {
+                        Mode::Norton
+                    } else {
+                        Mode::Logic
+                    }
+                } else {
+                    match j.string()?.as_str() {
+                        "auto" => Mode::Auto,
+                        "logic" => Mode::Logic,
+                        "real" => Mode::Real,
+                        "norton_net" | "norton" => Mode::Norton,
+                        _ => return Err("mode requires auto, logic, real or norton_net".into()),
+                    }
+                };
+                if self.params.mode.replace(mode).is_some() {
+                    return Err("choose one of mode or norton_net".into());
+                }
+            }
+            _ => {
+                self.v2_syntax |= key == "rz" && j.rest().starts_with('"');
+                return self.params.ie.field(key, j);
+            }
+        }
+        self.v2_syntax = true;
+        Ok(())
+    }
+
+    fn apply(&self, mut e: Electrical, domains: &Domains, v2: bool) -> Result<Electrical> {
         if let Some(name) = &self.domain {
-            e.rails = domains
+            let domain = domains
                 .get(name)
-                .ok_or_else(|| format!("unknown domain {name:?}"))?
-                .clone();
+                .ok_or_else(|| format!("unknown domain {name:?}"))?;
+            e.domain = Some(name.clone());
+            domain.apply(&mut e)?;
             e.mapped = [true; 2];
         }
         if let Some(dd) = &self.vdd {
-            e.rails[0].clone_from(dd);
+            e.set_vdd(dd, self.volts);
             e.mapped[0] = true;
         }
         if let Some(ss) = &self.vss {
             e.rails[1].clone_from(ss);
             e.mapped[1] = true;
         }
-        e.ie = self.ie.apply(e.ie)?;
+        self.params.apply(&mut e, v2)?;
         if let Some(name) = &self.differential.reference {
             e.differential.reference = Some(name.clone());
         }
@@ -483,6 +732,8 @@ pub(crate) struct Map {
     pub(super) controller: Option<super::controller::Controller>,
     vams: Vec<vams::Binding>,
     pub(super) source: String,
+    pub(super) v2: bool,
+    pub(super) auto_ports: BTreeSet<String>,
     pub(super) islands: BTreeMap<String, String>,
     // Each scalar UDN occupies one trailing Norton drive and voltage sense.
     pub(super) udn: usize,
@@ -643,11 +894,14 @@ impl Map {
     ) -> Result<Self> {
         let mut instance = None;
         let mut automatic = Vec::new();
+        let mut auto_connect = None;
         let mut declarations = Vec::new();
         let mut files = Vec::new();
         let mut map = Self {
             controller: None,
             source: src.into(),
+            v2: false,
+            auto_ports: BTreeSet::new(),
             vams: vec![],
             islands: BTreeMap::new(),
             udn: 0,
@@ -667,7 +921,7 @@ impl Map {
             io: vec![],
         };
         let mut defaults = Settings::default();
-        let mut domains = Domains::new();
+        let mut domains = BTreeMap::new();
         let mut rules = BTreeMap::new();
         let mut split = Vec::new();
         let mut wires = Vec::new();
@@ -678,13 +932,17 @@ impl Map {
             match key {
                 // v0.2.0 maps omitted this field. Match the integer token
                 // exactly so a rounded decimal cannot select a schema.
-                "schema_version" => {
-                    if !matches!(j.number(), Ok("1")) {
+                "schema_version" => match j.number() {
+                    Ok("1") => (),
+                    Ok("2") => map.v2 = true,
+                    _ => {
                         return Err(
-                            "unsupported connect map schema_version (expected integer 1)".into(),
-                        );
+                            "unsupported connect map schema_version (expected integer 1 or 2)"
+                                .into(),
+                        )
                     }
-                }
+                },
+                "auto_connect" => auto_connect = Some(j.boolean()?),
                 "instance" => instance = Some(acmi::instance(j)?),
                 "acmi" => automatic = j.array(acmi::Pin::parse)?,
                 "connectmodules" => files = j.array(Json::string)?,
@@ -704,23 +962,7 @@ impl Map {
                     }
                 }
                 "domains" => j.object(|name, j| {
-                    let mut rails = [None, None];
-                    j.object(|key, j| {
-                        let index = match key {
-                            "vdd" | "vdd_node" => 0,
-                            "vss" | "vss_node" => 1,
-                            _ => return Err(format!("unknown domain field {key:?}").into()),
-                        };
-                        j.rail(&mut rails[index])
-                    })?;
-                    let [dd, ss] = rails;
-                    domains.insert(
-                        name.to_owned(),
-                        [
-                            dd.ok_or("domain requires vdd")?,
-                            ss.ok_or("domain requires vss")?,
-                        ],
-                    );
+                    domains.insert(name.to_owned(), Domain::parse(j)?);
                     Ok(())
                 })?,
                 "rules" => j.object(|name, j| {
@@ -751,16 +993,34 @@ impl Map {
         if !json.rest().is_empty() {
             return Err("trailing data after connect map".into());
         }
-        // JSON object key order must not change the split slots or the report.
         // Preserve array order within io, then inout, then inferred pads.
         split.extend(wires);
+        // A version tag alone must not reinterpret a legacy map. Check the
+        // parsed declarations before loading decks, independent of key order.
+        let mut settings = std::iter::once(&defaults)
+            .chain(rules.values())
+            .chain(map.d2a.iter().chain(&map.a2d).map(|p| &p.binding.settings))
+            .chain(split.iter().map(|p| &p.binding.settings))
+            .chain(automatic.iter().map(acmi::Pin::settings));
+        if map.v2 && auto_connect.is_none() && domains.is_empty() && !settings.any(|s| s.v2_syntax)
+        {
+            return Err(
+                "connect map schema_version 2 requires auto_connect, domains or v2 settings".into(),
+            );
+        }
+        let auto_connect = auto_connect.unwrap_or(false);
+        let domains = domains
+            .into_iter()
+            .map(|(name, settings)| Ok((name, Domain::finish(settings, map.v2)?)))
+            .collect::<Result<Domains>>()?;
         map.vams = declarations
             .into_iter()
             .map(|d| d.load(&map, dir))
             .collect::<Result<_>>()?;
         // The island list determines which decks to load. Wait for their
         // merged IE cards before resolving any logic or inferred crossing.
-        let needs_ie = !automatic.is_empty()
+        let needs_ie = auto_connect
+            || !automatic.is_empty()
             || !split.is_empty()
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
@@ -815,7 +1075,65 @@ impl Map {
             defaults: &defaults,
             rules: &rules,
             domains: &domains,
+            v2: map.v2,
         };
+        if auto_connect {
+            let mut ports = acmi::discover(flags, includes, map.controller.as_ref())?;
+            // Exclude every explicit formal before checking for collisions.
+            for name in map
+                .d2a
+                .iter()
+                .chain(&map.a2d)
+                .map(|p| p.name.as_str())
+                .chain(
+                    split
+                        .iter()
+                        .flat_map(|p| [p.out.as_str(), p.oe.as_str(), p.input.as_str()]),
+                )
+                .chain(
+                    automatic
+                        .iter()
+                        .flat_map(acmi::Pin::ports)
+                        .map(|(name, _)| name),
+                )
+                .chain(map.packed_drives().map(String::as_str))
+                .chain(map.packed_senses().iter().map(|p| p.port.as_str()))
+                .chain(
+                    real_pairs
+                        .iter()
+                        .flat_map(|(d, s)| d.source.ports().chain([&s.port]))
+                        .map(String::as_str),
+                )
+                .chain(
+                    udn_pairs
+                        .iter()
+                        .map(|(_, s)| s.port.split('[').next().unwrap()),
+                )
+            {
+                ports.remove(name);
+            }
+            let deck_flags = super::deck_flags(flags);
+            let paths = super::islands::paths(flags.get("--netlist"), dir, &map, &deck_flags)?;
+            let [(_, path)] = paths.as_slice() else {
+                return Err(
+                    "COSIM-AUTO-CONNECT: multiple decks require explicit island mappings".into(),
+                );
+            };
+            // The project loader exposes node membership only for multi-deck
+            // maps. Use its same elaboration path for the standalone node list.
+            let deck = crate::deck::load_cosim_deck(path, &deck_flags)?;
+            let nodes = deck
+                .elements()
+                .iter()
+                .flat_map(|e| &e.nodes)
+                .map(String::as_str);
+            let matches = synthesize_auto_connect(&ports, nodes)?;
+            for (name, nodes) in matches {
+                map.source.push_str(&format!("\0{name}={nodes:?}"));
+                map.auto_ports.insert(name.clone());
+                automatic.push(acmi::Pin::synthesized(ports[&name] != 0, name, nodes));
+            }
+        }
         if !automatic.is_empty() {
             let pins = automatic.iter().flat_map(acmi::Pin::ports);
             let inferred = super::ports::infer(flags, includes, map.controller.as_ref(), pins)?;
@@ -827,10 +1145,14 @@ impl Map {
         // An override inherits the other declared rail, including its island
         // qualifier. Implicit vdd/0 defaults only apply to actual pins.
         map.declared_rails.push(base.declared_rails());
-        map.declared_rails
-            .extend(domains.values().cloned().map(|pair| pair.map(Some)));
+        for domain in domains.values() {
+            let mut e = Electrical::default();
+            domain.apply(&mut e)?;
+            e.mapped = [true; 2];
+            map.declared_rails.push(e.declared_rails());
+        }
         for settings in rules.values() {
-            let rule = settings.apply(base.clone(), &domains)?;
+            let rule = settings.apply(base.clone(), &domains, map.v2)?;
             if settings.vdd.is_some() || settings.vss.is_some() {
                 map.declared_rails.push(rule.declared_rails());
             }
@@ -1258,6 +1580,87 @@ impl Split {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_two_requires_an_explicit_feature_regardless_of_key_order() -> Result<()> {
+        let legacy = r#""vdd":"vdd","d2a":[{"port":"p","node":"auto_connect"}]"#;
+        for src in [
+            format!(r#"{{"schema_version":2,{legacy}}}"#),
+            format!(r#"{{{legacy},"schema_version":2}}"#),
+        ] {
+            let error = Map::parse(&src)
+                .err()
+                .expect("accepted relabeled legacy map");
+            assert!(error.to_string().contains("schema_version"));
+        }
+        for fields in [
+            r#""auto_connect":false,"d2a":[{"port":"p","node":"n"}]"#,
+            r#""vdd":1.2,"d2a":[{"port":"p","node":"n"}]"#,
+            r#""d2a":[{"port":"p","node":"n","rz":"inf"}]"#,
+            r#""rules":{"out":{"r_off":10}},"d2a":[{"port":"p","node":"n","rule":"out"}]"#,
+            r#""inout":[{"port":"p","node":"n","r_on":20}]"#,
+        ] {
+            assert!(Map::parse(&format!(r#"{{{fields},"schema_version":2}}"#))?.v2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn released_conductance_uses_explicit_rz_then_domain_off_resistance() -> Result<()> {
+        use zams_vams::connect::RailDrive;
+        let map = Map::parse(
+            r#"{"schema_version":2,
+            "domain":"io","domains":{"io":{"vdd":"dd","vss":"0","r_off":2000,"r_on":31}},
+            "d2a":[{"port":"hi_z","node":"a","rz":"inf"},
+                   {"port":"finite","node":"b"},
+                   {"port":"override_r","node":"c","r_off":9,"rz":1000}]}"#,
+        )?;
+        for (pin, expected) in map.d2a.iter().zip([0_f64, 0.0005, 0.001]) {
+            let model = &pin.electrical.ie.model;
+            let [up, down] = RailDrive::Released.conductances(model);
+            assert_eq!(up.to_bits(), 0);
+            assert_eq!(down.to_bits(), expected.to_bits());
+            assert_eq!((model.rhi, model.rlo), (31., 31.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_connect_skips_ground_and_never_guesses_aliases() -> Result<()> {
+        let ports = BTreeMap::from([
+            ("0".into(), 0),
+            ("gNd".into(), 0),
+            ("VSS".into(), 0),
+            ("Din_0".into(), 0),
+            ("Q".into(), 2),
+        ]);
+        let nodes = [
+            "0",
+            "GND",
+            "vss",
+            "DIN[0]",
+            "q_1",
+            "q[0]",
+            "q[0]",
+            "sub.Din_0",
+        ];
+        let bindings = synthesize_auto_connect(&ports, nodes)?;
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings["Din_0"], ["DIN[0]"]);
+        assert_eq!(bindings["Q"], ["q[0]", "q_1"]);
+        for nodes in [["DIN[0]", "Din_0"], ["din_0", "DIN_0"]] {
+            let err = |ns: [&str; 2]| synthesize_auto_connect(&ports, ns).unwrap_err().to_string();
+            let diagnostic = err(nodes);
+            assert_eq!(diagnostic, err([nodes[1], nodes[0]]));
+            assert!(diagnostic.contains("ambiguous") && diagnostic.contains("unmatched"));
+        }
+        let overlap = BTreeMap::from([("data".into(), 1), ("DATA_0".into(), 0)]);
+        assert!(synthesize_auto_connect(&overlap, ["data_0"])
+            .unwrap_err()
+            .to_string()
+            .contains("also_claimed_by"));
+        Ok(())
+    }
 
     #[test]
     fn external_library_contents_contribute_to_map_identity() -> Result<()> {

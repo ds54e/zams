@@ -401,21 +401,36 @@ fn cosim_startup_and_protocol_failures_are_trial_local() {
         "dut.sv",
         "module dut(output [63:0] v); assign v=$realtobits(1.0); endmodule",
     );
-    for (dc, code) in [
-        ("", "COSIM-FLOATING-DC-NODE"),
-        (r#","dc_v":0"#, "COSIM-DC-MISMATCH"),
+    // Only the floating node fails the analog solve. A peer mismatch is trial-local.
+    for (dc, code, solver_failure) in [
+        ("", "COSIM-FLOATING-DC-NODE", true),
+        (r#","dc_v":0"#, "COSIM-DC-MISMATCH", false),
     ] {
         b.put(
             "map.json",
             &format!(r#"{{"d2a_real":[{{"port":"v","node":"gate","r_ohm":1{dc}}}]}}"#),
         );
         let output = mc(&b, "4", "4", &["--probe", "r(v)"]);
-        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
-        let csv = success(output);
-        assert_eq!(errors.matches(code).count(), 4, "{errors}");
-        for i in 0..4 {
-            assert_eq!(csv.lines().nth(i + 1).unwrap(), format!("{i},failed,,,"));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        if solver_failure {
+            assert!(!output.status.success(), "{output:?}");
+            assert!(errors.contains("MC solver failures: 4"), "{errors}");
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            assert!(!errors.contains("MC solver failures:"), "{errors}");
         }
+        assert_eq!(errors.matches(code).count(), 4, "{errors}");
+        let csv = String::from_utf8(output.stdout).unwrap();
+        let mut rows = csv.lines();
+        assert_eq!(
+            rows.next(),
+            Some("run,status,r(v),committed_trajectory_hash,event_log_hash")
+        );
+        for i in 0..4 {
+            assert!(errors.contains(&format!("MC run {i}:")), "{errors}");
+            assert_eq!(rows.next().unwrap(), format!("{i},failed,,,"));
+        }
+        assert_eq!(rows.next(), None);
         let invalid = mc(&b, "4", "4", &["--probe", "r(absent)"]);
         assert!(!invalid.status.success() && invalid.stdout.is_empty());
     }

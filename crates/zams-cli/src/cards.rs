@@ -71,9 +71,11 @@ pub struct Cards {
     pub lines: Vec<SpiceLine>,
     pub(crate) mixed_functions: bool,
     pub(crate) control: ControlState,
-    pub(crate) control_blocks: Vec<(usize, SourceLine, bool)>,
+    pub(crate) control_blocks: Vec<(usize, SourceLine)>,
+    pub(crate) defer_controls: bool,
     pub(crate) control_sites: BTreeSet<IncludeSite>,
     pub has_control_output: bool,
+    pub(crate) transient_outputs: TransientOutputs,
     pub inputs: BTreeSet<PathBuf>,
     // A deferred directive may select a file already loaded at the top level.
     pub(crate) preloaded: CardCache,
@@ -358,8 +360,46 @@ impl Subckts {
     }
 }
 
-// Output cards are advisory. Validate the complete logical card, including
-// continuations, without resolving names or selecting output columns.
+// Keep column order independent of the hash seed. Resolve names only after
+// the selected circuit has been built.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct TransientOutputs {
+    pub labels: Vec<String>,
+    pub all: bool,
+    pub device: Option<String>,
+}
+
+impl TransientOutputs {
+    fn collect(lines: &[SpiceLine]) -> Result<Self> {
+        let mut outputs = Self::default();
+        let mut seen = HashSet::new();
+        for line in lines.iter().filter(|l| l.text.starts_with(OUTPUT)) {
+            let (directive, args) = split(&line.text[OUTPUT.len()..]);
+            let (analysis, operands) = output_operands(directive, args);
+            if !analysis.is_empty() && !analysis.eq_ignore_ascii_case("tran") {
+                continue;
+            }
+            outputs.all |= operands.is_empty();
+            let signals = parse_signals(directive, args, |label| {
+                outputs.all |= label.eq_ignore_ascii_case("all");
+                if directive == ".save" && label.starts_with('@') && outputs.device.is_none() {
+                    outputs.device = Some(crate::front::located(line, format!(".save {label}")));
+                }
+            })?;
+            for signal in signals {
+                if seen.insert(signal.clone()) {
+                    outputs.labels.push(signal.label());
+                }
+            }
+        }
+        Ok(outputs)
+    }
+}
+
+// Temporary logical cards survive cached include replay and guard selection.
+// They are removed before supplying solver lines.
+const OUTPUT: &str = ".output_card ";
+
 #[derive(Default)]
 pub(crate) struct OutputCard {
     pending: Option<(SourceLine, &'static str)>,
@@ -367,6 +407,15 @@ pub(crate) struct OutputCard {
 }
 
 impl OutputCard {
+    fn record(&self, lines: &mut Vec<SpiceLine>) {
+        if let Some((source, directive)) = &self.pending {
+            lines.push(SpiceLine {
+                text: format!("{OUTPUT}{directive} {}", self.args),
+                source: Some(source.clone()),
+            });
+        }
+    }
+
     pub(crate) fn start(
         &mut self,
         command: &str,
@@ -407,18 +456,32 @@ impl OutputCard {
     }
 }
 
-fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measure::Signal>> {
-    use crate::measure::Signal;
-
+fn output_operands<'a>(directive: &str, args: &'a str) -> (&'a str, &'a str) {
     let (first, rest) = split(args);
     let keyword = lowercase(first);
-    let (analysis, probes) = match keyword.as_ref() {
+    match keyword.as_ref() {
         // A lone control vector can itself be named after an analysis.
         _ if directive == "save" && rest.is_empty() => ("", args),
-        "tran" | "ac" | "dc" | "op" | "noise" => (keyword.as_ref(), rest),
+        "tran" | "ac" | "dc" | "op" | "noise" => (first, rest),
         _ => ("", args),
-    };
-    let mut signals = HashSet::new();
+    }
+}
+
+fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::measure::Signal>> {
+    parse_signals(directive, args, |_| {})
+}
+
+fn parse_signals(
+    directive: &str,
+    args: &str,
+    mut special: impl FnMut(&str),
+) -> Result<Vec<crate::measure::Signal>> {
+    use crate::measure::Signal;
+    let (analysis, probes) = output_operands(directive, args);
+    let analysis = lowercase(analysis);
+    let analysis = analysis.as_ref();
+    let mut signals = Vec::new();
+    let mut seen = HashSet::new();
     // A bare .probe or .probe TRAN requests all outputs.
     if probes.is_empty() {
         if directive == ".probe" {
@@ -432,7 +495,6 @@ fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measu
         }
         for label in crate::front::tokens(group)? {
             // ngspice also accepts device parameters and built-in vectors.
-            // These advisory requests don't select columns in our output.
             if label.eq_ignore_ascii_case("all")
                 || [
                     "onoise_spectrum",
@@ -450,6 +512,7 @@ fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measu
                         !device.is_empty() && !param.is_empty() && !label.contains(['(', ')'])
                     })
             {
+                special(label);
                 continue;
             }
             if !Signal::supports(label, analysis) {
@@ -466,12 +529,15 @@ fn parse_output_card(directive: &str, args: &str) -> Result<HashSet<crate::measu
                 )
                 .into());
             }
-            signals.insert(Signal::parse(
+            let signal = Signal::parse(
                 label,
                 analysis,
                 &str::to_ascii_lowercase,
                 &str::to_ascii_lowercase,
-            )?);
+            )?;
+            if seen.insert(signal.clone()) {
+                signals.push(signal);
+            }
         }
     }
     Ok(signals)
@@ -681,7 +747,12 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
         }
         needs_spice |= cmd.eq_ignore_ascii_case(".func")
             || cmd.eq_ignore_ascii_case(".lib")
-            || cmd.eq_ignore_ascii_case(".control");
+            || cmd.eq_ignore_ascii_case(".control")
+            || matches!(lowercase(cmd).as_ref(), ".print" | ".save" | ".probe")
+            || (matches!(lowercase(cmd).as_ref(), ".option" | ".options")
+                && args
+                    .split_whitespace()
+                    .any(|a| a.eq_ignore_ascii_case("savecurrent")));
         if is_include(cmd) || is_bare_include(cmd, args) {
             includes = true;
             needs_spice |= pdk_path::has_variable(args);
@@ -716,7 +787,9 @@ fn spice_function_header(path: &Path, cache: &mut CardCache) -> Option<usize> {
             // A guarded include can select a wrapper whose first PDK
             // reference is a .lib several files down. Keep it deferred
             // in the section-aware reader until its guard is selected.
-            needs_spice |= cmd.eq_ignore_ascii_case(".func") || is_include(cmd);
+            needs_spice |= cmd.eq_ignore_ascii_case(".func")
+                || is_include(cmd)
+                || line.text.starts_with(OUTPUT);
         }
     }
     needs_spice.then_some(index)
@@ -748,6 +821,7 @@ fn spice_batch_source(src: &str, path: &Path) -> Option<Arc<String>> {
             header = true;
             lines[i] = Cow::Borrowed("");
         } else if spice {
+            batch |= matches!(lowercase(cmd).as_ref(), ".print" | ".save" | ".probe");
             if cmd.eq_ignore_ascii_case(".end") {
                 break;
             }
@@ -759,7 +833,7 @@ fn spice_batch_source(src: &str, path: &Path) -> Option<Arc<String>> {
                 ControlBlock::commands(&mut input, origin, args, |_, text| {
                     batch |= matches!(
                         lowercase(split(&text).0).as_ref(),
-                        "save" | "write" | "wrdata"
+                        "save" | "write" | "wrdata" | "let"
                     );
                     Ok(())
                 })
@@ -884,6 +958,8 @@ impl Cards {
         cards.read_include(include, &mut stack, cache)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources);
+        } else {
+            cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
         }
         for line in &mut cards.lines {
             // Only the top-level deck may declare cases and explicit steps.
@@ -896,6 +972,7 @@ impl Cards {
                 )
                 .into());
             }
+            crate::front::analysis_cards::compat_options(line)?;
             normalize_spice_header(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
@@ -959,6 +1036,7 @@ impl Cards {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut cache = CardCache::default();
         cards.read_root(&path, &mut cache)?;
+        cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             cache = CardCache {
                 bins: cache.bins,
@@ -974,6 +1052,7 @@ impl Cards {
             cards.lines.retain(|l| split(&l.text).0 != ".control");
         }
         for line in &mut cards.lines {
+            crate::front::analysis_cards::compat_options(line)?;
             normalize_spice_header(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
@@ -1114,6 +1193,7 @@ impl Cards {
                     self.read_include(&edge.resolve()?, stack, cache)?;
                 }
                 Action::Deferred(site) => {
+                    self.defer_controls = true;
                     if let Some(paths) = &mut self.include_paths {
                         // Exclude the caller of the selected include.
                         paths.insert(site.clone(), stack[1..].to_vec());
@@ -1126,10 +1206,13 @@ impl Cards {
                         file: stack.last().unwrap().0.as_path().into(),
                         line: block.opening,
                     };
-                    self.control_blocks
-                        .push((self.lines.len(), origin, *guarded));
+                    self.control_blocks.push((self.lines.len(), origin));
                     self.control.present = true;
-                    if !guarded {
+                    // A selected guard or deferred include can clear a let
+                    // before a later, unconditional write. Replay the suffix
+                    // only after all intervening blocks are known.
+                    self.defer_controls |= *guarded;
+                    if !self.defer_controls {
                         self.control.accept(block)?;
                     }
                     block.append(&mut self.lines, &mut self.control_sites);
@@ -1148,7 +1231,7 @@ impl Cards {
         let mut blocks = self.control_blocks.iter().peekable();
         let mut depth = 0usize;
         for i in 0..=self.lines.len() {
-            while let Some((_, source, _)) = blocks.next_if(|(at, ..)| *at == i) {
+            while let Some((_, source)) = blocks.next_if(|(at, ..)| *at == i) {
                 if depth == 0 {
                     lines.push(SpiceLine {
                         text: ".control_block".into(),
@@ -1162,8 +1245,8 @@ impl Cards {
                 ".subckt" => depth += 1,
                 ".ends" => depth = depth.saturating_sub(1),
                 _ if depth != 0 => (),
-                ".if" | ".elseif" | ".else" | ".endif" | ".param" | ".func" | ".step" | ".temp"
-                | ".option" | ".options" | ".alter" => lines.push(line.clone()),
+                ".output_card" | ".if" | ".elseif" | ".else" | ".endif" | ".param" | ".func"
+                | ".step" | ".temp" | ".option" | ".options" | ".alter" => lines.push(line.clone()),
                 _ if is_include(&cmd) => lines.push(line.clone()),
                 // A later source can claim a bare step, even in an include.
                 // Only its name affects binding. Do not evaluate its waveform.
@@ -1185,17 +1268,25 @@ impl Cards {
         {
             return Ok(());
         }
-        if !self.control_blocks.iter().any(|(_, _, guarded)| *guarded)
-            && !self.lines.iter().any(|l| is_include(split(&l.text).0))
-        {
+        let outputs = self.analysis.as_deref() == Some("tran")
+            && self.lines.iter().any(|line| line.text.starts_with(OUTPUT));
+        let deferred = self.defer_controls
+            || (outputs
+                && self
+                    .lines
+                    .iter()
+                    .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if")));
+        if !deferred {
+            if outputs {
+                self.transient_outputs = TransientOutputs::collect(&self.lines)?;
+            }
             return Ok(());
         }
         let sources = crate::front::Sources::from_steps(self.lines.iter().map(|l| l.text.as_str()));
         let lines = self.control_declarations(&sources);
-        if !lines
-            .iter()
-            .any(|l| l.text == ".control_block" || is_include(split(&l.text).0))
-        {
+        if !lines.iter().any(|l| {
+            l.text == ".control_block" || l.text.starts_with(OUTPUT) || is_include(split(&l.text).0)
+        }) {
             return Ok(());
         }
         let scope = Cards {
@@ -1212,6 +1303,13 @@ impl Cards {
         for point in 0..plan.point_count() {
             let mut selected = ControlState::default();
             let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
+            if self.analysis.as_deref() == Some("tran") {
+                let outputs = TransientOutputs::collect(&lines)?;
+                if point > 0 && outputs != self.transient_outputs {
+                    return Err("conditional output cards change across sweep points".into());
+                }
+                self.transient_outputs = outputs;
+            }
             for line in lines.iter().filter(|l| l.text == ".control_block") {
                 let origin = line.source.as_ref().unwrap();
                 let site = (origin.file.clone(), origin.line);
@@ -1227,6 +1325,7 @@ impl Cards {
                 };
                 selected.accept(block)?;
             }
+            selected.finish()?;
             // The writer opens one set of destinations for the entire sweep.
             if point == 0 {
                 selected.present |= self.control.present;
@@ -1301,11 +1400,13 @@ impl Cards {
         if parsed.actions.is_empty() {
             cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
-            return result;
+        } else {
+            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
         }
-        self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
         result?;
-        self.select_control_outputs(cache)
+        self.select_control_outputs(cache)?;
+        self.lines.retain(|line| !line.text.starts_with(OUTPUT));
+        Ok(())
     }
 }
 
@@ -1497,8 +1598,9 @@ impl ParsedCards {
             if raw.is_empty() || raw.starts_with('*') {
                 continue;
             }
-            // Drop the complete logical output card. Its continuations must
-            // never become part of the previous device or analysis.
+            if !raw.starts_with('+') && subckts.openings.is_empty() {
+                output.record(&mut self.lines);
+            }
             if output.continuation(raw)? {
                 continue;
             }
@@ -1666,6 +1768,9 @@ impl ParsedCards {
                     }));
                 }
             }
+        }
+        if subckts.openings.is_empty() {
+            output.record(&mut self.lines);
         }
         output.finish()?;
         subckts.flush(&self.lines)?;

@@ -4,56 +4,186 @@
 [![Release](https://img.shields.io/github/v/release/ds54e/zams?label=release&color=informational)](https://github.com/ds54e/zams/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**Z** stands for **zero lock-in** — an open-source analog and mixed-signal (AMS) simulator in Rust for SPICE, RF, Verilog-A models via OSDI, open PDKs, and SystemVerilog or Veryl co-simulation, with no license server.
+**Zams** is an open-source analog and mixed-signal simulator written in Rust. Run a SPICE deck, measure a waveform, or connect a SystemVerilog controller to a transistor circuit.
 
-[Try it](#try-it-in-30-seconds) · [Benchmarks](#benchmarks) · [Release scope](#release-scope) · [Examples](crates/zams-cli/examples/README.md) · [Changelog](CHANGELOG.md) · [Discussions](https://github.com/ds54e/zams/discussions)
+[Install](#install) · [17 commands](#cli-reference) · [Benchmarks](#benchmarks) · [Release scope](#release-scope) · [Examples](crates/zams-cli/examples/README.md) · [Changelog](CHANGELOG.md)
 
-## Why Zams
+## First results in 60 seconds
 
-- **Unmodified open-PDK foundry models**: Runs IHP SG13G2 (`PSP103`) and SkyWater SKY130 (`BSIM4` low-voltage MOS) model files directly via OSDI `0.3 / 0.4 / 0.5`.
-- **Bit-exact parallel determinism**: `1`-thread and `20`-thread runs produce bit-identical (`0 ULP`) outputs with the same binary across the 60-circuit open-PDK corpus.
-- **One CLI for analog, RF, variation, and co-sim**: SPICE/Spectre front ends, periodic/RF (`hb`, `pac`, `pnoise`, `pss`, `floquet`), `405×–1,186×` faster adjoint `*match`, `gm-id`, SPEF/DSPF RC reduction, and SPICE-top or SV-top mixed-signal co-simulation (per-instance `spice`/`osdi`/`svrnm`/`rtl`/`veryl` view-swapping, automatic connect-module insertion, user-authored Verilog-AMS `connectmodule`s, raw single-pin `inout wire`, scoped IE cards, and lockstep with Icarus Verilog, Verilator DPI, Xezim, or the [Veryl and Celox runners](docs/cosim.md)).
-- **Actionable diagnostics** identify floating nodes and report `file:line` for missing libraries and unsupported `.control` commands. Use `zams why` (experimental) or compare results with `--verify-ngspice`.
-- **Open formats, Apache-2.0** — Export `XWF2`, `FST`, `VCD` or SPICE3 `.raw` waveforms. Verify release checksums and SHA-256-sealed benchmarks offline.
+[Install Zams v0.12.0](#install) and open a POSIX shell in an empty directory. The first two circuits need only the `zams` binary.
 
-## Try it in 30 seconds
+### 1. Check a voltage divider
 
-Download the Linux (`x86_64`, `aarch64`) or Windows (`x86_64`) binary from [v0.11.0](https://github.com/ds54e/zams/releases/tag/v0.11.0). For CI, use [`setup-zams@v0.11.0`](.github/actions/setup-zams/action.yml). To build from source, run `cargo install --locked --path crates/zams-cli`.
+Run the built-in demo with **zero dependencies**. You can leave PDK setup until step 3.
 
-```bash
-set -euo pipefail
-tag=v0.11.0
-asset="zams-$tag-linux-$(uname -m).tar.gz"
-curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/SHA256SUMS"
-curl -fsSLO "https://github.com/ds54e/zams/releases/download/$tag/$asset"
-awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
-tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
-zams --version  # zams 0.11.0
+```sh
+zams demo
 ```
 
-On Windows x64, download `zams-v0.11.0-windows-x86_64.zip` and `SHA256SUMS` from the same release (standalone static-CRT `zams.exe`, no separate Visual C++ Redistributable required).
+Now check a circuit by hand. Two equal resistors should halve the input voltage.
 
-Try the experimental `hb` and `pac` commands on this RF mixer. The conversion-gain check runs without a PDK or external tools.
-
-```bash
-cat <<'EOF' > rf_mixer.sp
-Ideal RF multiplier driven by a 1 MHz local oscillator
-Vlo lo 0 SIN(0 1 1meg)
-Vrf rf 0 DC 0 AC 1
-Bmix out 0 V=v(rf)*v(lo)
-.hb 1meg 2
+```sh
+cat > divider.sp <<'SPICE'
+Equal resistor divider
+Vin in 0 2
+R1 in out 1k
+R2 out 0 1k
+.option savecurrents
+.dc Vin 0 2 1
 .end
-EOF
-zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k
+SPICE
+zams op --netlist divider.sp
+zams dc --netlist divider.sp --probe 'v(out)'
 ```
 
-Expect the two first-order conversion sidebands at `-900 kHz` and `1.1 MHz`, each at `0.5 V/V` (`-6.02 dB`).
+At the 2 V operating point, `i(vin)` is **−1 mA** because the source supplies current. The DC sweep should give **0, 0.5 and 1 V** at `out` for inputs of 0, 1 and 2 V.
+
+### 2. Measure an RC transient
+
+Replace the lower resistor with a 1 nF capacitor. The 1 kΩ resistor sets a time constant of **1 µs**. At that time, look for about **0.63 V** on the capacitor.
+
+```sh
+cat > deck.sp <<'SPICE'
+RC low-pass filter
+Vin in 0 PULSE(0 1 0 10n 10n 5u 10u)
+R1 in out 1k
+C1 out 0 1n
+.tran 100n 5u
+.print tran v(out)
+.end
+SPICE
+zams sim --netlist deck.sp --wave-out out.zwf
+zams wave query out.zwf --probe 'v(out)' --start 1u --end 1u
+zams wave find out.zwf --probe 'v(out)' --cross 0.5
+```
+
+The rising edge crosses 0.5 V at about **0.70 µs**. Keep the `.zwf` recording for more measurements. Run the transient directly with `zams deck.sp`. Add `-o out.fst` to plot the trace in GTKWave or Surfer.
+
+```sh
+zams deck.sp -o out.fst
+```
+
+### 3. Sweep an open-PDK inverter and use Xschem
+
+Start in the repository root. For this **IHP SG13G2** inverter, set `ZAMS_OSDI_DIR` to the [model bundle](docs/provenance.md#base-toolchain) containing the foundry cards and PSP103 library.
+
+```sh
+cat > inv.sp <<SPICE
+IHP SG13G2 inverter
+.lib "$ZAMS_OSDI_DIR/ihp_sg13g2/models/cornerMOSlv.lib" mos_tt
+Vdd dd 0 1.2
+Vin in 0 0
+Xp out in dd dd sg13_lv_pmos w=1u l=0.13u ng=1
+Xn out in 0 0 sg13_lv_nmos w=0.5u l=0.13u ng=1
+.dc Vin 0 1.2 0.1
+.end
+SPICE
+zams dc --netlist inv.sp --osdi "$ZAMS_OSDI_DIR/osdi/psp103.osdi" --probe 'v(out)'
+```
+
+The output falls from **1.2 V to nearly 0 V** as the input rises. For other kits, see [SKY130 and GF180MCU model coverage](docs/pdk_qualification.md) or try the [OpenRule1um BSIM3v3 inverter](examples/xschem/openrule1um_bsim3v3_inv.spice) with illustrative model cards and `bsim3v3.osdi`.
+
+**Xschem drop-in.** Try the batch launcher with the [RC filter](examples/xschem/transient.spice) even without a PDK. In `IIC-OSIC-TOOLS`, run these commands inside the container and start Xschem from the same shell.
+
+```sh
+export PATH="$PWD/integrations/xschem:$PATH"
+zams-ngspice -b examples/xschem/transient.spice
+```
+
+Open `transient.raw` to see both voltages. To run from the schematic, source [`integrations/xschem/xschem.tcl`](integrations/xschem/xschem.tcl) in `xschemrc`, restart Xschem and select **Simulation and Waves → Zams batch**.
+
+For **Annotate OP**, load a [separate operating-point plot](docs/integrations/xschem.md#annotate-the-operating-point) with saved `@dev[param]` vectors such as `@m1[gm]`.
+
+### 4. Measure RF compression and run mixed-signal co-simulation
+
+**RF.** From the repository root, find the input power where the [amplifier](crates/zams-cli/tests/sp/cubic.sp) loses 1 dB of gain at 1 MHz.
+
+```sh
+zams rf --netlist crates/zams-cli/tests/sp/cubic.sp --engine hb \
+  --f1 1meg --rs 40 --rl 80 --p1db
+```
+
+Expect **3.01 dB** small-signal gain and **−2.19 dBm** at the input compression point.
+
+**Mixed-signal.** On Linux, put the bundled [`zams-xezim`](docs/cosim.md#install-prebuilt-companion-runners) beside `zams`. Copy the [SPICE loads, SystemVerilog driver and pin map](docs/cosim.md#60-second-quickstart) into one directory and run this command there.
+
+```sh
+zams cosim load.sp dut.sv --top dut --connect pins.json \
+  --probe 'v(p),v(q),v(pad)' --no-wave
+```
+
+Look for **1.0 V** at `pad`. The SystemVerilog `norton_net` driver supplies 1.2 V through 200 Ω to a 1 kΩ SPICE load, forming another voltage divider.
+
+## Install
+
+Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.12.0`.
+
+> On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
+> Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
+
+<details>
+<summary>Download and verify the Linux binary with Bash</summary>
+
+```bash
+(
+  set -euo pipefail
+  tag=v0.12.0
+  asset="zams-$tag-linux-$(uname -m).tar.gz"
+  url="https://github.com/ds54e/zams/releases/download/$tag"
+  curl -fsSLO "$url/SHA256SUMS"
+  curl -fsSLO "$url/$asset"
+  awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
+  tar -xzf "$asset" zams
+  install -Dm755 zams "$HOME/.local/bin/zams"
+)
+export PATH="$HOME/.local/bin:$PATH"
+zams --version
+```
+
+</details>
+
+For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.12.0`. To build from a source checkout, run `cargo install --locked --path crates/zams-cli`.
+
+## CLI reference
+
+These 17 commands cover the v0.12.0 workflows. Use `zams COMMAND --help` for options.
+
+| Command | What you can do |
+| --- | --- |
+| `zams demo` | Try a built-in circuit without a PDK. |
+| `zams op` | Inspect device operating points and branch currents. |
+| `zams dc` | Solve a bias point, sweep a source, or tabulate `gm/Id` (`--gm-id`). |
+| `zams sim` | Run a transient and record voltages or currents. |
+| `zams ac` | Compute small-signal gain and phase versus frequency. |
+| `zams noise` | Calculate input and output noise spectra. |
+| `zams stb` | Measure feedback loop stability. |
+| `zams sens` | Find which parameters affect a circuit response. |
+| `zams rf` | Measure compression, intercept points and load-pull performance. |
+| `zams cosim` | Connect SPICE to SystemVerilog or Veryl. |
+| `zams mc` | Sample process and mismatch variation with Monte Carlo trials. |
+| `zams mismatch` | Estimate mismatch for `dc`, `ac`, `tran`, `stb` or `hb`. |
+| `zams pvt` | Compare results across process, voltage and temperature corners. |
+| `zams check` | Compare waveforms and measurements against reference limits. |
+| `zams why` | Explain singularities and conflicting drivers. |
+| `zams wave` | Measure, compare or export saved `.zwf` waveforms. |
+| `zams pdk` | Install, compile, inspect and diagnose device models (`pdk compile`, `pdk doctor`). |
 
 ## Benchmarks
 
-### v0.11.0 · SKY130 11-bit SAR ADC PEX (`b01_4conv.sp`)
+### v0.12.0 · Three open PDKs
 
-**Six P-cores finished four conversions in 39.18 s**, the fastest single-rate reduced-Newton run. All speedups use the same `ngspice-47` KLU 1T baseline of **591.49 s**. We ran Zams on one idle EX44 (Intel Core i5-13500, load 0.00) with `bsim4_ecl.osdi` and the default settings of `zams sim --preset mx`.
+**720/720 cases passed against pinned `ngspice-47` references with 0 skips.** The matrix covers 450 primitive cases and 270 public design cases across SKY130, GF180MCU and IHP SG13G2.
+
+| Suite | Cases per PDK | Passed |
+| --- | --- | ---: |
+| [Device primitives](crates/zams-cli/tests/v012_pdk_matrix.rs) | 10 benches × 15 operating conditions | 450/450 |
+| [Public designs](crates/zams-cli/tests/v012_public_designs.rs) | 6 circuits × 15 operating conditions | 270/270 |
+
+Both suites used five process corners and three temperatures per kit. Zams produced bit-identical results at 1T and 4T (`0 ULP`). The [qualification guide](docs/pdk_qualification.md) explains the foundry inputs and the separate 18-deck offline smoke pack. These tests measure simulator agreement, with no silicon measurements or foundry sign-off.
+
+### v0.11.0 · B01 SKY130 11-bit SAR ADC PEX (`b01_4conv.sp`)
+
+**15.1× speedup at 6T** for four conversions in **39.18 s**. All speedups use the same `ngspice-47` KLU 1T baseline of **591.49 s**. The single-rate reduced-Newton benchmark ran on an idle Intel Core i5-13500 with `bsim4_ecl.osdi` and the default settings of `zams sim --preset mx`.
 
 | Simulator | Threads | Wall time | Speedup vs ngspice-47 KLU 1T |
 | --- | --- | ---: | ---: |
@@ -65,23 +195,22 @@ Expect the two first-order conversion sidebands at `-900 kHz` and `1.1 MHz`, eac
 | Zams MX | 12T | 40.53 s | 14.59× |
 | Zams MX | 20T | 43.62 s | 13.56× |
 
-All five sampled ADC codes matched ngspice exactly (`0.0 LSB`, `[951, 1093, 1231, 1364, 1487]`). The complete Zams waveforms were bit-identical (`0 ULP`, SHA-256 prefix `0bcebd74c14120fd`) across 1T, 6T, 12T and 20T.
+All five sampled ADC codes matched ngspice exactly (`0.0 LSB`, `[951, 1093, 1231, 1364, 1487]`). The complete Zams waveforms were bit-identical (`0 ULP`) across 1T, 6T, 12T and 20T.
 
-[1T wall time](CHANGELOG.md#0110---2026-12-21) fell from 106.32 s (a same-host v0.10.0 comparison rerun) to 101.79 s. The [published v0.10.0 table](CHANGELOG.md#0100---2026-12-21) reported 113.53 s at 1T and a best time of 44.19 s (13.38×) at 12T. The **20×** target (`≤ 29.57 s`) moves to [v0.15.0 asynchronous multi-rate FastSPICE](docs/roadmap.md#v0150-b01-profiler-decision), conditional on a GO from the real B01 CCC activity profiler.
-
-### Foundry primitive qualification
-
-All **450/450** cases passed against pinned `ngspice-47` with zero skips and `0 ULP` between 1T and 4T. Each kit contributed 150 cases (10 benches × 5 corners × 3 temperatures) at a fixed supply voltage. The [qualification guide](docs/pdk_qualification.md) reports errors for SKY130, GF180MCU and IHP SG13G2 separately and explains how to run the independent 18-deck offline smoke pack.
+[1T wall time](CHANGELOG.md#0110---2026-12-21) fell from 106.32 s (the same host running v0.10.0) to 101.79 s. The [published v0.10.0 table](CHANGELOG.md#0100---2026-12-21) reported 113.53 s at 1T and a best time of 44.19 s (13.38×) at 12T. The [roadmap](docs/roadmap.md#v0150-b01-profiler-decision) discusses future work on this benchmark.
 
 ### Earlier benchmarks
 
-From the SHA-256-sealed `v0.6.0` open-PDK report in [`docs/status.md`](docs/status.md) and the verified `v0.5.2` full-subsystem report in [`docs/subsystems.md`](docs/subsystems.md) (verify offline with `./scripts/zams-bench.sh --verify` and `sha256sum -c docs/subsystems.sha256`; simulation-to-simulation, no measured silicon data):
+<details>
+<summary>Open-PDK comparisons, subsystem accuracy and historical timings</summary>
+
+Verify the [v0.6.0 open-PDK report](docs/status.md) with `./scripts/zams-bench.sh --verify` and the [v0.5.2 subsystem report](docs/subsystems.md) with `sha256sum -c docs/subsystems.sha256`. Both checks work offline.
 
 | Comparison | Result |
 | --- | --- |
-| **vs `ngspice-47` KLU** | `40/40` foundry DC/transient circuits within `≤ 0.0182 mV`; `1.39×–28.20×` faster at 1 thread on small (`< 0.5 s`) circuits. |
-| **vs `VACASK 0.3.4`** | `41/41` circuits within `≤ 0.0309 mV` (`0` skipped); Zams faster on `37/41`, VACASK faster on `4/41` (`0.97×–3.15×`). |
-| **Full open-PDK subsystems** | `4/4` passed (`0 ULP` `1T == 20T`) vs `ngspice-47` KLU in the verified `v0.5.2` subsystem seals (`docs/subsystems.md`): SKY130 11-bit SAR ADC (`0 LSB`, `19.88 ps` edge), SG13G2 8-bit Video DAC (256-code DC `0.112 nV` + carry `0.605 mV`), and SG13G2 SSTL-2 64-UI eye (`47.7 nV`, `7.67 fs`). |
+| **vs `ngspice-47` KLU** | `40/40` foundry DC/transient circuits agreed within `0.0182 mV`. Zams was `1.39×–28.20×` faster at 1 thread on small (`< 0.5 s`) circuits. |
+| **vs `VACASK 0.3.4`** | `41/41` circuits agreed within `0.0309 mV` (`0` skipped). Zams was faster on `37/41`, VACASK on `4/41` (`0.97×–3.15×`). |
+| **Full open-PDK subsystems** | `4/4` passed against `ngspice-47` KLU. Results cover the SKY130 11-bit SAR ADC (`0 LSB`, `19.88 ps` edge), SG13G2 8-bit Video DAC (256-code DC `0.112 nV` + carry `0.605 mV`), and SG13G2 SSTL-2 64-UI eye (`47.7 nV`, `7.67 fs`). |
 | **Parallel determinism** | `60/60` corpus + `4/4` subsystems bit-identical (`0 ULP`) across `1` and `20` threads with the same binary. |
 | **Adjoint mismatch** | `5/5` `*match` projections vs `4,096–65,536`-trial Monte Carlo, `405×–1,186×` faster. |
 
@@ -89,22 +218,15 @@ Historical quiet-host timings for the 3,700-transistor SKY130 PEX SAR ADC (`b01_
 
 For `v0.6.2`, the 64-point and 256-point coherent SAR FFT comparisons reported a maximum code difference of `0.0 LSB` against ngspice-47 KLU. To try the opt-in large-PEX speedup, run `zams sim` with `--tral off --condense on` and set `ZAMS_OSDI_BATCH=1` for batch-capable OSDI models.
 
+</details>
+
 ## Release scope
 
-Zams v0.11.0 resolves [16/16 open GitHub issues](CHANGELOG.md#0110---2026-12-21) and adds 13 fixes for HB, PSS and shooting noise. [Incremental checks](docs/incremental_ams.md) and [checkpointed transient sensitivities](docs/sens_checkpointed.md) are **experimental previews**.
+**Circuit simulation.** Use `zams sim --preset cx` for the default reference run. Choose `ax` for reduced Newton with static folding or `mx` for additional RC reduction and relaxed time stepping. Both default to `--tral off`. Compare the measurements you care about with the reference run before using `mx` on a new design.
 
-Use `zams sim --preset cx` for the default reference path, `ax` for reduced Newton with static folding, or `mx` for additional RC reduction and relaxed time stepping. Both `ax` and `mx` default to `--tral off`. Check the sampled quantities of interest against a reference when applying `mx` to a new circuit.
+**Model and waveform exchange.** SPICE and Spectre decks can reference `$PDK_ROOT` in model paths. Use `--raw-out results.raw` with `zams sim`, `zams dc` or `zams ac` for SPICE3 output. Add `--raw-ascii` for text.
 
-SPICE and Spectre decks can reference `$PDK_ROOT` directly. To export a SPICE3 waveform, add `--raw-out results.raw` to `zams sim`, `zams dc` or `zams ac`. Add `--raw-ascii` for text output.
-
-Run a Veryl controller with `zams cosim --veryl` or select `--digital-backend celox` for SystemVerilog or Veryl. The [runner guide](docs/cosim.md) covers installation and a three-bit SAR comparison against Icarus.
-
-| Maturity | Workflows |
-| --- | --- |
-| **stable-candidate** | `op`, `dc`, `ac`, `tran`, `noise`, `stb`, DC/AC `sens`, `sp`, `pz`, `gm-id`, `pdk install\|doctor`, `check-bin`, `wave` (`XWF2`), `rc --reduce`, `mc`/`pvt`/`*match`, Floquet RC, and SPICE-top mixed-signal co-simulation (`--config`, ACMI, `--ie-report`, `-f`, Icarus & Xezim). |
-| **experimental** | `check --incremental`, [transient `sens`](docs/sens_checkpointed.md) with `--checkpoints N` or `tran(...,checkpoints=N)`, two-tone and autonomous `hb`/`pac`/`pxf`/`pnoise`/`floquet`, envelope analysis, `why`, `ledger`, `multiverse`, `rerun`, `forall`, `prove`, `margin`, `rescue`, `dbeta`, OSDI `0.5` modules, Veryl and Celox runners, 1 fs VPI sync, multi-island co-sim, and FST export. |
-
-See [Simulation limits](docs/limits.md) for benchmark scope, OSDI `0.5` fail-closed boundaries, and offline `XWF2` replay notes.
+**Experimental features** include [incremental checks](docs/incremental_ams.md), [checkpointed transient sensitivities](docs/sens_checkpointed.md), advanced periodic RF analyses and OSDI 0.5 modules. Check the [simulation limits](docs/limits.md) before relying on these results.
 
 ## Where next
 
@@ -112,12 +234,13 @@ See [Simulation limits](docs/limits.md) for benchmark scope, OSDI `0.5` fail-clo
 | --- | --- |
 | [Examples](crates/zams-cli/examples/README.md) | Runnable analog, RF, transmission-line, SPEF, and 3-bit SAR co-simulation commands |
 | [SPICE & Spectre guide](crates/zams-cli/examples/spice-front.md) | Supported netlist syntax, `.meas`, and Spectre Monte Carlo `statistics` |
+| [Xschem setup](docs/integrations/xschem.md) · [Digital runners](docs/cosim.md) | Configure the schematic simulator and choose a co-simulation backend |
 | [Co-simulation guide](crates/zams-cli/examples/cosim.md) | Pin maps, Verilog-AMS `connectrules`, 1 fs VPI sync, and FST export |
-| [Limits & provenance](docs/limits.md) · [Provenance](docs/provenance.md) | Accuracy limits, OSDI `0.5` boundaries, and `ZAMS_OSDI_DIR` bundle layout |
+| [Simulation limits](docs/limits.md) · [Provenance](docs/provenance.md) | Accuracy limits, OSDI `0.5` boundaries, and `ZAMS_OSDI_DIR` bundle layout |
 | [Benchmarks](docs/status.md) · [Subsystems](docs/subsystems.md) | SHA-256-sealed 60-circuit open-PDK corpus and full-subsystem reports |
-| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Changes through `v0.11.0` and targets for `v1.0.0` |
+| [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) | Release history and plans for `v1.0.0` |
 | [Discussions](https://github.com/ds54e/zams/discussions) · [Issues](https://github.com/ds54e/zams/issues) · [Contributing](CONTRIBUTING.md) | Design RFCs, bug reports, local checks, and [security reporting](SECURITY.md) |
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `LICENSES/` for third-party notices.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/) for third-party notices.

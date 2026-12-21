@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
+# Example limits for a 3.3 V bandgap. Sweep each axis inside the bench.
+name: ihp_sg13g2_bandgap
+description: IHP SG13G2 bandgap reference stability
+PDK: ihp-sg13g2
+cace_format: 5.2
+
+paths:
+  root: ..
+  schematic: xschem
+  layout: gds
+  netlist: netlist
+  documentation: doc
+
+default_conditions:
+  temperature:
+    unit: °C
+    typical: 25
+  vdd:
+    unit: V
+    typical: 3.3
+
+parameters:
+  bandgap:
+    conditions:
+      temperature:
+        minimum: -40
+        typical: 25
+        maximum: 125
+      vdd:
+        minimum: 3.0
+        typical: 3.3
+        maximum: 3.6
+    tool:
+      ngspice:
+        template: bandgap_tb.sch
+        format: ascii
+        suffix: .data
+        variables: [vref_tempco, line_regulation]
+    spec:
+      vref_tempco:
+        display: Vref temperature coefficient
+        description: Peak-to-peak Vref divided by nominal Vref and temperature span at nominal Vdd
+        unit: ppm/°C
+        maximum:
+          value: 50
+      line_regulation:
+        display: Line regulation
+        description: Peak-to-peak Vref divided by supply span at nominal temperature
+        unit: V/V
+        maximum:
+          value: 0.001

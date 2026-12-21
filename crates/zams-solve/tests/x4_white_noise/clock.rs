@@ -751,7 +751,7 @@ fn flicker_replays_at_mid_cell_and_outgoing_edges() -> Result<()> {
             let cp = sim.checkpoint(&[])?;
             let mut disk = vec![];
             sim.save_analog(&mut disk)?;
-            assert!(disk.starts_with(b"XAMSCKP2"));
+            assert!(disk.starts_with(b"ZAMSCKP\0"));
             let trace = |s: &mut Simulator| -> Result<Vec<_>> {
                 let mut values = vec![];
                 for k in 1..=8 {

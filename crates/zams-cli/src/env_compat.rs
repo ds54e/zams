@@ -51,6 +51,7 @@ pub const SKY130_MODELS: Setting = Setting(&["ZAMS_SKY130_MODELS"]);
 pub const SV_BACKEND: Setting = Setting(&["ZAMS_SV_BACKEND"]);
 pub const DIGITAL_BIN: Setting = Setting(&["ZAMS_DIGITAL_BIN"]);
 pub const VERYL_RUNNER: Setting = Setting(&["ZAMS_VERYL_RUNNER"]);
+/// Only the external Xezim executable has a non-Zams fallback.
 pub const SV_BIN: Setting = Setting(&["ZAMS_SV_BIN", "XEZIM_BIN"]);
 pub const CACHE_DIR: Setting = Setting(&["ZAMS_CACHE_DIR"]);
 
@@ -182,6 +183,10 @@ mod tests {
             SV_BIN,
             CACHE_DIR,
         ] {
+            assert!(setting.0[0].starts_with("ZAMS_"));
+            if setting.0 != SV_BIN.0 {
+                assert_eq!(setting.0.len(), 1);
+            }
             for (i, &name) in setting.0.iter().enumerate() {
                 for missing in [None, Some(OsString::new())] {
                     let selected = setting.lookup(|key| {

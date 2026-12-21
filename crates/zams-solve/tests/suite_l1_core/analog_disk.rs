@@ -2,7 +2,7 @@ use zams_solve::{parse_spice_str, Result, Simulator};
 
 #[test]
 fn non_line_xamsckp2_wire_image() -> Result<()> {
-    // Captured from the pre-Tline XAMSCKP2 writer for this circuit at t=0.
+    // Pre-Tline state at t=0 with the ZAMSCKP header and updated checksum.
     let original: Vec<u8> = include_str!("../support/analog-disk-v2.hex")
         .split_ascii_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).unwrap())

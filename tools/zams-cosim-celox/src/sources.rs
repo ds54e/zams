@@ -1,4 +1,4 @@
-use super::Celox;
+use super::{v2::Backend, Celox, Protocol};
 use celox::Simulator;
 use celox_sv_syntax::{lex, Options, Preprocessor, SourceMap};
 use std::collections::HashSet;
@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use veryl_metadata::Metadata;
-use zams_cosim_runner_core::{Design, DigitalBackend, Engine, Language, Result};
+use zams_cosim_runner_core::{Design, Engine, Language, Result};
 
 // Match Zams project discovery without generating a build tree or lockfile.
 fn project_files(root: &Path, metadata: &Metadata) -> Result<Vec<PathBuf>> {
@@ -156,7 +156,7 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
         .collect()
 }
 
-pub fn compile(design: &Design) -> Result<Box<dyn DigitalBackend>> {
+pub fn compile(design: &Design, protocol: Protocol) -> Result<Box<dyn Backend>> {
     let mut hash = blake3::Hasher::new();
     let project = match (design.lang, design.sources.as_slice()) {
         (Language::Veryl | Language::Mixed, [p]) if p.is_dir() => Some(p.join("Veryl.toml")),
@@ -237,7 +237,7 @@ pub fn compile(design: &Design) -> Result<Box<dyn DigitalBackend>> {
     )))? {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         match builder().build_native() {
-            Ok(sim) => return Ok(Box::new(Celox::new(sim, id)?)),
+            Ok(sim) => return Ok(Box::new(Celox::new(sim, id, protocol)?)),
             Err(err) if design.engine == Engine::Auto => {
                 eprintln!(
                     "celox-cosim: note: native engine unavailable ({err}), using interpreter"
@@ -246,7 +246,11 @@ pub fn compile(design: &Design) -> Result<Box<dyn DigitalBackend>> {
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(Box::new(Celox::new(builder().build_interpreter()?, id)?))
+    Ok(Box::new(Celox::new(
+        builder().build_interpreter()?,
+        id,
+        protocol,
+    )?))
 }
 
 #[cfg(test)]

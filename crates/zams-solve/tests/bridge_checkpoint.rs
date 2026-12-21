@@ -130,7 +130,7 @@ fn run(method: Method, workers: usize, restart: bool) -> Result<Run> {
             let mut bytes = Vec::new();
             image.write_to(&mut bytes)?;
             assert!(bytes.starts_with(b"ZAMSBRCKP1"));
-            assert_eq!(bytes.windows(8).filter(|w| *w == b"XAMSCKP2").count(), 2);
+            assert_eq!(bytes.windows(8).filter(|w| *w == b"ZAMSCKP\0").count(), 2);
             let replayed = b.metrics().replayed_steps;
             b = fixture(method, workers, 80.)?.0;
             b.restore_checkpoint(&BridgeCheckpoint::read_from(bytes.as_slice())?)?;

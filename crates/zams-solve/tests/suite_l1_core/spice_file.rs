@@ -671,7 +671,7 @@ fn single_deck_sparse_native_checkpoints_replay_bit_exactly() -> zams_solve::Res
     original.advance(1e-12)?;
     let mut bytes = Vec::new();
     original.save_analog(&mut bytes)?;
-    assert!(bytes.starts_with(b"XAMSCKP2"));
+    assert!(bytes.starts_with(b"ZAMSCKP\0"));
     // The destination has never factored the DC pencil.
     let mut restored = make(false)?;
     restored.restart_analog(bytes.as_slice())?;

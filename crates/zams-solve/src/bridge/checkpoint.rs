@@ -1,4 +1,4 @@
-//! Sealed bridge continuation. Each nested XAMSCKP2 describes a genuine
+//! Sealed bridge continuation. Each nested ZAMSCKP describes a genuine
 //! accepted endpoint, including the PI controller and boundary device memory.
 //! An interior seal names the natural successor to regenerate on restore.
 use super::*;

@@ -861,16 +861,14 @@ fn openvaf_override(
 
 #[test]
 fn openvaf_override_prefers_nonempty_zams_setting() {
-    for (preferred, legacy, expected) in [
-        (Some("new"), Some("old"), Some("new")),
-        (Some(""), Some("old"), None),
-        (None, Some("old"), None),
-        (Some(""), Some(""), None),
+    for (configured, expected) in [
+        (Some("compiler"), Some("compiler")),
+        (Some(""), None),
+        (None, None),
     ] {
-        let selected = openvaf_override(|key| match key {
-            "ZAMS_OPENVAF_BIN" => preferred.map(Into::into),
-            "XEZIM_OPENVAF_BIN" => legacy.map(Into::into),
-            _ => unreachable!(),
+        let selected = openvaf_override(|key| {
+            assert_eq!(key, "ZAMS_OPENVAF_BIN");
+            configured.map(Into::into)
         });
         assert_eq!(selected.as_deref(), expected.map(std::path::Path::new));
     }

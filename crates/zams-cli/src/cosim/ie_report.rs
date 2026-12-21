@@ -79,14 +79,32 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 read_map(&flags, &includes, |_, _, _| Ok(Default::default()))
                     .map_err(|e| format!("--connect: {e}"))?
             };
+            // Explicit io_udn mappings bypass ACMI inference. When a DUT is
+            // supplied, check its declarations before reporting N2E rows.
+            if map.udn != 0
+                && flags.contains_key("--top")
+                && (flags.contains_key("--sv") || flags.contains_key("-f"))
+            {
+                let pins = map.udn_shapes.iter().map(|(name, &n)| (name.as_str(), n));
+                super::ports::infer(&flags, &includes, map.controller.as_ref(), pins)?;
+            }
             let plan = boundary_table(&map);
+            let summary = (map.v2 || !map.auto_ports.is_empty())
+                .then(|| plan.iter().filter(|pin| pin.automatic(&map)).count());
             write_rows(
                 out,
                 format,
                 "boundaries",
                 plan.len(),
+                summary,
                 plan,
-                |row, boundary| boundary.write(row),
+                |row, boundary| {
+                    boundary.write(row)?;
+                    if summary.is_some() {
+                        boundary.summary(row, &map)?;
+                    }
+                    Ok(())
+                },
             )
         }
         _ => Err("--ie-report expects CONFIG or --connect MAP.json".into()),
@@ -143,7 +161,14 @@ impl Row<'_> {
         let m = p.model;
         self.field("rhi", m.rhi)?;
         self.field("rlo", m.rlo)?;
-        self.field("rz", m.rz)?;
+        if m.rz == f64::INFINITY {
+            self.word("rz", "inf")?;
+        } else {
+            self.field("rz", m.rz)?;
+        }
+        if let Some(r) = p.r_off {
+            self.field("r_off", r)?;
+        }
         self.field("low_ratio", m.low_ratio)?;
         self.field("high_ratio", m.high_ratio)?;
         self.field("trise_s", format_args!("{:e}", p.rise))?;
@@ -234,14 +259,29 @@ fn write_rows<T>(
     format: Format,
     key: &str,
     count: usize,
+    auto: Option<usize>,
     rows: impl IntoIterator<Item = T>,
     write_row: impl Fn(&mut Row<'_>, T) -> Result<()>,
 ) -> Result<()> {
     match format {
-        Format::Json => write!(out, "{{{JSON_V1_PREFIX}\"{key}\":[")?,
+        Format::Json => {
+            write!(out, "{{{JSON_V1_PREFIX}")?;
+            if let Some(auto) = auto {
+                write!(
+                    out,
+                    r#""connect_summary":{{"auto_connected":{auto},"explicit":{}}},"#,
+                    count - auto
+                )?;
+            }
+            write!(out, "\"{key}\":[")?;
+        }
         Format::Table => {
             let title = if key == "instances" { "IE" } else { "ACMI" };
-            writeln!(out, "{title} dry-run {key}={count}")?;
+            write!(out, "{title} dry-run {key}={count}")?;
+            if let Some(auto) = auto {
+                write!(out, " auto_connected={auto} explicit={}", count - auto)?;
+            }
+            writeln!(out)?;
         }
     }
     for (i, item) in rows.into_iter().enumerate() {
@@ -274,6 +314,7 @@ fn write_config(out: &mut impl Write, config: &Config, format: Format) -> Result
         format,
         "instances",
         instances.len(),
+        None,
         paths,
         |row, path| {
             let view = match config.view_for(path) {
@@ -303,11 +344,11 @@ enum Boundary<'a> {
     },
     R2E(&'a RealDrive),
     E2R(&'a RealSense),
-    EE2E(&'a RealDrive, &'a RealSense),
+    N2E(&'a RealDrive, &'a RealSense),
 }
 
 /// Keep map order within each direction, LSB first. A split pad's enable
-/// controls its driver, and an EEnet pair represents a single physical pad.
+/// controls its driver, and a norton_net pair represents a single physical pad.
 fn boundary_table(map: &Map) -> Vec<Boundary<'_>> {
     let drives = &map.d2a[..map.d2a.len() - 2 * map.io.len()];
     let senses = &map.a2d[..map.a2d.len() - map.io.len()];
@@ -336,7 +377,7 @@ fn boundary_table(map: &Map) -> Vec<Boundary<'_>> {
         map.d2a_real[map.d2a_real.len() - map.udn..]
             .iter()
             .zip(map.udn_ports())
-            .map(|(drive, sense)| Boundary::EE2E(drive, sense)),
+            .map(|(drive, sense)| Boundary::N2E(drive, sense)),
     );
     rows
 }
@@ -349,8 +390,62 @@ impl Boundary<'_> {
             Self::Bidir { .. } => "Bidir",
             Self::R2E(_) => "R2E",
             Self::E2R(_) => "E2R",
-            Self::EE2E(..) => "EE2E",
+            Self::N2E(..) => "N2E",
         }
+    }
+
+    fn automatic(&self, map: &Map) -> bool {
+        let port = match self {
+            Self::L2E(p, _) | Self::E2L(p, _) => &p.name,
+            Self::Bidir { input, .. } => &input.name,
+            Self::R2E(drive) => drive.source.ports().next().unwrap(),
+            Self::E2R(sense) | Self::N2E(_, sense) => &sense.port,
+        };
+        map.auto_ports.contains(port.split('[').next().unwrap())
+    }
+
+    fn summary(&self, row: &mut Row<'_>, map: &Map) -> Result<()> {
+        row.word(
+            "connection",
+            if self.automatic(map) {
+                "auto"
+            } else {
+                "explicit"
+            },
+        )?;
+        // "direction" is already used for a real observer's crossing edge.
+        row.word(
+            "port_direction",
+            match self {
+                Self::L2E(..) | Self::R2E(_) => "output",
+                Self::E2L(..) | Self::E2R(_) => "input",
+                Self::Bidir { .. } | Self::N2E(..) => "inout",
+            },
+        )?;
+        let (pin, bit) = match *self {
+            Self::L2E(p, bit) | Self::E2L(p, bit) => (p, bit),
+            Self::Bidir { out, .. } => (out, 0),
+            Self::R2E(drive) => {
+                if let Source::Voltage { resistance, .. } = drive.source {
+                    row.field("r_on", resistance)?;
+                }
+                return Ok(());
+            }
+            Self::N2E(..) => return row.word("mode", "norton_net"),
+            Self::E2R(_) => return Ok(()),
+        };
+        let e = &pin.electrical;
+        if let Some(name) = e.domain_for(bit) {
+            row.node("domain", name)?;
+        }
+        if let Some(Supply::Volts(volts)) = e.supply {
+            row.field("vdd", volts)?;
+        }
+        let model = e.ie.model;
+        if model.rhi == model.rlo {
+            row.field("r_on", model.rhi)?;
+        }
+        Ok(())
     }
 
     fn write(&self, row: &mut Row<'_>) -> Result<()> {
@@ -394,11 +489,11 @@ impl Boundary<'_> {
                 }
                 return row.driver(drive);
             }
-            Self::E2R(sense) | Self::EE2E(_, sense) => {
+            Self::E2R(sense) | Self::N2E(_, sense) => {
                 row.word("port", &sense.port)?;
                 row.address(sense.island.as_deref(), &sense.node)?;
                 row.observer(sense)?;
-                if let Self::EE2E(drive, _) = self {
+                if let Self::N2E(drive, _) = self {
                     if let Some(node) = &drive.return_node {
                         row.node("return", node)?;
                     }
@@ -636,7 +731,7 @@ mod tests {
         let plan = boundary_table(&map);
         assert_eq!(
             plan.iter().map(Boundary::kind).collect::<Vec<_>>(),
-            ["L2E", "E2L", "E2L", "Bidir", "Bidir", "R2E", "E2R", "EE2E"]
+            ["L2E", "E2L", "E2L", "Bidir", "Bidir", "R2E", "E2R", "N2E"]
         );
         for (row, expected) in plan[1..5].iter().zip([
             r#"E2L port=rx[0] node="nz" "#,
@@ -903,8 +998,8 @@ mod tests {
             concat!(
                 "R2E port=v,r node=\"p\" return=\"n\"\n",
                 "E2R port=sense node=\"p\" ref_node=\"n\"\n",
-                "EE2E port=ee[0] node=\"p0\" ref_node=\"0\"\n",
-                "EE2E port=ee[1] node=\"p1\" ref_node=\"0\"\n",
+                "N2E port=ee[0] node=\"p0\" ref_node=\"0\"\n",
+                "N2E port=ee[1] node=\"p1\" ref_node=\"0\"\n",
             )
         );
         Ok(())
@@ -965,7 +1060,7 @@ mod tests {
     fn acmi_dry_run_infers_all_crossings_from_sv() -> Result<()> {
         let dir = Scratch::new()?;
         let path = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
-        fs::write(path("dut.sv"),"module dut(output logic [1:0] d, input logic s, output logic o, en, input logic i, output real bias, input real sample, inout EEnet ee [0:1]); endmodule")?;
+        fs::write(path("dut.sv"),"module dut(output logic [1:0] d, input logic s, output logic o, en, input logic i, output real bias, input real sample, inout norton_net ee [0:1]); endmodule")?;
         fs::write(
             path("config.json"),
             r#"{"ie_cards":{"dut":{"vsup":"auto","rhi":75}}}"#,
@@ -1003,10 +1098,10 @@ mod tests {
         assert!(lines[4].starts_with("Bidir out=o oe=en in=i "));
         assert!(lines[5].starts_with("R2E port=bias "));
         assert!(lines[6].starts_with("E2R port=sample "));
-        assert!(lines[7].starts_with("EE2E port=ee[0] "));
-        assert!(lines[8].starts_with("EE2E port=ee[1] "));
+        assert!(lines[7].starts_with("N2E port=ee[0] "));
+        assert!(lines[8].starts_with("N2E port=ee[1] "));
 
-        // Real and EEnet crossings need no domain, even when their scope
+        // Real and norton_net crossings need no domain, even when their scope
         // cannot select one. Only the logic crossings carry supply fields.
         fs::write(
             path("map.json"),

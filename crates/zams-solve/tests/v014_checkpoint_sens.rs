@@ -1,7 +1,8 @@
 //! Independent fixed-mesh finite differences plus the uncheckpointed tape as
 //! a bitwise oracle. The checkpointed runs must replay bounded windows.
 use zams_solve::{
-    adjoint::{AdjointTape, TransientParameter},
+    adjoint::{AdjointTape, CrossingDirection, TransientObjective, TransientParameter},
+    checkpoint_sens::checkpointed_objective_sensitivity,
     checkpointed_transient_sensitivity, parse_netlist, CheckpointSchedule, Circuit, Config, Method,
     ReducedPreset, Result, Simulator,
 };
@@ -700,6 +701,283 @@ Vg g 0 0.2"
         .unwrap_err();
         assert!(err.to_string().contains("hidden state"), "{err}");
         assert_eq!(sim.stats.accepted, 0);
+    }
+    Ok(())
+}
+
+/// Independent observations use only sim.step and endpoint voltages. Include
+/// a clipped first step (DC derivative) and a clipped last step in the window.
+fn check_objectives(
+    build: impl Fn([f64; 2]) -> Result<Circuit>,
+    nominal: [f64; 2],
+    names: [&str; 2],
+    method: Method,
+    threshold: f64,
+    direction: CrossingDirection,
+) -> Result<()> {
+    let make = |values, workers| simulator(build(values)?, workers, method, false);
+    let mut reference = make(nominal, 1)?;
+    let out = reference.circuit.node("out").unwrap();
+    let other = reference.circuit.node("ref").unwrap();
+    let (t1, t2) = (0.31 * H, STOP - 0.43 * H);
+    let objectives = [
+        TransientObjective::Differential { p: out, n: other },
+        TransientObjective::Integral { node: out, t1, t2 },
+        TransientObjective::Average { node: out, t1, t2 },
+        TransientObjective::Crossing {
+            node: out,
+            threshold,
+            direction,
+        },
+    ];
+    let measure = |values| -> Result<_> {
+        let mut sim = make(values, 1)?;
+        let mut grid = Vec::new();
+        let mut area = 0.;
+        let mut crossing = None;
+        while sim.time < STOP {
+            let a = sim.time;
+            let x = sim.voltage(out);
+            sim.step(STOP)?;
+            let b = sim.time;
+            let y = sim.voltage(out);
+            grid.push(b.to_bits());
+            let (lo, hi) = (a.max(t1), b.min(t2));
+            let line = |t| x + (y - x) * ((t - a) / (b - a));
+            if lo < hi {
+                area += (hi - lo) * (line(lo) + line(hi)) / 2.;
+            }
+            if (x - threshold) * (y - threshold) < 0.
+                && (y > x) == (direction == CrossingDirection::Rising)
+                && crossing.is_none()
+            {
+                crossing = Some((a + (threshold - x) * (b - a) / (y - x), grid.len()));
+            }
+        }
+        let (time, edge) = crossing.expect("expected an interior crossing");
+        Ok((
+            [
+                sim.voltage(out) - sim.voltage(other),
+                area,
+                area / (t2 - t1),
+                time,
+            ],
+            grid,
+            edge,
+        ))
+    };
+    let (expected, grid, edge) = measure(nominal)?;
+    let mut fd = [[0.; 2]; 4];
+    for axis in 0..2 {
+        let mut hi = nominal;
+        let mut lo = nominal;
+        hi[axis] *= 1.00001;
+        lo[axis] *= 0.99999;
+        let (plus, plus_grid, plus_edge) = measure(hi)?;
+        let (minus, minus_grid, minus_edge) = measure(lo)?;
+        assert_eq!(plus_grid, grid);
+        assert_eq!(minus_grid, grid);
+        assert_eq!((plus_edge, minus_edge), (edge, edge));
+        for i in 0..4 {
+            fd[i][axis] = (plus[i] - minus[i]) / (hi[axis] - lo[axis]);
+            assert!(fd[i][axis].is_finite() && fd[i][axis] != 0.);
+        }
+    }
+    let tape = AdjointTape::record(&mut reference, STOP)?;
+    let params = names.map(|name| TransientParameter::Primitive(name.into()));
+    for (i, objective) in objectives.into_iter().enumerate() {
+        let mut oracle = None;
+        for budget in [usize::MAX, 2, 4, 8] {
+            for workers in [1, 4] {
+                let mut sim = make(nominal, workers)?;
+                let result = checkpointed_objective_sensitivity(
+                    &mut sim,
+                    STOP,
+                    objective,
+                    &params,
+                    CheckpointSchedule::new(budget)?,
+                )?;
+                assert_eq!(sim.trajectory_digest(), reference.trajectory_digest());
+                assert_eq!(result.forward_steps, grid.len());
+                assert_eq!(result.replayed_steps == 0, budget == usize::MAX);
+                assert!(
+                    (result.value() - expected[i]).abs() <= 2e-14 * expected[i].abs(),
+                    "{objective:?}"
+                );
+                let bits = result
+                    .gradients
+                    .iter()
+                    .map(|g| g.derivative.to_bits())
+                    .collect::<Vec<_>>();
+                let observed = (result.value().to_bits(), bits);
+                assert_eq!(
+                    oracle.get_or_insert_with(|| observed.clone()),
+                    &observed,
+                    "{objective:?} {workers}T budget {budget}"
+                );
+                for (axis, g) in result.gradients.iter().enumerate() {
+                    let rel = (g.derivative / fd[i][axis] - 1.).abs();
+                    assert!(
+                        rel <= 1e-4,
+                        "{objective:?} {}: adjoint {}, FD {}, relative {rel:e}",
+                        names[axis],
+                        g.derivative,
+                        fd[i][axis]
+                    );
+                }
+            }
+        }
+        // MOS1 local axes are specific to the checkpointed implementation.
+        let (value, gradient) = tape.objective_gradient(objective, &params[..1], 1)?;
+        let (value_bits, bits) = oracle.unwrap();
+        assert_eq!(value.to_bits(), value_bits);
+        assert_eq!(gradient[0].derivative.to_bits(), bits[0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn rc_differential_integral_average_and_rising_crossing() -> Result<()> {
+    for method in [Method::TrBdf2, Method::Gear2] {
+        check_objectives(
+            |[r, bias]| {
+                parse_netlist(&format!(
+                    "* nonuniform ramp
+Vbias ref 0 {bias}
+Iin 0 out PWL(0 0 0.37n 0.11m 2n 1m)
+R1 ref out {r}
+R2 out 0 10k
+C1 out 0 0.45p"
+                ))
+            },
+            [850., 0.18],
+            ["r1", "vbias"],
+            method,
+            0.54,
+            CrossingDirection::Rising,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mos1_differential_integral_average_and_falling_crossing() -> Result<()> {
+    check_objectives(
+        |[load, vto]| {
+            parse_netlist(&format!(
+                "* loaded inverter
+Vdd ref 0 1.2
+Vg in 0 PWL(0 0 0.5n 0 2n 1.2)
+Mn out in 0 0 nch W=8u L=1u
+Mp out in ref ref pch W=12u L=1u
+.model nch NMOS(level=1 kp=120u vto={vto} lambda=0.035 cox=3m)
+.model pch PMOS(level=1 kp=60u vto=-0.4 lambda=0.02 cox=3m)
+Cload out 0 {load}"
+            ))
+        },
+        [120e-15, 0.41],
+        ["cload", "mn.vto"],
+        Method::TrBdf2,
+        0.69,
+        CrossingDirection::Falling,
+    )
+}
+
+#[test]
+fn invalid_windows_thresholds_and_absent_edges_fail_closed() -> Result<()> {
+    let c = parse_netlist("* constant\nV1 a 0 1\nR1 a out 1k\nC1 out 0 1p")?;
+    let node = c.node("out").unwrap();
+    let mut sim = simulator(c, 1, Method::TrBdf2, false)?;
+    let schedule = CheckpointSchedule::new(2)?;
+    let direction = CrossingDirection::Falling;
+    for objective in [
+        TransientObjective::Integral { node, t1: H, t2: H },
+        TransientObjective::Average {
+            node,
+            t1: -H,
+            t2: STOP,
+        },
+        TransientObjective::Average {
+            node,
+            t1: H,
+            t2: STOP + H,
+        },
+        TransientObjective::Crossing {
+            node,
+            threshold: f64::NAN,
+            direction,
+        },
+        TransientObjective::Differential {
+            p: node,
+            n: zams_solve::Node(sim.x.len()),
+        },
+    ] {
+        assert!(
+            checkpointed_objective_sensitivity(&mut sim, STOP, objective, &[], schedule).is_err()
+        );
+        assert_eq!(sim.stats.accepted, 0);
+    }
+    let missing = TransientObjective::Crossing {
+        node,
+        threshold: 0.5,
+        direction,
+    };
+    let err =
+        checkpointed_objective_sensitivity(&mut sim, STOP, missing, &[], schedule).unwrap_err();
+    assert!(err.to_string().contains("no matching threshold crossing"));
+    Ok(())
+}
+
+#[test]
+fn revolve_ten_thousand_steps_binomial_replay_and_storage() -> Result<()> {
+    let h = 2f64.powi(-40);
+    let steps = 10_000;
+    let mut expected = None;
+    for budget in [80, 32] {
+        let c = parse_netlist("* ramp\nV1 in 0 PWL(0 0 20n 1)\nR1 in out 1k\nC1 out 0 1p")?;
+        let out = c.node("out").unwrap();
+        let mut sim = Simulator::new(
+            c,
+            Config {
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                method: Method::BackwardEuler,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        let result = checkpointed_transient_sensitivity(
+            &mut sim,
+            h * steps as f64,
+            out,
+            &[TransientParameter::Primitive("R1".into())],
+            CheckpointSchedule::new(budget)?,
+        )?;
+        assert_eq!(result.forward_steps, steps);
+        assert_eq!(result.peak_checkpoints, budget);
+        assert!(result.peak_boundaries <= 2 * budget);
+        assert!(result.peak_replay_window <= budget);
+        let bits = result.gradients[0].derivative.to_bits();
+        assert_eq!(*expected.get_or_insert(bits), bits);
+        // Both horizons lie strictly between beta(s,1) and beta(s,2).
+        // Griewank's optimum P(w,s) = t*w - C(s+t,t-1), t = 2.
+        let windows = steps.div_ceil(budget);
+        assert!(windows > budget + 1 && windows <= (budget + 1) * (budget + 2) / 2);
+        let optimal = (2 * windows - (budget + 2)) * budget;
+        // One additional chronological pass. At 32 slots the boundary
+        // stack also needs regeneration in groups of <= 10 windows.
+        let extra = if budget == 80 {
+            0
+        } else {
+            let groups = windows.div_ceil(10);
+            // Each group traverses all its steps once, then replays
+            // only the interior windows (both outer windows excluded).
+            steps + (windows - 2 * groups) * budget
+        };
+        assert_eq!(result.replayed_steps, optimal + steps + extra);
+        assert!(result.replayed_steps <= 5 * steps);
     }
     Ok(())
 }

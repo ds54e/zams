@@ -1,0 +1,406 @@
+//! Shared command-line parsing, SPICE names, and tool discovery.
+use crate::{env_compat, expr, osdi_dir, sim};
+// RAW and multirate integration tests include main.rs and use these imports.
+pub(super) use std::collections::BTreeMap;
+use std::error::Error;
+pub(super) use std::path::{Path, PathBuf};
+pub(super) use std::{env, fs};
+
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
+pub(crate) const PS: f64 = 1e-12;
+
+pub(crate) fn number(flag: &str, value: &str) -> Result<f64> {
+    expr::scalar(value)
+        .map_err(|_| format!("{flag} requires a finite number, got {value:?}").into())
+}
+
+#[cfg(test)]
+// Quantize the round-trip decimal voltages with integer division. A binary
+// quotient can land on either side of a code edge, and adding an epsilon
+// would promote genuine inputs just below the edge.
+pub(crate) fn ideal_sar_code(input: f64, vref: f64, bits: u8) -> u16 {
+    let levels = 1u32 << bits;
+    if input <= 0. {
+        return 0;
+    }
+    if input >= vref {
+        return (levels - 1) as u16;
+    }
+    fn decimal(value: f64) -> (u128, i32) {
+        let text = format!("{value:e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap();
+        let digits = mantissa.replace('.', "");
+        // The shortest binary64 round trip has at most 17 significant digits.
+        let significand = digits.parse::<u128>().unwrap() * 10u128.pow(17 - digits.len() as u32);
+        (significand, exponent.parse().unwrap())
+    }
+    let (vin, input_exp) = decimal(input);
+    let (reference, ref_exp) = decimal(vref);
+    let gap = (ref_exp - input_exp) as u32;
+    if gap > 5 {
+        return 0; // Below one LSB even at 16 bits.
+    }
+    ((vin << bits) / (reference * 10u128.pow(gap))) as u16
+}
+
+// Simulator output uses plain decimal fields, without SPICE scale suffixes.
+pub(crate) fn sample_number(field: &str, value: &str) -> Result<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("{field} requires a finite number, got {value:?}").into())
+}
+
+pub(crate) fn parse_flags(
+    args: impl IntoIterator<Item = String>,
+    allowed: &[&str],
+) -> Result<Option<BTreeMap<String, String>>> {
+    parse_flags_with(args, allowed, |_, _| false)
+}
+
+pub(crate) fn on_off(flags: &BTreeMap<String, String>, flag: &str) -> Result<Option<bool>> {
+    match flags.get(flag).map(String::as_str) {
+        None => Ok(None),
+        Some("" | "on") => Ok(Some(true)),
+        Some("off") => Ok(Some(false)),
+        Some(value) => Err(format!("{flag} requires on or off, got {value:?}").into()),
+    }
+}
+
+pub(crate) fn parse_flags_with(
+    args: impl IntoIterator<Item = String>,
+    allowed: &[&str],
+    collect_repeated: impl FnMut(&str, &str) -> bool,
+) -> Result<Option<BTreeMap<String, String>>> {
+    parse_flags_with_inputs(args, allowed, collect_repeated, |arg| {
+        Err(format!("unknown option {arg}").into())
+    })
+}
+
+pub(crate) fn parse_flags_with_inputs(
+    args: impl IntoIterator<Item = String>,
+    allowed: &[&str],
+    mut collect_repeated: impl FnMut(&str, &str) -> bool,
+    positional: impl Fn(&str) -> Result<&'static str>,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let mut args = args.into_iter().peekable();
+    let mut flags = BTreeMap::new();
+    while let Some(flag) = args.next() {
+        if matches!(flag.as_str(), "-h" | "--help") {
+            return Ok(None);
+        }
+        if !flag.starts_with('-') {
+            let key = positional(&flag)?;
+            if flags.insert(key.to_owned(), flag).is_some() {
+                return Err(format!("duplicate input for {key}").into());
+            }
+            continue;
+        }
+        if !allowed.contains(&flag.as_str()) {
+            return Err(format!("unknown option {flag}").into());
+        }
+        if flag == "--islands" {
+            args.next_if(|next| next == "report");
+        }
+        // These analysis modes accept an optional operand.
+        let bare_mode = (sim::is_switch(&flag)
+            || matches!(
+                flag.as_str(),
+                "--pac"
+                    | "--pxf"
+                    | "--pnoise"
+                    | "--nf"
+                    | "--blocker"
+                    | "--load-pull"
+                    | "--parallel-dc"
+            ))
+            && args
+                .peek()
+                .is_none_or(|next| next.starts_with("--") || next == "-h");
+        let value = if bare_mode
+            || matches!(
+                flag.as_str(),
+                "--raw-ascii"
+                    | "--json"
+                    | "--p1db"
+                    | "--poles-only"
+                    | "--hot-s"
+                    | "--mixed-mode"
+                    | "--sweep"
+                    | "--sp"
+                    | "--spectrum"
+                    | "--no-clobber"
+                    | "--no-wave"
+                    | "--profile"
+                    | "--phase-counters"
+                    | "--op-info"
+                    | "--islands"
+                    | "--envelope"
+                    | "--adaptive"
+                    | "--periodic"
+                    | "--flicker"
+                    | "--noise-flicker"
+                    | "--uic"
+                    | "--autonomous"
+                    | "--cross-check"
+                    | "--verify-ngspice"
+                    | "--live"
+                    | "--no-prune"
+            ) {
+            String::new()
+        } else {
+            args.next()
+                .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-h")
+                .ok_or_else(|| format!("missing value for {flag}"))?
+        };
+        if flag == "--osdi" {
+            let libraries = flags.entry(flag).or_insert_with(String::new);
+            for path in value.split(',').map(str::trim) {
+                if path.is_empty() {
+                    return Err("empty path in --osdi".into());
+                }
+                if !libraries.is_empty() {
+                    libraries.push(',');
+                }
+                libraries.push_str(path);
+            }
+        } else if !collect_repeated(&flag, &value) && flags.insert(flag.clone(), value).is_some() {
+            return Err(format!("repeated option {flag}").into());
+        }
+    }
+    Ok(Some(flags))
+}
+
+// Resolve the parent even for a destination that has not been created yet.
+pub(crate) fn output_path(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return Ok(path.canonicalize()?);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent
+        .canonicalize()?
+        .join(path.file_name().ok_or("missing output filename")?))
+}
+
+// Undo escape_spice_name in reverse order so a literal "%2e" stays literal.
+pub(crate) fn spice_spelling(name: &str) -> String {
+    name.replace("%2e", ".").replace("%25", "%")
+}
+
+// A literal dot can occur in any component, including an instance name.
+// Canonical paths take precedence. Only use a printed spelling if it
+// identifies one path and no exact match exists anywhere in the deck.
+pub(crate) fn spice_name<'a>(
+    names: impl Iterator<Item = &'a String>,
+    requested: &str,
+) -> Result<Option<&'a str>> {
+    let requested = requested.to_ascii_lowercase();
+    let mut found = None;
+    let mut ambiguous = false;
+    for name in names {
+        if name == &requested {
+            return Ok(Some(name));
+        }
+        if ambiguous || !name.contains('%') {
+            continue;
+        }
+        // A card inside a subcircuit has a canonical parent prefix
+        // followed by a relative path. Any component of that path can
+        // still use its literal spelling, including instance names.
+        let suffix = name
+            .split_inclusive('.')
+            .try_fold(requested.as_str(), |rest, part| {
+                rest.strip_prefix(part)
+                    .or_else(|| rest.strip_prefix(&spice_spelling(part)))
+            });
+        if suffix == Some("") {
+            ambiguous = found.is_some_and(|other| other != name.as_str());
+            found = Some(name.as_str());
+        }
+    }
+    if ambiguous {
+        return Err(format!(
+            "ambiguous SPICE name {requested}, escape literal dots with %2e and percent with %25"
+        )
+        .into());
+    }
+    Ok(found)
+}
+
+pub(crate) struct Scratch(pub(crate) PathBuf);
+impl Scratch {
+    pub(crate) fn new() -> Result<Self> {
+        Self::in_dir(&std::path::absolute(env::temp_dir())?)
+    }
+
+    pub(crate) fn in_dir(parent: &Path) -> Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
+        fs::create_dir(&path)?;
+        Ok(Self(path.canonicalize()?))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+    let bundled = env_compat::bundled_ngspice(&osdi_dir(explicit)?);
+    if bundled.is_file() || explicit.is_some() || env_compat::OSDI_DIR.get().is_some() {
+        return bundled
+            .canonicalize()
+            .map_err(|e| format!("ngspice {}: {e}", bundled.display()).into());
+    }
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| env_compat::executable_path(dir.join("ngspice")))
+        .find(|path| path.is_file())
+        .ok_or_else(|| "cannot find ngspice in bundle or on PATH".into())
+}
+
+#[cfg(test)]
+pub(crate) fn ngspice_windows_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!("//{}", unc.replace('\\', "/"));
+    }
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn ngspice47(dir: Option<&Path>) -> Result<PathBuf> {
+        let binary = ngspice_binary(dir)?;
+        let v = std::process::Command::new(&binary)
+            .arg("--version")
+            .output()?;
+        if !v.status.success()
+            || !String::from_utf8_lossy(&v.stdout)
+                .split_whitespace()
+                .any(|s| s == "ngspice-47")
+        {
+            return Err(format!("expected ngspice-47 at {}", binary.display()).into());
+        }
+        Ok(binary)
+    }
+
+    // ngspice control lines use backslashes as escapes. Windows canonicalization
+    // also adds a verbatim prefix that belongs to the filesystem API.
+    fn ngspice_path(path: &Path) -> String {
+        let path = path.to_string_lossy();
+        if cfg!(windows) {
+            ngspice_windows_path(&path)
+        } else {
+            path.into_owned()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_ngspice_bundle_checks_the_exact_version() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let bundle = Scratch::new()?;
+        let binary = env_compat::bundled_ngspice(&bundle.0);
+        fs::create_dir_all(binary.parent().unwrap())?;
+        for version in ["ngspice-470", "ngspice-47"] {
+            fs::write(&binary, format!("#!/bin/sh\necho '** {version} **'\n"))?;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+            assert_eq!(ngspice47(Some(&bundle.0)).is_ok(), version == "ngspice-47");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ngspice_library_paths_preserve_native_filenames() {
+        for (input, windows) in [
+            (r"model kit\subdir/dev.osdi", "model kit/subdir/dev.osdi"),
+            (r"C:\models\dev.osdi", "C:/models/dev.osdi"),
+            (r"\\?\C:\models\dev.osdi", "C:/models/dev.osdi"),
+            (r"\\host\share\dev.osdi", "//host/share/dev.osdi"),
+            (r"\\?\UNC\host\share\dev.osdi", "//host/share/dev.osdi"),
+        ] {
+            assert_eq!(ngspice_windows_path(input), windows);
+            let expected = if cfg!(windows) { windows } else { input };
+            assert_eq!(ngspice_path(Path::new(input)), expected);
+        }
+    }
+
+    #[test]
+    fn cli_preserves_windows_paths_as_single_arguments() -> Result<()> {
+        let netlist = r"C:\Design Files\回路.sp";
+        let bundle = r"\\server\model kits\osdi";
+        let report = r"\\?\D:\Run 1\result.json";
+        let flags = parse_flags(
+            [
+                "--netlist",
+                netlist,
+                "--osdi-dir",
+                bundle,
+                "--json-out",
+                report,
+            ]
+            .map(String::from),
+            &["--netlist", "--osdi-dir", "--json-out"],
+        )?
+        .unwrap();
+        assert_eq!(flags["--netlist"], netlist);
+        assert_eq!(flags["--osdi-dir"], bundle);
+        assert_eq!(flags["--json-out"], report);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_osdi_flags_preserve_order_and_reject_empty_paths() -> Result<()> {
+        let parse =
+            |args: &[&str]| parse_flags(args.iter().map(|s| s.to_string()), &["--osdi", "--probe"]);
+        let flags = parse(&["--osdi", "z, a b", "--probe", "v(out)", "--osdi", "c,d"])?.unwrap();
+        assert_eq!(flags["--osdi"], "z,a b,c,d");
+        let drive = r"C:\Model Kit\a.osdi";
+        let unc = r"\\host\share\b.osdi";
+        let flags = parse(&["--osdi", drive, "--osdi", unc])?.unwrap();
+        assert_eq!(flags["--osdi"], format!("{drive},{unc}"));
+        for bad in [",a", "b,", "a, ,c", "a,,b"] {
+            assert!(parse(&["--osdi", "first", "--osdi", bad]).is_err());
+        }
+        assert!(parse(&["--probe", "x", "--probe", "y"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sar_decimal_edges_distinguish_adjacent_floats_at_every_width() {
+        for bits in 1..=16 {
+            let levels = 1u32 << bits;
+            // Vref = levels * 100 uV. Decimal division can round down at
+            // the boundary, but an epsilon would also promote next_down().
+            let reference = f64::from(levels) / 10000.;
+            for code in [1, levels / 2, levels - 1] {
+                let edge = f64::from(code) / 10000.;
+                assert_eq!(
+                    ideal_sar_code(edge.next_down(), reference, bits),
+                    (code - 1) as u16
+                );
+                assert_eq!(ideal_sar_code(edge, reference, bits), code as u16);
+                assert_eq!(ideal_sar_code(edge.next_up(), reference, bits), code as u16);
+            }
+            assert_eq!(
+                ideal_sar_code(reference, reference, bits),
+                (levels - 1) as u16
+            );
+            assert_eq!(ideal_sar_code(f64::MIN_POSITIVE, reference, bits), 0);
+        }
+    }
+}

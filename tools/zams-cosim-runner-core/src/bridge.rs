@@ -1,5 +1,7 @@
 //! OPEN, DRIVE and ACK framing for a zero-delay Zams peer.
-use crate::{wire, DigitalBackend, Direction, Layout, Machine, Result};
+use crate::{
+    wire, DigitalBackend, Direction, Event, FrameV2, Layout, Machine, ProtocolCapabilities, Result,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -91,17 +93,13 @@ impl Bridge {
             let bits = wire::line(input, width, &mut line)?.ok_or("EOF awaiting sense frame")?;
             machine
                 .layout
-                .unpack(&inputs, bits, &mut levels)
-                .map_err(|e| format!("{e} at tick {tick}"))?;
-            if let Some(samples) = &mut split {
-                samples.clear();
-                samples.push(' ');
-                machine.drives(&outputs, samples)?;
-                samples.push(' ');
-            }
+                .unpack_sense(&inputs, bits, &mut levels, tick)?;
             machine.step(
                 &levels,
-                split.as_mut().map(|samples| (outputs.as_slice(), samples)),
+                Some(Event {
+                    tick,
+                    split: split.as_mut().map(|samples| (outputs.as_slice(), samples)),
+                }),
             )?;
 
             // Validate every sampled field before emitting any part of DRIVE.
@@ -154,5 +152,67 @@ impl Bridge {
             }
             tick = next;
         }
+    }
+}
+
+/// Opt-in, negotiated V2 transport. The runner calls [`Self::accept`] and
+/// the host calls [`Self::connect`]. Both peers must end the session on error.
+/// Binding order and simulation scheduling are determined by the caller.
+pub struct BridgeV2<R, W> {
+    input: R,
+    output: W,
+    capabilities: ProtocolCapabilities,
+}
+
+impl<R: BufRead, W: Write> BridgeV2<R, W> {
+    /// Advertise backend features before accepting any boundary values.
+    pub fn accept(mut input: R, mut output: W, offered: ProtocolCapabilities) -> Result<Self> {
+        FrameV2::Capabilities(offered).write_line(&mut output)?;
+        let Some(FrameV2::Require(required)) = FrameV2::read_line(&mut input)? else {
+            return Err("expected V2 capability request".into());
+        };
+        Ok(Self {
+            input,
+            output,
+            capabilities: offered.negotiate(required)?,
+        })
+    }
+
+    /// Request the same feature set on the wire even on mismatch, so both
+    /// peers can report the missing capability without waiting for EOF.
+    pub fn connect(mut input: R, mut output: W, required: ProtocolCapabilities) -> Result<Self> {
+        let Some(FrameV2::Capabilities(offered)) = FrameV2::read_line(&mut input)? else {
+            return Err("expected V2 capability advertisement".into());
+        };
+        FrameV2::Require(required).write_line(&mut output)?;
+        Ok(Self {
+            input,
+            output,
+            capabilities: offered.negotiate(required)?,
+        })
+    }
+
+    pub fn capabilities(&self) -> ProtocolCapabilities {
+        self.capabilities
+    }
+
+    fn check(&self, frame: &FrameV2) -> Result<()> {
+        if matches!(frame, FrameV2::Capabilities(_) | FrameV2::Require(_)) {
+            return Err("unexpected V2 renegotiation".into());
+        }
+        frame.validate(self.capabilities)
+    }
+
+    pub fn send(&mut self, frame: &FrameV2) -> Result<()> {
+        self.check(frame)?;
+        frame.write_line(&mut self.output)
+    }
+
+    pub fn receive(&mut self) -> Result<Option<FrameV2>> {
+        let frame = FrameV2::read_line(&mut self.input)?;
+        if let Some(frame) = &frame {
+            self.check(frame)?;
+        }
+        Ok(frame)
     }
 }

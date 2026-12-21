@@ -1,0 +1,7 @@
+{
+  "vdd": "vdd",
+  "io_udn": [{"port": "dac", "node": "dac"}],
+  "a2d": [
+    {"port": "keep", "node": "vin", "ref_node": "dac", "vdiff_low": -0.001, "vdiff_high": 0.001}
+  ]
+}

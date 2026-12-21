@@ -1156,15 +1156,9 @@ Reduction preserves expanded pin names and records the hierarchy divider in DSPF
 
 In a SPEF `*D_NET` without resistor records, instance pins share the net's node. This also applies to capacitors that refer to those pins from other nets. A net with resistor records retains its individual pin connections.
 
-## Binary format
+### Compressed `.zwf` (XWF2) recordings
 
-With explicit `--wave-format xwf1`, the file starts with the eight ASCII bytes `XEZIMWF1`, followed by a little-endian u32 column count. Each column label consists of a u32 byte length followed by its UTF-8 bytes. Sweep coordinates, when present, precede `time_s`. Probe columns follow in command-line order.
-
-Each group starts with a little-endian u32 row count. For each column in schema order, the group contains that many contiguous little-endian IEEE 754 binary64 values. A zero row count marks the end. The writer buffers up to 8 MiB of sample data for the 1,024-probe workload and publishes the file after the recording finishes.
-
-### Compressed XWF2 recordings
-
-`sim --wave-out FILE` writes XEZIMWF2 for any filename. Both `wave` and `zoom` can open it. The XWF2 writer preserves every binary64 bit, including signed zeros, infinities and NaN payloads in probe columns. Only the time column requires finite, nondecreasing values within each sweep point.
+`sim --wave-out FILE` writes the `ZAMSWF2\0` 8-byte header for any filename. Both `wave` and `zoom` can open it. The writer preserves every binary64 bit, including signed zeros, infinities and NaN payloads in probe columns. Only the time column requires finite, nondecreasing values within each sweep point. Legacy `XEZIMWF1`/`XEZIMWF2` files and `--wave-format xwf1` are rejected in v0.12.0.
 
 ```sh
 zams sim --netlist inverter.sp --probe 'v(in),v(out)' --wave-out run.xwf2
@@ -1262,7 +1256,7 @@ On a fixed clock, the fit uses the first crossing at each bit edge. The `repeat_
 
 All XWF2 multibyte fields are little-endian. The file has these sections in order.
 
-1. The header holds `XEZIMWF2`, the u32 column count, the u32 group capacity, and the length-prefixed column labels used in XWF1.
+1. The header holds the 8-byte magic `ZAMSWF2\0`, the u32 column count, the u32 group capacity, and the length-prefixed UTF-8 column labels (sweep coordinates precede `time_s`, followed by probe columns in command-line order).
 2. Each group has one independent block per column. All groups except the last contain exactly the group capacity. The first block byte selects raw binary64 (0), one repeated binary64 (1), XOR deltas (2), or decimal integer deltas (3). The decimal mode stores a one-byte exponent before the LZ4 block. Reconstruction divides the signed integer by 10 to that exponent. The writer checks the reconstructed bits before selecting this encoding. Both delta modes start at zero, transpose the eight little-endian delta bytes into contiguous byte planes, and use independent raw LZ4 blocks.
 3. Each column has a segment tree of `2 * groups - 1` fixed-width entries, numbered from one. Leaves start at `groups` and follow recording order. Each entry holds a u64 payload offset, a u32 byte count, and two binary64 extrema. Internal entries have zero offset. A byte count of one on an internal root certifies that the entire column is finite. Other internal byte counts are zero. NaNs are skipped and an empty bound uses positive infinity for the minimum and negative infinity for the maximum.
 4. The run directory holds one u64 first-row index per run. A u64 metadata checksum follows it. The footer holds the u64 tree offset, total row count, run count, and the eight bytes `XWF2MET!`. On open, the reader verifies the FNV-1a of the header (including labels), run directory, and three numeric footer fields in that order. Each encoded block and each tree entry carries a trailing little-endian u64 FNV-1a of its preceding payload, verified on access. The reader also accepts the previous block-checksummed layout marked `XWF2FNV!` and the original checksum-free layout marked `XWF2END!`.
@@ -1276,7 +1270,7 @@ zams sim --netlist inverter.sp --probe 'v(out)' --restart run.ckp --wave-out suf
 
 The first command writes the checkpoint at the first accepted solver endpoint at or after the requested time, reports the actual time on stderr, and continues to tstop. Omitting `--save-at` saves at tstop. Restart emits the remaining print samples on the deck's original time grid. Full-run transient measurements resume with their accumulated values. Each checkpoint applies to one analog run.
 
-The checksummed `XAMSCKP2` image binds the circuit topology, device parameters and integrator configuration. It includes charge and flux history, adaptive step control, switch states, passive delay lines, and native TRAL linearizations. Native models must support a portable checkpoint. Models with arena-private state and callbacks without a portable identity report an error. Mixed-signal scheduler state requires the mixed-signal replay workflow.
+The checksummed `ZAMSCKP\0` image binds the circuit topology, device parameters and integrator configuration. It includes charge and flux history, adaptive step control, switch states, passive delay lines, and native TRAL linearizations. Native models must support a portable checkpoint. Models with arena-private state and callbacks without a portable identity report an error. Mixed-signal scheduler state requires the mixed-signal replay workflow.
 
 The workspace test suite includes the million-row, 1,024-probe scale test. Its waveform contains a time ramp, a repeating decimal sawtooth and 1,023 DC probes. To print the compressed size and elapsed zoom time for an optimized build, run the following command.
 

@@ -655,8 +655,11 @@ const PAD_MAP: &str = r#"{"sample_ps":64,"io_udn":[{"port":"pad","node":"p"}]}"#
 
 #[test]
 fn vpi_v1_sampled_pad_round_trips_fragmented_norton_words() -> Result<()> {
-    use zams_solve::{EEDriver, EEnet};
-    let pad = EEnet::resolve(&[EEDriver::Host(0.), EEDriver::thv(Logic::High, 2., 1000.)?])?;
+    use zams_solve::{NortonDriver, NortonNet};
+    let pad = NortonNet::resolve(&[
+        NortonDriver::Host(0.),
+        NortonDriver::thv(Logic::High, 2., 1000.)?,
+    ])?;
     let script = format!(
         r#"
 import struct

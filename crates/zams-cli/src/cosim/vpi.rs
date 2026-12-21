@@ -1,5 +1,6 @@
-//! Session checks on top of the V1 socket's byte and field validation.
-use super::{rnm, width, Mode, Session};
+//! RUNNER_V2 values over the existing OPEN/DRIVE transport. The VPI shim
+//! spells its 32-bit vector words MSB first and sends binary64 as hex.
+use super::{map::Source, rnm, width, Map, Mode, Session};
 use crate::Result;
 #[cfg(any(unix, test))]
 use std::{
@@ -18,13 +19,58 @@ pub(crate) use socket::PeerStartError;
 #[cfg(any(unix, test))]
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+// One entry per 64-bit wire word, including the trailing native UDNs.
+// Thevenin V/R are two real ports. Only a Norton G/J pair is a V2 net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DriveWord {
+    Real,
+    Conductance,
+    Current,
+}
+
+impl Map {
+    pub(super) fn drive_words(&self) -> impl Iterator<Item = DriveWord> + '_ {
+        use DriveWord::*;
+        self.d2a_real.iter().flat_map(|drive| {
+            let words: &[_] = match drive.source {
+                Source::Voltage { .. } => &[Real],
+                Source::Thevenin { .. } => &[Real, Real],
+                Source::Norton { .. } => &[Conductance, Current],
+            };
+            words.iter().copied()
+        })
+    }
+}
+
+// Word zero holds bits 0..63. Start each word at zero so that a partial
+// high word has zero padding on both planes. Never sign-extend X or Z.
+fn logic_words(bits: &[u8]) -> impl Iterator<Item = Result<(u64, u64)>> + '_ {
+    bits.rchunks(64).map(|word| {
+        let (mut aval, mut bval) = (0, 0);
+        for (index, digit) in word.iter().rev().enumerate() {
+            let bit = 1_u64 << index;
+            match digit {
+                b'0' => (),
+                b'1' => aval |= bit,
+                b'z' => bval |= bit,
+                b'x' => {
+                    aval |= bit;
+                    bval |= bit;
+                }
+                _ => return Err("invalid replay sense vector".into()),
+            }
+        }
+        Ok((aval, bval))
+    })
+}
+
 impl Session {
     // VPI carries no DUT stdout. Bound the line by the longest control or
     // DRIVE payload, including separators, a decimal u64 tick and the LF.
     pub(super) fn frame_limit(&self) -> usize {
         let map = &self.map;
         let copies = if map.io.is_empty() { 1 } else { 3 };
-        let words = map.d2a_real.iter().flat_map(|p| p.source.ports()).count();
+        let words = map.drive_words().count();
         let adc = if map.adc.is_some() { 56 } else { 0 };
         let payload = copies * width(&map.d2a).max(1) + 17 * words + adc;
         if !self.vpi {
@@ -73,11 +119,11 @@ impl Session {
         let mut fields = answer.split(' ');
         let bits = fields.next().unwrap();
         let senses = width(&self.map.a2d);
-        if (senses == 0 && bits != "0")
-            || bits.len() != senses.max(1)
-            || !bits.bytes().all(|b| b"01xz".contains(&b))
-        {
+        if (senses == 0 && bits != "0") || bits.len() != senses.max(1) {
             return Err("invalid replay sense vector".into());
+        }
+        for word in logic_words(bits.as_bytes()) {
+            word?;
         }
         for _ in &self.map.a2d_real {
             let word = rnm::hex64(fields.next().ok_or("missing replay real word")?)?;
@@ -202,6 +248,50 @@ impl<R: Read> Read for FrameReader<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_v2_words_are_lsb_first_and_zero_padded() -> Result<()> {
+        let bus = format!("xz1{}{}", "10xz".repeat(16), "z01x".repeat(16));
+        let words = logic_words(bus.as_bytes()).collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            words,
+            [
+                (0x3333_3333_3333_3333, 0x9999_9999_9999_9999),
+                (0xaaaa_aaaa_aaaa_aaaa, 0x3333_3333_3333_3333),
+                (0b101, 0b110),
+            ]
+        );
+        assert!(logic_words(b"1?").next().unwrap().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn runner_v2_drive_layout_keeps_udn_pairs_after_real_ports() -> Result<()> {
+        use DriveWord::*;
+        let map = Map::parse(
+            r#"{
+                "d2a_real":[{"node":"a","port":"v","r_port":"r"},
+                            {"node":"b","g_port":"g","j_port":"j"},
+                            {"node":"c","port":"volts","r_ohm":1}],
+                "io_udn":[{"port":"pads","nodes":["p","q"]}]
+            }"#,
+        )?;
+        assert_eq!(
+            map.drive_words().collect::<Vec<_>>(),
+            [
+                Real,
+                Real,
+                Conductance,
+                Current,
+                Real,
+                Conductance,
+                Current,
+                Conductance,
+                Current
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn vpi_partial_io_does_not_restart_the_frame_timeout() {

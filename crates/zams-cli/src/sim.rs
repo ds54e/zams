@@ -12,10 +12,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use zams_cli::phase_counters::PhaseCounters;
+use zams_solve::incremental_cache::{
+    verify_cold_equivalence, PrefixCacheKey, PrefixCacheStore, PrefixInputs,
+};
 use zams_solve::{voltage, Simulator, TralConfig};
 use zams_vams::typed::Capabilities;
 
-const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE)|i(BRANCH)'] [OPTIONS]
+const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
 Alias: zams tran
 Run the deck's .tran and write samples at each print interval and tstop.
 .step [param] NAME list VALUES or START STOP INCREMENT and .temp VALUES select
@@ -26,13 +29,14 @@ Sweep axes precede time in waveform columns and label each JSON run.
 .meas DERIV uses the slope between accepted samples bracketing AT or WHEN.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
+Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, omitting --probe selects all available named branch currents.
   --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
-  --wave-out FILE      Write binary samples (default: compressed indexed XWF2)
+  --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
                        Both grids retain the two limits of delayed AM and SFFM jumps
-  --wave-format FORMAT Select xwf1 or xwf2 (default)
+  --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
                        Use --profile to retain the trajectory hash for a profiled restart.
   --save-at SEC        Save at the first accepted endpoint at or after SEC
@@ -52,13 +56,17 @@ With .option savecurrents, omitting --probe selects all available named branch c
                        Supports ddt(q), closed-loop idt(u), and constant-duration absdelay(u, td).
                        Smooth current/charge laws support disk restart. TRAL defaults to off.
   --top MODULE         Select the top module when compiling
-  --cache-dir DIR      Set the compilation cache directory
+  --incremental        Resume the latest matching accepted step and save up to 8 checkpoints
+                       Requires --cache-dir and is incompatible with --restart and --save-state
+  --cache-dir DIR      Set the compilation or incremental checkpoint cache directory
+  --verify-cold        Check the incremental trajectory and waveform against a fresh run at 0 ULP
   --openvaf-bin FILE   Select the compiler when compiling --vams
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --threads N          Analog solver worker budget, 1..20 (default 1)
+  --verbose            Report transient and reduction statistics on stderr
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
                        plus a startup_timings= JSON record in nanoseconds per run.
   --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
@@ -88,13 +96,7 @@ Transient solver options (omit on|off to enable a switch)
   --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
-MX environment controls (defaults in parentheses)
-  ZAMS_MX_MAX_STEP (6)          Multiplier for the quiet step ceiling
-  ZAMS_MX_PRED_GEAR (0)         Predictive Gear threshold, 0 disables prediction
-  ZAMS_MX_SOFT_CROSSING (1)     Tiny arrival limit in state tolerances, 0 disables
-  ZAMS_MX_CHARGE_TRTOL_MULT (1) Charge LTE multiplier on smooth Trap intervals
-  ZAMS_MX_FAST_PI (1)           Faster low-error step growth, 0 disables
-Use the same solver options and environment controls when restarting a checkpoint.";
+Use the same solver settings when restarting a checkpoint.";
 
 pub(super) fn is_switch(flag: &str) -> bool {
     matches!(
@@ -167,6 +169,14 @@ impl TransientStart {
 fn parse_sim_flags(
     args: Vec<String>,
 ) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    // Supply implicit values for sim-local switches to the shared parser.
+    let args = args.into_iter().flat_map(|arg| {
+        let switch = matches!(
+            arg.as_str(),
+            "--incremental" | "--verify-cold" | "--verbose"
+        );
+        std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
+    });
     crate::parse_flags(
         args,
         &[
@@ -192,6 +202,8 @@ fn parse_sim_flags(
             "--typed-vams",
             "--top",
             "--cache-dir",
+            "--incremental",
+            "--verify-cold",
             "--osdi",
             "--openvaf-bin",
             "--osdi-dir",
@@ -208,6 +220,7 @@ fn parse_sim_flags(
             "--tral-certify",
             "--threads",
             "--profile",
+            "--verbose",
             "--phase-counters",
             "--json-out",
             "--verify-ngspice",
@@ -347,6 +360,307 @@ fn newton_and_step_ladder(
     Ok((reduced_newton, step_ladder))
 }
 
+const COLD_MISMATCH: &str = "--verify-cold mismatch: verify_cold_0_ulp=false";
+struct SampleCursor {
+    row: Vec<f64>,
+    index: u64,
+    last_sample: Option<f64>,
+}
+
+// Save the first settled endpoint crossing each interior target. The actual
+// times depend on the adaptive mesh, so discover them from the row files
+// instead of introducing artificial stops into the solver.
+const CHECKPOINTS: usize = 8;
+const MAX_PREFIX_BYTES: u64 = 256 * 1024 * 1024;
+
+struct RollingCache<'a> {
+    root: &'a Path,
+    store: PrefixCacheStore,
+    inputs: PrefixInputs<'a>,
+    stop: f64,
+    next: usize,
+    saved: usize,
+}
+
+impl<'a> RollingCache<'a> {
+    fn new(root: &'a Path, deck: &LoadedDeck, extra: &'a [u8], stop: f64) -> Result<Self> {
+        let temperature = |key: &str| {
+            deck.options
+                .get(key)
+                .map_or(Ok(27.), |s| crate::expr::scalar(s))
+        };
+        Ok(Self {
+            root,
+            store: PrefixCacheStore::new(root, CHECKPOINTS)?,
+            inputs: PrefixInputs {
+                dc: !deck.uic,
+                temperature: temperature("temp")?,
+                tnom: temperature("tnom")?,
+                extra,
+                ..Default::default()
+            },
+            stop,
+            next: 1,
+            saved: 0,
+        })
+    }
+
+    fn due(&mut self, time: f64) -> bool {
+        let before = self.next;
+        while self.next <= CHECKPOINTS
+            && time >= self.stop * (self.next as f64 / (CHECKPOINTS + 1) as f64)
+        {
+            self.next += 1;
+        }
+        before != self.next && time < self.stop
+    }
+
+    // The controller can split the interval immediately preceding a corner.
+    // A moved nearby edge can therefore invalidate the mesh even though the
+    // source values through the stored time have not changed.
+    fn lookahead(sim: &Simulator, time: f64) -> f64 {
+        sim.circuit
+            .next_break(time)
+            .filter(|&edge| edge <= time + sim.config.max_step)
+            .unwrap_or(f64::INFINITY)
+    }
+
+    fn candidates(&self) -> io::Result<Vec<(f64, std::path::PathBuf)>> {
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(hex) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".zsim"))
+            else {
+                continue;
+            };
+            if hex.len() != 64
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            if !path.with_extension("zprefix").try_exists()? {
+                // Follow the store's eviction of the matching analog image.
+                let _ = fs::remove_file(path);
+                continue;
+            }
+            let mut bytes = [0; 8];
+            if fs::File::open(&path)
+                .and_then(|mut file| file.read_exact(&mut bytes))
+                .is_ok()
+            {
+                let time = f64::from_le_bytes(bytes);
+                if time > 0. && time < self.stop {
+                    candidates.push((time, path));
+                }
+            }
+        }
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(candidates)
+    }
+
+    fn resume(
+        &mut self,
+        sim: &mut Simulator,
+        deck: &'a LoadedDeck,
+        four: &[crate::four::Reading],
+        readings: &mut Vec<crate::measure::Reading<'a>>,
+        width: usize,
+    ) -> Result<Vec<u8>> {
+        let mut candidates = self.candidates()?.into_iter();
+        while let Some((time, path)) = candidates.next() {
+            if four.iter().any(|r| r.check_restart(time).is_err()) {
+                continue;
+            }
+            let key = PrefixCacheKey::compute(sim, time, &self.inputs)?;
+            if path != self.store.entry_path(&key).with_extension("zsim") {
+                continue;
+            }
+            let Some((trajectory, state, rows)) =
+                Self::load(&path, &key, time, Self::lookahead(sim, time), width)
+            else {
+                continue;
+            };
+            let mut restored = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
+            if crate::measure::checkpoint::restore(&mut restored, &state).is_err()
+                || !self.store.resume(sim, time, &self.inputs)?
+            {
+                continue;
+            }
+            if sim.trajectory_digest() != Some(trajectory) {
+                return Err("incremental checkpoint and waveform trajectories disagree".into());
+            }
+            *readings = restored;
+            self.due(time);
+            // When replacing a suffix, keep matching earlier checkpoints
+            // newer in the store's LRU than the obsolete suffix. Otherwise a
+            // late edit evicts the very cuts needed by the next early edit.
+            if self.next <= CHECKPOINTS {
+                for (earlier, path) in candidates {
+                    let key = PrefixCacheKey::compute(sim, earlier, &self.inputs)?;
+                    if path == self.store.entry_path(&key).with_extension("zsim") {
+                        self.store.get(&key);
+                    }
+                }
+            }
+            return Ok(rows);
+        }
+        Ok(Vec::new())
+    }
+
+    // Time, nearby edge, trajectory, measurement length, measurements, rows,
+    // solver key and SHA-256. Never use an unverified header to restore state.
+    fn load(
+        path: &Path,
+        key: &PrefixCacheKey,
+        time: f64,
+        edge: f64,
+        width: usize,
+    ) -> Option<(u64, Vec<u8>, Vec<u8>)> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_PREFIX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_PREFIX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let (body, sha) = bytes.split_last_chunk::<64>()?;
+        if bytes.len() as u64 != meta.len() || crate::compile::digest(body).ok()?.as_bytes() != sha
+        {
+            return None;
+        }
+        let mut data = body.strip_suffix(key.as_hex().as_bytes())?;
+        let mut word = || Some(u64::from_le_bytes(data.split_off(..8)?.try_into().ok()?));
+        if word()? != time.to_bits() || word()? != edge.to_bits() {
+            return None;
+        }
+        let trajectory = word()?;
+        let len = usize::try_from(word()?).ok()?;
+        let state = data.split_off(..len)?;
+        if !data.len().is_multiple_of(width) {
+            return None;
+        }
+        Some((trajectory, state.to_vec(), data.to_vec()))
+    }
+
+    fn observe(
+        &mut self,
+        sim: &Simulator,
+        landing: Landing,
+        readings: &[crate::measure::Reading],
+        four: &[crate::four::Reading],
+        rows: &[u8],
+    ) -> Result<()> {
+        if landing == Landing::Replay
+            || !self.due(sim.time)
+            || four.iter().any(|r| r.check_restart(sim.time).is_err())
+        {
+            return Ok(());
+        }
+        let state = crate::measure::checkpoint::encode(readings)?;
+        if (rows.len() + state.len() + 160) as u64 > MAX_PREFIX_BYTES {
+            return Err("incremental waveform prefix exceeds 256 MiB".into());
+        }
+        let key = self.store.save(sim, &self.inputs)?;
+        let mut bytes = Vec::with_capacity(rows.len() + state.len() + 160);
+        bytes.extend(sim.time.to_le_bytes());
+        bytes.extend(Self::lookahead(sim, sim.time).to_le_bytes());
+        bytes.extend(
+            sim.trajectory_digest()
+                .ok_or("missing trajectory digest")?
+                .to_le_bytes(),
+        );
+        bytes.extend((state.len() as u64).to_le_bytes());
+        bytes.extend(state);
+        bytes.extend(rows);
+        bytes.extend(key.as_hex().as_bytes());
+        bytes.extend(crate::compile::digest(bytes.as_slice())?.as_bytes());
+        let stage = Scratch::in_dir(self.root)?;
+        let tmp = stage.0.join("rows");
+        fs::write(&tmp, bytes)?;
+        fs::rename(tmp, self.store.entry_path(&key).with_extension("zsim"))?;
+        self.saved += 1;
+        Ok(())
+    }
+}
+
+// Validate before any solver LazyLock reads the environment. Never mutate
+// process settings, and keep the warning stable across environment orderings.
+fn check_solver_environment() -> Result<()> {
+    let mut overrides = std::collections::BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Ok(key) = key.into_string() else { continue };
+        if (key.starts_with("ZAMS_MX_")
+            || key.starts_with("ZAMS_AX_")
+            || key.starts_with("ZAMS_TRAL_")
+            || matches!(
+                key.as_str(),
+                "ZAMS_OSDI_BATCH" | "ZAMS_EXPERIMENTAL_ANCHOR" | "ZAMS_FAST_SOLVE"
+            ))
+            && key != "ZAMS_MX_CCC_SHADOW_LOG"
+        {
+            overrides.insert(key, value);
+        }
+    }
+    for (key, value) in &overrides {
+        let v = value.to_str().unwrap_or_default();
+        let valid = match key.as_str() {
+            "ZAMS_MX_MAX_STEP" | "ZAMS_MX_CHARGE_TRTOL_MULT" => {
+                v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.)
+            }
+            "ZAMS_MX_PRED_GEAR"
+            | "ZAMS_MX_SOFT_CROSSING"
+            | "ZAMS_MX_DORMANT_UV"
+            | "ZAMS_MX_AFFINE_UV"
+            | "ZAMS_MX_RADIUS_UV" => v.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.),
+            "ZAMS_MX_DAMP_STEPS" => v.parse::<usize>().is_ok_and(|n| (1..=3).contains(&n)),
+            "ZAMS_MX_RING" => matches!(v, "direct" | "probe"),
+            "ZAMS_MX_GEAR_LTE" => matches!(v, "spice" | "strict"),
+            _ => matches!(v, "0" | "1"),
+        };
+        if !valid {
+            return Err(format!("invalid solver environment override {key}={value:?}").into());
+        }
+    }
+    if !overrides.is_empty() {
+        eprintln!(
+            "warning: experimental solver overrides may affect results: {}",
+            overrides
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
+// RAW uses a comma-separated voltage label for a differential field.
+// Keep that same label for CSV and XWF, but resolve and protect both nodes.
+fn transient_probe(label: &str) -> Result<Probe> {
+    if label.contains(',') {
+        let (p, n) = crate::deck::voltage_terminals(label)?;
+        if let Some(n) = n {
+            return Ok(Probe::Voltage(format!("{p},{n}").to_ascii_lowercase()));
+        }
+    }
+    Probe::parse(label)
+}
+
+fn differential(probe: &Probe) -> Option<(&str, &str)> {
+    match probe {
+        Probe::Voltage(pair) => pair.split_once(','),
+        Probe::Current(_) => None,
+    }
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(mut flags) = parse_sim_flags(args)? else {
         println!("{HELP}\n\n{}", crate::help::RAW_HELP);
@@ -354,6 +668,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         println!("--wave-grid selects the samples for both --raw-out and --wave-out.");
         return Ok(());
     };
+    check_solver_environment()?;
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
     let fold = preset != Preset::Cx;
     raw::validate_flags(&flags)?;
@@ -362,6 +677,24 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("specify only one of --restart and --restore".into());
         }
     }
+    let verify_cold = flags.contains_key("--verify-cold");
+    let cache_dir = if flags.contains_key("--incremental") {
+        if flags.contains_key("--restart") || flags.contains_key("--save-state") {
+            return Err("--incremental cannot be combined with --restart or --save-state".into());
+        }
+        // The deck loader also uses --cache-dir for OpenVAF compilation.
+        let dir = if flags.contains_key("--vams") {
+            flags.get("--cache-dir").cloned()
+        } else {
+            flags.remove("--cache-dir")
+        };
+        Some(dir.ok_or("--incremental requires --cache-dir DIR")?)
+    } else {
+        if verify_cold {
+            return Err("--verify-cold requires --incremental".into());
+        }
+        None
+    };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
     let workers = if flags.contains_key("--threads") {
         crate::analysis::threads(&flags)?
@@ -387,13 +720,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if certify && requested_tral == Some(false) {
         return Err("--tral-certify requires --tral on".into());
     }
-    let mut probes = flags
+    let cli_probes = flags
         .get("--probe")
         .into_iter()
         .flat_map(|s| crate::deck::probe::list(s))
-        .map(Probe::parse)
+        .map(transient_probe)
         .collect::<Result<Vec<_>>>()?;
-    let explicit_probes = !probes.is_empty();
+    let explicit_probes = !cli_probes.is_empty();
     let verify = flags.contains_key("--verify-ngspice");
     if !verify && (flags.contains_key("--atol") || flags.contains_key("--rtol")) {
         return Err("--atol and --rtol require --verify-ngspice".into());
@@ -416,8 +749,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut result =
         io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, crate::result_output()?);
     let profile = flags.contains_key("--profile");
+    let verbose = profile || flags.contains_key("--verbose");
     let load_start = profile.then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
+    let card_outputs = &cards.transient_outputs;
+    let card_probes = card_outputs
+        .labels
+        .iter()
+        .map(|s| transient_probe(s))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(request) = &card_outputs.device {
+        eprintln!(
+            "warning: {request} ignored, device parameters are unavailable in transient output"
+        );
+    }
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
     let optimizations = (fold || fmax.is_some())
@@ -442,7 +787,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
-        && (flags.contains_key("--save-state") || flags.contains_key("--restart"))
+        && (flags.contains_key("--save-state")
+            || flags.contains_key("--restart")
+            || cache_dir.is_some())
     {
         return Err("analog disk restart requires typed device checkpoint support".into());
     }
@@ -453,8 +800,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if flags.contains_key("--save-at") && !flags.contains_key("--save-state") {
         return Err("--save-at requires --save-state".into());
     }
-    if flags.contains_key("--wave-format") && !flags.contains_key("--wave-out") {
-        return Err("--wave-format requires --wave-out".into());
+    if let Some(format) = flags.get("--wave-format") {
+        if !flags.contains_key("--wave-out") {
+            return Err("--wave-format requires --wave-out".into());
+        }
+        if !matches!(format.as_str(), "zwf" | "xwf2") {
+            return Err(format!("unsupported --wave-format {format}, use zwf").into());
+        }
     }
     if (flags.contains_key("--save-state") || flags.contains_key("--restart")) && !axes.is_empty() {
         return Err("analog disk restart requires a single sweep point".into());
@@ -467,7 +819,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if preset == Preset::Mx {
             options.enable_mx_lumping(reduced_newton, profile);
         }
-        options.protect_outputs(&probes, !requests.is_empty() && !explicit_probes);
+        let mut protected = Vec::new();
+        for probe in cli_probes.iter().chain(&card_probes) {
+            if let Some((p, n)) = differential(probe) {
+                protected.extend([Probe::Voltage(p.into()), Probe::Voltage(n.into())]);
+            } else {
+                protected.push(probe.clone());
+            }
+        }
+        for (_, name, _) in &cards.control.bindings {
+            protected.push(Probe::Voltage(name.clone()));
+        }
+        options.protect_outputs(
+            &protected,
+            card_outputs.all || (!requests.is_empty() && !explicit_probes),
+        );
         if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
             options.preserve_all();
         }
@@ -520,14 +886,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let path = dest(Path::new(output))?;
         let stage = Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
         let file = fs::File::create(stage.0.join("wave"))?;
-        let format = flags
-            .get("--wave-format")
-            .map(String::as_str)
-            .unwrap_or("xwf2");
-        Some((file, format, stage, path))
+        Some((file, stage, path))
     } else {
         None
     };
+    let mut probes = Vec::new();
     let mut recording = None;
     let mut csv = (json != Some("-") && destination.is_none() && raw.is_empty())
         .then(|| TransientCsv::new(&mut result));
@@ -543,7 +906,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         preset.configure_deck(&mut deck, &flags)?;
         if fold || fmax.is_some() {
             let stats = plan.template.take_optimizations(point)?;
-            if fold {
+            if fold && verbose {
                 eprintln!(
                     "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
                     stats.caps + stats.mos + stats.parallel_caps,
@@ -558,10 +921,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 if let Some(rc) = stats.network {
                     deck.parasitics = Some(std::sync::Arc::new(rc));
                 }
-                eprintln!(
-                    "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
-                    stats.eliminated, stats.branches.0, stats.branches.1
-                );
+                if verbose {
+                    eprintln!(
+                        "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
+                        stats.eliminated, stats.branches.0, stats.branches.1
+                    );
+                }
             }
         }
         for warning in deck.osdi_warnings(true) {
@@ -593,71 +958,71 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(start) = build_start {
             timings.build = start.elapsed();
         }
+        control::check_bindings(&cards, &deck, &circuit)?;
         let stage = raw.first().map(|dest| dest.stage.0.clone());
-        let mut plot = if raw.is_empty() {
-            None
+        // A sweep shares one CSV/XWF header. RAW computes its defaults from
+        // each point independently and can add fields for named writes.
+        let mut signals = if explicit_probes {
+            cli_probes.clone()
+        } else if deck.save_currents() {
+            deck.saved_currents(&circuit)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
+        } else if card_outputs.all {
+            let mut all = raw::defaults(&deck, &circuit);
+            for probe in &card_probes {
+                if !all.contains(probe) {
+                    all.push(probe.clone());
+                }
+            }
+            all
         } else {
-            let (plots, signals) = raw::Plots::start(
+            card_probes.clone()
+        };
+        let mut plot = None;
+        if !raw.is_empty() {
+            let (plots, selected) = raw::Plots::start(
                 &requests,
                 raw.iter_mut().map(|dest| &mut dest.file),
                 point,
                 &deck,
                 &circuit,
                 raw::Analysis::Tran,
-                // An empty selection lets Plots::start compute raw::defaults
-                // from this point's circuit, including newly added branches.
-                if explicit_probes {
-                    std::mem::take(&mut probes)
-                } else {
-                    Vec::new()
-                },
+                signals,
             )?;
-            // RAW has a header per plot. A simultaneous XWF recording has
-            // one header, even when two sets of signals have equal width.
-            if recording.is_some() && !explicit_probes && probes != signals {
-                return Err("inconsistent sweep output columns".into());
-            }
-            probes = signals;
-            Some(plots)
-        };
-        let nodes = if explicit_probes || plot.is_some() {
-            probes
-                .iter()
-                .map(|p| deck.resolve(p, &circuit))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            // Resolve each point independently. A sweep shares one header,
-            // but the solver can assign different rows to the same names.
-            let (currents, nodes): (Vec<_>, Vec<_>) =
-                deck.saved_currents(&circuit).into_iter().unzip();
-            if point == 0 {
-                probes = currents;
-            } else if currents != probes {
-                return Err("inconsistent sweep output columns".into());
-            }
-            nodes
-        };
+            signals = selected;
+            plot = Some(plots);
+        }
+        if point > 0 && (plot.is_none() || recording.is_some()) && probes != signals {
+            return Err("inconsistent sweep output columns".into());
+        }
+        probes = signals;
+        let nodes = probes
+            .iter()
+            .map(|p| {
+                if differential(p).is_some() {
+                    deck.resolve_pair(&p.to_string(), &circuit)
+                } else {
+                    Ok((deck.resolve(p, &circuit)?, zams_solve::GROUND))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
         if point == 0 {
             labels.extend(probes.iter().map(ToString::to_string));
             if probes.is_empty() {
                 csv = None;
             }
         }
-        if let Some((file, format, stage, path)) = destination.take() {
-            // XWF2 has no deck alias table. Persist the same public branch
-            // names that online .four reports, while the mapping is available.
-            if format == "xwf2" && explicit_probes {
-                for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
-                    if let Probe::Current(name) = probe {
-                        *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
-                    }
+        if let Some((file, stage, path)) = destination.take() {
+            // The recording has no deck alias table. Persist the same public
+            // branch names that online .four reports while the mapping is available.
+            for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
+                if let Probe::Current(name) = probe {
+                    *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
                 }
             }
-            recording = Some((
-                crate::wave::Recording::new(file, &labels, format)?,
-                stage,
-                path,
-            ));
+            recording = Some((zams_cli::xwf2::Writer::new(file, &labels)?, stage, path));
         }
         let coords: Vec<_> = axes
             .iter()
@@ -671,11 +1036,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             zams_cli::append_json_string(&mut coordinate_json, key);
             write!(coordinate_json, ":{value:e}")?;
         }
-        if !axes.is_empty() {
+        if !axes.is_empty() && (verbose || !deck.measures.is_empty() || !deck.four.is_empty()) {
             eprintln!("sweep {point} {{{coordinate_json}}}");
         }
         if probes.is_empty()
             && ((!plan.template.has_control_output()
+                && !cards.control.display
+                && cards.transient_outputs.device.is_none()
                 && !deck.measures.iter().any(|m| m.analysis == "tran")
                 && deck.four.is_empty()
                 && save_state.is_none()
@@ -721,7 +1088,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         config.tral = tral;
         config.osdi_workers = workers;
         // Checkpoints already mark an unobserved prefix as incomplete.
-        config.observe_trajectory_hash = profile || verify;
+        config.observe_trajectory_hash = profile || verify || cache_dir.is_some();
+        let cold_worker = verify_cold
+            .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
+            .transpose()?;
         let resistances = deck.resistances(&circuit)?;
         if point == 0 {
             if let Some(start) = load_start {
@@ -760,8 +1130,34 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             eprintln!("With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)");
             condense_notice_emitted = true;
         }
+        let solve_print_rows =
+            !accepted_grid && !nodes.is_empty() && can_resample_tone(&deck, &sim);
+        let recording_wave = recording.is_some() || plot.is_some();
+        let identity;
+        let mut cache = if let Some(root) = cache_dir.as_deref() {
+            identity = format!(
+                "zams/sim/v1 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}",
+                deck.tran, deck.tran_start, deck.measures
+            );
+            Some(RollingCache::new(
+                Path::new(root),
+                &deck,
+                identity.as_bytes(),
+                stop,
+            )?)
+        } else {
+            None
+        };
         let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
-        if let Some(saved) = saved {
+        let width = 1 + 8 * (1 + probes.len());
+        let mut rows = Vec::new();
+        if let Some(cache) = &mut cache {
+            rows = cache.resume(&mut sim, &deck, &four, &mut measurements, width)?;
+        }
+        let hit = cache.is_some() && sim.time > 0.;
+        if hit {
+            resistances.check(sim.time, &sim.x)?;
+        } else if let Some(saved) = saved {
             if sim.time > stop {
                 return Err("checkpoint is after tstop".into());
             }
@@ -789,7 +1185,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 let expressions = probes
                     .iter()
                     .zip(&nodes)
-                    .map(|(p, &n)| p.ngspice_expression(&deck, n, &hierarchy))
+                    .map(|(probe, &(p, n))| {
+                        if let Some((pos, neg)) = differential(probe) {
+                            let a = Probe::Voltage(pos.into())
+                                .ngspice_expression(&deck, p, &hierarchy)?;
+                            let b = Probe::Voltage(neg.into())
+                                .ngspice_expression(&deck, n, &hierarchy)?;
+                            Ok(format!("({a}-{b})"))
+                        } else {
+                            probe.ngspice_expression(&deck, p, &hierarchy)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 ng_waveform(
                     &deck,
@@ -833,20 +1239,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 reference = Some(run_reference(&sim, lines, &[])?);
             }
         }
-        if let Some(csv) = &mut csv {
-            csv.start_run(&labels, &coords)?;
+        let mut csv_started = false;
+        if !verify_cold {
+            if let Some(csv) = &mut csv {
+                csv.start_run(&labels, &coords)?;
+                csv_started = true;
+            }
         }
         let mut drive_inputs = Vec::new();
-        let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
-        let solve_print_rows =
-            !accepted_grid && !nodes.is_empty() && can_resample_tone(&deck, &sim);
-        let mut row = vec![0.; coords.len() + 1 + probes.len()];
-        row[..coords.len()].copy_from_slice(&coords);
+        let laws: Vec<_> = nodes
+            .iter()
+            .map(|(p, n)| (drives.get(p), drives.get(n)))
+            .collect();
         if let Some((writer, _, _)) = &mut recording {
             writer.start_run();
         }
-        let recording_wave = recording.is_some() || plot.is_some();
-        let mut emit = |row: &[f64], incoming: bool| -> Result<()> {
+        let mut output = |row: &[f64], incoming: bool| -> Result<()> {
             let time = row[coords.len()];
             let values = &row[coords.len() + 1..];
             for (probe, value) in probes.iter().zip(values) {
@@ -870,6 +1278,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 }
             }
             if let Some(csv) = &mut csv {
+                if !csv_started {
+                    csv.start_run(&labels, &coords)?;
+                    csv_started = true;
+                }
                 csv.sample(&row[coords.len()..])?;
             }
             if let Some((writer, _, _)) = &mut recording {
@@ -883,44 +1295,89 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
             let mut changed = row[coords.len()] != time;
             row[coords.len()] = time;
-            for (value, &node) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
-                let next = voltage(state, node);
+            for (value, &(p, n)) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
+                let next = voltage(state, p) - voltage(state, n);
                 changed |= *value != next;
                 *value = next;
             }
             changed
         };
-        // A restored endpoint belongs to the previous recording. At tstop it
-        // already satisfies the endpoint check and the suffix has zero rows.
-        let mut last_sample = flags.contains_key("--restart").then_some(sim.time);
-        if accepted_grid {
-            endpoint(&mut row, sim.time, &sim.x);
-            if last_sample.is_none() {
-                emit(&row, false)?;
-            }
-            last_sample = Some(sim.time);
-        }
-        let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
-        let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
         let grid = PrintGrid {
             start: deck.tran_start,
             dt,
             stop,
         };
+        let cursor = || {
+            let mut row = vec![0.; coords.len() + 1 + probes.len()];
+            row[..coords.len()].copy_from_slice(&coords);
+            SampleCursor {
+                row,
+                index: grid.first_index(),
+                last_sample: None,
+            }
+        };
+        let mut actual = cursor();
+        let output_rows = |rows: &[u8],
+                           row: &mut [f64],
+                           output: &mut dyn FnMut(&[f64], bool) -> Result<()>|
+         -> Result<()> {
+            for record in rows.chunks_exact(width) {
+                for (value, bytes) in row[coords.len()..]
+                    .iter_mut()
+                    .zip(record[1..].as_chunks::<8>().0)
+                {
+                    *value = f64::from_le_bytes(*bytes);
+                }
+                output(row, record[0] != 0)?;
+            }
+            Ok(())
+        };
+        let capture = |rows: &mut Vec<u8>, row: &[f64], incoming: bool| -> Result<()> {
+            if (rows.len() + width) as u64 > MAX_PREFIX_BYTES {
+                return Err("incremental waveform exceeds 256 MiB".into());
+            }
+            rows.push(u8::from(incoming));
+            for value in &row[coords.len()..] {
+                rows.extend(value.to_le_bytes());
+            }
+            Ok(())
+        };
+        // Manual restart emits only the suffix. Automatic resume replays
+        // the saved rows, including both limits of a modulation jump.
+        if hit && !verify_cold {
+            output_rows(&rows, &mut actual.row, &mut output)?;
+        }
+        let mut emit = |rows: &mut Vec<u8>, row: &[f64], incoming| -> Result<()> {
+            if cache_dir.is_some() {
+                capture(rows, row, incoming)?;
+            }
+            if !verify_cold {
+                output(row, incoming)?;
+            }
+            Ok(())
+        };
+        if hit || flags.contains_key("--restart") {
+            actual.last_sample = Some(sim.time);
+        }
+        if accepted_grid {
+            endpoint(&mut actual.row, sim.time, &sim.x);
+            if actual.last_sample.is_none() {
+                emit(&mut rows, &actual.row, false)?;
+            }
+            actual.last_sample = Some(sim.time);
+        }
+        let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
+        let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
         let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
-        // A rounded tstop just past a cell boundary can leave a one-ulp
-        // final step. Keep the requested label and sample the closing cell.
         let print_stop = grid.end(&sim.config);
         if !accepted_grid && sim.time == print_stop && print_stop < stop {
-            endpoint(&mut row, stop, &sim.x);
-            emit(&row, false)?;
-            last_sample = Some(stop);
+            endpoint(&mut actual.row, stop, &sim.x);
+            emit(&mut rows, &actual.row, false)?;
+            actual.last_sample = Some(stop);
         }
-        let mut index = grid.first_index();
-        if !accepted_grid && sim.time > 0. && sim.time >= print_time(index, &sim) {
-            // Locate the first unprinted point with the same multiply/add as the
-            // uninterrupted writer, including when the endpoint is exactly on-grid.
-            let (mut lo, mut hi) = (index, u64::MAX);
+        if !accepted_grid && sim.time > 0. && sim.time >= print_time(actual.index, &sim) {
+            // Locate the first unprinted point using the writer's exact arithmetic.
+            let (mut lo, mut hi) = (actual.index, u64::MAX);
             while lo < hi {
                 let m = lo + (hi - lo) / 2;
                 if print_time(m, &sim) <= sim.time {
@@ -929,8 +1386,97 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     hi = m;
                 }
             }
-            index = lo;
+            actual.index = lo;
         }
+        let mut sample = |sim: &Simulator,
+                          step: &zams_solve::DenseStep,
+                          landing: Landing,
+                          cursor: &mut SampleCursor,
+                          emit: &mut dyn FnMut(&[f64], bool) -> Result<()>|
+         -> Result<()> {
+            let SampleCursor {
+                row,
+                index,
+                last_sample,
+            } = cursor;
+            if accepted_grid {
+                for (time, state) in crate::measure::accepted_samples(step, sim) {
+                    if endpoint(row, time, state) {
+                        let incoming = landing == Landing::ModulationJump
+                            && time == step.end
+                            && std::ptr::eq(state, &*step.last);
+                        emit(row, incoming)?;
+                    }
+                }
+                *last_sample = Some(step.end);
+                return Ok(());
+            }
+            // CSV is a point query on the requested grid. Wave files
+            // also describe the segments between those points.
+            let record_jump = recording_wave
+                && landing == Landing::ModulationJump
+                && step.end >= deck.tran_start
+                && nodes.iter().any(|&(p, n)| {
+                    voltage(&step.last, p) - voltage(&step.last, n)
+                        != voltage(&sim.x, p) - voltage(&sim.x, n)
+                });
+            while *last_sample != Some(stop) {
+                let (time, label) = grid.sample(*index, &sim.config, &jumps);
+                if record_jump && time >= step.end {
+                    endpoint(row, step.end, &step.last);
+                    emit(row, true)?;
+                    endpoint(row, step.end, &sim.x);
+                    emit(row, false)?;
+                    *last_sample = Some(step.end);
+                    // The right limit replaces a coincident print sample.
+                    if time == step.end {
+                        *index += 1;
+                    }
+                    break;
+                }
+                if time > step.end {
+                    break;
+                }
+                if time <= step.start {
+                    return Err("unrepresentable sample interval".into());
+                }
+                if time == step.end && (solve_print_rows || landing == Landing::ModulationJump) {
+                    endpoint(row, label, &sim.x);
+                } else if solve_print_rows {
+                    // With no storage, charge LTE cannot bound the interpolation
+                    // error. Fixed-charge projection solves all rows together
+                    // using the transient waveform even with a separate DC bias.
+                    let state = sim.circuit.jump_with_charge(
+                        time,
+                        &step.first,
+                        sim.accepted_charge(),
+                        &sim.config.backend,
+                    )?;
+                    resistances.check(time, &state)?;
+                    endpoint(row, label, &state);
+                } else {
+                    row[coords.len()] = label;
+                    let u = (time - step.start) / (step.end - step.start);
+                    let mut sample_node =
+                        |node, law: Option<&crate::devices::VoltageDrive>| match law {
+                            Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
+                            None => step.node_at(node, u),
+                        };
+                    for ((value, &(p, n)), &(pos, neg)) in
+                        row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
+                    {
+                        *value = sample_node(p, pos) - sample_node(n, neg);
+                    }
+                }
+                emit(row, false)?;
+                *last_sample = Some(label);
+                if label == stop {
+                    break;
+                }
+                *index += 1;
+            }
+            Ok(())
+        };
         let export_counters = flags.contains_key("--phase-counters");
         let initial_counts = (profile || export_counters).then(|| {
             (
@@ -972,86 +1518,75 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         }
                         pending.save(sim, measurements)?;
                     }
-                    if accepted_grid {
-                        for (time, state) in crate::measure::accepted_samples(step, sim) {
-                            if endpoint(&mut row, time, state) {
-                                let incoming = landing == Landing::ModulationJump
-                                    && time == step.end
-                                    && std::ptr::eq(state, &*step.last);
-                                emit(&row, incoming)?;
-                            }
-                        }
-                        last_sample = Some(step.end);
-                        return Ok(());
-                    }
-                    // CSV is a point query on the requested grid. Wave files
-                    // also describe the segments between those points.
-                    let record_jump = recording_wave
-                        && landing == Landing::ModulationJump
-                        && step.end >= deck.tran_start
-                        && nodes
-                            .iter()
-                            .any(|&n| voltage(&step.last, n) != voltage(&sim.x, n));
-                    while last_sample != Some(stop) {
-                        let (time, label) = grid.sample(index, &sim.config, &jumps);
-                        if record_jump && time >= step.end {
-                            endpoint(&mut row, step.end, &step.last);
-                            emit(&row, true)?;
-                            endpoint(&mut row, step.end, &sim.x);
-                            emit(&row, false)?;
-                            last_sample = Some(step.end);
-                            // The right limit replaces a coincident print sample.
-                            if time == step.end {
-                                index += 1;
-                            }
-                            break;
-                        }
-                        if time > step.end {
-                            break;
-                        }
-                        if time <= step.start {
-                            return Err("unrepresentable sample interval".into());
-                        }
-                        if time == step.end
-                            && (solve_print_rows || landing == Landing::ModulationJump)
-                        {
-                            endpoint(&mut row, label, &sim.x);
-                        } else if solve_print_rows {
-                            // With no storage, charge LTE cannot bound the interpolation
-                            // error. Fixed-charge projection solves all rows together
-                            // using the transient waveform even with a separate DC bias.
-                            let state = sim.circuit.jump_with_charge(
-                                time,
-                                &step.first,
-                                sim.accepted_charge(),
-                                &sim.config.backend,
-                            )?;
-                            resistances.check(time, &state)?;
-                            endpoint(&mut row, label, &state);
-                        } else {
-                            row[coords.len()] = label;
-                            let u = (time - step.start) / (step.end - step.start);
-                            for ((value, &node), law) in
-                                row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
-                            {
-                                *value = match law {
-                                    Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
-                                    None => step.node_at(node, u),
-                                };
-                            }
-                        }
-                        emit(&row, false)?;
-                        last_sample = Some(label);
-                        if label == stop {
-                            break;
-                        }
-                        index += 1;
+                    sample(sim, step, landing, &mut actual, &mut |row, incoming| {
+                        emit(&mut rows, row, incoming)
+                    })?;
+                    if let Some(cache) = cache.as_mut().filter(|_| !verify_cold) {
+                        cache.observe(sim, landing, measurements, &four, &rows)?;
                     }
                     Ok(())
                 },
             )
         };
         let ((), transient) = timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+        let SampleCursor {
+            mut row,
+            last_sample,
+            ..
+        } = actual;
+        if let Some((circuit, config)) = cold_worker {
+            let mut cold = start_transient(&deck, circuit, config, &resistances)?;
+            let mut readings = crate::measure::start(&deck.measures, "tran", &cold.circuit)?;
+            for m in &mut readings {
+                m.sample(0., |n| cold.voltage(n));
+            }
+            // Publish only from this independent run when verifying. A bad
+            // restored sample or solver state must never seed later entries.
+            let mut compared = 0;
+            let mut buffer = Vec::with_capacity(width);
+            let mut compare_row =
+                |compared: &mut usize, row: &[f64], incoming: bool| -> Result<()> {
+                    buffer.clear();
+                    capture(&mut buffer, row, incoming)?;
+                    if !rows[*compared..].starts_with(&buffer) {
+                        return Err(COLD_MISMATCH.into());
+                    }
+                    *compared += width;
+                    Ok(())
+                };
+            let mut expected = cursor();
+            if accepted_grid {
+                endpoint(&mut expected.row, cold.time, &cold.x);
+                compare_row(&mut compared, &expected.row, false)?;
+            }
+            let cold_jumps = prepare_transient(&mut cold, &deck, &resistances)?;
+            cold.with_mx_defect_governor(|cold| {
+                advance(
+                    cold,
+                    stop,
+                    &cold_jumps,
+                    &resistances,
+                    &mut readings,
+                    |sim, step, readings, landing| {
+                        sample(sim, step, landing, &mut expected, &mut |row, incoming| {
+                            compare_row(&mut compared, row, incoming)
+                        })?;
+                        if let Some(cache) = &mut cache {
+                            cache.observe(sim, landing, readings, &four, &rows[..compared])?;
+                        }
+                        Ok(())
+                    },
+                )
+            })?;
+            if compared != rows.len()
+                || verify_cold_equivalence(&cold, &sim).is_err()
+                || crate::measure::checkpoint::encode(&readings)?
+                    != crate::measure::checkpoint::encode(&measurements)?
+            {
+                return Err(COLD_MISMATCH.into());
+            }
+            output_rows(&rows, &mut row, &mut output)?;
+        }
         if profile {
             let r = sim.ringing_profile();
             eprintln!(
@@ -1077,6 +1612,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             plot.finish()?;
         }
         let mut diagnostics = String::new();
+        if let Some(cache) = cache {
+            if cache.saved > 0 {
+                cache.candidates()?;
+            }
+            let saved = cache.saved;
+            let verified = if verify_cold { "true" } else { "null" };
+            eprintln!("incremental cache_hit={hit} prefix_time={start_time:e} checkpoints_saved={saved} verify_cold_0_ulp={verified}");
+            write!(
+                diagnostics,
+                r#","cache_hit":{hit},"prefix_time":{start_time:e},"checkpoints_saved":{saved},"verify_cold_0_ulp":{verified}"#
+            )?;
+        }
         if let Some((init, accepted, rejected, initial_reasons)) = initial_counts {
             let counts = init.counts(&sim);
             if export_counters {
@@ -1242,7 +1789,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{diagnostics}{measures}{four}}}"
             ));
         }
-        eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
+        if verbose {
+            eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
+        }
     }
     if let Some(csv) = csv {
         csv.out.flush()?;
@@ -1317,12 +1866,15 @@ impl<W: Write> TransientCsv<W> {
 
     fn start_run(&mut self, labels: &[String], coords: &[f64]) -> io::Result<()> {
         if !self.wrote_header {
-            // Sim has always emitted the labels verbatim, including commas.
             for (i, label) in labels.iter().enumerate() {
                 if i != 0 {
                     self.out.write_all(b",")?;
                 }
-                self.out.write_all(label.as_bytes())?;
+                if label.contains([',', '"', '\r', '\n']) {
+                    write!(self.out, "\"{}\"", label.replace('"', "\"\""))?;
+                } else {
+                    self.out.write_all(label.as_bytes())?;
+                }
             }
             self.out.write_all(b"\n")?;
             self.wrote_header = true;
@@ -1400,7 +1952,7 @@ fn configure_measurements(
         .collect()
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 pub(super) enum Landing {
     Regular,
     Replay,
@@ -2305,7 +2857,7 @@ mod tests {
         csv.sample(&[0.25, 0.])?;
         assert_eq!(
             csv.out,
-            b"time_s,v(a,b)\n\
+            b"time_s,\"v(a,b)\"\n\
               0.00000000000000000e0,-0.00000000000000000e0\n\
               2.50000000000000000e-1,0.00000000000000000e0\n"
         );

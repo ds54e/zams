@@ -260,7 +260,7 @@ fn lossless_branin_and_lossy_disk_worker_replay() -> Result<()> {
     assert_eq!(one.trajectory_hash, twenty.trajectory_hash);
     let mut disk = vec![];
     one.save_analog(&mut disk)?;
-    assert!(disk.starts_with(b"XAMSCKP2"));
+    assert!(disk.starts_with(b"ZAMSCKP\0"));
     let mut resumed = simulator(DECK, 1)?;
     resumed.restart_analog(disk.as_slice())?;
     for k in 1..=30 {
@@ -669,7 +669,7 @@ Rl b 0 50
             if resumed.is_none() && end > 2.1e-9 {
                 let mut disk = vec![];
                 one.save_analog(&mut disk)?;
-                assert!(disk.starts_with(b"XAMSCKP2"));
+                assert!(disk.starts_with(b"ZAMSCKP\0"));
                 let mut fresh = simulator(&body, 1)?;
                 fresh.restart_analog(disk.as_slice())?;
                 resumed = Some(fresh);
@@ -1100,8 +1100,9 @@ fn reads_ecc83ce_segmented_checkpoint_with_a_cold_launch_in_flight() -> Result<(
         Simulator::new(parse_netlist(&format!("Vsrc a 0 1\nO1 a 0 out 0 wire\nRl out 0 50\n.model wire LTRA(len=1 r={r} l=250n c=100p)"))?,
         Config {adaptive:false,initial_step:1e-9,max_step:1e-9,..Default::default()}, vec![], false)
     };
+    // Updated only the ZAMSCKP header and FNV-1a checksum.
     const IMAGE: [u8; 764] = [
-        88, 65, 77, 83, 67, 75, 80, 50, 173, 254, 221, 127, 153, 32, 92, 204, 225, 242, 204, 109,
+        90, 65, 77, 83, 67, 75, 80, 0x00, 173, 254, 221, 127, 153, 32, 92, 204, 225, 242, 204, 109,
         170, 249, 176, 79, 1, 0, 0, 0, 0, 0, 0, 0, 126, 62, 126, 214, 131, 72, 41, 54, 149, 214,
         38, 232, 11, 46, 33, 62, 0, 0, 0, 0, 0, 0, 0, 240, 127, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 240, 63, 79, 248, 83, 7, 24, 176, 147, 191, 0, 0, 0, 0, 0, 0, 0, 128, 229, 143, 16,
@@ -1129,7 +1130,7 @@ fn reads_ecc83ce_segmented_checkpoint_with_a_cold_launch_in_flight() -> Result<(
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 149, 214, 38, 232, 11, 46, 17, 62, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0,
-        0, 0, 0, 0, 0, 101, 99, 99, 56, 51, 99, 101, 178, 68, 188, 137, 172, 226, 135, 167,
+        0, 0, 0, 0, 0, 101, 99, 99, 56, 51, 99, 101, 10, 18, 24, 211, 73, 127, 34, 210,
     ];
     let image = &IMAGE;
     assert!(build(11)?.restart_analog(&image[..]).is_err());
@@ -1215,8 +1216,9 @@ fn restores_mixed_legacy_channels_on_a_one_ps_ramp() -> Result<()> {
     use zams_solve::{CircuitBuilder, Source, GROUND};
     // Saved by ecc83ce at the end of the ramp, with both waves in flight.
     // The second line used a constant gain with two half-delay histories.
+    // Updated only the ZAMSCKP header and FNV-1a checksum.
     const IMAGE: [u8; 1035] = [
-        88, 65, 77, 83, 67, 75, 80, 50, 169, 108, 116, 246, 84, 250, 212, 173, 47, 32, 101, 85,
+        90, 65, 77, 83, 67, 75, 80, 0x00, 169, 108, 116, 246, 84, 250, 212, 173, 47, 32, 101, 85,
         253, 26, 127, 242, 1, 0, 0, 0, 0, 0, 0, 0, 135, 134, 227, 101, 240, 101, 241, 61, 17, 234,
         45, 129, 153, 151, 113, 61, 0, 0, 0, 0, 0, 0, 0, 240, 127, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128, 110, 77, 186, 102,
@@ -1254,7 +1256,7 @@ fn restores_mixed_legacy_channels_on_a_one_ps_ramp() -> Result<()> {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         17, 234, 45, 129, 153, 151, 113, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 109, 105, 120, 101, 100,
-        133, 97, 129, 211, 115, 229, 119, 154,
+        141, 91, 69, 112, 239, 232, 197, 180,
     ];
     let mut b = CircuitBuilder::new();
     let (a, z, q) = (b.node("a"), b.node("z"), b.node("q"));

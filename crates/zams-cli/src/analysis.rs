@@ -1,6 +1,6 @@
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::wave::raw;
-use crate::{number, parse_flags, Result};
+use crate::{number, parse_flags_with, Result};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
@@ -49,7 +49,7 @@ const COMMON_HELP: &str =
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
-  --threads N           Worker budget, 1 through 20 (default 20).
+  --threads auto|N      Worker budget, 1 through 256 (default 20).
   --parallel-dc [on|off] Use workers for independent deck points or within one solve
                        (default on). Off limits the entire analysis to one worker.
                        Source biases stay in order to preserve continuation and hysteresis.
@@ -66,10 +66,11 @@ Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs 
 const TF_HELP: &str = "Solve .tf V(out[,ref]) input or .tf I(Vsource) input at the deck's DC bias.
 Report signed gain and input and output resistances in ohms. Infinite resistance is inf in CSV
 and null in JSON.";
-const OP_HELP: &str = "Tabulate native operating-point variables at the deck's DC bias.
-  --instance NAME       Select one flattened instance.
-Without --instance, show all devices by default or named branch currents
-with .option savecurrents.";
+const OP_HELP: &str = "Solve the DC bias. Accepts zams op FILE or --netlist FILE.
+Show named node voltages and signed branch currents for ordinary circuits.
+Native OSDI decks default to device variables. .option savecurrents selects currents only.
+  --devices             Select the native OSDI operating-point table.
+  --instance NAME       Select one flattened native instance.";
 const GM_ID_HELP: &str = "Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
   --instance NAME       Select one flattened instance (default all)
   --source NAME --start X --stop Y --step D   Override the deck sweep.";
@@ -109,7 +110,7 @@ Insert Vprobe with its positive terminal on the return side and negative termina
 Positive DC gain denotes negative feedback. Each crossing is reported on the first row at or above
 its frequency, with phase margin in degrees or gain margin in dB. Empty margins indicate no crossing.";
 const MC_HELP: &str = "Sample independent realizations of the deck parameters.
-  --analysis dc|tran|ac|stb|hb|cosim  Emit one status row per trial. Default (flag omitted): legacy DC-OP.
+  --analysis op|dc|tran|ac|stb|hb|cosim  Default op solves one bias without sweeping.
   --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
 final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first
@@ -129,17 +130,23 @@ Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
   --source NAME         Independent voltage or current source to vary
-  --probe EXPR          v(node) or i(branch), comma-separated in explicit dc, tran or ac
+  --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
+  --raw-out FILE        Write a binary RAW plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
   --seed N              Seed for MC trials (default 0). --param-seed overrides the deck seed.
   --report full|summary  Default full. Summary emits one row per corner with count, mean,
-                       population std, interpolated p05/p50/p95 and yield per numeric scalar.
-                       Yield is the fraction of trials with a finite value for that scalar.
+                       population std, interpolated p05/p50/p95 and finite_fraction per scalar.
+                       Converged includes unresolved trials. Overall finite_fraction counts
+                       trials with all scalars present. Solver failures exit nonzero.
                        Exact quantiles retain the samples in memory.
-  --threads N           Independent trial workers, 1 through 20 (default 20)";
+  --spec 'delay < 100p' Repeat for <, <=, > or >= limits on probes or measurements.
+                       Selects summary. spec_1, spec_2, ... follow argument order.
+                       Each yield and the joint yield divide passes by all requested trials.
+  --threads auto|N      Worker budget, 1 through 256 (default 20). Auto uses up to 8 CPUs.
+  --jobs auto|N         MC workers within the thread budget (alias --workers)";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
     let command = if command == "sp"
@@ -200,7 +207,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "--preset",
             ],
         ),
-        "op" => (OP_HELP, &["--instance", "--op-info"]),
+        "op" => (OP_HELP, &["--devices", "--instance", "--op-info"]),
         "tf" => (TF_HELP, &[]),
         "pz" => (pz::HELP, &["--source", "--probe", "--poles-only"]),
         "xf" => (
@@ -304,6 +311,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--analysis",
                 "--variation",
                 "--report",
+                "--spec",
+                "--jobs",
+                "--workers",
                 "--seed",
                 "--threads",
             ],
@@ -395,6 +405,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         },
         if matches!(command, "dc" | "ac") {
             &["--raw-out", "--raw-ascii"][..]
+        } else if command == "mc" && !mc_cosim {
+            &["--raw-out", "-o"][..]
         } else {
             &[]
         },
@@ -402,7 +414,37 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         typed_flags,
     ]
     .concat();
-    let Some(flags) = parse_flags(args, &allowed)? else {
+    // Normalize the local positional syntax before shared option validation.
+    // Keep operands (including negative numbers) paired with their flags.
+    let mut args = args;
+    if matches!(command, "op" | "mc") {
+        let mut normalized = Vec::with_capacity(args.len() + 1);
+        let mut input = args.into_iter();
+        while let Some(arg) = input.next() {
+            match arg.as_str() {
+                "--devices" if command == "op" => normalized.extend([arg, "on".into()]),
+                "--op-info" | "--phase-counters" | "--noise-flicker" | "--uic" | "-h"
+                | "--help" => {
+                    normalized.push(arg);
+                }
+                _ if arg.starts_with('-') => {
+                    normalized.push(arg);
+                    normalized.extend(input.next());
+                }
+                _ => normalized.extend(["--netlist".into(), arg]),
+            }
+        }
+        args = normalized;
+    }
+    let mut specs = Vec::new();
+    let Some(mut flags) = parse_flags_with(args, &allowed, |key, value| {
+        if key != "--spec" {
+            return false;
+        }
+        specs.push(value.to_owned());
+        true
+    })?
+    else {
         println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
         if matches!(command, "op" | "gm-id" | "dc") {
             println!("  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
@@ -425,11 +467,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                        Ties keep the original order. Totals include all draws.");
         }
         if mismatch(command) {
-            println!("  --threads N           Workers, 1 through 20. Parallelize sweep points first, then draw sites.");
+            println!("  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.");
         } else if command == "pz" {
-            println!("  --threads N           Workers for deck points or independent solves, 1 through 20 (default 20).");
+            println!("  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).");
         } else if sweep_analysis && command != "dc" {
-            println!("  --threads N           Sweep workers, 1 through 20 (default 20). Parallelize deck points first, then frequencies for a single point.");
+            println!("  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.");
         }
         if typed_analysis {
             println!(
@@ -448,6 +490,10 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         return Ok(());
     };
+    if !specs.is_empty() {
+        // A NUL cannot occur in an argv operand, including a quoted probe name.
+        flags.insert("--spec".into(), specs.join("\0"));
+    }
     raw::validate_flags(&flags)?;
     if flags.contains_key("--raw-out")
         && (flags.contains_key("--instance") || flags.contains_key("--op-info"))
@@ -472,6 +518,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         {
             return Err("STB shooting options require --periodic".into());
         }
+    }
+    if command == "mc" {
+        return mc::with_status(|| run_flags(command, flags, sweep_analysis));
     }
     run_flags(
         if envelope { "envlp" } else { command },
@@ -506,6 +555,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         None
     };
     if command == "mc" {
+        flags
+            .entry("--analysis".into())
+            .or_insert_with(|| "op".into());
         if let Some(seed) = flags.get("--seed").cloned() {
             flags.entry("--param-seed".into()).or_insert(seed);
         }
@@ -529,8 +581,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if mc_analysis == Some("cosim") {
         return mc::cosim::run(&flags, json);
     }
-    if mc_analysis.is_some_and(|a| !matches!(a, "dc" | "tran" | "ac" | "stb" | "hb")) {
-        return Err("--analysis requires dc, tran, ac, stb, hb or cosim".into());
+    if mc_analysis.is_some_and(|a| !matches!(a, "op" | "dc" | "tran" | "ac" | "stb" | "hb")) {
+        return Err("--analysis requires op, dc, tran, ac, stb, hb or cosim".into());
     }
     if command == "mc"
         && mc_analysis != Some("tran")
@@ -540,7 +592,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let path = Path::new(required(&flags, "--netlist")?);
     let analysis = match command {
-        "mc" => mc_analysis.or(Some("dc")),
+        "mc" => mc_analysis.filter(|&a| a != "op").or(Some("dc")),
         "op" | "gm-id" => Some("dc"),
         "sens" if transient_sens => Some("tran"),
         "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
@@ -615,7 +667,12 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     let serial_rf = shooting && !flags.contains_key("--threads");
     let budget = if let Some(workers) = dc_workers {
         workers
-    } else if (sweep_analysis && !serial_rf) || command == "mc" {
+    } else if command == "mc" {
+        mc_workers(&flags)?
+    } else if matches!(command, "acmatch" | "stbmatch") && plan.template.point_count() == 1 {
+        // At a single corner these commands pass their budget directly to LTI.
+        threads(&flags)?.min(FREQUENCY_CHUNKS)
+    } else if sweep_analysis && !serial_rf {
         threads(&flags)?
     } else {
         1
@@ -672,8 +729,9 @@ fn run_point(
     if command == "rf" {
         return large_signal::run(&mut deck, flags, table, frequency_workers);
     }
+    let grid_workers = frequency_workers.min(FREQUENCY_CHUNKS);
     if command == "sp" {
-        return sp::run(&deck, flags, table, frequency_workers);
+        return sp::run(&deck, flags, table, grid_workers);
     }
     if command == "sens" {
         return sens::run(&deck, flags, table, frequency_workers);
@@ -682,13 +740,13 @@ fn run_point(
         return transfer_function(&deck, table);
     }
     if command == "pz" {
-        return pz::run(&deck, flags, table, frequency_workers);
+        return pz::run(&deck, flags, table, grid_workers);
     }
     if command == "xf" {
-        return lti::xf(deck, flags, table, frequency_workers);
+        return lti::xf(deck, flags, table, grid_workers);
     }
     if matches!(command, "ac" | "noise" | "stb") {
-        return lti::run(command, &deck, flags, table, frequency_workers);
+        return lti::run(command, &deck, flags, table, grid_workers);
     }
     if command == "dc" && (flags.contains_key("--probe") || !table.requests.is_empty()) {
         return dc(deck, flags, table, frequency_workers);
@@ -710,19 +768,7 @@ fn run_point(
         if let Some(sweep) = &sweep {
             sweep.set_start(&mut deck)?;
         }
-        return op::table(
-            &deck,
-            command,
-            flags.get("--instance").map(String::as_str),
-            flags.contains_key("--op-info"),
-            sweep,
-            table,
-            if command == "dc" {
-                frequency_workers
-            } else {
-                1
-            },
-        );
+        return op::table(&deck, command, flags, sweep, table, frequency_workers);
     }
     unreachable!()
 }
@@ -1615,13 +1661,46 @@ pub(super) fn normal_at(key: u64, counter: u64) -> f64 {
     standard_normal(&mut state)
 }
 
+const MAX_THREADS: usize = 256;
+// The LTI solver partitions each grid into 20 fixed chunks. Larger budgets
+// can still run more independent deck points or parameter draws.
+const FREQUENCY_CHUNKS: usize = 20;
+
+fn worker_count(key: &str, value: &str) -> Result<usize> {
+    if value == "auto" {
+        return Ok(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    }
+    crate::integer::<usize>(value)
+        .ok()
+        .filter(|n| (1..=MAX_THREADS).contains(n))
+        .ok_or_else(|| {
+            format!("{key} requires an integer from 1 through {MAX_THREADS} or auto").into()
+        })
+}
+
 pub(super) fn threads(flags: &Flags) -> Result<usize> {
-    Ok(flags.get("--threads").map_or(Ok(20), |s| {
-        crate::integer::<usize>(s)
-            .ok()
-            .filter(|n| (1..=20).contains(n))
-            .ok_or("--threads requires an integer from 1 through 20")
-    })?)
+    flags
+        .get("--threads")
+        .map_or(Ok(20), |value| worker_count("--threads", value))
+}
+
+fn mc_workers(flags: &Flags) -> Result<usize> {
+    let budget = threads(flags)?;
+    let key = match (
+        flags.contains_key("--jobs"),
+        flags.contains_key("--workers"),
+    ) {
+        (true, true) => return Err("choose either --jobs or --workers".into()),
+        (true, false) => "--jobs",
+        (false, true) => "--workers",
+        (false, false) => return Ok(budget),
+    };
+    let jobs = worker_count(key, &flags[key])?;
+    Ok(if flags.contains_key("--threads") {
+        jobs.min(budget)
+    } else {
+        jobs
+    })
 }
 
 #[cfg(test)]

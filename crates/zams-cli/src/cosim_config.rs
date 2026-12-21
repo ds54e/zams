@@ -21,10 +21,13 @@ use zams_vams::connect::LogicConnectModule;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Shared logic crossing parameters. Times are in seconds and min_span is in volts.
+/// Shared crossing parameters. Times are in seconds and min_span is in volts.
+/// A logic release uses 1 GΩ by default. JSON `"rz": "inf"` opens it completely.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IeParams {
     pub model: LogicConnectModule,
+    /// Optional real/Norton shunt resistance in ohms, independent of logic `rz`.
+    pub r_off: Option<f64>,
     pub rise: f64,
     pub fall: f64,
     pub tx: f64,
@@ -37,6 +40,7 @@ impl Default for IeParams {
     fn default() -> Self {
         Self {
             model: LogicConnectModule::default(),
+            r_off: None,
             rise: 0.,
             fall: 0.,
             tx: 0.,

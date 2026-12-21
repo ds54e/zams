@@ -140,7 +140,7 @@ fn nested_filters_resume_with_bit_identical_final_state_and_samples() {
             &["--save-at", "1.75e-6", "--save-state", "state"],
         ));
         let state = fs::read(b.0.join("state")).unwrap();
-        assert!(state.starts_with(b"XAMSCKP2"));
+        assert!(state.starts_with(b"ZAMSCKP\0"));
         let resumed = success(run(
             threads,
             &["--restart", "state", "--save-state", "resumed-end"],
@@ -254,7 +254,7 @@ Istep out 0 PWL(0 0 2u 0 2.05u 100u 6u 100u)
     assert!(suffix.len() > 150 && csv.lines().collect::<Vec<_>>().ends_with(&suffix));
     assert!(fs::read(b.0.join("ldo.ckp"))
         .unwrap()
-        .starts_with(b"XAMSCKP2"));
+        .starts_with(b"ZAMSCKP\0"));
     assert_eq!(csv, success(run("sim", tran, "20", &save)));
     assert_eq!(
         resumed,

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Append to your existing xschemrc and adjust the path to your checkout.
+source /path/to/integrations/xschem/xschem.tcl

@@ -1,0 +1,36 @@
+#!/usr/bin/env sh
+set -eu
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep "ngspice" in the command name for Xschem's sim_is_ngspice check.
+for arg do
+    case "$arg" in
+        -o*|--out|--out=*)
+            echo "zams-ngspice: -o/--out is ambiguous (ngspice log file vs Zams waveform). Redirect stdout and stderr for logs." >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Xschem supplies one batch netlist. Zams reads .tran and .control via sim.
+if [ "${1:-}" = -b ]; then
+    if [ "$#" -ne 2 ]; then
+        echo "usage: zams-ngspice -b FILE" >&2
+        exit 2
+    fi
+    set -- sim --netlist "$2"
+fi
+
+if [ -z "${ZAMS_BIN:-}" ]; then
+    ZAMS_BIN=zams
+    if ! command -v zams >/dev/null 2>&1; then
+        ZAMS_BIN=$(dirname "$0")/zams
+        if [ ! -x "$ZAMS_BIN" ]; then
+            echo "zams-ngspice: cannot find zams on PATH or beside the launcher. Set ZAMS_BIN." >&2
+            exit 127
+        fi
+    fi
+fi
+
+ZAMS_NGSPICE_COMPAT=1 exec "$ZAMS_BIN" "$@"

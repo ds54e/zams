@@ -5,12 +5,12 @@ use super::*;
 use crate::disk_io::{invalid, Decoder, Encoder};
 use std::io::{Read, Write};
 
-const MAGIC: &[u8; 8] = b"XAMSCKP2";
 // Indices are bounded by 1e7. Leave white-only images byte compatible.
 const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
 const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
+const MX_BYPASS: &[u8; 8] = b"MXBYPAS1";
 const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
@@ -33,6 +33,9 @@ impl Decoder<'_> {
 }
 
 impl Simulator {
+    /// Eight-byte prefix shared by analog disk images and nested bridge checkpoints.
+    pub const ANALOG_CHECKPOINT_MAGIC: &'static [u8; 8] = b"ZAMSCKP\0";
+
     fn disk_template(&self) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
         if !self.guards.is_empty()
             || !self.circuit.drivers.is_empty()
@@ -74,7 +77,7 @@ impl Simulator {
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
     ) -> Result<()> {
-        let mut w = Encoder(MAGIC.to_vec());
+        let mut w = Encoder(Self::ANALOG_CHECKPOINT_MAGIC.to_vec());
         for v in [
             cp.layout_hash,
             cp.static_params_hash,
@@ -100,7 +103,7 @@ impl Simulator {
         if let Some(image) = tral {
             image.encode(&mut w);
         }
-        let ts = self.tral_stats();
+        let ts = self.circuit.disk_tral_stats();
         for v in [
             ts.total_device_evals,
             ts.active_evals,
@@ -183,6 +186,12 @@ impl Simulator {
         if let Some(states) = &cp.limiter_states {
             w.word(LIMITER_STATES);
             w.floats(states);
+            if let Some(section) = self.circuit.encode_disk_mx(self.accepted.native.as_ref()) {
+                w.0.extend(MX_BYPASS);
+                w.blob(&section);
+                // Bind the bank to this exact prefix, including OSDILIM1.
+                w.word(fnv1a(FNV_OFFSET, &w.0));
+            }
         }
         if self
             .circuit
@@ -327,10 +336,13 @@ impl Simulator {
         context: impl FnOnce(&mut PortableCheckpoint, &[u8]) -> Result<T>,
     ) -> Result<T> {
         let (body, tail) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
-        if !body.starts_with(MAGIC) || *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
+        let payload = body.strip_prefix(Self::ANALOG_CHECKPOINT_MAGIC).ok_or_else(|| {
+            error("invalid analog disk checkpoint header, expected ZAMSCKP (regenerate with Zams)")
+        })?;
+        if *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
             return Err(invalid());
         }
-        let mut r = Decoder(&body[8..]);
+        let mut r = Decoder(payload);
         let layout = r.word()?;
         let params = r.word()?;
         if layout != cp.layout_hash || r.size()? != self.config.osdi_workers {
@@ -495,6 +507,18 @@ impl Simulator {
             }
             *states = r.floats(states.len())?;
         }
+        let section = if let Some(rest) = r.0.strip_prefix(MX_BYPASS) {
+            r.0 = rest;
+            let section = r.blob()?;
+            let prefix = &body[..body.len() - r.0.len()];
+            if cp.limiter_states.is_none() || r.word()? != fnv1a(FNV_OFFSET, prefix) {
+                return Err(invalid());
+            }
+            Some(section)
+        } else {
+            None
+        };
+        let mut mx = circuit.decode_disk_mx(section)?;
         let biases = if circuit.affine_probe_limits(self.config.condense).is_some() {
             if r.word()? != PROBE_BIASES {
                 return Err(invalid());
@@ -534,14 +558,28 @@ impl Simulator {
             .limiter_states
             .as_ref()
             .map(|states| {
-                circuit.replay_limiters(cp.time, &cp.x, tral.as_ref(), states.iter().copied())
+                circuit.replay_disk_limiters(
+                    cp.time,
+                    &cp.x,
+                    tral.as_ref(),
+                    states,
+                    mx.as_mut().map(|(bank, _)| bank),
+                )
             })
             .transpose()?;
         self.install_checkpoint(&cp, circuit, tral);
         self.circuit
             .install_probe_replay(self.config.condense, replay);
-        self.accepted.native = native;
+        // Restoring the TRAL counters clears endpoint residency. Publish
+        // the restored bank only after all other cache resets.
         self.circuit.restore_tral_stats(tral_stats);
+        if let Some((mut bank, endpoint)) = mx {
+            if endpoint {
+                bank.endpoint = native.clone();
+            }
+            self.circuit.restore_bypass(Some(&bank));
+        }
+        self.accepted.native = native;
         Ok(result)
     }
 }

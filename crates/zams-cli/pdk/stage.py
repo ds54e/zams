@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -140,8 +141,13 @@ def build():
         inputs = [root / "osdi.h", root / "tarballs/ngspice-47.tar.gz"]
         if not all(p.is_file() for p in inputs):
             sys.exit(f"{root}: need {model} or osdi.h and tarballs/ngspice-47.tar.gz")
-        key = fingerprint(root, inputs) + builder_digest
-        command = [sys.executable, "-I", stage / "builder/prepare_bsim4_ecl.py", root, dest]
+        # A staged model can be installed on a different CPU than the builder.
+        machine = platform.machine().lower()
+        march = {"x86_64": "x86-64", "amd64": "x86-64",
+                 "aarch64": "armv8-a", "arm64": "armv8-a"}.get(machine)
+        flags = ["--march", march] if os.name != "nt" and march else []
+        key = fingerprint(root, inputs) + builder_digest + json.dumps([os.name, machine, flags])
+        command = [sys.executable, "-I", stage / "builder/prepare_bsim4_ecl.py", *flags, root, dest]
     key = hashlib.sha256((model + key).encode()).hexdigest()
     (stage / "key").write_text(key)
     record = cache / ("build-" + key)

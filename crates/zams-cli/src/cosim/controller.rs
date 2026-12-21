@@ -1,13 +1,37 @@
 //! External zero-delay controllers exchange public deadlines over stdio.
-use super::{Flags, Mode, PreparedSv, Result, Scratch, Session};
-use crate::{digital, env_compat};
-use std::{collections::BTreeSet, ffi::OsString, path::PathBuf, process::Command};
+//!
+//! `--digital-protocol auto` probes V2 and accepts a V1-only controller.
+//! `v2` requires V2. Omitting the flag preserves the original V1 invocation.
+//! V2 defaults to the map's logic, then real bindings in each direction.
+//! `--runner-a2d "data:129 sample:real g,i:norton_net"` and `--runner-d2a`
+//! override the grouping in wire order. Logic consumes mapped bits low
+//! first, so three consecutive 64, 64 and 1 bit entries can bind data.
+use super::{
+    io::{Binding, RunnerV2},
+    Flags, Mode, PreparedSv, Result, Scratch, Session,
+};
+use crate::{
+    digital::{self, PeerOutput, Reply},
+    env_compat,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    ffi::OsString,
+    io::{BufRead, Write},
+    path::PathBuf,
+    process::{ChildStdin, ChildStdout, Command},
+    rc::Rc,
+};
 use zams_vams::VerylProject;
 
 pub(super) struct Controller {
     program: PathBuf,
     source_args: Vec<OsString>,
     top: String,
+    protocol: String,
+    inputs: Option<String>,
+    outputs: Option<String>,
 }
 
 fn binary(bits: &str) -> bool {
@@ -21,7 +45,23 @@ fn two_state(bits: &str, width: usize) -> bool {
     bits.len() == width && binary(bits)
 }
 
+// The codec checks typed field counts and values against the bindings.
+// Independently check the packed vector against the scheduler's slot count.
+fn validate_vector(fields: &str, width: usize) -> Result<()> {
+    let bits = fields.split(' ').next().unwrap();
+    if bits.len() != width.max(1)
+        || (width == 0 && bits != "0")
+        || !bits.bytes().all(|b| b"01xz".contains(&b))
+    {
+        return Err("invalid V2 controller vector".into());
+    }
+    Ok(())
+}
+
 pub(super) fn validate_senses(bits: &str, width: usize) -> Result<()> {
+    if TYPED.get() {
+        return validate_vector(bits, width);
+    }
     if !two_state(bits, width) {
         return Err("invalid two-state controller sense vector".into());
     }
@@ -30,6 +70,9 @@ pub(super) fn validate_senses(bits: &str, width: usize) -> Result<()> {
 
 // Validate all samples before replay, ADC edge selection or latch updates.
 pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) -> Result<()> {
+    if TYPED.get() && frame == "ZAMS_COSIM_UDN_V1" {
+        return Ok(());
+    }
     let (tick, fields) = frame
         .split_once(' ')
         .map_or((frame, None), |(t, f)| (t, Some(f)));
@@ -39,6 +82,9 @@ pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) 
     let Some(fields) = fields else {
         return Ok(());
     };
+    if TYPED.get() {
+        return validate_vector(fields, width);
+    }
     let mut words = fields.split(' ');
     let samples = if split { 3 } else { 1 };
     for _ in 0..samples {
@@ -69,10 +115,25 @@ fn mixed(flags: &Flags) -> bool {
 
 pub(super) fn validate(flags: &Flags) -> Result<()> {
     digital::unified(flags)?;
+    if let Some(version) = flags.get("--digital-protocol") {
+        if !matches!(version.as_str(), "v1" | "v2" | "auto") {
+            return Err("--digital-protocol requires v1, v2 or auto".into());
+        }
+        if !requested(flags) {
+            return Err("--digital-protocol requires a controller backend".into());
+        }
+    }
+    if (flags.contains_key("--runner-a2d") || flags.contains_key("--runner-d2a"))
+        && !flags
+            .get("--digital-protocol")
+            .is_some_and(|v| v == "auto" || v == "v2")
+    {
+        return Err("typed bindings require --digital-protocol auto or v2".into());
+    }
     if flags.contains_key("--digital-engine") {
         let backend = flags.get("--digital-backend").map(String::as_str);
-        let default_icarus = backend.is_none() && sv(flags) && !mixed(flags);
-        if default_icarus || matches!(backend, Some("icarus" | "xezim" | "verilator")) {
+        let automatic_sv = matches!(backend, None | Some("auto")) && sv(flags) && !mixed(flags);
+        if automatic_sv || matches!(backend, Some("icarus" | "xezim" | "verilator")) {
             return Err(digital::ENGINE_BACKENDS.into());
         }
     }
@@ -95,9 +156,9 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
             "icarus" | "xezim" | "verilator" if flags.contains_key("--veryl") => {
                 return Err(format!("--digital-backend {name} conflicts with --veryl").into())
             }
-            "icarus" | "xezim" | "verilator" | "veryl" | "celox" | "cmd" => (),
+            "auto" | "icarus" | "xezim" | "verilator" | "veryl" | "celox" | "cmd" => (),
             _ => {
-                let choices = "icarus, xezim, verilator, veryl, celox or cmd";
+                let choices = "auto, icarus, xezim, verilator, veryl, celox or cmd";
                 return Err(
                     format!("unsupported digital backend {name:?} (expected {choices})").into(),
                 );
@@ -109,6 +170,9 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
 
 pub(super) fn requested(flags: &Flags) -> bool {
     flags.contains_key("--veryl")
+        || (flags.contains_key("--digital-protocol") && flags.get("--digital-backend").is_some_and(|b| b == "cmd"))
+        // Clock selection precedes discovery of the deck's Veryl project.
+        || (!sv(flags) && flags.get("--digital-backend").is_some_and(|b| b == "auto"))
         || flags.contains_key("--veryl-runner")
         || flags
             .get("--digital-backend")
@@ -137,7 +201,13 @@ pub(super) fn resolve<'a>(
     let backend = flags
         .get("--digital-backend")
         .or_else(|| flags.get("--sv-backend"))
-        .map_or(if mixed(flags) { "celox" } else { "veryl" }, String::as_str);
+        .map_or("auto", String::as_str);
+    let automatic = backend == "auto";
+    let backend = match backend {
+        "auto" if mixed(flags) => "celox",
+        "auto" => "veryl",
+        name => name,
+    };
     let (default, legacy_env) = match backend {
         "veryl" => (Some("veryl-cosim"), env_compat::VERYL_RUNNER.get()),
         "celox" => (Some("celox-cosim"), None),
@@ -148,11 +218,22 @@ pub(super) fn resolve<'a>(
             )
         }
     };
-    let program = digital::program(flags, legacy_env, default)?;
+    let source_args = source_args(flags, backend, includes, &projects)?;
+    let program = match (automatic, default) {
+        (true, Some(name)) => digital::program_override(flags, legacy_env)
+            .map_or_else(|| digital::auto_controller(flags, backend, name), Ok)?,
+        _ => digital::program(flags, legacy_env, default)?,
+    };
     Ok(Some(Controller {
         program,
-        source_args: source_args(flags, backend, includes, &projects)?,
+        source_args,
         top: top.clone(),
+        protocol: flags
+            .get("--digital-protocol")
+            .cloned()
+            .unwrap_or_else(|| "v1".into()),
+        inputs: flags.get("--runner-a2d").cloned(),
+        outputs: flags.get("--runner-d2a").cloned(),
     }))
 }
 
@@ -173,7 +254,7 @@ fn source_args(
     let mut args = Vec::new();
     digital::engine_args(flags, &mut args);
     let mixed = mixed(flags);
-    if mixed || (backend == "celox" && sv(flags)) {
+    if mixed || ((backend == "celox" || flags.contains_key("--digital-protocol")) && sv(flags)) {
         args.extend(["--lang".into(), if mixed { "mixed" } else { "sv" }.into()]);
         let project = super::sv_files(flags, includes)?;
         if backend != "celox" && (!project.defines.is_empty() || !project.includes.is_empty()) {
@@ -244,6 +325,12 @@ impl Controller {
         if session.vpi {
             return Err("external controller conflicts with SV simulator options".into());
         }
+        if super::backend::use_v2(&self.program, &self.protocol)? {
+            return self.prepare_v2(session);
+        }
+        if self.inputs.is_some() || self.outputs.is_some() {
+            return Err("V1 runner does not support typed V2 bindings".into());
+        }
         if map.udn != 0
             || !map.a2d_real.is_empty()
             || !map.d2a_real.is_empty()
@@ -289,6 +376,209 @@ impl Controller {
     }
 }
 
+// The scheduler's existing callbacks validate V1 on both live and replayed
+// exchanges. Scope the typed validation to this synchronous callback, including
+// scalar workers running other sessions concurrently.
+thread_local! {
+    static TYPED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Default)]
+struct Capture(Rc<RefCell<Vec<u8>>>);
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl digital::HostProtocol for RunnerV2 {
+    // OPEN and grant stay local. The scheduler also services private renewals
+    // before returning the next public grant. Only Sense/Drive cross the pipe.
+    fn exchange(
+        &self,
+        mut input: std::io::BufReader<ChildStdout>,
+        mut output: ChildStdin,
+        handle: &mut digital::Dispatch<'_>,
+    ) -> Result<()> {
+        self.negotiate(&mut input, &mut output)?;
+        let capture = Capture::default();
+        let mut reply: Reply = Some(Box::new(capture.clone()));
+        let mut deliver = |line: &str| -> Result<()> {
+            struct Restore(bool);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    TYPED.set(self.0);
+                }
+            }
+            let _guard = Restore(TYPED.replace(true));
+            handle(PeerOutput::Line(line), &mut reply)
+        };
+        if self.udn {
+            // No SV nettype resolver is involved. The successful typed
+            // handshake supplies the scheduler's Norton readiness signal.
+            deliver("ZAMS_COSIM_UDN_V1\n")?;
+        }
+        let mut dispatch = |line: &str| -> Result<String> {
+            deliver(line)?;
+            let mut bytes = capture.0.take();
+            if bytes.pop() != Some(b'\n') {
+                return Err("missing V2 scheduler reply".into());
+            }
+            Ok(String::from_utf8(bytes)?)
+        };
+        let mut tick = 0;
+        loop {
+            let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
+            self.sense(&mut output, tick, &senses)?;
+            let frame = self.drive_frame(&mut input, tick)?;
+            let grant = dispatch(&frame)?;
+            if tick == self.stop {
+                break;
+            }
+            let next = match self.period {
+                Some(period) => tick.saturating_add(period).min(self.stop),
+                None => grant.parse()?,
+            };
+            if next <= tick || next > self.stop {
+                return Err(format!("invalid V2 deadline {next} at tick {tick}").into());
+            }
+            tick = next;
+        }
+        drop(output);
+        if !input.fill_buf()?.is_empty() {
+            return Err("unexpected V2 runner output after final Drive".into());
+        }
+        Ok(())
+    }
+}
+
+// Optional ordered Celox specs let consecutive map entries share one wide
+// port (e.g. 64 + 64 + 1 -> data:129), or two RNM words form G,I:norton_net.
+// Map logic slots start at bit zero. RNM slots retain their own map order.
+fn bindings(
+    args: &mut Vec<OsString>,
+    option: &str,
+    specs: Option<&str>,
+    ports: &[super::Port],
+    real: Vec<String>,
+    real_words: usize,
+) -> Result<Vec<Binding>> {
+    let names: Vec<_> = match specs {
+        Some(text) => text.split_ascii_whitespace().map(String::from).collect(),
+        None => ports
+            .iter()
+            .map(|p| format!("{}:{}", p.name, p.nodes.len()))
+            .chain(real)
+            .collect(),
+    };
+    let mut logic = super::width(ports);
+    let mut words = real_words;
+    let mut result = Vec::new();
+    for spec in names {
+        let spec = match spec.strip_suffix(":wreal") {
+            Some(name) => format!("{name}:real"),
+            None => spec,
+        };
+        let (name, kind) = spec
+            .split_once(':')
+            .ok_or("expected PORT:WIDTH, PORT:real or G,I:norton_net")?;
+        let binding = match kind {
+            "real" => {
+                words = words.checked_sub(1).ok_or("extra V2 real binding")?;
+                Binding::Real
+            }
+            "norton_net" => {
+                let (g, i) = name.split_once(',').ok_or("expected G,I:norton_net")?;
+                super::map::identifier(g)?;
+                super::map::identifier(i)?;
+                words = words.checked_sub(2).ok_or("extra V2 Norton binding")?;
+                Binding::Norton
+            }
+            _ => {
+                let width: u32 = kind.parse()?;
+                if width == 0 {
+                    return Err("zero V2 logic width".into());
+                }
+                logic = logic
+                    .checked_sub(width as usize)
+                    .ok_or("V2 binding exceeds mapped logic width")?;
+                Binding::Logic(width)
+            }
+        };
+        if binding != Binding::Norton {
+            super::map::identifier(name)?;
+        }
+        args.extend([option.into(), spec.into()]);
+        result.push(binding);
+    }
+    if logic != 0 || words != 0 {
+        return Err(format!(
+            "incomplete V2 {option} bindings: {logic} bits and {words} real words left"
+        )
+        .into());
+    }
+    Ok(result)
+}
+
+impl Controller {
+    fn prepare_v2(&self, session: &Session) -> Result<PreparedSv> {
+        let map = &session.map;
+        if !map.io.is_empty() || map.adc.is_some() {
+            return Err("V2 does not provide split captures or ADC samples".into());
+        }
+        let mut args = vec!["--v2".into(), "--stdio".into()];
+        let inputs = bindings(
+            &mut args,
+            "--a2d",
+            self.inputs.as_deref(),
+            &map.a2d,
+            map.a2d_real
+                .iter()
+                .map(|p| format!("{}:real", p.port))
+                .collect(),
+            map.a2d_real.len(),
+        )?;
+        let mut real = Vec::new();
+        for drive in &map.d2a_real {
+            match &drive.source {
+                super::map::Source::Norton { g_port, j_port } => {
+                    real.push(format!("{g_port},{j_port}:norton_net"))
+                }
+                source => real.extend(source.ports().map(|name| format!("{name}:real"))),
+            }
+        }
+        let outputs = bindings(
+            &mut args,
+            "--d2a",
+            self.outputs.as_deref(),
+            &map.d2a,
+            real,
+            map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
+        )?;
+        args.extend_from_slice(&self.source_args);
+        let peer = super::backend::peer(
+            Scratch::new()?,
+            self.program.clone(),
+            &self.top,
+            args,
+            session.stop_fs(),
+        )?;
+        Ok(peer.with_protocol(RunnerV2 {
+            inputs,
+            outputs,
+            period: (session.mode == Mode::Sampled).then_some(session.period),
+            stop: session.stop.0,
+            udn: map.udn != 0,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,13 +606,27 @@ mod tests {
             validate(flags)?;
             Ok(resolve(flags, &[], std::iter::empty())?.unwrap())
         };
-        let automatic = controller(&flags)?;
-        if env_compat::DIGITAL_BIN.get().is_none() {
-            assert_eq!(
-                automatic.program.file_name(),
-                env_compat::executable_path("celox-cosim").file_name()
-            );
-        }
+        let automatic = match controller(&flags) {
+            Ok(runner) => {
+                if env_compat::DIGITAL_BIN.get().is_none() {
+                    assert!(["zams-celox-cosim", "celox-cosim"].iter().any(|name| {
+                        runner.program.file_name() == env_compat::executable_path(*name).file_name()
+                    }));
+                }
+                runner
+            }
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    error.contains("COSIM-BACKEND-MISSING") && error.contains("celox-cosim"),
+                    "{error}"
+                );
+                flags.insert("--digital-bin".into(), "custom".into());
+                let runner = controller(&flags)?;
+                flags.remove("--digital-bin");
+                runner
+            }
+        };
         let expected: Vec<OsString> = vec![
             "--lang".into(),
             "mixed".into(),

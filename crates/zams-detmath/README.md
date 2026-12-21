@@ -7,9 +7,8 @@ StrongARM deck from a local OSDI bundle.
 
 ```sh
 cargo build --offline --release -p zams-detmath
-LD_PRELOAD="$PWD/target/release/libzams_detmath.so" zams upset \
-    --netlist "$ZAMS_OSDI_DIR/oracle/kt5/kt5_comp_sensitivity.sp" \
-    --strobe 1.5e-9 --vdiff outp,outn
+LD_PRELOAD="$PWD/target/release/libzams_detmath.so" zams sim \
+    --netlist "$ZAMS_OSDI_DIR/oracle/kt5/kt5_comp_sensitivity.sp"
 ```
 
 With a custom Cargo target directory, use the absolute path to the shared library

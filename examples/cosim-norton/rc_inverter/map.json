@@ -1,0 +1,7 @@
+{
+  "vdd": "vdd",
+  "rz": "inf",
+  "d2a": [{"port": "drive", "node": "vin"}],
+  "a2d": [{"port": "high", "node": "vin"}],
+  "io_udn": [{"port": "out", "node": "out"}]
+}

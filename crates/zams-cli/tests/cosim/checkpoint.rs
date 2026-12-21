@@ -666,7 +666,13 @@ fn fst_is_byte_identical_cold_saved_restored_and_offline() {
     success(b.run(&[&export[..], &files].concat()));
     assert_eq!(b.bytes("offline.fst"), b.bytes("cold.fst"));
     assert!(b.bytes("a.vcd").starts_with(b"$timescale"));
-    for path in ["cold.fst", "bad.events", "bad.xwf2", "bad.vcd", "bad.ckpt"] {
+    success(run(
+        &b,
+        "cold",
+        &["--fst-out", "cold.fst", "--vcd-out", "a.vcd"],
+    ));
+    assert_eq!(b.bytes("cold.fst"), b.bytes("offline.fst"));
+    for path in ["bad.events", "bad.xwf2", "bad.vcd", "bad.ckpt"] {
         let traces = ["--fst-out", path, "--vcd-out", "bad.vcd"];
         let out = run(
             &b,

@@ -58,9 +58,13 @@ def parameters(table):
             r'IOP[U]?\(\s*"(\w+)"\s*,\s*(\w+)\s*,\s*IF_(\w+)', text)}
     i, m = inputs(inst), inputs(model)
     m.update(type=("0", "INTEGER"), level=("0", "INTEGER"), version=("0", "REAL"))
-    op = dict(re.findall(r'^OP\(\s*"(\w+)"\s*,\s*(\w+)', inst, re.M))
-    op = {n: v for n, v in op.items() if n not in m}
+    native = dict(re.findall(r'^OP\(\s*"(\w+)"\s*,\s*(\w+)', inst, re.M))
+    op = {n: v for n, v in native.items() if n not in m}
     op.update(corl_d="0", corl_g="0", corl_tau="0", corl_mode="0")
+    # Append after every existing slot. The instance selectors for cgso and
+    # cgdo are distinct from the model parameters with those same names.
+    for name in ("id", "vgs", "vds", "vbs", "cgg", "cgso", "cgdo"):
+        op["ng_" + name] = native[name]
     params = i | m
     names = list(params) + list(op)
     yield f"enum {{ NI={len(i)}, NP={len(params)}, NO={len(op)} }};"
@@ -1133,7 +1137,34 @@ def host_march():
     return "x86-64"
 
 
+def march_choices():
+    if os.name == "nt":
+        return ()
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return ("x86-64", "x86-64-v3")
+    if machine in ("aarch64", "arm64"):
+        return ("armv8-a",)
+    return ()
+
+
+def compiler_flags(march):
+    choices = march_choices()
+    if march is not None and march not in choices:
+        raise ValueError(f"unsupported --march {march} for this target")
+    if os.name == "nt":
+        return ["/fp:precise"]
+    flags = []
+    if "x86-64" in choices:
+        flags = [f"-march={march or host_march()}", "-fno-trapping-math"]
+    elif march:
+        flags = [f"-march={march}"]
+    # Keep the Berkeley multiply and add roundings separate even with FMA available.
+    return [*flags, "-ffp-contract=off"]
+
+
 def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, march=None, rust_taylor_path=None):
+    flags = compiler_flags(march)
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1189,35 +1220,34 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
         (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols) +
                                        "  ZAMS_OSDI_EVAL_BATCH_V1\n")
         command = [os.getenv("CC", "cl.exe"), "/nologo", "/std:c11", "/MD", "/O2",
-                   "/fp:precise", "/LD", "/I", tmp, source, "/link", "/DEF:model.def",
+                   *flags, "/LD", "/I", tmp, source, "/link", "/DEF:model.def",
                    "/OUT:model.osdi"]
     else:
         (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_BYPASS_WORDS_V2; ZAMS_OSDI_BYPASS_OFFSET_V2; ZAMS_OSDI_BSIM4_OVERWRITE_V1; ZAMS_OSDI_MX_HOT_V1; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; ZAMS_OSDI_EVAL_BATCH_V1; ZAMS_OSDI_SHARED_SIZE_V1; local: *; };")
-        arch = []
-        if platform.machine().lower() in ("x86_64", "amd64"):
-            arch = [f"-march={march or host_march()}", "-fno-trapping-math"]
-        # Keep the Berkeley multiply and add roundings separate even with FMA available.
-        command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *optimize, *arch, "-ffp-contract=off",
+        command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *optimize, *flags,
                    "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp,
                    source, "-lm", "-o", tmp / "model.osdi"]
     subprocess.run(command, cwd=tmp, check=True)
     (tmp / "model.osdi").replace(output)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--march", choices=("x86-64", "x86-64-v3"),
-                        help="override host detection for x86-64 ELF builds")
+    parser.add_argument("--march", choices=march_choices(),
+                        help="override the CPU architecture for x86-64 or AArch64 ELF builds")
     parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")
-    args = parser.parse_args()
-    if args.march and (os.name == "nt" or platform.machine().lower() not in ("x86_64", "amd64")):
-        parser.error("--march requires an x86-64 ELF build")
+    args = parser.parse_args(argv)
     if not args.bundle:
         parser.error("supply bundle or set ZAMS_OSDI_DIR")
     if args.output.suffix != ".osdi":
         parser.error("expected a .osdi destination")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as directory:
         build(args.bundle, args.output, Path(directory), march=args.march, rust_taylor_path=args.rust_taylor)

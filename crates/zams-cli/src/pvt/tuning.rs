@@ -7,9 +7,9 @@ use crate::{
 };
 use std::{collections::BTreeMap, fmt::Write, path::Path, thread};
 
-pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) -> Result<()> {
-    let flags = parse_flags(
-        args.iter().cloned(),
+fn parse(corner: &super::Corner) -> Result<BTreeMap<String, String>> {
+    parse_flags(
+        corner.args().cloned(),
         &[
             "--threads",
             "--probe",
@@ -25,16 +25,24 @@ pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) ->
             "--autonomous",
         ],
     )?
-    .ok_or("unexpected PVT help option")?;
+    .ok_or_else(|| "unexpected PVT help option".into())
+}
+
+pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
+    // Parse the same expanded values that were checked before dispatch.
+    let plans = corners
+        .iter()
+        .map(|corner| Ok((corner, parse(corner)?)))
+        .collect::<Result<Vec<_>>>()?;
     let mut curves = Vec::with_capacity(corners.len());
-    for batch in corners.chunks(jobs) {
+    for batch in plans.chunks(jobs) {
         thread::scope(|scope| -> Result<()> {
             let runs: Vec<_> = batch
                 .iter()
-                .map(|(name, file)| {
-                    let flags = &flags;
+                .map(|(corner, flags)| {
                     scope.spawn(move || {
-                        curve(flags, name, file).map_err(|e| format!("corner {name}: {e}"))
+                        curve(flags, &corner.name, &corner.file)
+                            .map_err(|e| format!("corner {}: {e}", corner.name))
                     })
                 })
                 .collect();
@@ -52,14 +60,8 @@ pub(super) fn run(args: &[String], corners: &[(String, String)], jobs: usize) ->
     Ok(())
 }
 
-fn curve(templates: &BTreeMap<String, String>, name: &str, file: &str) -> Result<String> {
-    // Expand values before parsing so the probe, source, voltage grid and
-    // startup settings refer to the same corner as the model inputs.
-    let flags = templates
-        .iter()
-        .map(|(k, v)| (k.clone(), v.replace("{corner}", name)))
-        .collect();
-    let options = autonomous::Options::parse(&flags)?;
+fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<String> {
+    let options = autonomous::Options::parse(flags)?;
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("pvt pss requires a voltage probe".into());
     }
@@ -75,7 +77,7 @@ fn curve(templates: &BTreeMap<String, String>, name: &str, file: &str) -> Result
         return Err("--vctrl requires at least two strictly monotone voltages".into());
     }
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
-    let mut deck = load_transient_deck(Path::new(&file.replace("{corner}", name)), &flags)?;
+    let mut deck = load_transient_deck(Path::new(file), flags)?;
     crate::periodic::require_dc_start(&deck, "pvt pss")?;
     let source = deck.element_name(source)?.to_owned();
     if !deck.elements().iter().any(|e| {

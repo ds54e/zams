@@ -1,3 +1,4 @@
+use super::layout::{Layout, TraceLayout};
 use super::raw::validate_raw_name;
 use super::{vcd, WRITE_BUFFER_BYTES};
 use crate::{cosim::Tick, number, output_path, parse_flags, Result, Scratch};
@@ -6,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
+use zams_cli::fst::{Kind, Writer};
 use zams_cli::xwf2::Reader;
 
 mod diff;
@@ -36,7 +38,10 @@ const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
 
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
 Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
+Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
 FST requires --run for multi-run recordings and a file destination.
+VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.digital,
+with contiguous digital bits packed MSB first). Flat keeps the original scalar labels.
 Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
 Eye defaults to a fixed clock (ideal edge at --phase, default 0). Each run starts a fresh clock.
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
@@ -217,7 +222,13 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         "diff" => allowed.extend(["--other", "--atol", "--rtol", "--format", "--cross"]),
         "query" => allowed.extend(["--out", "--format"]),
         "slice" => allowed.push("--out"),
-        "export" => allowed.extend(["--format", "--out", "--events", "--min-pulse-ps"]),
+        "export" => allowed.extend([
+            "--format",
+            "--out",
+            "--events",
+            "--min-pulse-ps",
+            "--trace-layout",
+        ]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
             println!("{HELP}");
@@ -312,6 +323,15 @@ fn export(
     let events = flags.get("--events").map(Path::new);
     let is_vcd = flags.get("--format").is_some_and(|f| f == "vcd");
     let is_fst = flags.get("--format").is_some_and(|f| f == "fst");
+    let layout = match flags.get("--trace-layout").map(String::as_str) {
+        None => TraceLayout::default(),
+        Some(_) if !is_vcd && !is_fst => {
+            return Err("--trace-layout requires --format vcd or fst".into())
+        }
+        Some("scoped") => TraceLayout::Scoped,
+        Some("flat") => TraceLayout::Flat,
+        Some(_) => return Err("--trace-layout requires scoped or flat".into()),
+    };
     let limit = flags.get("--min-pulse-ps").map(String::as_str);
     if events.is_some() && !is_vcd && !is_fst {
         return Err("--events requires --format vcd or fst".into());
@@ -325,12 +345,20 @@ fn export(
             "raw" => true,
             _ => return Err("--format requires csv, raw, fst or vcd".into()),
         };
+    let runs = if command == "export" && !flags.contains_key("--run") {
+        0..r.run_count()
+    } else {
+        run..run + 1
+    };
+    let multi_csv = runs.end - runs.start > 1 && flags.get("--format").is_some_and(|f| f == "csv");
     let mut cols = columns(r, flags.get("--probe"))?;
-    // RAW and FST consume time as the first column.
+    // Projected sweep CSV needs all axes preceding time_s, even when
+    // the probe list omits them. Other projections start with time alone.
     if raw || is_fst || flags.contains_key("--probe") {
         let time = r.time_column()?;
-        cols.retain(|&c| c != time);
-        cols.insert(0, time);
+        let prefix = if multi_csv { 0..=time } else { time..=time };
+        cols.retain(|c| !prefix.contains(c));
+        cols.splice(..0, prefix);
     }
     // Deduplicate aliases by resolved column, in request order. Distinct
     // sweep axes can share a label. RAW diagnoses duplicate names itself.
@@ -339,11 +367,6 @@ fn export(
         cols.retain(|&col| seen.insert(col));
     }
     let variables = raw.then(|| raw_variables(r, &cols)).transpose()?;
-    let runs = if command == "export" && !flags.contains_key("--run") {
-        0..r.run_count()
-    } else {
-        run..run + 1
-    };
     let dest = flags.get("--out").filter(|s| s.as_str() != "-");
     if is_fst && dest.is_none() {
         return Err("FST requires --out FILE.fst (stdout is unsupported)".into());
@@ -359,7 +382,7 @@ fn export(
         // through the writer to either stdout or the staged file.
         let w = &mut BufWriter::with_capacity(WRITE_BUFFER_BYTES, dest);
         if let Some(events) = events {
-            return vcd::export(
+            return vcd::export_with_layout(
                 vcd::Outputs {
                     vcd: Some(w),
                     fst: None,
@@ -369,6 +392,7 @@ fn export(
                 events,
                 limit,
                 (window.start, window.end),
+                layout,
             );
         }
         let mut buffer = RowBuffer {
@@ -376,6 +400,9 @@ fn export(
             ..RowBuffer::default()
         };
         for run in runs.clone() {
+            if multi_csv {
+                buffer.run_prefix = format!("{run},");
+            }
             let (rows, raw_bytes) = if let Some(variables) = &variables {
                 let (rows, bytes) = raw_header(w, variables, r, window, run)?;
                 (rows, Some(bytes))
@@ -385,6 +412,9 @@ fn export(
                     return Err("empty waveform window".into());
                 }
                 if run == runs.start {
+                    if multi_csv {
+                        w.write_all(b"run,")?;
+                    }
                     if json {
                         write!(w, "{{{}\"columns\":[", crate::JSON_V1_PREFIX)?;
                     }
@@ -428,7 +458,7 @@ fn export(
         if is_fst {
             let file = BufWriter::new(file);
             if let Some(events) = events {
-                vcd::export(
+                vcd::export_with_layout(
                     vcd::Outputs {
                         vcd: None,
                         fst: Some(file),
@@ -438,10 +468,11 @@ fn export(
                     events,
                     limit,
                     (window.start, window.end),
+                    layout,
                 )?;
             } else {
                 let rows = window.sampled_rows(r, run)?;
-                write_fst(file, r, &cols, rows)?;
+                write_fst(file, r, &cols, rows, layout)?;
             }
         } else {
             write(&mut file)?;
@@ -459,22 +490,19 @@ fn write_fst(
     r: &mut Recording,
     cols: &[usize],
     rows: Range<u64>,
+    mode: TraceLayout,
 ) -> Result<()> {
-    use zams_cli::fst::Kind;
-    let vars = cols[1..]
+    let layout = mode.build(r.labels(), cols[1..].iter().copied())?;
+    let mut writer = Writer::new_scoped(out, layout.declarations("zams"))?;
+    let mut packed = layout
+        .vars
         .iter()
-        .map(|&c| {
-            let label = r.labels()[c].as_str();
-            let kind = if label.starts_with("d(") && label.ends_with(')') {
-                Kind::Wire
-            } else {
-                Kind::Real
-            };
-            (super::trace_name(label), kind)
-        })
+        .any(|var| matches!(var.kind, Kind::Vector(_)))
+        .then(PackedRows::default);
+    let cols = std::iter::once(cols[0])
+        .chain(layout.vars.iter().flat_map(|var| var.cols.iter().copied()))
         .collect::<Vec<_>>();
-    let mut writer = super::fst_writer(out, &vars)?;
-    let mut values = Vec::with_capacity(vars.len());
+    let mut values = Vec::with_capacity(cols.len() - 1);
     let mut row = rows.start;
     let batch = ((1 << 20) / cols.len()).max(1) as u64;
     while row < rows.end {
@@ -492,11 +520,83 @@ fn write_fst(
                 .ok_or("time_s outside FST femtosecond range")?;
             values.clear();
             values.extend(samples[1..].iter().map(|s| s[i]));
-            writer.row(fs, &values)?;
+            if let Some(packed) = &mut packed {
+                packed.write(&mut writer, &layout, fs, &values)?;
+            } else {
+                writer.row(fs, &values)?;
+            }
         }
         row = end;
     }
     Ok(writer.finish()?)
+}
+
+// A sampled bus changes atomically once per row. The sparse FST API also
+// needs the last point on a plateau before a real signal starts to slope.
+#[derive(Default)]
+struct PackedRows {
+    previous: Vec<f64>,
+    previous_fs: u64,
+    plateau: Vec<bool>,
+    bits: Vec<u8>,
+}
+
+impl PackedRows {
+    fn write(
+        &mut self,
+        writer: &mut Writer<BufWriter<File>>,
+        layout: &Layout,
+        fs: u64,
+        row: &[f64],
+    ) -> Result<()> {
+        let initial = self.previous.is_empty();
+        if initial {
+            self.plateau.resize(layout.vars.len(), false);
+        } else {
+            // Scoped declarations put all reals first, one column per handle.
+            for (handle, var) in layout.vars.iter().enumerate() {
+                if var.kind != Kind::Real {
+                    break;
+                }
+                let old = self.previous[handle];
+                let same = old.to_bits() == row[handle].to_bits();
+                if self.plateau[handle] && !same {
+                    writer.change_at(self.previous_fs, handle, old)?;
+                }
+                self.plateau[handle] = same;
+            }
+        }
+        writer.time(fs)?;
+        let mut start = 0;
+        for (handle, var) in layout.vars.iter().enumerate() {
+            let end = start + var.cols.len();
+            let samples = &row[start..end];
+            if initial
+                || samples
+                    .iter()
+                    .zip(&self.previous[start..end])
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                if matches!(var.kind, Kind::Vector(_)) {
+                    self.bits.clear();
+                    for &value in samples {
+                        if !matches!(value, 0. | 1. | 2. | 3.) {
+                            return Err("invalid FST wire value".into());
+                        }
+                        self.bits.push(b"01xz"[value as usize]);
+                    }
+                    writer.change_vector_at(fs, handle, &self.bits)?;
+                } else {
+                    writer.change_at(fs, handle, samples[0])?;
+                }
+            }
+            start = end;
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(row);
+        self.previous_fs = fs;
+        Ok(())
+    }
 }
 
 fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {
@@ -615,6 +715,7 @@ fn raw_header(
 
 #[derive(Default)]
 struct RowBuffer {
+    run_prefix: String,
     json: bool,
     bytes: Vec<u8>,
     batch: Vec<Vec<f64>>,
@@ -726,6 +827,7 @@ fn write_csv_batch(w: &mut dyn Write, scratch: &mut RowBuffer) -> io::Result<()>
     previous.resize(batch.len(), 0..0);
     let mut buffered = 0;
     for i in 0..batch[0].len() {
+        buffer.extend_from_slice(scratch.run_prefix.as_bytes());
         for (j, values) in batch.iter().enumerate() {
             let start = buffer.len();
             // After a full row's worth of fields the previous value for
@@ -1166,17 +1268,17 @@ mod tests {
         check(
             ["step", "time_s", "v(out)"],
             &[&[[-0., 0., 0.], [-0., 1., 2.]], &[[0., 0., -0.]]],
-            b"step,time_s,v(out)\n-0,0,0\n-0,1,2\n0,0,-0\n",
+            b"run,step,time_s,v(out)\n0,-0,0,0\n0,-0,1,2\n1,0,0,-0\n",
         )
     }
 
     #[test]
     fn buffered_csv_preserves_probe_order_and_quoted_header() -> Result<()> {
         let out = export_channels("csv")?;
-        let mut expected = b"time_s,i(src),v(z),\"v(a,b)\"\n".to_vec();
+        let mut expected = b"run,time_s,i(src),v(z),\"v(a,b)\"\n".to_vec();
         for run in 0..5 {
             for i in 0..1640 {
-                writeln!(expected, "{i},-0,-1.5,{}.25", run * 10000 + i)?;
+                writeln!(expected, "{run},{i},-0,-1.5,{}.25", run * 10000 + i)?;
             }
         }
         assert_eq!(out.bytes, expected);

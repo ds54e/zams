@@ -4,12 +4,38 @@ mod summary;
 use super::*;
 use scalar::ScalarRequest;
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::{fs::File, io::BufWriter, path::PathBuf};
+
+// The sweep owns its spool and publishes all rows before returning. Capture
+// the command's counter when the spool is created on the coordinator thread.
+// Workers only update that spool's counter, once per corner.
+thread_local! {
+    static FAILURES: Arc<AtomicU64> = Arc::default();
+}
+
+pub(super) fn with_status(run: impl FnOnce() -> Result<()>) -> Result<()> {
+    FAILURES.with(|failures| {
+        failures.store(0, Ordering::Relaxed);
+        run()?;
+        let count = failures.load(Ordering::Relaxed);
+        if count > 0 {
+            return Err(format!("MC solver failures: {count}").into());
+        }
+        Ok(())
+    })
+}
 
 pub(super) struct Spool {
     directory: crate::Scratch,
     workers: usize,
     summary: bool,
+    raw: bool,
+    specs: Vec<summary::Spec>,
+    failures: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -17,7 +43,41 @@ struct Batches {
     paths: Vec<PathBuf>,
     bound: bool,
     binding_error: bool,
+    samples: Vec<raw::Sample>,
 }
+
+impl Batches {
+    fn write_trials(&self, path: &Path, labels: &[String]) -> Result<()> {
+        // MC reduces each run to a single scalar snapshot. There is no
+        // time or frequency sweep axis in that report.
+        let signals: Vec<_> = labels.iter().map(String::as_str).collect();
+        let rows: Vec<_> = self.samples.chunks_exact(signals.len()).collect();
+        let trials: Vec<_> = rows
+            .iter()
+            .map(|row| raw::RawPlot {
+                title: "Zams Monte Carlo",
+                analysis: raw::RawAnalysis::Op,
+                encoding: raw::Encoding::Binary,
+                signals: &signals,
+                rows: std::slice::from_ref(row),
+            })
+            .collect();
+        Ok(raw::mc_multi_plot(path, &trials)?)
+    }
+}
+
+// A sampled input can fail before the solver starts. Keep these diagnostics
+// trial-local in full reports. A summary must account for every unsolved die.
+#[derive(Debug)]
+struct TrialInputError(Box<dyn std::error::Error>);
+
+impl std::fmt::Display for TrialInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for TrialInputError {}
 
 enum Report {
     Rows(BufWriter<File>),
@@ -26,22 +86,61 @@ enum Report {
 
 struct Writer<'a> {
     table: &'a Table,
+    metrics: &'a [String],
+    positions: Option<Vec<usize>>,
     counters: Option<PhaseCounters>,
     trial_prefix: Option<String>,
     report: Report,
+    failures: u64,
     diagnostics: BufWriter<File>,
     first: bool,
     bound: bool,
     binding_error: bool,
+    raw_width: usize,
+    samples: Vec<raw::Sample>,
 }
 
 impl Writer<'_> {
+    // A conditional .meas card can disappear on a draw. Leave its cell
+    // unresolved without shifting any later values into the wrong spec.
+    fn trial_columns(&mut self, run: u64, labels: &[String]) -> std::result::Result<(), String> {
+        self.positions = if labels == self.metrics {
+            None
+        } else {
+            let mut positions = Vec::with_capacity(labels.len());
+            for label in labels {
+                let Some(index) = self
+                    .metrics
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(label))
+                else {
+                    return Err(format!("MC run {run} changed the measurement columns"));
+                };
+                if positions.contains(&index) {
+                    return Err(format!("MC run {run} repeated measurement {label}"));
+                }
+                positions.push(index);
+            }
+            Some(positions)
+        };
+        if let Report::Summary(samples) = &mut self.report {
+            samples.observe_columns(self.positions.as_deref());
+        }
+        Ok(())
+    }
+
     fn row(
         &mut self,
         draw: Option<f64>,
         values: &[Option<f64>],
         fields: impl std::fmt::Display,
     ) -> std::result::Result<(), String> {
+        // Record before the summary reduction. A failed run still occupies
+        // its original trial number, with the same missing fields as CSV.
+        for i in 0..self.raw_width {
+            let value = values.get(i).copied().flatten().unwrap_or(f64::NAN);
+            self.samples.push(raw::Sample::Real(value));
+        }
         let rows = match &mut self.report {
             Report::Rows(rows) => rows,
             Report::Summary(samples) => {
@@ -65,17 +164,39 @@ impl Writer<'_> {
         hashes: Option<[u64; 2]>,
     ) -> std::result::Result<(), String> {
         let missing = self.table.missing();
-        let result = result.and_then(|values| {
+        let result = result.and_then(|mut values| {
+            let width = self.positions.as_ref().map_or(self.metrics.len(), Vec::len);
+            if values.len() != width {
+                return Err("unexpected MC scalar count".into());
+            }
+            if let Some(positions) = &self.positions {
+                let mut aligned = vec![None; self.metrics.len()];
+                for (&index, value) in positions.iter().zip(values) {
+                    aligned[index] = value;
+                }
+                values = aligned;
+            }
             if values.iter().flatten().all(|v| v.is_finite()) {
                 Ok(values)
             } else {
                 Err("non-finite scalar result".into())
             }
         });
+        let status_column = self
+            .table
+            .columns
+            .get(1 + usize::from(draw.is_some()))
+            .is_some_and(|key| key == "status");
         let (status, values) = match result {
             Ok(values) if values.contains(&None) => ("unresolved", values),
             Ok(values) => ("ok", values),
             Err(e) => {
+                if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
+                    self.failures += 1;
+                } else if !status_column {
+                    // Compact OP rows have no status field to report an invalid draw.
+                    return Err(format!("MC run {run}: {e}"));
+                }
                 writeln!(self.diagnostics, "MC run {run}: {e}").map_err(|e| e.to_string())?;
                 ("failed", Vec::new())
             }
@@ -91,9 +212,11 @@ impl Writer<'_> {
                     write!(out, ",{missing}")?;
                 }
             }
-            write!(out, ",{quote}{status}{quote}")?;
+            if status_column {
+                write!(out, ",{quote}{status}{quote}")?;
+            }
             if status == "failed" {
-                let written = 2 + usize::from(draw.is_some());
+                let written = 1 + usize::from(status_column) + usize::from(draw.is_some());
                 for _ in written..width {
                     write!(out, ",{missing}")?;
                 }
@@ -118,8 +241,17 @@ impl Writer<'_> {
 
 impl Spool {
     pub(super) fn new(workers: usize, flags: &Flags) -> Result<Self> {
+        let specs = flags
+            .get("--spec")
+            .into_iter()
+            .flat_map(|s| s.split('\0'))
+            .map(summary::Spec::parse)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            summary: hb::summary::requested(flags)?,
+            raw: flags.contains_key("--raw-out") || flags.contains_key("-o"),
+            summary: hb::summary::requested(flags)? || !specs.is_empty(),
+            specs,
+            failures: FAILURES.with(Arc::clone),
             directory: crate::Scratch::new()?,
             workers,
         })
@@ -133,9 +265,19 @@ impl Spool {
         point: usize,
         runs: u64,
         table: &mut Table,
-        metrics: &[String],
+        metrics: &mut Vec<String>,
+        resample: bool,
         solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> std::result::Result<(), String> + Sync,
     ) -> Result<Batches> {
+        // Conditional cards may be absent from the nominal deck. Reserve
+        // their slots before dispatch so RAW and summary use the same columns.
+        let nominal = metrics.len();
+        let limits = self
+            .specs
+            .iter()
+            .map(|spec| spec.bind(metrics, nominal, resample))
+            .collect::<Result<Vec<_>>>()?;
+        let metrics = metrics.as_slice();
         let mut samples: Option<summary::Samples> = None;
         let batches = trial_batches(runs, self.workers, |trials| {
             let path = self.directory.0.join(format!("{point}-{}", trials.start));
@@ -146,11 +288,16 @@ impl Spool {
             };
             let mut writer = Writer {
                 table,
+                raw_width: if self.raw { metrics.len() } else { 0 },
+                samples: Vec::new(),
+                metrics,
+                positions: None,
                 counters: table.counters.as_ref().map(|_| PhaseCounters::default()),
                 trial_prefix: None,
                 first: true,
+                failures: 0,
                 report: if self.summary {
-                    Report::Summary(summary::Samples::new(metrics.len()))
+                    Report::Summary(summary::Samples::new(metrics.len(), &limits))
                 } else {
                     Report::Rows(file(path.clone())?)
                 },
@@ -170,13 +317,18 @@ impl Spool {
             Ok((
                 path,
                 writer.counters,
+                writer.failures,
                 samples,
                 writer.bound,
                 writer.binding_error,
+                writer.samples,
             ))
         })?;
         let mut result = Batches::default();
-        for (path, counters, batch, bound, binding_error) in batches {
+        let mut failed = 0;
+        for (path, counters, failures, batch, bound, binding_error, raw) in batches {
+            failed += failures;
+            result.samples.extend(raw);
             result.bound |= bound;
             result.binding_error |= binding_error;
             if let Some(batch) = batch {
@@ -191,8 +343,9 @@ impl Spool {
             result.paths.push(path);
         }
         if let Some(samples) = samples {
-            samples.write(table, metrics, runs)?;
+            samples.write(table, metrics, runs, failed)?;
         }
+        self.failures.fetch_add(failed, Ordering::Relaxed);
         Ok(result)
     }
 }
@@ -203,11 +356,10 @@ struct Distribution {
 }
 
 impl Distribution {
-    fn new(flags: &Flags, optional: bool) -> Result<Self> {
-        let source = if optional
-            && !["--source", "--mean", "--sigma"]
-                .iter()
-                .any(|k| flags.contains_key(*k))
+    fn new(flags: &Flags) -> Result<Self> {
+        let source = if !["--source", "--mean", "--sigma"]
+            .iter()
+            .any(|k| flags.contains_key(*k))
         {
             None
         } else {
@@ -275,8 +427,12 @@ pub(super) fn run(
     table: &mut Table,
     spool: &Spool,
 ) -> Result<Vec<PathBuf>> {
-    let analysis = flags.get("--analysis").map(String::as_str);
-    let distribution = Distribution::new(flags, plan.resample_params || analysis.is_some())?;
+    let path = lti::raw_path(&deck, flags)?;
+    if path.is_some() && plan.template.point_count() != 1 {
+        return Err("MC --raw-out requires a single deck point".into());
+    }
+    let analysis = flags.get("--analysis").map_or("op", String::as_str);
+    let distribution = Distribution::new(flags)?;
     let source = distribution
         .source
         .as_ref()
@@ -305,52 +461,61 @@ pub(super) fn run(
         columns.push("source_value".into());
     }
     let sampled = |i| source.as_deref().zip(distribution.draw(i));
-    if let Some(analysis) = analysis {
-        let mut request = ScalarRequest::new(analysis, &deck, flags)?;
-        if analysis == "dc" {
-            request.dc_row = plan.template.dc_row(point)?;
-        }
+    let mut request = ScalarRequest::new(analysis, &deck, flags)?;
+    if analysis == "dc" {
+        request.dc_row = plan.template.dc_row(point)?;
+    }
+    // Preserve the compact probe-only OP rows for both spellings of OP.
+    if analysis != "op" || request.has_measures(&deck) {
         columns.push("status".into());
-        let labels = request.labels(&deck);
-        columns.extend_from_slice(&labels);
-        let mut seen = std::collections::BTreeSet::new();
-        for name in axes.iter().chain(&columns) {
-            if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(format!("duplicate MC output column {name:?}").into());
-            }
+    }
+    let mut labels = request.labels(&deck);
+    columns.extend_from_slice(&labels);
+    let mut seen = std::collections::BTreeSet::new();
+    for name in axes.iter().chain(&columns) {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate MC output column {name:?}").into());
         }
-        mc_columns(table, columns)?;
-        let set_sample = |die: &mut LoadedDeck, name: &str, value| -> Result<()> {
-            if analysis == "dc"
-                && die
-                    .dc
-                    .iter()
-                    .chain(&die.dc2)
-                    .map(|dc| &dc.source)
-                    .chain(die.dc_list.iter().map(|list| &list.source))
-                    .any(|axis| name.eq_ignore_ascii_case(axis))
-            {
-                return Err(format!("MC --source {name} is also the .dc sweep axis").into());
-            }
-            die.set_dc_source(name, value)
-        };
-        if let Some(name) = &source {
-            set_sample(&mut deck, name, 0.)?;
+    }
+    mc_columns(table, columns)?;
+    let set_sample = |die: &mut LoadedDeck, name: &str, value| -> Result<()> {
+        if analysis == "dc"
+            && die
+                .dc
+                .iter()
+                .chain(&die.dc2)
+                .map(|dc| &dc.source)
+                .chain(die.dc_list.iter().map(|list| &list.source))
+                .any(|axis| name.eq_ignore_ascii_case(axis))
+        {
+            return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
-        let unswept = |d: &LoadedDeck| {
-            analysis == "dc"
+        die.set_dc_source(name, value)
+    };
+    if let Some(name) = &source {
+        set_sample(&mut deck, name, 0.)?;
+    }
+    let unswept = |d: &LoadedDeck| {
+        analysis == "op"
+            || (analysis == "dc"
                 && request.dc_row.is_none()
                 && d.dc.is_none()
                 && d.dc_list.is_none()
-                && d.dc2.is_none()
-        };
-        // When only the independent DC source varies, keep its zero-valued
-        // card and pass the replacement directly to the operating point.
-        let fixed = !plan.resample_params
-            && (source.is_none()
-                || (unswept(&deck) && deck.typed.is_empty() && deck.libraries.is_empty()))
-            && (analysis != "dc" || deck.set_dc_start().is_ok());
-        let batches = spool.batches(point, runs, table, &labels, |trials, batch| {
+                && d.dc2.is_none())
+    };
+    // When only the independent DC source varies, keep its zero-valued
+    // card and pass the replacement directly to the operating point.
+    let fixed = !plan.resample_params
+        && (source.is_none()
+            || (unswept(&deck) && deck.typed.is_empty() && deck.libraries.is_empty()))
+        && (analysis != "dc" || deck.set_dc_start().is_ok());
+    let batches = spool.batches(
+        point,
+        runs,
+        table,
+        &mut labels,
+        plan.resample_params,
+        |trials, batch| {
             // Forking a circuit reads its mutable workspace. Keep even the
             // recipe template private to this range, including lazy setup.
             let template = crate::deck::TrialCircuit::new(&deck);
@@ -391,8 +556,8 @@ pub(super) fn run(
                 let result = match build() {
                     Ok((sample, c, bias)) => {
                         let die = sample.as_ref().unwrap_or(&deck);
-                        if !fixed && request.labels(die) != labels {
-                            return Err(format!("MC run {i} changed the measurement columns"));
+                        if !fixed {
+                            batch.trial_columns(i, &request.labels(die))?;
                         }
                         // Sampled branches can remove a measurement node or
                         // probe without changing the requested columns.
@@ -403,7 +568,7 @@ pub(super) fn run(
                             }
                             Err(e) if plan.resample_params => {
                                 batch.binding_error = true;
-                                Err(e)
+                                Err(TrialInputError(e).into())
                             }
                             Err(e) => return Err(format!("MC run {i}: {e}")),
                         };
@@ -412,103 +577,23 @@ pub(super) fn run(
                         }
                         result
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(TrialInputError(e).into()),
                 };
                 batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
             }
             Ok(())
-        })?;
-        // A typo that binds neither on the schema deck nor on any sampled
-        // topology is a request error. Keep stdout empty in that case.
-        if batches.binding_error && !batches.bound {
-            if let Ok(c) = deck.circuit() {
-                request.bind(&deck, &c)?;
-            }
+        },
+    )?;
+    // A typo that binds neither on the schema deck nor on any sampled
+    // topology is a request error. Keep stdout empty in that case.
+    if batches.binding_error && !batches.bound {
+        if let Ok(c) = deck.circuit() {
+            request.bind(&deck, &c)?;
         }
-        return Ok(batches.paths);
     }
-    let probe = Probe::parse(required(flags, "--probe")?)?;
-    let fixed = if plan.resample_params {
-        None
-    } else {
-        deck.set_dc_source(source.as_ref().expect("source-only MC"), 0.)?;
-        let template = circuit(&deck)?;
-        let node = deck.resolve(&probe, &template)?;
-        let resistances = deck.resistances(&template)?;
-        Some((template, node, resistances))
-    };
-    let labels = [probe.to_string()];
-    columns.extend_from_slice(&labels);
-    mc_columns(table, columns)?;
-
-    let batches = spool.batches(point, runs, table, &labels, |trials, batch| {
-        let template = crate::deck::TrialCircuit::new(&deck);
-        // Only the initial fork reads the shared circuit workspace. Linear
-        // trials can reuse private assembly buffers with the original switches.
-        let worker = fixed
-            .as_ref()
-            .map(|(c, node, checks)| {
-                let traits = c.traits();
-                let linear =
-                    !(traits.nl_static || traits.nl_charge || traits.osdi || traits.smooth_src);
-                c.worker_clone().map(|c| (c, linear, *node, checks))
-            })
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let cache = crate::deck::ModelCache::default();
-        for i in trials {
-            let sampled = sampled(i);
-            let sampled_checks;
-            let applied =
-                |die: &LoadedDeck| sampled.map(|(name, value)| die.source_bias(name, value));
-            let (mut trial, node, checks, bias) = match &worker {
-                Some((local, linear, node, checks)) => {
-                    let c = if *linear {
-                        local.clone()
-                    } else {
-                        local.worker_clone().map_err(|e| e.to_string())?
-                    };
-                    (c, *node, *checks, applied(&deck))
-                }
-                None => {
-                    let mut build = || -> Result<_> {
-                        let mut die = plan.point_for_run(point, i, &cache)?;
-                        batch.trial_prefix =
-                            Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
-                        if let Some((name, _)) = sampled {
-                            die.set_dc_source(name, 0.)?;
-                        }
-                        let (c, bias) = template.build(&die, sampled.is_none())?;
-                        let node = die.resolve(&probe, &c)?;
-                        let checks = die.resistances(&c)?;
-                        Ok((c, node, checks, applied(&die), bias))
-                    };
-                    let (c, node, checks, bias, replacement) =
-                        build().map_err(|e| format!("MC run {i}: {e}"))?;
-                    sampled_checks = checks;
-                    (c, node, &sampled_checks, bias.or(replacement))
-                }
-            };
-            let x = counted_dc(&mut trial, &mut batch.counters, |c| {
-                checks.operating_point(c, 0., None, bias)
-            })
-            .map_err(|e| format!("MC run {i}: {e}"))?;
-            let result = voltage(&x, node);
-            if !result.is_finite() {
-                return Err(format!("non-finite analysis result at MC run {i}"));
-            }
-            if let Some((_, value)) = sampled {
-                batch.row(
-                    Some(value),
-                    &[Some(result)],
-                    format_args!("{i},{value},{result}"),
-                )?;
-            } else {
-                batch.row(None, &[Some(result)], format_args!("{i},{result}"))?;
-            }
-        }
-        Ok(())
-    })?;
+    if let Some(path) = path {
+        batches.write_trials(path, &labels)?;
+    }
     Ok(batches.paths)
 }
 
@@ -546,6 +631,70 @@ pub(super) fn trial_batches<T: Send>(
 mod tests {
     use super::*;
     use crate::deck::load_deck;
+
+    #[test]
+    fn raw_trials_follow_inverter_draws_across_worker_ranges() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let input = dir.0.join("inverter.sp");
+        std::fs::write(
+            &input,
+            "CMOS inverter
+Vdd vdd 0 1.8
+Vin in 0 0.9
+Mn out in 0 0 nmos W=5u L=1u
+Mp out in vdd vdd pmos W=10u L=1u
+.model nmos nmos level=1 vto=0.4 kp=100u lambda=0.05
+.model pmos pmos level=1 vto=-0.4 kp=50u lambda=0.05
+.end",
+        )?;
+        let export = |workers| -> Result<_> {
+            let path = dir.0.join(format!("trials-{workers}.raw"));
+            let flags = Flags::from([
+                ("--raw-out".into(), path.display().to_string()),
+                ("--source".into(), "Vin".into()),
+                ("--mean".into(), "0.9".into()),
+                ("--sigma".into(), "0.04".into()),
+                ("--probe".into(), "V(Out)".into()),
+                ("--runs".into(), "7".into()),
+            ]);
+            let (cards, rc) = crate::deck::load_inputs(&input, &flags, false, Some("dc"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let spool = Spool::new(workers, &flags)?;
+            let mut table = Table::default();
+            table.mc_files = run(
+                &plan,
+                0,
+                plan.point(0, &plan.models)?,
+                &flags,
+                &mut table,
+                &spool,
+            )?;
+            let mut csv = Vec::new();
+            table.write(&mut csv)?;
+            Ok((std::fs::read(path)?, String::from_utf8(csv)?))
+        };
+        let serial = export(1)?;
+        assert_eq!(serial, export(4)?);
+        let mut input = serial.0.as_slice();
+        assert_eq!(serial.1.lines().count(), 8);
+        for (i, line) in serial.1.lines().skip(1).enumerate() {
+            let marker = b"Binary:\n";
+            let end = input
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap()
+                + marker.len();
+            let header = std::str::from_utf8(&input[..end])?;
+            assert!(header.contains(&format!("Plotname: Monte Carlo Trial {i} (op)\n")));
+            assert!(header.contains("Flags: real\nNo. Variables: 1\n"));
+            assert!(header.contains("\tv(out)\tvoltage\n"));
+            let (_, value) = line.rsplit_once(',').unwrap();
+            assert_eq!(input[end..end + 8], value.parse::<f64>()?.to_le_bytes());
+            input = &input[end + 8..];
+        }
+        assert!(input.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn ordinary_mc_escapes_csv_headers_only() -> Result<()> {
@@ -765,6 +914,20 @@ C1 out 0 1p
 
     #[test]
     fn sweep_and_trial_workers_share_the_thread_budget() -> Result<()> {
+        let auto = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        let mut flags = Flags::from([("--threads".into(), "auto".into())]);
+        assert_eq!(threads(&flags)?, auto);
+        flags.insert("--threads".into(), "32".into());
+        for (jobs, expected) in [("auto", auto), ("4", 4), ("256", 32)] {
+            flags.insert("--jobs".into(), jobs.into());
+            assert_eq!(mc_workers(&flags)?, expected);
+        }
+        flags.insert("--workers".into(), "1".into());
+        assert!(mc_workers(&flags).is_err());
+        flags.remove("--jobs");
+        assert_eq!(mc_workers(&flags)?, 1);
         for (points, budget, expected_outer, expected_trials) in
             [(1, 20, 1, 20), (20, 20, 20, 1), (40, 2, 2, 1), (2, 1, 1, 1)]
         {

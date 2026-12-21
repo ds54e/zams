@@ -2,6 +2,7 @@ use super::network_file::NetworkFile;
 use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Table};
 use crate::front::located_at;
 use crate::scaled::{scale, Scaled};
+use crate::wave::raw::{self, Encoding::Binary, Sample};
 use zams_solve::{Complex64 as Z, Node, PortPoint, Source, GROUND};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
@@ -305,6 +306,7 @@ pub(super) fn run(
         }
     }
     let file = NetworkFile::from_flags(deck, flags, n)?;
+    let raw_path = super::lti::raw_path(deck, flags)?;
     let report_noise = n == 2 && deck.rf.noise.unwrap_or(true);
     let points = if report_noise {
         let c = circuit(deck)?;
@@ -386,6 +388,26 @@ pub(super) fn run(
             |_| Ok(()),
             points.iter().map(|p| (p.frequency_hz, p.s.as_slice())),
         )?;
+    }
+    if let Some(path) = raw_path {
+        // Solver storage is S[output][input]. RAW varies output fastest.
+        let samples: Vec<_> = points
+            .iter()
+            .map(|point| {
+                let mut row = Vec::with_capacity(1 + n * n);
+                row.push(Sample::Real(point.frequency_hz));
+                for input in 0..n {
+                    for output in &point.s {
+                        let z = output[input];
+                        row.push(Sample::Complex(z.re, z.im));
+                    }
+                }
+                row
+            })
+            .collect();
+        let rows: Vec<_> = samples.iter().map(Vec::as_slice).collect();
+        let plot = raw::sp_plot("Zams S parameters", Binary, n, &rows);
+        raw::write_raw_plots_atomic(path, &[plot])?;
     }
     Ok(())
 }

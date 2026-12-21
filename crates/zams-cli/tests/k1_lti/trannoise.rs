@@ -464,26 +464,6 @@ fn gain_doubles_each_mixed_source_sample_exactly() {
 }
 
 #[test]
-fn raw_analyses_reject_transient_noise_before_simulation() {
-    let bench = Bench::new("raw-noise");
-    for (cmd, args) in [
-        ("ledger", &["--probe", "v(out)"][..]),
-        ("upset", &["--vdiff", "out,0", "--strobe", "1e-9"][..]),
-        ("prove", &["--out-witness", "witness.sp"][..]),
-    ] {
-        let out = bench.output(&format!("{RC}\n.options trannoise_fmax=1meg"), cmd, args);
-        assert!(!out.status.success() && out.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(&format!(
-                "{cmd} does not support transient noise (trannoise_fmax)"
-            )),
-            "{out:?}"
-        );
-        assert!(!bench.0.join("witness.sp").exists());
-    }
-}
-
-#[test]
 fn unsupported_transients_reject_even_partial_noise_options() {
     let bench = Bench::new("unsupported-noise");
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cosim/");
@@ -519,9 +499,9 @@ fn scaled_restore_rejects_a_cell_inconsistent_with_checkpoint_time() {
     let path = bench.0.join("state");
     let mut image = std::fs::read(&path).unwrap();
     let (body, checksum) = image.split_last_chunk_mut::<8>().unwrap();
-    // XAMSCKP2 time follows the magic and four header words. Move it to cell
+    // ZAMSCKP time follows the magic and four header words. Move it to cell
     // zero while retaining the original held cell and a valid outer checksum.
-    assert_eq!(&body[..8], b"XAMSCKP2");
+    assert_eq!(&body[..8], b"ZAMSCKP\0");
     body[40..48].copy_from_slice(&0.25e-9_f64.to_le_bytes());
     *checksum = zams_solve::fnv1a(zams_solve::FNV_OFFSET, body).to_le_bytes();
     std::fs::write(path, image).unwrap();

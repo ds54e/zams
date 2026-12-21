@@ -3378,18 +3378,19 @@ dependencies = [
 
 [[package]]
 name = "zams-cosim-celox"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "blake3",
  "celox",
  "celox-sv-syntax",
+ "clap",
  "veryl-metadata",
  "zams-cosim-runner-core",
 ]
 
 [[package]]
 name = "zams-cosim-runner-core"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "zerocopy"

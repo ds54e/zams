@@ -57,11 +57,12 @@ fn tier_a_matches_goldens_and_is_bit_identical_at_one_and_four_threads() {
         "--json",
     ]);
 
-    assert_eq!(manifest["schema_version"].number(), 1.);
+    assert_eq!(manifest["schema_version"].number(), 2.);
     assert_eq!(report["schema_version"].number(), 1.);
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), CASES.len() as f64);
     assert_eq!(report["failed"].number(), 0.);
+    assert_eq!(report["completed"].number(), 0.);
     let inputs = manifest["cases"].array();
     let results = report["cases"].array();
     assert_eq!(inputs.len(), CASES.len());
@@ -75,7 +76,8 @@ fn tier_a_matches_goldens_and_is_bit_identical_at_one_and_four_threads() {
         assert_eq!(case["status"].string(), "PASS", "{name}");
         let limit = input["max_abs_v"].number();
         let error = case["max_abs_error"].number();
-        assert!((0.0..=1e-6).contains(&limit), "{name}: {limit} V");
+        assert_eq!(limit, 1e-6, "{name}");
+        assert_eq!(case["max_error_by_unit"]["V"].number(), error, "{name}");
         assert!((0.0..=limit).contains(&error), "{name}: {error} V");
         assert!(matches!(case["determinism_0_ulp"], Json::True), "{name}");
         let digest = case["csv_sha256"].string();
@@ -86,7 +88,7 @@ fn tier_a_matches_goldens_and_is_bit_identical_at_one_and_four_threads() {
     }
 }
 
-// 'check' compares transient samples only. Exercise the same filter's frequency
+// The Tier-A manifest checks transients. Exercise the same filter's frequency
 // sweeps against the one-pole transfer function and Johnson noise.
 #[test]
 fn tier_a_filter_ac_and_noise_match_the_rc_response() {

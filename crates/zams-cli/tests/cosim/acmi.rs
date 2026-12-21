@@ -15,14 +15,14 @@ Ree ee 0 4
 .end
 ";
 const DUT: &str = r#"`timescale 1ps/1fs
-import zams_ee_pkg::*;
+import zams_norton_pkg::*;
 module sar(input real unused, sample, output real drive,
            input wire rx, readback, output wire [1:0] data,
-           output wire tx, output reg disable_n, inout EEnet ee);
+           output wire tx, output reg disable_n, inout norton_net ee);
     initial begin disable_n = 0; #4 disable_n = 1; end
     assign data = {rx, disable_n};
     assign tx = 0;
-    assign ee = ee_thv(1, 1.0, 4.0);
+    assign ee = norton_thv(1, 1.0, 4.0);
     always @* drive = disable_n ? -sample : sample;
 endmodule
 "#;
@@ -75,7 +75,7 @@ fn mixed_acmi_matches_across_backends_and_worker_counts() {
             .skip(1)
             .map(|s| s.split('"').next().unwrap())
             .collect();
-        assert_eq!(kinds, ["L2E", "L2E", "E2L", "Bidir", "R2E", "E2R", "EE2E"]);
+        assert_eq!(kinds, ["L2E", "L2E", "E2L", "Bidir", "R2E", "E2R", "N2E"]);
         assert!(report.contains(r#""r_ohm":10"#), "{report}");
         assert!(report.contains(r#""oe_polarity":"low""#), "{report}");
         for workers in ["1", "20"] {
@@ -181,9 +181,9 @@ fn acmi_rejects_bad_shapes_before_printing_a_partial_report() {
     for (decl, pin) in [
         ("input wire p", r#""port":"p","nodes":["a","b"]"#),
         ("output real p[0:1]", r#""port":"p","node":"a""#),
-        ("inout EEnet p[0:0]", r#""port":"p","node":"a""#),
-        ("inout EEnet p", r#""port":"p","nodes":["a"]"#),
-        ("inout EEnet p[1:0]", r#""port":"p","nodes":["a","b"]"#),
+        ("inout norton_net p[0:0]", r#""port":"p","node":"a""#),
+        ("inout norton_net p", r#""port":"p","nodes":["a"]"#),
+        ("inout norton_net p[1:0]", r#""port":"p","nodes":["a","b"]"#),
         (
             "input real p",
             r#""port":"p","node":"a","drive":"open_drain""#,
@@ -291,10 +291,10 @@ run tran stop=5p"
     );
     b.put(
         "dut.sv",
-        r#"import zams_ee_pkg::*;
-module sar #(parameter N=2)(inout EEnet pad[0:N-1]);
-    assign pad[0] = ee_thv(1, 1.0, 4.0);
-    assign pad[1] = ee_thv(1, 2.0, 4.0);
+        r#"import zams_norton_pkg::*;
+module sar #(parameter N=2)(inout norton_net pad[0:N-1]);
+    assign pad[0] = norton_thv(1, 1.0, 4.0);
+    assign pad[1] = norton_thv(1, 2.0, 4.0);
 endmodule"#,
     );
     b.recording("a.scs", "sar", "icarus", &["--sv-backend", "icarus"]);

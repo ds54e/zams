@@ -7,6 +7,33 @@ const INCREMENT: &str = "use a nonzero increment from START toward STOP (positiv
 pub(crate) const DISTO: &str =
     "unsupported .disto analysis, use .tran with .four FREQ PROBE for harmonic distortion";
 
+// Xschem decks sometimes use the singular spelling as a display flag.
+// Strip only the bare flag, preserving real savecurrents assignments.
+pub(crate) fn compat_options(line: &mut SpiceLine) -> Result<()> {
+    let (cmd, args) = split(&line.text);
+    if !(cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options"))
+        || !args.to_ascii_lowercase().contains("savecurrent")
+    {
+        return Ok(());
+    }
+    let fields = comma_fields(args).map_err(|e| located(line, e))?;
+    let mut keep = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        if field.eq_ignore_ascii_case("savecurrent")
+            && keep.last() != Some(&"=")
+            && fields.get(i + 1) != Some(&"=")
+        {
+            continue;
+        }
+        keep.push(*field);
+    }
+    if keep.len() != fields.len() {
+        eprintln!("warning: {}", located(line, "ignoring .option savecurrent for compatibility, use .option savecurrents to select branch currents"));
+        line.text = format!("{cmd} {}", keep.join(" "));
+    }
+    Ok(())
+}
+
 fn syntax(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         ".ac" | "ac" => ".ac LIN|DEC|OCT COUNT START STOP",
@@ -55,7 +82,6 @@ pub(crate) fn diagnostic(error: AmsError) -> Box<dyn std::error::Error> {
             if let Err(reason) = zams_cli::numeric::parse_scale(token)
                 .and_then(zams_cli::numeric::ParsedScale::unambiguous)
             {
-                let context = context.trim_end_matches("AMS protocol violation: ");
                 return format!("{context}invalid number {token}: {reason}").into();
             }
         }
@@ -69,20 +95,25 @@ pub(crate) fn diagnostic(error: AmsError) -> Box<dyn std::error::Error> {
 fn analysis_error(message: &str) -> Option<String> {
     // The solver wraps card errors as "[file:line: ]command args: {error}".
     // Only translate that envelope, leaving device and parameter errors alone.
-    let Some((context, reason)) = message.split_once(": AMS protocol violation: ") else {
-        // Grid construction precedes ordinary card evaluation. This includes
-        // the .dc temp sweep lowered to a single .step by "why".
-        let origin = message.strip_suffix(": invalid DC sweep")?;
-        return Some(format!("{origin}: .step: invalid DC sweep, {INCREMENT}"));
-    };
-    let (origin, card) = context
+    let (origin, body) = message
         .match_indices(": ")
         .find(|(i, _)| {
-            context[..*i]
+            message[..*i]
                 .rsplit_once(':')
                 .is_some_and(|(_, n)| n.parse::<usize>().is_ok())
         })
-        .map_or(("", context), |(i, _)| context.split_at(i + 2));
+        .map_or(("", message), |(i, _)| message.split_at(i + 2));
+    // Grid construction precedes ordinary card evaluation. This includes
+    // the .dc temp sweep lowered to a single .step by "why".
+    if body == "invalid DC sweep" {
+        return Some(format!("{origin}.step: invalid DC sweep, {INCREMENT}"));
+    }
+    // A grouped ternary can contain ": " too. Stop at the first separator
+    // after a complete card so colons in the solver's reason stay intact.
+    let (end, _) = body
+        .match_indices(": ")
+        .find(|(i, _)| comma_fields(&body[..*i]).is_ok())?;
+    let (card, reason) = (&body[..end], &body[end + 2..]);
     let (cmd, args) = split(card);
     let detail = match (cmd, reason) {
         (".disto", _) => return Some(format!("{origin}{DISTO}")),
@@ -224,12 +255,19 @@ mod tests {
                 "invalid AC frequency sweep: START is zero",
                 "finite frequencies with 0 <= START <= STOP and positive START for DEC or OCT",
             ),
+            (
+                ".ac lin {flag ? 1 : 0} 1 10",
+                "invalid AC point count: got 0",
+                "a positive integer point count",
+            ),
         ] {
-            let message = format!("test.sp:3: {card}: AMS protocol violation: {reason}");
-            assert_eq!(
-                super::analysis_error(&message).unwrap(),
-                format!("test.sp:3: {card}: {reason}, expected {hint}")
-            );
+            for origin in ["", "test.sp:3: "] {
+                let message = format!("{origin}{card}: {reason}");
+                assert_eq!(
+                    super::analysis_error(&message).unwrap(),
+                    format!("{message}, expected {hint}")
+                );
+            }
         }
     }
 

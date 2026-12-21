@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.12.0] - 2026-12-22
+
+### Clean-slate CLI and UX
+
+- Run `zams circuit.sp` directly. `BatchPlan` runs analyses in declaration order and infers the output format from the `-o` filename. The zero-dependency `zams demo` and direct deck runs share the `zams.result/1` result envelope for `--json`.
+- We removed 11 legacy experimental commands, leaving [17 CLI commands](README.md#cli-reference). Quieter progress output and summary cards make results easier to scan.
+- `zams op` supports multiple threads. `zams pvt` rejects conflicting output paths before running any corner. `zams mc --spec` reports yield and exits nonzero on solver failures.
+- `zams check` v2 unifies waveform comparisons and measurement bounds. Waveform files (`.zwf`) and checkpoints now start with 8-byte headers `ZAMSWF2\0` and `ZAMSCKP\0`, respectively.
+
+### Xezim-first mixed-signal co-simulation
+
+- For SystemVerilog, `zams cosim` looks for Xezim first. Linux companion archives bundle `zams-xezim`. Compilation and simulation errors stop the run and report the cause.
+- Connect SPICE loads to the Norton user-defined net type (`norton_net`) with the [Norton examples](examples/cosim-norton/). [Connection map v2](docs/cosim.md#optional-auto-connect) can auto-connect matching names while giving explicit bindings priority.
+- FST and VCD exports now group signals by scope and preserve buses as vectors by default.
+
+### Xschem and open-source EDA integration
+
+- Run the [example circuits](examples/xschem/) in batch with `zams-ngspice` or launch simulations interactively from Xschem with the [`xschem.tcl` hook](integrations/xschem/xschem.tcl).
+- PDK auto-discovery now searches `/foss/pdks` in IIC-OSIC-TOOLS. For OpenRule1um, Zams can locate model files under known PDK roots and recognizes `LEVEL=8` cards as BSIM3v3.
+- Export device observables to `.raw` files for Xschem annotation. BSIM4 supports seven native operating-point variables — `ng_id`, `ng_vgs`, `ng_vds`, `ng_vbs`, `ng_cgg`, `ng_cgso` and `ng_cgdo`.
+- On Windows, we recommend WSL2 with Ubuntu 24.04 for Xschem and bundled Xezim. Native Windows users can run `zams.exe` with `zams-celox-cosim.exe`.
+
 ## [0.11.0] - 2026-12-21
 
 ### Single-rate FastSPICE

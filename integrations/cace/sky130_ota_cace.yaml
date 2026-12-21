@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
+# Example limits for a unity-feedback OTA driving 10 pF.
+name: sky130_ota
+description: SKY130 OTA open-loop response and supply current
+PDK: sky130A
+cace_format: 5.2
+
+paths:
+  root: ..
+  schematic: xschem
+  layout: gds
+  netlist: netlist
+  documentation: doc
+
+default_conditions:
+  vdd:
+    unit: V
+    typical: 1.8
+  temperature:
+    unit: °C
+    typical: 27
+  corner:
+    typical: tt
+
+parameters:
+  ota:
+    conditions:
+      corner:
+        enumerate: [tt, ss, ff]
+    tool:
+      ngspice:
+        template: ota_tb.sch
+        format: ascii
+        suffix: .data
+        variables: [dc_gain, phase_margin, gbw, quiescent_current]
+    spec:
+      dc_gain:
+        display: DC gain
+        description: Open-loop gain at 1 Hz with a unit differential input
+        unit: dB
+        minimum:
+          value: 50
+      phase_margin:
+        display: Phase margin
+        description: 180 degrees plus phase at the first falling unity crossing
+        unit: °
+        minimum:
+          value: 60
+      gbw:
+        display: Gain-bandwidth product
+        description: Unity-gain frequency for a dominant-pole response
+        unit: Hz
+        minimum:
+          value: 10000000
+      quiescent_current:
+        display: Quiescent current
+        description: Current drawn from Vdd at zero differential input
+        unit: A
+        minimum:
+          value: 0
+        maximum:
+          value: 0.0001

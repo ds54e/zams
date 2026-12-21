@@ -1,19 +1,15 @@
-//! Fixed-grid terminal voltage adjoints for smooth cx/ax transients.
+//! Fixed-grid scalar adjoints for smooth cx/ax transients.
 //!
-//! The outer level retains uniformly spaced accepted states. The inner
-//! level replays at most B steps into scratch at a time, where B is the
-//! checkpoint budget. Only one stage factorization is live. With B near
-//! sqrt(N) both levels together require linear work in the step count.
-//!
-//! The full tape contracts parameter stamps in *forward* order. To preserve
-//! even its rounding, first sweep backwards to save the adjoint at segment
-//! boundaries, then regenerate each segment's weights in chronological
-//! windows. If the entire interval fits in the first window we keep its
-//! stages and run a single uncheckpointed reverse pass with no replays.
+//! Revolve operates on windows of at most B accepted steps. A binomial
+//! reverse sweep saves adjoint boundaries, then a chronological sweep
+//! contracts stamps in exactly the full tape's addition order. Larger
+//! intervals regenerate groups of boundaries with the same snapshot slots.
+//! Only one stage factorization is live.
 
 use super::sens::{diode_partials, Device};
 use super::{Source, GROUND};
-use crate::adjoint::{step_linearize, ScopedParam, TransientParameter};
+use crate::adjoint::{step_linearize, Measurement, ScopedParam, TransientParameter};
+pub use crate::adjoint::{CrossingDirection, TransientObjective};
 use crate::{
     error, voltage, Circuit, DcMismatchDerivative, DenseStep, DeviceEval, EvalPoint, LocalStamp,
     Method, Mos1, MosType, Node, ReducedPreset, Result, SimSnapshot, Simulator, GAMMA,
@@ -23,11 +19,58 @@ use std::{mem::size_of, ops::Range, sync::Arc};
 use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN};
 use zams_osdi::{OsdiError, ParamScope};
 
-/// Online uniform schedule. The entry snapshot counts towards the budget.
-/// One slot is sufficient if recomputation cost is unimportant.
+/// Griewank's binomial schedule over replay windows. The entry snapshot
+/// counts towards the budget. One slot works, but requires quadratic work
+/// even for a single reverse sweep. For a known grid of W > B windows
+/// and B slots, the reverse sweep replays t W - C(B+t,t-1) full windows,
+/// with t the smallest integer satisfying C(B+t,B) >= W. Chronological
+/// contraction adds a forward pass and, for W > 2B, boundary regeneration.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointSchedule {
     max_checkpoints: usize,
+}
+
+// beta(s,t) = C(s+t,s). Stop as soon as any representable horizon fits.
+fn beta(s: usize, t: usize) -> usize {
+    let mut value = 1u128;
+    for i in 1..=s.min(t) {
+        value = value.saturating_mul(s.max(t) as u128 + i as u128) / i as u128;
+        if value >= usize::MAX as u128 {
+            return usize::MAX;
+        }
+    }
+    value as usize
+}
+
+// Left subtree reuses the slot, right subtree consumes one. For an
+// incomplete binomial tree fill the left to beta(s,t-1), leaving at least
+// beta(s-1,t-1) for the right. This minimizes k + P(k,s) + P(n-k,s-1).
+fn split(n: usize, s: usize) -> usize {
+    debug_assert!(n > 1 && s > 1);
+    if n <= s.saturating_add(1) {
+        return 1;
+    }
+    let (mut lo, mut hi) = (1, n - 1);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if beta(s, mid) < n {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    beta(s, lo).min(n - beta(s - 1, lo))
+}
+
+// Rightmost path in the tree. A restored prefix generates a new path in
+// the freed slots. No per-step action list or recursive call stack.
+fn next_mark(start: usize, end: usize, width: usize, slots: usize) -> usize {
+    let windows = (end - start).div_ceil(width);
+    if windows <= 1 || slots <= 1 {
+        end
+    } else {
+        start + split(windows, slots) * width
+    }
 }
 
 impl CheckpointSchedule {
@@ -42,69 +85,114 @@ impl CheckpointSchedule {
         self.max_checkpoints
     }
 
-    fn forward(self, sim: &mut Simulator, stop: f64) -> Result<Forward> {
+    fn forward(
+        self,
+        sim: &mut Simulator,
+        stop: f64,
+        objective: &mut Measurement,
+    ) -> Result<Forward> {
         let circuit = sim.circuit.clone();
+        let budget = self.max_checkpoints;
+        // A breakpoint, shortened step or retry can invalidate this hint.
+        // Always schedule replay against the actual accepted count.
+        let h = sim.config.initial_step.min(sim.config.max_step);
+        let hint = (((stop - sim.time) / h).ceil() as usize).max(1);
+        let width = hint.div_ceil(budget).clamp(1, budget);
         let mut marks: Vec<Mark> = Vec::new();
-        let mut frames = Vec::new();
         let mut peak = 0;
-        let mut stride = 1usize;
-        let mut index = 0usize;
+        let mut frames = Vec::new();
+        let mut prior = [None; 2];
+        let mut index = 0;
+        let mut next = 0;
         while sim.time < stop {
-            if index.is_multiple_of(stride) && marks.len() == self.max_checkpoints {
-                // Thin *before* allocating the new snapshot. With an odd
-                // budget the current index may no longer be on the grid.
-                stride = stride
-                    .checked_mul(2)
-                    .ok_or_else(|| error("checkpoint stride overflow"))?;
-                // The interval no longer fits on a single tape.
-                if stride == 2 {
-                    frames = Vec::new();
-                }
-                marks.retain(|m| m.index.is_multiple_of(stride));
+            if index == budget {
+                // The full tape no longer fits. Keep only the planned path.
+                let mut slots = budget;
+                marks.retain(|m| {
+                    if m.index != next || m.index >= hint {
+                        return false;
+                    }
+                    next = next_mark(m.index, hint, width, slots);
+                    slots -= 1;
+                    true
+                });
             }
-            if index.is_multiple_of(stride) {
+            if index < budget || (index == next && index < hint && marks.len() < budget) {
                 marks.push(Mark {
                     index,
                     state: sim.snapshot()?,
+                    prior,
                 });
                 peak = peak.max(marks.len());
+                if index >= budget {
+                    next = next_mark(index, hint, width, budget + 1 - marks.len());
+                }
             }
-            if stride == 1 {
-                frames.push(Frame::advance(sim, stop)?);
-            } else {
-                sim.step(stop)?;
+            // Retire the previous window before constructing any new frame.
+            if index.is_multiple_of(budget) {
+                frames.clear();
             }
+            let frame = Frame::advance(sim, stop, &mut prior)?;
+            let step = &frame.step;
+            objective.observe(
+                step.start,
+                &step.first,
+                step.end,
+                &step.last,
+                sim.config.atol,
+            )?;
+            // Keep the final window for a binomial sweep, even if a
+            // source breakpoint changes the predicted last step.
+            frames.push(frame);
             if !circuit.same_devices(&sim.circuit) {
                 return Err(error("switch jump inside checkpointed adjoint interval"));
             }
             index += 1;
         }
+        if index > budget {
+            let actual_width = index.div_ceil(budget).min(budget);
+            // A partial last window has the same tree as a full one.
+            if width != actual_width || index.div_ceil(width) != hint.div_ceil(width) {
+                marks.truncate(1);
+            }
+            if index.div_ceil(budget) <= budget {
+                // All window starts fit. Replay each exactly once in
+                // each direction, as in the original two-pass schedule.
+                frames.clear();
+            }
+        }
         Ok(Forward {
-            marks,
             peak,
+            marks,
             steps: index,
             frames,
+            prior,
         })
     }
 }
 
 struct Forward {
-    marks: Vec<Mark>,
     peak: usize,
+    marks: Vec<Mark>,
     steps: usize,
     frames: Vec<Frame>,
+    prior: [Option<f64>; 2],
 }
 
 struct Mark {
     index: usize,
     state: Arc<SimSnapshot>,
+    // The two previous accepted times seed even Gear's older parent
+    // before the first history term is added, including across restores.
+    prior: [Option<f64>; 2],
 }
 
-/// Terminal result and high-water marks for this invocation.
+/// Scalar result and high-water marks for this invocation.
 #[derive(Debug)]
 pub struct CheckpointSensitivity {
+    /// Objective value in volts, volt-seconds (integral) or seconds (crossing).
     pub voltage: f64,
-    /// Nominal values and signed dV/dp in request order.
+    /// Nominal values and signed objective derivatives in request order.
     pub gradients: Vec<DcMismatchDerivative>,
     pub forward_steps: usize,
     pub replayed_steps: usize,
@@ -125,6 +213,13 @@ pub struct CheckpointSensitivity {
     pub peak_boundaries: usize,
     /// Peak logical payload of the saved adjoint boundary vectors in bytes.
     pub boundary_bytes: usize,
+}
+
+impl CheckpointSensitivity {
+    /// Measured scalar in the units of [TransientObjective].
+    pub fn value(&self) -> f64 {
+        self.voltage
+    }
 }
 
 #[derive(Clone)]
@@ -568,15 +663,22 @@ impl Circuit {
 }
 
 struct Frame {
+    prior: [Option<f64>; 2],
     step: DenseStep,
     previous: Option<(f64, Arc<[f64]>)>,
 }
 
 impl Frame {
-    fn advance(sim: &mut Simulator, stop: f64) -> Result<Self> {
+    fn advance(sim: &mut Simulator, stop: f64, times: &mut [Option<f64>; 2]) -> Result<Self> {
         let previous = sim.previous_charge_sample().map(|s| (s.time, s.x.clone()));
         let (step, _) = sim.step(stop)?;
-        Ok(Self { step, previous })
+        let prior = *times;
+        *times = [Some(step.start), prior[0]];
+        Ok(Self {
+            step,
+            previous,
+            prior,
+        })
     }
 }
 
@@ -587,6 +689,7 @@ impl Boundary {
         frame: Frame,
         index: usize,
         samples: &mut Vec<Sample>,
+        objective: &Measurement,
     ) -> Result<()> {
         let step = frame.step;
         let h = step.end - step.start;
@@ -603,6 +706,9 @@ impl Boundary {
         let blank = || Pullback::zero(step.first.len());
         let left = std::mem::replace(&mut self.older, blank());
         let mut end = std::mem::replace(&mut self.current, left);
+        if let Some(t) = frame.prior[0] {
+            objective.seed(frame.prior[1], t, Some(step.start), &mut self.older.rhs);
+        }
         end.solve(circuit, step.end, &step.last, alpha)?;
         samples.push(Sample {
             t: step.end,
@@ -651,6 +757,7 @@ struct Sweep<'a> {
     sim: &'a mut Simulator,
     stop: f64,
     budget: usize,
+    objective: Measurement,
     columns: Vec<Column>,
     result: CheckpointSensitivity,
 }
@@ -670,12 +777,10 @@ impl Sweep<'_> {
         Ok(())
     }
 
-    fn initial(&mut self, mark: &Mark, mut initial: Pullback, dc: bool) -> Result<()> {
-        let t = mark.state.time;
-        let x = &mark.state.x;
+    fn initial(&mut self, t: f64, x: Arc<[f64]>, mut initial: Pullback, dc: bool) -> Result<()> {
         if dc {
             let circuit = &self.sim.circuit;
-            let (f, q) = circuit.jacobians(t, x)?;
+            let (f, q) = circuit.jacobians(t, &x)?;
             step_linearize(&f, &q, 0., &[])?
                 .solve_transpose(&mut initial.rhs, &mut vec![0.; x.len()]);
             self.contract(&[Sample {
@@ -687,123 +792,162 @@ impl Sweep<'_> {
         }
         self.contract(&[Sample {
             t,
-            x: x.clone(),
+            x,
             flags: ANALYSIS_TRAN,
             weights: initial.weights,
         }])
     }
 
-    // Recompute the prefix from its mark, retaining only the last window.
+    fn replay(&mut self, range: Range<usize>, prior: &mut [Option<f64>; 2]) -> Result<Vec<Frame>> {
+        debug_assert!(range.len() <= self.budget);
+        self.result.peak_replay_window = self.result.peak_replay_window.max(range.len());
+        self.result.replayed_steps += range.len();
+        range
+            .map(|_| Frame::advance(self.sim, self.stop, prior))
+            .collect()
+    }
+
+    // Check the state itself even when the host disabled trajectory hashing.
+    fn check_replay(&self, time: f64, x: &[f64], digest: u64) -> Result<()> {
+        if self.sim.time != time
+            || self.sim.trajectory_hash != digest
+            || self.sim.x.len() != x.len()
+            || self
+                .sim
+                .x
+                .iter()
+                .zip(x)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(error("checkpoint replay diverged from forward trajectory"));
+        }
+        Ok(())
+    }
+
+    // Save right-hand seeds for chronological contraction. For more than
+    // 2B windows, subdivide again on demand, reusing all B snapshot slots.
     fn reverse(
         &mut self,
-        mark: &Mark,
-        mut range: Range<usize>,
+        mut pass: Pass,
         mut seed: Boundary,
-        emit: bool,
+        pending: &mut Vec<(usize, Boundary)>,
     ) -> Result<Boundary> {
-        // Only a single window may materialize its weights. A longer
-        // reverse pass propagates the boundary and discards each step.
-        debug_assert!(!emit || range.len() <= self.budget);
-        let mut frames = Vec::new();
+        let start = pass.marks[0].index;
+        let width = pass.width;
+        let mut end = pass.end;
+        let windows = (end - start).div_ceil(width);
+        let available = 2 * self.budget - pending.len();
+        debug_assert!(available >= 2);
+        let group = if windows <= available {
+            1
+        } else if available == 2 {
+            windows - 1
+        } else {
+            windows.div_ceil(self.budget.min(available - 1))
+        };
         let mut samples = Vec::new();
-        while !range.is_empty() {
-            let start = range.start.max(range.end.saturating_sub(self.budget));
-            self.sim.restore(&mark.state)?;
-            for i in mark.index..range.end {
-                if i >= start {
-                    frames.push(Frame::advance(self.sim, self.stop)?);
-                } else {
-                    self.sim.step(self.stop)?;
-                }
-                self.result.replayed_steps += 1;
-            }
-            self.result.peak_replay_window = self.result.peak_replay_window.max(frames.len());
-            for (i, frame) in (start..range.end).rev().zip(frames.drain(..).rev()) {
-                seed.reverse_step(&self.sim.circuit, frame, i, &mut samples)?;
-                if !emit {
-                    samples.clear();
+        for i in (0..windows).rev() {
+            if (windows - 1 - i).is_multiple_of(group) {
+                pending.push((end, seed.clone()));
+                self.result.peak_boundaries = self.result.peak_boundaries.max(pending.len());
+                // On subdivision we already have the initial adjoint.
+                // Stop at the right boundary of the first group.
+                if i < group && pass.subdivide {
+                    break;
                 }
             }
-            range.end = start;
+            let left = start + i * width;
+            if pass.frames.is_empty() {
+                // Release the expired snapshot before allocating replacements.
+                // Keep just its endpoint to verify this replay.
+                let expected = pass
+                    .marks
+                    .pop_if(|m| m.index == end)
+                    .map(|m| (m.state.time, m.state.x.clone(), m.state.trajectory_hash));
+                let mark = pass.marks.last().unwrap();
+                self.sim.restore(&mark.state)?;
+                let mut prior = mark.prior;
+                let mut cursor = mark.index;
+                while cursor < left {
+                    let next =
+                        next_mark(cursor, end, width, self.budget + 1 - pass.marks.len()).min(left);
+                    self.result.replayed_steps += next - cursor;
+                    for _ in cursor..next {
+                        prior = [Some(self.sim.time), prior[0]];
+                        self.sim.step(self.stop)?;
+                    }
+                    if pass.marks.len() < self.budget {
+                        pass.marks.push(Mark {
+                            index: next,
+                            state: self.sim.snapshot()?,
+                            prior,
+                        });
+                        self.result.peak_checkpoints =
+                            self.result.peak_checkpoints.max(pass.marks.len());
+                    }
+                    cursor = next;
+                }
+                pass.frames = self.replay(left..end, &mut prior)?;
+                if let Some((t, x, hash)) = expected {
+                    self.check_replay(t, &x, hash)?;
+                }
+            }
+            debug_assert_eq!(pass.frames.len(), end - left);
+            for (k, frame) in (left..end).rev().zip(pass.frames.drain(..).rev()) {
+                seed.reverse_step(&self.sim.circuit, frame, k, &mut samples, &self.objective)?;
+                samples.clear();
+            }
+            end = left;
         }
-        if emit {
-            samples.reverse();
-            self.contract(&samples)?;
-        }
+        self.sim.restore(&pass.marks[0].state)?;
         Ok(seed)
     }
 
-    // Bisect oversized segments. Bound the live stack of reverse seeds too:
-    // when all slots are occupied, peel one window and recompute its suffix.
-    fn chronological(
-        &mut self,
-        mark: &Mark,
-        mut range: Range<usize>,
-        seed: Boundary,
-        saved: usize,
-    ) -> Result<()> {
-        self.result.peak_boundaries = self.result.peak_boundaries.max(saved);
-        while range.len() > self.budget {
-            // Limit nested boundary storage even for a one-slot schedule.
-            let width = if saved + 1 >= self.budget.saturating_mul(2) {
-                self.budget
-            } else {
-                range.len().div_ceil(2)
-            };
-            let mid = range.start + width;
-            let left_seed = self.reverse(mark, mid..range.end, seed.clone(), false)?;
-            self.chronological(mark, range.start..mid, left_seed, saved + 1)?;
-            range.start = mid;
-        }
-        self.reverse(mark, range, seed, true)?;
-        Ok(())
-    }
-
-    fn segmented(
-        &mut self,
-        marks: &[Mark],
-        mut boundary: Boundary,
-        dc: bool,
-        terminal: &Arc<[f64]>,
-        digest: u64,
-    ) -> Result<()> {
-        let mut seeds = Vec::new();
-        let mut end = self.result.forward_steps;
-        for mark in marks.iter().rev() {
-            let range = mark.index..end;
-            seeds.push((range.clone(), boundary.clone()));
-            boundary = self.reverse(mark, range, boundary, false)?;
-            end = mark.index;
-        }
-        drop(boundary.older);
-        self.initial(&marks[0], boundary.current, dc)?;
-        for (i, mark) in marks.iter().enumerate() {
-            let saved = seeds.len();
-            let (range, seed) = seeds
-                .pop()
-                .ok_or_else(|| error("missing adjoint boundary"))?;
-            self.chronological(mark, range, seed, saved)?;
-            // The final window of each segment ends at the next mark (or T).
-            // Compare states even if trajectory hashing was disabled by the host.
-            let (time, x, hash) = marks
-                .get(i + 1)
-                .map_or((self.stop, terminal, digest), |next| {
-                    (next.state.time, &next.state.x, next.state.trajectory_hash)
-                });
-            if self.sim.time != time
-                || self.sim.trajectory_hash != hash
-                || self
-                    .sim
-                    .x
-                    .iter()
-                    .zip(x.iter())
-                    .any(|(a, b)| a.to_bits() != b.to_bits())
-            {
-                return Err(error("checkpoint replay diverged from forward trajectory"));
+    fn segmented(&mut self, pass: Pass, boundary: Boundary, dc: bool) -> Result<()> {
+        let terminal = self.sim.x.clone();
+        let digest = self.sim.trajectory_hash;
+        let width = pass.width;
+        let mut pending = Vec::new();
+        let initial = self.reverse(pass, boundary, &mut pending)?;
+        self.initial(self.sim.time, self.sim.x.clone(), initial.current, dc)?;
+        let mut start = 0;
+        let mut prior = [None; 2];
+        while let Some((end, mut seed)) = pending.pop() {
+            if end - start > width {
+                let mark = Mark {
+                    index: start,
+                    state: self.sim.snapshot()?,
+                    prior,
+                };
+                let pass = Pass {
+                    marks: vec![mark],
+                    end,
+                    width,
+                    frames: Vec::new(),
+                    subdivide: true,
+                };
+                self.reverse(pass, seed, &mut pending)?;
+                continue;
             }
+            let frames = self.replay(start..end, &mut prior)?;
+            let mut samples = Vec::new();
+            for (i, frame) in (start..end).rev().zip(frames.into_iter().rev()) {
+                seed.reverse_step(&self.sim.circuit, frame, i, &mut samples, &self.objective)?;
+            }
+            samples.reverse();
+            self.contract(&samples)?;
+            start = end;
         }
-        Ok(())
+        self.check_replay(self.stop, &terminal, digest)
     }
+}
+
+struct Pass {
+    marks: Vec<Mark>,
+    end: usize,
+    width: usize,
+    frames: Vec<Frame>,
+    subdivide: bool,
 }
 
 /// Advance `sim` to `stop` and differentiate the terminal voltage on the
@@ -846,13 +990,52 @@ pub fn checkpointed_transient_sensitivity_with_mos1(
     schedule: CheckpointSchedule,
     mos1: &BTreeMap<String, Mos1Instance>,
 ) -> Result<CheckpointSensitivity> {
+    checkpointed_objective_sensitivity_with_mos1(
+        sim,
+        stop,
+        TransientObjective::Terminal(output),
+        params,
+        schedule,
+        mos1,
+    )
+}
+
+/// As [checkpointed_transient_sensitivity], for any scalar endpoint objective.
+/// [CheckpointSensitivity::voltage] holds the value in the objective's units.
+pub fn checkpointed_objective_sensitivity(
+    sim: &mut Simulator,
+    stop: f64,
+    objective: TransientObjective,
+    params: &[TransientParameter],
+    schedule: CheckpointSchedule,
+) -> Result<CheckpointSensitivity> {
+    checkpointed_objective_sensitivity_with_mos1(
+        sim,
+        stop,
+        objective,
+        params,
+        schedule,
+        &BTreeMap::new(),
+    )
+}
+
+/// As [checkpointed_objective_sensitivity], with original MOS1 card data.
+pub fn checkpointed_objective_sensitivity_with_mos1(
+    sim: &mut Simulator,
+    stop: f64,
+    objective: TransientObjective,
+    params: &[TransientParameter],
+    schedule: CheckpointSchedule,
+    mos1: &BTreeMap<String, Mos1Instance>,
+) -> Result<CheckpointSensitivity> {
     let n = sim.x.len();
     if !sim.time.is_finite() || !stop.is_finite() || stop <= sim.time {
         return Err(error(
             "invalid checkpointed interval: expected finite start < stop",
         ));
     }
-    if output.0 >= n || sim.config.osdi_workers == 0 {
+    let mut objective = Measurement::new(objective, sim.time, stop, n)?;
+    if sim.config.osdi_workers == 0 {
         return Err(error("invalid checkpointed output or worker count"));
     }
     if sim.config.adaptive {
@@ -890,19 +1073,19 @@ pub fn checkpointed_transient_sensitivity_with_mos1(
         .map(|p| Column::prepare(&sim.circuit, p, mos1))
         .collect::<Result<_>>()?;
     let Forward {
-        marks,
         peak,
+        marks,
+        prior,
         steps,
         frames,
-    } = schedule.forward(sim, stop)?;
+    } = schedule.forward(sim, stop, &mut objective)?;
     if marks.is_empty() {
         return Err(error("missing initial checkpoint for transient adjoint"));
     }
     let terminal = sim.x.clone();
-    let digest = sim.trajectory_hash;
     let budget = schedule.max_checkpoints;
     let result = CheckpointSensitivity {
-        voltage: sim.voltage(output),
+        voltage: objective.value()?,
         gradients: Vec::new(),
         forward_steps: steps,
         replayed_steps: 0,
@@ -927,6 +1110,7 @@ pub fn checkpointed_transient_sensitivity_with_mos1(
         sim,
         stop,
         budget,
+        objective,
         columns,
         result,
     };
@@ -934,15 +1118,38 @@ pub fn checkpointed_transient_sensitivity_with_mos1(
         current: Pullback::zero(n),
         older: Pullback::zero(n),
     };
-    boundary.current.rhs[output.0] = 1.;
-    if frames.is_empty() {
-        sweep.segmented(&marks, boundary, dc, &terminal, digest)?;
+    sweep
+        .objective
+        .seed(prior[0], stop, None, &mut boundary.current.rhs);
+    if let Some(t) = prior[0] {
+        sweep
+            .objective
+            .seed(prior[1], t, Some(stop), &mut boundary.older.rhs);
+    }
+    if steps > budget {
+        let width = steps.div_ceil(budget).min(budget);
+        sweep.segmented(
+            Pass {
+                marks,
+                end: steps,
+                width,
+                frames,
+                subdivide: false,
+            },
+            boundary,
+            dc,
+        )?;
     } else {
         let mut samples = Vec::new();
         for (i, frame) in frames.into_iter().enumerate().rev() {
-            boundary.reverse_step(&sweep.sim.circuit, frame, i, &mut samples)?;
+            boundary.reverse_step(&sweep.sim.circuit, frame, i, &mut samples, &sweep.objective)?;
         }
-        sweep.initial(&marks[0], boundary.current, dc)?;
+        sweep.initial(
+            marks[0].state.time,
+            marks[0].state.x.clone(),
+            boundary.current,
+            dc,
+        )?;
         samples.reverse();
         sweep.contract(&samples)?;
     }
@@ -1057,5 +1264,31 @@ impl MosPartial {
                 *f *= (local[0] - local[2]).abs();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{beta, split};
+
+    #[test]
+    fn binomial_split_attains_minimum_for_partial_trees() {
+        // Independent dynamic program over every legal split, including
+        // incomplete levels and the single-slot triangular base case.
+        let mut fewer = [0; 101];
+        for (n, cost) in fewer.iter_mut().enumerate().skip(1) {
+            *cost = n * (n - 1) / 2;
+        }
+        for slots in 2..=12 {
+            let mut best = [0; 101];
+            for n in 2..best.len() {
+                best[n] = (1..n).map(|k| k + best[k] + fewer[n - k]).min().unwrap();
+                let k = split(n, slots);
+                assert_eq!(k + best[k] + fewer[n - k], best[n], "n={n}, slots={slots}");
+            }
+            fewer = best;
+        }
+        assert_eq!(beta(0, usize::MAX), 1);
+        assert_eq!(beta(usize::MAX, usize::MAX), usize::MAX);
     }
 }

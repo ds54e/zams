@@ -13,6 +13,27 @@ binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
 writes a whitespace-separated table. Deck commands write only within the working
 directory and cannot replace input files.";
 
+pub(crate) fn check_bindings(
+    cards: &Cards,
+    deck: &crate::deck::LoadedDeck,
+    circuit: &zams_solve::Circuit,
+) -> Result<()> {
+    for (origin, name, args) in &cards.control.bindings {
+        if deck.parameters.contains_key(name)
+            || deck
+                .resolve(&crate::deck::Probe::Voltage(name.clone()), circuit)
+                .is_ok()
+            || deck
+                .measures
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("{origin}: unsupported .control command: let {args} ({name} shadows a simulation vector or parameter, choose a new name)").into());
+        }
+    }
+    Ok(())
+}
+
 // ControlState exposes order, origin and equality, but not a nameable Output
 // type. Recover the operands at those sites only. Use L3's own command folding
 // so quotes, comments and continuations have identical meaning on cache hits.
@@ -187,7 +208,28 @@ fn mixed_destinations(cards: &Cards, root: &Path, paths: &mut Vec<PathBuf>) -> R
     Ok(())
 }
 
+pub(crate) struct BatchWrite {
+    pub analysis: Option<cards::IncludeSite>,
+    pub append: bool,
+    pub request: Request,
+}
+
+pub(crate) fn batch_writes(cards: &Cards, redirect: bool) -> Result<Vec<BatchWrite>> {
+    let mut writes = Vec::new();
+    collect(cards, &BTreeMap::new(), Some(&mut writes), redirect)?;
+    Ok(writes)
+}
+
 pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Result<Outputs> {
+    collect(cards, flags, None, false)
+}
+
+fn collect(
+    cards: &Cards,
+    flags: &BTreeMap<String, String>,
+    mut batch: Option<&mut Vec<BatchWrite>>,
+    redirect: bool,
+) -> Result<Outputs> {
     let mut outputs = Outputs::default();
     if let Some(path) = flags.get("--raw-out") {
         outputs.requests.push(Request {
@@ -204,6 +246,9 @@ pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Resul
         || ["--probe", "--wave-out", "--instance", "--op-info"]
             .iter()
             .any(|k| flags.contains_key(*k));
+    if batch.is_some() && !cards.spectre.is_empty() {
+        return Ok(outputs);
+    }
     let root = if overridden || !cards.spectre.is_empty() {
         let netlist =
             Path::new(flags.get("--netlist").ok_or("missing --netlist")?).canonicalize()?;
@@ -217,6 +262,7 @@ pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Resul
     }
     let commands = commands(cards)?;
     let mut ascii = false;
+    let mut append = false;
     let mut data = Wrdata::default();
     let runs = cards::take_control_runs(cards.lines.iter().enumerate().filter_map(|(i, line)| {
         let site = line.source.as_ref()?;
@@ -269,6 +315,7 @@ pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Resul
                         "filetype" => {
                             ascii = value.is_some_and(|v| v.eq_ignore_ascii_case("ascii"))
                         }
+                        "appendwrite" => append = true,
                         "wr_vecnames" => data.names = true,
                         "wr_singlescale" => data.single = true,
                         "numdgt" => {
@@ -297,6 +344,22 @@ pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Resul
                 } else {
                     Format::Data(data)
                 };
+                if let Some(writes) = &mut batch {
+                    let suppressed = redirect && matches!(format, Format::Raw(_));
+                    let file = destination(&root, file, &cards.inputs, suppressed)
+                        .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?;
+                    writes.push(BatchWrite {
+                        analysis: active.map(|(_, site)| site.clone()),
+                        append,
+                        request: Request {
+                            file,
+                            format,
+                            vectors,
+                            target: Target::Analysis,
+                        },
+                    });
+                    continue;
+                }
                 let mut target = Target::Analysis;
                 if let Some((kind, site)) = active {
                     let analysis = cards.analysis.as_deref();
@@ -336,4 +399,84 @@ pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Resul
         }
     }
     Ok(outputs)
+}
+
+// Use the same print grid and dense interpolation as sim. A summary-only
+// batch needs the point count and measurements, but no stored waveform.
+pub(crate) fn transient(
+    deck: &crate::deck::LoadedDeck,
+    circuit: zams_solve::Circuit,
+    readings: &mut [crate::measure::Reading],
+    mut emit: impl FnMut(f64, &dyn Fn(zams_solve::Node) -> f64),
+) -> Result<()> {
+    let (dt, stop) = deck.tran.ok_or("missing .tran")?;
+    if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
+        return Err("expected a positive finite .tran interval and stop time".into());
+    }
+    let (config, _) = super::measurement_config(deck, &circuit, &Default::default(), stop)?;
+    let resistances = deck.resistances(&circuit)?;
+    let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
+    for m in &mut *readings {
+        m.sample(0., |n| sim.voltage(n));
+    }
+    let jumps = super::prepare_transient(&mut sim, deck, &resistances)?;
+    let grid = super::PrintGrid {
+        start: deck.tran_start,
+        dt,
+        stop,
+    };
+    let mut index = grid.first_index();
+    let mut finished = false;
+    super::advance(
+        &mut sim,
+        stop,
+        &jumps,
+        &resistances,
+        readings,
+        |sim, step, _, landing| {
+            while !finished {
+                let (time, label) = grid.sample(index, &sim.config, &jumps);
+                if time > step.end {
+                    break;
+                }
+                if time <= step.start {
+                    return Err("unrepresentable sample interval".into());
+                }
+                let u = (time - step.start) / (step.end - step.start);
+                emit(label, &|n| {
+                    if time == step.end && landing == super::Landing::ModulationJump {
+                        sim.voltage(n)
+                    } else {
+                        step.node_at(n, u)
+                    }
+                });
+                finished = label == stop;
+                index += 1;
+            }
+            Ok(())
+        },
+    )?;
+    if !finished {
+        return Err("missing transient endpoint".into());
+    }
+    Ok(())
+}
+
+// A bare run expands only dot analyses, never the explicit commands from
+// another control block. L3's control_sites only tracks tran and meas.
+pub(crate) fn command_sites(cards: &Cards) -> Result<BTreeSet<cards::IncludeSite>> {
+    let mut sites = BTreeSet::new();
+    let mut sources = BTreeMap::new();
+    for (_, opening) in &cards.control_blocks {
+        let source = match sources.entry(&opening.file) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(source_text(&opening.file)?),
+        };
+        let mut lines = source.lines().enumerate().skip(opening.line);
+        ControlBlock::commands(&mut lines, opening.clone(), "", |origin, _| {
+            sites.insert((origin.file, origin.line));
+            Ok(())
+        })?;
+    }
+    Ok(sites)
 }

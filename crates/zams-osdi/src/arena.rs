@@ -1,6 +1,5 @@
 #[path = "bsim4.rs"]
 mod bsim4;
-mod mx_hot;
 
 #[path = "certification.rs"]
 mod certification;
@@ -72,6 +71,202 @@ impl OsdiStateSnapshot {
     }
     pub fn prev_solve(&self) -> &[f64] {
         &self.image.prev_solve
+    }
+}
+
+// MXBYPAS1 stores only initialized, pointer-free numbers. Neither ABI
+// padding, Jacobian residency nor process-local epoch numbers are portable.
+struct MxReader<'a>(&'a [u8]);
+
+impl MxReader<'_> {
+    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.0.split_off(..N)?.try_into().ok()
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.bytes()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    fn finite(&mut self) -> Option<f64> {
+        let v = f64::from_le_bytes(self.bytes()?);
+        v.is_finite().then_some(v)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[f64; N]> {
+        let mut values = [0.; N];
+        for v in &mut values {
+            *v = self.finite()?;
+        }
+        Some(values)
+    }
+}
+
+fn mx_floats(out: &mut Vec<u8>, values: &[f64]) {
+    for value in values {
+        out.extend(value.to_le_bytes());
+    }
+}
+
+impl MxHot {
+    fn encode_disk(&self, out: &mut Vec<u8>) {
+        let h = self;
+        out.extend([h.caps, h.layout, h.sign as u8]);
+        out.extend(h.map);
+        mx_floats(out, &[h.gmin, h.radius, h.half_slope, h.vtm, h.budget]);
+        for values in [&h.v[..], &h.dv, &h.state, &h.f, &h.q, &h.jr, &h.jq] {
+            mx_floats(out, values);
+        }
+    }
+
+    fn decode_disk(r: &mut MxReader, arena: &OsdiArena, reference: &[u64]) -> Option<Self> {
+        let [caps, layout, sign] = r.bytes()?;
+        let map = r.bytes()?;
+        let [gmin, radius, half_slope, vtm, budget] = r.array()?;
+        let anchor = Self {
+            caps,
+            layout,
+            sign: sign as i8,
+            map,
+            owned: 0,
+            gmin,
+            radius,
+            half_slope,
+            vtm,
+            budget,
+            v: r.array()?,
+            dv: r.array()?,
+            state: r.array()?,
+            f: r.array()?,
+            q: r.array()?,
+            jr: r.array()?,
+            jq: r.array()?,
+        };
+        const JAC: u8 = (CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN) as u8;
+        const REVERSE: u8 = 1;
+        const FAST: u8 = 2;
+        const TABLE: u8 = 16;
+        if layout > 3
+            || caps & !(REVERSE | FAST | JAC | TABLE) != 0
+            || (caps & JAC != 0 && caps & JAC != JAC)
+            || radius < 0.
+            || gmin < 0.
+            || map.iter().any(|&i| i > 11)
+        {
+            return None;
+        }
+        if caps != 0 {
+            // A revoked mirror may still hold old coefficients. Only an
+            // active one can select a Taylor kernel or index compact pins.
+            let mapping = arena
+                .scatter
+                .node_mapping
+                .iter()
+                .map(|&i| if i == GROUND { arena.active_nodes } else { i });
+            let expected_layout = u8::from(map[4] != map[0]) | (u8::from(map[5] != map[2]) << 1);
+            if !matches!(anchor.sign, -1 | 1)
+                || layout != expected_layout
+                || !map.into_iter().map(u32::from).eq(mapping)
+            {
+                return None;
+            }
+        }
+
+        // The Berkeley V2 Reference in bsim4_ecl_osdi.c stores valid,
+        // caps and gmin followed by the bias, voltage drops and history.
+        // A live V1 mirror must describe that same Taylor point.
+        if caps != 0 {
+            let point = [1., f64::from(caps), gmin]
+                .into_iter()
+                .chain(anchor.v)
+                .chain(anchor.dv)
+                .chain(anchor.state);
+            if !point
+                .map(f64::to_bits)
+                .eq(reference.get(..36)?.iter().copied())
+            {
+                return None;
+            }
+        }
+        Some(anchor)
+    }
+}
+
+impl OsdiArena {
+    /// Append one lane, including an explicit cold marker before the first batch.
+    pub fn encode_mx_bypass(&self, out: &mut Vec<u8>) {
+        out.extend((self.lib.bypass_offset as u64).to_le_bytes());
+        out.extend((self.lib.bypass_words as u64).to_le_bytes());
+        let Some(bank) = self.capture_bypass().filter(|b| !b.reset_bypass) else {
+            out.push(0);
+            return;
+        };
+        out.push(1);
+        out.extend(bank.bits.to_le_bytes());
+        for bits in bank.reference {
+            out.extend(bits.to_le_bytes());
+        }
+        out.push(bank.hot.is_some() as u8);
+        if let Some(hot) = bank.hot {
+            hot.encode(out);
+        }
+    }
+
+    /// Bind a checked disk lane to this destination without changing live state.
+    pub fn decode_mx_bypass(&self, bytes: &[u8]) -> Option<OsdiBypassSnapshot> {
+        let mut r = MxReader(bytes);
+        let offset = self.lib.bypass_offset;
+        let words = self.lib.bypass_words;
+        if !self.has_mx_bypass_layout()
+            || u64::from_le_bytes(r.bytes()?) != offset as u64
+            || u64::from_le_bytes(r.bytes()?) != words as u64
+        {
+            return None;
+        }
+        let reset_bypass = !r.flag()?;
+        let mut bits = 0;
+        let mut reference = Vec::new();
+        let mut hot = None;
+        if !reset_bypass {
+            bits = u32::from_le_bytes(r.bytes()?);
+            const ALLOWED: u32 = EVAL_RET_FLAG_LIM
+                | RET_TAYLOR
+                | RET_CUTOFF
+                | RET_TABLE
+                | RET_ANCHOR_HIT
+                | RET_UNCHANGED_JAC
+                | RET_JAC_RESIDENT
+                | RET_DORMANT_EXACT;
+            if bits & !ALLOWED != 0 || words > r.0.len() / 8 {
+                return None;
+            }
+            for _ in 0..words {
+                reference.push(r.finite()?.to_bits());
+            }
+            if r.flag()? {
+                if !self.lib.mx_hot {
+                    return None;
+                }
+                hot = Some(Box::new(mx_hot::Snapshot::decode(
+                    &mut r, self, &reference,
+                )?));
+            }
+        }
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(OsdiBypassSnapshot {
+            owner: self.owner.get_or_init(Default::default).clone(),
+            offset,
+            words,
+            reset_bypass,
+            bits,
+            reference,
+            hot,
+        })
     }
 }
 
@@ -1849,6 +2044,36 @@ impl OsdiArena {
         self.owner
             .get()
             .is_some_and(|id| Arc::ptr_eq(id, &saved.owner))
+    }
+
+    /// The adapter explicitly declares an initialized, pointer-free reference.
+    pub fn has_mx_bypass_layout(&self) -> bool {
+        self.lib.bypass_words != 0
+            && self.stateless_instance()
+            && self.num_states() == 12
+            && self.is_berkeley_bsim4()
+    }
+
+    /// A Taylor hit can retain the original von. Re-evaluating the model
+    /// at the endpoint would replace it with a different limiter history.
+    pub fn import_mx_limiters(
+        &mut self,
+        bank: &mut OsdiBypassSnapshot,
+        values: &[f64],
+    ) -> Result<()> {
+        if !self.owns_bypass(bank)
+            || !self.has_mx_bypass_layout()
+            || values.len() != self.num_states()
+            || values.iter().any(|v| !v.is_finite())
+        {
+            return Err(invalid("incompatible MX limiter image"));
+        }
+        self.issue_epoch()?;
+        self.restore_state_values(values);
+        if let Some(h) = &mut bank.hot {
+            h.rebind_generation(self.epoch);
+        }
+        Ok(())
     }
 
     /// Copy the declared pointer-free reference without disturbing a live batch.
@@ -4355,3 +4580,97 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
     std::fs::remove_dir(dir)?;
     Ok(())
 }
+
+// Emit the private snapshot codec alongside the generated Taylor layouts.
+// Keep this macro last so only mx_hot's layout include is in its scope.
+macro_rules! include {
+    ("mx_layout.rs") => {
+        ::core::include!("mx_layout.rs");
+        impl Snapshot {
+            // A disk image only records whether the anchor was certified. Never
+            // let its source epoch alias a different evaluation in this arena.
+            pub(super) fn rebind_generation(&mut self, epoch: u64) {
+                if self.hot.generation != 0 {
+                    self.hot.generation = epoch;
+                }
+            }
+
+            pub(super) fn encode(&self, out: &mut Vec<u8>) {
+                self.hot.anchor.encode_disk(out);
+                let last = &self.hot.last;
+                out.extend([
+                    (self.hot.generation != 0) as u8,
+                    last.valid as u8,
+                    last.tangent as u8,
+                    last.limiting as u8,
+                    last.needs_validation as u8,
+                ]);
+                out.extend(last.gmin_bits.to_le_bytes());
+                if last.valid {
+                    mx_floats(out, last.saved.as_deref().expect("captured MX residuals"));
+                }
+                mx_floats(out, &self.pins);
+                mx_floats(out, &self.state);
+                mx_floats(out, &[dormant_tolerance()]);
+                if let Some(d) = &self.hot.dormant {
+                    mx_floats(out, &[d.tolerance]);
+                    mx_floats(out, &d.norms);
+                    mx_floats(out, &d.origin);
+                    out.push(d.age);
+                }
+            }
+
+            pub(super) fn decode(
+                r: &mut MxReader,
+                arena: &OsdiArena,
+                reference: &[u64],
+            ) -> Option<Self> {
+                let anchor = Anchor::decode_disk(r, arena, reference)?;
+                let certified = r.flag()?;
+                let valid = r.flag()?;
+                let last = Published {
+                    valid,
+                    tangent: r.flag()?,
+                    limiting: r.flag()?,
+                    needs_validation: r.flag()?,
+                    gmin_bits: r.finite()?.to_bits(),
+                    saved: if valid {
+                        Some(Box::new(r.array::<24>()?))
+                    } else {
+                        None
+                    },
+                };
+                let pins = r.array()?;
+                let state = r.array()?;
+                if r.finite()?.to_bits() != dormant_tolerance().to_bits() {
+                    return None;
+                }
+                let mut hot = MxHot {
+                    anchor,
+                    last,
+                    generation: certified.into(),
+                    ..Default::default()
+                };
+                if ((certified || hot.last.tangent) && !hot.finite_tangent())
+                    || (valid && hot.anchor.caps == 0)
+                {
+                    return None;
+                }
+                if let Some(d) = &mut hot.dormant {
+                    d.tolerance = r.finite()?;
+                    d.norms = r.array()?;
+                    d.origin = r.array()?;
+                    [d.age] = r.bytes()?;
+                    if d.age > MAX_AGE
+                        || d.norms.iter().any(|&v| v < 0.)
+                        || !(d.tolerance == 0. || d.tolerance == dormant_tolerance())
+                    {
+                        return None;
+                    }
+                }
+                Some(Self { hot, pins, state })
+            }
+        }
+    };
+}
+mod mx_hot;

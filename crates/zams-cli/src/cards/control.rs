@@ -19,6 +19,8 @@ pub(crate) struct ControlBlock {
     pub(super) opening: usize,
     pub cards: Vec<(String, SourceLine)>,
     first_run: Option<usize>,
+    // Replay vector lifetimes in expanded include order, across blocks.
+    vector_commands: Vec<(SourceLine, String)>,
     // Position between solver cards, including consecutive runs.
     outputs: Vec<(usize, SourceLine, Output)>,
 }
@@ -29,6 +31,10 @@ pub(crate) struct ControlBlock {
 pub(crate) struct ControlState {
     pub present: bool,
     started: bool,
+    tainted: BTreeSet<String>,
+    standalone: Option<usize>,
+    pub bindings: Vec<(SourceLine, String, String)>,
+    pub display: bool,
     card_count: usize,
     pub outputs: Vec<(usize, SourceLine, Output)>,
 }
@@ -36,6 +42,9 @@ pub(crate) struct ControlState {
 impl ControlState {
     pub fn accept(&mut self, block: &ControlBlock) -> Result<()> {
         self.present = true;
+        for (origin, command) in &block.vector_commands {
+            self.check_vectors(origin, command)?;
+        }
         for (index, (card, origin)) in block.cards.iter().enumerate() {
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
@@ -45,6 +54,68 @@ impl ControlState {
                 (self.card_count + index, source.clone(), output.clone())
             }));
         self.card_count += block.cards.len();
+        Ok(())
+    }
+
+    fn check_vectors(&mut self, origin: &SourceLine, command: &str) -> Result<()> {
+        let (cmd, args) = split(command);
+        let cmd = lowercase(cmd);
+        // A final standalone let would otherwise silently discard the sole
+        // requested computation. A later plot, export or clear ends that case.
+        self.standalone = None;
+        match cmd.as_ref() {
+            "let" => {
+                let (name, _) = args.split_once('=').unwrap();
+                let name = name.trim().to_ascii_lowercase();
+                self.tainted.insert(name.clone());
+                self.standalone = Some(self.bindings.len());
+                self.bindings.push((origin.clone(), name, args.to_owned()));
+            }
+            "unlet" => {
+                for name in args.split_whitespace() {
+                    self.tainted.remove(&name.to_ascii_lowercase());
+                }
+            }
+            "destroy" | "run" => self.tainted.clear(),
+            name if analysis(name) => self.tainted.clear(),
+            "plot" | "iplot" | "gnuplot" | "print" | "hardcopy" => self.display = true,
+            _ if !self.tainted.is_empty() => {
+                let operands = if cmd == "write" && args.is_empty() {
+                    ""
+                } else if matches!(cmd.as_ref(), "write" | "wrdata") {
+                    super::file_arg(args)?.1
+                } else {
+                    args
+                };
+                let all = cmd == "write"
+                    && (operands.is_empty()
+                        || operands
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .any(|word| word.eq_ignore_ascii_case("all")));
+                let words = operands.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                let used = if all {
+                    self.tainted.first().cloned()
+                } else {
+                    words
+                        .map(str::to_ascii_lowercase)
+                        .find(|word| self.tainted.contains(word))
+                };
+                if let Some(name) = used {
+                    return Err(format!("{origin}: unsupported .control command: {command} (uncomputed let vector {name}, export the original signals and compute it offline)").into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // A standalone assignment with no display is a request to compute a
+    // vector. Check only after all includes and blocks have been replayed.
+    pub(super) fn finish(&self) -> Result<()> {
+        if let Some(index) = self.standalone {
+            let (origin, _, args) = &self.bindings[index];
+            return Err(format!("{origin}: unsupported .control command: let {args} (only display expressions are supported, use plot or compute the vector offline)").into());
+        }
         Ok(())
     }
 
@@ -125,6 +196,7 @@ impl ControlBlock {
             opening: opening.line,
             cards: Vec::new(),
             first_run: None,
+            vector_commands: Vec::new(),
             outputs: Vec::new(),
         };
         Self::commands(lines, opening, args, |origin, command| {
@@ -142,7 +214,7 @@ impl ControlBlock {
         mut emit: impl FnMut(SourceLine, String) -> Result<()>,
     ) -> Result<usize> {
         let mut comments = Comments::default();
-        if !comments.strip(args, &opening, None).trim().is_empty() {
+        if !comments.strip(args, &opening, None)?.trim().is_empty() {
             return Err(format!("{opening}: invalid .control {args}").into());
         }
         let mut pending = None::<(SourceLine, String)>;
@@ -156,7 +228,7 @@ impl ControlBlock {
                 .as_ref()
                 .filter(|_| continued || raw.trim_start().starts_with('+'))
                 .map(|(_, command)| command.as_str());
-            let clean = comments.strip(raw, &origin, previous);
+            let clean = comments.strip(raw, &origin, previous)?;
             let text = clean.trim();
             if text.is_empty() {
                 continue;
@@ -215,6 +287,29 @@ impl ControlBlock {
     fn push(&mut self, origin: SourceLine, command: &str, dir: &Path) -> Result<()> {
         let (cmd, args) = split(command);
         let cmd = lowercase(cmd);
+        if analysis(&cmd)
+            || matches!(
+                cmd.as_ref(),
+                "run"
+                    | "let"
+                    | "unlet"
+                    | "destroy"
+                    | "write"
+                    | "wrdata"
+                    | "four"
+                    | "fourier"
+                    | "meas"
+                    | "measure"
+                    | "plot"
+                    | "iplot"
+                    | "gnuplot"
+                    | "print"
+                    | "hardcopy"
+            )
+        {
+            self.vector_commands
+                .push((origin.clone(), command.to_owned()));
+        }
         let card = match cmd.as_ref() {
             "run" if args.is_empty() => {
                 self.first_run.get_or_insert(self.cards.len());
@@ -242,15 +337,34 @@ impl ControlBlock {
                 self.outputs.push((self.cards.len(), origin, output));
                 return Ok(());
             }
+            "let" => {
+                let (name, expr) = args.split_once('=').unwrap_or_default();
+                let name = name.trim();
+                if name.is_empty()
+                    || expr.trim().is_empty()
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || matches!(lowercase(name).as_ref(), "time" | "frequency" | "all")
+                {
+                    return Err(format!("{origin}: unsupported .control command: let {args} (use a new identifier, do not shadow simulation vectors)").into());
+                }
+                return Ok(());
+            }
+            "unlet" if !args.is_empty() => return Ok(()),
+            "destroy" if args.eq_ignore_ascii_case("all") => return Ok(()),
+            "reset" if args.is_empty() => return Ok(()),
+            "echo" | "print" if redirects(args) => {
+                return Err(format!("{origin}: unsupported .control command: {cmd} {args} (file redirection is unsupported, use wrdata FILE VECTORS)").into());
+            }
             // Check grouping and reject redirection without evaluating expressions.
             "print" => {
-                vectors(args).map_err(|e| {
+                crate::front::tokens(args).map_err(|e| {
                     format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
                 })?;
                 return Ok(());
             }
             // Historical display-only commands in xschem batch decks.
-            "plot" | "echo" | "display" | "remzerovec" | "rusage" => return Ok(()),
+            "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
+            | "rusage" | "listing" | "unset" => return Ok(()),
             "option" | "options" => {
                 let (settings, _) = solver_settings(args).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
@@ -262,12 +376,53 @@ impl ControlBlock {
             }
             _ => {
                 let message = format!("{origin}: unsupported .control command: {cmd} {args}");
-                return Err(message.trim_end().into());
+                let hint = match cmd.as_ref() {
+                    "while" | "foreach" | "dowhile" | "repeat" | "if" | "goto" => {
+                        "use .step param NAME list VALUES or separate static decks"
+                    }
+                    "alter" | "alterparam" | "altermod" => {
+                        "use .param and .step or a top-level .alter case"
+                    }
+                    "compose" | "linearize" | "fft" | "setplot" => {
+                        "export each analysis with wrdata and post-process the samples offline"
+                    }
+                    "shell" | "source" | "cd" | "load" => {
+                        "run external commands separately and use .include for static netlists"
+                    }
+                    _ => return Err(message.trim_end().into()),
+                };
+                return Err(format!("{} ({hint})", message.trim_end()).into());
             }
         };
         self.cards.push((card, origin));
         Ok(())
     }
+}
+
+// Quoted text and angle brackets in v(bus<3>) are display operands.
+fn redirects(args: &str) -> bool {
+    let mut quote = None;
+    let mut chars = args.chars();
+    let mut depth = 0usize;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' {
+                chars.next();
+            }
+        } else {
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                '>' | '<' | '|' if depth == 0 => return true,
+                '`' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn output_directive(cmd: &str, args: &str) -> Result<Output> {
@@ -343,6 +498,10 @@ fn solver_settings(args: &str) -> Result<(String, Settings)> {
             _ => &rest[..1],
         };
         match (key.as_ref(), setting) {
+            (name, [_] | [_, "=", _]) if name.starts_with("color") || name.starts_with("hcopy") => {
+                settings.push((key.into_owned(), setting.get(2).map(|s| (*s).to_owned())));
+            }
+            ("savecurrent", [_]) => solver.push("savecurrent"),
             ("filetype", [_, "=", kind]) => {
                 let (kind, tail) = super::file_arg(kind)?;
                 if !tail.is_empty() || !matches!(lowercase(kind).as_ref(), "ascii" | "binary") {
@@ -400,7 +559,7 @@ struct Comments {
 impl Comments {
     // Keep quoted paths intact and ignore command-like text even when a
     // nested block comment spans several physical lines.
-    fn strip(&mut self, raw: &str, origin: &SourceLine, previous: Option<&str>) -> String {
+    fn strip(&mut self, raw: &str, origin: &SourceLine, previous: Option<&str>) -> Result<String> {
         let mut out = String::new();
         let mut quote = None;
         // Check the uncommented command prefix, including a continued
@@ -420,6 +579,18 @@ impl Comments {
         let raw = raw.trim();
         let mut chars = raw.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
+            // A standalone "$ comment" is still a comment. Check substitutions
+            // inside commands (including quoted operands) before discarding text.
+            if self.depth == 0
+                && c == '$'
+                && (previous.is_some() || !out.trim().is_empty())
+                && !split(&out).0.eq_ignore_ascii_case(".endc")
+                && chars
+                    .peek()
+                    .is_some_and(|&(_, ch)| ch.is_ascii_alphanumeric() || "_&{#?(".contains(ch))
+            {
+                return Err(format!("{origin}: unsupported .control substitution {} (use literal file and vector names)", split(&raw[i..]).0).into());
+            }
             if let Some(q) = quote {
                 out.push(c);
                 if c == q {
@@ -458,7 +629,7 @@ impl Comments {
                 out.push(c);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -617,7 +788,7 @@ V1 out 0 1
                 ("if v(out) > 1", "if v(out) > 1"),
                 ("let x = v(out)", "let x = v(out)"),
                 ("alter R1=2", "alter R1=2"),
-                ("reset", "reset"),
+                ("reset extra", "reset extra"),
                 ("source edits.sp", "source edits.sp"),
                 ("set numdgt=17\n+ temp=50", "set numdgt=17 temp=50"),
                 ("unknown_command", "unknown_command"),

@@ -1,12 +1,14 @@
-//! Point-major SPICE3 rawfiles. Each sweep point is a self-contained plot.
+//! Typed Xschem observables and point-major SPICE3 rawfiles.
 #![forbid(unsafe_code)]
 
-use crate::deck::{LoadedDeck, Probe};
+use crate::analysis::op::StreamOpvars;
+use crate::deck::{probe, LoadedDeck, Probe};
 use crate::{Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use zams_osdi::ModelInfo;
 use zams_solve::{Circuit, GROUND};
 
 pub(crate) fn validate_flags(flags: &BTreeMap<String, String>) -> Result<()> {
@@ -95,48 +97,282 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .collect()
 }
 
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
 pub(super) fn validate_raw_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid RAW variable name {name:?}"),
-        ));
+        return Err(invalid(format!("invalid RAW variable name {name:?}")));
     }
     Ok(())
 }
 
-pub(super) fn reserve_name(reserved: &mut BTreeSet<String>, label: &str) -> Result<()> {
+/// ngspice also exposes v(node) as node.
+pub(super) fn reserve_name(reserved: &mut BTreeSet<String>, label: &str) -> io::Result<()> {
     let name = label.to_ascii_lowercase();
     let alias = name.strip_prefix("v(").and_then(|s| s.strip_suffix(')'));
     if !reserved.insert(name.clone()) || alias.is_some_and(|a| !reserved.insert(a.to_owned())) {
-        return Err(format!("ambiguous RAW variable name {label:?}").into());
+        return Err(invalid(format!("ambiguous RAW variable name {label:?}")));
     }
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Analysis<'a> {
-    Tran,
-    Dc(&'a str, Option<&'a str>),
-    Op,
-    Ac,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawType {
+    Voltage,
+    Current,
+    VoltageDensity,
+    SParameter,
+    Phase,
+    Decibel,
+    Conductance,
+    Capacitance,
+    NoType,
+    Time,
+    Frequency,
 }
 
-fn dc_axis(deck: &LoadedDeck, source: &str, outer: bool) -> Result<(&'static str, &'static str)> {
+impl RawType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voltage => "voltage",
+            Self::Current => "current",
+            Self::VoltageDensity => "voltage-density",
+            Self::SParameter => "s-param",
+            Self::Phase => "phase",
+            Self::Decibel => "decibel",
+            Self::Conductance => "conductance",
+            Self::Capacitance => "capacitance",
+            Self::NoType => "notype",
+            Self::Time => "time",
+            Self::Frequency => "frequency",
+        }
+    }
+
+    fn parameter(param: &str) -> Self {
+        match param {
+            "id" | "ids" | "ide" | "ib" | "ic" | "ie" | "ig" | "is" | "i" => Self::Current,
+            "vth" | "vdsat" | "vdss" | "vgs" | "vds" | "vbs" | "vbe" | "vbc" | "vce" | "vgt"
+            | "von" => Self::Voltage,
+            "gm" | "gds" | "gmbs" | "gmb" => Self::Conductance,
+            "cgg" | "cgdo" | "cgso" | "cgdol" | "cgsol" | "cgs" | "cgd" | "cdd" | "css" | "cdb"
+            | "csb" | "cgb" | "cbg" | "cbd" | "cbs" => Self::Capacitance,
+            // ft, rout, vearly and unclassified native opvars stay bare.
+            _ => Self::NoType,
+        }
+    }
+}
+
+/// A public vector name is independent of the model's internal opvar spelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observable {
+    Voltage(String),
+    Branch(String),
+    Device { device: String, param: String },
+}
+
+impl Observable {
+    pub fn parse(label: &str) -> io::Result<Self> {
+        validate_raw_name(label)?;
+        let name = label.to_ascii_lowercase();
+        let bad = || invalid(format!("invalid RAW observable {label:?}"));
+        let (inner, current) = if let Some(s) = name.strip_prefix("v(") {
+            (s.strip_suffix(')').ok_or_else(bad)?, false)
+        } else if let Some(s) = name.strip_prefix("i(") {
+            (s.strip_suffix(')').ok_or_else(bad)?, true)
+        } else if let Some(s) = name.strip_suffix("#branch") {
+            if s.contains('@') {
+                return Err(bad());
+            }
+            (s, true)
+        } else {
+            (name.as_str(), false)
+        };
+        if let Some(spec) = inner.strip_prefix('@') {
+            let (device, param) = spec
+                .strip_suffix(']')
+                .and_then(|s| s.split_once('['))
+                .ok_or_else(bad)?;
+            probe::validate_name(device, "device").map_err(|_| bad())?;
+            if param.is_empty()
+                || !param
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(bad());
+            }
+            return Ok(Self::Device {
+                device: device.into(),
+                param: param.into(),
+            });
+        }
+        probe::arguments(inner, current).map_err(|_| bad())?;
+        Ok(if current {
+            Self::Branch(inner.into())
+        } else {
+            Self::Voltage(inner.into())
+        })
+    }
+
+    pub fn kind(&self) -> RawType {
+        match self {
+            Self::Voltage(_) => RawType::Voltage,
+            Self::Branch(_) => RawType::Current,
+            Self::Device { param, .. } => RawType::parameter(param),
+        }
+    }
+
+    pub fn canonical_name(&self) -> String {
+        match self {
+            Self::Voltage(node) => format!("v({node})"),
+            Self::Branch(branch) => format!("i({branch})"),
+            Self::Device { device, param } => match self.kind() {
+                RawType::Current => format!("i(@{device}[{param}])"),
+                RawType::Voltage => format!("v(@{device}[{param}])"),
+                _ => format!("@{device}[{param}]"),
+            },
+        }
+    }
+
+    /// Return the exact descriptor spelling for use with Circuit::dc_opvars.
+    /// PSP103 channel current (ids) and terminal current (ide) are independent.
+    pub fn resolve_opvar<'a>(&self, model: ModelInfo<'a>) -> Option<&'a str> {
+        let Self::Device { param, .. } = self else {
+            return None;
+        };
+        let find = |name: &str| {
+            model
+                .opvars
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name))
+                .map(|v| v.name.as_str())
+        };
+        if model.name.eq_ignore_ascii_case("bsim4_ecl")
+            && matches!(
+                param.as_str(),
+                "id" | "vgs" | "vds" | "vbs" | "cgg" | "cgso" | "cgdo"
+            )
+        {
+            if let Some(native) = find(&format!("ng_{param}")) {
+                return Some(native);
+            }
+        }
+        find(param)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    Voltage,
+    Current,
+}
+
+impl Sweep {
+    fn axis(self, outer: bool) -> (String, RawType) {
+        match (self, outer) {
+            (Self::Voltage, false) => ("v(v-sweep)".into(), RawType::Voltage),
+            (Self::Current, false) => ("i(i-sweep)".into(), RawType::Current),
+            (Self::Voltage, true) => ("v(v-outer)".into(), RawType::Voltage),
+            (Self::Current, true) => ("i(i-outer)".into(), RawType::Current),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawAnalysis {
+    Op,
+    /// Inner sweep followed by the optional outer sweep.
+    Dc(Sweep, Option<Sweep>),
+    Ac,
+    Tran,
+    Noise,
+    Stb,
+    Sp(usize),
+    Hb,
+    Pss,
+    Pnoise,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Binary,
+    Ascii,
+}
+
+// The CLI supplies source names. Resolve their sweep types against the deck.
+#[derive(Clone, Copy)]
+pub(crate) enum Analysis<'a> {
+    Op,
+    Dc(&'a str, Option<&'a str>),
+    Ac,
+    Tran,
+}
+
+pub(crate) fn dc_axis(deck: &LoadedDeck, source: &str) -> Result<Sweep> {
     let source = deck.element_name(source)?;
     let (_, voltage, _) = deck
         .independent_sources()
         .find(|(name, _, _)| name.eq_ignore_ascii_case(source))
         .ok_or_else(|| format!("unknown DC sweep source {source}"))?;
-    Ok(match (voltage, outer) {
-        (true, false) => ("v(v-sweep)", "voltage"),
-        (false, false) => ("i(i-sweep)", "current"),
-        (true, true) => ("v(v-outer)", "voltage"),
-        (false, true) => ("i(i-outer)", "current"),
+    Ok(if voltage {
+        Sweep::Voltage
+    } else {
+        Sweep::Current
     })
 }
 
-pub(crate) struct Plot<W> {
+pub(crate) fn plot_title(run: usize, deck: &LoadedDeck) -> String {
+    use std::fmt::Write;
+    let mut title = format!("Zams run {run}");
+    for (key, value) in &deck.coordinates {
+        write!(title, " {}={value}", super::trace_name(key)).unwrap();
+    }
+    title
+}
+
+fn plot_analysis(deck: &LoadedDeck, analysis: Analysis<'_>) -> Result<RawAnalysis> {
+    Ok(match analysis {
+        Analysis::Op => RawAnalysis::Op,
+        Analysis::Tran => RawAnalysis::Tran,
+        Analysis::Ac => RawAnalysis::Ac,
+        Analysis::Dc(inner, outer) => RawAnalysis::Dc(
+            dc_axis(deck, inner)?,
+            outer.map(|source| dc_axis(deck, source)).transpose()?,
+        ),
+    })
+}
+
+fn start_plot<W: Write + Seek>(
+    out: W,
+    ascii: bool,
+    run: usize,
+    deck: &LoadedDeck,
+    analysis: Analysis<'_>,
+    probes: &[Probe],
+) -> Result<Plot<W>> {
+    if probes.is_empty() {
+        return Err("no signals for --raw-out, specify --probe".into());
+    }
+    let analysis = plot_analysis(deck, analysis)?;
+    let mut signals = Vec::with_capacity(probes.len());
+    for probe in probes {
+        signals.push(match probe {
+            Probe::Voltage(_) => probe.to_string(),
+            Probe::Current(branch) => format!("i({})", deck.probe_name(deck.element_name(branch)?)),
+        });
+    }
+    let title = plot_title(run, deck);
+    let encoding = if ascii {
+        Encoding::Ascii
+    } else {
+        Encoding::Binary
+    };
+    Ok(Plot::new(out, encoding, &title, analysis, &signals, None)?)
+}
+
+/// Streaming writer for one plot, including adaptive analyses with unknown lengths.
+struct Plot<W> {
     out: W,
     ascii: bool,
     complex: bool,
@@ -145,78 +381,127 @@ pub(crate) struct Plot<W> {
     points: u64,
 }
 
-impl<W: Write + Seek> Plot<W> {
-    pub fn new(
-        mut out: W,
-        ascii: bool,
-        run: usize,
-        deck: &LoadedDeck,
-        analysis: Analysis<'_>,
-        probes: &[Probe],
-    ) -> Result<Self> {
-        if probes.is_empty() {
-            return Err("no signals for --raw-out, specify --probe".into());
+impl RawAnalysis {
+    // The short name identifies the underlying analysis in a trial header.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Op => ("Operating Point", "op"),
+            Self::Dc(..) => ("DC transfer characteristic", "dc"),
+            Self::Ac => ("AC Analysis", "ac"),
+            Self::Tran => ("Transient Analysis", "tran"),
+            Self::Noise => ("Noise Spectral Density Curves", "noise"),
+            Self::Stb => ("Stability Analysis", "stb"),
+            Self::Sp(_) => ("SP Analysis", "sp"),
+            Self::Hb => ("Harmonic Balance Analysis", "hb"),
+            Self::Pss => ("Periodic Steady State Analysis", "pss"),
+            Self::Pnoise => ("Periodic Noise Analysis", "pnoise"),
         }
-        let complex = matches!(analysis, Analysis::Ac);
-        let mut variables = Vec::new();
-        let name = match analysis {
-            Analysis::Tran => {
-                variables.push(("time".to_owned(), "time"));
-                "Transient Analysis"
-            }
-            Analysis::Ac => {
-                variables.push(("frequency".to_owned(), "frequency"));
-                "AC Analysis"
-            }
-            Analysis::Dc(inner, outer) => {
-                let (name, unit) = dc_axis(deck, inner, false)?;
-                variables.push((name.to_owned(), unit));
+    }
+
+    fn variables(self, signals: &[impl AsRef<str>]) -> io::Result<Vec<(String, RawType)>> {
+        let mut vars = Vec::new();
+        match self {
+            Self::Op => {}
+            Self::Dc(inner, outer) => {
+                vars.push(inner.axis(false));
                 if let Some(source) = outer {
-                    let (name, unit) = dc_axis(deck, source, true)?;
-                    variables.push((name.to_owned(), unit));
+                    vars.push(source.axis(true));
                 }
-                "DC transfer characteristic"
             }
-            Analysis::Op => "Operating Point",
-        };
-        for probe in probes {
-            variables.push(match probe {
-                Probe::Voltage(_) => (probe.to_string(), "voltage"),
-                Probe::Current(branch) => (
-                    format!("i({})", deck.probe_name(deck.element_name(branch)?)),
-                    "current",
-                ),
-            });
+            Self::Tran | Self::Pss => vars.push(("time".into(), RawType::Time)),
+            _ => vars.push(("frequency".into(), RawType::Frequency)),
         }
+        match self {
+            Self::Noise => {
+                vars.push(("onoise_spectrum".into(), RawType::VoltageDensity));
+                vars.push(("inoise_spectrum".into(), RawType::VoltageDensity));
+                for source in signals {
+                    let source = source.as_ref();
+                    probe::validate_name(source, "noise contributor")
+                        .map_err(|e| invalid(e.to_string()))?;
+                    vars.push((
+                        format!("onoise_{}", source.to_ascii_lowercase()),
+                        RawType::VoltageDensity,
+                    ));
+                }
+            }
+            Self::Stb | Self::Sp(_) | Self::Pnoise if !signals.is_empty() => {
+                return Err(invalid("unexpected RAW signal list"));
+            }
+            Self::Stb => vars.extend([
+                ("loop_gain".into(), RawType::NoType),
+                ("magnitude".into(), RawType::NoType),
+                ("phase_deg".into(), RawType::Phase),
+            ]),
+            Self::Sp(ports) => {
+                for input in 1..=ports {
+                    for output in 1..=ports {
+                        vars.push((format!("s({output},{input})"), RawType::SParameter));
+                    }
+                }
+            }
+            Self::Pnoise => vars.extend([
+                ("phase_psd".into(), RawType::NoType),
+                ("l_dbc_per_hz".into(), RawType::Decibel),
+            ]),
+            _ => {
+                if signals.is_empty() {
+                    return Err(invalid("empty RAW signal list"));
+                }
+                for signal in signals {
+                    let observable = Observable::parse(signal.as_ref())?;
+                    vars.push((observable.canonical_name(), observable.kind()));
+                }
+            }
+        }
+        Ok(vars)
+    }
+}
+
+impl<W: Write + Seek> Plot<W> {
+    fn new(
+        mut out: W,
+        encoding: Encoding,
+        title: &str,
+        analysis: RawAnalysis,
+        signals: &[impl AsRef<str>],
+        trial: Option<usize>,
+    ) -> io::Result<Self> {
+        if title.contains(char::is_control) {
+            return Err(invalid("invalid RAW title"));
+        }
+        let ascii = encoding == Encoding::Ascii;
+        let complex = matches!(
+            analysis,
+            RawAnalysis::Ac | RawAnalysis::Stb | RawAnalysis::Sp(_) | RawAnalysis::Hb
+        );
+        let variables = analysis.variables(signals)?;
         let mut reserved = BTreeSet::new();
         for (label, _) in &variables {
-            validate_raw_name(label)?;
             reserve_name(&mut reserved, label)?;
         }
-
-        write!(out, "Title: Zams run {run}")?;
-        for (key, value) in &deck.coordinates {
-            write!(out, " {}={value}", super::trace_name(key))?;
-        }
+        write!(out, "Title: {title}")?;
         // Fixed epoch for reproducibility. spicelib uses Command to identify
         // the all-double dialect. ngspice load recognizes its own prefix.
         writeln!(
             out,
             "\nDate: Thu Jan  1 00:00:00 1970\nCommand: ngspice compatible (Zams)"
         )?;
+        let (name, key) = analysis.names();
+        if let Some(index) = trial {
+            writeln!(out, "Plotname: Monte Carlo Trial {index} ({key})")?;
+        } else {
+            writeln!(out, "Plotname: {name}")?;
+        }
         let flags = if complex { "complex" } else { "real" };
-        writeln!(
-            out,
-            "Plotname: {name}\nFlags: {flags}\nNo. Variables: {}",
-            variables.len()
-        )?;
+        writeln!(out, "Flags: {flags}\nNo. Variables: {}", variables.len())?;
         write!(out, "No. Points: ")?;
         let count_offset = out.stream_position()?;
         // Adaptive time steps and discontinuities make the count unknown.
         // Reserve the decimal width of u64 and patch only the digits at EOF.
         writeln!(out, "{:20}\nVariables:", "")?;
         for (i, (label, unit)) in variables.iter().enumerate() {
-            writeln!(out, "\t{i}\t{label}\t{unit}")?;
+            writeln!(out, "\t{i}\t{label}\t{}", unit.as_str())?;
         }
         writeln!(out, "{}:", if ascii { "Values" } else { "Binary" })?;
         Ok(Self {
@@ -229,37 +514,293 @@ impl<W: Write + Seek> Plot<W> {
         })
     }
 
-    // Complex plots include a real/imaginary pair even for the frequency.
-    pub fn row(&mut self, values: &[f64]) -> Result<()> {
-        let stride = if self.complex { 2 } else { 1 };
-        if values.len() != self.width * stride {
-            return Err("RAW row width mismatch".into());
+    // Solver rows already contain both components of every complex vector.
+    fn row(&mut self, values: &[f64]) -> io::Result<()> {
+        if self.complex {
+            let (pairs, tail) = values.as_chunks::<2>();
+            if !tail.is_empty() {
+                return Err(invalid("incomplete complex RAW sample"));
+            }
+            self.samples(pairs.iter().map(|&[re, im]| Sample::Complex(re, im)))
+        } else {
+            self.samples(values.iter().copied().map(Sample::Real))
+        }
+    }
+
+    fn samples(&mut self, values: impl ExactSizeIterator<Item = Sample>) -> io::Result<()> {
+        if values.len() != self.width {
+            return Err(invalid("RAW row width mismatch"));
         }
         if self.ascii {
             write!(self.out, "{}", self.points)?;
-            for v in values.chunks_exact(stride) {
-                write!(self.out, "\t{:.16e}", v[0])?;
+        }
+        for value in values {
+            // A complex plot includes a pair even for frequency and static opvars.
+            let (re, im) = match value {
+                Sample::Real(re) => (re, 0.0),
+                Sample::Complex(re, im) if self.complex => (re, im),
+                Sample::Complex(..) => return Err(invalid("complex sample in real RAW plot")),
+            };
+            if self.ascii {
+                write!(self.out, "\t{re:.16e}")?;
                 if self.complex {
-                    write!(self.out, ",{:.16e}", v[1])?;
+                    write!(self.out, ",{im:.16e}")?;
                 }
                 writeln!(self.out)?;
+            } else {
+                self.out.write_all(&re.to_le_bytes())?;
+                if self.complex {
+                    self.out.write_all(&im.to_le_bytes())?;
+                }
             }
+        }
+        if self.ascii {
             writeln!(self.out)?;
-        } else {
-            for value in values {
-                self.out.write_all(&value.to_le_bytes())?;
-            }
         }
         self.points += 1;
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<W> {
+    fn finish(mut self) -> io::Result<W> {
         self.out.seek(SeekFrom::Start(self.count_offset))?;
         write!(self.out, "{}", self.points)?;
         self.out.seek(SeekFrom::End(0))?;
         Ok(self.out)
     }
+}
+
+/// Real samples, including static opvars, have zero imaginary part in complex plots.
+#[derive(Clone, Copy, Debug)]
+pub enum Sample {
+    Real(f64),
+    Complex(f64, f64),
+}
+
+type Rows<'a> = &'a [&'a [Sample]];
+
+/// Each row begins with the analysis scales (none for OP, inner then optional
+/// outer for DC, frequency for AC, time for TRAN), followed by one sample per
+/// signal. Scale names and types are generated by the writer.
+pub struct RawPlot<'a> {
+    pub title: &'a str,
+    pub analysis: RawAnalysis,
+    pub encoding: Encoding,
+    pub signals: &'a [&'a str],
+    pub rows: Rows<'a>,
+}
+
+/// Rows contain Hz, output and input amplitude densities, then one output
+/// density per source in the supplied order. Source names omit `onoise_`.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn noise_plot<'a>(
+    title: &'a str,
+    encoding: Encoding,
+    contributors: &'a [&'a str],
+    rows: Rows<'a>,
+) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Noise,
+        signals: contributors,
+        rows,
+    }
+}
+
+/// Supply Hz and the complex return ratio. Magnitude and principal phase
+/// in degrees are derived while writing, without duplicating the sweep.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn stb_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Stb,
+        signals: &[],
+        rows,
+    }
+}
+
+/// Each row starts with Hz, followed by the square scattering matrix in
+/// input-port order (S11, S21, ..., S12, S22, ...).
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn sp_plot<'a>(
+    title: &'a str,
+    encoding: Encoding,
+    ports: usize,
+    rows: Rows<'a>,
+) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Sp(ports),
+        signals: &[],
+        rows,
+    }
+}
+
+/// Harmonic frequency in Hz, then Fourier coefficients in probe order.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn hb_plot<'a>(
+    title: &'a str,
+    encoding: Encoding,
+    probes: &'a [&'a str],
+    rows: Rows<'a>,
+) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Hb,
+        signals: probes,
+        rows,
+    }
+}
+
+/// Time in seconds, then steady-state waveforms in probe order.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn pss_plot<'a>(
+    title: &'a str,
+    encoding: Encoding,
+    probes: &'a [&'a str],
+    rows: Rows<'a>,
+) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Pss,
+        signals: probes,
+        rows,
+    }
+}
+
+/// Offset in Hz, one-sided phase PSD in rad²/Hz and SSB level in dBc/Hz.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn pnoise_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
+    RawPlot {
+        title,
+        encoding,
+        analysis: RawAnalysis::Pnoise,
+        signals: &[],
+        rows,
+    }
+}
+
+impl RawPlot<'_> {
+    fn write(&self, out: &mut (impl Write + Seek), trial: Option<usize>) -> io::Result<()> {
+        use Sample::{Complex, Real};
+        let first = self.rows.first().ok_or_else(|| invalid("empty RAW plot"))?;
+        if let RawAnalysis::Sp(ports) = self.analysis {
+            // Bound header generation by the actual samples, even on overflow.
+            if ports == 0
+                || ports.checked_mul(ports).and_then(|n| n.checked_add(1)) != Some(first.len())
+            {
+                return Err(invalid("invalid RAW S-parameter matrix dimensions"));
+            }
+        }
+        let mut plot = Plot::new(
+            out,
+            self.encoding,
+            self.title,
+            self.analysis,
+            self.signals,
+            trial,
+        )?;
+        for &samples in self.rows {
+            match self.analysis {
+                RawAnalysis::Stb => {
+                    let &[Real(hz), Complex(re, im)] = samples else {
+                        return Err(invalid("expected RAW frequency and complex loop gain"));
+                    };
+                    plot.samples(
+                        [
+                            Real(hz),
+                            Complex(re, im),
+                            Real(re.hypot(im)),
+                            Real(im.atan2(re).to_degrees()),
+                        ]
+                        .into_iter(),
+                    )?;
+                }
+                RawAnalysis::Sp(_) | RawAnalysis::Hb
+                    if !matches!(samples.first(), Some(Real(_))) =>
+                {
+                    return Err(invalid("expected real RAW frequency"));
+                }
+                _ => plot.samples(samples.iter().copied())?,
+            }
+        }
+        plot.finish()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Replace,
+    Append,
+    Trials,
+}
+
+/// Publish all trials in one transaction, numbered from zero in CLI run order.
+/// Each trial keeps its own title, analysis schema, encoding and point count.
+#[allow(dead_code, reason = "In-memory RAW builder")]
+pub(crate) fn mc_multi_plot(path: impl AsRef<Path>, trials: &[RawPlot<'_>]) -> io::Result<()> {
+    publish(path.as_ref(), trials, Publication::Trials)
+}
+
+/// Replace the destination only after every plot has been written successfully.
+pub fn write_raw_plots_atomic(path: impl AsRef<Path>, plots: &[RawPlot<'_>]) -> io::Result<()> {
+    publish(path.as_ref(), plots, Publication::Replace)
+}
+
+/// Preserve existing plots byte-for-byte. A missing file starts a new recording.
+#[allow(
+    dead_code,
+    reason = "In-memory appendwrite API for previously published files"
+)]
+pub fn append_raw_plot_atomic(path: impl AsRef<Path>, plot: &RawPlot<'_>) -> io::Result<()> {
+    publish(
+        path.as_ref(),
+        std::slice::from_ref(plot),
+        Publication::Append,
+    )
+}
+
+fn publish(path: &Path, plots: &[RawPlot<'_>], mode: Publication) -> io::Result<()> {
+    if plots.is_empty() {
+        return Err(invalid("expected at least one RAW plot"));
+    }
+    // Claim a single staging name per destination before opening the old file.
+    // Racing appends must not both copy the same prefix and lose one plot.
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| invalid("missing RAW filename"))?
+        .to_owned();
+    name.push(".zams-raw.tmp");
+    let stage = path.with_file_name(name);
+    let file = File::create_new(&stage)?;
+    let result = (|| {
+        let mut out = BufWriter::new(file);
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return Err(invalid("expected a regular RAW file")),
+            Ok(_) if mode == Publication::Append => {
+                io::copy(&mut File::open(path)?, &mut out)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        for (index, plot) in plots.iter().enumerate() {
+            plot.write(&mut out, (mode == Publication::Trials).then_some(index))?;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        fs::rename(&stage, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +852,7 @@ impl Field {
 
 enum Stream<W> {
     Direct(Plot<W>, usize),
+    Bias(Plot<W>, usize, Box<StreamOpvars>),
     Raw(Plot<W>, Vec<Field>),
     Data(W, Vec<Field>, usize),
 }
@@ -336,8 +878,7 @@ impl Layout {
             Analysis::Tran => ("time", 1, 1),
             Analysis::Ac => ("frequency", 1, 2),
             Analysis::Dc(source, outer) => {
-                let (_, unit) = dc_axis(deck, source, false)?;
-                let scale = if unit == "current" {
+                let scale = if dc_axis(deck, source)? == Sweep::Current {
                     "i-sweep"
                 } else {
                     "v-sweep"
@@ -467,7 +1008,7 @@ impl Request {
         }
         match self.format {
             Format::Raw(ascii) => Ok(Stream::Raw(
-                Plot::new(writer, ascii, run, deck, analysis, &selected)?,
+                start_plot(writer, ascii, run, deck, analysis, &selected)?,
                 fields,
             )),
             Format::Data(options) => {
@@ -493,7 +1034,13 @@ impl<W: Write + Seek> Plots<W> {
         mut probes: Vec<Probe>,
     ) -> Result<(Self, Vec<Probe>)> {
         let mut streams = Vec::new();
-        if probes.is_empty() && requests.iter().any(Request::all) {
+        let default_bias = probes.is_empty() && matches!(analysis, Analysis::Op | Analysis::Dc(..));
+        let device_request = |r: &Request| {
+            default_bias
+                && matches!(r.format, Format::Raw(_))
+                && r.vectors.iter().any(|v| v.contains('@'))
+        };
+        if probes.is_empty() && requests.iter().any(|r| r.all() || device_request(r)) {
             probes = defaults(deck, circuit);
         }
         let count = probes.len();
@@ -509,13 +1056,37 @@ impl<W: Write + Seek> Plots<W> {
                 }
             }
             if let Format::Raw(ascii) = request.format {
-                if request
+                let all = request
                     .vectors
                     .iter()
-                    .all(|s| s.eq_ignore_ascii_case("all"))
-                {
+                    .all(|s| s.eq_ignore_ascii_case("all"));
+                if default_bias && (all || device_request(request)) {
+                    if let Some(bias) = StreamOpvars::new(
+                        deck,
+                        circuit,
+                        analysis,
+                        &layout.probes[..count],
+                        request,
+                    )? {
+                        let plot = Plot::new(
+                            writer,
+                            if ascii {
+                                Encoding::Ascii
+                            } else {
+                                Encoding::Binary
+                            },
+                            &plot_title(run, deck),
+                            plot_analysis(deck, analysis)?,
+                            bias.names(),
+                            None,
+                        )?;
+                        streams.push(Stream::Bias(plot, layout.axes, Box::new(bias)));
+                        continue;
+                    }
+                }
+                if all {
                     let plot =
-                        Plot::new(writer, ascii, run, deck, analysis, &layout.probes[..count])?;
+                        start_plot(writer, ascii, run, deck, analysis, &layout.probes[..count])?;
                     streams.push(Stream::Direct(plot, (layout.axes + count) * layout.stride));
                     continue;
                 }
@@ -539,6 +1110,14 @@ impl<W: Write + Seek> Plots<W> {
         for stream in &mut self.streams {
             match stream {
                 Stream::Direct(plot, width) => plot.row(&row[..*width])?,
+                Stream::Bias(plot, axes, bias) => {
+                    let (coordinates, probes) = row.split_at(*axes);
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(coordinates);
+                    self.scratch.resize(*axes + bias.names().len(), 0.);
+                    bias.sample(coordinates, probes, &mut self.scratch[*axes..])?;
+                    plot.row(&self.scratch)?;
+                }
                 Stream::Raw(plot, fields) => {
                     self.scratch.clear();
                     self.scratch.extend(fields.iter().map(|f| f.value(row)));
@@ -559,7 +1138,9 @@ impl<W: Write + Seek> Plots<W> {
         self.streams
             .into_iter()
             .map(|s| match s {
-                Stream::Direct(plot, _) | Stream::Raw(plot, _) => plot.finish(),
+                Stream::Direct(plot, _) | Stream::Raw(plot, _) | Stream::Bias(plot, _, _) => {
+                    Ok(plot.finish()?)
+                }
                 Stream::Data(writer, ..) => Ok(writer),
             })
             .collect()

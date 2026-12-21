@@ -1,8 +1,62 @@
 mod diff_stb;
 use super::*;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
+use raw::{
+    Encoding::Binary,
+    Sample::{Complex, Real},
+};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
+
+// These builders publish a complete file. Never let independent deck
+// points race to replace the same destination.
+pub(super) fn raw_path<'a>(deck: &LoadedDeck, flags: &'a Flags) -> Result<Option<&'a Path>> {
+    let path = match (flags.get("--raw-out"), flags.get("-o")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err("choose either --raw-out or -o".into()),
+        (Some(path), None) => Path::new(path),
+        (None, Some(path)) => {
+            let path = Path::new(path);
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
+            {
+                return Err("-o requires a .raw file".into());
+            }
+            path
+        }
+    };
+    if !deck.coordinates.is_empty() {
+        return Err("--raw-out requires a single deck point for this analysis".into());
+    }
+    let dest = crate::output_path(path)?;
+    if deck.inputs.contains(&dest) {
+        return Err(format!("output would overwrite input {}", path.display()).into());
+    }
+    if let Some(other) = flags.get("--touchstone") {
+        if crate::output_path(Path::new(other))? == dest {
+            return Err("duplicate RAW and Touchstone output".into());
+        }
+    }
+    Ok(Some(path))
+}
+
+fn write_noise(path: &Path, points: &[[f64; 3]]) -> Result<()> {
+    // The console reports power per Hz. SPICE3 noise vectors are amplitudes.
+    let samples: Vec<_> = points
+        .iter()
+        .map(|&[hz, output, input]| [Real(hz), Real(output.sqrt()), Real(input.sqrt())])
+        .collect();
+    let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
+    let plot = raw::noise_plot("Zams noise", Binary, &[], &rows);
+    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+}
+
+fn write_stb(path: &Path, points: &[[raw::Sample; 2]]) -> Result<()> {
+    let rows: Vec<_> = points.iter().map(|row| row.as_slice()).collect();
+    let plot = raw::stb_plot("Zams stability", Binary, &rows);
+    Ok(raw::write_raw_plots_atomic(path, &[plot])?)
+}
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
     ["--start", "--stop", "--points", "--scale"]
@@ -277,6 +331,9 @@ pub(super) fn run(
         return periodic_stb(deck, flags, table, workers, &freqs);
     }
     if let Some(pair) = flags.get("--diff-probes") {
+        if raw_path(deck, flags)?.is_some() {
+            return Err("--raw-out requires a single STB probe".into());
+        }
         if flags.contains_key("--probe") {
             return Err("select either --probe or --diff-probes".into());
         }
@@ -355,16 +412,27 @@ pub(super) fn run(
         }
         "stb" => {
             let probe = stb_probe(deck, flags)?;
+            let path = raw_path(deck, flags)?;
+            let mut samples = Vec::new();
             table.columns(
                 std::iter::once("frequency_hz")
                     .chain(STB_COLUMNS)
                     .map(str::to_owned),
             )?;
             StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
+                if path.is_some() {
+                    // Only margin fields are optional. Skip internal refinement points.
+                    samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
+                }
                 table.numeric_row(std::iter::once(Some(hz)).chain(row));
-            })
+            })?;
+            if let Some(path) = path {
+                write_stb(path, &samples)?;
+            }
+            Ok(())
         }
         "noise" => {
+            let path = raw_path(deck, flags)?;
             let card = deck.noise.as_ref();
             let (p, n) = if let Some(probe) = flags.get("--probe") {
                 crate::rf::voltage_nodes(probe)?.into()
@@ -417,9 +485,13 @@ pub(super) fn run(
                     BTreeMap::new()
                 };
                 let repeated = typed_noise.as_ref().filter(|t| t.has_repeated_labels());
+                let mut samples = Vec::new();
                 for mut point in ranked {
                     rank_noise(&names, repeated, &mut point.contributors, k);
                     let p = point.point;
+                    if path.is_some() {
+                        samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
+                    }
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);
                     if point.contributors.is_empty() {
                         table.row(&format!(
@@ -435,6 +507,9 @@ pub(super) fn run(
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }
                 }
+                if let Some(path) = path {
+                    write_noise(path, &samples)?;
+                }
                 return Ok(());
             }
             let rows = c
@@ -445,7 +520,11 @@ pub(super) fn run(
             table.numeric(
                 ["frequency_hz", "output_psd", "input_psd"].map(String::from),
                 &rows,
-            )
+            )?;
+            if let Some(path) = path {
+                write_noise(path, &rows)?;
+            }
+            Ok(())
         }
         _ => unreachable!(),
     }
@@ -615,8 +694,14 @@ fn periodic_stb(
             .map(str::to_owned),
     )?;
     let mut trace = StabilityTrace::default();
+    let path = raw_path(deck, flags)?;
+    let mut samples = Vec::new();
     for point in report.points {
         let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
+        if path.is_some() {
+            let gain = point.return_ratio;
+            samples.push([Real(point.frequency_hz), Complex(gain.re, gain.im)]);
+        }
         let missing = table.missing();
         table.row_with(|out| {
             write!(out, "\"tian_sideband_0\",{},", point.frequency_hz).unwrap();
@@ -638,6 +723,9 @@ fn periodic_stb(
     writeln!(table.diagnostics,
         "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
         report.multipliers[0].abs())?;
+    if let Some(path) = path {
+        write_stb(path, &samples)?;
+    }
     Ok(())
 }
 
@@ -1175,5 +1263,108 @@ fn phase_history_does_not_create_out_of_band_crossings() -> Result<()> {
     assert_eq!(row[3..], [Some(-270.), Some(100.), Some(-90.), None, None]);
     trace.sample(101., Complex64::default())?;
     assert_eq!(trace.sample(102., Complex64::new(1., 1.))?[3], Some(45.));
+    Ok(())
+}
+
+#[test]
+fn raw_sweep_handlers_keep_requested_points_in_solver_order() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let input = dir.0.join("circuit.sp");
+    let cases = [
+        (
+            "noise",
+            "Noise Spectral Density Curves",
+            "RC
+Vin in 0 1
+R1 in out 1k
+C1 out 0 1u
+.noise V(out) Vin lin 4 100 400
+.end",
+        ),
+        (
+            "stb",
+            "Stability Analysis",
+            "Buffered feedback
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+R1 a b 1k
+C1 b 0 1u
+Gforward p 0 b 0 8m
+Vprobe p n 0
+.stb Vprobe lin 4 100 400
+.end",
+        ),
+        (
+            "sp",
+            "SP Analysis",
+            "Nonreciprocal RLC two port
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+R1 a x 10
+L1 x b 1u
+C1 b 0 1n
+G1 b 0 a 0 1m
+.sp lin 4 1meg 4meg 0
+.end",
+        ),
+    ];
+    for (command, name, body) in cases {
+        std::fs::write(&input, body)?;
+        let export = |workers, flag: &str| -> Result<_> {
+            let path = dir.0.join(format!("{command}-{workers}.raw"));
+            let flags = Flags::from([(flag.into(), path.display().to_string())]);
+            let deck = crate::deck::load_deck(&input, &flags)?;
+            let mut table = Table::default();
+            super::run_point(command, deck, &flags, &mut table, workers)?;
+            Ok((std::fs::read(path)?, table.rows))
+        };
+        let (bytes, csv) = export(1, "--raw-out")?;
+        let (parallel, parallel_csv) = export(4, "-o")?;
+        assert_eq!(bytes, parallel);
+        assert_eq!(csv, parallel_csv);
+        let marker = b"Binary:\n";
+        let end = bytes
+            .windows(marker.len())
+            .position(|v| v == marker)
+            .unwrap()
+            + marker.len();
+        let header = std::str::from_utf8(&bytes[..end])?;
+        assert!(header.contains(&format!("Plotname: {name}\n")));
+        assert!(header.lines().any(|l| l.trim_end() == "No. Points: 4"));
+        let (words, tail) = bytes[end..].as_chunks::<8>();
+        assert!(tail.is_empty());
+        let mut words = words.iter().copied().map(f64::from_le_bytes);
+        assert_eq!(csv.lines().count(), 4);
+        for line in csv.lines() {
+            let fields = line
+                .split(',')
+                .take(if command == "sp" { 9 } else { 3 })
+                .map(str::parse::<f64>)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let expected = match command {
+                "noise" => vec![fields[0], fields[1].sqrt(), fields[2].sqrt()],
+                "stb" => vec![
+                    fields[0],
+                    0.,
+                    fields[1],
+                    fields[2],
+                    fields[1].hypot(fields[2]),
+                    0.,
+                    fields[2].atan2(fields[1]).to_degrees(),
+                    0.,
+                ],
+                "sp" => vec![
+                    fields[0], 0., fields[1], fields[2], fields[5], fields[6], fields[3],
+                    fields[4], fields[7], fields[8],
+                ],
+                _ => unreachable!(),
+            };
+            for value in expected {
+                assert_eq!(words.next().unwrap().to_bits(), value.to_bits());
+            }
+        }
+        assert!(words.next().is_none());
+    }
     Ok(())
 }
