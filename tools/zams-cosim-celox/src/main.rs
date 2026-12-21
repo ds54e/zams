@@ -1,6 +1,5 @@
 //! Zero-delay Celox peer. Both transports share the same elaboration,
 //! combinational settling and simultaneous edge dispatch.
-mod cli;
 mod sources;
 mod v2;
 
@@ -9,13 +8,9 @@ use celox::{
     SignalRef, SimBackend, Simulator, VariableKind,
 };
 use std::process::ExitCode;
-use zams_cosim_runner_core::{DigitalBackend, Direction, Edges, Logic, Port, Result};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Protocol {
-    V1,
-    V2,
-}
+use zams_cosim_runner_core::{
+    run_dual_stdio, DigitalBackend, Direction, Edges, Logic, Port, Protocol, Result,
+};
 
 struct Trigger<Event> {
     pin: usize,
@@ -316,7 +311,7 @@ const CELOX_WALK_STACK_BYTES: usize = 16 * 1024 * 1024;
 fn main() -> ExitCode {
     let runner = std::thread::Builder::new()
         .stack_size(CELOX_WALK_STACK_BYTES)
-        .spawn(|| cli::run().map_err(|e| e.to_string()));
+        .spawn(|| run_dual_stdio(sources::compile).map_err(|e| e.to_string()));
     let result = runner.map_err(|e| e.to_string()).and_then(|thread| {
         thread
             .join()

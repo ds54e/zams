@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.12.0 or v0.12.0-rc.1" >&2
+            echo "Expected a release tag such as v0.13.0 or v0.13.0-rc.1" >&2
             exit 1
           fi
           rustup toolchain install 1.100.0 --profile minimal
@@ -146,8 +146,12 @@ jobs:
           printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
           for runner in veryl celox; do
             bin="unpacked/zams-$runner-cosim$ext"
-            test "$("$bin" --protocol | tr -d '\r')" = "ZAMS_COSIM_RUNNER_V1"
+            test "$("$bin" --protocol | tr -d '\r')" = "ZAMS_COSIM_RUNNER_V2"
             args=(-s Bench --stdio tools/zams-cosim-veryl/tests/rtl/bench.veryl)
+            # Negotiate the typed stream, then exercise V1 standalone checkpoints.
+            offer=$(printf 'ZAMS_COSIM_RUNNER_V2 5207\n' | "$bin" "${args[@]}" | tr -d '\r')
+            test "$offer" = "ZAMS_COSIM_RUNNER_V2 4307"
+            args=(--protocol-version 1 "${args[@]}")
             "$bin" "${args[@]}" < steps.txt > default.txt
             "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
             cmp default.txt interp.txt

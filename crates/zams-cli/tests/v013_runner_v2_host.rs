@@ -34,12 +34,12 @@ with open("commands", "a") as log:
 v2 = "ZAMS_COSIM_RUNNER_V2"
 v1 = "ZAMS_COSIM_RUNNER_V1"
 if args == ["--protocol-v2"]:
-    if os.getenv("V1_ONLY"):
+    if os.getenv("V1_ONLY") or os.getenv("DEFAULT_ONLY"):
         sys.exit(1)
     print(os.getenv("VERSION", v2))
     sys.exit()
 if args == ["--protocol"]:
-    print(v1)
+    print(v1 if os.getenv("V1_ONLY") else v2)
     sys.exit()
 assert args[:2] == ["-s", "Top"]
 def send(frame):
@@ -50,7 +50,9 @@ def expect(frame):
     with open("wire", "ab") as out:
         out.write(line)
 def negotiate(flags):
-    assert "--v2" in args and "--stdio" in args
+    assert "--stdio" in args
+    if os.getenv("DEFAULT_ONLY"):
+        assert "--v2" not in args
     assert "--stop" not in args and "--period" not in args
     send(b'C\x07')
     expect(bytes([82,flags]))
@@ -126,13 +128,17 @@ fn negotiates_v2_and_runs_the_same_public_ticks_on_v1_fallback() {
     let b = Bench::new(
         LOGIC,
         r#"
-if "--v2" in args:
+if "--stdio" in args:
     negotiate(1)
     for t in [0,3]:
         expect(packet(b'S', t, bit(1)))
         send(packet(b'D', t, bit(1)))
 else:
     assert "--event" in args and "--stop" in args
+    if os.getenv("V1_ONLY"):
+        assert "--protocol-version" not in args
+    else:
+        assert args[args.index("--protocol-version")+1] == "1"
     for t in [0,3]:
         print("ZAMS_COSIM", t, flush=True)
         assert input() == "1"
@@ -141,8 +147,28 @@ else:
 "#,
     );
     success(b.command().output().unwrap());
-    assert_eq!(b.read("commands").lines().count(), 1);
+    assert!(b.read("commands").starts_with("--protocol\n-s Top --stdio"));
     let baseline = b.read("cosim.events");
+    success(
+        b.command()
+            .args(["--digital-protocol", "v1"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(b.read("cosim.events"), baseline);
+    for protocol in ["auto", "v2"] {
+        success(
+            b.command()
+                .args(["--digital-protocol", protocol])
+                .env("DEFAULT_ONLY", "1")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(b.read("cosim.events"), baseline);
+        assert!(b
+            .read("commands")
+            .contains("--protocol-v2\n--protocol\n-s Top --stdio"));
+    }
     success(
         b.command()
             .args(["--digital-protocol", "auto"])

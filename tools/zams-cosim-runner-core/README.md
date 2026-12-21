@@ -21,7 +21,15 @@ printf '0010101011\n0\n' |
     --a2d clk:1 --a2d rst_n:1 --a2d d:8 --d2a q:8
 ```
 
-## Wire contract
+## Dual-protocol runners
+
+Celox and Veryl implement `TypedBackend` and call `run_dual_stdio`.
+They default to `ZAMS_COSIM_RUNNER_V2` and use `--protocol-version 1`
+for the V1 modes below. Both share binding validation, capability
+negotiation and the Sense/Drive loop. See the [V2 wire format](src/wire_v2.rs)
+and [host and runner handshake](src/bridge.rs).
+
+## V1 wire contract
 
 `--protocol` prints `ZAMS_COSIM_RUNNER_V1` without loading a design.
 `--lang sv|veryl|mixed` overrides inference. Mixed designs take positional

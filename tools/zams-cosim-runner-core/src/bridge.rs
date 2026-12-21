@@ -12,6 +12,8 @@ pub(crate) struct Bridge {
     pub period: Option<u64>,
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    pub no_inputs: bool,
+    pub no_outputs: bool,
     pub split: bool,
     pub renew: bool,
     pub adc: Option<(String, String)>,

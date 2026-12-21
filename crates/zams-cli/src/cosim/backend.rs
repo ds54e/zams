@@ -116,44 +116,64 @@ impl Backend {
     }
 }
 
-// Existing invocations never probe a second time. An explicit auto request
-// may fall back only on evidence of V1, never on a bad V2 handshake.
-pub(super) fn use_v2(program: &std::path::Path, protocol: &str) -> Result<bool> {
-    if protocol == "v1" {
-        return Ok(false);
-    }
-    let probe = |arg| {
-        std::process::Command::new(program)
-            .arg(arg)
+// A dedicated probe can select V2 on a V1-default runner. A runner that
+// only advertises V2 through --protocol need not understand the --v2 flag.
+pub(super) enum Stream {
+    V2 { alias: bool },
+    V1 { explicit: bool },
+}
+
+pub(super) fn stream(
+    program: &std::path::Path,
+    protocol: Option<&str>,
+    default: Option<digital::RunnerProtocol>,
+    legacy_features: bool,
+) -> Result<Stream> {
+    use digital::RunnerProtocol::{V1, V2};
+    let require_v2 = protocol == Some("v2");
+    let force_v1 = protocol == Some("v1") || (!require_v2 && legacy_features);
+    if !force_v1 && protocol.is_some() {
+        let out = std::process::Command::new(program)
+            .arg("--protocol-v2")
             .output()
-            .map_err(|e| digital::start_error(program, e))
+            .map_err(|e| digital::start_error(program, e))?;
+        if out.status.success() && !out.stdout.trim_ascii().is_empty() {
+            match digital::RunnerProtocol::parse(&out.stdout) {
+                Some(V2) => return Ok(Stream::V2 { alias: true }),
+                Some(V1) if !require_v2 => return Ok(Stream::V1 { explicit: false }),
+                _ => {
+                    return Err(format!(
+                        "runner protocol mismatch: expected {} from {}, got {:?}",
+                        super::io::PROTOCOL_V2,
+                        program.display(),
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    )
+                    .into())
+                }
+            }
+        }
+    }
+    let version = match default {
+        Some(version) => Some(version),
+        None => digital::runner_default(program)?,
     };
-    let mut output = probe("--protocol-v2")?;
-    if !output.status.success() || output.stdout.trim_ascii().is_empty() {
-        output = probe("--protocol")?;
+    match version {
+        Some(V2) if !force_v1 => Ok(Stream::V2 { alias: false }),
+        _ if require_v2 || (version.is_none() && protocol == Some("auto")) => Err(format!(
+            "runner protocol mismatch: expected {}{} from {}",
+            super::io::PROTOCOL_V2,
+            if require_v2 {
+                ""
+            } else {
+                " or ZAMS_COSIM_RUNNER_V1"
+            },
+            program.display()
+        )
+        .into()),
+        _ => Ok(Stream::V1 {
+            explicit: version == Some(V2),
+        }),
     }
-    if output.status.success() {
-        let version = output.stdout.trim_ascii();
-        if version == super::io::PROTOCOL_V2.as_bytes() {
-            return Ok(true);
-        }
-        if protocol == "auto" && version == b"ZAMS_COSIM_RUNNER_V1" {
-            return Ok(false);
-        }
-    }
-    Err(format!(
-        "runner protocol mismatch: expected {}{} from {}, got {:?} ({})",
-        super::io::PROTOCOL_V2,
-        if protocol == "auto" {
-            " or ZAMS_COSIM_RUNNER_V1"
-        } else {
-            ""
-        },
-        program.display(),
-        String::from_utf8_lossy(&output.stdout).trim(),
-        output.status
-    )
-    .into())
 }
 
 // Cmd supplies "-s TOP" before the harness options. Both the external controller

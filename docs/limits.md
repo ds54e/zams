@@ -22,7 +22,7 @@ design cases across three PDKs (**720/720**, zero skips in v0.12.0), plus
 - [`zams check --incremental`](incremental_ams.md) reuses a transient
   prefix. Restoring an MX disk checkpoint can leave the limiter in a
   different state from a cold run. Use `--verify-cold` to compare results.
-  Matching limiter state is a v0.13.0 release gate.
+  Matching limiter state is planned for v0.15.0 alongside coupled `cosim --incremental`.
 - [Checkpointed transient sensitivities](sens_checkpointed.md) use a fixed
   time grid and a terminal voltage objective. Run
   `zams sens --netlist ladder.sp --checkpoints 4` to use the deck's
@@ -84,12 +84,12 @@ counts before quoting a result. An unavailable simulator provides no comparison.
 
 ## External digital controllers
 
-The experimental [Veryl and Celox runners](cosim.md) execute zero-delay RTL.
-Drive clocks and asynchronous resets through scalar top-level inputs. Use
-packed ports of 1–64 bits and initialize outputs before the first sample.
-A sampled X or Z stops the run, including a sample taken before a split I/O
-update. Use two-state logic or split I/O at the boundary. Raw bidirectional
-wires, real ports, `norton_net` and VPI synchronization are unsupported on this path.
+The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and default to
+`ZAMS_COSIM_RUNNER_V2` in v0.13.0. V2 supports four-state logic (`0/1/X/Z`),
+wide packed ports, `wreal`/`real` ports and Norton UDN (`norton_net`)
+contributions; legacy `--protocol-version 1` restricts ports to 1–64-bit
+two-state logic and rejects sampled X/Z. Raw bidirectional wires and VPI
+synchronization remain Xezim/Icarus features.
 
 Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
 in source order. Use `-I` for include directories, `-D` for macro definitions

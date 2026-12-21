@@ -110,6 +110,22 @@ const CELOX: &str = r#"module dut(input logic [2:0] rx, output logic [3:0] bus, 
 endmodule
 "#;
 
+// Veryl carries binary64 words on packed pins. The two Norton outputs
+// encode the same resolved conductance and current as the SV drivers.
+const VERYL: &str = r#"pub module dut (
+    rx: input logic<3>, bus: output logic<4>, leak: output logic,
+    sample: input bit<64>, echo: output bit<64>, raw: output bit<64>,
+    pad: input bit<64>, conductance: output bit<64>, current: output bit<64>,
+) {
+    assign bus = {1'bz, rx};
+    assign leak = 1'bz;
+    assign echo = sample;
+    assign raw = if rx[0] ? 64'd1 : 64'h8000000000000000;
+    assign conductance = if rx[0] ? 64'h3fe8000000000000 : 64'h3fd0000000000000;
+    assign current = if rx[0] ? 64'hbfd0000000000000 : 64'hbfe0000000000000;
+}
+"#;
+
 // Vin falls by 0.625 V over 1 ps. The 0.5 V observation threshold triggers
 // at 1.8 ps. The sample and its echo must retain the low bits at both levels.
 const SAMPLE: f64 = 1.0000000000000002;
@@ -257,8 +273,8 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     cmd.current_dir(&dir.0)
         .args([
             "cosim",
+            "--netlist",
             "c.sp",
-            "dut.sv",
             "--top",
             "dut",
             "--connect",
@@ -274,15 +290,30 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
             "--digital-bin",
         ])
         .arg(bin);
+    let source = if backend == "veryl" {
+        cmd.args(["--veryl", "dut.veryl"]);
+        "dut.veryl"
+    } else {
+        cmd.args(["--sv", "dut.sv"]);
+        "dut.sv"
+    };
     let design = match backend {
-        "cmd" | "celox" => {
+        "cmd" => {
             cmd.args([
                 "--digital-protocol",
-                "v2",
+                "auto",
                 "--runner-a2d",
                 "rx:3 sample:wreal pad:real",
             ]);
             CELOX
+        }
+        "celox" => CELOX,
+        "veryl" => {
+            cmd.args([
+                "--runner-d2a",
+                "bus:4 leak:1 echo:real raw:real conductance,current:norton_net",
+            ]);
+            VERYL
         }
         "verilator" => {
             verilator::configure(&mut cmd);
@@ -296,7 +327,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     let portable = backend == "icarus" || sync == "vpi";
     fs::write(dir.0.join("c.sp"), DECK).unwrap();
     fs::write(dir.0.join("map.json"), mapping(backend, portable)).unwrap();
-    fs::write(dir.0.join("dut.sv"), design).unwrap();
+    fs::write(dir.0.join(source), design).unwrap();
     success(&mut cmd);
     let wave = fs::read(dir.0.join("cosim.xwf2")).unwrap();
     check_samples(backend, &wave);
@@ -452,17 +483,19 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .map(|p| p.canonicalize().unwrap())
 }
 
-fn celox() -> Option<PathBuf> {
-    if let Some(bin) = env::var_os("ZAMS_CELOX_RUNNER").filter(|b| !b.is_empty()) {
+fn runner(backend: &str) -> Option<PathBuf> {
+    let key = format!("ZAMS_{}_RUNNER", backend.to_ascii_uppercase());
+    if let Some(bin) = env::var_os(&key).filter(|b| !b.is_empty()) {
         return Some(
             PathBuf::from(bin)
                 .canonicalize()
-                .expect("resolve ZAMS_CELOX_RUNNER"),
+                .expect("resolve configured runner"),
         );
     }
     let zams = Path::new(env!("CARGO_BIN_EXE_zams"));
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/zams-cosim-celox/target");
-    for name in ["zams-celox-cosim", "celox-cosim"] {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../tools/zams-cosim-{backend}/target"));
+    for name in &[format!("zams-{backend}-cosim"), format!("{backend}-cosim")] {
         for path in [
             zams.with_file_name(name),
             target.join("debug").join(name),
@@ -481,7 +514,7 @@ fn celox() -> Option<PathBuf> {
 
 #[test]
 fn celox_v2_zero_ulp() {
-    if let Some(bin) = celox() {
+    if let Some(bin) = runner("celox") {
         compare("celox", &bin, "v2");
     } else {
         assert_ne!(
@@ -490,5 +523,19 @@ fn celox_v2_zero_ulp() {
             "celox-cosim is required"
         );
         eprintln!("Skipping Celox V2. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
+    }
+}
+
+#[test]
+fn veryl_v2_zero_ulp() {
+    if let Some(bin) = runner("veryl") {
+        compare("veryl", &bin, "v2");
+    } else {
+        assert_ne!(
+            env::var("ZAMS_REQUIRE_VERYL").as_deref(),
+            Ok("1"),
+            "veryl-cosim is required"
+        );
+        eprintln!("Skipping Veryl V2. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
     }
 }

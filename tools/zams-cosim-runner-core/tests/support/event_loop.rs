@@ -12,6 +12,7 @@ pub fn benchmark(runner: &str, binary: &str, fixture: &str) {
     let mut reference = None;
     for engine in ["interp", "jit"] {
         let mut child = Command::new(binary)
+            .args(["--protocol-version", "1"])
             .args(["--engine", engine, "-s", "Bench", "--event", "--stop"])
             .arg(stop.to_string())
             .args([

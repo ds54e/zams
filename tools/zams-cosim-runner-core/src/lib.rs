@@ -6,11 +6,12 @@
 //! or [`run_stdio`]. All indices refer to the complete declaration-order
 //! port list, including when inputs and outputs are interleaved.
 //!
-//! The CLI and [`run`] always use [`PROTOCOL`] (V1). To opt in to V2, use
-//! [`BridgeV2`] with [`wire_v2`] frames on a separate stream.
+//! [`run`] and [`run_stdio`] keep their V1 contract. HDL runners implement
+//! [`TypedBackend`] and call [`run_dual_stdio`] for V2 with explicit V1 fallback.
 mod bridge;
 mod cli;
 mod standalone;
+mod typed;
 mod wire;
 pub mod wire_v2;
 
@@ -18,7 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub use bridge::BridgeV2;
-pub use cli::{run, run_stdio, Design, Engine, Language, PROTOCOL};
+pub use cli::{run, run_dual_stdio, run_stdio, Design, Engine, Language, Protocol, PROTOCOL};
+pub use typed::TypedBackend;
 pub use wire_v2::{
     CheckpointV2, FrameV2, LogicBit, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
     PROTOCOL_V2,

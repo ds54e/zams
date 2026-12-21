@@ -13,8 +13,9 @@ Inputs (mix positional files and flags, one per role)
 
 Digital simulation
   --digital-backend icarus|xezim|verilator|veryl|celox|cmd
-                              Defaults to icarus for SV, veryl for Veryl, celox for mixed
+                              Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
+  --digital-protocol auto|v2|v1     Runner protocol (Celox and Veryl default to V2)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto          Default sv. VPI requires Unix and cc

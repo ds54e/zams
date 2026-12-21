@@ -1,0 +1,15 @@
+pub module Boundary (
+    data: input logic<8>,
+    mirror: output logic<8>,
+    sample: input bit<64>,
+    echo: output bit<64>,
+    g: input bit<64>,
+    i: input bit<64>,
+    go: output bit<64>,
+    io: output bit<64>,
+) {
+    assign mirror = data;
+    assign echo = sample;
+    assign go = g;
+    assign io = i;
+}

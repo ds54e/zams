@@ -9,7 +9,7 @@ use veryl_metadata::{ClockType, Metadata, ResetType};
 use veryl_parser::{resource_table, Parser, ParserError};
 use veryl_simulator::ir::{build_ir, Event};
 use veryl_simulator::{Config, Simulator};
-use zams_cosim_runner_core::{Design, Language, Logic, Port, Result};
+use zams_cosim_runner_core::{Design, Language, Port, Result};
 
 fn read(path: &Path, identity: &mut String) -> Result<String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -208,6 +208,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
                     index: ports.len(),
                     id,
                     trigger,
+                    four_state: ty.is_4state() && !ty.is_clock() && !ty.is_reset(),
                 });
                 ports.push(Port::input(name, width));
             }
@@ -230,7 +231,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
     }
     Ok(VerylBackend {
         identity,
-        outputs: vec![Logic::X; ports.len()],
+        outputs: vec![(0, 0); ports.len()],
         ports,
         inputs,
         simulator: Simulator::new(ir, None),

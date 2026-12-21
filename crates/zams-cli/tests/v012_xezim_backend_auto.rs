@@ -226,7 +226,7 @@ fn explicit_sv_choices_bypass_discovery() {
     for (backend, call) in [
         ("icarus", "bin/iverilog -g2012"),
         ("verilator", "bin/verilator --cc"),
-        ("celox", "zams-celox-cosim -s"),
+        ("celox", "zams-celox-cosim --protocol\nzams-celox-cosim -s"),
         ("xezim", "zams-xezim --compile"),
     ] {
         let error = i.run(&["--sv", "sar.sv", "--digital-backend", backend]);
@@ -250,15 +250,18 @@ fn veryl_and_mixed_use_only_their_controller() {
             "{error}"
         );
         assert!(i.calls().is_empty());
-        let protocol = r#"if [ "$1" = --protocol ]; then echo ZAMS_COSIM_RUNNER_V1; exit 0; fi"#;
-        for (runner, extra) in [
-            (format!("bin/{name}-cosim"), &[][..]),
-            (format!("zams-{name}-cosim"), &["--digital-backend", "auto"]),
+        for (runner, extra, version) in [
+            (format!("bin/{name}-cosim"), &[][..], 1),
+            (
+                format!("zams-{name}-cosim"),
+                &["--digital-backend", "auto"],
+                2,
+            ),
         ] {
-            i.tool(&runner, protocol);
+            i.tool(&runner, &format!(r#"if [ "$1" = --protocol ]; then echo ZAMS_COSIM_RUNNER_V{version}; exit 0; fi"#));
             let error = i.run(&[args, extra].concat());
             assert!(
-                error.contains(&format!("auto-selected {name} (protocol v1)")),
+                error.contains(&format!("auto-selected {name} (protocol v{version})")),
                 "{error}"
             );
             assert_eq!(

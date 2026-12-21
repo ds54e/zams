@@ -42,17 +42,19 @@ fn exchange(args: &str, caps: Caps, steps: Vec<(u64, Vec<PortValue>, Vec<PortVal
         });
     }
     for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
-        let cmd = format!("--v2 --engine {engine} {args}");
+        let cmd = format!("--engine {engine} {args}");
         assert_eq!(run(&cmd, &input), expected, "{cmd}");
     }
 }
 
 #[test]
 fn probes_select_the_protocol_without_loading_hdl() {
-    for args in ["--protocol", "--protocol-version 1 --protocol"] {
-        assert_eq!(run(args, ""), "ZAMS_COSIM_RUNNER_V1\n");
-    }
+    assert_eq!(
+        run("--protocol-version 1 --protocol", ""),
+        "ZAMS_COSIM_RUNNER_V1\n"
+    );
     for args in [
+        "--protocol",
         "--protocol-v2",
         "--v2 --protocol",
         "--protocol --protocol-version 2",
@@ -151,7 +153,9 @@ fn real_ports_are_inferred_from_sv_metadata() {
         },
         vec![(0, values.clone(), values)],
     );
-    assert!(!invoke("-s Boundary boundary.sv", "").status.success());
+    assert!(!invoke("--protocol-version 1 -s Boundary boundary.sv", "")
+        .status
+        .success());
 }
 
 #[test]
@@ -307,4 +311,36 @@ fn a_repeated_tick_does_not_commit_or_emit_a_second_drive() {
     let expected = line(FrameV2::Capabilities(OFFER)) + &line(FrameV2::Drive { tick: 10, values });
     assert_eq!(output.stdout, expected.as_bytes());
     assert!(String::from_utf8_lossy(&output.stderr).contains("non-advancing"));
+}
+
+#[test]
+fn input_only_bindings_emit_empty_v2_drive() {
+    let input = line(FrameV2::Require(Caps::TWO_STATE_ONLY))
+        + &line(FrameV2::Sense {
+            tick: 10,
+            values: vec![logic(64, 1, 0)],
+        })
+        + &line(FrameV2::Sense {
+            tick: 20,
+            values: vec![logic(64, 2, 0)],
+        });
+    let output = invoke("--v2 -s Word --a2d a:64 --no-d2a ports.sv", &input);
+    assert!(output.status.success(), "{output:?}");
+    let expected = line(FrameV2::Capabilities(OFFER))
+        + &line(FrameV2::Drive {
+            tick: 10,
+            values: vec![],
+        })
+        + &line(FrameV2::Drive {
+            tick: 20,
+            values: vec![],
+        });
+    assert_eq!(output.stdout, expected.as_bytes());
+
+    let conflict = invoke(
+        "--v2 -s Word --a2d a:64 --no-d2a --d2a y:64 ports.sv",
+        &input,
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --no-d2a"));
 }

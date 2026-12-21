@@ -1,7 +1,7 @@
 //! External zero-delay controllers exchange public deadlines over stdio.
 //!
 //! `--digital-protocol auto` probes V2 and accepts a V1-only controller.
-//! `v2` requires V2. Omitting the flag preserves the original V1 invocation.
+//! By default use the advertised stream. Legacy cmd wrappers keep V1.
 //! V2 defaults to the map's logic, then real bindings in each direction.
 //! `--runner-a2d "data:129 sample:real g,i:norton_net"` and `--runner-d2a`
 //! override the grouping in wire order. Logic consumes mapped bits low
@@ -29,7 +29,8 @@ pub(super) struct Controller {
     program: PathBuf,
     source_args: Vec<OsString>,
     top: String,
-    protocol: String,
+    protocol: Option<String>,
+    default: std::sync::OnceLock<digital::RunnerProtocol>,
     inputs: Option<String>,
     outputs: Option<String>,
 }
@@ -124,9 +125,7 @@ pub(super) fn validate(flags: &Flags) -> Result<()> {
         }
     }
     if (flags.contains_key("--runner-a2d") || flags.contains_key("--runner-d2a"))
-        && !flags
-            .get("--digital-protocol")
-            .is_some_and(|v| v == "auto" || v == "v2")
+        && (!requested(flags) || flags.get("--digital-protocol").is_some_and(|v| v == "v1"))
     {
         return Err("typed bindings require --digital-protocol auto or v2".into());
     }
@@ -219,19 +218,28 @@ pub(super) fn resolve<'a>(
         }
     };
     let source_args = source_args(flags, backend, includes, &projects)?;
-    let program = match (automatic, default) {
-        (true, Some(name)) => digital::program_override(flags, legacy_env)
-            .map_or_else(|| digital::auto_controller(flags, backend, name), Ok)?,
-        _ => digital::program(flags, legacy_env, default)?,
+    let protocol = flags.get("--digital-protocol").cloned();
+    let (program, advertised) = match (automatic, default) {
+        (true, Some(name)) => digital::program_override(flags, legacy_env).map_or_else(
+            || digital::auto_controller(flags, backend, name),
+            |bin| Ok((bin, None)),
+        )?,
+        _ => {
+            let legacy = backend == "cmd" && protocol.is_none();
+            (
+                digital::program(flags, legacy_env, default)?,
+                legacy.then_some(digital::RunnerProtocol::V1),
+            )
+        }
     };
     Ok(Some(Controller {
         program,
         source_args,
         top: top.clone(),
-        protocol: flags
-            .get("--digital-protocol")
-            .cloned()
-            .unwrap_or_else(|| "v1".into()),
+        protocol,
+        default: advertised
+            .map(std::sync::OnceLock::from)
+            .unwrap_or_default(),
         inputs: flags.get("--runner-a2d").cloned(),
         outputs: flags.get("--runner-d2a").cloned(),
     }))
@@ -305,7 +313,14 @@ impl Controller {
     // The runner emits an ANSI declaration for ACMI inference. Only the
     // declaration is tokenized here, the runner executes the original sources.
     pub(super) fn interface(&self) -> Result<String> {
-        let output = Command::new(&self.program)
+        // Request the default with the declaration to avoid a separate probe
+        // on older ACMI wrappers that only accept --emit-ports and --event.
+        let mut command = Command::new(&self.program);
+        let discover = self.protocol.is_none() && self.default.get().is_none();
+        if discover {
+            command.env("ZAMS_COSIM_PORTS_PROTOCOL", "1");
+        }
+        let output = command
             .args(["--emit-ports", "--top", &self.top])
             .args(&self.source_args)
             .output()
@@ -317,7 +332,17 @@ impl Controller {
             )
             .into());
         }
-        Ok(String::from_utf8(output.stdout)?)
+        let declaration = String::from_utf8(output.stdout)?;
+        if discover {
+            let version = declaration
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("// "))
+                .and_then(|v| digital::RunnerProtocol::parse(v.as_bytes()));
+            self.default
+                .get_or_init(|| version.unwrap_or(digital::RunnerProtocol::V1));
+        }
+        Ok(declaration)
     }
 
     pub(super) fn prepare(&self, session: &Session) -> Result<PreparedSv> {
@@ -325,9 +350,15 @@ impl Controller {
         if session.vpi {
             return Err("external controller conflicts with SV simulator options".into());
         }
-        if super::backend::use_v2(&self.program, &self.protocol)? {
-            return self.prepare_v2(session);
-        }
+        let explicit = match super::backend::stream(
+            &self.program,
+            self.protocol.as_deref(),
+            self.default.get().copied(),
+            !map.io.is_empty() || map.adc.is_some(),
+        )? {
+            super::backend::Stream::V2 { alias } => return self.prepare_v2(session, alias),
+            super::backend::Stream::V1 { explicit } => explicit,
+        };
         if self.inputs.is_some() || self.outputs.is_some() {
             return Err("V1 runner does not support typed V2 bindings".into());
         }
@@ -344,6 +375,9 @@ impl Controller {
             "--stop".into(),
             session.stop.0.to_string().into(),
         ];
+        if explicit {
+            args.extend(["--protocol-version".into(), "1".into()]);
+        }
         if session.mode == Mode::Sampled {
             args.extend(["--period".into(), session.period.to_string().into()]);
         }
@@ -527,12 +561,16 @@ fn bindings(
 }
 
 impl Controller {
-    fn prepare_v2(&self, session: &Session) -> Result<PreparedSv> {
+    fn prepare_v2(&self, session: &Session, alias: bool) -> Result<PreparedSv> {
         let map = &session.map;
         if !map.io.is_empty() || map.adc.is_some() {
             return Err("V2 does not provide split captures or ADC samples".into());
         }
-        let mut args = vec!["--v2".into(), "--stdio".into()];
+        let mut args = Vec::new();
+        if alias {
+            args.push("--v2".into());
+        }
+        args.push("--stdio".into());
         let inputs = bindings(
             &mut args,
             "--a2d",
@@ -561,6 +599,12 @@ impl Controller {
             real,
             map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
         )?;
+        if inputs.is_empty() {
+            args.push("--no-a2d".into());
+        }
+        if outputs.is_empty() {
+            args.push("--no-d2a".into());
+        }
         args.extend_from_slice(&self.source_args);
         let peer = super::backend::peer(
             Scratch::new()?,

@@ -109,6 +109,25 @@ pub fn run<B: DigitalBackend>(
             _ => {}
         }
     }
+    let (design, mode, bridge) = parse(&args)?;
+    if mode != "--event" && bridge != Bridge::default() {
+        return Err("bridge options require --event".into());
+    }
+    let backend = load(&design)?;
+    match mode {
+        "--emit-ports" => interface(&Layout::new(backend.ports())?, &design.top, &mut out),
+        "--event" => bridge.run(Machine::new(backend)?, &mut input, &mut out),
+        _ => standalone::run(
+            Machine::new(backend)?,
+            &design,
+            || load(&design),
+            &mut input,
+            &mut out,
+        ),
+    }
+}
+
+fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
     let mut sources = Vec::new();
     let mut sv_sources = Vec::new();
     let mut list = None;
@@ -181,6 +200,8 @@ pub fn run<B: DigitalBackend>(
             "--period" => bridge.period = Some(wire::decimal(next()?)?),
             "--a2d" => bridge.inputs.push(next()?.to_owned()),
             "--d2a" => bridge.outputs.push(next()?.to_owned()),
+            "--no-a2d" => bridge.no_inputs = true,
+            "--no-d2a" => bridge.no_outputs = true,
             "--split" => bridge.split = true,
             "--renew" => bridge.renew = true,
             "--adc" => bridge.adc = Some((next()?.to_owned(), next()?.to_owned())),
@@ -232,19 +253,100 @@ pub fn run<B: DigitalBackend>(
         defines,
     };
     let mode = mode.unwrap_or("--stdio");
-    if mode != "--event" && bridge != Bridge::default() {
-        return Err("bridge options require --event".into());
+    Ok((design, mode, bridge))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    V1,
+    V2,
+}
+
+/// Run a dual-protocol controller. Keep the standalone V1 API and its
+/// journal format independent of the default used by the HDL runners.
+pub fn run_dual_stdio<B: crate::TypedBackend>(
+    load: impl Fn(&Design, Protocol) -> Result<B>,
+) -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut version = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        let selected = match arg.to_str() {
+            Some("--protocol-v2") => {
+                rest.push(OsString::from("--protocol"));
+                Protocol::V2
+            }
+            Some("--v2") => Protocol::V2,
+            Some("--protocol-version") => match args.next().as_deref().and_then(|v| v.to_str()) {
+                Some("1") => Protocol::V1,
+                Some("2") => Protocol::V2,
+                _ => return Err("expected --protocol-version 1|2".into()),
+            },
+            _ => {
+                rest.push(arg);
+                continue;
+            }
+        };
+        if version.replace(selected).is_some() {
+            return Err("duplicate protocol version".into());
+        }
     }
-    let backend = load(&design)?;
-    match mode {
-        "--emit-ports" => interface(&Layout::new(backend.ports())?, &design.top, &mut out),
-        "--event" => bridge.run(Machine::new(backend)?, &mut input, &mut out),
-        _ => standalone::run(
-            Machine::new(backend)?,
-            &design,
-            || load(&design),
-            &mut input,
-            &mut out,
-        ),
+
+    if version == Some(Protocol::V1) || rest.iter().any(|arg| arg == "--emit-ports") {
+        if version.is_none() && std::env::var_os("ZAMS_COSIM_PORTS_PROTOCOL").is_some() {
+            println!("// {}", crate::PROTOCOL_V2);
+        }
+        return run(rest, io::stdin().lock(), io::stdout().lock(), |design| {
+            load(design, Protocol::V1)
+        });
     }
+    if let [arg] = rest.as_slice() {
+        if arg == "--protocol" {
+            println!("{}", crate::PROTOCOL_V2);
+            return Ok(());
+        }
+        if arg == "--help" || arg == "-h" {
+            println!(
+                "Usage: runner [--protocol | --protocol-v2]
+       runner [--protocol-version 1|2] --top TOP [--stdio | --event | --emit-ports] [SOURCE ...]
+  --v2                Use host-scheduled V2 frames (default)
+  --a2d SPEC          Bind an input in Sense order (repeatable)
+  --no-a2d            Bind zero inputs in Sense order
+  --d2a SPEC          Bind an output in Drive order (repeatable)
+  --no-d2a            Bind zero outputs in Drive order
+                      SPEC is PORT:WIDTH, PORT:real or G,I:norton_net
+  --protocol-version 1 --help   Show V1 event and standalone options"
+            );
+            return Ok(());
+        }
+    }
+    let (design, _, mut bridge) = parse(&rest)?;
+    let inputs = std::mem::take(&mut bridge.inputs);
+    let outputs = std::mem::take(&mut bridge.outputs);
+    let no_inputs = std::mem::take(&mut bridge.no_inputs);
+    let no_outputs = std::mem::take(&mut bridge.no_outputs);
+    if no_inputs && !inputs.is_empty() {
+        return Err("conflicting --no-a2d and --a2d options".into());
+    }
+    if no_outputs && !outputs.is_empty() {
+        return Err("conflicting --no-d2a and --d2a options".into());
+    }
+    if bridge != Bridge::default() {
+        return Err("V1 event options require --protocol-version 1".into());
+    }
+    let input_specs = if no_inputs {
+        Some(&[][..])
+    } else if inputs.is_empty() {
+        None
+    } else {
+        Some(inputs.as_slice())
+    };
+    let output_specs = if no_outputs {
+        Some(&[][..])
+    } else if outputs.is_empty() {
+        None
+    } else {
+        Some(outputs.as_slice())
+    };
+    crate::typed::run(load(&design, Protocol::V2)?, input_specs, output_specs)
 }

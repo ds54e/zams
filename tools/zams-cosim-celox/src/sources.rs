@@ -1,4 +1,4 @@
-use super::{v2::Backend, Celox, Protocol};
+use super::{Celox, Protocol};
 use celox::Simulator;
 use celox_sv_syntax::{lex, Options, Preprocessor, SourceMap};
 use std::collections::HashSet;
@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use veryl_metadata::Metadata;
-use zams_cosim_runner_core::{Design, Engine, Language, Result};
+use zams_cosim_runner_core::{Design, Engine, Language, Result, TypedBackend};
 
 // Match Zams project discovery without generating a build tree or lockfile.
 fn project_files(root: &Path, metadata: &Metadata) -> Result<Vec<PathBuf>> {
@@ -156,7 +156,7 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
         .collect()
 }
 
-pub fn compile(design: &Design, protocol: Protocol) -> Result<Box<dyn Backend>> {
+pub fn compile(design: &Design, protocol: Protocol) -> Result<Box<dyn TypedBackend>> {
     let mut hash = blake3::Hasher::new();
     let project = match (design.lang, design.sources.as_slice()) {
         (Language::Veryl | Language::Mixed, [p]) if p.is_dir() => Some(p.join("Veryl.toml")),

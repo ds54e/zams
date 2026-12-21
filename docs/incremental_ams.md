@@ -8,7 +8,7 @@ Restoring an MX disk checkpoint can leave the limiter in a different state
 from a cold run. Use `--verify-cold` and rely on a fresh run if verification
 fails. Matching MX limiter state after disk restore, rolling checkpoints
 and full wall-time qualification on B01 and co-simulation workloads remain
-[v0.13.0 release gates](roadmap.md).
+[v0.15.0 roadmap targets](roadmap.md).
 
 Use `--incremental` when a transient has an expensive start and you expect
 to change a later stimulus. Pick a prefix time just before the earliest
@@ -115,7 +115,7 @@ of B01 warm wall time ≤ 10% of cold time at `0 ULP` remains open.
 From the repository root, run the
 [conversion test](../crates/zams-solve/tests/v013_incremental_bench.rs)
 and the [100-mutation cache test](../crates/zams-solve/tests/v013_incremental_cache.rs)
-for the [v0.13.0 roadmap targets](roadmap.md).
+for the [v0.15.0 roadmap targets](roadmap.md).
 
 ```sh
 cargo test --offline --locked -p zams-solve --test v013_incremental_bench -- --nocapture

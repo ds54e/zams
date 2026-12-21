@@ -268,29 +268,62 @@ fn report_selection(flags: &BTreeMap<String, String>, selection: std::fmt::Argum
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunnerProtocol {
+    V2,
+    V1,
+}
+
+impl RunnerProtocol {
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+        match bytes.trim_ascii() {
+            b"ZAMS_COSIM_RUNNER_V2" => Some(Self::V2),
+            b"ZAMS_COSIM_RUNNER_V1" => Some(Self::V1),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn runner_default(program: &Path) -> Result<Option<RunnerProtocol>> {
+    let out = Command::new(program)
+        .arg("--protocol")
+        .output()
+        .map_err(|e| start_error(program, e))?;
+    if !out.status.success() || out.stdout.trim_ascii().is_empty() {
+        // Pre-protocol command wrappers only implement --event.
+        return Ok(None);
+    }
+    RunnerProtocol::parse(&out.stdout).map(Some).ok_or_else(|| {
+        format!(
+            "runner protocol mismatch from {}: {:?}",
+            program.display(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        )
+        .into()
+    })
+}
+
 pub(super) fn auto_controller(
     flags: &BTreeMap<String, String>,
     backend: &str,
     name: &str,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<RunnerProtocol>)> {
     let program = sibling(name).or_else(|| on_path(name)).ok_or_else(|| {
         format!("COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put {name} on PATH", std::env::consts::OS)
     })?;
-    // Celox always answers --protocol with V1, even when it also supports
-    // V2. Leave the version probe to controller preparation in that case.
+    // Explicit negotiation checks --protocol-v2 first during preparation.
     if flags.get("--digital-protocol").is_some_and(|v| v != "v1") {
         report_selection(flags, format_args!("{backend}"));
-        return Ok(program);
+        return Ok((program, None));
     }
-    // Controllers publish a protocol version instead of a package version.
-    let version = Command::new(&program)
-        .arg("--protocol")
-        .output()
-        .ok()
-        .filter(|out| out.status.success() && out.stdout.trim_ascii() == b"ZAMS_COSIM_RUNNER_V1")
-        .map_or("unknown version", |_| "protocol v1");
+    let default = runner_default(&program)?;
+    let version = match default {
+        Some(RunnerProtocol::V2) => "protocol v2",
+        Some(RunnerProtocol::V1) => "protocol v1",
+        None => "unknown version",
+    };
     report_selection(flags, format_args!("{backend} ({version})"));
-    Ok(program)
+    Ok((program, Some(default.unwrap_or(RunnerProtocol::V1))))
 }
 
 fn discover_xezim(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {

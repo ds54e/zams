@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0] - 2026-12-22
+
+### Co-simulation
+
+- Celox and Veryl now use `ZAMS_COSIM_RUNNER_V2` by default. The CLI recognizes V1 runners and supports explicit selection with `--digital-protocol v1`. If you launch a v0.13.0 runner manually via `--digital-backend cmd`, pass `--digital-protocol auto` (or `--digital-protocol v2`).
+- Both runners share `zams-cosim-runner-core` for protocol selection, typed port bindings (including input-only `--no-d2a` and output-only `--no-a2d` maps) and frame exchange.
+- The [cross-backend parity matrix](docs/cosim.md#runner-protocol-and-backend-parity) checks four-state logic (`0/1/X/Z`), `wreal`/real values and Norton UDN (`norton_net`) contributions across Xezim, Icarus VPI, Celox and Veryl. It compares event logs, XWF2 waveforms and FST traces byte for byte.
+
 ## [0.12.0] - 2026-12-22
 
 ### Clean-slate CLI and UX

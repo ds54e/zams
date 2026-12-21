@@ -11,12 +11,29 @@ runner="${CARGO_TARGET_DIR:-target}/debug/veryl-cosim"
 "$runner" --protocol
 "$runner" --lang veryl --emit-ports --top Sar3 tests/rtl/sar.veryl
 printf 'step\nstep rst_n=1 osc=1\nsave_state\nquit\n' |
-  "$runner" -s PllDivider --stdio tests/rtl/divider.veryl
+  "$runner" --protocol-version 1 -s PllDivider --stdio tests/rtl/divider.veryl
 ```
 
 Pass the executable to Zams with `--digital-bin` if it is outside the
 executable search path. The [runner core](../zams-cosim-runner-core/README.md)
-defines the event, sampled, split, ADC and standalone protocols.
+defines both versions of the stream.
+
+## Default V2 transport
+
+`--protocol` and `--protocol-v2` print `ZAMS_COSIM_RUNNER_V2`. The default
+stream accepts host-scheduled Sense frames and sends one Drive per tick.
+`--v2` and `--protocol-version 2` explicitly select the same stream.
+Negotiate four-state logic, real and Norton capabilities with
+[`BridgeV2::connect`](../zams-cosim-runner-core/src/bridge.rs).
+
+Bind inputs with `--a2d` and outputs with `--d2a` in wire order. Without
+bindings the runner uses declaration order. Use `data:8` for an eight-bit
+logic vector, `sample:real` for a packed 64-bit binary64 word and
+`g,i:norton_net` for two such words carrying conductance and injected
+current. Four-state data retains each X and Z bit. Supply known values
+to clocks, resets and two-state inputs.
+
+## Design and execution
 
 Use one Veryl 0.23 source file, a `Veryl.toml`, or its project directory.
 A standalone file uses rising clocks and active-low asynchronous resets
@@ -36,8 +53,15 @@ on Linux and Windows x86_64 and the interpreter elsewhere. Use
 Each delivery settles the full
 input vector, commits all clock and asynchronous reset events together,
 then settles again. An asserted asynchronous reset also fires on the
-first delivery. Initialize registers before sampling them. Any sampled X
-or Z ends the session, including a pre-delivery sample with `--split`.
+first delivery.
+
+## V1 compatibility
+
+Use `--protocol-version 1` for the standalone text commands, V1 event
+stream, split captures and ADC samples. `--protocol-version 1 --protocol`
+prints `ZAMS_COSIM_RUNNER_V1`. Initialize registers before sampling them
+in V1. Any sampled X or Z ends the session, including a pre-delivery
+sample with `--split`.
 
 Standalone checkpoints record the complete deliveries and expected DRIVE
 bits. Restore rebuilds the design, checks its identity against the source

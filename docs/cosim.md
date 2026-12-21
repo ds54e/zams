@@ -107,6 +107,45 @@ with Verilator, Make and a C++ compiler. Use `--sv` or `-f` with the default
 `--sync sv`. The alias rejects `--veryl` and `--sync vpi`. To select a
 compiler, pair the new spelling with `--digital-bin PATH`.
 
+## Runner protocol and backend parity
+
+In v0.13.0, `ZAMS_COSIM_RUNNER_V2` is the default protocol for Celox and
+Veryl. The runner advertises its capabilities and Zams requests the ones
+needed by the pin map. At each tick Zams sends a Sense frame and the runner
+returns a Drive frame for that tick. Xezim and Icarus use their own simulator
+interfaces to exchange the same boundary values.
+
+| Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton UDN (`norton_net`) |
+| --- | --- | --- | --- |
+| Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
+| Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
+| Celox | V2 logic vectors | SV real or packed binary64 | V2 conductance and current pair |
+| Veryl | V2 logic vectors up to 64 bits | Packed 64-bit carriers | V2 pair of packed 64-bit carriers |
+
+The [cross-backend parity matrix](../crates/zams-cli/tests/v013_cross_backend_parity.rs)
+drives one sampled circuit through each available backend and compares event
+logs, XWF2 waveforms and scoped FST traces byte for byte against the
+runner-core reference. The circuit exercises X and Z drive behavior, real
+sampling thresholds and the voltage produced by a resolved Norton load.
+
+For a runner, bind a real port with `sample:real` or `sample:wreal` and a
+resolved contribution with `g,i:norton_net`. For example,
+`--runner-d2a "bus:4 echo:real g,i:norton_net"` groups the output pins in
+wire order. The pair carries conductance in siemens followed by injected
+current in amperes. The host supplies the sensed voltage separately.
+
+Use `--digital-protocol auto` to try `--protocol-v2` first and then
+`--protocol`. A V1-only runner keeps its original event arguments.
+Use `--digital-protocol v2` to require V2 or `--digital-protocol v1` to
+force V1. Split captures and ADC samples use V1. A failed V2 handshake
+stops the run. For custom `cmd` controllers, specify `--digital-protocol auto`
+to enable negotiation.
+
+Both companion runners print `ZAMS_COSIM_RUNNER_V2` for `--protocol` and
+`--protocol-v2`. To use the standalone text commands or the original event
+stream directly, pass `--protocol-version 1`. Check the selection with
+`--protocol-version 1 --protocol`, which prints `ZAMS_COSIM_RUNNER_V1`.
+
 ## SystemVerilog electrical nets with Xezim
 
 The six-field `zams_norton_pkg::norton_net` is incompatible with Cadence
@@ -227,7 +266,7 @@ run the following with `celox-cosim` on your path.
 ```sh
 cd tools/zams-cosim-celox/tests/hdl
 printf 'step\nstep tick=1 clear_n=1\nsave_state\n' | \
-  celox-cosim --lang mixed -s Outer -f hierarchy.f -D INVERT=0 \
+  celox-cosim --protocol-version 1 --lang mixed -s Outer -f hierarchy.f -D INVERT=0 \
   hierarchy.veryl pll/rtl/divider.veryl
 ```
 
@@ -258,9 +297,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.12.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.13.0
   with:
-    version: v0.12.0
+    version: v0.13.0
     cosim-runners: 'true'
 ```
 
