@@ -203,7 +203,7 @@ impl Step {
         &self,
         mut bar: Vec<f64>,
         work: &mut [f64],
-        middle_readout: Option<(Node, f64)>,
+        middle_readout: Option<((Node, Node), f64)>,
     ) -> (Vec<f64>, DriveWeights) {
         let mut left = Vec::new();
         let mut tr = Vec::new();
@@ -215,7 +215,7 @@ impl Step {
         &self,
         bar: &mut [f64],
         work: &mut [f64],
-        middle_readout: Option<(Node, f64)>,
+        middle_readout: Option<((Node, Node), f64)>,
         left: &mut Vec<f64>,
         tr: &mut Vec<f64>,
     ) {
@@ -228,7 +228,7 @@ impl Step {
             tr.resize(bar.len(), 0.);
             transpose_add(&m.to_end, bar, tr);
             if let Some((probe, weight)) = middle_readout {
-                tr[probe.0] += weight;
+                seed_readout(tr, probe, weight);
             }
             m.stage.lu.solve_transpose(tr, work);
             transpose_add(&m.stage.left, tr, left);
@@ -1475,6 +1475,37 @@ fn phase(hz: f64, t: f64) -> Complex64 {
     Complex64::new(c, s)
 }
 
+fn valid_probe((p, n): (Node, Node), dim: usize) -> bool {
+    (p != GROUND || n != GROUND) && [p, n].iter().all(|&node| node == GROUND || node.0 < dim)
+}
+
+fn probe_value<T: Copy + Default + std::ops::Sub<Output = T>>(
+    x: &[T],
+    probe: impl Into<(Node, Node)>,
+) -> T {
+    let (p, n) = probe.into();
+    let at = |node: Node| x.get(node.0).copied().unwrap_or_default();
+    at(p) - at(n)
+}
+
+// Both terminals belong to one functional. Project the signed adjoint
+// through each coherent source before taking its squared magnitude.
+fn seed_readout<T: Copy + std::ops::AddAssign + std::ops::SubAssign>(
+    bar: &mut [T],
+    (p, n): (Node, Node),
+    weight: T,
+) {
+    if p == n {
+        return;
+    }
+    if p != GROUND {
+        bar[p.0] += weight;
+    }
+    if n != GROUND {
+        bar[n.0] -= weight;
+    }
+}
+
 /// Complex voltage/current at the strobe and its Fourier coefficient at f + k/T.
 pub struct PacPoint {
     pub strobe: Complex64,
@@ -1515,10 +1546,17 @@ impl ForcedOrbit {
     }
 
     /// The phasor of the additive MNA RHS is referenced to the initial strobe.
-    pub fn pac(&self, hz: f64, rhs: &[Complex64], probe: Node, sideband: i32) -> Result<PacPoint> {
+    /// A node reads a single unknown, while a pair reads the signed difference.
+    pub fn pac(
+        &self,
+        hz: f64,
+        rhs: &[Complex64],
+        probe: impl Into<(Node, Node)>,
+        sideband: i32,
+    ) -> Result<PacPoint> {
         Ok(self
             .mesh()?
-            .pac_readouts(hz, rhs, &[probe], sideband)?
+            .pac_readouts(hz, rhs, &[probe.into()], sideband)?
             .remove(0))
     }
 }
@@ -1536,7 +1574,7 @@ impl ShootingMesh {
         &self,
         hz: f64,
         rhs: &[Complex64],
-        probes: &[Node],
+        probes: &[impl Copy + Into<(Node, Node)>],
         sideband: i32,
     ) -> Result<Vec<PacPoint>> {
         let n = self.initial.len();
@@ -1544,7 +1582,7 @@ impl ShootingMesh {
         if !hz.is_finite()
             || !(output_hz * self.period).is_finite()
             || rhs.len() != n
-            || probes.iter().any(|p| p.0 >= n)
+            || probes.iter().any(|&p| !valid_probe(p.into(), n))
             || rhs.iter().any(|z| !z.is_finite())
         {
             return Err(error("invalid PAC frequency, probe or drive"));
@@ -1570,13 +1608,16 @@ impl ShootingMesh {
             pencil.solve(hz, &mut drive)?;
             return Ok(probes
                 .iter()
-                .map(|p| PacPoint {
-                    strobe: drive[p.0],
-                    sideband: if sideband == 0 {
-                        drive[p.0]
-                    } else {
-                        Complex64::default()
-                    },
+                .map(|&probe| {
+                    let strobe = probe_value(&drive, probe);
+                    PacPoint {
+                        strobe,
+                        sideband: if sideband == 0 {
+                            strobe
+                        } else {
+                            Complex64::default()
+                        },
+                    }
                 })
                 .collect());
         }
@@ -1615,8 +1656,8 @@ impl ShootingMesh {
         axpy(&mut x0, 1., &forcing);
         let mut points: Vec<_> = probes
             .iter()
-            .map(|p| PacPoint {
-                strobe: Complex64::new(x0[p.0], x0[n + p.0]),
+            .map(|&probe| PacPoint {
+                strobe: Complex64::new(probe_value(&x0[..n], probe), probe_value(&x0[n..], probe)),
                 sideband: Complex64::default(),
             })
             .collect();
@@ -1626,11 +1667,12 @@ impl ShootingMesh {
             sweep(x, k == 1, &mut |t, state| {
                 let phase = phase(-output_hz, t - self.start);
                 let weight = 0.5 * (t - prev_time) / self.period;
-                for ((point, prev), p) in points.iter_mut().zip(&mut prev).zip(probes) {
+                for ((point, prev), &probe) in points.iter_mut().zip(&mut prev).zip(probes) {
+                    let value = probe_value(state, probe);
                     let v = if k == 0 {
-                        Complex64::new(state[p.0], 0.)
+                        Complex64::new(value, 0.)
                     } else {
-                        Complex64::new(0., state[p.0])
+                        Complex64::new(0., value)
                     };
                     let sample = phase * v;
                     point.sideband += (sample + *prev) * weight;
@@ -1800,7 +1842,7 @@ impl ShootingMesh {
     fn reverse_readout(
         &self,
         hz: f64,
-        probe: Node,
+        probe: (Node, Node),
         readout: NoiseReadout,
         terminal: &[f64],
         mut visit: impl FnMut(&Step, &[f64], &[DriveWeights]) -> Result<()>,
@@ -1835,13 +1877,13 @@ impl ShootingMesh {
             };
             let weights = std::array::from_fn::<_, 2, _>(|k| {
                 let component = |z: Complex64| [z.re, z.im][k];
-                bar[k][probe.0] += component(right);
+                seed_readout(&mut bar[k], probe, component(right));
                 let (mut v, weights) = s.reverse_stages(
                     std::mem::take(&mut bar[k]),
                     &mut work,
                     Some((probe, component(middle))),
                 );
-                v[probe.0] += component(left);
+                seed_readout(&mut v, probe, component(left));
                 bar[k] = v;
                 weights
             });
@@ -1875,13 +1917,15 @@ impl ForcedOrbit {
     /// frequency are folded coherently within each band. Resolve the source
     /// modulation and noise bandwidth on the mesh. For intrinsic flicker use
     /// [Self::pnoise_devices].
+    /// Pass a node or a pair (positive, negative) for a correlated readout.
     pub fn pnoise(
         &self,
         hz: f64,
-        probe: Node,
+        probe: impl Into<(Node, Node)>,
         readout: NoiseReadout,
         sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<f64> {
+        let probe = probe.into();
         match &self.0 {
             ForcedSolution::Mesh(m) => m.project_noise(hz, probe, readout, false, sources),
             ForcedSolution::Channels(h) => h.noise(probe, readout, |pair| {
@@ -1892,7 +1936,13 @@ impl ForcedOrbit {
     }
 
     /// Include circuit white and flicker sources using the same hooks as HB.
-    pub fn pnoise_devices(&self, hz: f64, probe: Node, readout: NoiseReadout) -> Result<f64> {
+    pub fn pnoise_devices(
+        &self,
+        hz: f64,
+        probe: impl Into<(Node, Node)>,
+        readout: NoiseReadout,
+    ) -> Result<f64> {
+        let probe = probe.into();
         match &self.0 {
             ForcedSolution::Mesh(m) => m.project_noise(hz, probe, readout, true, |t, x| {
                 m.circuit.periodic_device_noise(t, x)
@@ -1907,17 +1957,17 @@ impl ForcedOrbit {
 impl ChannelOrbit {
     fn noise(
         &self,
-        probe: Node,
+        probe: (Node, Node),
         readout: NoiseReadout,
         evaluate: impl FnOnce((Node, Node)) -> Result<crate::HbCrossNoisePoint>,
     ) -> Result<f64> {
         if readout != NoiseReadout::TimeAverage {
             return Err(error("nport PNoise requires time-average readout"));
         }
-        if probe.0 >= self.states[0].len() {
+        if !valid_probe(probe, self.states[0].len()) {
             return Err(error("invalid PNoise probe"));
         }
-        let point = evaluate((probe, GROUND))?;
+        let point = evaluate(probe)?;
         // Match the default HB readout's full versus half-band check.
         let full = point.output_psd[0][0].re;
         let half = point.half_band_psd[0][0].re;
@@ -1931,16 +1981,53 @@ impl ChannelOrbit {
 }
 
 impl ShootingMesh {
+    // The constant-pencil shortcut must also solve a single transpose system
+    // for e_p - e_n. The pooled single-node solver covers ordinary probes.
+    fn harmonic_readout(
+        &self,
+        pencil: &ConstantPencil,
+        hz: f64,
+        probe: (Node, Node),
+    ) -> Result<Vec<crate::complex::ComplexSum>> {
+        use crate::complex::product_tail;
+        use crate::sparse_lu::{ComplexGpLu, CscPattern};
+
+        if probe.1 == GROUND {
+            return pencil.noise_adjoint(hz, probe.0);
+        }
+        // The transient flow pattern reserves all charge entries. Use the
+        // same tangent and frequency-stamp refinement as the scalar pencil.
+        let (g, c) = self
+            .circuit
+            .transient_jacobians(self.start, &self.initial)?;
+        let pattern = CscPattern::from_matrix(&g)?.pattern;
+        let mut values = Vec::with_capacity(pattern.row_idx.len());
+        let mut tails = Vec::with_capacity(pattern.row_idx.len());
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for &i in &pattern.row_idx[col[0]..col[1]] {
+                let charge = c.get(i, j);
+                values.push(Complex64::new(g.get(i, j), (charge * hz) * TAU));
+                tails.push(Complex64::new(0., product_tail(charge, hz, TAU)));
+            }
+        }
+        let mut lu = ComplexGpLu::analyze(&pattern)?;
+        lu.factor(&values)?;
+        let mut selector = vec![Complex64::default(); pattern.n];
+        seed_readout(&mut selector, probe, Complex64::new(1., 0.));
+        lu.noise_factor(tails.into_iter())
+            .refined_adjoint(&selector, &mut vec![Complex64::default(); pattern.n])
+    }
+
     fn project_noise(
         &self,
         hz: f64,
-        probe: Node,
+        probe: (Node, Node),
         readout: NoiseReadout,
         devices: bool,
         mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<f64> {
         let n = self.initial.len();
-        if probe.0 >= n
+        if !valid_probe(probe, n)
             || !hz.is_finite()
             || hz < 0.
             || !(hz * self.period).is_finite()
@@ -1979,7 +2066,7 @@ impl ShootingMesh {
             // A constant tangent cannot mix sidebands. Solve at the output
             // frequency before integrating the source envelopes. This avoids
             // stage dispersion near resonance and cancellation in zI - Phi.
-            projection.harmonic = Some(pencil.noise_adjoint(hz, probe)?);
+            projection.harmonic = Some(self.harmonic_readout(pencil, hz, probe)?);
             for (i, step) in self.steps.iter().enumerate().rev() {
                 let first = if i == 0 {
                     &self.initial
@@ -1994,7 +2081,7 @@ impl ShootingMesh {
         // Sampled readout instead observes the initial state.
         let mut rhs = vec![0.; 2 * n];
         if readout == NoiseReadout::Sampled {
-            rhs[probe.0] = 1.;
+            seed_readout(&mut rhs, probe, 1.);
         } else {
             rhs = self.reverse_readout(hz, probe, readout, &rhs, |_, _, _| Ok(()))?;
         }
@@ -2026,6 +2113,54 @@ impl ShootingMesh {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, NonlinearCapacitor};
+
+    #[test]
+    fn monodromy_differential_noise_keeps_both_dynamic_terminals_coherent() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, n] = ["p", "n"].map(|name| b.node(name));
+        // Equal time constants, but twice the transimpedance at n.
+        for (node, r) in [(p, 1.), (n, 2.)] {
+            b.resistor(node, GROUND, r);
+            b.capacitor(node, GROUND, 0.25 / r);
+        }
+        let sim = Simulator::new(
+            b.build()?,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: 0.03,
+                max_step: 0.03,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1.,
+                max_newton: 2,
+                atol: 1e-10,
+                rtol: 1e-8,
+            },
+        )?;
+        for mode in [NoiseReadout::Sampled, NoiseReadout::TimeAverage] {
+            let psd = |probe, weight| {
+                orbit.pnoise(0.25, probe, mode, |_, _| {
+                    Ok(vec![NoiseSource {
+                        rows: vec![(p, 1.), (n, weight)],
+                        spectrum: NoiseSpectrum::White(1.),
+                    }])
+                })
+            };
+            let single = psd((p, GROUND), 0.)?;
+            assert!(single > 0.);
+            assert!(psd((p, n), 0.5)? < 1e-20 * single);
+            assert!((psd((p, n), -1.)? / single - 9.).abs() < 1e-10);
+            assert!(psd((p, Node(2)), 1.).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn forced_shooting_merges_adjacent_pulse_clocks_on_fixed_steps() -> Result<()> {

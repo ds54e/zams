@@ -1,6 +1,6 @@
 # Veryl and Celox co-simulation
 
-Zams v0.10.0 can run a digital controller in a separate process while the
+Zams v0.11.0 can run a digital controller in a separate process while the
 analog solver advances the SPICE deck. Choose a runner for your RTL.
 
 | Controller | Options for `zams cosim` | Executable |
@@ -162,9 +162,9 @@ notices. Install external simulators such as Verilator separately.
 In GitHub Actions, opt in to install both runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.10.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.11.0
   with:
-    version: v0.10.0
+    version: v0.11.0
     cosim-runners: 'true'
 ```
 

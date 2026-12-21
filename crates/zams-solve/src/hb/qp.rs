@@ -407,6 +407,9 @@ impl Samples {
         // Form C_lin*(s - dc) before adding the bias to device inputs.
         // Subtracting it afterwards cannot recover a sub-ulp sideband.
         let state: Vec<_> = signal.iter().zip(bias).map(|(v, dc)| v + dc).collect();
+        if state.iter().any(|x| !x.is_finite()) {
+            return Err(error("non-finite QP HB bias"));
+        }
         let s = state.as_slice();
         let mut q = circuit.core.q.lin.product(signal);
         let (f, magnitudes, _) = {

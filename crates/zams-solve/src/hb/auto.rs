@@ -66,7 +66,12 @@ impl Probe {
                 }
             }
         }
+        // The artificial pivot is also visited during the merge. Its
+        // destination need not exist in either physical voltage row.
         m.add(self.p, self.p, 1.);
+        if self.n != GROUND {
+            m.add(self.n.0, self.n.0, 1.);
+        }
         CscPattern::from_matrix(&m)
     }
 
@@ -648,7 +653,7 @@ fn rising_seed(wave: &[Vec<f64>], p: usize, crossing: f64) -> Result<Arc<[f64]>>
                 .map(|(i, (&x, &y))| {
                     // Interpolating opposite extremes can lose the entire
                     // section voltage. Its value is already known.
-                    if i == p && !span.is_finite() {
+                    if i == p {
                         return crossing;
                     }
                     // Subtracting identical negative zeros produces +0.
@@ -670,6 +675,41 @@ fn rising_seed(wave: &[Vec<f64>], p: usize, crossing: f64) -> Result<Arc<[f64]>>
         }
     }
     Err(error("HB seed misses shooting section"))
+}
+
+impl crate::PulseWaveform {
+    /// Use only the first pulse as a startup source. Preserve its transient
+    /// edges and hold the low level indefinitely after the falling edge.
+    pub fn single_shot(self) -> Result<Source> {
+        if !self.valid() {
+            return Err(error("invalid PULSE timing or levels"));
+        }
+        let [start, rise, high, end, _] = self.points(self.delay);
+        let mut points = vec![start, rise, high, end];
+        points.dedup(); // A triangular pulse has zero width at the peak.
+        let source = Source::Pwl(points);
+        if !source.valid() {
+            return Err(error("unrepresentable single-shot PULSE edges"));
+        }
+        Ok(source)
+    }
+}
+
+// PWL extrapolation holds even an unfinished ramp at its last value. Require
+// an explicit plateau or a pulse excursion beyond both endpoint levels.
+fn startup_end(points: &[(f64, f64)]) -> Option<f64> {
+    let &(end, bias) = points.last()?;
+    if let [.., (_, previous), _] = points {
+        let initial = points[0].1;
+        if *previous != bias
+            && !points
+                .iter()
+                .any(|&(_, v)| v < initial.min(bias) || v > initial.max(bias))
+        {
+            return None;
+        }
+    }
+    Some(end)
 }
 
 impl Circuit {
@@ -709,18 +749,35 @@ impl Circuit {
                 "autonomous HB requires a lumped circuit without wave or delay terms",
             ));
         }
+        let invalid =
+            || error("autonomous HB requires finite DC sources or completed startup waveforms");
+        let mut settle = 0_f64;
+        for (_, _, source) in &self.core.sources {
+            let end = match source {
+                Source::Pwl(points) => startup_end(points).ok_or_else(invalid)?,
+                Source::RepeatingPwl(p) => p.end(),
+                _ => continue,
+            };
+            settle = settle.max(end);
+        }
+        // A single shot has finite PWL edges. Check the full repeating
+        // suffix of any periodic PULSE or repeating PWL, even after a kick.
+        if !settle.is_finite() || !self.autonomous_after(settle) {
+            return Err(invalid());
+        }
         self.core
             .sources
             .iter()
-            .map(|(_, _, s)| match s {
-                Source::Dc(v) if v.is_finite() => Ok(*v),
-                _ => Err(error("autonomous HB requires finite DC sources")),
+            .map(|(_, _, s)| {
+                let value = s.value(settle);
+                value.is_finite().then_some(value).ok_or_else(invalid)
             })
             .collect()
     }
 
     /// Find an unforced periodic solution of a smooth lumped oscillator from
-    /// its DC operating point. All independent sources must be DC. The returned
+    /// its DC operating point. A PWL kick must have a return edge or an
+    /// explicit final plateau. Its last value is held for the solve. The returned
     /// series has zero probe current and a real positive probe fundamental.
     /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
     /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
@@ -753,6 +810,14 @@ impl Circuit {
             return Err(error("invalid differential voltage probe"));
         }
         let probe = Probe { p: p.0, n };
+        for (name, source) in &self.core.named_sources {
+            if !matches!(self.core.sources[source.index].2, Source::Dc(_)) {
+                eprintln!(
+                    "autonomous HB: holding {name} at terminal DC bias {:e}",
+                    bias[source.index]
+                );
+            }
+        }
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let jac = circuit.transient_jacobians(0., &dc)?;
         // Through the last intermediate order, preserve the rounding of
@@ -797,6 +862,14 @@ mod tests {
     use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
 
     #[test]
+    fn shooting_section_voltage_survives_cancellation_with_finite_span() -> Result<()> {
+        let wave = [vec![-1e20, 1.], vec![1e20, 3.]];
+        let seed = rising_seed(&wave, 0, 1.)?;
+        assert_eq!(&*seed, &[1., 2.]);
+        Ok(())
+    }
+
+    #[test]
     fn shooting_seed_crosses_the_seam_and_keeps_exact_sample_bits() -> Result<()> {
         let wave = [vec![1., 2.], vec![-1., 0.], vec![-0., -0.]];
         let seed = rising_seed(&wave, 0, 0.)?;
@@ -812,6 +885,24 @@ mod tests {
         assert_eq!(seed[1], 0.);
         assert_eq!(seed[2].to_bits(), (-0_f64).to_bits());
         assert!(rising_seed(&[vec![0., f64::NAN], vec![1., 0.]], 0, 0.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn differential_probe_between_ideal_voltage_sources_returns_an_error() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let n = b.node("n");
+        b.voltage(p, GROUND, Source::Dc(1.));
+        b.voltage(n, GROUND, Source::Dc(0.));
+        let c = b.build()?;
+        let result = c.harmonic_balance_auto(AutoHb {
+            probe: (p, n),
+            frequency_band_hz: (1., 2.),
+            harmonics: 1,
+            initial_amplitude: 0.01,
+        });
+        assert!(result.is_err());
         Ok(())
     }
 
@@ -1175,6 +1266,10 @@ mod tests {
     }
 
     fn diode_tank() -> Result<(Circuit, Node)> {
+        diode_tank_with_startup(None)
+    }
+
+    fn diode_tank_with_startup(kick: Option<Source>) -> Result<(Circuit, Node)> {
         let mut b = CircuitBuilder::new();
         let v = b.node("tank");
         b.capacitor(v, GROUND, 1e-9);
@@ -1182,7 +1277,96 @@ mod tests {
         b.vccs(v, GROUND, v, GROUND, -1e-3);
         b.diode(v, GROUND, 1e-12, 0.025);
         b.diode(GROUND, v, 1e-12, 0.025);
+        if let Some(source) = kick {
+            b.current(GROUND, v, source);
+        }
         Ok((b.build()?, v))
+    }
+
+    #[test]
+    fn autonomous_hb_uses_the_terminal_kick_bias_for_orbit_and_adjoint() -> Result<()> {
+        let (bare, v) = diode_tank()?;
+        let options = AutoHb {
+            probe: (v, GROUND),
+            frequency_band_hz: (0.9e9 / TAU, 1.1e9 / TAU),
+            harmonics: 31,
+            initial_amplitude: 0.05,
+        };
+        let reference = bare.harmonic_balance_auto(options)?;
+        let kick = Source::Pwl(vec![(0., 0.), (100e-12, 5e-3), (200e-12, 0.)]);
+        let pulse = crate::PulseWaveform {
+            lo: 0.,
+            hi: 5e-3,
+            delay: 0.,
+            rise: 100e-12,
+            width: 0.,
+            fall: 100e-12,
+            period: 1e-9,
+        };
+        let shot = pulse.single_shot()?;
+        assert_eq!(shot.value(pulse.rise), pulse.hi);
+        assert_eq!(shot.value(pulse.period + pulse.rise), pulse.lo);
+        for source in [kick, shot] {
+            let (circuit, _) = diode_tank_with_startup(Some(source))?;
+            let orbit = circuit.harmonic_balance_auto(options)?;
+            assert_eq!(orbit.frequency_hz, reference.frequency_hz);
+            assert_eq!(orbit.harmonics, reference.harmonics);
+        }
+        let (driven, _) = diode_tank_with_startup(Some(Source::Pulse(pulse)))?;
+        assert!(driven.autonomous_bias().is_err());
+
+        // A nonzero final value also has to reach the adjoint residual check.
+        let kick = Source::Pwl(vec![(0., 0.), (100e-12, -5e-3), (200e-12, 1e-4)]);
+        let (biased, _) = diode_tank_with_startup(Some(kick))?;
+        assert_eq!(biased.autonomous_bias()?, [1e-4]);
+        let orbit = biased.harmonic_balance_auto(options)?;
+        biased.hb_auto_adjoint(&orbit)?;
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_hb_single_shot_keeps_its_edges_for_transient_analysis() -> Result<()> {
+        let c = crate::parse_netlist(
+            "I1 0 p PWL(2 1 3 3 6 3 8 1)\nI2 0 p PWL(0 0 20 4 21 4)\nI3 0 p PULSE(2 2 0 1 1 3 10)\nR1 p 0 1",
+        )?;
+        assert_eq!(c.autonomous_bias()?, [1., 4., 2.]);
+        let shot = crate::PulseWaveform {
+            lo: 1.,
+            hi: 3.,
+            delay: 2.,
+            rise: 1.,
+            width: 3.,
+            fall: 2.,
+            period: 10.,
+        }
+        .single_shot()?;
+        for pulse in [&c.core.sources[0].2, &shot] {
+            assert_eq!(
+                [0., 2.5, 5., 7., 8., 15.].map(|t| pulse.value(t)),
+                [1., 2., 3., 2., 1., 1.]
+            );
+        }
+        assert!(!c.autonomous_after(8.));
+        assert!(c.autonomous_after(20.));
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_hb_requires_a_finite_end_to_excitation() -> Result<()> {
+        for wave in [
+            "PWL(0 0 1 1)",
+            "PWL(0 0 1 1 2 2)",
+            "PWL(0 1 1 1 2 0)",
+            "PULSE(0 5m 0 100p 100p 0 1n)",
+            "PULSE(0 5m 0 100p 100p 0 1)",
+            "SIN(0 5m 1meg)",
+            "PWL(0 0 100p 5m 200p 0) R=0",
+            "EXP(0 5m 0 10p 100p 10p)",
+        ] {
+            let c = crate::parse_netlist(&format!("I1 0 p {wave}\nR1 p 0 1"))?;
+            assert!(c.autonomous_bias().is_err(), "{wave}");
+        }
+        Ok(())
     }
 
     #[test]

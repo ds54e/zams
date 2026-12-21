@@ -1,5 +1,76 @@
 use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
-use zams_solve::{SensOutput, GROUND};
+use crate::devices::Extra;
+use std::collections::BTreeMap;
+use zams_solve::{
+    adjoint::{AdjointTape, TransientParameter},
+    checkpoint_sens::{
+        checkpointed_transient_sensitivity_with_mos1, CheckpointSchedule, Mos1Instance,
+    },
+    Circuit, ReducedPreset, SensOutput, GROUND,
+};
+
+// A .tran card alone must not change the default DC/AC selection.
+struct Transient<'a> {
+    probe: Option<&'a str>,
+    schedule: Option<CheckpointSchedule>,
+}
+
+fn schedule(value: &str) -> Result<CheckpointSchedule> {
+    let n =
+        crate::integer::<usize>(value).map_err(|_| "--checkpoints requires a positive integer")?;
+    CheckpointSchedule::new(n).map_err(|e| format!("--checkpoints: {e}").into())
+}
+
+fn transient_request(flags: &Flags) -> Result<Option<Transient<'_>>> {
+    let expr = flags.get("--probe").map(String::as_str);
+    if flags.get("--analysis").is_some_and(|a| a != "tran") {
+        return Err("sens --analysis requires tran".into());
+    }
+    let mut budget = flags.get("--checkpoints").map(String::as_str);
+    let Some(args) = expr.and_then(|s| s.trim().strip_prefix("tran(")) else {
+        if flags.contains_key("--analysis") || budget.is_some() {
+            return Ok(Some(Transient {
+                probe: expr,
+                schedule: budget.map(schedule).transpose()?,
+            }));
+        }
+        return Ok(None);
+    };
+    let args = args
+        .strip_suffix(')')
+        .ok_or("expected tran(V(node),checkpoints=N)")?;
+    let mut probe = None;
+    if !args.trim().is_empty() {
+        for arg in crate::deck::probe::list(args) {
+            if let Some(value) = arg.strip_prefix("checkpoints=") {
+                if budget.replace(value).is_some() {
+                    return Err("repeated checkpoints argument".into());
+                }
+            } else if arg.is_empty() || probe.replace(arg).is_some() {
+                return Err("expected tran(V(node),checkpoints=N)".into());
+            }
+        }
+    }
+    Ok(Some(Transient {
+        probe,
+        schedule: budget.map(schedule).transpose()?,
+    }))
+}
+
+// Validate before loading native libraries and choose the time-domain line model.
+pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
+    let transient = transient_request(flags)?.is_some();
+    match flags.get("--preset").map(String::as_str) {
+        None => (),
+        Some(_) if !transient => return Err("sens --preset requires transient sensitivity".into()),
+        Some("cx" | "ax") => (),
+        Some("mx") => {
+            return Err("transient sens does not support --preset mx (use cx or ax)".into())
+        }
+        _ => return Err("transient sens --preset requires cx or ax".into()),
+    }
+    Ok(transient)
+}
 
 pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
     let label = deck.display_name(name);
@@ -18,6 +89,18 @@ pub(super) fn run(
     workers: usize,
 ) -> Result<()> {
     let ac = deck.sens.as_ref().and_then(|s| s.sweep).is_some() || lti::sweep_override(flags);
+    if let Some(request) = transient_request(flags)? {
+        if ac {
+            return Err("transient sens cannot be combined with an AC sweep".into());
+        }
+        return transient(
+            deck,
+            request,
+            table,
+            workers,
+            flags.get("--preset").is_some_and(|p| p == "ax"),
+        );
+    }
     let grid = ac
         .then(|| lti::prepare_sweep(deck, "sens", flags))
         .transpose()?;
@@ -68,6 +151,267 @@ pub(super) fn run(
             }
         }
     }
+    Ok(())
+}
+
+struct TransientAxes {
+    labels: Vec<String>,
+    params: Vec<TransientParameter>,
+    mos1: BTreeMap<String, Mos1Instance>,
+}
+
+// Parallel copies scale current and charge coefficients at assembly. SPICE
+// also stamps each nonzero area/sidewall capacitance as a separate device.
+fn spice_mos1(deck: &LoadedDeck, element: &zams_solve::SpiceElement) -> Result<Mos1Instance> {
+    let (model, args) = element.args.split_first().ok_or("missing MOS1 model")?;
+    let card = deck.models.get(model).ok_or("unknown MOS1 model")?;
+    let instance = |key: &str| {
+        args.as_chunks::<2>()
+            .0
+            .iter()
+            .find(|p| p[0] == key)
+            .map(|p| crate::expr::scalar(&p[1]))
+            .transpose()
+    };
+    let copies = instance("m")?.or(instance("$mfactor")?).unwrap_or(1.);
+    let mut junctions = 0;
+    if matches!(card.model_type.as_str(), "nmos" | "pmos") {
+        let value = |key: &str| card.numeric.iter().find(|p| p.0 == key).map(|p| p.1);
+        for (area, perimeter, fixed) in [("ad", "pd", "cbd"), ("as", "ps", "cbs")] {
+            let bottom =
+                value(fixed).unwrap_or(value("cj").unwrap_or(0.) * instance(area)?.unwrap_or(0.));
+            let side = value("cjsw").unwrap_or(0.) * instance(perimeter)?.unwrap_or(0.);
+            junctions += usize::from(bottom != 0.) + usize::from(side != 0.);
+        }
+    }
+    Ok(Mos1Instance { copies, junctions })
+}
+
+// The Spectre reader retains a pre-temperature, parallel-scaled model.
+fn spectre_mos1(deck: &LoadedDeck, mos: &zams_solve::Mos1, model: &str) -> Result<Mos1Instance> {
+    let card = deck.models.get(model).ok_or("unknown Spectre MOS1 model")?;
+    let value = |key: &str| card.numeric.iter().rev().find(|p| p.0 == key).map(|p| p.1);
+    let defaults = zams_solve::Mos1::new(mos.kind, GROUND, GROUND, GROUND, GROUND);
+    let gmin = deck
+        .options
+        .get("gmin")
+        .map(|s| crate::expr::scalar(s))
+        .transpose()?
+        .unwrap_or(defaults.gmin);
+    let copies = [
+        (mos.kp, value("kp").unwrap_or(defaults.kp)),
+        (mos.gmin, value("gmin").unwrap_or(gmin)),
+        (mos.isat, value("is").unwrap_or(defaults.isat)),
+        (mos.cgdo, value("cgdo").unwrap_or(defaults.cgdo)),
+        (mos.cgso, value("cgso").unwrap_or(defaults.cgso)),
+        (mos.cgbo, value("cgbo").unwrap_or(defaults.cgbo)),
+        (mos.cj, value("cj").unwrap_or(defaults.cj)),
+        (mos.js, value("js").unwrap_or(defaults.js)),
+        (
+            mos.cox,
+            value("cox").unwrap_or_else(|| {
+                value("tox").map_or(defaults.cox, |t| 3.9 * 8.854214871e-12 / t)
+            }),
+        ),
+    ]
+    .into_iter()
+    .find(|(_, unit)| *unit > 0.)
+    .map(|(scaled, unit)| scaled / unit)
+    .ok_or("cannot determine Spectre MOS1 multiplier from zero model coefficients")?;
+    Ok(Mos1Instance {
+        copies,
+        junctions: 0,
+    })
+}
+
+// Keep the same axes and flattened element order for both adjoint paths.
+fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes> {
+    let mut mos1 = BTreeMap::new();
+    let mut names = c.transient_mos1_names();
+    let mut params = Vec::new();
+    let mut instance = 0;
+    let primitive = |name: String| {
+        (
+            parameter_label(deck, &name),
+            TransientParameter::Primitive(name),
+        )
+    };
+    let mut mos = |name: &str, metadata: Mos1Instance| -> Result<_> {
+        let key = names.next().ok_or("missing MOS1 sensitivity stamp")?;
+        mos1.insert(key.to_owned(), metadata);
+        Ok([
+            "w", "l", "m", "vto", "kp", "lambda", "cox", "cgso", "cgdo", "cgbo",
+        ]
+        .map(|axis| {
+            (
+                format!("{}.{axis}", deck.display_name(name)),
+                TransientParameter::Primitive(format!("{key}.{axis}")),
+            )
+        }))
+    };
+    for e in deck.elements() {
+        let name = &e.name;
+        match e.kind {
+            'r' | 'c' | 'l' => params.push(primitive(name.clone())),
+            'v' | 'i' if e.args.len() == 1 || (e.args.len() == 2 && e.args[0] == "dc") => {
+                params.push(primitive(format!("{name}.dc")));
+            }
+            'v' | 'i' if e.args.first().is_some_and(|kind| kind == "sin") => {
+                params.push(primitive(format!("{name}.offset")));
+            }
+            'd' => {
+                params.push(primitive(format!("{name}.is")));
+                params.push(primitive(format!("{name}.vt")));
+            }
+            'm' | 'n' if crate::deck::osdi_instance(deck, e) => {
+                for spec in c.transient_osdi_parameters(instance)? {
+                    let axis = if spec.name == "$mfactor" {
+                        "m"
+                    } else {
+                        &spec.name
+                    };
+                    let label = format!("{}.{axis}", deck.display_name(name));
+                    params.push((label, TransientParameter::Osdi(spec)));
+                }
+                instance += 1;
+            }
+            'm' => params.extend(mos(name, spice_mos1(deck, e)?)?),
+            _ => {}
+        }
+    }
+    for (extra, _) in &deck.extra {
+        match extra {
+            Extra::Linear { name, .. } | Extra::Mutual(name, ..) => {
+                params.push(primitive(name.clone()))
+            }
+            Extra::Mos1(_, m, name, model) => {
+                params.extend(mos(name, spectre_mos1(deck, m, model)?)?)
+            }
+            _ => {}
+        }
+    }
+    let (labels, params) = params.into_iter().unzip();
+    Ok(TransientAxes {
+        labels,
+        params,
+        mos1,
+    })
+}
+
+fn transient(
+    deck: &LoadedDeck,
+    request: Transient<'_>,
+    table: &mut Table,
+    workers: usize,
+    ax: bool,
+) -> Result<()> {
+    let (_, stop) = deck.tran.ok_or("transient sens requires a .tran card")?;
+    if deck.uic {
+        return Err(
+            "transient sens requires DC initialization and does not support UIC or Spectre skipdc=yes"
+                .into(),
+        );
+    }
+    let mut c = circuit(deck)?;
+    // The builder turns each deck .ic entry into a DC clamp, including zero volts.
+    if !deck.ic.is_empty() {
+        return Err("transient sens does not support .ic clamp release at DC startup".into());
+    }
+    if ax {
+        c.set_reduced_preset(Some(ReducedPreset::Ax));
+    }
+    if request.schedule.is_some() {
+        c.check_checkpointed_adjoint()?;
+    }
+    c.set_osdi_workers(workers);
+    let card = deck.sens.as_ref().map(|s| &s.output);
+    let (output, reference) = match (request.probe, card) {
+        (Some(expr), _) if expr.trim_start().starts_with(['v', 'V']) => {
+            deck.resolve_pair(expr, &c)?
+        }
+        (None, Some(v @ SensOutput::Voltage(..))) => v.resolve(&c)?,
+        _ => return Err("transient sens requires a V(node) probe or .sens V(node)".into()),
+    };
+    if output == GROUND || reference != GROUND {
+        return Err("transient sens requires a non-ground V(node) referenced to ground".into());
+    }
+    let mut config = deck.transient_config()?;
+    config.adaptive = false;
+    config.initial_step = config.max_step;
+    config.osdi_workers = workers;
+    config.reduced_newton = ax;
+    config.reduced_step_control = ax;
+    let TransientAxes {
+        labels,
+        params,
+        mos1,
+    } = transient_parameters(deck, &c)?;
+    if params.is_empty() {
+        return Err("no supported transient sensitivity parameters".into());
+    }
+    let mut sim = deck.resistances(&c)?.start(c, config, vec![])?;
+    let (gradients, used) = if request.schedule.is_some() || !mos1.is_empty() {
+        // MOS1 model axes use the terminal adjoint's own full-tape path
+        // (all accepted stages retained, no checkpoint replay).
+        let schedule = request
+            .schedule
+            .unwrap_or(CheckpointSchedule::new(usize::MAX)?);
+        let result = checkpointed_transient_sensitivity_with_mos1(
+            &mut sim, stop, output, &params, schedule, &mos1,
+        )?;
+        (
+            result.gradients,
+            request.schedule.map_or(0, |_| result.peak_checkpoints),
+        )
+    } else {
+        let tape = AdjointTape::record(&mut sim, stop)?;
+        let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+        *objective
+            .last_mut()
+            .and_then(|row| row.get_mut(output.0))
+            .ok_or("invalid transient sensitivity output")? = 1.;
+        (tape.stage_gradient(&objective, &params, workers)?, 0)
+    };
+    // The number of accepted steps (and thus the peak) can vary by sweep point.
+    let metadata = table.json.then_some("checkpoints_used");
+    table.columns(
+        ["parameter", "value", "derivative"]
+            .into_iter()
+            .chain(metadata)
+            .map(String::from),
+    )?;
+    let rows = labels.iter().zip(gradients);
+    for (name, d) in table.contributors(rows, |(_, d)| d.derivative.abs()) {
+        let label = hb::quoted(name, table.json);
+        let fields = [d.nominal, d.derivative]
+            .into_iter()
+            .chain(metadata.map(|_| used as f64));
+        table.screening_row(format_args!("{label}"), fields.map(Some));
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_flags_select_the_terminal_adjoint() -> Result<()> {
+    let mut flags = Flags::from([("--probe".into(), "v(out)".into())]);
+    assert!(transient_request(&flags)?.is_none());
+    flags.insert("--analysis".into(), "tran".into());
+    assert!(transient_request(&flags)?.unwrap().schedule.is_none());
+    flags.insert("--checkpoints".into(), "4".into());
+    let request = transient_request(&flags)?.unwrap();
+    assert_eq!(request.probe, Some("v(out)"));
+    assert_eq!(request.schedule.unwrap().max_checkpoints(), 4);
+    flags.remove("--analysis");
+    assert_eq!(
+        transient_request(&flags)?
+            .unwrap()
+            .schedule
+            .unwrap()
+            .max_checkpoints(),
+        4
+    );
+    flags.insert("--checkpoints".into(), "0".into());
+    assert!(transient_request(&flags).is_err());
     Ok(())
 }
 

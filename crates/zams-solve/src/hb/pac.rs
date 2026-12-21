@@ -452,6 +452,17 @@ impl PreparedConversion {
         hz: f64,
     ) -> Result<Conversion> {
         let frequencies = (-(k as i32)..=k as i32).map(|h| f64::from(h).mul_add(f0, hz));
+        // Even disjoint conjugate grids can collapse within one signed
+        // grid if the center is too large to resolve a pump increment.
+        if frequencies
+            .clone()
+            .zip(frequencies.clone().skip(1))
+            .any(|(a, b)| a == b)
+        {
+            return Err(error(
+                "overlapping HB conversion sidebands after adding the center",
+            ));
+        }
         self.factor(circuit, frequencies)
     }
 

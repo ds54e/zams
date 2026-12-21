@@ -7,7 +7,17 @@ mod branch_pool;
 pub mod dbeta;
 pub use branch_pool::BranchPool;
 mod bridge;
-mod circuit;
+pub use checkpoint_sens::{
+    checkpointed_transient_sensitivity, CheckpointSchedule, CheckpointSensitivity,
+};
+// Prefix serialization and checkpoint sensitivities need the original
+// device values and row mappings without exposing Core to callers.
+#[path = ""]
+mod circuit {
+    include!("circuit.rs");
+    pub mod checkpoint_sens;
+    pub mod incremental_cache;
+}
 mod complex;
 mod waveform;
 pub use complex::Complex64;
@@ -52,6 +62,7 @@ mod native;
 #[path = "../tests/support/osdi_dir.rs"]
 mod osdi_dir;
 pub use bridge::*;
+pub use ccc_plan::{CapEdge, CccPartition, CccPlan, CccStats, PartitionId};
 pub use circuit::*;
 pub use device::*;
 pub use guard::*;
@@ -76,4 +87,77 @@ pub fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+// The implementation lives under circuit's private circuit_components module.
+mod ccc_plan {
+    use crate::{error, Node, Result};
+    use std::{collections::BTreeMap, ops::Range};
+
+    /// Dense ordinal within a single CCC plan.
+    #[repr(transparent)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+    pub struct PartitionId(u32);
+
+    impl PartitionId {
+        pub(crate) fn new(index: usize) -> Result<Self> {
+            u32::try_from(index)
+                .map(Self)
+                .map_err(|_| error("CCC partition count overflow"))
+        }
+
+        pub fn index(self) -> usize {
+            self.0 as usize
+        }
+    }
+
+    /// A contiguous slice of the worklist. Ineligible singletons must stay active.
+    #[derive(Debug, Eq, PartialEq)]
+    pub struct CccPartition {
+        pub(crate) id: PartitionId,
+        pub(crate) devices: Range<usize>,
+        pub(crate) boundary: Range<usize>,
+        pub(crate) eligible: bool,
+    }
+
+    /// One crossing capacitor, with endpoints ordered by partition ID.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+    pub struct CapEdge {
+        pub a: PartitionId,
+        pub b: PartitionId,
+        /// Index in the assembled circuit, after any capacitor transformations.
+        pub capacitor: usize,
+    }
+
+    /// Immutable worklist and dependencies. A partition is not an independent solve.
+    #[derive(Debug, Eq, PartialEq)]
+    pub struct CccPlan {
+        pub(crate) partitions: Box<[CccPartition]>,
+        pub(crate) order: Box<[u32]>,
+        pub(crate) inverse: Box<[u32]>,
+        pub(crate) owner: Box<[usize]>,
+        pub(crate) boundary: Box<[Node]>,
+        pub(crate) gate_edges: Box<[(PartitionId, PartitionId)]>,
+        pub(crate) bulk_edges: Box<[(PartitionId, PartitionId)]>,
+        pub(crate) cap_edges: Box<[CapEdge]>,
+        pub(crate) unsupported_devices: usize,
+        pub(crate) fingerprint: u64,
+    }
+
+    /// Topology counts for the assembled circuit.
+    #[derive(Debug, Eq, PartialEq)]
+    pub struct CccStats {
+        pub devices: usize,
+        pub partitions: usize,
+        pub max_size: usize,
+        /// Partition size to number of partitions.
+        pub sizes: BTreeMap<usize, usize>,
+        pub gate_edges: usize,
+        pub bulk_edges: usize,
+        pub cap_crossings: usize,
+        pub cap_pairs: usize,
+        pub fallback_devices: usize,
+        pub unsupported_devices: usize,
+        pub rail_only_devices: usize,
+    }
 }

@@ -1,5 +1,7 @@
 mod diff_stb;
 use super::*;
+use crate::{deck::TypedNoise, periodic::noise::Contributor};
+use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
@@ -142,6 +144,127 @@ pub(super) fn stb_probe<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<&'
         .ok_or_else(|| "missing STB probe".into())
 }
 
+// The ranked sweep exposes only devices with noise sources. Recover their
+// assembly order from the numeric IDs, skipping gaps from noiseless stamps
+// (e.g. TABLE capacitors and compact diode charge devices).
+fn noise_names(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    typed: Option<&TypedNoise>,
+    sources: &[(Arc<str>, f64)],
+) -> Result<BTreeMap<Arc<str>, Contributor>> {
+    let mut names = BTreeMap::new();
+    let mut devices = BTreeMap::<usize, Vec<&Arc<str>>>::new();
+    let mut resistors = BTreeSet::new();
+    let mut named = BTreeSet::new();
+    for (id, _) in sources {
+        if let Some(index) = id
+            .strip_prefix("device[")
+            .and_then(|s| s.split_once("]."))
+            .and_then(|(i, _)| i.parse::<usize>().ok())
+        {
+            if let Some(t) = typed.filter(|t| t.index == index) {
+                names.insert(id.clone(), Contributor::typed(t, id));
+            } else {
+                devices.entry(index).or_default().push(id);
+            }
+        } else if let Some(index) = id
+            .strip_prefix("resistor[")
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|i| i.parse::<usize>().ok())
+        {
+            resistors.insert(index);
+        } else {
+            named.insert(id.as_ref());
+        }
+    }
+
+    let mut devices = devices.into_values();
+    let mut resistors = resistors.into_iter();
+    let mut diode = 0;
+    let mut bias = None;
+    for e in deck.elements() {
+        let element = || Contributor::element(deck.display_name(&e.name).to_owned());
+        let count = match e.kind {
+            'q' => 1,
+            'r' if e.args.first().is_some_and(|arg| arg == "table") => 1,
+            'd' => {
+                let index = diode;
+                diode += 1;
+                if named.contains(e.name.as_str()) {
+                    // Compact junction and optional named series resistance.
+                    let series = format!("{}.rs", e.name);
+                    if named.contains(series.as_str()) {
+                        names.insert(series.into(), element());
+                        names.insert(e.name.as_str().into(), element());
+                    }
+                    continue;
+                }
+                // Foundry diodes expose series resistors first, followed by
+                // the bottom junction and optional sidewall. Only the row
+                // layout matters here. The sweep supplies the actual powers.
+                let sources: Vec<_> = circuit
+                    .diode_white_noise(index, bias.get_or_insert_with(|| circuit.initial()))
+                    .collect();
+                let anode = circuit.diode_anode(index);
+                let cathode = sources.last().ok_or("missing diode noise sources")?.1;
+                let series = sources
+                    .iter()
+                    .position(|&(p, n, _)| p == anode && n == cathode)
+                    .ok_or("missing diode junction noise")?;
+                for _ in 0..series {
+                    let i = resistors.next().ok_or("missing diode series noise")?;
+                    names.insert(format!("resistor[{i}]").into(), element());
+                }
+                sources.len() - series
+            }
+            _ => continue,
+        };
+        for _ in 0..count {
+            for id in devices.next().ok_or("missing netlist device noise")? {
+                names.insert(id.clone(), element());
+            }
+        }
+    }
+    Ok(names)
+}
+
+// Keep the first source ID for each element so equal powers retain their
+// original order. Explicit VAMS labels are combined separately by TypedNoise.
+fn rank_noise(
+    names: &BTreeMap<Arc<str>, Contributor>,
+    repeated: Option<&TypedNoise>,
+    sources: &mut Vec<(Arc<str>, f64)>,
+    k: usize,
+) {
+    if names.is_empty() {
+        sources.truncate(k);
+        return;
+    }
+    let mut totals = BTreeMap::new();
+    for (id, power) in sources.iter() {
+        if let Some(owner) = names.get(id).filter(|owner| !owner.explicit) {
+            *totals.entry(owner).or_insert(0.) += power;
+        }
+    }
+    sources.retain_mut(|(id, power)| {
+        let Some(owner) = names.get(id).filter(|owner| !owner.explicit) else {
+            return true;
+        };
+        let Some(total) = totals.remove(owner) else {
+            return false;
+        };
+        *power = total;
+        true
+    });
+    if let Some(typed) = repeated {
+        typed.combine(sources, k);
+    } else {
+        sources.sort_by(|a, b| b.1.total_cmp(&a.1));
+        sources.truncate(k);
+    }
+}
+
 pub(super) fn run(
     command: &str,
     deck: &LoadedDeck,
@@ -267,11 +390,14 @@ pub(super) fn run(
             let output = (node(&p)?, node(&n)?);
             if flags.contains_key("--top-k") {
                 let k = usize::try_from(count(flags, "--top-k")?)?;
-                let grouped = typed_noise
-                    .as_ref()
-                    .filter(|t| k != 0 && t.has_repeated_labels());
-                // A source can win even if none of its calls is in the top K.
-                let limit = if grouped.is_some() { usize::MAX } else { k };
+                // A group can win even if none of its sources is in the top K.
+                let group = k != 0
+                    && (typed_noise.is_some()
+                        || deck.elements().iter().any(|e| {
+                            matches!(e.kind, 'q' | 'd')
+                                || (e.kind == 'r' && e.args.first().is_some_and(|a| a == "table"))
+                        }));
+                let limit = if group { usize::MAX } else { k };
                 let ranked =
                     c.ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)?;
                 table.columns(
@@ -285,10 +411,14 @@ pub(super) fn run(
                     ]
                     .map(str::to_owned),
                 )?;
+                let names = if group {
+                    noise_names(deck, &c, typed_noise.as_ref(), &ranked[0].contributors)?
+                } else {
+                    BTreeMap::new()
+                };
+                let repeated = typed_noise.as_ref().filter(|t| t.has_repeated_labels());
                 for mut point in ranked {
-                    if let Some(typed) = grouped {
-                        typed.combine(&mut point.contributors, k);
-                    }
+                    rank_noise(&names, repeated, &mut point.contributors, k);
                     let p = point.point;
                     let totals = format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd);
                     if point.contributors.is_empty() {
@@ -297,15 +427,11 @@ pub(super) fn run(
                             if table.json { "null,null,null" } else { ",," }
                         ));
                     }
-                    for (i, (label, power)) in point.contributors.iter().enumerate() {
-                        let label = typed_noise
-                            .as_ref()
-                            .map_or(label.as_ref(), |typed| typed.label(label));
-                        let name = if table.json {
-                            crate::quoted(label)
-                        } else {
-                            format!("\"{}\"", label.replace('"', "\"\""))
-                        };
+                    for (i, (id, power)) in point.contributors.iter().enumerate() {
+                        let label = names
+                            .get(id)
+                            .map_or_else(|| deck.display_name(id), |c| &c.name);
+                        let name = hb::quoted(label, table.json);
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }
                 }

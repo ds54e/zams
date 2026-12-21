@@ -138,7 +138,7 @@ impl Circuit {
         let k = x.len().saturating_sub(1);
         let omega = TAU * orbit.frequency_hz;
         let dim = self.core.init.len();
-        self.autonomous_bias()?;
+        let bias = self.autonomous_bias()?;
         if !(1..=MAX_HARMONICS).contains(&k)
             || dim == 0
             || omega <= 0.
@@ -152,7 +152,7 @@ impl Circuit {
         }
         bordered_order(k, dim)?;
         let n = 2 * pac::conversion_grid(k);
-        let mut circuit = self.worker_clone()?;
+        let mut circuit = self.hb_biased_worker(bias)?;
         let dc_drive = circuit.take_hb_dc_drive();
         circuit.hb_instantaneous();
         let system = System {

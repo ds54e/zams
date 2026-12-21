@@ -11,12 +11,19 @@ impl QpHarmonicBalance {
     /// Full lattice in lexicographic (k1, k2) order, with (0, 0) in the middle.
     /// This is the block order for both QPAC and QPXF.
     pub fn signed_indices(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        // Public orbit fields can be edited. Omit unrepresentable pairs
+        // here. The conversion entry points reject malformed lattices.
+        let valid = self
+            .indices
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a != i32::MIN && b != i32::MIN);
         self.indices
             .iter()
             .skip(1)
             .rev()
-            .map(|&(a, b)| (-a, -b))
-            .chain(self.indices.iter().copied())
+            .filter_map(|&(a, b)| Some((a.checked_neg()?, b.checked_neg()?)))
+            .chain(valid)
     }
 
     fn conversion_grid(&self, dim: usize) -> Result<Torus> {

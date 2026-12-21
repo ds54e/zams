@@ -1057,8 +1057,12 @@ impl HelixLu {
         self.last_failed_col = None;
         let n = self.symbolic.perm.len();
         let limit = self.symbolic.partial_limit;
-        let columns =
-            columns.filter(|c| partial && (c.len() < limit || Self::sparse_jacobian(c.len(), n)));
+        // An exact reduced bitmap already paid for change detection.
+        // Even when the panel sweep is broad, reload only marked columns.
+        let columns = columns.filter(|c| {
+            partial
+                && (self.symbolic.reduced || c.len() < limit || Self::sparse_jacobian(c.len(), n))
+        });
         let ptr = &self.symbolic.pattern.col_ptr;
         let row = &self.symbolic.pattern.row_idx;
         let rs = &self.row_scale;
@@ -1471,6 +1475,39 @@ impl HelixLu {
                 &mut changes.columns,
                 self.symbolic.reduced,
             );
+        self.apply_changes(k, values, iter, changes)
+    }
+
+    // Only final CSC comparisons against the committed reduced factor
+    // qualify. An activity list (even an empty one) cannot prove coverage.
+    pub(crate) fn update_jacobian_with_dirty_cols(
+        &mut self,
+        k: f64,
+        values: &[f64],
+        iter: usize,
+        dirty_cols: &[u64],
+        changes: &mut JacobianChanges,
+    ) -> Result<()> {
+        self.check_len(values)?;
+        let n = self.symbolic.pattern.n;
+        if !self.symbolic.reduced
+            || !changes.matches(self, k, iter)
+            || dirty_cols.len() != n.div_ceil(64)
+            || (!n.is_multiple_of(64) && dirty_cols[n / 64] >> (n % 64) != 0)
+        {
+            return self.update_jacobian(k, values, iter, changes);
+        }
+        changes.columns.clear();
+        for (word, &bits) in dirty_cols.iter().enumerate() {
+            let mut mask = bits;
+            while mask != 0 {
+                changes
+                    .columns
+                    .push(word * 64 + mask.trailing_zeros() as usize);
+                mask &= mask - 1;
+            }
+        }
+        changes.complete = true;
         self.apply_changes(k, values, iter, changes)
     }
 
@@ -2394,6 +2431,55 @@ mod tests {
             .solve_plan
             .prepare(&lu, &vec![-0.; n], &mut work, &mut reach));
         assert!(work.iter().all(|v| v.to_bits() == (-0_f64).to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_dirty_bitmap_matches_full_refactor_zero_ulp() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(3, 45));
+        let plan = HelixLu::reduced_plan(&a)?;
+        let mut base = vec![0.125; a.row_idx.len()];
+        for j in 0..a.n {
+            base[a.col_ptr[j] + j % 3] = 4.;
+        }
+        let mut next = base.clone();
+        let mut mask = [0_u64; 3];
+        for j in [0, 63, 64, 127, 134] {
+            next[a.col_ptr[j]] = if j == 134 { -0. } else { 0.25 };
+            mask[j / 64] |= 1 << (j % 64);
+        }
+        let mut reference = HelixLu::from_newton_plan(plan.clone(), 1);
+        reference.factor(&base)?;
+        reference.refactor(&next)?;
+        let solve = |lu: &HelixLu| {
+            let mut rhs: Vec<_> = (1..=a.n).map(|i| i as f64 / 7.).collect();
+            lu.solve(&mut rhs, &mut vec![0.; a.n]);
+            rhs
+        };
+        for workers in [1, 6, 12, 20] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            let mut changes = JacobianChanges::default();
+            lu.factor(&base)?;
+            changes.commit(&lu, 2.);
+            lu.update_jacobian_with_dirty_cols(2., &next, 0, &mask, &mut changes)?;
+            assert_eq!(changes.columns, [0, 63, 64, 127, 134]);
+            assert_eq!(factors(&lu), factors(&reference));
+            assert!(super::super::same_stamp(&solve(&lu), &solve(&reference)));
+            // Stale generation, changed coefficient, foreign symbolic plan,
+            // and malformed coverage must all ignore a false clean bitmap.
+            lu.update_jacobian_with_dirty_cols(2., &base, 1, &[0; 3], &mut changes)?;
+            assert!(lu.matches_unscaled(&base, 1));
+            changes.commit(&lu, 2.);
+            lu.update_jacobian_with_dirty_cols(2_f64.next_up(), &next, 1, &[0; 3], &mut changes)?;
+            assert!(lu.matches_unscaled(&next, 1));
+            changes.commit(&lu, 2.);
+            changes.symbolic = Some(HelixLu::newton_plan(&a)?);
+            lu.update_jacobian_with_dirty_cols(2., &base, 1, &[0; 3], &mut changes)?;
+            assert!(lu.matches_unscaled(&base, 1));
+            changes.commit(&lu, 2.);
+            lu.update_jacobian_with_dirty_cols(2., &next, 1, &[0; 2], &mut changes)?;
+            assert!(lu.matches_unscaled(&next, 1));
+        }
         Ok(())
     }
 

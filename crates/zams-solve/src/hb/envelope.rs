@@ -180,19 +180,15 @@ impl Step<'_> {
 
     fn verified_charge(&self, x: &[Vec<Z>], gain: f64, n: usize) -> Result<Samples> {
         let (e, charge) = self.evaluate(x, gain, SampleMode::Verify)?;
-        let defect = scaled_peak(
-            &e.residual,
-            &e.scale,
-            &e.roundoff,
-            self.driven.system.omega,
-            VERIFY_RTOL,
-        );
+        let mut check = Verification::default();
+        let defect = check.measure(&e, self.driven.system.omega);
         if defect > 1. {
             let k = x.len() - 1;
             return Err(error(format!(
                 "HB envelope harmonic truncation at step {n}, K={k} (scaled defect {defect:e})"
             )));
         }
+        check.warn(format_args!("HB envelope step {n}"));
         Ok(charge)
     }
 

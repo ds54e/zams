@@ -50,6 +50,46 @@ fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} != {b}");
 }
 
+#[test]
+fn mx_exact_caps_keeps_eligible_couplings_only_when_requested() {
+    let deck = Deck::new(
+        "MX coupling between two unprobed drain nodes
+.model n nmos level=1 vto=0.3 kp=100u
+Vbias g 0 1
+Vin in 0 PWL(0 0 100p 0.2)
+Vsense ref 0 0
+Ma a g in 0 n l=150n w=10u
+Mb b g ref 0 n l=150n w=10u
+Ca a 0 98f
+Cb b 0 98f
+Cdust a b 2f
+.tran 10p 100p
+.end",
+    );
+    let run = |setting: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        let key = "ZAMS_MX_CCC_EXACT_CAPS";
+        cmd.env_remove(key);
+        if let Some(value) = setting {
+            cmd.env(key, value);
+        }
+        cmd.current_dir(&deck.0)
+            .args(["sim", "--netlist", "test.sp", "--preset", "mx"])
+            .args(["--probe", "i(vsense)"]);
+        output(cmd.output().unwrap())
+    };
+    // Probing either drain would itself protect Cdust from replacement.
+    // Only a two-terminal Cdust can pass the ramp to the sense branch.
+    let final_current = |csv: &str| {
+        let (_, current) = csv.lines().last().unwrap().split_once(',').unwrap();
+        current.parse::<f64>().unwrap()
+    };
+    let default = run(None);
+    assert_eq!(run(Some("0")), default);
+    assert_eq!(final_current(&default), 0.);
+    assert!(final_current(&run(Some("1"))) > 1e-6);
+}
+
 fn check_depth_error(src: &str, expected: &str) {
     let deck = Deck::new(src);
     let run = |threads| {

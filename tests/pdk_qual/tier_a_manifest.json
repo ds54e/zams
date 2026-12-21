@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "cmos_inverter",
+      "netlist": "decks/cmos_inverter.sp",
+      "probe": "v(in),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/cmos_inverter.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "ring_oscillator",
+      "netlist": "decks/ring_oscillator.sp",
+      "probe": "v(a),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/ring_oscillator.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "differential_pair",
+      "netlist": "decks/differential_pair.scs",
+      "probe": "v(dp),v(dm)",
+      "preset": "cx",
+      "golden_csv": "golden/differential_pair.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "mirror_ota",
+      "netlist": "decks/mirror_ota.sp",
+      "probe": "v(mirror),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/mirror_ota.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "diode_reference",
+      "netlist": "decks/diode_reference.sp",
+      "probe": "v(hi),v(lo),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/diode_reference.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "charge_pump",
+      "netlist": "decks/charge_pump.sp",
+      "probe": "v(fly),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/charge_pump.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "switched_cap",
+      "netlist": "decks/switched_cap.sp",
+      "probe": "v(sample),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/switched_cap.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "rlc_tank",
+      "netlist": "decks/rlc_tank.scs",
+      "probe": "v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/rlc_tank.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "coupled_inductor",
+      "netlist": "decks/coupled_inductor.sp",
+      "probe": "v(primary),v(secondary)",
+      "preset": "cx",
+      "golden_csv": "golden/coupled_inductor.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "adc_comparator",
+      "netlist": "decks/adc_comparator.sp",
+      "probe": "v(in),v(bit)",
+      "preset": "cx",
+      "golden_csv": "golden/adc_comparator.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "rc_ladder",
+      "netlist": "decks/rc_ladder.sp",
+      "probe": "v(near),v(far)",
+      "preset": "cx",
+      "golden_csv": "golden/rc_ladder.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "noise_filter",
+      "netlist": "decks/noise_filter.sp",
+      "probe": "v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/noise_filter.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "pll_charge_pump",
+      "netlist": "decks/pll_charge_pump.sp",
+      "probe": "v(ctrl),v(store)",
+      "preset": "cx",
+      "golden_csv": "golden/pll_charge_pump.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "sar_cdac",
+      "netlist": "decks/sar_cdac.sp",
+      "probe": "v(dac),v(clk),v(bit)",
+      "preset": "cx",
+      "golden_csv": "golden/sar_cdac.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "ldo_load_step",
+      "netlist": "decks/ldo_load_step.sp",
+      "probe": "v(gate),v(out)",
+      "preset": "cx",
+      "golden_csv": "golden/ldo_load_step.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "sample_hold",
+      "netlist": "decks/sample_hold.sp",
+      "probe": "v(in),v(hold)",
+      "preset": "cx",
+      "golden_csv": "golden/sample_hold.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "colpitts_startup",
+      "netlist": "decks/colpitts_startup.sp",
+      "probe": "v(tank),v(tap)",
+      "preset": "cx",
+      "golden_csv": "golden/colpitts_startup.csv",
+      "max_abs_v": 1e-06
+    },
+    {
+      "name": "differential_cascode",
+      "netlist": "decks/differential_cascode.sp",
+      "probe": "v(cas),v(dp),v(dm)",
+      "preset": "cx",
+      "golden_csv": "golden/differential_cascode.csv",
+      "max_abs_v": 1e-06
+    }
+  ]
+}

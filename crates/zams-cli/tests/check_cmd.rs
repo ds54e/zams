@@ -1,0 +1,653 @@
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use json::Json;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const DIVIDER: &str = "Divider
+Vin in 0 2
+R1 in out 1k
+R2 out 0 1k
+.tran 1n 2n
+.end
+";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = Self(test_dir::create("zams-check"));
+        dir.write("divider.sp", DIVIDER);
+        dir
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.0.join(name), content).unwrap();
+    }
+
+    fn invoke(&self, args: &[&str], code: i32) -> Output {
+        let result = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{args:?} {result:?}");
+        result
+    }
+
+    fn check(&self, args: &[&str], code: i32) -> String {
+        String::from_utf8(self.invoke(&[&["check"], args].concat(), code).stdout).unwrap()
+    }
+
+    fn reject(&self, args: &[&str]) {
+        let result = self.invoke(&[&["check"], args].concat(), 1);
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(result.stdout.is_empty(), "{args:?} {err}");
+        assert!(
+            err.starts_with("zams: ") && !err.contains("sim tstop="),
+            "{args:?} {err}"
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn check_help_lists_both_modes_and_gates() {
+    let dir = Fixture::new();
+    let overview = String::from_utf8(dir.invoke(&["--help"], 0).stdout).unwrap();
+    assert!(overview
+        .lines()
+        .any(|line| line.trim_start().starts_with("check ")));
+    let text = dir.check(&["--help"], 0);
+    assert_eq!(text, dir.check(&["-h"], 0));
+    for item in [
+        "zams check --manifest FILE",
+        "zams check --netlist FILE",
+        "--threads N",
+        "--determinism-threads 1,4",
+        "0 ULP",
+        "--json",
+        "--probe EXPR",
+        "--osdi PATH",
+        "--golden-csv FILE",
+        "--max-abs-v VOLTS",
+        "--preset cx|ax|mx",
+        "golden_csv",
+        "--incremental",
+        "--cache-dir DIR",
+        "--prefix-time SEC",
+        "--verify-cold",
+    ] {
+        assert!(text.contains(item), "missing {item} in {text}");
+    }
+}
+
+#[test]
+fn single_deck_default_probes_and_bad_probe() {
+    let dir = Fixture::new();
+    let output = dir.check(&["--netlist", "divider.sp"], 0);
+    assert!(output.contains("PASS divider") && output.contains("csv_sha256="));
+    let output = dir.check(
+        &["--netlist", "divider.sp", "--probe", "v(unknown)", "--json"],
+        1,
+    );
+    assert!(output.contains(r#""passed":false,"total":1,"failed":1"#));
+    assert!(output.contains(r#""status":"INCONCLUSIVE""#));
+    assert!(output.contains(r#""csv_sha256":null"#));
+}
+
+#[test]
+fn default_probes_match_sim_without_writing_deck_outputs() {
+    let dir = Fixture::new();
+    dir.write(
+        "control.sp",
+        &DIVIDER.replace(".end", ".control\nrun\nwrite out.raw\nquit\n.endc\n.end"),
+    );
+    dir.write("out.raw", "preserve me");
+    let csv = dir.invoke(
+        &[
+            "sim",
+            "--netlist",
+            "divider.sp",
+            "--probe",
+            "v(in),v(out),i(vin)",
+        ],
+        0,
+    );
+    let path = dir.0.join("expected.csv");
+    fs::write(&path, csv.stdout).unwrap();
+    let expected = zams_osdi::OsdiLibrary::file_sha256(&path).unwrap();
+    let text = dir.check(
+        &[
+            "--netlist",
+            "control.sp",
+            "--determinism-threads",
+            "1,2",
+            "--json",
+        ],
+        0,
+    );
+    assert!(
+        text.contains(&format!(r#""csv_sha256":"{expected}""#)),
+        "{text}"
+    );
+    assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":true"#));
+    assert_eq!(
+        fs::read_to_string(dir.0.join("out.raw")).unwrap(),
+        "preserve me"
+    );
+}
+
+#[test]
+fn determinism_matches_sim_csv_sha256_and_json_schema() {
+    let dir = Fixture::new();
+    let args = [
+        "--netlist",
+        "divider.sp",
+        "--probe",
+        "v(in),v(out)",
+        "--preset",
+        "ax",
+    ];
+    let csv = dir.invoke(&[&["sim"][..], &args].concat(), 0).stdout;
+    let path = dir.0.join("gold.csv");
+    fs::write(&path, csv).unwrap();
+    let digest = zams_osdi::OsdiLibrary::file_sha256(&path).unwrap();
+    let output = dir.invoke(
+        &[
+            &["check"][..],
+            &args,
+            &[
+                "--golden-csv",
+                "gold.csv",
+                "--max-abs-v",
+                "0",
+                "--determinism-threads",
+                "1,2",
+                "--json",
+            ],
+        ]
+        .concat(),
+        0,
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .matches("sim tstop=")
+            .count(),
+        2
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with(r#"{"schema_version":1,"#));
+    let report = json::parse(&text);
+    assert!(matches!(report["passed"], Json::True));
+    assert_eq!(report["total"].number(), 1.);
+    assert_eq!(report["failed"].number(), 0.);
+    let [case] = report["cases"].array() else {
+        panic!("{text}")
+    };
+    assert_eq!(case["name"].string(), "divider");
+    assert_eq!(case["status"].string(), "PASS");
+    assert_eq!(case["max_abs_error"].number(), 0.);
+    assert!(matches!(case["determinism_0_ulp"], Json::True));
+    assert_eq!(case["csv_sha256"].string(), digest);
+    assert!(case["wall_s"].number() >= 0.);
+}
+
+#[test]
+fn golden_columns_align_by_name_and_report_the_largest_error() {
+    let dir = Fixture::new();
+    dir.write(
+        "gold.csv",
+        "time_s,V(out),v(in)\n1e-9,1.0002,2\n2e-9,1,1.9992\n",
+    );
+    let args = [
+        "--netlist",
+        "divider.sp",
+        "--probe",
+        "v(in),v(out)",
+        "--golden-csv",
+        "gold.csv",
+    ];
+    let text = dir.check(&args, 0);
+    assert!(text.contains("PASS") && text.contains("max_abs_error="));
+    let text = dir.check(
+        &[
+            &args[..],
+            &[
+                "--max-abs-v",
+                "1e-4",
+                "--json",
+                "--determinism-threads",
+                "1,2",
+            ],
+        ]
+        .concat(),
+        1,
+    );
+    let report = json::parse(&text);
+    assert!(matches!(report["passed"], Json::False));
+    assert_eq!(report["failed"].number(), 1.);
+    let case = &report["cases"].array()[0];
+    assert_eq!(case["status"].string(), "FAIL");
+    assert!((case["max_abs_error"].number() - 8e-4).abs() < 1e-12);
+    assert!(matches!(case["determinism_0_ulp"], Json::True));
+}
+
+#[test]
+fn golden_grid_accepts_decimal_step_roundoff() {
+    let dir = Fixture::new();
+    dir.write("steps.sp", &DIVIDER.replace("1n 2n", "1n 4n"));
+    // The third print time is the product 3 * 1e-9, one ULP above 3e-9.
+    dir.write(
+        "steps.csv",
+        "time_s,v(out)\n1e-9,1\n2e-9,1\n3e-9,1\n4e-9,1\n",
+    );
+    let text = dir.check(&["--netlist", "steps.sp", "--golden-csv", "steps.csv"], 0);
+    assert!(text.contains("PASS steps"));
+}
+
+#[test]
+fn golden_sweep_coordinates_are_independent_of_voltage_tolerance_and_determinism() {
+    let dir = Fixture::new();
+    dir.write(
+        "sweep.sp",
+        &DIVIDER.replace("Vin in 0 2", ".step param level list 2 4\nVin in 0 {level}"),
+    );
+    let csv = "level,time_s,v(out)\n2,1e-9,1\n2,2e-9,1\n4,1e-9,2\n4,2e-9,2\n";
+    let args = [
+        "--netlist",
+        "sweep.sp",
+        "--golden-csv",
+        "sweep.csv",
+        "--determinism-threads",
+        "1,2",
+        "--json",
+    ];
+    dir.write("sweep.csv", csv);
+    dir.check(&args, 0);
+    dir.write("sweep.csv", &csv.replace("4,2e-9", "4.0001,2e-9"));
+    let text = dir.check(&args, 1);
+    assert!(text.contains(r#""status":"INCONCLUSIVE""#));
+    assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":true"#));
+}
+
+#[test]
+fn golden_grid_and_samples_fail_closed() {
+    let dir = Fixture::new();
+    for csv in [
+        "time_s,v(out)\n",
+        "time_s,v(out)\n1e-9,1\n",
+        "time_s,v(out)\n1e-9,1\n2e-9,1\n3e-9,1\n",
+        "time_s,v(out)\n1.5e-9,1\n2e-9,1\n",
+        "time_s,v(out)\n1e-9,1\n2e-9,NaN\n",
+        "time_s,v(out)\n1e-9,1\n2e-9,1,1\n",
+        "time_s,v(in)\n1e-9,1\n2e-9,1\n",
+        "time_s,v(out),v(out)\n1e-9,1,1\n2e-9,1,1\n",
+    ] {
+        dir.write("bad.csv", csv);
+        dir.check(
+            &[
+                "--netlist",
+                "divider.sp",
+                "--probe",
+                "v(out)",
+                "--golden-csv",
+                "bad.csv",
+            ],
+            1,
+        );
+    }
+}
+
+#[test]
+fn manifest_uses_relative_paths_preserves_order_and_continues_after_failure() {
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("cases")).unwrap();
+    dir.write(
+        "cases/native.scs",
+        "simulator lang=spectre
+supply (a 0) vsource dc=1
+load (a 0) resistor r=1k
+run tran step=1n stop=2n
+",
+    );
+    dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.01\n2e-9,1\n");
+    dir.write(
+        "cases/list.json",
+        r#"{"schema_version":1,"cases":[
+        {"name":"z","netlist":"../divider.sp","golden_csv":"tt.csv","max_abs_v":0.02},
+        {"name":"a\"b","netlist":"native.scs","probe":"v(a)","preset":"mx"}
+    ]}"#,
+    );
+    let args = ["--manifest", "cases/list.json", "--threads", "2", "--json"];
+    let text = dir.check(&args, 0);
+    assert!(text.contains(r#""passed":true,"total":2,"failed":0"#));
+    assert!(text.find(r#""name":"z""#).unwrap() < text.find(r#""name":"a\"b""#).unwrap());
+    assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":null"#));
+    dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.1\n2e-9,1\n");
+    let text = dir.check(&args, 1);
+    assert!(text.contains(r#""passed":false,"total":2,"failed":1"#));
+    assert!(text.contains(r#""name":"z","status":"FAIL""#));
+    assert!(text.contains(r#""name":"a\"b","status":"PASS""#));
+}
+
+#[test]
+fn manifest_rejects_invalid_later_cases_before_running_any() {
+    let dir = Fixture::new();
+    dir.write("ref.csv", "time_s,v(out)\n1e-9,1\n2e-9,1\n");
+    let args = ["--manifest", "list.json", "--json"];
+    for bad in [
+        r#"{"name":"first","netlist":"divider.sp"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","other":true}"#,
+        r#"{"name":"bad","netlist":"divider.sp","name":"other"}"#,
+        r#"{"name":"bad","netlist":"missing.sp"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","golden_csv":"missing.csv"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","max_abs_v":0.1}"#,
+        r#"{"name":"bad","netlist":"divider.sp","golden_csv":"ref.csv","max_abs_v":"0.1"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","golden_csv":"ref.csv","max_abs_v":-1}"#,
+        r#"{"name":"bad","netlist":"divider.sp","golden_csv":"ref.csv","max_abs_v":1e999}"#,
+        r#"{"name":"bad","netlist":"divider.sp","preset":"xx"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","probe":"v()"}"#,
+        r#"{"name":"bad","netlist":"divider.sp","probe":"v(out),V(OUT)"}"#,
+        r#"{"name":"bad"}"#,
+        r#"{"netlist":"divider.sp"}"#,
+    ] {
+        dir.write(
+            "list.json",
+            &format!(r#"{{"cases":[{{"name":"first","netlist":"divider.sp"}},{bad}]}}"#),
+        );
+        dir.reject(&args);
+    }
+    for text in [
+        "{}",
+        "{",
+        r#"{"cases":[]}"#,
+        r#"{"schema_version":2,"cases":[]}"#,
+        r#"{"cases":[{"name":"ok","netlist":"divider.sp"}],"extra":0}"#,
+        r#"{"cases":[{"name":"ok","netlist":"divider.sp"}]} trailing"#,
+    ] {
+        dir.write("list.json", text);
+        dir.reject(&args);
+    }
+}
+
+#[test]
+fn invalid_flags_do_not_run_a_partial_check() {
+    let dir = Fixture::new();
+    dir.reject(&[]);
+    dir.reject(&["--manifest", "missing.json"]);
+    for pair in [
+        ["--manifest", "other.json"],
+        ["--preset", "bad"],
+        ["--osdi", "missing.osdi"],
+        ["--max-abs-v", "NaN"],
+        ["--max-abs-v", "-1"],
+        ["--threads", "0"],
+        ["--threads", "21"],
+        ["--determinism-threads", "1"],
+        ["--determinism-threads", "1,1"],
+        ["--determinism-threads", "1,0"],
+        ["--determinism-threads", "1,21"],
+        ["--determinism-threads", "2,3"],
+        ["--determinism-threads", "1,"],
+        ["--json", "--json"],
+    ] {
+        dir.reject(&[&["--netlist", "divider.sp"][..], &pair].concat());
+    }
+}
+
+const INCREMENTAL: &[&str] = &["--incremental", "--cache-dir", "cache", "--json"];
+
+fn checkpoints(dir: &Fixture) -> Vec<PathBuf> {
+    fs::read_dir(dir.0.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zprefix"))
+        .collect()
+}
+
+#[test]
+fn incremental_reuses_only_the_unchanged_prefix_and_verifies_the_edited_csv() {
+    let dir = Fixture::new();
+    let deck = "RC transient
+.param resistance=1k
+Vin in 0 PWL(0 0 1n 1 6n 1 7n 0.5 10n 0.5)
+R1 in out {resistance}
+C1 out 0 1p
+.meas tran early find v(out) at=2n
+.tran 1n 10n
+.end
+";
+    let args = [
+        INCREMENTAL,
+        &[
+            "--netlist",
+            "rc.sp",
+            "--probe",
+            "v(in),v(out)",
+            "--prefix-time",
+            "4.25e-9",
+        ],
+    ]
+    .concat();
+    dir.write("rc.sp", deck);
+    let first = dir.check(&args, 0);
+    assert!(first.contains(r#""cache_hit":false"#), "{first}");
+    let files = checkpoints(&dir);
+    assert_eq!(files.len(), 1);
+    let original = fs::read(&files[0]).unwrap();
+
+    let edited = deck.replace("0.5", "0.25");
+    dir.write("rc.sp", &edited);
+    let verified = [&args[..], &["--verify-cold"]].concat();
+    let hit = dir.check(&verified, 0);
+    assert!(hit.contains(r#""cache_hit":true"#), "{hit}");
+    assert!(hit.contains(r#""verify_cold_0_ulp":true"#), "{hit}");
+    assert!(hit.contains(r#""status":"PASS""#));
+    let digest = |s: &str| s.split_once(r#""csv_sha256":""#).unwrap().1[..64].to_owned();
+    assert_ne!(digest(&first), digest(&hit));
+    assert_eq!(checkpoints(&dir), files);
+    assert_eq!(fs::read(&files[0]).unwrap(), original);
+    let warm = dir.check(&args, 0);
+    assert!(warm.contains(r#""cache_hit":true"#));
+    assert_eq!(digest(&warm), digest(&hit));
+    for output in [&hit, &warm] {
+        let speedup = output.split_once(r#""speedup_vs_cold":"#).unwrap().1;
+        assert!(speedup.split(',').next().unwrap().parse::<f64>().unwrap() > 0.);
+    }
+
+    for change in [
+        edited.replace("resistance=1k", "resistance=2k"),
+        edited.replace("1n 1", "1n 2"),
+    ] {
+        dir.write("rc.sp", &change);
+        let miss = dir.check(&verified, 0);
+        assert!(miss.contains(r#""cache_hit":false"#), "{miss}");
+        assert!(miss.contains(r#""verify_cold_0_ulp":true"#));
+        assert_ne!(digest(&miss), digest(&hit));
+    }
+    assert_eq!(checkpoints(&dir).len(), 3);
+}
+
+#[test]
+fn incremental_manifest_midpoint_and_explicit_cut_preserve_full_golden_csv() {
+    let dir = Fixture::new();
+    dir.write("gold.csv", "time_s,v(out)\n1e-9,1\n2e-9,1\n");
+    dir.write(
+        "list.json",
+        r#"{"cases":[
+        {"name":"auto","netlist":"divider.sp","golden_csv":"gold.csv","max_abs_v":0},
+        {"name":"early","netlist":"divider.sp","golden_csv":"gold.csv","prefix_time":5e-10},
+        {"name":"midpoint","netlist":"divider.sp","golden_csv":"gold.csv","prefix_time":1e-9}
+    ]}"#,
+    );
+    let args = [
+        INCREMENTAL,
+        &[
+            "--manifest",
+            "list.json",
+            "--determinism-threads",
+            "1,2",
+            "--verify-cold",
+        ],
+    ]
+    .concat();
+    let first = dir.check(&args, 0);
+    assert_eq!(first.matches(r#""cache_hit":false"#).count(), 2, "{first}");
+    assert_eq!(first.matches(r#""cache_hit":true"#).count(), 1);
+    assert_eq!(checkpoints(&dir).len(), 4);
+    let second = dir.check(&args, 0);
+    let report = json::parse(&second);
+    for case in report["cases"].array() {
+        assert!(matches!(case["cache_hit"], Json::True));
+        assert!(matches!(case["verify_cold_0_ulp"], Json::True));
+        assert!(matches!(case["determinism_0_ulp"], Json::True));
+        assert_eq!(case["max_abs_error"].number(), 0.);
+    }
+}
+
+#[test]
+fn incremental_mx_rejects_negative_reltol() {
+    let dir = Fixture::new();
+    dir.write(
+        "divider.sp",
+        &DIVIDER.replace(".end", ".options reltol=-1\n.end"),
+    );
+    // An explicit probe bypasses circuit construction during probe discovery.
+    let args = [
+        "check",
+        "--netlist",
+        "divider.sp",
+        "--probe",
+        "v(out)",
+        "--preset",
+        "mx",
+    ];
+    let output = dir.invoke(&[&args[..], INCREMENTAL].concat(), 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Newton tolerance"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(r#""status":"INCONCLUSIVE""#));
+}
+
+#[test]
+fn incremental_invalid_options_and_corrupt_checkpoint_fail_closed() {
+    let dir = Fixture::new();
+    let deck = ["--netlist", "divider.sp"];
+    for flag in [
+        &["--verify-cold"][..],
+        &["--cache-dir", "cache"],
+        &["--prefix-time", "1n"],
+        &["--incremental"],
+    ] {
+        dir.reject(&[&deck[..], flag].concat());
+    }
+    let args = [INCREMENTAL, &deck].concat();
+    for bad in ["0", "-1", "NaN"] {
+        dir.reject(&[&args[..], &["--prefix-time", bad]].concat());
+    }
+    dir.check(&[&args[..], &["--prefix-time", "2e-9"]].concat(), 1);
+    dir.check(&args, 0);
+    let file = checkpoints(&dir).pop().unwrap();
+    for path in [file.with_extension("zcheck"), file] {
+        fs::write(&path, b"incomplete").unwrap();
+        let miss = dir.check(&args, 0);
+        assert!(miss.contains(r#""cache_hit":false"#));
+        assert!(dir.check(&args, 0).contains(r#""cache_hit":true"#));
+    }
+}
+
+#[test]
+fn verify_cold_rejects_a_different_prefix_sample_even_with_valid_checksums() {
+    let dir = Fixture::new();
+    let args = [
+        INCREMENTAL,
+        &["--netlist", "divider.sp", "--probe", "v(out)"],
+    ]
+    .concat();
+    dir.check(&args, 0);
+    let path = checkpoints(&dir).pop().unwrap().with_extension("zcheck");
+    let mut entry = fs::read(&path).unwrap();
+
+    // Model a well-formed stale result. Move 1 V by one ULP and preserve
+    // the output checksum so only the independent cold run detects it.
+    let from = format!(",{:.17e}", 1_f64);
+    let to = format!(",{:.17e}", 1_f64.next_up());
+    let row = entry
+        .windows(from.len())
+        .position(|s| s == from.as_bytes())
+        .unwrap();
+    entry[row..row + from.len()].copy_from_slice(to.as_bytes());
+    entry.truncate(entry.len() - 64);
+    fs::write(&path, &entry).unwrap();
+    entry.extend(
+        zams_osdi::OsdiLibrary::file_sha256(&path)
+            .unwrap()
+            .as_bytes(),
+    );
+    fs::write(&path, entry).unwrap();
+
+    let text = dir.check(&[&args[..], &["--verify-cold"]].concat(), 1);
+    assert!(text.contains(r#""cache_hit":true"#), "{text}");
+    assert!(text.contains(r#""verify_cold_0_ulp":false"#));
+    assert!(text.contains(r#""status":"FAIL""#));
+}
+
+#[test]
+fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
+    let dir = Fixture::new();
+    dir.write(
+        "sweep.sp",
+        &DIVIDER.replace("Vin in 0 2", ".step param level list 2 4\nVin in 0 {level}"),
+    );
+    dir.write(
+        "list.json",
+        r#"{"prefix_time":5e-10,"cases":[
+            {"name":"sweep","netlist":"sweep.sp","probe":"v(out),i(vin)","preset":"mx"}
+        ]}"#,
+    );
+    let base = [
+        "--netlist",
+        "sweep.sp",
+        "--probe",
+        "v(out),i(vin)",
+        "--preset",
+        "mx",
+    ];
+    let csv = dir.invoke(&[&["sim"][..], &base].concat(), 0).stdout;
+    let reference = dir.0.join("sim.csv");
+    fs::write(&reference, csv).unwrap();
+    let expected = zams_osdi::OsdiLibrary::file_sha256(&reference).unwrap();
+
+    let manifest = [INCREMENTAL, &["--manifest", "list.json", "--verify-cold"]].concat();
+    let cold = dir.check(&manifest, 0);
+    assert!(cold.contains(r#""cache_hit":false"#));
+    assert_eq!(checkpoints(&dir).len(), 2);
+    let hit = dir.check(
+        &[
+            INCREMENTAL,
+            &base,
+            &["--prefix-time", "5e-10", "--verify-cold"],
+        ]
+        .concat(),
+        0,
+    );
+    assert!(hit.contains(r#""cache_hit":true"#), "{hit}");
+    assert!(hit.contains(r#""verify_cold_0_ulp":true"#), "{hit}");
+    assert!(
+        hit.contains(&format!(r#""csv_sha256":"{expected}""#)),
+        "{hit}"
+    );
+    let changed = dir.check(&[&manifest[..], &["--prefix-time", "1e-9"]].concat(), 0);
+    assert!(changed.contains(r#""cache_hit":false"#));
+    assert_eq!(checkpoints(&dir).len(), 4);
+}

@@ -73,6 +73,22 @@ pub(crate) struct MxParas {
     pub entries: *const *mut MxHot,
 }
 
+/// Host-only key for a SKY130 first-order tangent. Generations are local
+/// to one arena and identify the original full evaluation across hits and
+/// matching bypass restores. They do not imply host Jacobian residency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MxAffineAnchor {
+    /// External drain, gate, source and bulk voltages in descriptor order.
+    pub external: [f64; 4],
+    /// Maximum source-relative motion in volts. Internal pins, limiter
+    /// history, orientation and curvature must also pass the hit test.
+    pub radius: f64,
+    /// Bit 0 selects internal drain, bit 1 internal source.
+    pub layout: u8,
+    pub gmin: f64,
+    pub generation: u64,
+}
+
 // ZAMS_OSDI_MX_HOT_V1. All fields are plain numbers, never native pointers.
 // A zero capability byte revokes the mirror without touching cold coefficients.
 #[repr(C, align(64))]

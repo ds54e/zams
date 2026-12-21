@@ -11,7 +11,9 @@ use std::{
 };
 use zams_api::{PhysTime, SvTick};
 use zams_cli::xwf2;
-use zams_solve::{fnv1a, BridgeCheckpoint, Logic, FNV_OFFSET};
+use zams_solve::{
+    fnv1a, incremental_cache::DigitalCheckpointEnvelope, BridgeCheckpoint, Logic, FNV_OFFSET,
+};
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
 const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
@@ -324,6 +326,38 @@ fn blob(out: &mut File, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// A live --event controller is restored by replaying its Wire through the
+// pending ACK. Standalone runners supply opaque save_state bytes instead.
+// This overlong zero cannot begin a legacy OPEN (see transcript::Wire).
+const DIGITAL: &[u8] = b"\x80\0D1";
+const WIRE_PROTOCOL: u32 = 1;
+const OVERHEAD: usize = DIGITAL.len() + DigitalCheckpointEnvelope::HEADER_LEN;
+
+fn save_state(out: &mut File, events: impl io::BufRead, wire: &Wire) -> Result<()> {
+    let state = wire.bytes();
+    let header = DigitalCheckpointEnvelope::replay_header(WIRE_PROTOCOL, events, state)?;
+    out.write_all(&((OVERHEAD + state.len()) as u64).to_le_bytes())?;
+    out.write_all(DIGITAL)?;
+    out.write_all(&header)?;
+    out.write_all(state)?;
+    Ok(())
+}
+
+fn load_state(mut bytes: Vec<u8>, events: impl io::BufRead) -> Result<Wire> {
+    if let Some(envelope) = bytes.strip_prefix(DIGITAL) {
+        let (header, state) = envelope
+            .split_at_checked(DigitalCheckpointEnvelope::HEADER_LEN)
+            .ok_or("truncated digital checkpoint")?;
+        if header != DigitalCheckpointEnvelope::replay_header(WIRE_PROTOCOL, events, state)? {
+            return Err("inconsistent digital checkpoint or event journal".into());
+        }
+        bytes.drain(..OVERHEAD);
+    }
+    // Earlier portable images contain the raw transcript. They still go
+    // through the full frame-by-frame replay and host event hash checks.
+    Ok(Wire::from_checkpoint(bytes))
+}
+
 // Capture sealed solver state before reserve. The recording prefixes stay unchanged
 // until the resulting ACK completes the wire journal and fixes the image size.
 pub(super) struct Staged {
@@ -361,20 +395,23 @@ impl Staged {
             self.out.stream_position()?,
             wave_len,
             event_len,
-            save.wire.bytes().len() as u64,
+            (OVERHEAD + save.wire.bytes().len()) as u64,
         )?;
         self.out.write_all(&wave_len.to_le_bytes())?;
         files
             .wave
             .snapshot(File::open(files.wave_path)?, &mut self.out)?;
         self.out.write_all(&event_len.to_le_bytes())?;
+        let start = self.out.stream_position()?;
         if io::copy(&mut (&mut events).take(event_len), &mut self.out)? != event_len
             || events.read(&mut [0])? != 0
         {
             return Err("event prefix size changed during copy".into());
         }
-        blob(&mut self.out, save.wire.bytes())?;
         let image = self.dir.0.join("image");
+        let mut snapshot = File::open(&image)?;
+        let sealed = part(&mut snapshot, start..start + event_len)?;
+        save_state(&mut self.out, BufReader::new(sealed), &save.wire)?;
         let hash = digest(BufReader::new(File::open(&image)?))?;
         self.out.write_all(hash.as_bytes())?;
         fs::hard_link(image, &save.path)?;
@@ -470,6 +507,7 @@ impl Replay {
         }
         let mut bytes = vec![];
         part(&mut image, journal)?.read_to_end(&mut bytes)?;
+        let wire = load_state(bytes, BufReader::new(part(&mut image, events.clone())?))?;
         // Old named-deck images used the unmodified seed and solver config.
         // Select their configuration before constructing the destination bridge.
         let named_islands = read_bytes::<1>(&mut part(&mut image, host.clone())?)?[0] & 4 != 0;
@@ -481,7 +519,7 @@ impl Replay {
             bridge,
             wave,
             events,
-            wire: Wire::from_checkpoint(bytes),
+            wire,
             temp,
         })
     }

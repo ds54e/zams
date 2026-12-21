@@ -238,7 +238,8 @@ fn ngspice47_meyer_ac_from_accumulation_through_saturation() {
         (1.2, 1., 0., 2.3020958664599993e-14, 0.),
     ] {
         for (kind, sign) in [(MosType::Nmos, 1.), (MosType::Pmos, -1.)] {
-            let m = model(kind);
+            let mut m = model(kind);
+            m.xqc = 1.; // Request the reciprocal ngspice-47 Meyer AC stamp.
             for (d, s) in [(0, 2), (2, 0)] {
                 let mut x = [0., sign * vg, 0., 0.];
                 x[d] = sign * vd;

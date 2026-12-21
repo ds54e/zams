@@ -595,6 +595,14 @@ impl Params {
             Ok(default.into())
         }
     }
+    fn pac_phasor(&mut self) -> Result<Option<String>> {
+        if !self.contains("pacmag") && !self.contains("pacphase") {
+            return Ok(None);
+        }
+        let mag = self.optional("pacmag", "1")?;
+        let phase = self.optional("pacphase", "0")?;
+        Ok(Some(format!("mag={mag} phase={phase}")))
+    }
     pub(super) fn finish(self) -> Result<()> {
         if let Some(k) = self.0.keys().next() {
             return Err(format!("unsupported Spectre parameter {k}").into());
@@ -1162,8 +1170,27 @@ impl Declarations {
         z0: &str,
         dc: &str,
     ) -> String {
+        self.port_with_pac(name, pins, number, z0, dc, None)
+    }
+
+    fn port_with_pac(
+        &mut self,
+        name: &str,
+        pins: &str,
+        number: Option<&str>,
+        z0: &str,
+        dc: &str,
+        pac: Option<String>,
+    ) -> String {
         let tag = self.grid_name("port");
-        self.grid_card = Some(format!(".model {tag} __cli_port"));
+        let mut model = format!(".model {tag} __cli_port");
+        if let Some(phasor) = pac {
+            self.pac_sources
+                .insert(tag.clone(), name.to_ascii_lowercase());
+            model.push(' ');
+            model.push_str(&phasor);
+        }
+        self.grid_card = Some(model);
         self.device = Some(super::Device::Port);
         let number = number.map(|n| format!("num={n}")).unwrap_or_default();
         format!(
@@ -1846,8 +1873,12 @@ impl Declarations {
                             return Err(format!("unsupported port type {ty}").into());
                         }
                     }
+                    if p.contains("pacdbm") {
+                        return Err(format!("{name}: RF port pacdbm is unsupported. Use pacmag in open-circuit volts and pacphase in degrees.").into());
+                    }
+                    let pac = p.pac_phasor()?;
                     p.finish()?;
-                    return spice(self.port_instance(name, pins, number.as_deref(), &z0, &dc));
+                    return spice(self.port_with_pac(name, pins, number.as_deref(), &z0, &dc, pac));
                 }
                 if *master == "iprobe" {
                     if !rest.is_empty() || pins.split_whitespace().count() != 2 {
@@ -1934,9 +1965,7 @@ impl Declarations {
                     }
                 }
                 let internal = self.name(name, master.chars().next().unwrap());
-                if p.0.contains_key("pacmag") || p.0.contains_key("pacphase") {
-                    let mag = p.optional("pacmag", "1")?;
-                    let phase = p.optional("pacphase", "0")?;
+                if let Some(phasor) = p.pac_phasor()? {
                     let tag = self.grid_name("pac_source");
                     let source = if self.device.is_some() {
                         name.to_ascii_lowercase()
@@ -1944,7 +1973,7 @@ impl Declarations {
                         internal.clone()
                     };
                     self.pac_sources.insert(tag.clone(), source);
-                    self.grid_card = Some(format!(".model {tag} grid mag={mag} phase={phase}"));
+                    self.grid_card = Some(format!(".model {tag} grid {phasor}"));
                 }
                 p.finish()?;
                 spice(format!("{internal} {pins} {wave}{ac}{multiplier}"))

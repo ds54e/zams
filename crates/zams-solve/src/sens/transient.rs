@@ -37,6 +37,31 @@ impl ParameterStencil<false> {
 }
 
 impl Circuit {
+    /// Start a mismatch trial at the explicit SIN operating biases. Restore
+    /// the analytic drives and project onto the outgoing equations at fixed
+    /// charge. The jump starts a fresh interval, so callers must differentiate
+    /// the complete trial (including this initialization) with paired solves.
+    pub fn start_sine_mismatch(mut self, config: crate::Config) -> Result<crate::Simulator> {
+        let core = std::sync::Arc::make_mut(&mut self.core);
+        let mut drives = Vec::new();
+        for (i, (_, _, source)) in core.sources.iter_mut().enumerate() {
+            let Some(&Some(bias)) = core.source_bias.get(i) else {
+                continue;
+            };
+            if matches!(source, Source::Analytic(w) if w.hb_sin_parameters(w.max_frequency()).is_some())
+            {
+                drives.push((i, std::mem::replace(source, Source::Dc(bias))));
+            }
+        }
+        let mut sim = crate::Simulator::new(self, config, vec![], true)?;
+        let core = std::sync::Arc::make_mut(&mut sim.circuit.core);
+        for (i, source) in drives {
+            core.sources[i].2 = source;
+        }
+        sim.jump()?;
+        Ok(sim)
+    }
+
     /// Private rows of one diode in assembly order, for pairing an isolated
     /// transient stamp with the same instance in a full circuit. Each series
     /// resistor introduces an intrinsic anode and, for a stiff link, a KVL
@@ -109,12 +134,24 @@ impl Circuit {
                 let exact = self.core.named_sources.get(&key);
                 let bare = key
                     .strip_suffix(".dc")
+                    .or_else(|| key.strip_suffix(".offset"))
                     .and_then(|n| self.core.named_sources.get(n));
                 if let Some(src) = unique(exact.into_iter().chain(bare), name)? {
-                    let (p, n, ref src) = self.core.sources[src.index];
-                    let Source::Dc(value) = *src else {
-                        return Err(unknown());
+                    let (p, n, ref source) = self.core.sources[src.index];
+                    let offset = exact.is_none() && key.ends_with(".offset");
+                    let value = match source {
+                        Source::Dc(value) if !offset => *value,
+                        Source::Analytic(w)
+                            if offset || self.core.explicit_bias(src.index).is_none() =>
+                        {
+                            w.hb_sin_parameters(w.max_frequency())
+                                .ok_or_else(unknown)?
+                                .offset
+                        }
+                        _ => return Err(unknown()),
                     };
+                    // VO shifts the whole waveform by one unit, including the
+                    // initial bias when the waveform supplies it.
                     let rows = (self.residual_row(p), self.residual_row(n));
                     for (_, _, _, w) in samples {
                         derivative += contract(w, rows, -1., 0.);

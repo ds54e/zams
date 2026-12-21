@@ -462,3 +462,23 @@ fn qpac_and_qpxf_accept_an_expanded_orbit() -> Result<()> {
     assert_eq!(pxf.points[center].gains[0], ONE * 2.);
     Ok(())
 }
+
+#[test]
+fn qp_conversion_rejects_overflowing_bias_and_invalid_signed_index() -> Result<()> {
+    let f = mixer(true, 0.)?;
+    let c = &f.circuit;
+    let drive = c.ac_rhs(Some("probe"))?;
+    let mut orbit = c.harmonic_balance_qp(F1, F2, DIAMOND)?;
+    let original = orbit.harmonics[1][f.input.0];
+    orbit.harmonics[1][f.input.0] = Z::new(f64::MAX, 0.);
+    let err = c.hb_qpac(&orbit, CENTER, &drive).unwrap_err();
+    assert!(
+        err.to_string().contains("non-finite HB phase state"),
+        "{err}"
+    );
+    orbit.harmonics[1][f.input.0] = original;
+    orbit.indices[1] = (1, i32::MIN);
+    assert!(c.hb_qpac(&orbit, CENTER, &drive).is_err());
+    assert!(!orbit.signed_indices().any(|(_, b)| b == i32::MIN));
+    Ok(())
+}

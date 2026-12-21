@@ -1326,12 +1326,18 @@ impl BoundLayout {
         // Spend the shared budget on the smallest couplings first. Keep
         // the order of all surviving cards (including TICER inputs) intact.
         let mut candidates = Vec::new();
+        // Keep the before/after profile comparable when measuring MX with
+        // the original two-terminal capacitors instead of grounded shunts.
+        let exact_caps = std::env::var("ZAMS_MX_CCC_EXACT_CAPS").as_deref() == Ok("1");
         for &(e, c) in passives.iter() {
             let (a, b) = (e.nodes[0].as_str(), e.nodes[1].as_str());
             if e.kind != 'c' || a == b || is_spice_ground(a) || is_spice_ground(b) {
                 continue;
             }
             stats.coupling_caps += 1;
+            if exact_caps {
+                continue;
+            }
             let (Some(left), Some(right)) = (nodes.get(a), nodes.get(b)) else {
                 continue;
             };

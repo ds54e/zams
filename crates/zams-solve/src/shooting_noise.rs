@@ -72,7 +72,7 @@ impl WhiteSample<'_> {
     ) -> f64 {
         let mut gain = self.drive.gain(circuit, source, weights);
         if let Drive::Harmonic(_, fraction) = self.drive {
-            return fraction * psd * gain.value().norm2();
+            return Self::weighted_power(fraction, psd, gain.value());
         }
         let mut width = self.width;
         if let Some(node) = self.shared {
@@ -83,7 +83,18 @@ impl WhiteSample<'_> {
                 }
             }
         }
-        (period / width) * psd * gain.value().norm2()
+        Self::weighted_power(period / width, psd, gain.value())
+    }
+
+    fn weighted_power(weight: f64, psd: f64, gain: Complex64) -> f64 {
+        let density = weight * psd;
+        let square = gain.norm2();
+        if density.is_normal() && square.is_normal() {
+            return density * square;
+        }
+        // Avoid losing a representable result to either intermediate.
+        let amplitude = (gain * psd.sqrt()) * weight.sqrt();
+        amplitude.norm2()
     }
 }
 
@@ -389,11 +400,22 @@ impl<'a> Projection<'a> {
                         .zip(&phases)
                         .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
                 };
-                power += PowerLaw {
-                    pwr: gain.norm2(),
-                    exp: trace.exp,
-                }
-                .density(f)?;
+                let pwr = gain.norm2();
+                power += if pwr.is_normal() || gain == Complex64::default() {
+                    PowerLaw {
+                        pwr,
+                        exp: trace.exp,
+                    }
+                    .density(f)?
+                } else {
+                    // Scale the amplitude first when its square is out of range.
+                    PowerLaw {
+                        pwr: gain.abs(),
+                        exp: trace.exp * 0.5,
+                    }
+                    .density(f)?
+                    .powi(2)
+                };
             }
         }
         Ok((thermal, power))
@@ -422,25 +444,48 @@ impl AutonomousOrbit {
         }
         // Convert integrated timing to fractional frequency (divide by T),
         // then integrate to phase with amplitude gain f0 / offset.
-        let scale = (shot.period.recip().powi(2) / offset_hz).powi(2);
         let (thermal, flicker) = projection.fold(offset_hz, 0.)?;
-        let flicker_phase_psd = flicker * scale;
-        let phase_psd = thermal * scale + flicker_phase_psd;
-        if !phase_psd.is_finite() {
-            return Err(error("non-finite shooting phase noise"));
-        }
-        Ok(HbPhaseNoisePoint {
-            phase_psd,
-            flicker_phase_psd,
-            l_dbc_per_hz: 10. * (phase_psd * 0.5).log10(),
-        })
+        shooting_phase_noise(shot.period, offset_hz, thermal, flicker)
     }
+}
+
+fn shooting_phase_noise(
+    period: f64,
+    offset_hz: f64,
+    thermal: f64,
+    flicker: f64,
+) -> Result<HbPhaseNoisePoint> {
+    let f0 = period.recip();
+    let square = f0.powi(2);
+    let gain = if square.is_normal() {
+        square / offset_hz
+    } else {
+        (f0 / offset_hz) * f0
+    };
+    let colored = HbPhaseNoisePoint::scale_power(flicker, gain);
+    HbPhaseNoisePoint::from_psd(
+        HbPhaseNoisePoint::scale_power(thermal, gain) + colored,
+        colored,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config};
+
+    #[test]
+    fn phase_noise_retains_finite_power_at_extreme_offsets() -> Result<()> {
+        let point = shooting_phase_noise(1., 1e-200, 1e-300, 2e-300)?;
+        assert!((point.phase_psd / 3e100 - 1.).abs() < 1e-14);
+        assert!((point.flicker_phase_psd / 2e100 - 1.).abs() < 1e-14);
+        let tiny = shooting_phase_noise(1., 1., f64::from_bits(1), 0.)?;
+        assert!(tiny.l_dbc_per_hz.is_finite());
+        let silent = shooting_phase_noise(1., f64::from_bits(1), 0., 0.)?;
+        assert_eq!(silent.phase_psd, 0.);
+        assert_eq!(silent.l_dbc_per_hz, f64::NEG_INFINITY);
+        Ok(())
+    }
 
     fn clipped_mesh_noise(source: impl Fn(Node, f64) -> NoiseSource) -> Result<f64> {
         let run = |osdi_workers| {
@@ -478,6 +523,18 @@ mod tests {
         assert_eq!(power.to_bits(), run(20)?.to_bits());
         // Undo the common RC transfer at the output frequency.
         Ok(power * (1. + 0.25_f64.powi(2)))
+    }
+
+    #[test]
+    fn white_density_and_coherent_gain_can_have_opposite_extreme_scales() -> Result<()> {
+        for (weight, psd, expected) in [(1e-180, 1e300, 1e-60), (1e180, 1e-300, 1e60)] {
+            let power = clipped_mesh_noise(|out, _| NoiseSource {
+                rows: vec![(out, weight)],
+                spectrum: NoiseSpectrum::White(psd),
+            })?;
+            assert!((power / expected - 1.).abs() < 1e-12, "{power:e}");
+        }
+        Ok(())
     }
 
     fn sideband_power() -> f64 {

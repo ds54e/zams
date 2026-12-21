@@ -128,6 +128,42 @@ impl SlotGroups {
         groups
     }
 
+    #[cfg(test)]
+    fn apply_rows(
+        &self,
+        rhs: &mut [f64],
+        cache: &mut PartCache,
+        clean: Option<&[ReducedSummary]>,
+        value: impl Fn(usize) -> f64,
+    ) {
+        let (mut start, mut mask) = (0, 0);
+        for (&(row, end, stop), saved) in self.ends.iter().zip(&mut cache.slots) {
+            let seed_bits = rhs[row].to_bits();
+            if saved.seed_bits == seed_bits
+                && clean.is_some_and(|s| {
+                    self.masks[mask..stop]
+                        .iter()
+                        .all(|&(i, bits)| s[i].rhs_mask & bits == bits)
+                })
+            {
+                rhs[row] = f64::from_bits(saved.result_bits);
+            } else {
+                // Unlike Matrix::add, the scalar RHS adds both signs of zero.
+                let mut sum = rhs[row];
+                for i in start..end {
+                    sum += value(i);
+                }
+                rhs[row] = sum;
+                *saved = SlotCache {
+                    seed_bits,
+                    result_bits: sum.to_bits(),
+                };
+            }
+            start = end;
+            mask = stop;
+        }
+    }
+
     fn apply(
         &self,
         entries: &mut [(usize, f64)],
@@ -367,6 +403,7 @@ impl ReducedScatter {
         summaries: &[ReducedSummary],
         k_bits: u64,
         cache: &mut ScatterCache,
+        dispatch: Option<&mut shadow::Dispatch>,
     ) -> Result<()> {
         enum Job<'a> {
             Rows(&'a Writes<RhsOp>, &'a mut [f64]),
@@ -402,7 +439,7 @@ impl ReducedScatter {
             .zip(&self.groups)
             .zip(&mut cache.parts)
             .map(|(((ops, part), group), cache)| Job::Slots(ops, part, group, cache));
-        sticky_jobs(rows.chain(slots), workers, |job| {
+        let run = |job| {
             match job {
                 Job::Rows(Writes::Compact(ops), part) => {
                     for op in ops {
@@ -440,7 +477,13 @@ impl ReducedScatter {
                 }
             }
             Ok(())
-        })?;
+        };
+        let jobs = rows.chain(slots);
+        if let Some(dispatch) = dispatch {
+            dispatch.scatter(jobs, workers, run)?;
+        } else {
+            sticky_jobs(jobs, workers, run)?;
+        }
         if !jac.is_empty() {
             cache.k_bits = Some(k_bits);
             #[cfg(test)]
@@ -1498,6 +1541,79 @@ impl Colors {
 }
 
 #[test]
+fn rhs_cache_requires_every_writer_and_bit_identical_seed() {
+    let ops = Writes::Compact(vec![
+        RhsOp {
+            row: 0,
+            device: 0,
+            index: 0,
+        },
+        RhsOp {
+            row: 0,
+            device: 1,
+            index: 0,
+        },
+        RhsOp {
+            row: 0,
+            device: 16,
+            index: 0,
+        },
+        RhsOp {
+            row: 1,
+            device: 1,
+            index: 1,
+        },
+    ]);
+    let Writes::Compact(ops) = ops else {
+        unreachable!()
+    };
+    let groups = SlotGroups::new(&Writes::Compact(
+        ops.into_iter()
+            .map(|op| JacOp {
+                device: op.device,
+                slot: op.row,
+                index: op.index,
+            })
+            .collect(),
+    ));
+    let mut cache = PartCache {
+        slots: vec![SlotCache::default(); 2],
+        ..Default::default()
+    };
+    let mut s = [ReducedSummary::default(); 2];
+    let seed = [0.5, -0.];
+    let mut rhs = seed;
+    let values = [1e20, -1e20, 3., -0.];
+    groups.apply_rows(&mut rhs, &mut cache, None, |i| values[i]);
+    assert!(same_state(&rhs, &[3., -0.]));
+    for chunk in &mut s {
+        chunk.rhs_mask = u16::MAX;
+    }
+    rhs = seed;
+    groups.apply_rows(&mut rhs, &mut cache, Some(&s), |_| {
+        panic!("clean RHS reread")
+    });
+    assert!(same_state(&rhs, &[3., -0.]));
+    s[1].rhs_mask = 0;
+    rhs = seed;
+    let visits = std::cell::Cell::new(0);
+    groups.apply_rows(&mut rhs, &mut cache, Some(&s), |i| {
+        assert_eq!(i, visits.get());
+        visits.set(i + 1);
+        [1e20, -1e20, 4.][i]
+    });
+    assert_eq!(visits.get(), 3);
+    assert!(same_state(&rhs, &[4., -0.]));
+    s[1].rhs_mask = 1;
+    rhs = [0.5, 0.];
+    groups.apply_rows(&mut rhs, &mut cache, Some(&s), |i| {
+        assert_eq!(i, 3);
+        -0.
+    });
+    assert!(same_state(&rhs, &[4., 0.]));
+}
+
+#[test]
 fn fully_frozen_scatter_requires_every_real_lane() {
     let mut summaries = [ReducedSummary::default(); 2];
     summaries[0].frozen_mask = u16::MAX;
@@ -1658,6 +1774,7 @@ fn compact_and_wide_reduced_writes_preserve_order_and_signed_zero() -> Result<()
                 &[ReducedSummary::default()],
                 0,
                 &mut ScatterCache::default(),
+                None,
             )?;
             assert!(same_state(&expected, &rhs));
             assert!(same_state(

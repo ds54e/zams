@@ -556,6 +556,174 @@ fn mx_overwrite_matches_additive_across_restores_and_misses() -> Result<()> {
     Ok(())
 }
 
+// Exercise the complete V1 callback with the Rust hot extension disabled.
+fn native_mx_library(dir: &std::path::Path) -> Result<Arc<OsdiLibrary>> {
+    let copy = crate::mock::build_dir();
+    std::fs::copy(dir.join("bsim4_ecl.osdi"), copy.join("bsim4_ecl.osdi")).unwrap();
+    let mut native = Arc::into_inner(mx_library(&copy)?).unwrap();
+    native.mx_hot = false;
+    Ok(Arc::new(native))
+}
+
+fn mx_access_arena(lib: &Arc<OsdiLibrary>, layout: u8, polarity: i32) -> Result<OsdiArena> {
+    let mut b = lib.instance("bsim4_ecl")?;
+    b.set_int_param(ParamScope::Model, "type", polarity)?;
+    b.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+    b.set_real_param(ParamScope::Model, "rsh", 12.5)?;
+    b.set_real_param(
+        ParamScope::Instance,
+        "nrd",
+        if layout & 1 != 0 { 0.75 } else { 0. },
+    )?;
+    b.set_real_param(
+        ParamScope::Instance,
+        "nrs",
+        if layout & 2 != 0 { 1.25 } else { 0. },
+    )?;
+    b.setup(300.15, &[0, 1, 2, 3], 4)
+}
+
+fn check_mx_taylor_batch(stamp: BatchStamp, limiting: u32) -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let setup = |lib: Arc<OsdiLibrary>| {
+        (0..OsdiArena::BATCH_WIDTH + 4)
+            .map(|i| mx_access_arena(&lib, (i % 4) as u8, 1))
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut hot = setup(mx_library(dir)?)?;
+    let mut native = setup(native_mx_library(dir)?)?;
+    let mut bindings = Vec::new();
+    for a in &hot {
+        let mut rows = vec![0; a.active_nodes()];
+        for (&row, index) in a
+            .scatter
+            .node_mapping
+            .iter()
+            .zip([0, 1, 2, 3, 0, 2, 1, 1, 3, 4, 5])
+        {
+            rows[row as usize] = index;
+        }
+        bindings.push(rows);
+    }
+    // First warm every layout, then run an all-hit call. Finally force
+    // one native miss between direct and speculative hits in a full run.
+    for step in 0..3 {
+        let request = if step == 0 {
+            MappedStamp::Newton.into()
+        } else {
+            stamp
+        };
+        if step == 2 {
+            bindings[4][1] = 6;
+        }
+        let x = [
+            0.413,
+            0.73 + f64::from(step) * 1e-7,
+            -0.,
+            -0.12,
+            -0.13,
+            -0.14,
+            0.93,
+        ];
+        let run = |arenas: &mut [OsdiArena]| -> Result<_> {
+            let mut observed = Vec::new();
+            OsdiArena::eval_batch_bits_impl(
+                arenas.iter_mut().enumerate(),
+                &x,
+                |i| Ok(&bindings[i]),
+                0.,
+                ANALYSIS_TRAN | EVAL_BYPASS_MX | if step == 0 { 0 } else { limiting },
+                1e-12,
+                request,
+                BatchPolicy::Berkeley,
+                |i, out, bits| {
+                    assert_eq!(i, observed.len());
+                    if step != 0 && !(step == 2 && i == 4) {
+                        let jac = matches!(stamp.0, MappedStamp::Newton);
+                        let extra = if jac {
+                            RET_ANCHOR_HIT | RET_UNCHANGED_JAC
+                        } else {
+                            0
+                        };
+                        assert_eq!(bits, RET_TAYLOR | RET_JAC_RESIDENT | extra);
+                        assert_eq!((out.jr.is_empty(), out.jq.is_empty()), (!jac, !jac));
+                    } else {
+                        assert_eq!(bits & RET_TAYLOR, 0);
+                    }
+                    observed.push((bits, crate::mock::fingerprint(out)));
+                },
+            )?;
+            assert_eq!(observed.len(), arenas.len());
+            for ((bits, data), a) in observed.iter_mut().zip(arenas) {
+                assert_eq!(*bits, a.last_eval_bits());
+                data.extend(
+                    a.state_slice()
+                        .iter()
+                        .chain(a.storage.values(a.prev_solve()))
+                        .map(|v| v.to_bits()),
+                );
+                data.extend(a.take_bsim4_hits());
+            }
+            Ok(observed)
+        };
+        assert_eq!(run(&mut hot)?, run(&mut native)?, "step {step}");
+        if step == 0 {
+            for (i, a) in hot.iter().enumerate() {
+                assert_eq!(a.mx_hot_affine_anchor().unwrap().layout, (i % 4) as u8);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mx_residual_taylor_matches_native_zero_ulp_all_layouts() -> Result<()> {
+    check_mx_taylor_batch(MappedStamp::FastResidual, ENABLE_LIM)
+}
+
+#[test]
+fn mx_resident_newton_taylor_matches_native_zero_ulp_all_layouts() -> Result<()> {
+    check_mx_taylor_batch(MappedStamp::Newton.into(), 0)
+}
+
+#[test]
+fn mx_abandoned_taylor_preserves_replay_and_resident_slots() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let mut a = mx_arena(dir)?;
+    let newton = MappedStamp::Newton.into();
+    let mut x = [0.413, 0.73, -0., -0.12, -0.12, -0.13, -0.14];
+    let (original, _) = probe(&mut a, &x, newton, 0)?;
+    let saved = a.snapshot_states();
+    // Slot zero is inactive in layout 0. A clear or reload of either
+    // resident matrix would replace the marker with positive zero.
+    assert_eq!(a.mx_hot_affine_anchor().unwrap().layout, 0);
+    for target in a.model().layout.jac {
+        a.storage.values_mut(target)[0] = -0.;
+    }
+    // Stage behind a native lane and abandon the tail as on callback error.
+    let mut moved = x;
+    moved[1] += 1e-7;
+    a.prepare_local(&moved)?;
+    a.clear_input_suffix();
+    assert!(matches!(
+        a.mx_predict(EvalMode::Residuals, ANALYSIS_TRAN, 1e-12, true),
+        Ok(mx_hot::Prediction::StagedTaylor)
+    ));
+    assert!(same_state(a.state_slice(), saved.state_values()));
+    assert_eq!(probe(&mut a, &x, newton, 0)?.0, original);
+    assert_ne!(a.last_eval_bits() & RET_DORMANT_EXACT, 0);
+
+    for stamp in [MappedStamp::FastResidual, newton] {
+        x[1] += 1e-7;
+        probe(&mut a, &x, stamp, 0)?;
+        assert_ne!(a.last_eval_bits() & RET_TAYLOR, 0);
+        for target in a.model().layout.jac {
+            assert_eq!(a.storage.values(target)[0].to_bits(), (-0_f64).to_bits());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn mx_rust_matches_c_all_access_layouts_and_polarities() -> Result<()> {
     let Some(dir) = fixtures() else { return Ok(()) };
@@ -563,33 +731,15 @@ fn mx_rust_matches_c_all_access_layouts_and_polarities() -> Result<()> {
     assert!(hot.mx_hot);
     assert_eq!(align_of::<MxHot>(), 64);
     assert_eq!(size_of::<MxHot>(), 1216);
-    let copy = crate::mock::build_dir();
-    std::fs::copy(dir.join("bsim4_ecl.osdi"), copy.join("bsim4_ecl.osdi")).unwrap();
-    let mut native = Arc::into_inner(mx_library(&copy)?).unwrap();
-    native.mx_hot = false;
-    let native = Arc::new(native);
+    let native = native_mx_library(dir)?;
     let newton = MappedStamp::Newton;
     let res = MappedStamp::Residual;
     for layout in 0..4 {
         for polarity in [-1, 1] {
-            let setup = |lib: &Arc<OsdiLibrary>| -> Result<_> {
-                let mut b = lib.instance("bsim4_ecl")?;
-                b.set_int_param(ParamScope::Model, "type", polarity)?;
-                b.set_int_param(ParamScope::Model, "rbodymod", 1)?;
-                b.set_real_param(ParamScope::Model, "rsh", 12.5)?;
-                b.set_real_param(
-                    ParamScope::Instance,
-                    "nrd",
-                    if layout & 1 != 0 { 0.75 } else { 0. },
-                )?;
-                b.set_real_param(
-                    ParamScope::Instance,
-                    "nrs",
-                    if layout & 2 != 0 { 1.25 } else { 0. },
-                )?;
-                b.setup(300.15, &[0, 1, 2, 3], 4)
-            };
-            let mut pair = [setup(&hot)?, setup(&native)?];
+            let mut pair = [
+                mx_access_arena(&hot, layout, polarity)?,
+                mx_access_arena(&native, layout, polarity)?,
+            ];
             let n = pair[0].active_nodes();
             let rows: Vec<u32> = (0..n as u32).collect();
             let mapping = pair[0].scatter.node_mapping.clone();
@@ -917,5 +1067,167 @@ fn mx_dormant_budget_and_age_wake_in_a_fresh_process() -> Result<()> {
     x[1] = 1. + 101e-6;
     probe(&mut arena, &x, newton, 0)?;
     assert_eq!(arena.last_eval_bits(), RET_TABLE | RET_JAC_RESIDENT);
+    Ok(())
+}
+
+#[test]
+fn mx_hot_affine_anchor_tracks_reference_across_branches() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let mut a = mx_arena(dir)?;
+    let mut x = [0.5, 0.75, -0., -0.125, -0.125, -0.125, -0.125];
+    let newton = MappedStamp::Newton.into();
+    assert!(a.mx_hot_affine_anchor().is_none());
+    probe(&mut a, &x, MappedStamp::FastResidual, 0)?;
+    assert!(a.mx_hot_affine_anchor().is_none());
+    let base = probe(&mut a, &x, newton, 0)?;
+    let key = a.mx_hot_affine_anchor().unwrap();
+    assert_eq!(
+        key.external.map(f64::to_bits),
+        [0.5, 0.75, -0., -0.125].map(f64::to_bits)
+    );
+    assert_eq!(key.layout, 0);
+    assert!(key.radius >= 6e-6);
+    assert_eq!(key.gmin, 1e-12);
+    assert_eq!(key.generation, a.epoch);
+
+    // A real affine displacement updates charge and preserves the tangent.
+    x[1] += 6e-6;
+    assert!(a.mx_hot_affine_hit(key.generation, &x, key.gmin, true));
+    assert!(!a.mx_hot_affine_hit(key.generation, &x, 1e-8, true));
+    assert!(!a.mx_hot_affine_hit(key.generation, &x[..4], key.gmin, true));
+    let mut internal = x;
+    internal[4] += 2. * key.radius;
+    assert!(!a.mx_hot_affine_hit(key.generation, &internal, key.gmin, false));
+    assert_eq!(a.epoch, key.generation);
+    let moved = probe(&mut a, &x, newton, ENABLE_LIM)?;
+    assert_ne!(&base.0[7..], &moved.0[7..]);
+    assert_eq!(base.1, moved.1);
+    assert_eq!(a.mx_hot_affine_anchor(), Some(key));
+    let image = a.snapshot_states();
+    let bank = a.capture_bypass().unwrap();
+    a.reset_bypass();
+    assert!(a.mx_hot_affine_anchor().is_none());
+    assert!(!a.mx_hot_affine_hit(key.generation, &x, key.gmin, false));
+    a.restore_bypass(Some(&bank));
+    assert_eq!(a.mx_hot_affine_anchor(), Some(key));
+
+    x[1] = 0.9;
+    probe(&mut a, &x, MappedStamp::FastResidual, 0)?;
+    assert!(a.mx_hot_affine_anchor().is_none());
+    probe(&mut a, &x, newton, 0)?;
+    let refreshed = a.mx_hot_affine_anchor().unwrap();
+    assert_ne!(key.generation, refreshed.generation);
+    assert!(!a.mx_hot_affine_hit(key.generation, &x, key.gmin, false));
+    // Mismatched limiter history cannot authenticate the saved publication.
+    a.restore_bypass(Some(&bank));
+    assert!(a.mx_hot_affine_anchor().is_none());
+    a.restore(&image)?;
+    a.restore_bypass(Some(&bank));
+    assert_eq!(a.mx_hot_affine_anchor(), Some(key));
+    probe(&mut a, &x, newton, 0)?;
+    assert!(a.mx_hot_affine_anchor().unwrap().generation > refreshed.generation);
+
+    x[1] = 6.;
+    OsdiArena::eval_batch_impl(
+        std::iter::once((0, &mut a)),
+        &x,
+        |_| Ok(&[0, 1, 2, 3, 4, 5, 6]),
+        0.,
+        ANALYSIS_TRAN | EVAL_BYPASS_MX | ENABLE_LIM,
+        key.gmin,
+        MappedStamp::Residual,
+        BatchPolicy::Berkeley,
+        |_, out| assert!(out.limited),
+    )?;
+    assert!(a.mx_hot_affine_anchor().is_none());
+    Ok(())
+}
+
+#[test]
+fn mx_limiter_dirty_tracks_bits_and_independent_snapshots() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let mut a = mx_arena(dir)?;
+    let mut x = [0.5, 0.75, 0., -0.125, -0.125, -0.125, -0.125];
+    let newton = MappedStamp::Newton.into();
+    probe(&mut a, &x, newton, 0)?;
+    let mut saved = a.snapshot_states();
+    let epoch = saved.epoch();
+    let state_epoch = saved.image.state_epoch;
+    let active = a.current;
+    probe(&mut a, &x, newton, 0)?;
+    assert_ne!(a.last_eval_bits() & RET_DORMANT_EXACT, 0);
+    assert_eq!(a.current, active);
+    assert!(!a.limiter_dirty(&saved));
+    a.snapshot_states_into(&mut saved);
+    assert!(saved.epoch() > epoch);
+    assert_eq!(saved.image.state_epoch, state_epoch);
+
+    x[1] += 4e-6;
+    probe(&mut a, &x, newton, 0)?;
+    assert_ne!(a.last_eval_bits() & RET_TAYLOR, 0);
+    assert!(a.limiter_dirty(&saved));
+    let moved = a.snapshot_states();
+    a.restore(&saved)?;
+    assert!(!a.limiter_dirty(&saved));
+    assert!(a.limiter_dirty(&moved));
+    assert!(same_state(a.state_slice(), saved.state_values()));
+
+    // Direct history replacement need not issue an evaluation epoch.
+    // The only difference in these two images is one signed zero.
+    assert_eq!(a.state_slice()[9].to_bits(), 0);
+    let slot = a.model().layout.state[a.current as usize];
+    a.buffer_mut(slot)[9] = -0.;
+    assert!(a.limiter_dirty(&saved));
+    let negative = a.snapshot_states();
+    assert_eq!(negative.epoch(), saved.epoch());
+    a.restore(&saved)?;
+    assert_eq!(a.state_slice()[9].to_bits(), 0);
+    a.restore(&negative)?;
+    assert_eq!(a.state_slice()[9].to_bits(), (-0_f64).to_bits());
+    a.snapshot_states_into(&mut saved);
+    assert!(same_state(saved.state_values(), negative.state_values()));
+    a.restore(&moved)?;
+    assert!(same_state(a.state_slice(), moved.state_values()));
+    a.restore(&saved)?;
+    assert!(same_state(a.state_slice(), negative.state_values()));
+    Ok(())
+}
+
+#[test]
+fn mx_limiter_mask_distinguishes_replay_and_signed_zero_in_one_chunk() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let mut arenas = [mx_arena(dir)?, mx_arena(dir)?, mx_arena(dir)?];
+    let load = |arenas: &mut [OsdiArena], gate, sb| {
+        let rows = [
+            [0, 1, 2, 3, 3, 2, 3],
+            [0, 4, 2, 3, 3, 2, 3],
+            [0, 1, 2, 3, 3, 5, 3],
+        ];
+        OsdiArena::eval_batch_impl(
+            arenas.iter_mut().enumerate(),
+            &[0.5, 0.75, 0., -0.125, gate, sb],
+            |i| Ok(&rows[i]),
+            0.,
+            ANALYSIS_TRAN | EVAL_BYPASS_MX,
+            1e-12,
+            MappedStamp::Newton,
+            BatchPolicy::Berkeley,
+            |_, out| assert!(!out.limited),
+        )
+    };
+    load(&mut arenas, 0.75, 0.)?;
+    let saved = arenas.each_ref().map(OsdiArena::snapshot_states);
+    load(&mut arenas, 0.750004, -0.)?;
+    assert_eq!(arenas[2].state_slice()[6].to_bits(), (-0_f64).to_bits());
+    assert_eq!(arenas[2].state_slice(), saved[2].state_values());
+    assert_eq!(
+        OsdiArena::limiter_dirty_mask(arenas.iter().zip(&saved)),
+        0b110
+    );
+    for (a, image) in arenas.iter_mut().zip(&saved) {
+        a.restore(image)?;
+    }
+    assert_eq!(arenas[2].state_slice()[6].to_bits(), 0);
+    assert_eq!(OsdiArena::limiter_dirty_mask(arenas.iter().zip(&saved)), 0);
     Ok(())
 }

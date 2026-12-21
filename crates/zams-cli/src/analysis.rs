@@ -184,8 +184,21 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
   --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
-  OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).",
-            &["--probe", "--start", "--stop", "--points", "--scale"],
+  OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
+  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
+  --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
+  Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
+  OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.",
+            &[
+                "--probe",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
+                "--checkpoints",
+                "--analysis",
+                "--preset",
+            ],
         ),
         "op" => (OP_HELP, &["--instance", "--op-info"]),
         "tf" => (TF_HELP, &[]),
@@ -505,7 +518,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         && !["--spectrum", "--pac", "--pxf", "--sp"]
             .iter()
             .any(|k| flags.contains_key(*k));
-    let mc_analysis = flags.get("--analysis").map(String::as_str);
+    let transient_sens = command == "sens" && sens::validate_flags(&flags)?;
+    let mc_analysis = flags
+        .get("--analysis")
+        .filter(|_| command == "mc")
+        .map(String::as_str);
     if flags.contains_key("--uic") && mc_analysis != Some("tran") {
         return Err("--uic requires --analysis tran".into());
     }
@@ -521,21 +538,40 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     {
         return Err("MC transient noise flags require --analysis tran".into());
     }
-    let (mut cards, parasitics) = crate::deck::load_inputs(
-        Path::new(required(&flags, "--netlist")?),
-        &flags,
-        possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k")),
-        match command {
-            "mc" => mc_analysis.or(Some("dc")),
-            "op" | "gm-id" => Some("dc"),
-            "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
-            "tranmatch" | "four" | "fft" => Some("tran"),
-            "stbmatch" => Some("stb"),
-            "envlp" => Some("envlp"),
-            "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
-            _ => None,
-        },
-    )?;
+    let path = Path::new(required(&flags, "--netlist")?);
+    let analysis = match command {
+        "mc" => mc_analysis.or(Some("dc")),
+        "op" | "gm-id" => Some("dc"),
+        "sens" if transient_sens => Some("tran"),
+        "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
+        "tranmatch" | "four" | "fft" => Some("tran"),
+        "stbmatch" => Some("stb"),
+        "envlp" => Some("envlp"),
+        "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
+        _ => None,
+    };
+    let meters = possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k"));
+    let (mut cards, parasitics) =
+        if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
+            // The ordinary tran loader stamps anonymous RCs. Keep the extracted
+            // branches as sensitivity parameters while elaborating transient drives.
+            let extraction = Path::new(file)
+                .canonicalize()
+                .map_err(|e| format!("--parasitics {file}: {e}"))?;
+            let mut rc = crate::rc::Network::load_for_sens(&extraction)
+                .map_err(|e| format!("--parasitics {file}: {e}"))?;
+            let sens_rc = crate::deck::SensRc::from_network(&extraction, &mut rc).map(Into::into);
+            let mut cards = crate::cards::Cards::load_with_options(
+                path, meters, analysis, false, None, false, sens_rc,
+            )?;
+            if rc.has_pins() {
+                cards.spice_lines()?;
+            }
+            cards.inputs.insert(extraction);
+            (cards, Some(rc.into()))
+        } else {
+            crate::deck::load_inputs(path, &flags, meters, analysis)?
+        };
     if matches!(command, "dc" | "gm-id") {
         // A standalone source list is the deck's DC sweep. Let dc_sweep
         // choose between it and a CLI override before iterating any values.
@@ -567,6 +603,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         && !shooting
         && !flags.contains_key("--periodic")
         && !mc_transient
+        && !transient_sens
     {
         plan.line_domain = crate::mtline::Domain::Frequency;
     }

@@ -124,13 +124,16 @@ rm_vers = [tuple(int(x) for x in v.split(".")) for v in re.findall(r'## v([0-9]+
 if not rm_vers or not any(v > ver_tuple for v in rm_vers):
     fail(f"docs/roadmap.md must contain at least one target version > v{ver}")
 
-# 7. Zero stale wire-format tags, non-public dev SHAs, or local-only paths in checked public docs
+# 7. Reject stale wire-format tags, internal identifiers and local paths in public docs
 checked_docs = [
     "README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "docs/roadmap.md",
     "docs/limits.md",
+    "docs/pdk_qualification.md",
+    "docs/incremental_ams.md",
+    "docs/sens_checkpointed.md",
     "docs/provenance.md",
     "docs/subsystems.md",
     "crates/zams-cli/examples/README.md",
@@ -140,7 +143,10 @@ for rel in checked_docs:
     if not os.path.exists(rel):
         fail(f"Missing required doc: {rel}")
     txt = open(rel, encoding="utf-8").read()
-    for bad in ("XEZIM" + "WF2", "89d6" + "170c9d33", "/" + "home/", "." + "farm/"):
+    for bad in (
+        "XEZIM" + "WF2", "89d6" + "170c9d33", "12a4" + "8cd2",
+        "dot-worker-", "P2-01", "/" + "home/", "." + "farm/",
+    ):
         if bad in txt:
             fail(f"Forbidden token {bad!r} in {rel}")
 

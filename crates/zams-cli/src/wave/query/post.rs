@@ -1,7 +1,7 @@
 //! Post-processing uses only the selected run's recorded binary64 samples.
 //! Even accepted-grid power replay has linear terminals, since the recording
 //! omits the internal stages used for online quadratic interpolation.
-use super::{column, Flags, Recording, Window};
+use super::{column, find_column, Flags, Recording, Window};
 use crate::{
     measure::{Measure, Sample},
     number, quoted, Result,
@@ -62,7 +62,7 @@ impl Probe {
     }
     fn resolve(&mut self, r: &Recording) -> Result<Input> {
         let index = if let Some([a, b]) = &self.terminals {
-            let Some(i) = super::find_column(r, &self.label)? else {
+            let Some(i) = find_column(r, &self.label)? else {
                 return Ok(Input(terminal(r, a)?, terminal(r, b)?));
             };
             Some(i)
@@ -78,6 +78,13 @@ impl Probe {
 
 fn is_ground(name: &str) -> bool {
     matches!(name, "0" | "v(0)" | "v(gnd)") || name.eq_ignore_ascii_case("gnd")
+}
+
+fn bare_voltage(name: &str) -> Option<String> {
+    if is_ground(name) || name.contains(['(', ')']) {
+        return None;
+    }
+    probe_label(&format!("v({name})"))
 }
 
 fn terminal(r: &Recording, name: &str) -> Result<Option<usize>> {

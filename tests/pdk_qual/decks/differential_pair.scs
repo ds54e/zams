@@ -1,0 +1,15 @@
+simulator lang=spectre
+// Balanced NMOS pair with a constant tail current and resistive loads.
+// Only the two explicit 50 fF loads store charge, as in the SPICE Level 1 reference.
+model nch nmos level=1 vto=0.4 kp=200u lambda=0.02 cox=0 cgso=0 cgdo=0 cgbo=0 cj=0
+supply (rail 0) vsource dc=1.8
+vp (plus 0) vsource type=pwl wave=[0 0.85 5n 1.15 10n 0.85]
+vm (minus 0) vsource type=pwl wave=[0 1.15 5n 0.85 10n 1.15]
+tailbias (tail 0) isource dc=100u
+left (dp plus tail 0) nch w=5u l=1u
+right (dm minus tail 0) nch w=5u l=1u
+rp (rail dp) resistor r=10k
+rm (rail dm) resistor r=10k
+cp (dp 0) capacitor c=50f
+cm (dm 0) capacitor c=50f
+swing tran step=250p stop=10n maxstep=25p

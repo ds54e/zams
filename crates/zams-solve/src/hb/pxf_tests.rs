@@ -259,3 +259,36 @@ fn pac_and_pxf_four_way_zero_ulp() -> Result<()> {
         Ok(words)
     })
 }
+
+#[test]
+fn conversion_rejects_rounded_duplicate_bands_and_preserves_signed_symmetry() -> Result<()> {
+    let Fixture {
+        circuit,
+        out,
+        branch,
+        ..
+    } = mixer()?;
+    let orbit = circuit.harmonic_balance(F0, K as usize)?;
+    let mut rhs = vec![Z::default(); circuit.initial().len()];
+    rhs[branch.0] = Z::new(1., 0.);
+    let output = (out, GROUND);
+    for hz in [2_f64.powi(60), -2_f64.powi(60)] {
+        assert!(circuit.hb_pac(&orbit, hz, &rhs).is_err());
+        assert!(circuit.hb_pxf(&orbit, hz, output).is_err());
+    }
+    let hz = 1e-12 * F0;
+    let pos = circuit.hb_pac(&orbit, hz, &rhs)?;
+    let neg = circuit.hb_pac(&orbit, -hz, &rhs)?;
+    for (a, b) in pos.iter().zip(neg.iter().rev()) {
+        assert!((a[out.0] - b[out.0].conj()).abs() < 1e-12);
+    }
+    let pos = circuit.hb_pxf(&orbit, hz, output)?;
+    let neg = circuit.hb_pxf(&orbit, -hz, output)?;
+    for (a, b) in pos.points.iter().zip(neg.points.iter().rev()) {
+        assert_eq!(a.frequency_hz, -b.frequency_hz);
+        for (&u, &v) in a.gains.iter().zip(&b.gains) {
+            assert!((u - v.conj()).abs() < 1e-12);
+        }
+    }
+    Ok(())
+}

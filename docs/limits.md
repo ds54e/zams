@@ -1,6 +1,41 @@
 # Simulation limits
 
-## Interpreting the benchmark
+## v0.11.0 performance and accuracy
+
+The [B01 benchmark](../README.md#benchmarks) measures four conversions on
+one idle EX44. Single-rate reduced Newton peaked at **15.1×** (39.18 s on
+six P-cores) against `ngspice-47` KLU 1T (591.49 s). More threads took
+longer. The `0.0 LSB` comparison covers five ADC samples against ngspice.
+The `0 ULP` comparison covers complete Zams waveforms across thread counts.
+The **20×** target (`≤ 29.57 s`) moves to v0.15.0 asynchronous multi-rate
+FastSPICE, conditional on a [GO from the real B01 CCC activity profiler](roadmap.md#v0150-b01-profiler-decision).
+
+The 18 decks in [`tests/pdk_qual/`](../tests/pdk_qual) are an **offline
+built-in-device smoke pack**. They provide no foundry qualification.
+The [foundry tests](pdk_qualification.md) use `v012_pdk_matrix` for the
+450/450 primitive cases across three PDKs and `silicon_corpus` for circuit
+comparisons. The 270 public design cases remain a v0.12.0 target.
+
+## Experimental previews in v0.11.0
+
+- [`zams check --incremental`](incremental_ams.md) reuses a transient
+  prefix. Restoring an MX disk checkpoint can leave the limiter in a
+  different state from a cold run. Use `--verify-cold` to compare results.
+  Matching limiter state is a v0.13.0 release gate.
+- [Checkpointed transient sensitivities](sens_checkpointed.md) use a fixed
+  time grid and a terminal voltage objective. Run
+  `zams sens --netlist ladder.sp --checkpoints 4` to use the deck's
+  `.sens V(out)` card or
+  `zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'`
+  to specify the voltage directly. The CLI rejects nonpositive budgets
+  and any duplicate budget, including a combination of the two forms.
+  Transient sensitivity supports `cx` and `ax` and rejects `mx`. The CLI
+  disables adaptive stepping. Both full-tape and checkpointed transient
+  sensitivity reject `.ic` DC clamps, SPICE `UIC` and Spectre `skipdc=yes`.
+  Checkpointed runs also reject switches and projected startup. Sparse
+  transpose LU and adaptive stepping are planned for v0.14.0.
+
+## Interpreting the historical 60-circuit benchmark
 
 The [published results](status.md) compare simulators using open PDK models.
 They provide no measured silicon data or foundry sign-off. The 60 cases use
@@ -55,9 +90,10 @@ A sampled X or Z stops the run, including a sample taken before a split I/O
 update. Use two-state logic or split I/O at the boundary. Raw bidirectional
 wires, real ports, EEnet and VPI synchronization are unsupported on this path.
 
-Celox accepts ordered SystemVerilog source paths. Expand includes, macros
-and conditional compilation before running it. Use local Veryl sources
-without external project dependencies.
+Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
+in source order. Use `-I` for include directories, `-D` for macro definitions
+and `-f` for filelists. Use local Veryl sources without external project
+dependencies.
 
 ## Platform notes (Windows x64)
 

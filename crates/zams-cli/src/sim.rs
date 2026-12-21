@@ -838,6 +838,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut drive_inputs = Vec::new();
         let laws: Vec<_> = nodes.iter().map(|node| drives.get(node)).collect();
+        let solve_print_rows =
+            !accepted_grid && !nodes.is_empty() && can_resample_tone(&deck, &sim);
         let mut row = vec![0.; coords.len() + 1 + probes.len()];
         row[..coords.len()].copy_from_slice(&coords);
         if let Some((writer, _, _)) = &mut recording {
@@ -1010,18 +1012,33 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         if time <= step.start {
                             return Err("unrepresentable sample interval".into());
                         }
-                        row[coords.len()] = label;
-                        let u = (time - step.start) / (step.end - step.start);
-                        for ((value, &node), law) in
-                            row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
+                        if time == step.end
+                            && (solve_print_rows || landing == Landing::ModulationJump)
                         {
-                            *value = match law {
-                                _ if landing == Landing::ModulationJump && time == step.end => {
-                                    voltage(&sim.x, node)
-                                }
-                                Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
-                                None => step.node_at(node, u),
-                            };
+                            endpoint(&mut row, label, &sim.x);
+                        } else if solve_print_rows {
+                            // With no storage, charge LTE cannot bound the interpolation
+                            // error. Fixed-charge projection solves all rows together
+                            // using the transient waveform even with a separate DC bias.
+                            let state = sim.circuit.jump_with_charge(
+                                time,
+                                &step.first,
+                                sim.accepted_charge(),
+                                &sim.config.backend,
+                            )?;
+                            resistances.check(time, &state)?;
+                            endpoint(&mut row, label, &state);
+                        } else {
+                            row[coords.len()] = label;
+                            let u = (time - step.start) / (step.end - step.start);
+                            for ((value, &node), law) in
+                                row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
+                            {
+                                *value = match law {
+                                    Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
+                                    None => step.node_at(node, u),
+                                };
+                            }
                         }
                         emit(&row, false)?;
                         last_sample = Some(label);
@@ -1581,6 +1598,35 @@ impl PrintGrid {
     }
 }
 
+// Only resample networks known to have no charge, flux, delay or switch
+// history. Zero charge at one endpoint alone does not establish this.
+fn can_resample_tone(deck: &LoadedDeck, sim: &Simulator) -> bool {
+    use crate::devices::{Control, Extra};
+    sim.config.white_noise_seed.is_none()
+        && sim.circuit.max_source_frequency() > 0.
+        && deck.parasitics.is_none()
+        && deck.typed.is_empty()
+        && deck.rf.lines.is_empty()
+        && deck.nports.is_empty()
+        && deck
+            .elements()
+            .iter()
+            .all(|e| matches!(e.kind, 'r' | 'v' | 'i'))
+        && deck.extra.iter().all(|(device, _)| {
+            matches!(
+                device,
+                Extra::Behavior { td: None, .. }
+                    | Extra::Linear {
+                        control: Control::Current(_) | Control::Voltage { td: None, .. },
+                        ..
+                    }
+                    | Extra::Resistor(..)
+                    | Extra::Nodeset(..)
+                    | Extra::FileSource { .. }
+            )
+        })
+}
+
 fn ng_waveform(
     deck: &crate::deck::LoadedDeck,
     sim: &Simulator,
@@ -1709,11 +1755,13 @@ fn ng_waveform(
         }
     }
     // Linear interpolation of ngspice's adaptive output can miss curved
-    // behavioral waveforms even when both simulators agree at every step.
+    // waveforms even when both simulators agree at every step.
     // A repeating zero PWL marks the print grid in constant space.
-    let print_grid = accepted.is_empty() && edges.is_empty() && deck.extra.iter().any(|(device, _)| {
+    let behavioral = deck.extra.iter().any(|(device, _)| {
         matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.independent(false))
     });
+    let print_grid =
+        accepted.is_empty() && edges.is_empty() && (behavioral || can_resample_tone(deck, sim));
     if print_grid || !breaks.is_empty() {
         let mut name = "i__zams_breaks".to_owned();
         let lower = body.to_ascii_lowercase();

@@ -5,7 +5,7 @@ use crate::{
     expr::scalar,
     front::DrawLedger,
 };
-use std::sync::OnceLock;
+use std::{collections::BTreeSet, sync::OnceLock};
 use zams_osdi::{abi, ParamScope};
 use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter};
 
@@ -18,7 +18,7 @@ signed shares of variance in the declared mismatch coordinates.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001)
 Each draw row reports the nominal output, total variance and sigma, signed sensitivity,
 and variance contribution. Reused draws move all dependent device parameters together.
-Physical axes include resistances, independent DC sources, diode Is/Vt (including model Is/N), and real
+Physical axes include resistances, independent DC sources, SIN offsets, diode Is/Vt (including model Is/N), and real
 OSDI instance and model parameters. Draws affecting Spectre MOS1 parameters use paired solves.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.";
 
@@ -373,12 +373,22 @@ fn changes(
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }
-                'v' | 'i' if command == "hbmatch" && args[0] == "sin" && matches!(i, 1 | 2 | 6) => {
-                    let field = match i {
-                        1 => "offset",
-                        2 => "amplitude",
-                        _ => "phase",
-                    };
+                'v' | 'i' if args[0] == "sin" && i == 1 => {
+                    if matches!(command, "tranmatch" | "hbmatch") {
+                        format!("{}.offset", e.name)
+                    } else {
+                        format!("{}.dc", e.name)
+                    }
+                }
+                // A DC sweep or explicit bias shadows VO at the operating point.
+                'v' | 'i' if combined_sine(args) && i == 3 => {
+                    if !matches!(command, "tranmatch" | "hbmatch") {
+                        continue;
+                    }
+                    format!("{}.offset", e.name)
+                }
+                'v' | 'i' if command == "hbmatch" && args[0] == "sin" && matches!(i, 2 | 6) => {
+                    let field = if i == 2 { "amplitude" } else { "phase" };
                     format!("{}.{field}", e.name)
                 }
                 'd' if args.len() == 2 && scalar(&args[0]).is_ok() => {
@@ -452,6 +462,104 @@ pub(super) fn pair(
     deck.resolve_pair(probe, c)
 }
 
+fn combined_sine(args: &[String]) -> bool {
+    matches!(args, [dc, _, wave, ..] if dc == "dc" && wave == "sin")
+}
+
+// A combined source is lowered to just its bias or just its waveform by
+// the front end. Bind the complementary view with the same frozen draws
+// so both operands are available, including inside parameterized cells.
+fn complementary_analysis(deck: &LoadedDeck, command: &str) -> Option<&'static str> {
+    if command == "tranmatch" {
+        return deck
+            .elements()
+            .iter()
+            .any(|e| matches!(e.kind, 'v' | 'i') && e.args.first().is_some_and(|v| v == "sin"))
+            .then_some("dc");
+    }
+    if command == "hbmatch" {
+        return None;
+    }
+    // Skip a second elaboration for ordinary DC-only decks. Translated
+    // Spectre locations are virtual, so use the original input when known.
+    // Only the parser determines whether a candidate actually has a wave.
+    let mut files = BTreeSet::new();
+    for source in deck
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'v' | 'i') && crate::deck::dc_source_value(&e.args).is_some())
+    {
+        match &source.location {
+            Some(loc) if loc.file.is_absolute() => files.insert(loc.file.as_ref()),
+            _ if deck.inputs.len() == 1 => files.insert(deck.inputs.first()?.as_path()),
+            _ => return Some("tran"),
+        };
+    }
+    files
+        .into_iter()
+        .any(|path| {
+            std::fs::read_to_string(path).map_or(true, |mut text| {
+                text.make_ascii_lowercase();
+                text.contains("sin") || text.contains("pulse") || text.contains("pwl")
+            })
+        })
+        .then_some("tran")
+}
+
+// Compare only the hidden source operands. Keep the selected analysis,
+// sweep, device models and all other elements from the original plan.
+type HiddenWaves = BTreeMap<String, Vec<String>>;
+
+fn bind_sources(deck: &mut LoadedDeck, other: &LoadedDeck, transient: bool) -> Result<HiddenWaves> {
+    let (bias, waves) = if transient {
+        (other, &*deck)
+    } else {
+        (&*deck, other)
+    };
+    let biases: BTreeMap<_, _> = bias
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'v' | 'i'))
+        .filter_map(|e| crate::deck::dc_source_value(&e.args).map(|v| (&e.name, (e, v))))
+        .collect();
+    let mut hidden = HiddenWaves::new();
+    let mut initial = Vec::new();
+    for wave in waves
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'v' | 'i'))
+    {
+        let Some(&(e, value)) = biases.get(&wave.name) else {
+            continue;
+        };
+        if !matches!(
+            wave.args.first().map(String::as_str),
+            Some("sin" | "pulse" | "pwl")
+        ) {
+            continue;
+        }
+        if wave.nodes != e.nodes || wave.location != e.location {
+            return Err(format!("inconsistent DC and transient source {}", e.name).into());
+        }
+        if transient {
+            if wave.args[0] == "sin" {
+                initial.push((wave.name.clone(), value / wave.multiplier));
+            }
+        } else {
+            // Only VO may vary behind an explicit DC bias.
+            let mut args = wave.args.clone();
+            if args[0] == "sin" {
+                args.remove(1);
+            }
+            hidden.insert(wave.name.clone(), args);
+        }
+    }
+    for (name, bias) in initial {
+        deck.base.set_dc_source(&name, bias)?;
+    }
+    Ok(hidden)
+}
+
 pub(super) fn run(
     deck: &mut LoadedDeck,
     ledger: DrawLedger,
@@ -469,6 +577,32 @@ pub(super) fn run(
     if command == "tranmatch" && deck.uic {
         return Err("tranmatch requires DC initialization and does not support UIC".into());
     }
+    let point = table.run;
+    let inputs = complementary_analysis(deck, command)
+        .map(|kind| {
+            crate::deck::load_inputs(
+                Path::new(required(flags, "--netlist")?),
+                flags,
+                false,
+                Some(kind),
+            )
+        })
+        .transpose()?;
+    let plan = inputs
+        .as_ref()
+        .map(|(cards, rc)| {
+            DeckPlan::with_grid_ledger(cards, flags, rc.clone(), Some(&DrawLedger::default()))
+        })
+        .transpose()?;
+    let bind = |d: &mut LoadedDeck, side: &DrawLedger| -> Result<HiddenWaves> {
+        let Some(plan) = &plan else {
+            return Ok(HiddenWaves::new());
+        };
+        let other = plan.frozen_point(point, side, &plan.models)?;
+        bind_sources(d, &other, command == "tranmatch")
+    };
+    let hidden = bind(deck, &ledger)?;
+    let startup = command == "tranmatch" && deck.elements().iter().any(|e| combined_sine(&e.args));
     // Native DC axes live inside a deck point. Clamp the swept sources on
     // both sides of every draw so their original cards contribute no loading.
     let dc = if command == "dcmatch" {
@@ -496,6 +630,17 @@ pub(super) fn run(
         .as_ref()
         .filter(|_| command == "acmatch" && ratio.is_none())
         .map(|g| g[0]);
+    let offset_axes: BTreeSet<_> = deck
+        .elements()
+        .iter()
+        .filter(|e| drive_hz.is_some() && matches!(e.kind, 'v' | 'i'))
+        .filter(|e| {
+            e.args[0] == "sin"
+                || combined_sine(&e.args)
+                || hidden.get(&e.name).is_some_and(|wave| wave[0] == "sin")
+        })
+        .map(|e| Axis::Primitive(format!("{}.dc", e.name)))
+        .collect();
     let sites = ledger.sites();
     if sites.labels.is_empty() {
         return Err("mismatch analysis found no statistical draw sites".into());
@@ -518,6 +663,16 @@ pub(super) fn run(
         let perturb = |delta| -> Result<(Changes, LoadedDeck)> {
             let side = DrawLedger::shifted(*key, delta);
             let mut shifted = elaborate(&side)?;
+            let other = bind(&mut shifted, &side)?;
+            if let Some(name) = other
+                .keys()
+                .chain(hidden.keys())
+                .find(|k| other.get(*k) != hidden.get(*k))
+            {
+                return Err(
+                    format!("draw changes topology or unsupported parameter at {name}").into(),
+                );
+            }
             if let Some(grid) = &dc {
                 fn axis(a: &DcSweep) -> (&str, f64, f64, f64) {
                     (&a.source, a.start, a.stop, a.step)
@@ -563,6 +718,7 @@ pub(super) fn run(
                 return Err("draw changes transient mesh or initial conditions".into());
             }
             let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
+            delta.paired |= startup || delta.axes.keys().any(|axis| offset_axes.contains(axis));
             if let Some(grid) = &dc {
                 // A sweep replaces the card bias but retains M. A zero
                 // start hides multiplier changes in the clamped source.
@@ -619,7 +775,7 @@ pub(super) fn run(
             let mut values = PairedValues::default();
             scalar_points(&mut shifted, dc.as_ref(), None, |d, mut point, _, _| {
                 let value = if command == "tranmatch" {
-                    tranmatch::measure(d, point.circuit, readout, &[], 1)?.time
+                    transient_measure(d, point.circuit, readout, None, 1)?.0
                 } else {
                     point.operating_value(d, readout.probe)?
                 };
@@ -636,10 +792,38 @@ pub(super) fn run(
                 .map(|(a, b)| (a - b) * (0.5 / h))
                 .collect()
         };
-        let diff = PairedValues {
+        let mut diff = PairedValues {
             output: difference(hi.output, lo.output),
             numerator: difference(hi.numerator, lo.numerator),
         };
+        // A paired AC solve accounts for re-biasing and any shared
+        // phasor changes. Add the constant SIN shift via the DC transfer
+        // before computing Cartesian covariance or polar sigmas.
+        let mut offsets = BTreeMap::new();
+        for (side, sign) in [(minus, -1.), (plus, 1.)] {
+            for (axis, (center, value)) in side.axes {
+                if offset_axes.contains(&axis) {
+                    if let Axis::Primitive(name) = axis {
+                        *offsets.entry(name).or_insert(0.) += sign * (value - center) / (2. * h);
+                    }
+                }
+            }
+        }
+        if !offsets.is_empty() {
+            let c = deck.circuit().map_err(context)?;
+            let output = pair(deck, &c, readout.probe).map_err(context)?;
+            let column: Vec<_> = offsets.values().copied().enumerate().collect();
+            let params: Vec<_> = offsets
+                .into_keys()
+                .map(DcMismatchParameter::Primitive)
+                .collect();
+            let dc = c
+                .dc_mismatch_projected(output, &params, &[column], None, &Backend::Auto)
+                .map_err(|e| context(e.into()))?;
+            for z in &mut diff.output {
+                z.re += dc.factors[0].sensitivity;
+            }
+        }
         Ok((
             (Changes::default(), Changes::default()),
             Some((i as usize, diff)),
@@ -835,6 +1019,138 @@ fn scalar_points(
     Ok(())
 }
 
+fn transient_measure(
+    deck: &LoadedDeck,
+    c: Circuit,
+    readout: Readout<'_>,
+    draws: Option<&Projection>,
+    workers: usize,
+) -> Result<(f64, Option<zams_solve::DcMismatchProjection>)> {
+    use zams_solve::adjoint::{AdjointTape, CrossingDirection, CrossingSpec};
+    let flags = readout.flags;
+    let draws = draws.filter(|d| !d.parameters.is_empty());
+    let startup = deck.elements().iter().any(|e| combined_sine(&e.args));
+    let timing = flags.contains_key("--threshold");
+    if timing && !startup {
+        let params = draws.map_or(&[][..], |d| d.parameters.as_slice());
+        let t = tranmatch::measure(deck, c, readout, params, workers)?;
+        return Ok((
+            t.time,
+            draws
+                .map(|d| t.project(&d.columns, d.correlation.as_deref()))
+                .transpose()?,
+        ));
+    }
+    if !timing
+        && flags.keys().any(|k| {
+            k.starts_with("--trigger") || matches!(k.as_str(), "--direction" | "--occurrence")
+        })
+    {
+        return Err("crossing options require --threshold".into());
+    }
+    let probe = |expr: &str| {
+        if !expr.to_ascii_lowercase().starts_with("v(") {
+            return Err("tranmatch requires a voltage probe".into());
+        }
+        pair(deck, &c, expr)
+    };
+    let target = probe(readout.probe)?;
+    let trigger = flags.get("--trigger").map(|e| probe(e)).transpose()?;
+    let (_, stop) = deck.tran.ok_or("missing .tran")?;
+    let mut config = deck.transient_config()?;
+    config.method = zams_solve::Method::TrBdf2;
+    config.adaptive = false;
+    config.initial_step = config.max_step;
+    config.osdi_workers = workers;
+    let resistances = deck.resistances(&c)?;
+    let mut sim = if startup {
+        c.start_sine_mismatch(config)?
+    } else {
+        let mut sim = resistances.start(c, config, vec![])?;
+        if deck.elements().iter().any(|e| e.kind == 'l') {
+            let bias = sim.x.clone();
+            sim.jump()?;
+            sim.config.adaptive = sim
+                .x
+                .iter()
+                .zip(bias.iter())
+                .any(|(right, dc)| (right - dc).abs() > sim.config.atol);
+        }
+        sim
+    };
+    if !timing && draws.is_none() {
+        resistances.advance(&mut sim, stop)?;
+        return Ok((sim.voltage(target.0) - sim.voltage(target.1), None));
+    }
+    let tape = AdjointTape::record(&mut sim, stop)?;
+    if timing {
+        // Startup jumps are differentiated by the paired solves above.
+        let crossing = |(p, n), prefix: &str| -> Result<CrossingSpec> {
+            let direction = match flags.get(&format!("{prefix}direction")).map(String::as_str) {
+                Some("rising") => CrossingDirection::Rising,
+                Some("falling") => CrossingDirection::Falling,
+                None | Some("either") => CrossingDirection::Either,
+                _ => {
+                    return Err(
+                        format!("{prefix}direction requires rising, falling or either").into(),
+                    )
+                }
+            };
+            let occurrence = format!("{prefix}occurrence");
+            let threshold = format!("{prefix}threshold");
+            Ok(CrossingSpec {
+                terms: vec![(p, 1.), (n, -1.)],
+                direction,
+                threshold: super::scalar(
+                    flags,
+                    if flags.contains_key(&threshold) {
+                        &threshold
+                    } else {
+                        "--threshold"
+                    },
+                )?,
+                occurrence: if flags.contains_key(&occurrence) {
+                    count(flags, &occurrence)?.try_into()?
+                } else {
+                    1
+                },
+            })
+        };
+        let target = crossing(target, "--")?;
+        let t = match trigger {
+            Some(nodes) => {
+                tape.delay_gradient(&crossing(nodes, "--trigger-")?, &target, &[], workers)?
+            }
+            None if flags.keys().any(|k| k.starts_with("--trigger-")) => {
+                return Err("trigger options require --trigger".into())
+            }
+            None => tape.crossing_gradient(&target, &[], workers)?,
+        };
+        return Ok((t.time, None));
+    }
+    let (p, n) = target;
+    let value = voltage(&sim.x, p) - voltage(&sim.x, n);
+    let result = draws
+        .map(|d| {
+            let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+            let last = objective.last_mut().unwrap();
+            for (node, weight) in [(p, 1.), (n, -1.)] {
+                if node != zams_solve::GROUND {
+                    last[node.0] += weight;
+                }
+            }
+            tape.mismatch_projected(
+                &objective,
+                &d.parameters,
+                &d.columns,
+                d.correlation.as_deref(),
+                workers,
+            )
+        })
+        .transpose()?;
+    Ok((value, result))
+}
+
 fn scalar_report(
     deck: &LoadedDeck,
     mut bias: ScalarPoint<'_>,
@@ -846,13 +1162,7 @@ fn scalar_report(
 ) -> Result<()> {
     let correlation = draws.correlation.as_deref();
     let (output, result) = if readout.command == "tranmatch" {
-        let t = tranmatch::measure(deck, bias.circuit, readout, &draws.parameters, workers)?;
-        (
-            t.time,
-            (!draws.parameters.is_empty())
-                .then(|| t.project(&draws.columns, correlation))
-                .transpose()?,
-        )
+        transient_measure(deck, bias.circuit, readout, Some(draws), workers)?
     } else if draws.parameters.is_empty() {
         (bias.operating_value(deck, readout.probe)?, None)
     } else {

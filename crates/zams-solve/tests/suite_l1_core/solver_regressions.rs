@@ -176,7 +176,10 @@ fn mos1_drain_bias_ac_derivative_matches_rebiased_phasor() -> Result<()> {
         let branch = b.named_voltage("vd", d, GROUND, Source::Dc(vd), Complex64::default())?;
         b.record_sens_source("vd", None)?;
         b.named_voltage("vg", g, GROUND, Source::Dc(1.05), Complex64::new(1., 0.))?;
-        b.mos1(Mos1::new(MosType::Nmos, d, g, GROUND, GROUND));
+        // Keep exercising the non-integrable Meyer AC sensitivity path.
+        let mut m = Mos1::new(MosType::Nmos, d, g, GROUND, GROUND);
+        m.xqc = 1.;
+        b.mos1(m);
         Ok((b.build()?, branch))
     };
     let (c, branch) = build(0.3)?;

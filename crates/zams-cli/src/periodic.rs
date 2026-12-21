@@ -3,7 +3,7 @@ pub(super) mod autonomous;
 pub(crate) mod noise;
 mod phase_noise;
 use crate::{
-    deck::{load_deck, load_forced_deck, load_transient_deck, LoadedDeck, Probe},
+    deck::{load_deck, load_forced_deck, load_transient_deck, LoadedDeck},
     devices::Extra,
     expr::scalar,
     parse_flags, Result,
@@ -11,7 +11,7 @@ use crate::{
 use std::{collections::BTreeMap, path::Path};
 use zams_solve::{
     floquet::{ForcedOrbit, NoiseReadout, Shooting},
-    Circuit, Complex64, Config, Method, Node, Simulator, GROUND,
+    voltage, Circuit, Complex64, Config, Method, Node, Simulator, GROUND,
 };
 
 const HELP: &str = "zams pss --netlist FILE --period T --probe 'v(out)'
@@ -55,12 +55,16 @@ A --period guess guides startup sampling and is refined from measured cycles.
 The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
+Forced probes accept v(p), v(p,n) or i(branch).
 For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
 unless the deck specifies a method). --start SEC advances the initial strobe past
 startup. --max-newton N limits shooting corrections (default 10).
-PAC --source NAME applies a unit phasor to that source alone. Otherwise any Spectre
-PAC declaration (even pacmag=0) selects PAC phasors for the entire deck. Only decks
-without PAC declarations use AC phasors. At least one drive must be nonzero.
+PAC --source NAME applies a unit phasor to that source alone. RF ports use
+open-circuit volts, as in HB PXF. A matched load sees half the voltage (-6.02 dB).
+Spectre ports accept pacmag in open-circuit volts and pacphase in degrees.
+Without --source, any Spectre PAC declaration (even pacmag=0) selects PAC phasors
+for the entire deck. Only decks without PAC declarations use AC phasors.
+At least one drive must be nonzero.
 The output sideband is HZ + K/T. PNoise uses
 thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
 For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
@@ -139,7 +143,12 @@ pub(super) fn drive(
     let mut found = false;
     let mut active = 0;
     let mut magnitude = 0.;
-    let mut stamp = |name: &str, pins: &[String], is_voltage: bool, ac: Complex64| -> Result<()> {
+    enum Drive {
+        Voltage,
+        Current,
+        Port(f64),
+    }
+    let mut stamp = |name: &str, pins: &[String], kind: Drive, ac: Complex64| -> Result<()> {
         if selected.is_some_and(|s| !s.eq_ignore_ascii_case(name)) {
             return Ok(());
         }
@@ -157,21 +166,32 @@ pub(super) fn drive(
         }
         active += 1;
         magnitude = amplitude.abs();
-        let (p, n) = if is_voltage {
-            (
+        let (p, n, injection) = match kind {
+            Drive::Voltage => (
                 circuit
                     .branch(name)
                     .ok_or("missing voltage source branch")?,
                 GROUND,
-            )
-        } else {
-            (node(circuit, &pins[1])?, node(circuit, &pins[0])?)
+                amplitude,
+            ),
+            Drive::Current => (
+                node(circuit, &pins[1])?,
+                node(circuit, &pins[0])?,
+                amplitude,
+            ),
+            // Match XF/PXF: the reference is the open-circuit voltage.
+            // The port already stamps its parallel conductance.
+            Drive::Port(z0) => (
+                node(circuit, &pins[0])?,
+                node(circuit, &pins[1])?,
+                amplitude * z0.recip(),
+            ),
         };
         if p != GROUND {
-            rhs[p.0] += amplitude;
+            rhs[p.0] += injection;
         }
         if n != GROUND {
-            rhs[n.0] -= amplitude;
+            rhs[n.0] -= injection;
         }
         Ok(())
     };
@@ -180,7 +200,12 @@ pub(super) fn drive(
         .iter()
         .filter(|e| matches!(e.kind, 'v' | 'i'))
     {
-        stamp(&e.name, &e.nodes, e.kind == 'v', e.ac.unwrap_or_default())?;
+        let kind = if e.kind == 'v' {
+            Drive::Voltage
+        } else {
+            Drive::Current
+        };
+        stamp(&e.name, &e.nodes, kind, e.ac.unwrap_or_default())?;
     }
     for (e, _) in &deck.extra {
         if let Extra::FileSource {
@@ -191,8 +216,21 @@ pub(super) fn drive(
             ..
         } = e
         {
-            stamp(name, pins, *voltage, *ac)?;
+            let kind = if *voltage {
+                Drive::Voltage
+            } else {
+                Drive::Current
+            };
+            stamp(name, pins, kind, *ac)?;
         }
+    }
+    for port in &deck.rf.ports {
+        stamp(
+            &port.name,
+            &port.pins,
+            Drive::Port(port.z0),
+            Complex64::default(),
+        )?;
     }
     if selected.is_some() && !found {
         return Err("unknown independent PAC source".into());
@@ -365,21 +403,19 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     let resistances = deck.resistances(&circuit)?;
     let mut sim = resistances.start(circuit, config, vec![])?;
-    let probe = Probe::parse(
-        flags
-            .get("--probe")
-            .or_else(|| {
-                card.filter(|_| cmd == "pnoise")
-                    .and_then(|c| c.probe.as_ref())
-            })
-            .ok_or("missing --probe")?,
-    )?;
-    let output = deck.resolve(&probe, &sim.circuit)?;
-    if output == GROUND {
+    let probe = flags
+        .get("--probe")
+        .or_else(|| {
+            card.filter(|_| cmd == "pnoise")
+                .and_then(|c| c.probe.as_ref())
+        })
+        .ok_or("missing --probe")?;
+    let output @ (p, n) = deck.resolve_pair(probe, &sim.circuit)?;
+    if output == (GROUND, GROUND) {
         return Err("periodic analysis requires a non-ground probe".into());
     }
     let offset = if cmd == "pss" {
-        center_currents(&deck, &mut sim, output)?
+        center_currents(&deck, &mut sim, p)?
     } else {
         0.
     };
@@ -393,8 +429,10 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if cmd == "pss" {
         return write_pss(
             &flags,
-            probe.to_string(),
-            orbit.samples().map(|(t, x)| (t, x[output.0] + offset)),
+            probe.trim().to_ascii_lowercase().replace(' ', ""),
+            orbit
+                .samples()
+                .map(|(t, x)| (t, voltage(x, p) - voltage(x, n) + offset)),
         );
     }
     let mut table = crate::analysis::Table::for_flags(&flags)?;

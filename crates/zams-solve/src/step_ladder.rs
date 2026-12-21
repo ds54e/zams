@@ -1136,3 +1136,152 @@ fn mx_defect_pause_and_probe_replay_at_one_and_twenty_workers() -> Result<()> {
     assert_eq!(run(1, 20)?, run(20, 1)?);
     Ok(())
 }
+
+#[test]
+fn mx_growth_uses_even_rungs_and_rolls_over_at_the_octave() {
+    for scale in [2_f64.powi(-50), 1., 2_f64.powi(50)] {
+        for (i, &r) in STEP_RUNGS.iter().enumerate() {
+            let raw = scale * r;
+            let expected = scale * STEP_RUNGS[i & !1];
+            assert_eq!(ladder_floor_stride(0., raw, 0., 2), expected);
+            if i % 2 == 0 {
+                let below = raw.next_down();
+                assert_eq!(ladder_floor_stride(0., below, raw - below, 2), raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn mx_crossing_prediction_requires_a_resolved_scalar_discharge() -> Result<()> {
+    let c = crate::parse_netlist("R1 p 0 1\nR2 n 0 1\nC1 p n 1")?;
+    let p = c.node("p").unwrap();
+    let n = c.node("n").unwrap();
+    let config = Config {
+        atol: 1e-6,
+        rtol: 2.5e-4,
+        ..Default::default()
+    };
+    let sim = Simulator::new(c, config, vec![], true)?;
+    let rows = RingingRows::new(&sim.circuit, sim.config.atol, sim.x.len());
+    let crossing = |vp, vn| -> Result<_> {
+        let mut x = sim.x.to_vec();
+        x[p.0] = vp;
+        x[n.0] = vn;
+        let last = Accepted::sample(&sim.circuit, 1., x.into())?;
+        Ok(sim.trap_crossing_h(&last, &rows))
+    };
+    // With one plate fixed, either polarity extrapolates to zero in RC.
+    for sign in [1., -1.] {
+        assert_eq!(crossing(sign, 0.)?, Some(1.));
+        assert_eq!(crossing(sign, 0.25 * sign)?, None);
+        assert_eq!(crossing(8e-6 * sign, 0.)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn mx_proactive_damping_skips_one_trap_retry_and_replays() -> Result<()> {
+    const CHILD: &str = "ZAMS_TEST_PROACTIVE_CHILD";
+    let Ok(arm) = std::env::var(CHILD) else {
+        for arm in ["default", "off", "corner"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, arm)
+                .env_remove("ZAMS_MX_PRED_GEAR")
+                .env_remove("ZAMS_MX_RING")
+                .env_remove("ZAMS_MX_DAMP_STEPS")
+                .env_remove("ZAMS_MX_PROACTIVE_DAMP");
+            if arm == "off" {
+                cmd.env("ZAMS_MX_PROACTIVE_DAMP", "0");
+            }
+            assert!(cmd.status().unwrap().success(), "{arm}");
+        }
+        return Ok(());
+    };
+    // The drive samples are 0.1, 1.1, -0.9, 0.1. The third interval
+    // moves only 67 uV while the endpoint current reverses to -1 A.
+    let mut b = crate::CircuitBuilder::new();
+    let p = b.node("p");
+    b.resistor(p, crate::GROUND, 1.);
+    b.capacitor(p, crate::GROUND, 1.);
+    b.ic(p, -1.9006);
+    b.smooth_current(crate::GROUND, p, |t| {
+        let omega = std::f64::consts::TAU / 3.;
+        let (sin, cos) = (omega * (t - 1.)).sin_cos();
+        let amplitude = 2. / 3_f64.sqrt();
+        (0.1 + amplitude * sin, amplitude * omega * cos)
+    });
+    if arm == "corner" {
+        let drive = b.node("drive");
+        b.voltage(
+            drive,
+            crate::GROUND,
+            crate::Source::Pwl(vec![(0., 0.), (3.5, 0.), (5., 1.)]),
+        );
+    }
+    let mut c = b.build()?;
+    c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+        reference_max_step: 1.,
+    }));
+    let cfg = Config {
+        method: Method::SpiceTrap,
+        reduced_newton: true,
+        reduced_step_control: true,
+        errpreset: ErrPreset::Liberal,
+        initial_step: 1.,
+        min_step: 1.,
+        max_step: 1.,
+        rtol: 2.5e-4,
+        trtol: Some(1e6),
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, cfg, vec![], false)?;
+    sim.step(1.)?;
+    sim.config.min_step = 1e-12;
+    for t in [2., 3.] {
+        let step = sim.step(t)?.0;
+        assert_eq!(step.end, t);
+        assert_eq!(step.method, Method::SpiceTrap);
+    }
+    assert_eq!(
+        sim.controller.charge_history.crossing_h.is_some(),
+        arm != "off"
+    );
+    if arm == "corner" {
+        let step = sim.step(4.)?.0;
+        assert_eq!(step.end, 3.5);
+        assert_eq!(step.method, Method::SpiceTrap);
+        assert!(sim.controller.charge_history.crossing_h.is_none());
+        return Ok(());
+    }
+    let on = arm == "default";
+    let mark = sim.snapshot()?;
+    let mut reference = None;
+    for _ in 0..2 {
+        let mut timings = crate::profiling::StageTimings::default();
+        let before = sim.ringing_profile();
+        let step = timings.measure(|| sim.step(4.))?.0;
+        let after = sim.ringing_profile();
+        assert_eq!(step.method, Method::Gear2);
+        assert_eq!(after.predicted_gear - before.predicted_gear, u64::from(on));
+        assert_eq!(
+            after.ring_retry_newton_iters > before.ring_retry_newton_iters,
+            !on
+        );
+        assert_eq!(sim.stats.rejection_reasons.ringing, u64::from(!on));
+        assert_eq!(sim.stats.damping_steps, 1);
+        assert_eq!(sim.controller.damping(), 0);
+        assert!(sim.controller.charge_history.crossing_h.is_none());
+        let bits = (
+            step.end.to_bits(),
+            sim.x[p.0].to_bits(),
+            sim.trajectory_hash,
+        );
+        assert_eq!(*reference.get_or_insert(bits), bits);
+        sim.restore(&mark)?;
+    }
+    // A shorter caller stop lands before the predicted crossing.
+    assert_eq!(sim.step(3.05)?.0.method, Method::SpiceTrap);
+    Ok(())
+}

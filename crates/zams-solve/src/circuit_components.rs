@@ -3,6 +3,9 @@ use super::{Circuit, Kvl, Node, SmoothCurrent, Source, GROUND};
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "ccc.rs"]
+pub(crate) mod ccc;
+
 /// An independent source fixing a rail relative to ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DcBoundary {

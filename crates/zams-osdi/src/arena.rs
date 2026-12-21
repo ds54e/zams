@@ -46,10 +46,16 @@ pub struct OsdiBypassSnapshot {
 struct StateImage {
     pending: Option<Box<(StepInfo, Vec<f64>)>>,
     epoch: u64,
+    state_epoch: u64,
     inst_bytes: Vec<MaybeUninit<u8>>,
     state_values: Vec<f64>,
     prev_solve: Vec<f64>,
 }
+
+fn same_state(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 impl OsdiStateSnapshot {
     /// Unique native evaluation in this arena. Restoring a branch also
     /// restores its epoch, while future evaluations receive fresh epochs.
@@ -557,6 +563,9 @@ enum Transient {
     Idle,
     // The native template owns the anchor across limiter state restores.
     BerkeleyBatch {
+        // Last evaluation that changed committed limiter bits. Zero means
+        // untracked. Fits alongside the existing bank within three cache lines.
+        state_epoch: u64,
         // Consumed only by a successful Taylor-enabled native batch.
         reset_bypass: bool,
         jac_resident: bool,
@@ -574,6 +583,7 @@ impl OsdiArena {
             // Establish identity at bank creation so capture is strictly read-only.
             self.owner.get_or_init(Default::default);
             self.transient = Transient::BerkeleyBatch {
+                state_epoch: 0,
                 reset_bypass: true,
                 jac_resident: false,
                 bits: 0,
@@ -586,6 +596,13 @@ impl OsdiArena {
 }
 
 impl Transient {
+    fn state_epoch(&self) -> u64 {
+        match self {
+            Self::BerkeleyBatch { state_epoch, .. } => *state_epoch,
+            _ => 0,
+        }
+    }
+
     fn can_reuse(&self) -> bool {
         matches!(
             self,
@@ -1337,6 +1354,20 @@ impl OsdiArena {
         self.restore_state_buffer(self.current, values);
     }
 
+    // A snapshot may have several live siblings. A flag for the last
+    // capture alone cannot prove equality against an arbitrary sibling.
+    fn commit_buffers(&mut self) {
+        if let Transient::BerkeleyBatch { state_epoch, .. } = &mut self.transient {
+            let states = self.lib.models[self.id].layout.state;
+            let old = self.storage.values(states[self.current as usize]);
+            let new = self.storage.values(states[!self.current as usize]);
+            if !same_state(old, new) {
+                *state_epoch = self.epoch;
+            }
+        }
+        self.current = !self.current;
+    }
+
     fn restore_state_buffer(&mut self, current: bool, values: &[f64]) {
         let state = self.model().layout.state[current as usize];
         self.buffer_mut(state).copy_from_slice(values);
@@ -1344,6 +1375,12 @@ impl OsdiArena {
 
     fn buffer_mut<const STAMP: bool>(&mut self, buffer: Buffer<STAMP>) -> &mut [f64] {
         // Independent scratch writes can outlive a failed batch prefix.
+        if !STAMP
+            && let Transient::BerkeleyBatch { state_epoch, .. } = &mut self.transient
+            && buffer.off == self.lib.models[self.id].layout.state[self.current as usize].off
+        {
+            *state_epoch = 0;
+        }
         if let Transient::BerkeleyBatch { hot: Some(h), .. } = &mut self.transient {
             h.before_write(
                 buffer,
@@ -1728,20 +1765,33 @@ impl OsdiArena {
 
     /// Refresh a replay image, reusing its buffers when no clone holds them.
     pub fn snapshot_states_into(&self, dest: &mut OsdiStateSnapshot) {
-        if self.owns(dest)
-            && let Some(image) = Arc::get_mut(&mut dest.image)
-        {
-            self.capture_states(image);
-        } else {
-            *dest = self.snapshot_states();
+        if self.owns(dest) {
+            if self.epoch == dest.image.epoch
+                && dest.image.prev_solve.is_empty()
+                && dest.image.state_epoch != 0
+                && self.transient.state_epoch() == dest.image.state_epoch
+            {
+                // Even a shared image can be reused without detaching.
+                return;
+            }
+            if let Some(image) = Arc::get_mut(&mut dest.image) {
+                self.capture_states(image);
+                return;
+            }
         }
+        *dest = self.snapshot_states();
     }
 
     fn capture_states(&self, image: &mut StateImage) {
         if self.stateless_instance() {
             image.epoch = self.epoch;
-            image.state_values.clear();
-            image.state_values.extend_from_slice(self.state_values());
+            // Only fresh images and this arena's owned destinations enter
+            // here. The qualification scratch used by capture can be shared.
+            if !self.state_matches(image) {
+                image.state_values.clear();
+                image.state_values.extend_from_slice(self.state_values());
+            }
+            image.state_epoch = self.transient.state_epoch();
             image.prev_solve.clear();
             image.inst_bytes.clear();
         } else {
@@ -1751,6 +1801,7 @@ impl OsdiArena {
 
     fn capture(&self, image: &mut StateImage) {
         image.pending = None;
+        image.state_epoch = self.transient.state_epoch();
         if let Transient::Osdi05(runtime) = &self.transient
             && let Some(step) = runtime.pending
         {
@@ -1914,6 +1965,42 @@ impl OsdiArena {
         Ok(())
     }
 
+    /// Whether this lane's limiter words differ from its saved image.
+    /// Foreign images always count as dirty. This does not compare voltage
+    /// scratch, native instance data or the evaluation epoch.
+    pub fn limiter_dirty(&self, saved: &OsdiStateSnapshot) -> bool {
+        !self.owns(saved) || !self.state_matches(&saved.image)
+    }
+
+    /// Pack one chunk's limiter differences in iteration order, low bit first.
+    /// Panics for more than 64 lanes. A clean bit only covers state words.
+    pub fn limiter_dirty_mask<'a>(
+        lanes: impl IntoIterator<Item = (&'a Self, &'a OsdiStateSnapshot)>,
+    ) -> u64 {
+        let mut mask = 0;
+        for (i, (arena, saved)) in lanes.into_iter().enumerate() {
+            assert!(i < 64, "limiter mask exceeds 64 lanes");
+            mask |= u64::from(arena.limiter_dirty(saved)) << i;
+        }
+        mask
+    }
+
+    fn state_matches(&self, image: &StateImage) -> bool {
+        // A branch can return to the saved bits via a different evaluation.
+        (image.state_epoch != 0 && self.transient.state_epoch() == image.state_epoch)
+            || same_state(self.state_values(), &image.state_values)
+    }
+
+    fn restore_limiter(&mut self, image: &StateImage) {
+        if !image.state_values.is_empty() && !self.state_matches(image) {
+            self.restore_state_buffer(self.current, &image.state_values);
+        }
+        if let Transient::BerkeleyBatch { state_epoch, .. } = &mut self.transient {
+            *state_epoch = image.state_epoch;
+        }
+        self.epoch = image.epoch;
+    }
+
     // Both callers use an image captured from this arena.
     fn restore_image(&mut self, image: &StateImage) {
         self.transient.forget_stamp();
@@ -1922,8 +2009,12 @@ impl OsdiArena {
         }
         // A state-only restore can leave voltage scratch from another bias
         // at this epoch. A subsequent full restore still has to replace it.
-        if self.epoch == image.epoch && (!self.stateless_instance() || image.prev_solve.is_empty())
-        {
+        if self.stateless_instance() {
+            if image.prev_solve.is_empty() {
+                self.restore_limiter(image);
+                return;
+            }
+        } else if self.epoch == image.epoch {
             return;
         }
         if !image.inst_bytes.is_empty() {
@@ -1953,8 +2044,7 @@ impl OsdiArena {
         if !image.prev_solve.is_empty() {
             self.reset_bypass();
         }
-        self.restore_state_values(&image.state_values);
-        self.epoch = image.epoch;
+        self.restore_limiter(image);
     }
 
     fn load_native_densities(
@@ -2443,7 +2533,8 @@ impl OsdiArena {
             self.buffer_mut(anchor)
                 .copy_from_slice(source.storage.values(anchor));
         }
-        self.restore_state_values(source.state_values());
+        self.transient.forget_stamp();
+        self.restore_state_buffer(!self.current, source.state_values());
         let stamp = self.stamp_buffer(mode);
         self.buffer_mut(stamp)
             .copy_from_slice(source.storage.values(stamp));
@@ -2710,6 +2801,22 @@ impl OsdiArena {
             }
             return Ok(());
         }
+        // Only the written prefix is passed to V1. Keep it across chunks
+        // and leave the whole native workspace cold on an all-hit call.
+        #[derive(Default)]
+        struct NativeBatch {
+            lanes: [BatchLane; OsdiArena::BATCH_WIDTH],
+            hot_entries: [*mut MxHot; OsdiArena::BATCH_WIDTH],
+            leaders: [usize; OsdiArena::BATCH_WIDTH],
+        }
+        enum Work {
+            Native(usize),
+            Hit(mx_hot::Prediction),
+            Done(u32),
+        }
+        let mut native = None;
+        let mut run: [Option<(usize, &mut Self, Work)>; Self::BATCH_WIDTH] =
+            [const { None }; Self::BATCH_WIDTH];
         let mut arenas = arenas.peekable();
         while let Some((first_index, first)) = arenas.peek() {
             // Check each run independently, including mixed libraries and indexed gaps.
@@ -2767,19 +2874,13 @@ impl OsdiArena {
             };
             // Indexed calls may skip devices or start partway through a chunk.
             let chunk = first_index / Self::BATCH_WIDTH;
-            let mut hot_entries = [ptr::null_mut(); Self::BATCH_WIDTH];
-            let mut predictions = [const { None }; Self::BATCH_WIDTH];
-            let mut results = [0; Self::BATCH_WIDTH];
             let mut prepared = 0;
             let mut distinct = 0;
-            let mut leaders = [0; Self::BATCH_WIDTH];
             let mut status = Ok(());
-            // Check compatibility as we gather, without a separate prefix
-            // walk. A V1 library has exactly one descriptor and one layout.
-            let mut run: [Option<(usize, &mut Self, usize)>; Self::BATCH_WIDTH] =
-                [const { None }; Self::BATCH_WIDTH];
-            let mut staged = std::iter::from_fn(|| {
-                let (i, a) = arenas.next_if(|(i, a)| {
+            // Bound the original run before removing duplicates. A replay
+            // never makes room for a finger from the following chunk.
+            while prepared < Self::BATCH_WIDTH {
+                let Some((i, a)) = arenas.next_if(|(i, a)| {
                     (!replay || i / Self::BATCH_WIDTH == chunk)
                         && (!taylor || a.transient.can_reuse() == reuse)
                         && Arc::as_ptr(&a.lib) == library
@@ -2788,67 +2889,54 @@ impl OsdiArena {
                         && !a.combined
                         && a.junctions.is_none()
                         && a.last_issued_epoch != u64::MAX
-                })?;
+                }) else {
+                    break;
+                };
                 status = rows(i).and_then(|rows| a.gather(x, rows, |i| i as usize));
                 // Run the valid prefix before reporting a later binding error.
                 if status.is_err() {
-                    return None;
+                    break;
                 }
-                Some((i, a))
-            })
-            // Bound the original run before removing duplicates. A replay
-            // never makes room for a finger from the following chunk.
-            .take(Self::BATCH_WIDTH)
-            .filter_map(|(i, a)| {
                 let pos = prepared;
                 prepared += 1;
+                if overwrite {
+                    a.clear_input_suffix();
+                }
+                let mut hint = 0;
+                if mx && reuse {
+                    match a.mx_predict(mode, flags, gmin, distinct != 0) {
+                        Ok(hit) => {
+                            run[pos] = Some((i, a, Work::Hit(hit)));
+                            continue;
+                        }
+                        Err(miss) => hint = miss,
+                    }
+                }
+                let batch = native.get_or_insert_with(NativeBatch::default);
                 if replay
                     && a.replayable_finger()
-                    && let Some(lane) = leaders[..distinct]
+                    && let Some(lane) = batch.leaders[..distinct]
                         .iter()
                         .position(|&j| a.same_finger(run[j].as_ref().unwrap().1, compare))
                 {
                     a.clear_input_suffix();
-                    run[pos] = Some((i, a, lane));
-                    return None;
+                    run[pos] = Some((i, a, Work::Native(lane)));
+                    continue;
                 }
-                // Overwrite lanes need the same zero suffix for both
-                // prediction and native fallback. Prepare it only once.
-                if overwrite {
-                    a.clear_input_suffix();
-                }
-                let lane = if mx {
-                    let mut hint = 0;
-                    if reuse {
-                        match a.mx_predict(mode, flags, gmin) {
-                            Ok(hit) => {
-                                predictions[pos] = Some(hit);
-                                run[pos] = Some((i, a, distinct));
-                                return None;
-                            }
-                            Err(miss) => hint = miss,
-                        }
-                    }
-                    let mut lane = a.prepare_lane(mode, true);
+                let mut lane = a.prepare_lane(mode, overwrite);
+                if mx {
                     let Transient::BerkeleyBatch { hot, .. } = a.berkeley() else {
                         unreachable!()
                     };
-                    hot_entries[distinct] =
+                    batch.hot_entries[distinct] =
                         ptr::from_mut(&mut hot.get_or_insert_with(Box::default).anchor);
                     lane.ret |= hint;
-                    lane
-                } else {
-                    a.prepare_lane(mode, overwrite)
-                };
-                leaders[distinct] = pos;
-                run[pos] = Some((i, a, distinct));
+                }
+                batch.lanes[distinct] = lane;
+                batch.leaders[distinct] = pos;
+                run[pos] = Some((i, a, Work::Native(distinct)));
                 distinct += 1;
-                Some(lane)
-            })
-            .fuse();
-            // Initialize each lane once. Only a partial tail needs padding.
-            let mut lanes: [BatchLane; Self::BATCH_WIDTH] =
-                std::array::from_fn(|_| staged.next().unwrap_or_default());
+            }
             if prepared == 0 {
                 status?;
                 let (i, a) = arenas.next().unwrap();
@@ -2859,32 +2947,33 @@ impl OsdiArena {
                 );
                 continue;
             }
-            // Private Berkeley V1 bit. DynamicResiduals still requests a
-            // Jacobian even though it skips the additive load.
-            let mut native_flags = mode.native_flags(flags);
-            if ordinary && mode == EvalMode::Residuals && (fast_residual || taylor) {
-                native_flags |= EVAL_FAST_RESIDUAL;
-            }
-            if overwrite {
-                native_flags |= EVAL_OVERWRITE;
-            }
-            if taylor {
-                native_flags |= preset | EVAL_REPORT_HITS;
-                if !reuse {
-                    native_flags |= EVAL_RESET_BYPASS;
-                }
-            }
-            // SAFETY: the loaded single descriptor owns this callback.
-            // Each lane borrows disjoint, fixed-address arena buffers.
-            // Parameters and lane pointers live through this call only.
             if distinct != 0 {
+                let batch = native.as_mut().unwrap();
+                // Private Berkeley V1 bit. DynamicResiduals still requests a
+                // Jacobian even though it skips the additive load.
+                let mut native_flags = mode.native_flags(flags);
+                if ordinary && mode == EvalMode::Residuals && (fast_residual || taylor) {
+                    native_flags |= EVAL_FAST_RESIDUAL;
+                }
+                if overwrite {
+                    native_flags |= EVAL_OVERWRITE;
+                }
+                if taylor {
+                    native_flags |= preset | EVAL_REPORT_HITS;
+                    if !reuse {
+                        native_flags |= EVAL_RESET_BYPASS;
+                    }
+                }
+                // SAFETY: the loaded single descriptor owns this callback.
+                // Each lane borrows disjoint, fixed-address arena buffers.
+                // Parameters and lane pointers live through this call only.
                 with_paras(gmin, tnom, |paras| {
                     let mut extended;
                     let parameters = if mx {
                         native_flags |= EVAL_MX_HOT;
                         extended = MxParas {
                             base: *paras,
-                            entries: hot_entries.as_ptr(),
+                            entries: batch.hot_entries.as_ptr(),
                         };
                         ptr::from_mut(&mut extended).cast()
                     } else {
@@ -2892,7 +2981,7 @@ impl OsdiArena {
                     };
                     unsafe {
                         eval(
-                            lanes.as_mut_ptr(),
+                            batch.lanes.as_mut_ptr(),
                             distinct as u32,
                             parameters,
                             time,
@@ -2908,28 +2997,36 @@ impl OsdiArena {
             let mut job_hits = [0; 3];
             for pos in 0..prepared {
                 let (prefix, tail) = run.split_at_mut(pos);
-                let (_, a, lane) = tail[0].as_mut().unwrap();
+                let (_, a, work) = tail[0].as_mut().unwrap();
                 // Staging excluded exhausted epochs, including on a failed lane.
                 a.last_issued_epoch += 1;
                 a.epoch = a.last_issued_epoch;
-                let (ret, leader) = if let Some(hit) = &predictions[pos] {
-                    (a.mx_publish(mode, flags, hit), pos)
-                } else {
-                    (lanes[*lane].ret, leaders[*lane])
+                let lane = match *work {
+                    Work::Hit(hit) => {
+                        let counts = (prepared == Self::BATCH_WIDTH).then_some(&mut job_hits);
+                        *work = Work::Done(a.mx_publish(mode, flags, hit, counts));
+                        completed += 1;
+                        continue;
+                    }
+                    Work::Native(lane) => lane,
+                    Work::Done(_) => unreachable!(),
                 };
-                results[pos] = ret;
+                let batch = native.as_ref().unwrap();
+                let leader = batch.leaders[lane];
+                let ret = batch.lanes[lane].ret;
+                *work = Work::Done(ret);
                 if let Err(e) = Self::check_return(ret) {
                     a.reset_bypass();
                     status = Err(e);
                     break;
                 }
-                if mx && predictions[pos].is_none() {
-                    a.mx_record_native(flags, gmin, ret);
+                if mx {
+                    a.mx_record_native(mode, flags, gmin, ret);
                 }
-                a.current = !a.current;
                 if leader < pos {
                     a.replay_finger(prefix[leader].as_ref().unwrap().1, mode, anchor);
                 }
+                a.commit_buffers();
                 if taylor {
                     let Transient::BerkeleyBatch {
                         reset_bypass,
@@ -2937,6 +3034,7 @@ impl OsdiArena {
                         bits,
                         hits,
                         hot,
+                        ..
                     } = a.berkeley()
                     else {
                         unreachable!()
@@ -2974,12 +3072,15 @@ impl OsdiArena {
                     }
                 }
             }
-            for ((i, a, _), ret) in run.into_iter().flatten().zip(results).take(completed) {
+            for slot in &mut run[..completed] {
+                let Some((i, a, Work::Done(ret))) = slot.take() else {
+                    unreachable!()
+                };
                 // V1 excludes descriptors with a bound_step slot.
                 emit(
                     i,
                     a.stamp_output(mode, ret, None, overwrite),
-                    a.last_eval_bits(),
+                    if taylor { ret } else { 0 },
                 );
             }
             status?;
@@ -3229,8 +3330,8 @@ impl OsdiArena {
         }
         // Commit both buffers only after a successful callback. The junction
         // loader reads the newly committed voltage.
-        self.current = !self.current;
-        if m.accept.is_some()
+        self.commit_buffers();
+        if self.has_accept()
             && dt.is_finite()
             && dt > 0.
             && ret & EVAL_RET_FLAG_LIM == 0

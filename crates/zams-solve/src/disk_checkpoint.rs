@@ -547,6 +547,62 @@ impl Simulator {
 }
 
 #[test]
+fn disk_checkpoint_binds_mx_gear_policy() -> Result<()> {
+    let mut c = crate::parse_netlist("R1 p 0 1\nC1 p 0 1\n.ic V(p)=1")?;
+    c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+        reference_max_step: 0.25,
+    }));
+    let cfg = Config {
+        method: Method::Gear2,
+        reduced_newton: true,
+        reduced_step_control: true,
+        errpreset: ErrPreset::Liberal,
+        rtol: 2.5e-4,
+        initial_step: 0.001,
+        max_step: 0.25,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, cfg, vec![], false)?;
+    let save = |sim: &Simulator| -> Result<_> {
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        Ok(bytes)
+    };
+    sim.advance(0.125)?;
+    let image = save(&sim)?;
+    const CHILD: &str = "ZAMS_TEST_GEAR_DISK";
+    if std::env::var_os(CHILD).is_some() {
+        let err = sim.restart_analog(std::io::stdin().lock()).unwrap_err();
+        assert!(err.to_string().contains("configuration mismatch"));
+        assert_eq!(save(&sim)?, image);
+    } else {
+        // Flip just one process-wide switch at a time. Even the PI and
+        // fused requests on their own must bind the checkpoint.
+        for (key, enabled) in [
+            ("ZAMS_MX_CAL_GEAR", *MX_CAL_GEAR),
+            ("ZAMS_MX_GEAR_FAST_PI", *MX_GEAR_FAST_PI),
+            ("ZAMS_MX_GEAR_FUSED", *MX_GEAR_FUSED),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env(key, if enabled { "0" } else { "1" })
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&image).unwrap();
+            assert!(child.wait().unwrap().success(), "{key}");
+        }
+    }
+    sim.advance(0.5)?;
+    let continued = save(&sim)?;
+    sim.restart_analog(&image[..])?;
+    sim.advance(0.5)?;
+    assert_eq!(save(&sim)?, continued);
+    Ok(())
+}
+
+#[test]
 fn disk_restart_binds_affine_probe_limits_before_the_first_stamp() -> Result<()> {
     let start = |limits| {
         let bank = Circuit::test_probe_bank(limits)?;

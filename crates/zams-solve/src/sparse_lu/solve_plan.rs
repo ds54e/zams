@@ -32,8 +32,14 @@ pub(super) fn serial<'a, I: SolveRow + 'a>(
         }
         return;
     }
-    for (v, &i) in work.iter_mut().zip(rows) {
-        *v = rhs[i] * lu.row_scale[i];
+    if lu.unit_scaling {
+        for (v, &i) in work.iter_mut().zip(rows) {
+            *v = rhs[i];
+        }
+    } else {
+        for (v, &i) in work.iter_mut().zip(rows) {
+            *v = rhs[i] * lu.row_scale[i];
+        }
     }
     for (id, &end) in ends.iter().enumerate().rev() {
         let first = if id == 0 { 0 } else { ends[id - 1] };
@@ -662,5 +668,91 @@ impl Reach {
             *word += 1;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HelixLu;
+    use crate::Result;
+
+    #[test]
+    fn short_triangular_sweeps_match_scalar_pivot_order() -> Result<()> {
+        // Six-row blocks exercise degrees 0..=5
+        // on both sides of the pivot, above the sparse RHS crossover.
+        let pattern = super::super::CscPattern {
+            n: 642,
+            col_ptr: (0..=642).map(|j| j * 6).collect(),
+            row_idx: (0..642)
+                .flat_map(|j| {
+                    let start = j / 6 * 6;
+                    start..start + 6
+                })
+                .collect(),
+        };
+        let n = pattern.n;
+        let mut values = Vec::new();
+        for j in 0..n {
+            for s in pattern.column(j) {
+                let i = pattern.row_idx[s];
+                values.push(if i == j {
+                    if i.is_multiple_of(2) {
+                        4.3
+                    } else {
+                        -3.7
+                    }
+                } else {
+                    (i as f64 - j as f64) / 37.
+                });
+            }
+        }
+        let rhs = [0.3, -0., 1.7, 0., -2.9, 1e-25].repeat(n / 6);
+        for weighted in [false, true] {
+            let mut reference = None;
+            for workers in [1, 6, 12, 20] {
+                let mut lu = if weighted {
+                    HelixLu::analyze(&pattern, &values, workers)?
+                } else {
+                    HelixLu::from_newton_plan(HelixLu::reduced_plan(&pattern)?, workers)
+                };
+                lu.factor(&values)?;
+                if !weighted {
+                    assert!(lu.is_compact());
+                }
+                assert_eq!(lu.symbolic.off_count, 0);
+                let mut work: Vec<_> = lu
+                    .symbolic
+                    .row_perm
+                    .iter()
+                    .map(|&i| rhs[i] * lu.row_scale[i])
+                    .collect();
+                for k in 0..n {
+                    let v = work[k];
+                    if v != 0. {
+                        for (i, a) in lu.column(k).lower() {
+                            work[i] -= a * v;
+                        }
+                    }
+                }
+                let mut expected = vec![0.; n];
+                for k in (0..n).rev() {
+                    let c = lu.column(k);
+                    let v = work[k] / c.values[c.diagonal];
+                    let j = lu.symbolic.perm[k];
+                    expected[j] = v * lu.col_scale[j];
+                    if v != 0. {
+                        for (i, a) in c.upper() {
+                            work[i] -= a * v;
+                        }
+                    }
+                }
+                let mut actual = rhs.clone();
+                lu.solve(&mut actual, &mut work);
+                assert!(super::super::same_stamp(&expected, &actual));
+                let bits: Vec<_> = actual.into_iter().map(f64::to_bits).collect();
+                assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+            }
+        }
+        Ok(())
     }
 }

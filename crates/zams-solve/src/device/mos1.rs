@@ -13,6 +13,10 @@ pub enum MosType {
 
 /// Shichman-Hodges level-one MOS. Threshold is polarity-normalized (negative for depletion mode).
 /// Cox is per area, overlap capacitances per width (CGBO per length), CJ per junction.
+///
+/// Transient, AC and PAC use the same conservative Ward–Dutton charges by
+/// default. In saturation the drain holds 40% of the mobile charge. This
+/// changes switching delays relative to the previous endpoint partition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mos1 {
     pub terminals: [Node; 4],
@@ -32,6 +36,9 @@ pub struct Mos1 {
     pub l: f64,
     pub lambda: f64,
     pub cox: f64,
+    /// Set to 0.4 for Ward–Dutton or a value in (0.5, 1] for legacy Meyer
+    /// AC. Transient and PAC always use Ward–Dutton.
+    pub xqc: f64,
     pub cgso: f64,
     pub cgdo: f64,
     pub cgbo: f64,
@@ -58,6 +65,7 @@ impl Mos1 {
             l: 1e-6,
             lambda: 0.02,
             cox: 3e-3,
+            xqc: 0.4,
             cgso: 1e-10,
             cgdo: 1e-10,
             cgbo: 1e-10,
@@ -187,10 +195,8 @@ impl Mos1 {
         }
     }
 
-    // Meyer capacitances are not globally integrable. Transients require
-    // continuous terminal charges and their exact derivatives. Integrate the
-    // depletion and inversion ramps, then use the symmetric charge-sheet
-    // integral (2/3) Cox (u² + uv + v²)/(u + v) for the channel.
+    // Integrate the depletion and inversion ramps and differentiate the same
+    // terminal charges for transient, AC and periodic small-signal analysis.
     fn gate_charge(
         &self,
         x: &[f64],
@@ -220,11 +226,35 @@ impl Mos1 {
         } else {
             (u, 1., 0.)
         };
+        // Round the positive part of the overdrive only near threshold.
+        // Return its value, voltage slope and derivative w.r.t. half-width.
+        // A constant offset in strong inversion would leave residual charge
+        // at the pinched-off end and change the 40/60 partition.
+        let ramp = |x: f64, width: f64| {
+            if x <= -width {
+                (0., 0., 0.)
+            } else if x >= width {
+                (x, 1., 0.)
+            } else {
+                let t = 0.5 * (1. + x / width);
+                (width * t * t, t, t * (1. - t))
+            }
+        };
+        let span = 0.5 * MEYER_MIN_VDSAT;
+
+        // Keep the integrated weak-inversion gate slope. The part of
+        // the two-thirds ramp outside the mobile sheet belongs to the
+        // gate/bulk pair. Both ramps are linear above threshold, where
+        // their difference (referenced to inversion) vanishes.
         let depletion = u_dep.min(0.);
         let depth = (-depletion / self.phi).min(1.);
-        let qgb = sign * c * (depletion * depth + 0.5 * self.phi * depth * depth);
-        out.q[1] += qgb;
-        let cap = c * depth;
+        let (weak, dw, _) = ramp(u_dep + 0.25 * self.phi, 0.25 * self.phi);
+        let (mobile, dm, _) = ramp(u_dep, 0.5 * span);
+        let qgb = depletion * depth
+            + 0.5 * self.phi * depth * depth
+            + (2. / 3.) * (weak - 0.25 * self.phi - mobile);
+        out.q[1] += sign * c * qgb;
+        let cap = c * (depth + (2. / 3.) * (dw - dm));
         if self.gamma == 0. {
             pair(&mut out.jq, 1, 3, cap);
         } else {
@@ -239,112 +269,38 @@ impl Mos1 {
             }
         }
 
-        let ramp = |u: f64| {
-            let slope = (1. + 2. * u / self.phi).clamp(0., 1.);
-            (u.max(0.) + 0.25 * self.phi * slope * slope, slope)
-        };
-        let (s, ds) = ramp(u);
+        let (s, ds, _) = ramp(u, 0.5 * span);
         if s == 0. {
             return;
         }
-        let scale = (2. / 3.) * c;
-        // Split the homogeneous sheet integral by endpoint. Each triple
-        // contains the charge and its partials with respect to v and u.
-        let sheet = |s: f64, d: f64, ds: f64, dd: f64, cross: f64| {
-            let sum = d + s;
+        // Taper the drain rounding with zero slope at reversal. For u >=
+        // span, width <= u - (u - v) whenever the width is positive, so
+        // the sheet is exactly (u, max(v, 0)) throughout inversion.
+        let ratio = ((u - v) / span).min(1.);
+        let width = 0.5 * span * (1. - ratio * ratio);
+        let (d, slope, dw) = ramp(v, width);
+        let cross = -ratio * dw;
+        let dd = slope - cross;
+
+        // Ward–Dutton linear partition. With z measured from the opposite
+        // terminal, the moment at endpoint a is
+        // C ∫₀¹ z sqrt((1-z)b² + z a²) dz = 2C/15 [3a + b r(1+r)],
+        // r = b/(a+b). This form also holds at a = b. At pinch-off the
+        // moments are 4Cs/15 and 6Cs/15 and both drain derivatives vanish.
+        // Each triple gives the moment and its partials w.r.t. v and u.
+        let scale = (2. / 15.) * c;
+        let sum = d + s;
+        let channel =
             [(d, s, [dd, cross], [0., ds]), (s, d, [0., ds], [dd, cross])].map(|(a, b, da, db)| {
-                let weight = 1. - (b / sum).powi(2);
-                let product = 2. * (a / sum) * (b / sum);
-                let qa = scale * (weight + product * (b / sum));
-                let qb = -scale * product * (a / sum);
+                let r = b / sum;
+                let qa = scale * (a / sum) * (3. + r * (3. + 2. * r));
+                let qb = scale * 2. * r * (1. + r * (1. - r));
                 (
-                    scale * a * weight,
+                    scale * (3. * a + b * r * (1. + r)),
                     qa * da[0] + qb * db[0],
                     qa * da[1] + qb * db[1],
                 )
-            })
-        };
-        let phi = self.phi;
-        let drop = u - v;
-        let channel = if self.gamma == 0. {
-            let floor = MEYER_MIN_VDSAT;
-            let weak = |u: f64, v: f64| {
-                let (s, ds) = ramp(u);
-                let (d, dd) = ramp(v);
-                sheet(s, d, ds, dd, 0.)
-            };
-            let physical = |u: f64, v: f64| sheet(u, v.max(0.), 1., 1., 0.);
-            // At fixed Vds the weak and physical sheets differ by an
-            // offset. Its gate derivative is the difference of their slopes.
-            let offset = |bias: f64| {
-                let low = weak(bias, bias - drop);
-                let high = physical(bias, bias - drop);
-                [0, 1].map(|i| {
-                    let (a, av, au) = low[i];
-                    let (b, bv, bu) = high[i];
-                    (a - b, av - bv, au + av - bu - bv)
-                })
-            };
-            let reference = ramp(floor).0;
-            let span = 0.5 * floor;
-            if u >= span {
-                let mut q = physical(u, v);
-                for (term, (value, dv, _)) in q.iter_mut().zip(offset(reference)) {
-                    term.0 += value;
-                    term.1 += dv;
-                    term.2 -= dv;
-                }
-                q
-            } else if drop >= reference + 0.5 * phi {
-                // Both drain endpoints vanish, so the offsets cancel exactly.
-                weak(u, v)
-            } else {
-                // Accumulate the offset over the full depletion ramp to
-                // avoid a large dQ/dV at threshold. Integrate a smoothstep
-                // so the matching bias joins u at unit slope in inversion.
-                let t = u.max(0.) / span;
-                let bias = span * (0.5 + t.powi(3) * (1. - 0.5 * t));
-                let slope = t * t * (3. - 2. * t);
-                let weight = ds * ds * (3. - 2. * ds);
-                let derivative = 12. * ds * (1. - ds) / phi;
-                let mut q = weak(u, v);
-                for ((term, target), local) in q.iter_mut().zip(offset(reference)).zip(offset(bias))
-                {
-                    let value = target.0 - local.0;
-                    let dv = target.1 - local.1;
-                    term.0 += weight * value;
-                    term.1 += weight * dv;
-                    term.2 += derivative * value - weight * (dv + slope * local.2);
-                }
-                q
-            }
-        } else {
-            // With body effect the two thresholds differ. Keep the smooth
-            // taper until the drain endpoint charge vanishes.
-            let (amp, damp, sat, dsat) = if u <= 0. {
-                (0., 0., 0.5 * phi, 0.)
-            } else if u >= 0.5 * phi {
-                (0.25 * phi, 0., u, 1.)
-            } else {
-                let t = 2. * u / phi;
-                (
-                    0.25 * phi * t * t * (3. - 2. * t),
-                    3. * t * (1. - t),
-                    0.25 * phi + u * u / phi,
-                    t,
-                )
-            };
-            let (end, slope) = ramp(v);
-            let ratio = drop / sat;
-            let d = (end - amp * ratio * ratio).max(0.);
-            let (dd, cross) = if d == 0. {
-                (0., 0.)
-            } else {
-                let k = 2. * amp * ratio / sat;
-                (slope + k, -damp * ratio * ratio - k * (1. - ratio * dsat))
-            };
-            sheet(s, d, ds, dd, cross)
-        };
+            });
         for (i, (q, ci, cj)) in [drain, source].into_iter().zip(channel) {
             out.q[1] += sign * q;
             out.q[i] -= sign * q;
@@ -371,6 +327,11 @@ fn pair(matrix: &mut [f64], i: usize, j: usize, value: f64) {
 
 impl DeviceEval for Mos1 {
     fn validate_parameters(&self) -> crate::Result<()> {
+        if self.xqc != 0.4 && !(self.xqc > 0.5 && self.xqc <= 1.) {
+            return Err(crate::error(
+                "MOS1 xqc must be 0.4 or in (0.5, 1] for Meyer AC",
+            ));
+        }
         super::positive_parameter("MOS1", "w", self.w)?;
         super::positive_parameter("MOS1", "l", self.l)
     }
@@ -381,12 +342,8 @@ impl DeviceEval for Mos1 {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"Mos1");
         if self.cox != 0. {
-            h.bytes(b"pinch-off charge");
-            if self.gamma != 0. {
-                h.bytes(b"body-biased charge");
-            } else {
-                h.bytes(b"moving inversion match");
-            }
+            h.bytes(b"Ward-Dutton 40/60");
+            h.word(self.xqc.to_bits());
         }
         h.word(self.kind as u64);
         h.numbers(&[
@@ -427,7 +384,7 @@ impl DeviceEval for Mos1 {
     }
     fn ac_charge_integrable(&self) -> bool {
         // The small-signal Meyer partition is not a charge Jacobian.
-        self.cox == 0.
+        self.cox == 0. || self.xqc <= 0.5
     }
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         row != 1 && (row != 3 || col != 1)
@@ -492,7 +449,7 @@ impl DeviceEval for Mos1 {
         }
 
         if self.cox != 0. {
-            if p.tran {
+            if p.tran || self.ac_charge_integrable() {
                 self.gate_charge(x, (d, s), von, body, out);
             } else {
                 for (i, cap) in [d, s, 3].into_iter().zip(self.meyer(u, vds)) {

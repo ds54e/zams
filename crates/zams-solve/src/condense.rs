@@ -1741,6 +1741,10 @@ impl DirtySlots {
         Self(vec![0; len.div_ceil(64)])
     }
 
+    pub(super) fn words(&self) -> &[u64] {
+        &self.0
+    }
+
     pub(super) fn words_mut(&mut self) -> &mut [u64] {
         &mut self.0
     }

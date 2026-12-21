@@ -2,7 +2,10 @@
 //! Fourier transform sqrt(S(t)) b(t)^T lambda(t) before taking powers.
 //! Squaring individual MNA rows or individual Jacobian bands loses cross terms.
 use super::*;
-use crate::{periodic::noise as devices, rf::NoiseChannel};
+use crate::{
+    periodic::noise::{self as devices, Contributor},
+    rf::NoiseChannel,
+};
 use std::collections::BTreeMap;
 use zams_solve::{
     floquet::{NoiseSource, NoiseSpectrum},
@@ -11,7 +14,7 @@ use zams_solve::{
 
 const KB: f64 = 1.380649e-23;
 const T0: f64 = 290.;
-type Powers = BTreeMap<(String, i32), f64>;
+type Powers = BTreeMap<(Contributor, i32), f64>;
 
 struct Attribution {
     samples: usize,
@@ -99,10 +102,11 @@ impl Attribution {
         Ok(())
     }
 
-    fn powers(self, devices: &[devices::Device]) -> Powers {
+    fn powers(self, devices: &[devices::Device], typed: &mut Powers) -> Powers {
         let mut powers = Powers::new();
         for (device, signals) in devices.iter().zip(self.signals) {
-            for mut signal in signals {
+            for (source, mut signal) in signals.into_iter().enumerate() {
+                let contributor = device.typed_contributor(source);
                 let m = signal.len();
                 crate::four::fft(&mut signal);
                 for (j, z) in signal.into_iter().enumerate() {
@@ -113,7 +117,13 @@ impl Attribution {
                     };
                     let psd = (z * (1. / m as f64)).abs().powi(2);
                     if psd > 0. {
-                        *powers.entry((device.name.clone(), h)).or_default() += psd;
+                        // Preserve the physical-device sum and its exact addition
+                        // order for maxsideband. Split only the ranking by label.
+                        let owner = Contributor::element(device.name.clone());
+                        *powers.entry((owner, h)).or_default() += psd;
+                        if let Some(label) = &contributor {
+                            *typed.entry((label.clone(), h)).or_default() += psd;
+                        }
                     }
                 }
             }
@@ -198,7 +208,7 @@ impl LinePower {
             }
             if loss > 0. {
                 powers.insert(
-                    (self.name.clone(), j as i32 - k as i32),
+                    (Contributor::element(self.name.clone()), j as i32 - k as i32),
                     4. * KB * kelvin * loss,
                 );
             }
@@ -252,7 +262,7 @@ fn channel_powers(
             let psd = KB * kelvin * loss.max(0.);
             if psd > 0. {
                 *powers
-                    .entry((ch.name.clone(), j as i32 - k as i32))
+                    .entry((Contributor::element(ch.name.clone()), j as i32 - k as i32))
                     .or_default() += psd
             }
         }
@@ -295,7 +305,10 @@ fn nf_rows(
     check_truncation(hz, k, total, half, tolerance)?;
     if let Some(powers) = powers {
         for (j, &psd) in source.iter().enumerate().filter(|(_, p)| **p > 0.) {
-            powers.insert((port.name.clone(), j as i32 - k as i32), psd);
+            powers.insert(
+                (Contributor::element(port.name.clone()), j as i32 - k as i32),
+                psd,
+            );
         }
     }
     let mut rows = Vec::new();
@@ -399,6 +412,7 @@ pub(super) fn run(
     } else {
         Vec::new()
     };
+    let typed_name = typed.as_ref().map(|t| t.name.clone());
     let mut models = if flicker {
         Vec::new()
     } else {
@@ -492,7 +506,8 @@ pub(super) fn run(
             for line in &native_lines {
                 line.add(xf, &a.columns, kelvin, &mut powers)?;
             }
-            powers.extend(a.powers(&models));
+            let mut labels = Powers::new();
+            powers.extend(a.powers(&models, &mut labels));
             channel_powers(&channels, xf, kelvin, &mut powers)?;
             let accounted: f64 = powers.values().sum();
             if !accounted.is_finite()
@@ -506,6 +521,11 @@ pub(super) fn run(
             if let Some(limit) = limit {
                 powers.retain(|(_, h), _| h.unsigned_abs() as usize <= limit);
                 total = powers.values().sum();
+                labels.retain(|(_, h), _| h.unsigned_abs() as usize <= limit);
+            }
+            if let Some(name) = &typed_name {
+                powers.retain(|(owner, _), _| &owner.name != name);
+                powers.extend(labels);
             }
         }
         let (base_rows, total) = if rf {
@@ -589,8 +609,12 @@ fn ranking(
     }
     rows.into_iter()
         .enumerate()
-        .map(|(i, ((name, h), power))| {
-            format!(",{},{},{h},{power},{others}", i + 1, quoted(&name, json))
+        .map(|(i, ((contributor, h), power))| {
+            format!(
+                ",{},{},{h},{power},{others}",
+                i + 1,
+                quoted(&contributor.name, json)
+            )
         })
         .collect()
 }

@@ -1,6 +1,34 @@
 //! Bitwise oracles for the HB transforms and harmonic preconditioner.
 use super::*;
 
+#[test]
+fn verification_separates_dc_and_uses_each_rows_ac_peak_only_on_fine_grids() {
+    let mut e = Evaluation {
+        residual: vec![vec![Z::default(); 2]; 4],
+        scale: vec![
+            vec![0.01, 1.],
+            vec![1., 0.1],
+            vec![1e-6, 0.2],
+            vec![1., 0.2],
+        ],
+        jacobians: vec![],
+        roundoff: vec![(0., 0.); 2],
+    };
+    let mut check = Verification::default();
+    e.residual[2][0].re = 0.5 * VERIFY_RTOL;
+    assert_eq!(check.measure(&e, 1.), 0.5);
+    assert!(check.local[2] > 1.);
+    assert_eq!(
+        scaled_peak(&e.residual, &e.scale, &e.roundoff, 1., VERIFY_RTOL),
+        check.local[2]
+    );
+    e.residual[0][0].re = 0.02 * VERIFY_RTOL;
+    assert!(check.measure(&e, 1.) > 1.);
+    e.residual[0][0].re = 0.;
+    e.residual[3][1].im = 0.3 * VERIFY_RTOL;
+    assert!(check.measure(&e, 1.) > 1.);
+}
+
 fn bits(z: Z) -> [u64; 2] {
     [z.re.to_bits(), z.im.to_bits()]
 }
@@ -561,5 +589,39 @@ fn harmonic_factors_reuse_only_valid_bit_identical_stamps() -> Result<()> {
         Ok(words(actual))
     };
     assert_eq!(run(1)?, run(20)?);
+    Ok(())
+}
+
+#[test]
+fn weak_drive_survives_opposing_sources_on_both_grids() -> Result<()> {
+    let mut b = crate::CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    let small = 2_f64.powi(-60);
+    for peak in [1., small, -1.] {
+        let wave = crate::AnalyticWaveform::parse("sin", &[0., peak, 1.], 1e-3, 1.)?;
+        b.current(GROUND, out, Source::Analytic(wave));
+    }
+    let c = b.build()?;
+    let expected = Z::new(0., -0.5 * small);
+    assert_eq!(c.harmonic_balance(1., 1)?.harmonics[1][out.0], expected);
+    let qp = c.harmonic_balance_qp(1., 1.5, QpLattice::Diamond { order: 1 })?;
+    assert_eq!(qp.coefficient(1, 0, out), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn singular_unforced_retained_harmonic_is_not_a_unique_linear_orbit() -> Result<()> {
+    let mut b = crate::CircuitBuilder::new();
+    let node = b.node("tank");
+    b.inductor(node, GROUND, 1.);
+    b.capacitor(node, GROUND, 1.);
+    // The parallel LC pencil is regular at the drive and singular at 2*f0.
+    let f0 = 0.5 / TAU;
+    let wave = crate::AnalyticWaveform::parse("sin", &[0., 1., f0], 1e-3, 1.)?;
+    b.current(GROUND, node, Source::Analytic(wave));
+    let c = b.build()?;
+    c.harmonic_balance(f0, 1)?;
+    assert!(c.harmonic_balance(f0, 2).is_err());
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Measurements of a piecewise-linear NRZ waveform against a fixed or recovered clock.
 use super::{
-    canonical_label, is_ground, terminal, Flags, Input, Probe, Recording, Segments, Window,
+    bare_voltage, canonical_label, find_column, is_ground, terminal, Flags, Input, Probe,
+    Recording, Segments, Window,
 };
 use crate::measure::{crossing_coordinate, interpolate};
 use crate::{number, quoted, Result};
@@ -423,14 +424,26 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     let label = flags.get("--probe").ok_or("missing --probe")?;
     let (p, n) = split_probe(label)?;
     let mut p = Probe::new(canonical_label(p.into()));
-    let n = n.map(|s| canonical_label(s.into()));
+    let mut n = n.map(|s| canonical_label(s.into()));
     let mut wanted = vec!["time_s".into(), p.label.clone()];
     if let Some(n) = &n {
         wanted.push(n.clone());
     } else if let Some(pair) = &p.terminals {
         wanted.extend_from_slice(pair);
     }
+    // Keep both candidates through projection. A bare sweep or cosim column
+    // takes precedence even when a voltage with the same name was recorded.
+    let fallbacks = [bare_voltage(&p.label), n.as_deref().and_then(bare_voltage)];
+    wanted.extend(fallbacks.iter().flatten().cloned());
     let mut r = super::open_probes(File::open(path)?, &wanted)?;
+    for (name, fallback) in std::iter::once(&mut p.label).chain(&mut n).zip(fallbacks) {
+        if let Some(voltage) = fallback {
+            // Keep the user's spelling for diagnostics if neither column exists.
+            if !r.labels().contains(name) && find_column(&r, &voltage)?.is_some() {
+                *name = voltage;
+            }
+        }
+    }
     let signal = match &n {
         Some(n) => Input(terminal(&r, &p.label)?, terminal(&r, n)?),
         None => p.resolve(&r)?,

@@ -2617,6 +2617,28 @@ fn invalid_nport_m_and_scaled_impedance_are_located() {
 }
 
 #[test]
+fn spice_sp_accepts_noise_and_mode_in_either_order() {
+    let bench = Bench::new();
+    let run = |options: &str| {
+        let deck = format!(
+            "test\nP1 p1 0 port=1 z0=50\nP2 p2 0 port=2 z0=50\nR1 p1 p2 100\n.sp LIN 1 1G 1G {options}\n.end"
+        );
+        success(bench.run("pad.sp", &deck, &[]))
+    };
+    for mode in ["mm", "ss"] {
+        for noise in [0, 1] {
+            let expected = run(&format!("{noise} mode={mode}"));
+            assert_eq!(run(&format!("mode={mode} {noise}")), expected);
+            let header = expected.lines().next().unwrap();
+            assert_eq!(header.contains("sdd11_re"), mode == "mm");
+            assert_eq!(header.contains("nf_db"), noise == 1);
+        }
+    }
+    assert_eq!(run(""), run("mode=ss 1"));
+    assert_eq!(run("mode=mm"), run("1 mode=mm"));
+}
+
+#[test]
 fn sp_grid_errors_precede_noise_and_touchstone_output() {
     let bench = Bench::new();
     fs::write(bench.0.join("keep.s2p"), "original").unwrap();
@@ -2646,6 +2668,11 @@ fn sp_grid_errors_precede_noise_and_touchstone_output() {
         (".sp xyz 1 1k 2k", "LIN, DEC or OCT"),
         (".sp lin 2 1k 2k 2", "noise selector"),
         (".sp lin 2 1k 2k mode=bad", "mode"),
+        (".sp lin 2 1k 2k mode=mm mode=mm", "duplicate SP mode"),
+        (".sp lin 2 1k 2k mode=ss 0 MODE=mm", "duplicate SP mode"),
+        (".sp lin 2 1k 2k 0 0", "duplicate SP noise selector"),
+        (".sp lin 2 1k 2k 1 mode=mm 0", "duplicate SP noise selector"),
+        (".sp lin 2 1k 2k mode=mm 0 extra", "noise selector"),
     ] {
         reject("bad.sp", spice, card, reason);
     }

@@ -163,6 +163,10 @@ const DOMAINS: &[Domain] = &[
         name: "Models and diagnostics",
         commands: &[
             (
+                "check",
+                "Qualify transient waveforms against golden CSV and across thread counts",
+            ),
+            (
                 "pdk",
                 "Diagnose the PDK toolchain or install offline models",
             ),

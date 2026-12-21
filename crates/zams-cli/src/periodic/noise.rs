@@ -1,6 +1,7 @@
 //! Recover independent source densities on the transient orbit. Native noise
 //! probes have private arenas so evaluating a density cannot move the orbit.
 use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
+use crate::deck::TypedNoise;
 use std::collections::BTreeMap;
 use zams_osdi::{abi, OsdiArena};
 use zams_solve::{
@@ -169,11 +170,41 @@ impl Native {
     }
 }
 
+// A VAMS label may spell the name of an unrelated physical element.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Contributor {
+    pub(crate) name: String,
+    pub(crate) explicit: bool,
+}
+
+impl Contributor {
+    pub(crate) fn element(name: String) -> Self {
+        Self {
+            name,
+            explicit: false,
+        }
+    }
+
+    pub(crate) fn typed(typed: &TypedNoise, id: &str) -> Self {
+        let label = typed.label(id);
+        // TypedNoise::label borrows the input ID on a miss. An explicit
+        // label can itself be spelled exactly like the solver ID.
+        if std::ptr::eq(label, id) {
+            Self::element(typed.name.clone())
+        } else {
+            Self {
+                name: label.to_owned(),
+                explicit: true,
+            }
+        }
+    }
+}
+
 enum Law {
     Resistor(Node, Node, f64),
     BehavioralResistor(crate::devices::resistance::BoundResistance),
     Device(Box<dyn DeviceEval>),
-    Typed(usize),
+    Typed(TypedNoise),
     Bjt(usize),
     Diode(usize),
     Native(Box<Native>),
@@ -216,14 +247,14 @@ pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
 pub(crate) fn load(
     deck: &LoadedDeck,
     c: &mut Circuit,
-    typed: Option<crate::deck::TypedNoise>,
+    typed: Option<TypedNoise>,
 ) -> Result<Vec<Device>> {
     let kelvin = option(deck, "temp", 27.)? + 273.15;
     let mut devices = Vec::new();
     if let Some(typed) = typed {
         devices.push(Device {
-            name: typed.name,
-            law: Law::Typed(typed.index),
+            name: typed.name.clone(),
+            law: Law::Typed(typed),
         });
     }
     // Mixed SPICE R= expressions with no live probes are stamped separately
@@ -362,6 +393,14 @@ fn switch_law(index: usize, branch: Option<Node>, thermal: f64, c: &mut Circuit)
 }
 
 impl Device {
+    pub(crate) fn typed_contributor(&self, source: usize) -> Option<Contributor> {
+        let Law::Typed(typed) = &self.law else {
+            return None;
+        };
+        let id = format!("device[{}].source[{source}]", typed.index);
+        Some(Contributor::typed(typed, &id))
+    }
+
     pub(crate) fn sample(
         &mut self,
         circuit: &Circuit,
@@ -391,8 +430,8 @@ impl Device {
                     sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
                 }
             }
-            Law::Typed(index) => {
-                for (p, n, psd) in circuit.device_white_noise(*index, x)? {
+            Law::Typed(typed) => {
+                for (p, n, psd) in circuit.device_white_noise(typed.index, x)? {
                     sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
                 }
             }

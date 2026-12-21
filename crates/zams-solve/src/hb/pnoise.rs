@@ -47,7 +47,7 @@ impl HbPhaseNoisePoint {
     // Preserve the ordinary multiplication order. At extreme offsets the
     // squared amplitude gain can overflow or underflow before multiplication
     // by a compensating density. Apply the gain one factor at a time there.
-    fn scale_power(power: f64, gain: f64) -> f64 {
+    pub(crate) fn scale_power(power: f64, gain: f64) -> f64 {
         let scale = gain.powi(2);
         if scale.is_normal() {
             power * scale
@@ -58,7 +58,7 @@ impl HbPhaseNoisePoint {
         }
     }
 
-    fn from_psd(phase_psd: f64, flicker_phase_psd: f64) -> Result<Self> {
+    pub(crate) fn from_psd(phase_psd: f64, flicker_phase_psd: f64) -> Result<Self> {
         if !phase_psd.is_finite() || !(0. ..=phase_psd).contains(&flicker_phase_psd) {
             return Err(error("invalid phase noise spectrum"));
         }
@@ -638,13 +638,31 @@ impl Band {
                 continue;
             }
             let f = (hz + f64::from(r) * f0).abs();
-            let scale = PowerLaw {
+            let law = PowerLaw {
                 pwr: 1.,
                 exp: exp * 0.5,
-            }
-            .density(f)?;
+            };
             let bin = r.rem_euclid(n as i32) as usize;
-            let gains = bins.each_ref().map(|b| b[bin].conj() * scale);
+            let mut gains = bins.each_ref().map(|b| b[bin].conj());
+            match law.density(f) {
+                Ok(scale) if scale.is_normal() => gains = gains.map(|z| z * scale),
+                _ => {
+                    // A unit-amplitude multiplier can overflow even for a
+                    // finite projected mode. Include each signed numerator
+                    // in the power law, preserving its singular DC check.
+                    let scale = |v: f64| {
+                        PowerLaw {
+                            pwr: v.abs(),
+                            ..law
+                        }
+                        .density(f)
+                        .map(|a| a.copysign(v))
+                    };
+                    for z in &mut gains {
+                        *z = Z::new(scale(z.re)?, scale(z.im)?);
+                    }
+                }
+            }
             self.colored.add_mode(gains);
             // The outer product loses common phase. Refer the conjugated
             // coefficients to time zero so an alias retains its phase error.

@@ -490,7 +490,7 @@ impl Circuit {
         Ok(())
     }
 
-    fn hb_bias(&self, bias: Vec<f64>) -> Result<(Circuit, Vec<f64>, Vec<f64>)> {
+    fn hb_biased_worker(&self, bias: Vec<f64>) -> Result<Circuit> {
         let mut circuit = self.worker_clone()?;
         if !circuit.osdi_periodic_memoryless() {
             return Err(error("harmonic balance requires memoryless OSDI instances"));
@@ -502,6 +502,11 @@ impl Circuit {
         {
             *s = Source::Dc(dc);
         }
+        Ok(circuit)
+    }
+
+    fn hb_bias(&self, bias: Vec<f64>) -> Result<(Circuit, Vec<f64>, Vec<f64>)> {
+        let mut circuit = self.hb_biased_worker(bias)?;
         let dc = circuit.dc(0., &Backend::Sparse)?;
         let dc_drive = circuit.take_hb_dc_drive();
         circuit.hb_instantaneous();
@@ -548,9 +553,10 @@ impl Circuit {
     /// K is the highest positive harmonic, in 1..=31. PULSE uses its steady
     /// periodic extension, with delay as phase and the source projected
     /// through K before solving and checking the circuit residual.
-    /// Verify through Nyquist on a denser time grid. Each retained harmonic
-    /// uses its own equation scale. Omitted harmonics are measured relative
-    /// to the row's largest retained AC scale, with relative tolerance 1e-6.
+    /// Newton uses each harmonic's own equation scale. Verify through Nyquist
+    /// on a denser grid using the DC scale for DC and each row's largest
+    /// retained AC scale for AC (relative tolerance 1e-6). Warn if a retained
+    /// harmonic exceeds that tolerance on its own scale.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
         self.harmonic_balance_counted(f0, k).map(|v| v.0)
     }
@@ -748,7 +754,14 @@ impl DrivenSystem {
     }
 
     fn linear_drives(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
-        blocks.extend(self.system.drive.len())?;
+        // An unforced block can still have a nullspace (e.g. an ideal
+        // LC tank at a higher harmonic). Check uniqueness through K.
+        let constant = self.jacobian.1.nnz() == 0 && self.system.waves.iter().all(Vec::is_empty);
+        blocks.extend(if constant {
+            self.system.drive.len()
+        } else {
+            x.len() - 1
+        })?;
         self.factor(blocks, std::slice::from_ref(&self.jacobian))?;
         let mut work = vec![Z::default(); x[0].len()];
         for (bin, drive) in self.system.drives(x.len()) {
@@ -891,6 +904,9 @@ fn sample_grid<B: Clone + Send>(
         let first = i * states.len() / workers.len();
         let end = (i + 1) * states.len() / workers.len();
         for state in &states[first..end] {
+            if state.iter().any(|x| !x.is_finite()) {
+                return Err(error("non-finite HB phase state"));
+            }
             visit(&workers[i], state, batch)?;
         }
         Ok(())
@@ -1184,6 +1200,19 @@ impl DrivenSystem {
             self.system.n,
             self.system.workers[0].core.has_behavioral_sources,
         );
+        let mut check = Verification::default();
+        self.verify_grid(x, n, &mut check)?;
+        // Both radix-two grids fold multiples of n into DC, where even
+        // a large charge harmonic has zero sampled derivative. An odd
+        // coprime grid moves those aliases to independent frequencies.
+        if self.system.workers[0].traits().nonlinear() {
+            self.verify_grid(x, 2 * self.system.n + 1, &mut check)?;
+        }
+        check.warn("HB");
+        Ok(())
+    }
+
+    fn verify_grid(&self, x: &[Vec<Z>], n: usize, check: &mut Verification) -> Result<()> {
         let mut grid = PhaseGrid::default();
         let samples = self
             .system
@@ -1206,13 +1235,7 @@ impl DrivenSystem {
         if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL)? {
             return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
-        let defect = scaled_peak(
-            &e.residual,
-            &e.scale,
-            &e.roundoff,
-            self.system.omega,
-            VERIFY_RTOL,
-        );
+        let defect = check.measure(&e, self.system.omega);
         if defect > 1. {
             return Err(error(format!(
                 "harmonic truncation at K={} exceeds tolerance (scaled defect {defect:e})",
@@ -1427,6 +1450,25 @@ fn tangent_product(
     balance(&f, &q, highest, omega)
 }
 
+fn scaled_block_peak(
+    block: &[Z],
+    scale: &[f64],
+    roundoff: &[(f64, f64)],
+    frequency: f64,
+    rtol: f64,
+) -> f64 {
+    let mut peak = 0_f64;
+    for ((z, s), (f, q)) in block.iter().zip(scale).zip(roundoff) {
+        let tolerance = rtol * s + f + frequency * q;
+        // f64::max otherwise discards NaN and could report convergence.
+        if !z.is_finite() || !tolerance.is_finite() {
+            return f64::INFINITY;
+        }
+        peak = peak.max(z.abs() / tolerance.max(f64::MIN_POSITIVE));
+    }
+    peak
+}
+
 fn scaled_peak(
     r: &[Vec<Z>],
     scales: &[Vec<f64>],
@@ -1437,16 +1479,49 @@ fn scaled_peak(
     let mut peak = 0_f64;
     for (h, block) in r.iter().enumerate() {
         let scale = &scales[h.min(scales.len() - 1)];
-        for ((z, s), (f, q)) in block.iter().zip(scale).zip(roundoff) {
-            let tolerance = rtol * s + f + h as f64 * omega * q;
-            // f64::max otherwise discards NaN and could report convergence.
-            if !z.is_finite() || !tolerance.is_finite() {
-                return f64::INFINITY;
-            }
-            peak = peak.max(z.abs() / tolerance.max(f64::MIN_POSITIVE));
-        }
+        peak = peak.max(scaled_block_peak(
+            block,
+            scale,
+            roundoff,
+            h as f64 * omega,
+            rtol,
+        ));
     }
     peak
+}
+
+#[derive(Default)]
+struct Verification {
+    // Report each retained bin once, taking the worst across verification grids.
+    local: [f64; MAX_HARMONICS + 1],
+}
+
+impl Verification {
+    fn measure(&mut self, e: &Evaluation, omega: f64) -> f64 {
+        // Fine sampling folds a small part of the omitted spectrum into
+        // retained bins. Measure that error against the same row's AC peak
+        // even when it lands in a very weak harmonic. Keep DC independent.
+        let (tail, retained) = e.scale.split_last().unwrap();
+        let mut peak = 0_f64;
+        for (h, block) in e.residual.iter().enumerate() {
+            let defect = |scale: &[f64]| {
+                scaled_block_peak(block, scale, &e.roundoff, h as f64 * omega, VERIFY_RTOL)
+            };
+            peak = peak.max(defect(if h == 0 { &retained[0] } else { tail }));
+            if h > 0 && h < retained.len() {
+                self.local[h] = self.local[h].max(defect(&retained[h]));
+            }
+        }
+        peak
+    }
+
+    fn warn(&self, context: impl std::fmt::Display) {
+        for (h, &defect) in self.local.iter().enumerate() {
+            if defect > 1. {
+                eprintln!("warning: {context} harmonic {h} exceeds local tolerance (scaled defect {defect:e})");
+            }
+        }
+    }
 }
 
 struct HarmonicBlock {

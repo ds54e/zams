@@ -1938,3 +1938,88 @@ fn coherent_weak_modes_preserve_the_rank_one_psd_bound() {
     let power = 1. + 2_f64.powi(-44);
     assert_eq!((a.re, b.re, cross.im), (power, power, -power));
 }
+
+#[test]
+fn hb_and_shooting_preserve_scaled_flicker_at_tiny_offsets() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, T / TAU);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 1)?;
+    let mesh = shoot_noise(c.clone(), 1, 32.)?;
+    // At f=1e-155 the unit amplitude factor f^-2 overflows.
+    // With a 1e-160 injection amplitude the PSD is still 1e300.
+    let noise = |_: f64, _: &[f64]| {
+        Ok(vec![NoiseSource {
+            rows: vec![(out, 1e-160)],
+            spectrum: NoiseSpectrum::PowerLaw(PowerLaw { pwr: 1., exp: 4. }),
+        }])
+    };
+    let hz = 1e-155;
+    close(c.hb_pnoise(&hb, hz, out, noise)?.output_psd, 1e300, 1e-12);
+    close(
+        mesh.pnoise(hz, out, NoiseReadout::TimeAverage, noise)?,
+        1e300,
+        1e-12,
+    );
+    for dc in [0., F0] {
+        assert!(mesh
+            .pnoise(dc, out, NoiseReadout::TimeAverage, noise)
+            .is_err());
+        assert!(c.hb_pnoise(&hb, dc, out, noise).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn shooting_and_hb_match_one_sided_white_and_signed_flicker_power() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, T / TAU);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 2)?;
+    let mesh = shoot_noise(c.clone(), 1, 32.)?;
+    let current = 0.01;
+    let pwr = 1e-13;
+    let noise = |t: f64, _: &[f64]| {
+        let m = (TAU * F0 * t).cos();
+        Ok(vec![
+            NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(crate::device::thermal_noise(TEMP, 1.)),
+            ),
+            NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(shot_noise(current * (1. + m))),
+            ),
+            NoiseSource {
+                rows: vec![(out, 2. * m)],
+                spectrum: NoiseSpectrum::Flicker(PowerLaw { pwr, exp: 1. }),
+            },
+        ])
+    };
+    // Mean junction current is I. The zero-mean 2 cos modulation puts
+    // one unit of flicker amplitude in each of the two adjacent bands.
+    for hz in [0.25 * F0, 1.25 * F0] {
+        let white = 4. * KB * TEMP + 2. * 1.602176634e-19 * current;
+        let folded = pwr / (hz - F0).abs() + pwr / (hz + F0);
+        let expected = (white + folded) / (1. + (hz / F0).powi(2));
+        close(
+            c.hb_pnoise(&hb, hz, out, noise)?.output_psd,
+            expected,
+            1e-12,
+        );
+        close(
+            mesh.pnoise(hz, out, NoiseReadout::TimeAverage, noise)?,
+            expected,
+            1e-12,
+        );
+    }
+    Ok(())
+}

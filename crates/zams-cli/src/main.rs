@@ -1,5 +1,6 @@
 mod analysis;
 mod cards;
+mod check;
 mod check_bin;
 mod compile;
 mod cosim;
@@ -185,6 +186,7 @@ fn parse_flags_with(
             || matches!(
                 flag.as_str(),
                 "--raw-ascii"
+                    | "--json"
                     | "--p1db"
                     | "--poles-only"
                     | "--hot-s"
@@ -1125,6 +1127,7 @@ fn run() -> Result<()> {
             }
             vacask_deck::emit(&args.next().ok_or("missing deck")?, args.next())
         }
+        Some("check") => check::run(args.collect()),
         Some("check-bin") => check_bin::run(args.collect()),
         Some("pdk") => pdk::run(args.collect()),
         Some("compile") => compile::run(args.collect()),

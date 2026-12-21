@@ -208,6 +208,22 @@ fn finish_key(
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
     }
+    // The three opt-ins, strict override and MX selection are process or
+    // preset policy, independent of the numerical tolerances below. Omit
+    // the entire tag for legacy portable and disk checkpoints.
+    if *MX_CAL_GEAR || *MX_GEAR_FAST_PI || *MX_GEAR_FUSED {
+        params.words(&[
+            u64::from_le_bytes(*b"MXGEAR01"),
+            *MX_CAL_GEAR as u64,
+            *MX_GEAR_FAST_PI as u64,
+            *MX_GEAR_FUSED as u64,
+            *MX_SPICE_GEAR as u64,
+            matches!(
+                circuit.reduced_preset,
+                Some(crate::ReducedPreset::Mx { .. })
+            ) as u64,
+        ]);
+    }
     params.words(&[
         config.method as u64,
         config.sparse_lu_mode as u64,

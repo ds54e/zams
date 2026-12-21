@@ -1579,3 +1579,27 @@ fn periodic_pulse_pump_continues_all_orders_into_high_gain_mixer() -> Result<()>
     assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
+
+#[test]
+fn driven_hb_rejects_a_harmonic_aliasing_to_dc_on_both_radix_two_grids() -> Result<()> {
+    // T_1024(cos(theta)) looks like DC both at Newton phases and on
+    // the 1024-point verification grid, even with 4x oversampling.
+    let mut b = CircuitBuilder::new();
+    let [pump, out] = ["pump", "out"].map(|name| b.node(name));
+    let wave = AnalyticWaveform::parse("sin", &[0., 1., F1, 0., 0., 90.], 1e-9, 1.)?;
+    b.voltage(pump, GROUND, Source::Analytic(wave));
+    b.resistor(out, GROUND, 1.);
+    b.resistor(pump, out, 10.);
+    b.device(Box::new(AliasedHarmonic {
+        nodes: vec![pump, out],
+        doublings: 10,
+    }));
+    let c = b.build()?;
+    for factor in [1, 4] {
+        let err = c
+            .harmonic_balance_with_oversampling(F1, 1, factor)
+            .unwrap_err();
+        assert!(err.to_string().contains("harmonic truncation"), "{err}");
+    }
+    Ok(())
+}

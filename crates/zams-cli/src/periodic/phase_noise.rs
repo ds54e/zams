@@ -170,13 +170,16 @@ fn contributions(
     let mut rhs = vec![0.; border + 1];
     rhs[border] = 1.;
     let (lambda, _) = solve(&adjoint, &rhs, &Backend::Sparse)?;
-    let mut power: Vec<_> = models.iter().map(|d| (d.name.clone(), 0.)).collect();
+    let mut power = vec![Vec::<f64>::new(); models.len()];
     let mut sources = Vec::new();
     for ((time, h, bias), interval) in biases.iter().zip(lambda.chunks_exact(2 * n)) {
         let (mid, end) = interval.split_at(n);
-        for (device, (_, variance)) in models.iter_mut().zip(&mut power) {
+        for (device, variances) in models.iter_mut().zip(&mut power) {
             device.sample(c, *time, bias, &mut sources)?;
-            for source in sources.drain(..) {
+            if variances.len() < sources.len() {
+                variances.resize(sources.len(), 0.);
+            }
+            for (source, variance) in sources.drain(..).zip(variances) {
                 let NoiseSpectrum::White(density) = source.spectrum else {
                     return Err("non-white phase noise".into());
                 };
@@ -192,10 +195,19 @@ fn contributions(
             }
         }
     }
-    if power.iter().any(|(_, v)| !v.is_finite() || *v < 0.) {
+    let mut grouped = BTreeMap::new();
+    for (device, variances) in models.iter().zip(power) {
+        for (source, variance) in variances.into_iter().enumerate() {
+            let key = device
+                .typed_contributor(source)
+                .unwrap_or_else(|| noise::Contributor::element(device.name.clone()));
+            *grouped.entry(key).or_insert(0.) += variance;
+        }
+    }
+    if grouped.values().any(|v| !v.is_finite() || *v < 0.) {
         return Err("invalid device phase noise contribution".into());
     }
-    Ok(power)
+    Ok(grouped.into_iter().map(|(key, v)| (key.name, v)).collect())
 }
 
 fn interval_variance(density: f64, gain: f64, h: f64) -> f64 {

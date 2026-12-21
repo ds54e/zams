@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.11.0] - 2026-12-21
+
+### Single-rate FastSPICE
+
+On the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`), single-rate reduced Newton peaked at **15.10×** with six P-cores. We ran Zams on one idle EX44 (Intel Core i5-13500, load 0.00) with `bsim4_ecl.osdi` and default `--preset mx` settings. All ratios use `ngspice-47` KLU 1T at **591.49 s**.
+
+| Threads | Wall time | Speedup |
+| --- | ---: | ---: |
+| 1T | 101.79 s | 5.81× |
+| 6T (6 P-cores) | **39.18 s** | **15.10×** |
+| 12T | 40.53 s | 14.59× |
+| 20T | 43.62 s | 13.56× |
+
+The 1T time fell from 106.32 s in the v0.10.0 comparison run to 101.79 s. The [original v0.10.0 release table](#0100---2026-12-21) recorded a separate 113.53 s 1T run and a best time of 44.19 s (13.38×) at 12T.
+
+All four thread counts reproduced the ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`. Zams waveforms were bit-identical across 1T, 6T, 12T and 20T (`0 ULP`, SHA-256 prefix `0bcebd74c14120fd`). The **20×** target (`≤ 29.57 s`) moves to [v0.15.0 asynchronous multi-rate FastSPICE](docs/roadmap.md#v0150-b01-profiler-decision), conditional on a GO from the real B01 CCC activity profiler.
+
+### Fixes
+
+Resolved **16/16 open GitHub issues** (#392, #393, #403, #409, #419, #430, #439, #448, #481, #482, #515, #520, #521, #525, #537 and #539). MOS1 now uses the same Ward-Dutton 40/60 charge partition in `.tran` and `.ac` (#439). Noise reporting groups typed noise sources by label and attributes contributions from BJTs, diodes and TABLE resistors to their netlist elements (#482). Native OSDI descriptor rows remain separate in v0.11.0. Another 13 fixes cover harmonic balance (HB), periodic steady state (PSS) and shooting noise.
+
+### Qualification and experimental previews
+
+- The [foundry primitive matrix](docs/pdk_qualification.md) passed **450/450** cases against pinned `ngspice-47` with zero skips and `0 ULP` between 1T and 4T. Each kit passed 150/150. Maximum DC relative errors were 0.000261% for SKY130, 0.0463% for GF180MCU and 1.05e-10% for IHP SG13G2. Maximum AC errors were 0.000409 dB and 0.0000445 degrees.
+- `zams check` v2 supports interpolated grids and `.meas` bounds. The 18 decks in `tests/pdk_qual/` form a separate offline built-in-device smoke pack.
+- [Incremental AMS](docs/incremental_ams.md) and [checkpointed transient adjoints](docs/sens_checkpointed.md) are experimental previews. Restoring an MX disk checkpoint can leave the limiter in a different state from a cold run. The fix is planned for v0.13.0. The adjoint preview uses a fixed grid. Adaptive stepping and sparse transpose LU are planned for v0.14.0.
+
 ## [0.10.0] - 2026-12-21
 
 ### Pure-SPICE Transient & DC Acceleration (13.38×)

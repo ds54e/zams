@@ -433,6 +433,7 @@ impl Circuit {
                             }
                         }
                         if let Some(unit) = sin.unit_tone {
+                            let unit = self.hb_sin_quadratures((p, q), unit, sin.phase_degrees);
                             for (suffix, nominal, drive) in [
                                 ("amplitude", sin.amplitude, unit),
                                 (

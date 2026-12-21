@@ -319,6 +319,12 @@ impl ProbeIndex {
                 index.nodes.insert(node);
             }
         }
+        for port in &deck.rf.ports {
+            index.branches.insert(&port.name);
+            for pin in &port.pins {
+                index.nodes.insert(pin);
+            }
+        }
         // Extra stamps can introduce terminals absent from primitive cards.
         for (device, _) in &deck.extra {
             use crate::devices::Extra::*;

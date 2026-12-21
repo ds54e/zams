@@ -391,6 +391,8 @@ pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     rhs: Vec<f64>,
     full_dim: usize,
     kept: Vec<usize>,
+    // Contiguous blocks can hand their solved buffer directly to Newton.
+    ordered_interior: bool,
     // Packed solve order -> full endpoint row.
     interior: Vec<usize>,
 }
@@ -560,6 +562,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         Ok(Self {
             full_dim: n + passive.order.len(),
             kept: (0..n).collect(),
+            ordered_interior: passive.order.iter().copied().eq(0..passive.order.len()),
             interior: passive.order.iter().map(|i| n + i).collect(),
             passive,
             pattern: pattern.clone(),
@@ -690,6 +693,20 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         scatter: impl FnMut(usize, f64),
     ) -> Result<()> {
         self.passive.expand(k, x_b, b_i_passive, None, scatter)
+    }
+
+    /// After successful expansion the source history is dead and the next
+    /// passive solve overwrites every x. Preserve original row order for the
+    /// predictor's RMS reduction even when blocks interleave.
+    pub(in crate::circuit) fn take_expanded_interior(&mut self, history: &mut Vec<f64>) {
+        debug_assert_eq!(history.len(), self.passive.x.len());
+        if self.ordered_interior {
+            std::mem::swap(history, &mut self.passive.x);
+        } else {
+            for (&i, &value) in self.passive.order.iter().zip(&self.passive.x) {
+                history[i] = value;
+            }
+        }
     }
 
     /// Scatter kept and reconstructed passive rows for acceptance or LTE.

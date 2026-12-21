@@ -408,29 +408,37 @@ pub fn spice_sweep_fields(args: &str) -> Result<SpiceSweep<'_>> {
         return Err("expected .sp LIN|DEC|OCT count start stop".into());
     };
     sweep_scale(scale).map_err(|e| format!("SP {e}"))?;
-    let (rest, mixed) = match rest {
-        [flags @ .., mode, "=", value] if mode.eq_ignore_ascii_case("mode") => (
-            flags,
-            match value.to_ascii_lowercase().as_str() {
+    let mut noise = None;
+    let mut mixed = None;
+    let mut options = rest;
+    while let [field, tail @ ..] = options {
+        if let ["=", value, remaining @ ..] = tail {
+            if !field.eq_ignore_ascii_case("mode") {
+                return Err(format!("unknown SP option {field}").into());
+            }
+            if mixed.is_some() {
+                return Err("duplicate SP mode".into());
+            }
+            mixed = Some(match value.to_ascii_lowercase().as_str() {
                 "mm" => true,
                 "ss" => false,
                 _ => return Err("SP mode requires ss or mm".into()),
-            },
-        ),
-        _ => (rest, false),
-    };
-    let noise = match rest {
-        [] => None,
-        [flag] => Some(*flag),
-        _ => return Err("expected .sp scale count start stop [0|1] [mode=ss|mm]".into()),
-    };
+            });
+            options = remaining;
+        } else {
+            if noise.replace(*field).is_some() {
+                return Err("duplicate SP noise selector".into());
+            }
+            options = tail;
+        }
+    }
     Ok(SpiceSweep {
         scale,
         count,
         start,
         stop,
         noise,
-        mixed,
+        mixed: mixed.unwrap_or(false),
     })
 }
 

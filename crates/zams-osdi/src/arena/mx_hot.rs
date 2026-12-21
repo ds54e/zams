@@ -40,7 +40,7 @@ macro_rules! layout {
         mod $name {
             use super::*;
             pub(super) const CELLS: &[(usize, usize, usize)] = &[$($(($r, $c, $slot)),+,)*];
-            pub(super) fn taylor(h: &Anchor, dv: &Pins) -> [Pins; 2] {
+            pub(super) fn taylor(h: &Anchor, dv: &Pins, dst: &mut [f64]) -> std::result::Result<(), u32> {
                 let mut f = h.f;
                 let mut q = h.q;
                 $(
@@ -52,7 +52,12 @@ macro_rules! layout {
                     f[$r] = fr;
                     q[$r] = qr;
                 )*
-                [f, q]
+                // Do not disturb the last publication on a failed prediction.
+                if !f.iter().chain(&q).all(|x| x.is_finite()) {
+                    return Err(MX_MISS);
+                }
+                reduce(&h.map, &f, &q, dst);
+                Ok(())
             }
         }
     };
@@ -162,6 +167,8 @@ struct Published {
 const MAX_AGE: u8 = 8;
 // Use 5% of the solver's default 1e-18 C charge tolerance, like the
 // native 5% current budget. These are per-device bounds.
+// Only a frozen F/Q replay omits the linear charge term. Affine hits
+// apply JQ * dv and use the native first-order remainder below.
 const Q_BUDGET: f64 = 5e-20;
 
 #[derive(Clone, Default)]
@@ -274,6 +281,9 @@ impl Dormant {
 
 pub(super) struct MxHot {
     pub(super) anchor: Anchor,
+    // Evaluation epochs are never reissued, even after branch rollback.
+    // Zero means no certified first-order reference.
+    generation: u64,
     last: Published,
     dormant: Option<Box<Dormant>>,
 }
@@ -306,15 +316,13 @@ impl Snapshot {
 
     pub(super) fn restore(&self, arena: &mut OsdiArena) -> MxHot {
         let mut hot = self.hot.clone_for_snapshot();
-        if hot.last.valid {
-            if identical(&self.state, arena.state_values().try_into().unwrap()) {
-                arena
-                    .storage
-                    .values_mut(arena.prev_solve())
-                    .copy_from_slice(&self.pins);
-            } else {
-                hot.forget_stamp();
-            }
+        if !same_state(&self.state, arena.state_values()) {
+            hot.forget_stamp();
+        } else if hot.last.valid {
+            arena
+                .storage
+                .values_mut(arena.prev_solve())
+                .copy_from_slice(&self.pins);
         }
         hot
     }
@@ -324,27 +332,125 @@ impl Default for MxHot {
     fn default() -> Self {
         Self {
             anchor: Anchor::default(),
+            generation: 0,
             last: Published::default(),
             dormant: (dormant_tolerance() > 0.).then(Box::default),
         }
     }
 }
 
-// Keep speculative hits off committed buffers until earlier native lanes
-// succeed. A replay does not need to stage or reduce any F/Q rows.
+// Only a tag travels through the batch. State always belongs in the next
+// solve bank, including for residual calls (snapshots observe that history).
+#[derive(Clone, Copy)]
 pub(super) enum Prediction {
     Replay,
-    Dormant(State),
-    Anchor(State),
-    Taylor(State, [Pins; 2]),
+    Dormant,
+    Anchor,
+    Taylor,
+    StagedTaylor,
 }
 
-#[inline]
-fn identical(a: &Compact, b: &Compact) -> bool {
-    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+struct Lane<'a> {
+    storage: &'a mut Storage,
+    layout: &'a Layout,
+    current: bool,
+    active: usize,
+}
+
+// Solver-side validation requests no output, so it need not return a
+// state or coordinate array. None means exact drops, including signed
+// zeros. Keep the native curvature order, including division last.
+// Share the full step between both prediction modes.
+#[inline(never)]
+fn affine_step<T>(
+    h: &Anchor,
+    v: &Pins,
+    prev: Option<&State>,
+    output: impl FnOnce(State, Pins, Option<f64>) -> T,
+) -> std::result::Result<T, u32> {
+    let reverse = h.caps & REVERSE != 0;
+    let src = if h.layout & 2 != 0 { 5 } else { 2 };
+    let d = if h.layout & 1 != 0 { 4 } else { 0 };
+    let mut drops = [0.; 11];
+    let mut dv = [0.; 11];
+    let mut delta = 0.0_f64;
+    for j in 0..11 {
+        if j == src {
+            continue;
+        }
+        drops[j] = v[j] - v[src];
+        dv[j] = drops[j] - h.dv[j - usize::from(j > src)];
+        if !dv[j].is_finite() {
+            return Err(0);
+        }
+        delta = delta.max(dv[j].abs());
+    }
+    if delta > h.radius {
+        return Err(MX_MISS);
+    }
+    let state = unlimited(h, &drops, prev).ok_or(0u32)?;
+    if (state[3] < 0.) != reverse
+        || (h.state[3] < 0.) != reverse
+        || body_cell(&state) != body_cell(&h.state)
+    {
+        return Err(MX_MISS);
+    }
+    if delta == 0. {
+        // Common-mode shifts must also preserve every rounded G*V drop.
+        if drops
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != src)
+            .zip(h.dv)
+            .any(|((_, a), b)| a.to_bits() != b.to_bits())
+            || cells(h.layout)
+                .iter()
+                .any(|&(r, c, _)| (v[c] - v[r]).to_bits() != (h.v[c] - h.v[r]).to_bits())
+        {
+            return Err(MX_MISS);
+        }
+        return Ok(output(state, dv, None));
+    }
+    if h.caps & JAC != JAC {
+        return Err(MX_MISS);
+    }
+    let swing = delta
+        .max((dv[1] - dv[d]).abs())
+        .max((dv[8] - dv[d]).abs())
+        .max((dv[10] - dv[d]).abs());
+    let remainder = h.half_slope * swing * swing / h.vtm;
+    if remainder.partial_cmp(&h.budget) != Some(std::cmp::Ordering::Less) {
+        return Err(MX_MISS);
+    }
+    Ok(output(state, dv, Some(remainder)))
 }
 
 impl MxHot {
+    // Check cold coefficients once at publication. A residual miss may
+    // retain a Newton reference, but cannot certify a new one.
+    fn finite_tangent(&self) -> bool {
+        let h = &self.anchor;
+        if h.caps & JAC != JAC || h.layout > 3 {
+            return false;
+        }
+        let n = cells(h.layout).len();
+        h.radius.is_finite()
+            && h.radius >= 0.
+            && h.half_slope.is_finite()
+            && h.half_slope >= 0.
+            && h.vtm.is_finite()
+            && h.vtm > 0.
+            && h.budget.is_finite()
+            && h.budget > 0.
+            && h.state
+                .iter()
+                .chain(&h.f)
+                .chain(&h.q)
+                .chain(&h.jr[..n])
+                .chain(&h.jq[..n])
+                .all(|x| x.is_finite())
+    }
+
     pub(super) fn clone_for_snapshot(&self) -> Self {
         Self {
             // All other ABI fields are plain numbers. The host Jacobian
@@ -353,6 +459,7 @@ impl MxHot {
                 owned: 0,
                 ..self.anchor
             },
+            generation: self.generation,
             last: self.last.clone(),
             dormant: self.dormant.clone(),
         }
@@ -366,6 +473,7 @@ impl MxHot {
     pub(super) fn invalidate_anchor(&mut self) {
         self.forget_stamp();
         self.anchor.caps = 0;
+        self.generation = 0;
         if let Some(d) = &mut self.dormant {
             **d = Dormant::default();
         }
@@ -378,11 +486,8 @@ impl MxHot {
         storage: &Storage,
         current: usize,
     ) {
-        if !self.last.valid {
-            return;
-        }
         if STAMP {
-            if buffer.off < layout.lim[0].off && self.last.saved.is_none() {
+            if self.last.valid && buffer.off < layout.lim[0].off && self.last.saved.is_none() {
                 self.last.saved = Some(storage.values(residual_pair(layout)).into());
             }
         } else if buffer.off == layout.state[current].off || buffer.off == layout.solve[current].off
@@ -393,31 +498,34 @@ impl MxHot {
 
     // A failed identity proof still needs the native limiter and bypass
     // decision. Only report MX_MISS when native bypass must also miss.
-    fn predict(
-        &self,
-        arena: &OsdiArena,
+    fn predict<const NEED_JAC: bool>(
+        &mut self,
+        lane: Lane<'_>,
         flags: u32,
-        jac: bool,
         gmin: f64,
+        pending_native: bool,
     ) -> std::result::Result<Prediction, u32> {
-        let pins: &Compact = arena.storage.values(arena.input()).try_into().unwrap();
-        let prev: Option<&State> =
-            (flags & ENABLE_LIM != 0).then(|| arena.state_values().try_into().unwrap());
+        let l = lane.layout;
+        let current = lane.current as usize;
+        let next = (!lane.current) as usize;
+        let pins: &Compact = lane.storage.values(l.solve[next]).try_into().unwrap();
+        let prev: Option<&State> = (flags & ENABLE_LIM != 0)
+            .then(|| lane.storage.values(l.state[current]).try_into().unwrap());
         let last = &self.last;
         let compatible = || {
             last.valid
-                && (!jac || last.tangent)
+                && (!NEED_JAC || last.tangent)
                 && last.gmin_bits == gmin.to_bits()
                 && last.limiting == prev.is_some()
         };
-        let committed: &Compact = arena.storage.values(arena.prev_solve()).try_into().unwrap();
+        let committed: &Compact = lane.storage.values(l.solve[current]).try_into().unwrap();
         // Check a single voltage before comparing the entire compact solve.
         // Mutable access to committed history revokes the key in before_write.
         if pins[1].to_bits() == committed[1].to_bits()
             && compatible()
-            && identical(pins, committed)
+            && same_state(pins, committed)
             && self.dormant.as_ref().is_none_or(|d| d.age < MAX_AGE)
-            && (!last.needs_validation || arena.mx_finite(last))
+            && (!last.needs_validation || lane.finite(last))
         {
             return Ok(Prediction::Replay);
         }
@@ -426,10 +534,13 @@ impl MxHot {
             return Err(0);
         }
         let has_jac = h.caps & JAC == JAC;
-        if (!has_jac && (jac || h.caps & FAST == 0))
+        if (!has_jac && (NEED_JAC || h.caps & FAST == 0))
             || h.gmin.to_bits() != gmin.to_bits()
             || !gmin.is_finite()
-            || prev.is_some_and(|p| p.iter().any(|x| !x.is_finite()))
+            // A validated publication already proved these state
+            // words finite. Writes to committed history revoke the key.
+            || (!(self.generation != 0 && last.valid && !last.needs_validation)
+                && prev.is_some_and(|p| p.iter().any(|x| !x.is_finite())))
         {
             return Err(MX_MISS);
         }
@@ -439,109 +550,87 @@ impl MxHot {
         } else {
             h.map.map(|row| pins[row as usize])
         };
-        if !v.iter().all(|x| x.is_finite()) {
-            return Err(MX_MISS);
-        }
-        let anchor = |state| {
-            if h.f.iter().chain(&h.q).all(|x| x.is_finite()) {
-                Ok(Prediction::Anchor(state))
+        // A native anchor has finite pins. For moved pins affine_step
+        // checks every source-relative difference, including source motion.
+        let reverse = h.caps & REVERSE != 0;
+        let anchor = |storage: &mut Storage, state: &State| {
+            if self.generation != 0 && has_jac || h.f.iter().chain(&h.q).all(|x| x.is_finite()) {
+                storage.values_mut(l.state[next]).copy_from_slice(state);
+                Ok(Prediction::Anchor)
             } else {
                 Err(0)
             }
         };
-        let reverse = h.caps & REVERSE != 0;
         if v[1].to_bits() == h.v[1].to_bits()
-            && v.map(f64::to_bits) == h.v.map(f64::to_bits)
+            && same_state(&v, &h.v)
             && reverse == prev.is_some_and(|p| p[3] < 0.)
-            && prev.is_none_or(|p| identical(p, &h.state))
+            && prev.is_none_or(|p| same_state(p, &h.state))
         {
-            return anchor(h.state);
+            return anchor(lane.storage, &h.state);
         }
-        let src = if h.layout & 2 != 0 { 5 } else { 2 };
-        let d = if h.layout & 1 != 0 { 4 } else { 0 };
-        let mut drops = [0.; 11];
-        let mut dv = [0.; 11];
-        let mut delta = 0.0_f64;
-        for j in 0..11 {
-            if j == src {
-                continue;
-            }
-            drops[j] = v[j] - v[src];
-            dv[j] = drops[j] - h.dv[j - usize::from(j > src)];
-            if !dv[j].is_finite() {
-                return Err(0);
-            }
-            delta = delta.max(dv[j].abs());
-        }
-        if delta > h.radius {
-            return Err(MX_MISS);
-        }
-        let state = unlimited(h, &drops, prev).ok_or(0u32)?;
-        if (state[3] < 0.) != reverse
-            || (h.state[3] < 0.) != reverse
-            || body_cell(&state) != body_cell(&h.state)
-        {
-            return Err(MX_MISS);
-        }
-        if delta == 0. {
-            // Common-mode shifts must also preserve every rounded G*V drop.
-            if drops
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != src)
-                .zip(h.dv)
-                .any(|((_, a), b)| a.to_bits() != b.to_bits())
-                || cells(h.layout)
-                    .iter()
-                    .any(|&(r, c, _)| (v[c] - v[r]).to_bits() != (h.v[c] - h.v[r]).to_bits())
-            {
-                return Err(MX_MISS);
-            }
-            return anchor(state);
-        }
-        if !has_jac {
-            return Err(MX_MISS);
-        }
-        let swing = delta
-            .max((dv[1] - dv[d]).abs())
-            .max((dv[8] - dv[d]).abs())
-            .max((dv[10] - dv[d]).abs());
-        let remainder = h.half_slope * swing * swing / h.vtm;
-        if remainder.partial_cmp(&h.budget) != Some(std::cmp::Ordering::Less) {
-            return Err(MX_MISS);
-        }
+        // Borrow both arrays in place. Destructuring the owned result
+        // makes another copy of the state and Taylor coordinates.
+        let step = affine_step(h, &v, prev, |state, dv, remainder| (state, dv, remainder));
+        let (state, dv, remainder) = step.as_ref().map_err(|&miss| miss)?;
+        let Some(remainder) = *remainder else {
+            return anchor(lane.storage, state);
+        };
         if let Some(d) = &self.dormant
             && d.tolerance > 0.
             && compatible()
             && last.tangent
-            && (!last.needs_validation || arena.mx_finite(last))
+            && (!last.needs_validation || lane.finite(last))
             && d.permits(
                 h,
-                (committed, arena.state_values().try_into().unwrap()),
+                (
+                    committed,
+                    lane.storage.values(l.state[current]).try_into().unwrap(),
+                ),
                 pins,
-                &state,
-                &dv,
+                state,
+                dv,
                 remainder,
             )
         {
-            return Ok(Prediction::Dormant(state));
+            lane.storage
+                .values_mut(l.state[next])
+                .copy_from_slice(state);
+            return Ok(Prediction::Dormant);
         }
-        let fq = match h.layout {
-            0 => layout_0::taylor(h, &dv),
-            1 => layout_1::taylor(h, &dv),
-            2 => layout_2::taylor(h, &dv),
-            _ => layout_3::taylor(h, &dv),
+
+        // Unlimited hits borrow a zero limiter RHS. If a preceding native
+        // lane can still fail, stage in this lane's unused RHS pair to
+        // protect the committed F/Q replay key.
+        let (target, hit) = if pending_native {
+            (pair(l.lim), Prediction::StagedTaylor)
+        } else {
+            (residual_pair(l), Prediction::Taylor)
         };
-        if !fq.iter().flatten().all(|x| x.is_finite()) {
-            return Err(MX_MISS);
+        let dst = lane.storage.values_mut(target);
+        match h.layout {
+            0 => layout_0::taylor(h, dv, dst),
+            1 => layout_1::taylor(h, dv, dst),
+            2 => layout_2::taylor(h, dv, dst),
+            _ => layout_3::taylor(h, dv, dst),
+        }?;
+        if !pending_native {
+            // Direct publication displaced the old replay key. Revoke it
+            // even if a later caller-supplied binding panics before commit.
+            self.last.valid = false;
         }
-        Ok(Prediction::Taylor(state, fq))
+        lane.storage
+            .values_mut(l.state[next])
+            .copy_from_slice(state);
+        Ok(hit)
     }
 }
 
 // Compact F/Q buffers include the ground sentinel and are adjacent.
 fn residual_pair(l: &Layout) -> StampBuffer {
-    let [f, q] = l.residual;
+    pair(l.residual)
+}
+
+fn pair([f, q]: [StampBuffer; 2]) -> StampBuffer {
     debug_assert_eq!(q.off, f.off + f.len * size_of::<f64>());
     StampBuffer {
         off: f.off,
@@ -549,6 +638,7 @@ fn residual_pair(l: &Layout) -> StampBuffer {
     }
 }
 
+#[inline(always)]
 fn reduce(map: &[u8; 11], f: &Pins, q: &Pins, dst: &mut [f64]) {
     let dst: &mut [Compact; 2] = dst.as_chunks_mut::<12>().0.try_into().unwrap();
     // Layout 3 with distinct external terminals. The two gate aliases
@@ -579,44 +669,133 @@ fn reduce(map: &[u8; 11], f: &Pins, q: &Pins, dst: &mut [f64]) {
     }
 }
 
-impl OsdiArena {
-    pub(super) fn mx_predict(
-        &self,
-        mode: EvalMode,
-        flags: u32,
-        gmin: f64,
-    ) -> std::result::Result<Prediction, u32> {
-        let Transient::BerkeleyBatch { hot: Some(h), .. } = &self.transient else {
-            return Err(0);
-        };
-        h.predict(self, flags, mode == EvalMode::Newton, gmin)
-    }
-
+impl Lane<'_> {
     // Defer validation of a native publication until it could be reused.
     // Native overwrite leaves inactive compact rows untouched.
-    fn mx_finite(&self, last: &Published) -> bool {
-        let n = self.active_nodes();
+    fn finite(&self, last: &Published) -> bool {
+        let n = self.active;
         let fq = last
             .saved
             .as_deref()
-            .unwrap_or_else(|| self.storage.values(residual_pair(&self.model().layout)));
+            .unwrap_or_else(|| self.storage.values(residual_pair(self.layout)));
         let (f, q) = fq.split_at(12);
         self.storage
-            .values(self.prev_solve())
+            .values(self.layout.solve[self.current as usize])
             .iter()
-            .chain(self.state_values())
+            .chain(
+                self.storage
+                    .values(self.layout.state[self.current as usize]),
+            )
             .chain(&f[..n])
             .chain(&q[..n])
             .all(|v| v.is_finite())
     }
+}
 
-    pub(super) fn mx_record_native(&mut self, flags: u32, gmin: f64, ret: u32) {
+impl OsdiArena {
+    fn affine_reference(&self) -> Option<&MxHot> {
+        let Transient::BerkeleyBatch {
+            reset_bypass: false,
+            hot: Some(h),
+            ..
+        } = &self.transient
+        else {
+            return None;
+        };
+        // A direction change can forbid exact replay of the last solve
+        // while still publishing a fresh unlimited tangent.
+        (h.generation != 0
+            && h.last.tangent
+            && h.anchor.caps & JAC == JAC
+            && h.last.gmin_bits == h.anchor.gmin.to_bits())
+        .then_some(h)
+    }
+
+    /// Original unlimited SKY130 Newton reference for the current publication.
+    /// Returns no key after a reset, limiter intervention or stale publication.
+    /// A matching bypass bank can restore the key without a resident Jacobian.
+    pub fn mx_hot_affine_anchor(&self) -> Option<MxAffineAnchor> {
+        let hot = self.affine_reference()?;
+        let h = &hot.anchor;
+        Some(MxAffineAnchor {
+            external: [h.v[0], h.v[1], h.v[2], h.v[3]],
+            layout: h.layout,
+            radius: h.radius,
+            gmin: h.gmin,
+            generation: hot.generation,
+        })
+    }
+
+    /// Validate compact local voltages, including internal nodes, against
+    /// this arena's saved generation. A hit permits applying the tangent
+    /// to both F and Q. It neither publishes a stamp nor advances history.
+    pub fn mx_hot_affine_hit(
+        &self,
+        generation: u64,
+        pins: &[f64],
+        gmin: f64,
+        limiting: bool,
+    ) -> bool {
+        let Some(hot) = self.affine_reference() else {
+            return false;
+        };
+        let h = &hot.anchor;
+        if generation != hot.generation
+            || gmin.to_bits() != h.gmin.to_bits()
+            || pins.len() != self.active_nodes()
+        {
+            return false;
+        }
+        // The compact ground sentinel is outside the caller's active rows.
+        let v = h
+            .map
+            .map(|row| pins.get(row as usize).copied().unwrap_or(0.));
+        let prev: Option<&State> = limiting.then(|| self.state_values().try_into().unwrap());
+        prev.is_none_or(|p| p.iter().all(|v| v.is_finite()))
+            && affine_step(h, &v, prev, |_, _, _| ()).is_ok()
+    }
+
+    pub(super) fn mx_predict(
+        &mut self,
+        mode: EvalMode,
+        flags: u32,
+        gmin: f64,
+        pending_native: bool,
+    ) -> std::result::Result<Prediction, u32> {
+        let active = self.active_nodes();
+        let Transient::BerkeleyBatch { hot: Some(h), .. } = &mut self.transient else {
+            return Err(0);
+        };
+        let lane = Lane {
+            active,
+            layout: &self.lib.models[self.id].layout,
+            current: self.current,
+            storage: &mut self.storage,
+        };
+        match mode {
+            EvalMode::Residuals => h.predict::<false>(lane, flags, gmin, pending_native),
+            EvalMode::Newton => h.predict::<true>(lane, flags, gmin, pending_native),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn mx_record_native(&mut self, mode: EvalMode, flags: u32, gmin: f64, ret: u32) {
         let Transient::BerkeleyBatch { hot: Some(h), .. } = &mut self.transient else {
             unreachable!()
         };
+        if h.anchor.caps & JAC != JAC {
+            h.generation = 0;
+        }
         if h.anchor.caps == 0 || ret & (EVAL_RET_FLAG_LIM | RET_CUTOFF) != 0 || !gmin.is_finite() {
             h.last = Published::default();
             return;
+        }
+        if mode == EvalMode::Newton && ret & RET_ANCHOR_HIT == 0 {
+            h.generation = if ret & RET_JAC_RESIDENT != 0 && h.finite_tangent() {
+                self.epoch
+            } else {
+                0
+            };
         }
         let l = &self.lib.models[self.id].layout;
         let next = (!self.current) as usize;
@@ -644,10 +823,18 @@ impl OsdiArena {
         }
     }
 
-    pub(super) fn mx_publish(&mut self, mode: EvalMode, flags: u32, out: &Prediction) -> u32 {
+    pub(super) fn mx_publish(
+        &mut self,
+        mode: EvalMode,
+        flags: u32,
+        out: Prediction,
+        job_hits: Option<&mut [u64; 3]>,
+    ) -> u32 {
         let Transient::BerkeleyBatch {
             hot: Some(h),
             jac_resident,
+            bits,
+            hits,
             ..
         } = &mut self.transient
         else {
@@ -657,44 +844,50 @@ impl OsdiArena {
         let next = (!self.current) as usize;
         let anchor = &h.anchor;
         let last = &mut h.last;
-        let mut bits = match out {
-            Prediction::Replay | Prediction::Dormant(_) => {
+        let event = match out {
+            Prediction::Replay | Prediction::Dormant => {
                 last.needs_validation = false;
                 if let Some(saved) = last.saved.take() {
                     self.storage
                         .values_mut(residual_pair(l))
                         .copy_from_slice(&saved);
                 }
-                if let Prediction::Dormant(state) = out {
-                    h.dormant.as_mut().unwrap().age += 1;
-                    self.storage
-                        .values_mut(l.state[next])
-                        .copy_from_slice(state);
-                } else {
-                    if let Some(d) = &mut h.dormant
-                        && d.age != 0
-                    {
-                        d.age += 1;
-                    }
-                    self.storage
-                        .copy(l.state[self.current as usize], l.state[next]);
+                if let Some(d) = &mut h.dormant
+                    && (matches!(out, Prediction::Dormant) || d.age != 0)
+                {
+                    d.age += 1;
                 }
                 RET_DORMANT_EXACT
             }
-            Prediction::Anchor(state) | Prediction::Taylor(state, _) => {
-                let (f, q, bits) = match out {
-                    Prediction::Taylor(_, [f, q]) => (f, q, RET_TAYLOR),
-                    _ => (&anchor.f, &anchor.q, 0),
+            Prediction::Anchor | Prediction::Taylor | Prediction::StagedTaylor => {
+                let event = if matches!(out, Prediction::Anchor) {
+                    reduce(
+                        &anchor.map,
+                        &anchor.f,
+                        &anchor.q,
+                        self.storage.values_mut(residual_pair(l)),
+                    );
+                    0
+                } else {
+                    if matches!(out, Prediction::StagedTaylor) {
+                        let fq = residual_pair(l);
+                        let scratch = pair(l.lim);
+                        debug_assert_eq!(scratch.off, fq.off + fq.len * size_of::<f64>());
+                        self.storage
+                            .values_mut(StampBuffer {
+                                off: fq.off,
+                                len: fq.len + scratch.len,
+                            })
+                            .copy_within(fq.len.., 0);
+                    }
+                    job_hits.unwrap_or(hits)[0] += 1;
+                    RET_TAYLOR
                 };
-                reduce(&anchor.map, f, q, self.storage.values_mut(residual_pair(l)));
-                self.storage
-                    .values_mut(l.state[next])
-                    .copy_from_slice(state);
                 let limiting = flags & ENABLE_LIM != 0;
                 *last = Published {
                     valid: !limiting
                         || (self.storage.values(l.state[self.current as usize])[3] < 0.)
-                            == (state[3] < 0.),
+                            == (self.storage.values(l.state[next])[3] < 0.),
                     limiting,
                     tangent: anchor.caps & JAC == JAC,
                     needs_validation: false,
@@ -705,24 +898,38 @@ impl OsdiArena {
                     d.age = 0;
                     d.origin.copy_from_slice(self.storage.values(l.solve[next]));
                 }
-                bits
+                event
             }
         };
-        if mode == EvalMode::Newton {
-            if !*jac_resident {
-                for (target, src) in l.jac.into_iter().zip([&anchor.jr, &anchor.jq]) {
-                    let dst = self.storage.values_mut(target);
-                    dst.fill(0.);
-                    for (i, &(_, _, slot)) in cells(anchor.layout).iter().enumerate() {
-                        dst[slot] = 0.0 + src[i];
+        // A residual hit preserves residency. A resident Newton hit only
+        // reports it. Only a nonresident Newton hit must rebuild the slots.
+        *bits = event
+            | match mode {
+                EvalMode::Residuals => u32::from(*jac_resident) * RET_JAC_RESIDENT,
+                EvalMode::Newton => {
+                    if !*jac_resident {
+                        reload_jacobian(anchor, l, &mut self.storage);
+                        *jac_resident = true;
                     }
+                    RET_ANCHOR_HIT | RET_UNCHANGED_JAC | RET_JAC_RESIDENT
                 }
-            }
-            bits |= RET_ANCHOR_HIT | RET_UNCHANGED_JAC | RET_JAC_RESIDENT;
-        } else if *jac_resident {
-            bits |= RET_JAC_RESIDENT;
+                _ => unreachable!(),
+            };
+        let ret = *bits;
+        if !matches!(out, Prediction::Replay) {
+            self.commit_buffers();
         }
-        bits
+        ret
+    }
+}
+
+fn reload_jacobian(anchor: &Anchor, l: &Layout, storage: &mut Storage) {
+    for (target, src) in l.jac.into_iter().zip([&anchor.jr, &anchor.jq]) {
+        let dst = storage.values_mut(target);
+        dst.fill(0.);
+        for (i, &(_, _, slot)) in cells(anchor.layout).iter().enumerate() {
+            dst[slot] = 0.0 + src[i];
+        }
     }
 }
 

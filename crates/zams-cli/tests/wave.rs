@@ -108,6 +108,53 @@ fn valid_wave_measurements_and_query_keep_exact_values() {
 }
 
 #[test]
+fn eye_resolves_bare_nodes_after_exact_waveform_columns() {
+    let f = Fixture::new();
+    let mut w = f.writer("eye", &["time_s", "v(outp)", "v(outn)", "v(Bias)", "Bias"]);
+    for (t, x) in [(0.5, -0.5), (1.5, 0.5), (2.5, -0.5)] {
+        w.row(&[t, x, -x, 3. * x, 4. * x]).unwrap();
+    }
+    w.finish().unwrap();
+    for (probe, height) in [
+        ("outp", 1.),
+        ("outp,0", 1.),
+        ("outp,outn", 2.),
+        ("v(outp),v(outn)", 2.),
+        ("Bias", 4.),
+        ("OUTP,Bias", 3.),
+        ("v(Bias)", 3.),
+    ] {
+        let report = f.post(&["eye", "eye", "--probe", probe, "--ui", "1"]);
+        assert_eq!(report["probe"].string(), probe);
+        assert_eq!(report["crossings"].number(), 2., "{probe}");
+        assert_eq!(report["eye_height"].number(), height, "{probe}");
+        assert_eq!(report["eye_width"].number(), 1., "{probe}");
+    }
+}
+
+#[test]
+fn eye_bare_nodes_reject_ambiguous_islands_and_never_infer_current() {
+    let f = Fixture::new();
+    let mut w = f.writer("eye", &["time_s", "v(Plant.out)", "v(plant.out)", "i(src)"]);
+    for (t, x) in [(0.5, -1.), (1.5, 1.)] {
+        w.row(&[t, x, x, x]).unwrap();
+    }
+    w.finish().unwrap();
+    for (probe, reason) in [
+        ("PLANT.OUT", "ambiguous waveform column"),
+        ("src", "unknown waveform column \"src\""),
+        ("Plant.out,Missing", "unknown waveform column \"Missing\""),
+    ] {
+        let out = f.run(&["eye", "eye", "--probe", probe, "--ui", "1"]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
     let f = Fixture::new();
     let mut w = f.writer("a", &["time_s", "v(out)", "i(Vsrc)", "v(a,b)", "Bias"]);

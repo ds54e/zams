@@ -1,0 +1,7 @@
+simulator lang=spectre
+// Excite a parallel tank once and observe its damped free response.
+kick (0 out) isource type=pwl wave=[0 0 100p 0 200p 1m 600p 1m 700p 0]
+coil (out 0) inductor l=100n
+tune (out 0) capacitor c=10p
+loss (out 0) resistor r=1k
+decay tran step=500p stop=30n maxstep=50p

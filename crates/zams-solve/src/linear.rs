@@ -208,6 +208,20 @@ impl Matrix {
         self.rows()
             .map(move |r| r.iter().map(|&(j, v)| v * x[j]).sum())
     }
+    // Keep the CSR sum's -0 identity and left-to-right rounding. These
+    // rows dominate the boundary operator after passive elimination.
+    #[inline]
+    pub(crate) fn boundary_product(&self, row: usize, x: &[f64]) -> f64 {
+        let term = |&(j, v): &(usize, f64)| v * x[j];
+        match self.row(row) {
+            [] => -0.,
+            [a] => term(a),
+            [a, b] => term(a) + term(b),
+            [a, b, c] => term(a) + term(b) + term(c),
+            [a, b, c, d] => term(a) + term(b) + term(c) + term(d),
+            entries => entries.iter().map(term).sum(),
+        }
+    }
     pub(crate) fn product_workers(&self, workers: usize) -> usize {
         if workers <= 1 || self.dim() <= 4 * CHUNK_ROWS {
             return 1;
@@ -1632,6 +1646,9 @@ struct SparseSlots {
     pattern: CscPattern,
     csr_to_csc: Vec<usize>,
     csc_to_csr: Vec<usize>,
+    // Small reduced systems repeatedly check live CSC coefficients in
+    // CSR order. Bind both gather indices in one compact stream.
+    residual_slots: Vec<[u16; 2]>,
     diagonal: Vec<usize>,
 }
 
@@ -1682,7 +1699,7 @@ impl SparseSlots {
         true
     }
 
-    fn analyze(a: &Matrix) -> Result<Arc<Self>> {
+    fn analyze(a: &Matrix, reduced: bool) -> Result<Arc<Self>> {
         #[cfg(test)]
         SPARSE_ANALYSES.set(SPARSE_ANALYSES.get() + 1);
         let crate::sparse_lu::PatternMap {
@@ -1700,10 +1717,21 @@ impl SparseSlots {
                     .unwrap_or(usize::MAX)
             })
             .collect();
+        let residual_slots = if reduced && a.dim() <= 4096 && csr_to_csc.len() <= u16::MAX as usize
+        {
+            csr_to_csc
+                .iter()
+                .zip(a.rows().flatten())
+                .map(|(&s, &(j, _))| [s as u16, j as u16])
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Arc::new(Self {
             pattern,
             csr_to_csc,
             csc_to_csr,
+            residual_slots,
             diagonal,
         }))
     }
@@ -1732,7 +1760,7 @@ impl NewtonPlan {
     }
 
     pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
-        let slots = SparseSlots::analyze(a)?;
+        let slots = SparseSlots::analyze(a, false)?;
         let symbolic = HelixLu::newton_plan(&slots.pattern)?;
         Ok(Self { slots, symbolic })
     }
@@ -1750,7 +1778,7 @@ pub(crate) struct ReducedPlan {
 impl ReducedPlan {
     pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
         Ok(Self {
-            slots: SparseSlots::analyze(a)?,
+            slots: SparseSlots::analyze(a, true)?,
             schedule: OnceLock::new(),
         })
     }
@@ -1807,8 +1835,7 @@ pub struct SparseFactor {
 // also supports segmented reductions of long supply rails.
 #[inline(always)]
 fn csc_row_sum(
-    slots: &[usize],
-    row: &[(usize, f64)],
+    terms: impl Iterator<Item = (usize, usize)>,
     values: &[f64],
     x: &[f64],
     mut scale: f64,
@@ -1817,8 +1844,8 @@ fn csc_row_sum(
     // Nonnegative finite binary64 values have the same integer ordering.
     // Non-finite terms fail the residual check below.
     let mut max = 0_u64;
-    for (&s, &(j, _)) in slots.iter().zip(row) {
-        let a = values[s];
+    for (slot, j) in terms {
+        let a = values[slot];
         max = max.max(a.abs().to_bits());
         let term = a * x[j];
         ax += term;
@@ -1841,7 +1868,7 @@ fn project_homogeneous(flat: &FlatRows, map: &[usize], csc: &[f64], b: &[f64], x
 
 impl SparseFactor {
     pub fn analyze(a: &Matrix) -> Result<Self> {
-        let slots = SparseSlots::analyze(a)?;
+        let slots = SparseSlots::analyze(a, false)?;
         let mut values = vec![0.; a.nnz()];
         for ((_, v), &dst) in a.rows().flatten().zip(&slots.csr_to_csc) {
             values[dst] = *v;
@@ -1998,6 +2025,25 @@ impl SparseFactor {
         let result = self
             .backend
             .update_jacobian(k, values, iter, &mut self.jacobian);
+        self.finish_csc_update(result, Some(values))
+    }
+
+    // Caller compared every mutable slot against this factor's committed
+    // CSC bank. Keep the comparison and numeric update in one borrow.
+    pub(crate) fn update_jacobian_with_dirty_cols(
+        &mut self,
+        k: f64,
+        values: &[f64],
+        iter: usize,
+        dirty_cols: &[u64],
+    ) -> Result<()> {
+        let result = self.backend.update_jacobian_with_dirty_cols(
+            k,
+            values,
+            iter,
+            dirty_cols,
+            &mut self.jacobian,
+        );
         self.finish_csc_update(result, Some(values))
     }
 
@@ -2177,9 +2223,15 @@ impl SparseFactor {
         x: &mut Vec<f64>,
         policy: RankPolicy,
     ) -> Result<()> {
+        if policy == RankPolicy::InteriorNewton {
+            if self.solve_csc_trial(a, csc, b, workers, x)? {
+                self.csc_candidate.extend_from_slice(b);
+                self.csc_candidate.extend_from_slice(x);
+            }
+            return Ok(());
+        }
         x.resize(b.len(), 0.);
-        if policy != RankPolicy::InteriorNewton
-            && self.csc_candidate.len() == 2 * b.len()
+        if self.csc_candidate.len() == 2 * b.len()
             && crate::sparse_lu::same_stamp(&self.csc_candidate[..b.len()], b)
         {
             x.copy_from_slice(&self.csc_candidate[b.len()..]);
@@ -2188,13 +2240,29 @@ impl SparseFactor {
                 .solve_activity(b, x, &mut self.work, &mut self.reach);
         }
         self.csc_candidate.clear();
-        if policy == RankPolicy::InteriorNewton && !self.check_csc_warning(a, csc) && all_finite(x)
-        {
-            self.csc_candidate.extend_from_slice(b);
-            self.csc_candidate.extend_from_slice(x);
-            return Ok(());
-        }
         self.certify_csc_existing(a, csc, b, workers, x, policy)
+    }
+
+    // Return true only for the raw triangular solution. Reduced Newton
+    // owns both RHS and output through the immediate strict retry, so it
+    // can use that solution without populating the general replay cache.
+    pub(crate) fn solve_csc_trial(
+        &mut self,
+        a: &Matrix,
+        csc: &[f64],
+        b: &[f64],
+        workers: usize,
+        x: &mut Vec<f64>,
+    ) -> Result<bool> {
+        self.csc_candidate.clear();
+        x.resize(b.len(), 0.);
+        self.backend
+            .solve_activity(b, x, &mut self.work, &mut self.reach);
+        if !self.check_csc_warning(a, csc) && all_finite(x) {
+            return Ok(true);
+        }
+        self.certify_csc_existing(a, csc, b, workers, x, RankPolicy::InteriorNewton)?;
+        Ok(false)
     }
 
     fn check_csc_warning(&mut self, a: &Matrix, csc: &[f64]) -> bool {
@@ -2255,10 +2323,24 @@ impl SparseFactor {
         #[cfg(any(test, feature = "profiling-counters"))]
         let residual = crate::profiling::Phase::Residual.enter();
         let map = &self.map.plan.csr_to_csc;
+        let pairs = &self.map.plan.residual_slots;
         let sum = |slots: std::ops::Range<usize>, scale: f64| {
-            csc_row_sum(&map[slots.clone()], &flat.entries[slots], csc, x, scale)
+            if !pairs.is_empty() {
+                let terms = pairs[slots].iter().map(|&[s, j]| (s as usize, j as usize));
+                csc_row_sum(terms, csc, x, scale)
+            } else {
+                let indices = &map[slots.clone()];
+                let row = &flat.entries[slots];
+                let terms = indices.iter().zip(row).map(|(&s, &(j, _))| (s, j));
+                csc_row_sum(terms, csc, x, scale)
+            }
         };
-        let check = if b.len() <= 64 {
+        // With no segmented rails and a single lane the chunk maxima
+        // are identical to one ordered pass, including the finite gate.
+        let check = if self.long_rows.is_empty()
+            && b.len() <= 4096
+            && workers_for(workers, flat.entries.len(), 3 * CHUNK_CSC) == 1
+        {
             let mut check = ResidualCheck::default();
             for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
                 let row = offsets[0]..offsets[1];
@@ -7428,6 +7510,42 @@ mod worker_tests {
                 assert_eq!(serial, failed == rows);
                 assert_eq!(all_rows(rows, 20, balanced)?, serial);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_residual_slots_match_ordered_scalar_terms() -> Result<()> {
+        let mut a = Matrix::new(7);
+        for i in 0..7 {
+            for j in 0..i {
+                a.add(i, j, 1.);
+            }
+        }
+        a.freeze();
+        let plan = ReducedPlan::analyze(&a)?;
+        let pairs = &plan.slots.residual_slots;
+        let x = [1e16, -1e16, 0.3, -0., -0.7, 1e-22, 1.];
+        let values: Vec<_> = (0..a.nnz())
+            .map(|s| 1. + (s % 3) as f64 * f64::EPSILON)
+            .collect();
+        for i in 0..a.dim() {
+            let row = &pairs[a.row_slots(i)];
+            let actual = csc_row_sum(
+                row.iter().map(|&[s, j]| (s as usize, j as usize)),
+                &values,
+                &x,
+                0.125,
+            );
+            let mut expected = [0., 0.125, 0_f64];
+            for (s, &(j, _)) in a.row_slots(i).zip(a.row(i)) {
+                let a = values[plan.slots.csr_to_csc[s]];
+                let term = a * x[j];
+                expected[0] += term;
+                expected[1] += term.abs();
+                expected[2] = expected[2].max(a.abs());
+            }
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
         }
         Ok(())
     }

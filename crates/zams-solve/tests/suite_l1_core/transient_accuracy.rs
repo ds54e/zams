@@ -19,6 +19,184 @@ fn configured_simulator(deck: &SpiceDeck, config: Config) -> Result<Simulator> {
 }
 
 #[test]
+fn rl_decay_uses_voltage_tolerance_for_flux_rate() -> Result<()> {
+    // #515. With tau = 1 ms and a 10 us falling ramp, the current
+    // after the ramp is expm1(0.01)/0.01 * exp(-t/tau) amperes.
+    let amplitude = 0.01_f64.exp_m1() / 0.01;
+    let expected = amplitude * (-6_f64).exp();
+    let crossing = 1e-3 * (amplitude / 0.01).ln();
+    for method in ["trap", "gear"] {
+        for abstol in ["1e-6", "1e-9"] {
+            let run = |v, r, l, vntol| -> Result<_> {
+                let deck = parse_spice_str(
+                    &format!(
+                        "RL decay
+V1 in 0 PWL(0 {v} 10u 0)
+R1 in out {r}
+L1 out 0 {l}
+.options method={method} reltol=1e-7 abstol={abstol} vntol={vntol}
+.tran 500u 6m 0 2m
+.end"
+                    ),
+                    None,
+                )?;
+                let mut sim = simulator(&deck, 1)?;
+                let i = sim.circuit.branch("l1").unwrap().0;
+                let mut fall = None;
+                while sim.time < 6e-3 {
+                    let step = sim.step(6e-3)?.0;
+                    if step.first[i] > 0.01 && step.last[i] <= 0.01 {
+                        let q = Quadratic::through(
+                            step.first[i] - 0.01,
+                            step.stage[i] - 0.01,
+                            step.last[i] - 0.01,
+                            step.middle,
+                        );
+                        fall = Some(step.time_at(q.roots()[0]));
+                    }
+                }
+                let end = sim.x[i];
+                let fall = fall.expect("missing falling 10 mA crossing");
+                assert!(
+                    (end / expected - 1.).abs() < 1e-3 && (fall / crossing - 1.).abs() < 1e-3,
+                    "{method} {abstol} {vntol}: {end} A, crossing {fall} s"
+                );
+                Ok((end, fall))
+            };
+            let original = run("1m", "1m", "1u", "1e-11")?;
+            let scaled = run("1", "1", "1m", "1e-8")?;
+            assert!(
+                (original.0 - scaled.0).abs() < 1e-10,
+                "{original:?} {scaled:?}"
+            );
+            assert!(
+                (original.1 - scaled.1).abs() < 1e-10,
+                "{original:?} {scaled:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nonlinear_divider_resolves_pwl_ramp_without_storage() -> Result<()> {
+    // #520. The CLI stamps R1 in out R={100+3k*v(in)} as a device.
+    struct DividerResistor([Node; 2]);
+    impl DeviceEval for DividerResistor {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let r = 100. + 3000. * p.x[0];
+            let i = (p.x[0] - p.x[1]) / r;
+            let di = (1. - 3000. * i) / r;
+            s.f.copy_from_slice(&[i, -i]);
+            s.jf.copy_from_slice(&[di, -1. / r, -di, 1. / r]);
+            EvalFlags::default()
+        }
+    }
+    let run = |spare| -> Result<_> {
+        let deck = parse_spice_str(
+            &format!(
+                "Voltage-controlled divider
+V1 in 0 PWL(0 0 97n 0 107n 1 500n 1)
+R2 out 0 1k
+{spare}
+.options reltol=1e-7 vntol=1e-10 abstol=1e-13
+.tran 100n 500n
+.end"
+            ),
+            None,
+        )?;
+        // This deck contains only built-in elements and no native libraries.
+        let mut b = unsafe { deck.circuit_builder()? };
+        let pins = [b.node("in"), b.node("out")];
+        b.device(Box::new(DividerResistor(pins)));
+        let mut sim = Simulator::new(b.build()?, deck.transient_config()?, vec![], true)?;
+        let branch = sim.circuit.branch("v1").unwrap();
+        let start = sim.circuit.next_break(0.).unwrap();
+        let end = sim.circuit.next_break(start).unwrap();
+        let mut interior = 0;
+        let mut sample = None;
+        while sim.time < 500e-9 {
+            // The print time must not become a forced stop.
+            let step = sim.step(500e-9)?.0;
+            if step.end > start && step.end < end {
+                interior += 1;
+            }
+            if step.start < 100e-9 && step.end >= 100e-9 {
+                let u = (100e-9 - step.start) / (step.end - step.start);
+                sample = Some([pins[0], pins[1], branch].map(|n| step.node_at(n, u)));
+            }
+        }
+        let values = sample.unwrap();
+        assert!(interior > 1, "only {interior} interior ramp samples");
+        assert!((values[0] - 0.3).abs() < 1e-6, "{values:?}");
+        assert!((values[1] - 0.15).abs() < 1e-6, "{values:?}");
+        assert!((values[2] + 150e-6).abs() < 1e-9, "{values:?}");
+        Ok(values)
+    };
+    let bare = run("")?;
+    let spare = run("R3 spare 0 1k\nC1 spare 0 1p")?;
+    for (i, tol) in [1e-6, 1e-6, 1e-9].into_iter().enumerate() {
+        assert!((bare[i] - spare[i]).abs() < tol, "{bare:?} {spare:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn trap_constant_voltage_hold_preserves_leakage_current() -> Result<()> {
+    // #521. The Trap history term 2CV/h is 2e7 A against a 10 uA load.
+    let options = ".options method=trap reltol=1e-8 abstol=1e-15 vntol=1e-10 trtol=1";
+    for (p, n, reference, opts) in [
+        ("out", "0", "", options),
+        ("out", "0", "", ""),
+        ("0", "out", "", options),
+        ("out", "ref", "R2 ref 0 1k", options),
+    ] {
+        let deck = parse_spice_str(
+            &format!(
+                "Constant-voltage hold
+V1 {p} {n} 1
+R1 {p} {n} 100k
+C1 {p} {n} 100m
+{reference}
+{opts}
+.tran 10n 100u
+.end"
+            ),
+            None,
+        )?;
+        let mut sim = simulator(&deck, 1)?;
+        let [a, b] = [p, n].map(|name| sim.circuit.node(name).unwrap());
+        let branch = sim.circuit.branch("v1").unwrap();
+        loop {
+            let v = sim.voltage(a) - sim.voltage(b);
+            let i = sim.x[branch.0];
+            assert!(
+                (v - 1.).abs() <= 1e-12 && (i + 10e-6).abs() <= 1e-9,
+                "V1 {p} {n} {opts} at {} s: {v} V, {i} A",
+                sim.time
+            );
+            if sim.time >= 100e-6 {
+                break;
+            }
+            sim.step(100e-6)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bsim4_modified_newton_after_gate_step() -> Result<()> {
     use std::fmt::Write;
     let Some(path) = bsim4::library() else {
