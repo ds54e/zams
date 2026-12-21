@@ -29,7 +29,25 @@ PY
 export XEZIM_UVM_DIR
 XEZIM_UVM_DIR=$(mktemp -d "$RUNNER_TEMP/empty-uvm.XXXXXXXX")
 export CARGO_TARGET_DIR="$src/target"
-cargo +1.100.0 build --release --bin xezim
+# Upstream .cargo/config.toml sets CC=clang, AR=llvm-ar, and clang-linker.sh.
+# Fall back to standard system cc/c++/ar/ranlib when llvm-ar or clang is absent.
+cargo_args=()
+if ! command -v llvm-ar >/dev/null 2>&1 \
+  || ! command -v llvm-ranlib >/dev/null 2>&1 \
+  || ! command -v clang >/dev/null 2>&1; then
+  export CC=cc
+  export CXX=c++
+  export AR=ar
+  export RANLIB=ranlib
+  cargo_args+=(
+    --config 'env.CC="cc"'
+    --config 'env.CXX="c++"'
+    --config 'env.AR="ar"'
+    --config 'env.RANLIB="ranlib"'
+    --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
+  )
+fi
+cargo +1.100.0 build --release --bin xezim "${cargo_args[@]}"
 strip -o "$RUNNER_TEMP/zams-xezim" target/release/xezim
 banner=$("$RUNNER_TEMP/zams-xezim" -V)
 test "${banner%%$'\n'*}" = "xezim version $version"
