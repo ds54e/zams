@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.15.2] - 2026-12-22
+
+### DC operating points and RC reduction
+
+- DC Newton now evaluates and stamps only the devices connected to the active strongly connected component (SCC). On large feed-forward logic and RC chains, assembly work scales as `O(N)` and results match full-netlist assembly at `0 ULP`. Coupled or stateful models that need a global evaluation retain full assembly.
+- During DC continuation, intermediate steps with a temporary `gmin` shunt can skip linear solve checks. The solver retries with strict checks if needed and applies all acceptance checks at the final operating point.
+- TICER in `MaxTau` mode skips dense Schur complement verification at the ports when reduction eliminates no nodes.
+
+### Transient simulation
+
+- For periodic OSDI simulations, each instance’s terminal current now sets the current-error scale for charge-free internal nodes. This prevents a surge in the number of time steps in high-frequency bipolar stages while preserving Class-C charge accuracy.
+- Default `cx` with the `moderate` error preset uses the voltage error budget to decide when RC ringing needs verification. Verification reuses matrix factors across half steps. The voltage screen is disabled for `liberal` and `mx`.
+- On `cx` and `ax`, set a charge floor with `.options chgtol=<value>` or select `--accuracy fast` for `chgtol=1e-14` and `trtol=7`. Explicit deck values take precedence. Neither option relaxes `mx`. Checkpoint and incremental-cache keys now include `chgtol`.
+- For circuits without native `bsim4_ecl` devices, `mx` automatically enables transient device latency (TRAL) where supported and defaults to chord depth 1 while keeping SKY130 adapters on TRAL-off and chord depth 2 (v0.15.1 mx checkpoints without bsim4_ecl are rejected due to the updated policy).
+
 ## [0.15.1] - 2026-12-22
 
 - `pdk install --from-archive`, `pdk doctor` and simulation now share the active model bundle. Reinstalling repairs a damaged `current` pointer. BSIM4 release archives require the batch evaluation export.

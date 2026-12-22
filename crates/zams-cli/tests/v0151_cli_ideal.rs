@@ -503,3 +503,97 @@ fn shooting_private_arena_uses_all_three_newton_tolerances() {
         "{log}"
     );
 }
+
+const TINY_RC: &str =
+    "V1 in 0 pulse(0 1 1p 5p 5p 50p 120p)\nR1 in out 1k\nC1 out 0 1f\n.tran 1p 120p";
+
+#[test]
+fn explicit_fast_accuracy_is_shared_by_sim_and_batch_but_never_mx() {
+    let b = Bench::new();
+    b.deck(TINY_RC);
+    let sim = ["sim", "--netlist", "case.ckt", "--probe", "v(out)"];
+    let run = |extra: &[&str]| b.run(&[&sim[..], extra].concat(), true);
+    let (normal, log) = run(&[]);
+    assert!(!log.contains("accuracy="));
+    let (fast, log) = run(&["--accuracy", "fast"]);
+    assert!(
+        log.contains("accuracy=fast chgtol=1e-14 trtol=7e0"),
+        "{log}"
+    );
+    assert_ne!(fast, normal);
+    let (_, log) = b.run(&["case.ckt", "--accuracy", "fast"], true);
+    assert!(
+        log.contains("accuracy=fast chgtol=1e-14 trtol=7e0"),
+        "{log}"
+    );
+    b.run(&["case.ckt", "--accuracy", "turbo"], false);
+    let (mx, _) = run(&["--preset", "mx"]);
+    let (mx_fast, log) = run(&["--preset", "mx", "--accuracy", "fast"]);
+    assert_eq!(mx_fast, mx);
+    assert!(log.contains("accuracy=mx ignoring"));
+    b.deck(&format!("{TINY_RC}\n.options chgtol=1e-14 trtol=7"));
+    let (custom, log) = run(&[]);
+    assert!(
+        log.contains("accuracy=custom chgtol=1e-14 trtol=7e0"),
+        "{log}"
+    );
+    assert_eq!(custom, fast);
+    b.deck(&format!("{TINY_RC}\n.options chgtol=1e-14"));
+    assert_eq!(run(&["--preset", "mx"]).0, mx);
+    for value in ["-1", "0"] {
+        b.deck(&format!("{TINY_RC}\n.options chgtol={value}"));
+        let (_, log) = b.run(&[&sim[..], &["--preset", "mx"]].concat(), false);
+        assert!(log.contains("chgtol must be finite and positive"), "{log}");
+    }
+}
+
+#[test]
+fn fast_accuracy_preserves_explicit_deck_tolerances() {
+    let b = Bench::new();
+    let sim = ["sim", "--netlist", "case.ckt", "--probe", "v(out)"];
+    for (options, charge, truncation) in [
+        ("trtol=1", "1e-14", "1e0"),
+        ("chgtol=2e-15", "2e-15", "7e0"),
+        ("trtol=1 chgtol=2e-15", "2e-15", "1e0"),
+    ] {
+        b.deck(&format!("{TINY_RC}\n.options {options}"));
+        let (fast, log) = b.run(&[&sim[..], &["--accuracy", "fast"]].concat(), true);
+        let expected = format!("chgtol={charge} trtol={truncation}");
+        assert!(log.contains(&expected), "{log}");
+        b.deck(&format!("{TINY_RC}\n.options {expected}"));
+        assert_eq!(fast, b.ok(&sim));
+    }
+}
+
+#[test]
+fn fast_accuracy_checkpoint_requires_matching_tolerances() {
+    let b = Bench::new();
+    b.deck(TINY_RC);
+    let sim = [
+        "sim",
+        "--netlist",
+        "case.ckt",
+        "--probe",
+        "v(out)",
+        "--profile",
+    ];
+    let fast = &["--accuracy", "fast"][..];
+    let save = ["--save-state", "state", "--save-at", "30p"];
+    let restart = ["--restart", "state"];
+    let digest = |log: &str| {
+        log.split_whitespace()
+            .find_map(|s| s.strip_prefix("trajectory_hash="))
+            .map(|s| u64::from_str_radix(s, 16).unwrap())
+            .unwrap()
+    };
+    for (mode, other) in [(fast, &[][..]), (&[][..], fast)] {
+        let (full, saved) = b.run(&[&sim[..], mode, &save].concat(), true);
+        let (tail, resumed) = b.run(&[&sim[..], mode, &restart].concat(), true);
+        let samples = tail.split_once('\n').unwrap().1;
+        assert!(!samples.is_empty() && full.ends_with(samples));
+        assert_eq!(digest(&saved), digest(&resumed));
+        let (output, error) = b.run(&[&sim[..], other, &restart].concat(), false);
+        assert!(output.is_empty());
+        assert!(error.contains("configuration mismatch"), "{error}");
+    }
+}

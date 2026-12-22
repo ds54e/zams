@@ -1844,6 +1844,7 @@ pub(super) fn solver_option(name: &str) -> bool {
             | "method"
             | "errpreset"
             | "trtol"
+            | "chgtol"
             | "switch"
             | "trannoise_fmax"
             | "trannoise_seed"

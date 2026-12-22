@@ -224,8 +224,7 @@ fn check_batch_dispatch(dir: &std::path::Path, enabled: bool) -> Result<()> {
 fn osdi_batch_colors_chord_checkpoint_zero_ulp() -> Result<()> {
     use std::{env, fmt::Write, fs, process::Command};
 
-    // The opt-in is process-wide. Build the adapter once and use the same
-    // library image and scalar checkpoint on both sides of the comparison.
+    // Batch dispatch is process-wide. Use the same library image in both modes.
     const DIR: &str = "ZAMS_TEST_BATCH_DIR";
     let Some(dir) = env::var_os(DIR) else {
         let dir = native::build_dir();
@@ -236,10 +235,7 @@ fn osdi_batch_colors_chord_checkpoint_zero_ulp() -> Result<()> {
             let mut cmd = Command::new(env::current_exe().unwrap());
             cmd.args(["--exact", std::thread::current().name().unwrap()])
                 .env(DIR, &dir)
-                .env_remove("ZAMS_OSDI_BATCH");
-            if enabled {
-                cmd.env("ZAMS_OSDI_BATCH", "1");
-            }
+                .env("ZAMS_OSDI_BATCH", if enabled { "1" } else { "0" });
             let output = cmd.output().unwrap();
             assert!(output.status.success(), "batch={enabled} {output:?}");
         }
@@ -287,16 +283,13 @@ Vg g 0 PWL(0 0.2 2n 0.2005 4n 1.8 6n 1.798)
     };
     for chord_depth in [1, 4] {
         let reference = dir.join(format!("trace-{chord_depth}"));
-        for osdi_workers in [1, 20] {
+        for osdi_workers in [1, 4, 20] {
             let mut sim = batch_simulator(&circuit, osdi_workers, chord_depth)?;
             let mut bits = trace(&mut sim, 2)?;
             let baseline = !enabled && osdi_workers == 1;
-            // Disk checkpoints bind the worker count. Replay each scalar
-            // image with its matching budget in both dispatch modes.
-            let checkpoint = dir.join(format!("step-{chord_depth}-{osdi_workers}"));
-            if !enabled {
-                sim.save_analog(fs::File::create(&checkpoint).unwrap())?;
-            }
+            // Each checkpoint binds both the dispatch mode and the worker count.
+            let checkpoint = dir.join(format!("step-{enabled}-{chord_depth}-{osdi_workers}"));
+            sim.save_analog(fs::File::create(&checkpoint).unwrap())?;
             let tail = trace(&mut sim, 4)?;
             let timing = sim.circuit.newton_timing();
             assert!(timing.osdi_newton_evals > 0 && timing.osdi_residual_evals > 0);

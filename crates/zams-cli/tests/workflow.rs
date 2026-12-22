@@ -1497,12 +1497,12 @@ C1 out 0 1p
         assert_eq!(log_field(&log, "max_step=").parse::<f64>().unwrap(), 50e-12);
     }
     let mx = run(&["--preset", "mx"]);
-    assert_eq!(log_field(&mx, "chord_depth="), "2");
+    assert_eq!(log_field(&mx, "chord_depth="), "1");
     assert_eq!(log_field(&mx, "method="), "SpiceTrap");
     assert_eq!(log_field(&mx, "errpreset="), "Liberal");
     assert_eq!(log_field(&mx, "reltol="), "2.5e-4");
     assert_eq!(log_field(&mx, "max_step=").parse::<f64>().unwrap(), 300e-12);
-    assert_eq!(log_field(&mx, "tral_enabled="), "false");
+    assert_eq!(log_field(&mx, "tral_enabled="), "true");
     assert_eq!(log_field(&mx, "reduced_newton="), "true");
 
     let explicit = run(&[

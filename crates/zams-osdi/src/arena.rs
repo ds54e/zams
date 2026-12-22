@@ -2773,6 +2773,18 @@ impl OsdiArena {
         self.eval_mode(v, abstime, flags, gmin, mode)
     }
 
+    /// Largest absolute resistive current on a non-ground terminal of this
+    /// instance. Read immediately after a successful unlimited DAE evaluation,
+    /// before another evaluation or restore can replace the local stamp.
+    pub fn last_terminal_current_scale(&self) -> f64 {
+        let f = self.storage.values(self.model().layout.residual[0]);
+        self.scatter
+            .terminal_columns
+            .iter()
+            .map(|&slot| f[slot as usize].abs())
+            .fold(0., f64::max)
+    }
+
     /// Return the latest Berkeley bypass lane flags, including
     /// [RET_ANCHOR_HIT], [RET_UNCHANGED_JAC] and [RET_DORMANT_EXACT].
     /// Other evaluations return zero.

@@ -114,6 +114,7 @@ impl<T: Copy> HybridRow<T> {
 }
 
 /// Symbolic work in the lowest-frequency port check (one factorization).
+/// All fields are zero if the check was skipped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KronStats {
     pub pivots: usize,
@@ -591,6 +592,11 @@ pub fn reduce(
         let (edges, block_eliminated, total) =
             candidate(&blocks, &boundary, &fixed, rule, threads)?;
         let eliminated = total.count;
+        // Keep the input verbatim. Even the first Schur complement can
+        // exceed the fill budget when many ports share an unchanged hub.
+        if eliminated == 0 && matches!(rule, PivotRule::MaxTau(_)) {
+            break;
+        }
         let mut reduced_order = check::Order::default();
         let mut delta_y = [(0., 0., 0.); 4];
         for (index, factor) in factors.into_iter().enumerate() {

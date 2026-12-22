@@ -34,7 +34,7 @@ pub fn handles(args: &[String]) -> bool {
             || deck_name(first)
             || matches!(
                 first.as_str(),
-                "-b" | "--batch" | "-r" | "-o" | "--out" | "--json"
+                "--accuracy" | "-b" | "--batch" | "-r" | "-o" | "--out" | "--json"
             )
             || first.starts_with("--out=")
             || first.starts_with("-o"))
@@ -68,6 +68,7 @@ impl FileKind {
 
 #[derive(Default)]
 struct Options {
+    fast: bool,
     batch: bool,
     file: PathBuf,
     output: Option<(FileKind, PathBuf)>,
@@ -90,6 +91,12 @@ impl Options {
             match arg {
                 "-b" | "--batch" => opts.batch = true,
                 "--json" => {}
+                "--accuracy" => {
+                    if args.next() != Some("fast") {
+                        return Err("--accuracy requires fast".into());
+                    }
+                    opts.fast = true;
+                }
                 "--raw-ascii" => opts.ascii = true,
                 "--temp" | "--set" | "--osdi" => {
                     let value = args
@@ -257,6 +264,7 @@ struct AnalysisPlan {
 }
 
 struct BatchPlan {
+    fast: bool,
     cards: Cards,
     steps: Vec<AnalysisPlan>,
     directives: Vec<Directive>,
@@ -475,6 +483,7 @@ impl BatchPlan {
             directives,
             dcop: DcopCache::new(),
             flags: opts.overrides.clone(),
+            fast: opts.fast,
         })
     }
 
@@ -577,6 +586,9 @@ impl BatchPlan {
             }
             for point in 0..plan.template.point_count() {
                 let mut deck = plan.point(point, &plan.models)?;
+                if matches!(kind, Analysis::Tran | Analysis::Four) {
+                    crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
+                }
                 deck.saves = self.cards.saves_for(kind.name());
                 self.inputs.extend(deck.inputs.iter().cloned());
                 if kind == Analysis::Dc {

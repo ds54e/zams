@@ -2260,6 +2260,18 @@ impl SpiceDeck {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or_default(),
+            chgtol: self
+                .options
+                .get("chgtol")
+                .map(|v| {
+                    let value = number(v)?;
+                    if value.is_finite() && value > 0. {
+                        Ok(value)
+                    } else {
+                        Err(error("chgtol must be finite and positive"))
+                    }
+                })
+                .transpose()?,
             trtol: self.options.get("trtol").map(|v| number(v)).transpose()?,
             max_step: self.tran_max_step.unwrap_or(step),
             initial_step: self

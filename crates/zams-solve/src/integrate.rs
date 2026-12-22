@@ -202,6 +202,8 @@ pub struct Config {
     pub atol: f64,
     pub rtol: f64,
     pub trtol: Option<f64>,
+    /// Optional SPICE reference charge (C) for electrical history LTE.
+    pub chgtol: Option<f64>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -230,6 +232,7 @@ impl Default for Config {
             atol: 1e-8,
             rtol: 1e-4,
             trtol: None,
+            chgtol: None,
         }
     }
 }
@@ -590,6 +593,7 @@ struct TrialScratch {
 struct NativeCurrentProbe {
     worker: Circuit,
     load: Vec<(usize, usize, f64)>,
+    private_scale: Vec<Option<f64>>,
 }
 
 // On a linear circuit capacitance() returns the assembled C_lin, including
@@ -812,6 +816,7 @@ impl<const N: usize> HistoryRing<N> {
 struct HistoryTolerances {
     topology: Arc<()>,
     atol: f64,
+    chgtol: Option<f64>,
     entries: Vec<HistoryTolerance>,
 }
 
@@ -822,12 +827,19 @@ enum HistoryTolerance {
         absolute: f64,
         flow: f64,
         reference: f64,
+        chgtol: Option<f64>,
         resolution: Option<f64>,
     },
 }
 
 impl HistoryTolerance {
-    fn new(c: &Circuit, row: usize, cap: Option<f64>, atol: f64) -> Self {
+    // Native local charge slots follow the physical rows. Only physical
+    // rows can be flux equations, but either kind can store thermal energy.
+    fn electrical(c: &Circuit, row: usize) -> bool {
+        (row >= c.physical_unknowns() || !c.source_branch(row)) && c.thermal_charge_atol(row) == 0.
+    }
+
+    fn new(c: &Circuit, row: usize, cap: Option<f64>, config: &Config) -> Self {
         let absolute = c.absolute_charge_tolerance(row);
         if c.integrator_storage(row) {
             return Self::Integrator(absolute);
@@ -835,10 +847,11 @@ impl HistoryTolerance {
         Self::Storage {
             absolute,
             flow: c.flow_atol(row),
+            chgtol: config.chgtol.filter(|_| Self::electrical(c, row)),
             // At unit relative tolerance this returns the native/flux
             // reference itself, or zero for an unfloored storage law.
             reference: c.relative_storage_tolerance(row, 0., 1.),
-            resolution: cap.map(|cap| cap.abs() * atol),
+            resolution: cap.map(|cap| cap.abs() * config.atol),
         }
     }
 
@@ -857,12 +870,16 @@ impl HistoryTolerance {
                 absolute,
                 flow,
                 reference,
+                chgtol,
                 resolution,
             } => {
+                // CHGTOL is the minimum charge scale in SPICE's relative
+                // truncation test. Apply it after the DC bias limiter.
+                let floor = |tol: f64| chgtol.map_or(tol, |q| tol.max(rtol * q / h));
                 let stored =
                     |q: f64| absolute + rtol * if reference > 0. { q.max(reference) } else { q };
                 let Some(resolution) = resolution else {
-                    return (flow + rtol * rate).max(stored(charge) / h);
+                    return floor((flow + rtol * rate).max(stored(charge) / h));
                 };
                 // Limit current to C * VNTOL per step. Switching circuits
                 // also retain that absolute floor on a discharged branch.
@@ -873,11 +890,11 @@ impl HistoryTolerance {
                 };
                 let current = flow.min(resolution / h) + rtol * rate;
                 let tol = current.max(storage / h);
-                if limit_bias {
+                floor(if limit_bias {
                     tol.min(current + (resolution + absolute) / h)
                 } else {
                     tol
-                }
+                })
             }
         }
     }
@@ -1898,6 +1915,12 @@ impl Simulator {
         dc: bool,
         prepare_band: bool,
     ) -> Result<Self> {
+        if matches!(
+            circuit.reduced_preset,
+            Some(crate::ReducedPreset::Mx { .. })
+        ) {
+            config.chgtol = None;
+        }
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
         if config.noise_seed().is_some() && config.noise_fmax.is_none() {
@@ -1912,6 +1935,7 @@ impl Simulator {
             && config.max_step >= config.min_step
             && config.initial_step > 0.
             && config.atol > 0.
+            && config.chgtol.is_none_or(|v| v.is_finite() && v > 0.)
             && config.trtol.is_none_or(|v| v.is_finite() && v > 0.)
             && config.rtol > 0.)
         {
@@ -2557,7 +2581,11 @@ impl Simulator {
         } else {
             tol
         };
-        let cached = HistoryTolerance::new(c, row, cap, self.config.atol).rate(
+        let reference = match self.config.chgtol {
+            Some(q) if HistoryTolerance::electrical(c, row) => reference.max(rtol * q / h),
+            _ => reference,
+        };
+        let cached = HistoryTolerance::new(c, row, cap, &self.config).rate(
             h,
             charge,
             rate,
@@ -2655,6 +2683,21 @@ impl Simulator {
         let check_coupling =
             self.config.adaptive && self.config.errpreset != ErrPreset::Conservative;
         let history = &self.controller.charge_history[..];
+        // For adaptive RC steps a sub-budget voltage ripple alone does
+        // not justify two more Newton solves. Keep the magnetic energy,
+        // switch and diode-clamp checks independent of this voltage screen.
+        let rc_budget = (method == Method::SpiceTrap
+            && self.adaptive_analog()
+            && self.config.errpreset != ErrPreset::Liberal
+            && !matches!(c.reduced_preset, Some(crate::ReducedPreset::Mx { .. }))
+            && !c.has_diodes()
+            && !c.has_inductors()
+            && c.switches.is_empty())
+        .then(|| self.config.trtol.unwrap_or(7.) * self.config.errpreset.budget());
+        // Match the explicit history floor on passive electrical rows.
+        // On a device or a moving second plate, a small net charge can
+        // hide opposing branch currents, so retain the voltage check.
+        let charge_budget = self.config.chgtol.map(|q| self.config.rtol * q);
         let suspect = |i: usize| {
             let delta = x[i] - self.x[i];
             if mx {
@@ -2681,8 +2724,23 @@ impl Simulator {
             }
             let floor = c.storage_state_atol(i, self.config.atol)
                 + 64. * f64::EPSILON * self.x[i].abs().max(x[i].abs());
+            let state_tol = floor + self.config.rtol * x[i].abs().max(self.x[i].abs());
             if delta.abs() <= floor {
                 return false;
+            }
+            if let Some(budget) = rc_budget.filter(|_| !c.diffusion_row(i)) {
+                if delta.abs() <= budget * state_tol {
+                    return false;
+                }
+                if charge_budget.is_some_and(|floor| {
+                    (q[i] - self.accepted.q[i]).abs() <= budget * floor
+                        && !c.device_storage(i)
+                        && !c.integrator_storage(i)
+                        && HistoryTolerance::electrical(c, i)
+                        && !c.coupled_charge(i, &self.x, x)
+                }) {
+                    return false;
+                }
             }
             let prior = self.x[i] - old.x[i];
             let state_reversal = opposed(delta, prior);
@@ -2712,7 +2770,6 @@ impl Simulator {
                     self.config.trtol.unwrap_or(7.)
                         * self.storage_tolerance(i, q[i].abs().max(self.accepted.q[i].abs()))
                 };
-                let state_tol = floor + self.config.rtol * x[i].abs().max(self.x[i].abs());
                 // Diffusion charge can collapse to the reverse leakage floor.
                 // A stiff junction can then alternate large endpoint currents
                 // with negligible net charge. Confirm by refinement below.
@@ -2883,12 +2940,21 @@ impl Simulator {
             scratch.ringing_profile.probe_pairs += 1;
         }
         let mut refine = || -> std::result::Result<_, TrialFailure> {
-            let trap = |time, k, x: &[f64], history: &mut [f64]| {
+            // The full step used 2/h. Only the half steps can share
+            // an exact LU, and even they can round to different k.
+            let k_mid = 2. / (tm - self.time);
+            let mut factors = None;
+            let mut trap = |time, k, x: &[f64], history: &mut [f64]| {
+                if factors.is_some()
+                    && (k != k_mid || c.traits().nonlinear() || !c.factor_reusable(tm, end))
+                {
+                    factors = None;
+                }
                 c.project_floating_history(history, &[]);
-                c.factored_stage(time, x, k, history, &self.config.backend, &mut None)
+                c.factored_stage(time, x, k, history, &self.config.backend, &mut factors)
                     .map_err(|failure| TrialFailure::newton(time, false, failure))
             };
-            let k = 2. / (tm - self.time);
+            let k = k_mid;
             let history = refill(
                 &mut scratch.history,
                 self.accepted
@@ -3113,6 +3179,7 @@ impl Simulator {
         scratch.current_probe = Some(Box::new(NativeCurrentProbe {
             worker: c.worker_without_probes(&[])?,
             load: parts.g_lin,
+            private_scale: vec![None; self.x.len()],
         }));
         Ok(())
     }
@@ -3129,8 +3196,10 @@ impl Simulator {
     ) -> Result<Option<LteScore>> {
         let c = &mut probe.worker;
         c.native_step_origin(Some(self.time))?;
-        let (start, _) = c.transient_jacobians(self.time, first)?;
-        let (mut change, _) = c.transient_jacobians(end, last)?;
+        probe.private_scale.fill(None);
+        let (start, q0) =
+            c.transient_probe_jacobians(self.time, first, &mut probe.private_scale)?;
+        let (mut change, q1) = c.transient_probe_jacobians(end, last, &mut probe.private_scale)?;
         change.add_scaled(&start, -1.);
 
         // Remove passive load and ideal branch currents from the KCL scale.
@@ -3156,13 +3225,23 @@ impl Simulator {
             if defect == 0. || c.osdi_node_name(i).is_none() {
                 continue;
             }
-            for &(j, g) in start.row(i) {
-                if c.source_branch(j) {
-                    i0[i] -= g * first[j];
-                    i1[i] -= g * last[j];
+            // On a private algebraic row the sum of branch currents is
+            // just Newton's KCL residual. It cannot scale a current error,
+            // so use the largest terminal current of the same device.
+            // Check actual storage stamps at both ends: an optional state
+            // (e.g. VBIC excess phase with td=0) can be structurally reactive.
+            let local = probe.private_scale[i]
+                .filter(|_| q0.row(i).iter().chain(q1.row(i)).all(|&(_, v)| v == 0.));
+            let scale = local.unwrap_or_else(|| {
+                for &(j, g) in start.row(i) {
+                    if c.source_branch(j) {
+                        i0[i] -= g * first[j];
+                        i1[i] -= g * last[j];
+                    }
                 }
-            }
-            let tol = c.flow_atol(i) + self.config.rtol * i0[i].abs().max(i1[i].abs());
+                i0[i].abs().max(i1[i].abs())
+            });
+            let tol = c.flow_atol(i) + self.config.rtol * scale;
             let score = defect.abs() / (12. * self.config.trtol.unwrap_or(7.) * tol);
             if score.is_nan() || score > worst.map_or(0., |(_, _, value)| value) {
                 worst = Some((LteKind::Algebraic, i, score));
@@ -4539,6 +4618,7 @@ impl Simulator {
                     let plan = c.history_lte();
                     let split = plan.rows.len();
                     let atol = self.config.atol;
+                    let chgtol = self.config.chgtol;
                     let cache = &mut scratch.history_tolerances;
                     if cache
                         .as_ref()
@@ -4547,16 +4627,23 @@ impl Simulator {
                         scratch.accepted_dd3.clear();
                     }
                     let tolerances = match cache {
-                        Some(t) if Arc::ptr_eq(&t.topology, &c.topology) && t.atol == atol => t,
+                        Some(t)
+                            if Arc::ptr_eq(&t.topology, &c.topology)
+                                && t.atol == atol
+                                && t.chgtol == chgtol =>
+                        {
+                            t
+                        }
                         _ => cache.insert(HistoryTolerances {
                             topology: c.topology.clone(),
                             atol,
+                            chgtol,
                             entries: plan
                                 .rows
                                 .iter()
                                 .copied()
                                 .chain(plan.caps.iter().map(|&(_, _, cap, row)| (row, Some(cap))))
-                                .map(|(i, cap)| HistoryTolerance::new(c, i, cap, atol))
+                                .map(|(i, cap)| HistoryTolerance::new(c, i, cap, &self.config))
                                 .collect(),
                         }),
                     };
@@ -7845,7 +7932,7 @@ mod tests {
                         score(
                             row,
                             q,
-                            &HistoryTolerance::new(&sim.circuit, row, Some(cap), sim.config.atol),
+                            &HistoryTolerance::new(&sim.circuit, row, Some(cap), &sim.config),
                         )
                     })
                 };
@@ -10208,7 +10295,7 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
             vec![],
             false,
         )?;
-        let tol = HistoryTolerance::new(&sim.circuit, 0, Some(1.), sim.config.atol);
+        let tol = HistoryTolerance::new(&sim.circuit, 0, Some(1.), &sim.config);
         let score = |sim: &Simulator| {
             sim.history_scorer(Method::Gear2, false, [1., 2., 1.])(0, [1., 0., 0., 0.], &tol).2
         };
@@ -11439,7 +11526,7 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
                                 score(
                                     i,
                                     q,
-                                    &HistoryTolerance::new(&sim.circuit, i, cap, sim.config.atol)
+                                    &HistoryTolerance::new(&sim.circuit, i, cap, &sim.config)
                                 )
                                 .2
                                 .to_bits(),
@@ -11500,7 +11587,7 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
                 score(
                     i,
                     [q[i], 0., 0., 0.],
-                    &HistoryTolerance::new(&sim.circuit, i, cap, sim.config.atol),
+                    &HistoryTolerance::new(&sim.circuit, i, cap, &sim.config),
                 )
             }));
             assert!(expected > 1.);

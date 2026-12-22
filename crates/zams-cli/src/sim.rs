@@ -66,6 +66,9 @@ With .option savecurrents, named branch currents supplement default or requested
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
+  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax; ignored on mx).
+                       Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
+                       Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
   --threads N          Analog solver worker budget, 1..20 (default 1)
   --verbose            Report transient and reduction statistics on stderr
@@ -84,17 +87,19 @@ Native model paths in the deck and on the command line must point to trusted lib
 Transient solver options (omit on|off to enable a switch)
   --preset cx|ax|mx        cx preserves defaults. ax and mx fold parallel devices,
                            prune floating capacitor stubs and enable reduced Newton.
-                           Both default to TRAL off. mx selects SpiceTrap, liberal
+                           ax defaults to TRAL off. mx selects SpiceTrap, liberal
                            LTE, reltol at least 2.5e-4 and TICER at 10 GHz. It scales
                            the deck max step by 6 for adaptive reduced Newton without noise.
                            Edge resolution retains the fourfold reference.
+                           mx defaults to TRAL on where supported and chord depth 1,
+                           or TRAL off and depth 2 with native bsim4_ecl devices.
                            Explicit command-line flags take precedence.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
                            (default off, ax/mx on)
   --step-ladder [on|off]   Round adaptive steps to eight levels per octave (defaults to --reduced-newton)
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx 2)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
   --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
@@ -215,6 +220,7 @@ fn parse_sim_flags(
             "--reltol",
             "--errpreset",
             "--preset",
+            "--accuracy",
             "--rc-fmax",
             "--condense",
             "--reduced-newton",
@@ -239,6 +245,48 @@ enum Preset {
     Cx,
     Ax,
     Mx,
+}
+
+pub(super) fn configure_accuracy(
+    deck: &mut zams_solve::SpiceDeck,
+    fast: bool,
+    mx: bool,
+) -> Result<()> {
+    if !fast && !deck.options.contains_key("chgtol") {
+        return Ok(());
+    }
+    if mx {
+        let cfg = deck.transient_config()?;
+        deck.options.remove("chgtol");
+        eprintln!(
+            "accuracy=mx ignoring charge tolerance relaxation, reltol={:e} vntol={:e}",
+            cfg.rtol, cfg.atol
+        );
+        return Ok(());
+    }
+    if fast {
+        deck.options
+            .entry("chgtol".into())
+            .or_insert_with(|| "1e-14".into());
+        deck.options
+            .entry("trtol".into())
+            .or_insert_with(|| "7".into());
+    }
+    let cfg = deck.transient_config()?;
+    let profile = if fast { "fast" } else { "custom" };
+    let default_trtol = if cfg.method == zams_solve::Method::SpiceTrap {
+        7.
+    } else {
+        1.
+    };
+    eprintln!(
+        "accuracy={profile} chgtol={:e} trtol={:e} reltol={:e} vntol={:e}",
+        cfg.chgtol.unwrap(),
+        cfg.trtol.unwrap_or(default_trtol),
+        cfg.rtol,
+        cfg.atol
+    );
+    Ok(())
 }
 
 impl Preset {
@@ -321,10 +369,6 @@ fn apply_preset(
     let mx = preset == Preset::Mx;
     let mut tral = TralConfig::default();
     if preset != Preset::Cx {
-        // MX reserves a third chord for strongly contracting probe chains.
-        flags
-            .entry("--chord-depth".into())
-            .or_insert_with(|| if mx { "2" } else { "3" }.into());
         if mx {
             flags
                 .entry("--method".into())
@@ -336,11 +380,15 @@ fn apply_preset(
             flags
                 .entry("--tral-certify".into())
                 .or_insert_with(|| "off".into());
+        } else {
+            flags
+                .entry("--chord-depth".into())
+                .or_insert_with(|| "3".into());
+            flags.entry("--tral".into()).or_insert_with(|| "off".into());
         }
         flags
             .entry("--reduced-newton".into())
             .or_insert_with(|| "on".into());
-        flags.entry("--tral".into()).or_insert_with(|| "off".into());
     }
     let fmax = flags
         .get("--rc-fmax")
@@ -647,6 +695,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let solver_env = check_solver_environment()?;
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
+    let fast = match flags.remove("--accuracy").as_deref() {
+        None => false,
+        Some("fast") => true,
+        _ => return Err("--accuracy requires fast".into()),
+    };
     let fold = preset != Preset::Cx;
     raw::validate_flags(&flags)?;
     if let Some(path) = flags.remove("--restore") {
@@ -750,12 +803,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if requested_tral == Some(true) && !supports_tral {
         return Err("--tral on requires typed device TRAL support".into());
     }
-    let tral = requested_tral
-        .unwrap_or(supports_tral)
-        .then_some(TralConfig {
-            certify,
-            ..tral_defaults
-        });
     if plan
         .typed_ir()
         .is_some_and(|ir| !zams_cli::vams::TypedDevice::supports_checkpoint(ir))
@@ -877,6 +924,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let point_start = profile.then(Instant::now);
         let mut deck = plan.point(point, &plan.models)?;
         preset.configure_deck(&mut deck, &flags)?;
+        configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
         if fold || fmax.is_some() {
             let stats = plan.template.take_optimizations(point)?;
             if fold && verbose {
@@ -1050,8 +1098,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .transpose()?;
         config.condense = condense.unwrap_or(config.condense);
         config.step_ladder = step_ladder;
-        config.chord_depth = chord_depth.unwrap_or(config.chord_depth);
-        config.tral = tral;
+        // Resolve MX per sweep point from assembled instances. Older Berkeley
+        // adapters support native bypass even without a checkpointable layout.
+        let native_mx = preset == Preset::Mx
+            && (0..)
+                .map_while(|i| circuit.osdi_model_info(i))
+                .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
+        config.chord_depth = chord_depth.unwrap_or(if native_mx { 2 } else { config.chord_depth });
+        config.tral = requested_tral
+            .unwrap_or(supports_tral && !native_mx)
+            .then_some(TralConfig {
+                certify,
+                ..tral_defaults
+            });
+        if certify && config.tral.is_none() {
+            return Err("--tral-certify requires --tral on".into());
+        }
         config.osdi_workers = workers;
         // Checkpoints already mark an unobserved prefix as incomplete.
         config.observe_trajectory_hash = profile || verify || cache_dir.is_some();
@@ -2622,7 +2684,7 @@ mod tests {
         );
         assert_eq!(
             parse("--preset mx")?,
-            ((true, Some(1e10)), (true, true), Some(false))
+            ((true, Some(1e10)), (true, true), None)
         );
         assert_eq!(
             parse("--preset mx --tral on")?,
@@ -2737,10 +2799,7 @@ mod tests {
         assert_eq!(parse("")?, (None, radius, None));
         assert_eq!(parse("--preset cx")?, parse("")?);
         assert_eq!(parse("--preset ax")?, (Some("3".into()), radius, None));
-        assert_eq!(
-            parse("--preset mx")?,
-            (Some("2".into()), 2.5e-4, Some(false))
-        );
+        assert_eq!(parse("--preset mx")?, (None, 2.5e-4, Some(false)));
         assert_eq!(
             parse("--chord-depth 1 --preset mx --tral-certify on")?,
             (Some("1".into()), 2.5e-4, Some(true))

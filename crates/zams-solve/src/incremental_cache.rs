@@ -245,6 +245,7 @@ fn encode_config(c: &Config, w: &mut Encoder) {
     ]);
     for option in [
         c.trtol.map(f64::to_bits),
+        c.chgtol.map(f64::to_bits),
         c.white_noise_seed,
         c.noise_fmax.map(f64::to_bits),
     ] {

@@ -1339,7 +1339,14 @@ fn card(
                 let v = if let Some(v) = value {
                     let numeric = matches!(
                         key.as_str(),
-                        "temp" | "tnom" | "abstol" | "vntol" | "gmin" | "reltol" | "trtol"
+                        "temp"
+                            | "tnom"
+                            | "abstol"
+                            | "vntol"
+                            | "gmin"
+                            | "reltol"
+                            | "trtol"
+                            | "chgtol"
                     );
                     if matches!(key.as_str(), "method" | "errpreset" | "switch") {
                         v

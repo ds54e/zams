@@ -12,6 +12,19 @@ The CLI checks sweep sizes before allocating the corresponding grids.
   by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
   The CLI rejects `.tran 1p 200u` before simulation.
 
+## Transient charge tolerance
+
+On `cx` and `ax`, `.options chgtol=<value>` sets a charge tolerance floor
+in coulombs. Use a finite, positive value. The floor is off by default.
+With `--accuracy fast`, `chgtol` defaults to `1e-14` and `trtol` defaults to
+`7`. Explicit deck values take precedence. For example, if the deck sets
+only `.options trtol=3`, the flag supplies only `chgtol`. The `mx` preset
+ignores this charge relaxation.
+
+Avoid `--accuracy fast` for timing signoff or nodes below 10 fF. Edge times
+can shift by tens of picoseconds. Changing `chgtol` prevents reuse of
+checkpoints and incremental results made with a different charge tolerance.
+
 ## MX solver settings
 
 `ZamsEnv` reads and validates solver overrides once per process. The MX

@@ -1,6 +1,8 @@
 //! Globalization of the static MNA solve. Continuation parameters and pseudo-time
 //! affect the search only. Every exit goes through the original DC equations.
 use super::*;
+#[path = "dc_local.rs"]
+mod dc_local;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;
 use std::cmp::Reverse;
@@ -423,6 +425,80 @@ impl Progress {
             self.stale += 1;
         }
         self.stale >= 6 || (self.stale >= 3 && residual > 8. * best)
+    }
+}
+
+// The continuation driver and the shared Newton loop run on the same
+// thread. Match the workspace matrix too: a device callback may start
+// an unrelated solve. This key is only compared, never dereferenced.
+struct GminTrial {
+    matrix: *const Matrix,
+    core: Arc<Core>,
+    iter: usize,
+    residual: f64,
+    state_bound: f64,
+}
+
+thread_local! {
+    static GMIN_TRIAL: std::cell::RefCell<Option<GminTrial>> = const { std::cell::RefCell::new(None) };
+}
+
+impl GminTrial {
+    fn interior(&mut self, rhs: &[f64], delta: &[f64]) -> bool {
+        // Nonlinear delta stamps already contain -F(x). max_abs propagates
+        // both NaNs and infinities, including from triangular substitution.
+        let residual = crate::sparse_lu::max_abs(0., rhs.iter().copied());
+        if !residual.is_finite() || residual >= self.residual {
+            return false;
+        }
+        let step = crate::sparse_lu::max_abs(0., delta.iter().copied());
+        // Bound |x + delta| by accumulating full, undamped corrections.
+        // Leave a factor of two for rounding in the update and small-step
+        // test. A tiny correction can also trigger nonlinear refinement.
+        self.state_bound += step;
+        let atol = if self.core.temperature_rows.is_empty() {
+            REFINEMENT_LIMIT
+        } else {
+            THERMAL_X_ATOL
+        };
+        if !self.state_bound.is_finite() || step <= 2. * (atol + 1e-10 * self.state_bound) {
+            return false;
+        }
+        // From iteration 12 a built-in plateau can pass deck_update
+        // with a larger correction. Require a voltage outside that screen.
+        // Branch currents have a separate roundoff allowance.
+        if self.iter >= 12 && !self.core.traits.osdi {
+            let [reltol, _, vntol] = self.core.tolerances;
+            let limit = 2. * (vntol + reltol * self.state_bound);
+            if !self
+                .core
+                .dc_voltage_rows
+                .iter()
+                .any(|&i| !self.core.current_rows[i] && delta[i].abs() > limit)
+            {
+                return false;
+            }
+        }
+        self.residual = residual;
+        self.iter += 1;
+        true
+    }
+}
+
+impl Matrix {
+    pub(crate) fn gmin_trial(&self, rhs: &[f64], delta: &[f64], healthy: bool) -> bool {
+        GMIN_TRIAL.with_borrow_mut(|slot| {
+            let Some(trial) = slot else { return false };
+            if !std::ptr::eq(trial.matrix, self) {
+                return false;
+            }
+            if healthy && trial.interior(rhs, delta) {
+                return true;
+            }
+            // Certify this very correction and every remaining solve.
+            *slot = None;
+            false
+        })
     }
 }
 
@@ -1427,9 +1503,8 @@ impl Circuit {
         let mut direct_failure = None;
         let mut deferred_cold_scc = false;
         if self.traits().nl_static && self.dc_blocks().is_ok_and(|b| b.len() > 1) {
-            // Each local SCC iteration samples the entire netlist. On a
-            // fragmented extraction, try the sparse full system once before
-            // paying for a separate global evaluation per load.
+            // Preserve the full-system attempt on fragmented extractions:
+            // changing the seed order here can select a different root.
             // A dominant feedback block also costs nearly a full solve
             // per iteration, with a fresh factorization and line search.
             let blocks = self.dc_blocks()?;
@@ -1746,10 +1821,60 @@ impl<'a> DcSearch<'a> {
         self.circuit.native_restore(&self.history)
     }
 
+    // Only a temporary shunt above the requested bias can use raw Newton
+    // corrections. Endpoints, releases and unshunted source ramps stay checked.
+    fn with_gmin_trials<T>(
+        &self,
+        x: &[f64],
+        terms: DcTerms,
+        solve: impl Fn() -> Result<T>,
+    ) -> Result<T> {
+        let c = self.circuit;
+        if !terms.g.is_finite()
+            || terms.g <= self.terms.g
+            || terms.g <= 0.
+            || !matches!(terms.pass, DcPass::Standard)
+            || !c.traits().nonlinear()
+            || !c.drivers.is_empty()
+        {
+            return solve();
+        }
+        struct Restore(Option<GminTrial>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GMIN_TRIAL.set(self.0.take());
+            }
+        }
+        let restore = Restore(GMIN_TRIAL.replace(Some(GminTrial {
+            matrix: std::ptr::from_ref(&c.workspace.lock().unwrap().matrix),
+            core: c.core.clone(),
+            iter: 0,
+            residual: f64::INFINITY,
+            state_bound: crate::sparse_lu::max_abs(0., x.iter().copied()),
+        })));
+        let result = solve();
+        let pending = GMIN_TRIAL.with_borrow(|slot| slot.as_ref().is_some_and(|t| t.iter != 0));
+        drop(restore);
+        // A line search or stamp may fail before another solve. Restore
+        // the original native history and retry strictly before cutback.
+        if pending && !result.as_ref().is_err_and(is_fatal_osdi_error) {
+            return solve();
+        }
+        result
+    }
+
     fn newton(&self, x: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
-        self.resume()?;
-        self.circuit
-            .dc_newton(self.t, x, self.backend, terms, self.stop)
+        let solve = || {
+            self.resume()?;
+            self.circuit
+                .dc_newton(self.t, x, self.backend, terms, self.stop)
+        };
+        // A weak anchor at release can already require refinement.
+        if terms.g > GMIN_RELEASE {
+            self.with_gmin_trials(x, terms, solve)
+        } else {
+            solve()
+        }
     }
 
     fn sweep_newton(&self, guess: &[f64], prev_bias: Option<f64>) -> Result<Option<Vec<f64>>> {
@@ -1823,18 +1948,20 @@ impl<'a> DcSearch<'a> {
         self.circuit.validate_dc_guess(x, "continuation")?;
         terms.can_cutback = attempted > ramp.min;
         let solve = |terms| {
-            self.resume()?;
-            self.circuit
-                .newton(
-                    self.t,
-                    x,
-                    Equation::Dc(terms),
-                    self.backend,
-                    &mut None,
-                    self.stop,
-                )
-                .map(|(y, report)| (y, report.iterations))
-                .map_err(|e| e.cause)
+            self.with_gmin_trials(x, terms, || {
+                self.resume()?;
+                self.circuit
+                    .newton(
+                        self.t,
+                        x,
+                        Equation::Dc(terms),
+                        self.backend,
+                        &mut None,
+                        self.stop,
+                    )
+                    .map(|(y, report)| (y, report.iterations))
+                    .map_err(|e| e.cause)
+            })
         };
         let mut result = solve(terms);
         if matches!(terms.watchdog, Watchdog::Standard)
@@ -2221,15 +2348,27 @@ impl<'a> DcSearch<'a> {
             correction,
         } = scratch;
         let blocks = self.circuit.dc_blocks()?;
+        let c = self.circuit;
+        let full_cost = c.core.diodes.len() + c.core.devices.len();
+        let full_sample = |x: &[f64], flow: &mut FlowScratch| {
+            #[cfg(any(test, feature = "profiling-counters"))]
+            crate::profiling::count(|c| &mut c.scc_evals);
+            self.sample_into(x, flow)?;
+            c.workspace.lock().unwrap().dc_stats.scc_device_evals += full_cost;
+            Ok::<_, AmsError>(())
+        };
         seed.clone_into(x);
-        #[cfg(any(test, feature = "profiling-counters"))]
-        crate::profiling::count(|c| &mut c.scc_evals);
-        self.sample_into(x, flow)?;
+        full_sample(x, flow)?;
+        let mut plan = dc_local::Plan::new(c, self.terms, blocks);
         // An earlier block solve may have failed with a partial column map.
         local.clear();
         local.resize(x.len(), usize::MAX);
         seed.clone_into(trial);
-        for block in blocks {
+        for (id, block) in blocks.iter().enumerate() {
+            if let Some(plan) = &mut plan {
+                plan.sample(self, id, block, x, flow)?;
+                c.workspace.lock().unwrap().dc_stats.scc_local_blocks += 1;
+            }
             let mut cached: Option<Factorization> = None;
             check_stop(self.stop)?;
             for (k, &(_, j)) in block.iter().enumerate() {
@@ -2247,16 +2386,22 @@ impl<'a> DcSearch<'a> {
                     return Err(error("DC block Newton iteration limit"));
                 }
                 remaining -= 1;
-                // Extract only this block while the stamped tangent is locked.
-                // Reinsert entries in row order, still omitting numeric zeros.
+                // Gather the same matched rows in either path, omitting numeric zeros.
                 a.reset_rows(block.len());
                 rhs.clear();
-                self.with_tangent(x, |j| {
+                let mut gather = |j: &Matrix| {
                     for (k, &(i, _)) in block.iter().enumerate() {
                         rhs.push(-flow.r[i]);
                         a.gather_block_row(k, j.row(i), local);
                     }
-                })?;
+                };
+                if let Some(plan) = &plan {
+                    gather(&plan.jacobian);
+                    c.workspace.lock().unwrap().dc_stats.iterations += 1;
+                } else {
+                    self.with_tangent(x, gather)?;
+                    c.workspace.lock().unwrap().dc_stats.scc_device_evals += full_cost;
+                }
                 check_stop(self.stop)?;
                 let sparse = a.dim() > DENSE_MAX && !requires_numeric_dispatch(&Backend::Auto, a);
                 *correction = if sparse {
@@ -2300,9 +2445,10 @@ impl<'a> DcSearch<'a> {
                 };
                 // Columns outside this block have no correction. Read the
                 // local solve in global index order without expanding it.
-                let size = self
-                    .circuit
-                    .excursion_by(|i| correction.get(local[i]).copied().unwrap_or(0.));
+                let size = match &plan {
+                    Some(plan) => plan.excursion(id, local, correction),
+                    None => c.excursion_by(|i| correction.get(local[i]).copied().unwrap_or(0.)),
+                };
                 let mut alpha = 1. / size.max(1.);
                 let update = |trial: &mut [f64], alpha: f64| {
                     for (&(_, j), &d) in block.iter().zip(correction.iter()) {
@@ -2314,16 +2460,21 @@ impl<'a> DcSearch<'a> {
                     // gets a chance to apply device damping.
                     update(trial, alpha);
                     let mut w = self.circuit.workspace.lock().unwrap();
-                    alpha *= self.circuit.newton_damping(x, trial, &mut w, true);
+                    alpha *= match &plan {
+                        Some(plan) => plan.damping(id, c, x, trial, &mut w),
+                        None => c.newton_damping(x, trial, &mut w, true),
+                    };
                 }
                 let initial = norm(rhs);
                 loop {
                     update(trial, alpha);
                     // The accepted residual is already in rhs. Trial samples
                     // can overwrite the previous one, even after a cutback.
-                    #[cfg(any(test, feature = "profiling-counters"))]
-                    crate::profiling::count(|c| &mut c.scc_evals);
-                    self.sample_into(trial, flow)?;
+                    if let Some(plan) = &mut plan {
+                        plan.sample(self, id, block, trial, flow)?;
+                    } else {
+                        full_sample(trial, flow)?;
+                    }
                     let residual = block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
                     if residual < initial {
                         std::mem::swap(x, trial);
@@ -2341,6 +2492,14 @@ impl<'a> DcSearch<'a> {
             for &(_, j) in block {
                 local[j] = usize::MAX;
                 trial[j] = x[j];
+            }
+        }
+        if plan.is_some() {
+            // Independently verify every equation before exposing even a seed.
+            // The caller still runs its usual full Newton polish and checks.
+            full_sample(x, flow)?;
+            if !c.search_balanced(&flow.r, &flow.scale) {
+                return Err(error("DC block solution failed full residual check"));
             }
         }
         Ok(())
@@ -2562,6 +2721,47 @@ mod tests;
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn gmin_trials_recheck_a_stall_and_replay_an_interrupted_stage() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.diode(p, GROUND, 1e-14, 0.026);
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        let path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let terms = DcTerms {
+            g: 1e-4,
+            ..DcTerms::CLEAN
+        };
+        for (rhs, step) in [
+            (1., 0.5),
+            (0.5, f64::INFINITY),
+            (0.5, f64::NAN),
+            (0.5, 1e-13),
+        ] {
+            path.with_gmin_trials(&[0.], terms, || {
+                let w = c.workspace.lock().unwrap();
+                let trial = |r, d| w.matrix.gmin_trial(&[r], &[d], true);
+                assert!(!w.matrix.clone().gmin_trial(&[1.], &[1.], true));
+                assert!(trial(1., 1.));
+                assert!(!trial(rhs, step));
+                assert!(!trial(0.25, 0.25));
+                Ok(())
+            })?;
+        }
+        let calls = std::cell::Cell::new(0);
+        path.with_gmin_trials(&[0.], terms, || {
+            calls.set(calls.get() + 1);
+            let w = c.workspace.lock().unwrap();
+            if w.matrix.gmin_trial(&[1.], &[1.], true) {
+                return Err(error("interrupted before next stamp"));
+            }
+            Ok(())
+        })?;
+        assert_eq!(calls.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn mx_gmin_remembers_the_clipped_failure_for_two_successes() {

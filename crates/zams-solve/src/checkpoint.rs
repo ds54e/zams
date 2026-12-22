@@ -229,6 +229,9 @@ fn finish_key(
         config.atol,
     ]);
     params.word(config.trtol.map_or(u64::MAX, f64::to_bits));
+    if let Some(q) = config.chgtol {
+        params.words(&[u64::from_le_bytes(*b"CHGTOL  "), q.to_bits()]);
+    }
     if let Some(seed) = config.white_noise_seed {
         params.word(seed);
         if config.noise_scale != 1. {

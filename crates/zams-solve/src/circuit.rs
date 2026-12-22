@@ -2724,6 +2724,7 @@ impl CircuitBuilder {
         );
         let circuit = Circuit {
             dcop_cache: None,
+            dc_block_local: true,
             line_history,
             active_clamps: None,
             tight_initial_dc: false,
@@ -3017,6 +3018,7 @@ pub enum ReducedPreset {
 #[derive(Clone, Debug)]
 pub struct Circuit {
     dcop_cache: Option<DcopCache>,
+    dc_block_local: bool,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
@@ -7057,6 +7059,11 @@ pub struct DcStats {
     /// Recovery work grouped by portfolio index, including superseded candidates.
     pub candidates: [DcCandidateStats; dc::LANES],
     pub iterations: usize,
+    /// Built-in diode and DeviceEval calls in SCC samples and tangents,
+    /// including the full residual checks, excluding the final Newton polish.
+    pub scc_device_evals: usize,
+    /// SCCs sampled with block-local assembly (zero on the full path).
+    pub scc_local_blocks: usize,
     /// Driving-thread work for this DC solve inside `StageTimings::measure`.
     #[cfg(any(test, feature = "profiling-counters"))]
     pub counters: crate::profiling::Counters,
@@ -8925,8 +8932,13 @@ impl Workspace {
                 } else if cross_stage && !reused {
                     let _stage = crate::profiling::Stage::Refactor.enter();
                     let active = self.native.as_ref().and_then(|n| n.changed_columns());
+                    // Consecutive Trap half steps often share k but differ
+                    // in the MOS tangent. Compare the assembled columns and
+                    // recertify entry pivots before reusing any of the LU.
+                    let compare = iter != 0 || self.compare_entry_columns
+                        || matches!(eq, Equation::Transient(k, _) if factor.same_coefficient(k));
                     if let (Equation::Transient(k, _), Some(values), None, true) =
-                        (eq, csc, active, iter != 0 || self.compare_entry_columns)
+                        (eq, csc, active, compare)
                     {
                         factor.update_jacobian(k, values, iter)?;
                     } else {
@@ -9567,17 +9579,27 @@ impl Circuit {
 
     /// Raw MNA residual and charge Jacobians at an unlimited bias point.
     pub fn jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Dc)
+        self.bias_jacobians(t, x, Analysis::Dc, None)
     }
 
     /// Small-signal Jacobians with native models evaluated in OSDI AC mode.
     pub fn ac_jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Ac)
+        self.bias_jacobians(t, x, Analysis::Ac, None)
     }
 
     /// Unlimited flow and charge Jacobians with transient device laws.
     pub fn transient_jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Tran)
+        self.bias_jacobians(t, x, Analysis::Tran, None)
+    }
+
+    // The periodic LTE worker evaluates both endpoints without bypass.
+    pub(crate) fn transient_probe_jacobians(
+        &self,
+        t: f64,
+        x: &[f64],
+        private_scale: &mut [Option<f64>],
+    ) -> Result<(Matrix, Matrix)> {
+        self.bias_jacobians(t, x, Analysis::Tran, Some(private_scale))
     }
 
     // Restamp the same unlimited post-jump equations used by jump_with_charge.
@@ -9628,7 +9650,13 @@ impl Circuit {
         &self.core.caps
     }
 
-    fn bias_jacobians(&self, t: f64, x: &[f64], analysis: Analysis) -> Result<(Matrix, Matrix)> {
+    fn bias_jacobians(
+        &self,
+        t: f64,
+        x: &[f64],
+        analysis: Analysis,
+        private_scale: Option<&mut [Option<f64>]>,
+    ) -> Result<(Matrix, Matrix)> {
         if x.len() != self.core.init.len() {
             return Err(error("invalid bias dimension"));
         }
@@ -9664,6 +9692,17 @@ impl Circuit {
         w.stamp(self, t, x, Equation::Dc(DcTerms::CLEAN));
         if let Some(e) = w.native_error.take() {
             return Err(e);
+        }
+        // Read each arena's unassembled residual while this bias still owns
+        // the stamp. Shared terminals already contain other devices in native.f.
+        if let (Some(scales), Some(native)) = (private_scale, &w.native) {
+            let pool = native.pool.lock().unwrap();
+            for (layout, arena) in self.core.layouts.iter().zip(&pool.devices) {
+                let current = arena.last_terminal_current_scale();
+                for row in layout.internal_rows() {
+                    scales[row] = Some(scales[row].unwrap_or(0.).max(current));
+                }
+            }
         }
         // AC and transient stamps already contain the requested terminal
         // charge derivatives. DC flow uses a different device law.
@@ -11837,6 +11876,12 @@ impl Circuit {
             },
         )
     }
+    /// Disable local SCC assembly to compare against full-netlist stamping.
+    /// Enabling it still requires a circuit with supported device laws.
+    pub fn set_dc_block_local(&mut self, enabled: bool) {
+        self.dc_block_local = enabled;
+    }
+
     pub fn dc_stats(&self) -> DcStats {
         self.workspace.lock().unwrap().dc_stats
     }
@@ -14074,10 +14119,31 @@ impl Circuit {
     }
 
     fn newton_damping(&self, x: &[f64], y: &[f64], w: &mut Workspace, watchdog: bool) -> f64 {
-        let mut alpha = self.diode_damping(x, y);
+        let alpha = self.diode_damping(x, y);
+        let mut alpha = self.device_damping(x, y, w, alpha, &self.core.damping_devices);
+        if watchdog {
+            return alpha;
+        }
+        for &i in &self.core.temperature_rows {
+            let change = (y[i] - x[i]).abs();
+            if change > THERMAL_TRUST_RADIUS {
+                alpha = alpha.min(THERMAL_TRUST_RADIUS / change);
+            }
+        }
+        alpha
+    }
+
+    fn device_damping(
+        &self,
+        x: &[f64],
+        y: &[f64],
+        w: &mut Workspace,
+        mut alpha: f64,
+        devices: &[usize],
+    ) -> f64 {
         // Damping visits one device at a time, after the parallel evaluation.
         let proposed = &mut w.newton_scratch.flow.local;
-        for &index in &self.core.damping_devices {
+        for &index in devices {
             let dev = &self.core.devices[index];
             let prepared = &mut w.prepared[index];
             prepared.local.clear();
@@ -14092,21 +14158,20 @@ impl Circuit {
             w.limited |= !damping.is_finite();
             alpha = alpha.min(damping);
         }
-        if watchdog {
-            return alpha;
-        }
-        for &i in &self.core.temperature_rows {
-            let change = (y[i] - x[i]).abs();
-            if change > THERMAL_TRUST_RADIUS {
-                alpha = alpha.min(THERMAL_TRUST_RADIUS / change);
-            }
-        }
         alpha
     }
 
     fn diode_damping(&self, x: &[f64], y: &[f64]) -> f64 {
+        Self::diode_damping_for(x, y, &self.core.diodes)
+    }
+
+    fn diode_damping_for<'a>(
+        x: &[f64],
+        y: &[f64],
+        diodes: impl IntoIterator<Item = &'a Diode>,
+    ) -> f64 {
         let mut alpha = 1f64;
-        for d in &self.core.diodes {
+        for d in diodes {
             let old = voltage(x, d.p) - voltage(x, d.n);
             let new = voltage(y, d.p) - voltage(y, d.n);
             let limit = match d.breakdown {

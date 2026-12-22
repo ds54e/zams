@@ -2048,6 +2048,10 @@ impl SparseFactor {
         }
     }
 
+    pub(crate) fn same_coefficient(&self, k: f64) -> bool {
+        self.jacobian.same_k(k)
+    }
+
     pub(crate) fn reuse_stage(&self, k: f64, values: &[f64], iter: usize) -> bool {
         let matched = self.jacobian.same_k(k) && self.backend.matches_unscaled(values, iter);
         self.map.validated.store(
@@ -4030,12 +4034,13 @@ impl Factorization {
         let dense = self.is_dense();
         let sparse = matches!(self.factors, Factors::Direct(Lu::Sparse(_)));
         let workers = self.workers;
-        if PRESCREEN
-            && (dense || sparse)
-            && !warning
-            && !weak_reference
-            && x.iter().all(|v| v.is_finite())
-            && a.residual_passes(&x, b, workers)
+        let healthy = (dense || sparse) && !warning && !weak_reference;
+        let trial = policy == RankPolicy::NonlinearNewton && a.gmin_trial(b, &x, healthy);
+        if trial
+            || (PRESCREEN
+                && healthy
+                && x.iter().all(|v| v.is_finite())
+                && a.residual_passes(&x, b, workers))
         {
             let mut m = self.metrics;
             m.rail_solve = start.elapsed();
