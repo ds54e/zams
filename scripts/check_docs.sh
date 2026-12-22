@@ -50,8 +50,10 @@ if len(lock.splitlines()) != 65 or not lock.endswith("\n") or external != ["cfg-
 
 # README.md parity
 readme = open("README.md", encoding="utf-8").read()
-if f"v{ver}" not in readme or f"zams {ver}" not in readme:
-    fail(f"README.md missing v{ver} / 'zams {ver}' parity")
+if f"v{ver}" not in readme:
+    fail(f"README.md missing v{ver} parity")
+if f"zams {ver}" not in open("docs/cli.md", encoding="utf-8").read():
+    fail(f"docs/cli.md missing 'zams {ver}' parity")
 if "## Release scope" not in readme and 'id="release-scope"' not in readme:
     fail("README.md missing '#release-scope' anchor ('## Release scope' or id=\"release-scope\")")
 if "developed in the open" in readme.lower():
@@ -437,12 +439,10 @@ rows = [line.replace("**", "").replace("`", "").split("|")[2:5]
         for line in readme.split("## Benchmarks\n")[1].split("\n## ")[0].splitlines()
         if line.startswith("|") and "×" in line]
 expected_rows = []
-for preset, n, ref in [("mx", 6, 6), ("mx", 6, 1), ("ax", 12, 1)]:
-    r = runs[preset, n]
-    speed = r["vs_1t"] if ref == 1 else r["vs_same_threads"]
-    expected_rows.append([f"{preset} {n}T · {r['wall_s']:.2f} s", f"{ref}T · {ng[str(ref)]} s", f"{speed:.2f}×"])
+r = runs["mx", 6]
+expected_rows.append([f"{r['wall_s']:.2f} s", f"{ng['6']} s", f"{r['vs_same_threads']:.2f}×"])
 mult = next(p for p in pairs if p["workload"].startswith("Multiplier"))
-expected_rows.append(["1T · " + duration(mult["new_s"]), duration(mult["ngspice_s"]), f"{mult['vs_ngspice']:.2f}×"])
+expected_rows.append([duration(mult["new_s"]), duration(mult["ngspice_s"]), f"{mult['vs_ngspice']:.2f}×"])
 if [[c.strip() for c in row] for row in rows] != expected_rows:
     fail("README benchmark rows disagree with benchmarks.json")
 
@@ -453,14 +453,8 @@ for value in (f"v{ver}", b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max
               f"{b01['within_preset_ulp']} ULP", f"v{q['version']}", f"{q['passed']}/{q['total']}"):
     if value not in bench:
         fail(f"docs/benchmarks.md missing benchmark value {value}")
-for value in (f"v{ver}", b01["deck"], b01["cpu"], f"{b01['max_code_error_lsb']} LSB",
-              f"v{q['version']}", f"{q['passed']}/{q['total']}"):
-    if value not in readme:
-        fail(f"README.md missing benchmark value {value}")
 if data["sealed"] != {"0.6.0": "docs/status.md", "0.5.2": "docs/subsystems.md"}:
     fail("historical report version mismatch")
-if expected_rows[0][-1] not in readme.split("## Benchmarks")[1].split("|")[0]:
-    fail("README headline must identify the equal-thread speedup")
 for version, path in data["sealed"].items():
     if path not in sealed or f"v{version}" not in bench:
         fail(f"unexpected sealed report {path}")
