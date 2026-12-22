@@ -9,7 +9,7 @@
 ## Why Zams
 
 - **Built for heavy netlists.** Run post-layout circuits and designs with thousands of transistors on multiple cores.
-- **Ready for open PDKs.** Simulate SKY130, GF180MCU and IHP SG13G2, with results checked against ngspice.
+- **Open-PDK support.** Simulate SKY130, GF180MCU and IHP SG13G2, with results checked against ngspice.
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
