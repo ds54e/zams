@@ -596,13 +596,16 @@ impl Scope<'_> {
         };
         find(&key).or_else(|| gf180_model(&key).as_deref().and_then(find))
     }
-    fn model(&self, name: &str) -> Result<&str> {
+    fn lookup_model(&self, name: &str) -> Option<&str> {
         let key = name.to_ascii_lowercase();
         self.lexical
             .iter()
             .rev()
             .find_map(|frame| frame.models.get(&key))
             .map(|model| model.name.as_str())
+    }
+    fn model(&self, name: &str) -> Result<&str> {
+        self.lookup_model(name)
             .ok_or_else(|| error(format!("unknown model {name}")))
     }
 }
@@ -828,7 +831,7 @@ impl<'a> Elaborator<'a> {
                 let mut params = model_params(rest)?;
                 let native = !matches!(
                     card.model_type.as_str(),
-                    "d" | "c" | "sw" | "csw" | "npn" | "pnp" | "ltra" | "mtl"
+                    "d" | "c" | "r" | "res" | "sw" | "csw" | "npn" | "pnp" | "ltra" | "mtl"
                 );
                 let bounds = if native {
                     Bin::take_bounds(name, &mut params, &scope)
@@ -863,7 +866,10 @@ impl<'a> Elaborator<'a> {
                         // Pass the simulator option separately from card inputs.
                         deck.osdi_tnom.insert(qualified.clone(), tnom);
                     } else if (card.is_mos1()
-                        || matches!(card.model_type.as_str(), "d" | "npn" | "pnp" | "c"))
+                        || matches!(
+                            card.model_type.as_str(),
+                            "d" | "npn" | "pnp" | "c" | "r" | "res"
+                        ))
                         && card.value("tnom").is_none()
                     {
                         card.numeric.push(("tnom".into(), tnom));
@@ -1229,14 +1235,18 @@ pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<Stri
     if *key == "=" {
         return Err(error("missing option name"));
     }
-    *w = rest;
-    let value = if let ["=", tail @ ..] = rest {
-        *w = tail;
-        Some(next_expression(w)?)
-    } else {
-        None
-    };
-    Ok(Some((key.to_ascii_lowercase(), value)))
+    let key = key.to_ascii_lowercase();
+    // Also accept the compact reader's whitespace-separated numeric options.
+    let assigned = rest.first() == Some(&"=");
+    *w = if assigned { &rest[1..] } else { rest };
+    let required = matches!(
+        key.as_str(),
+        "switch" | "temp" | "tnom" | "scale" | "gmin" | "abstol" | "reltol" | "vntol"
+    );
+    let value = (assigned || required)
+        .then(|| next_expression(w))
+        .transpose()?;
+    Ok(Some((key, value)))
 }
 
 fn positional_values(mut fields: &[&str], scope: &Scope) -> Result<Vec<f64>> {
@@ -1652,6 +1662,38 @@ pub(super) fn ungroup_pins<'a, 's>(
     }
 }
 
+// Keep one positional value or model followed by evaluated instance pairs.
+// A fixed value may precede or follow the model and overrides its RES.
+pub(super) fn resistor_args<'a>(
+    args: &[&str],
+    lookup: impl Fn(&str) -> Option<&'a str>,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<Vec<String>> {
+    let end = args
+        .windows(2)
+        .position(|w| w[1] == "=")
+        .unwrap_or(args.len());
+    let (pos, fields) = args.split_at(end);
+    let mut out = Vec::new();
+    let model = match pos {
+        [key] => lookup(key).map(|name| (name, None)),
+        [a, b] => lookup(a)
+            .map(|name| (name, Some(b)))
+            .or_else(|| lookup(b).map(|name| (name, Some(a)))),
+        _ => None,
+    };
+    if let Some((model, value)) = model {
+        out.push(model.into());
+        if let Some(value) = value {
+            out.extend(["r".into(), eval(value)?.to_string()]);
+        }
+    } else if !pos.is_empty() {
+        out.push(eval(&pos.join(" "))?.to_string());
+    }
+    model_instance_args(b'r', fields, &mut out, eval)?;
+    Ok(out)
+}
+
 /// Normalize model-instance fields once, in the caller's parameter scope.
 pub(super) fn model_instance_args(
     kind: u8,
@@ -1725,7 +1767,9 @@ fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
 fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
     if m != 1. {
-        let (params, _) = args[1..].as_chunks_mut::<2>();
+        // Scalar R= has only pairs, a positional value or model adds one field.
+        let start = args.len() % 2;
+        let (params, _) = args[start..].as_chunks_mut::<2>();
         if let Some([_, value]) = params.iter_mut().find(|[k, _]| k == "m" || k == "$mfactor") {
             let local = super::number(value)?;
             // Semiconductor capacitors explicitly allow zero copies.
@@ -1914,6 +1958,14 @@ fn primitive(
                     .join(" ");
                 e.push(format!("({text})"));
             }
+        }
+        (b'r', args)
+            if args.contains(&"=") || args.iter().any(|v| scope.lookup_model(v).is_some()) =>
+        {
+            e = resistor_args(args, |key| scope.lookup_model(key), |v| scope.num(v))?;
+            let start = e.len() % 2;
+            scale_geometry(&mut e[start..], scope.local_geometry_factor())?;
+            model_multiplier(&mut e, m, kind)?;
         }
         (b'f' | b'h', [control, gain @ ..]) => {
             // Like W, the branch name is local to this instance and cannot be

@@ -384,12 +384,51 @@ fn bsim4_releases_size_after_concurrent_arena_drops() -> Result<()> {
 fn transient_bypass_options_apply_in_a_fresh_process() {
     let Some(dir) = fixtures() else { return };
     let result = Command::new(dir.join(format!("parity{}", std::env::consts::EXE_SUFFIX)))
-        .env("ZAMS_MX_RADIUS_UV", "50")
-        .env("ZAMS_AX_HISTORY_FREE", "0")
         .arg("--ab")
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn configured_cards_keep_independent_bypass_budgets() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let lib = mx_library(dir)?;
+    let setup = |radius, reltol, abstol| {
+        let mut card = lib.instance("bsim4_ecl")?;
+        card.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+        card.set_bypass_options(radius, true)?;
+        card.set_newton_tolerances(reltol, abstol, 1e-6)?;
+        card.setup(300.15, &[0, 1, 2, 3], 4)
+    };
+    // Keep every model live and probe after the last setter call.
+    let mut cards = [
+        setup(40., 2e-4, 1e-12)?,
+        setup(80., 2e-4, 1e-12)?,
+        setup(40., 4e-4, 1e-12)?,
+        setup(40., 2e-4, 2e-12)?,
+        setup(40., 4e-4, 2e-12)?,
+    ];
+    let mut budgets = Vec::new();
+    for (a, radius) in cards.iter_mut().zip([40., 80., 40., 40., 40.]) {
+        probe(
+            a,
+            &[0.5, 1., 0., -0.125, -0.125, -0.125, -0.125],
+            MappedStamp::Newton.into(),
+            0,
+        )?;
+        let Transient::BerkeleyBatch { hot: Some(hot), .. } = &a.transient else {
+            panic!("missing Berkeley hot reference")
+        };
+        assert_eq!(hot.anchor.radius, radius / 1e6);
+        budgets.push(hot.anchor.budget);
+    }
+    // ngspice 47 b4ld.c current convergence uses reltol * |I| + abstol.
+    // Scaling both terms by a power of two scales the reserve exactly.
+    assert_eq!(budgets[0], budgets[1]);
+    assert!(budgets[2] > budgets[0] && budgets[3] > budgets[0]);
+    assert_eq!(budgets[4], 2. * budgets[0]);
+    Ok(())
 }
 
 #[test]
@@ -1015,48 +1054,20 @@ fn mx_direct_table_residual_replays_without_replacing_newton() -> Result<()> {
 
 #[test]
 fn mx_dormant_budget_and_age_wake_in_a_fresh_process() -> Result<()> {
-    // Exercise the once-per-process setting without mutating the environment
-    // shared by other test threads. Reuse the digest-checked test adapter.
-    if std::env::var_os("ZAMS_TEST_MX_CHILD").is_none() {
-        let Some(dir) = fixtures() else { return Ok(()) };
-        for uv in ["0", "1", "5", "10"] {
-            let result = Command::new(std::env::current_exe().unwrap())
-                .current_dir(dir)
-                .env("ZAMS_TEST_MX_CHILD", "1")
-                .env("ZAMS_MX_DORMANT_UV", uv)
-                .args([
-                    "--exact",
-                    "arena::bsim4_tests::mx_dormant_budget_and_age_wake_in_a_fresh_process",
-                ])
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-        }
-        return Ok(());
-    }
-    let mut arena = mx_arena(&std::env::current_dir().unwrap())?;
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let mut arena = mx_arena(dir)?;
     let newton = MappedStamp::Newton.into();
     let mut x = [0.5, 1.0, 0., -0.125, -0.125, -0.125, -0.125];
     let anchor = probe(&mut arena, &x, newton, 0)?;
     x[1] = 1.0_f64.next_up();
-    let tiny = probe(&mut arena, &x, newton, 0)?;
-    if std::env::var("ZAMS_MX_DORMANT_UV").unwrap() == "0" {
+    // Even a one-ULP change must update the Taylor residual. Exact
+    // replays are valid only while the bias remains bit-identical.
+    for _ in 0..9 {
+        probe(&mut arena, &x, newton, 0)?;
         assert_ne!(arena.last_eval_bits() & RET_TAYLOR, 0);
-        return Ok(());
-    }
-    assert_eq!(tiny, anchor);
-    assert_ne!(arena.last_eval_bits() & RET_DORMANT_EXACT, 0);
-    assert_eq!(arena.state_values()[2].to_bits(), x[1].to_bits());
-    for _ in 1..8 {
+        assert_eq!(arena.state_values()[2].to_bits(), x[1].to_bits());
         x[1] = x[1].next_up();
-        assert_eq!(probe(&mut arena, &x, newton, 0)?, anchor);
-        assert_ne!(arena.last_eval_bits() & RET_DORMANT_EXACT, 0);
     }
-    probe(&mut arena, &x, newton, 0)?;
-    assert_ne!(arena.last_eval_bits() & RET_TAYLOR, 0);
-    // Below the voltage threshold, the large body conductances alone
-    // exceed the current budget. Larger motion must also wake.
     for step in [1e-6, 9e-6] {
         x[1] = 1. + step;
         let active = probe(&mut arena, &x, newton, 0)?;

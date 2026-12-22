@@ -9,6 +9,44 @@ const MAX_COMMAND: usize = 64 * 1024 * 1024;
 // after appending the 16-byte checksum and hex encoding the image.
 const MAX_LOG: usize = (MAX_COMMAND - "restore_state ".len()) / 2 - 16;
 
+enum Journal {
+    Recording(String),
+    Overflowed { steps: u64 },
+}
+
+impl Journal {
+    fn record<B: DigitalBackend>(
+        &mut self,
+        machine: &Machine<B>,
+        record_size: usize,
+    ) -> Result<()> {
+        let steps = machine.tick.expect("completed standalone step");
+        let layout = &machine.layout;
+        let log = match self {
+            Self::Recording(log) if record_size <= MAX_LOG - log.len() => log,
+            _ => {
+                *self = Self::Overflowed { steps };
+                return Ok(());
+            }
+        };
+        log.push_str("DRIVE ");
+        layout.pack(&layout.inputs, log, |id| Ok(machine.inputs[id]))?;
+        log.push(' ');
+        machine.drives(&layout.outputs, log)?;
+        log.push('\n');
+        Ok(())
+    }
+
+    fn contents(&self) -> Result<&str> {
+        match self {
+            Self::Recording(log) => Ok(log),
+            Self::Overflowed { steps } => Err(format!(
+                "cannot save_state after {steps} steps: standalone checkpoint journal limit of {MAX_LOG} bytes exceeded"
+            ).into()),
+        }
+    }
+}
+
 // Stable FNV-1a for detecting accidental corruption and design mismatch.
 fn checksum(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |h, b| {
@@ -106,7 +144,13 @@ pub(crate) fn run<B: DigitalBackend>(
     out: &mut impl Write,
 ) -> Result<()> {
     let expected_header = header(&machine, design)?;
-    let mut log = expected_header.clone();
+    // Packed widths are fixed by the design, including empty bus placeholders.
+    // Check the size before allocating or formatting each complete record.
+    let layout = &machine.layout;
+    let record_size = "DRIVE  \n".len()
+        + layout.width(&layout.inputs).max(1)
+        + layout.width(&layout.outputs).max(1);
+    let mut journal = Journal::Recording(expected_header.clone());
     let mut command = Vec::new();
     let mut reply = String::new();
     let mut levels = vec![0; machine.inputs.len()];
@@ -117,12 +161,13 @@ pub(crate) fn run<B: DigitalBackend>(
             Some("quit") if words.next().is_none() => break,
             Some("outputs") if words.next().is_none() => (),
             Some("save_state") if words.next().is_none() => {
+                let log = journal.contents()?;
                 // Restore reports every output, even for an empty journal
                 // before the first reset. Validate them before writing state.
                 for &id in &machine.layout.outputs {
                     machine.output(id)?;
                 }
-                save(&log, out)?;
+                save(log, out)?;
                 out.flush()?;
                 continue;
             }
@@ -131,7 +176,9 @@ pub(crate) fn run<B: DigitalBackend>(
                     .next()
                     .filter(|_| words.next().is_none())
                     .ok_or("expected restore_state HEX")?;
-                (machine, log) = restore(hex, &expected_header, design, &load)?;
+                let (fresh, log) = restore(hex, &expected_header, design, &load)?;
+                machine = fresh;
+                journal = Journal::Recording(log);
             }
             Some("step") => {
                 let layout = &machine.layout;
@@ -146,15 +193,8 @@ pub(crate) fn run<B: DigitalBackend>(
                     seen[id] = true;
                     levels[id] = layout.ports[id].check(wire::decimal(value)?)?;
                 }
-                log.push_str("DRIVE ");
-                layout.pack(&layout.inputs, &mut log, |id| Ok(levels[id]))?;
-                log.push(' ');
                 machine.step(&levels, None)?;
-                machine.drives(&machine.layout.outputs, &mut log)?;
-                log.push('\n');
-                if log.len() > MAX_LOG {
-                    return Err("checkpoint exceeds standalone command limit".into());
-                }
+                journal.record(&machine, record_size)?;
             }
             _ => return Err("invalid standalone command".into()),
         }

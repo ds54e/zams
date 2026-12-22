@@ -54,6 +54,8 @@ pub fn carrier_grid(fund: f64, harmonics: f64) -> Result<(f64, usize)> {
 
 #[derive(Default)]
 pub struct Deck {
+    // Absolute temperatures keyed by flattened resistor name, including extra stamps.
+    pub resistor_kelvin: BTreeMap<String, f64>,
     pub ports: Vec<Port>,
     pub lines: Vec<crate::mtline::Line>,
     /// Replace the second analyzed port with the HB solver's DC-blocked load.

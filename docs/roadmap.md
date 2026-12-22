@@ -45,14 +45,20 @@ profiling proposal.
 
 ## v0.16.0 RF and BiCMOS qualification
 
-Compare real LNA, VCO and PLL circuits against `ngspice-47` and `Xyce`
-harmonic balance (HB). Qualify IHP SG13G2 SiGe HBT models with
-`HiCUM/L2` and `VBIC`.
+Compare LNA, VCO and PLL circuits against `ngspice-47` and Xyce harmonic
+balance (HB). Qualify IHP SG13G2 SiGe HBTs with VBIC level 9. Exercise
+generic HiCUM/L2 models separately from SG13G2 qualification.
 
-## v0.17.0+ Post-layout scale
+## v0.17.0 Post-layout scale
 
 Measure accuracy, runtime and memory use on real post-layout netlists
 with 50k–250k nodes after parasitic extraction (PEX).
+
+## v0.18.0 Digital and mixed-signal scale
+
+Use a clean-room implementation of the `c6288` 16×16 multiplier as a
+reproducible scaling benchmark. Check products against integer arithmetic
+before comparing runtime and memory use.
 
 ## v1.0.0 Graduation criteria
 

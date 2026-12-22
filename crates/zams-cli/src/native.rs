@@ -133,6 +133,11 @@ pub(super) fn configured_arena(
         .filter(|&n| n != abi::GROUND)
         .max()
         .map_or(0, |n| n + 1);
+    builder.set_newton_tolerances(
+        option("reltol", 1e-4)?,
+        option("abstol", 1e-12)?,
+        option("vntol", 1e-6)?,
+    )?;
     Ok(builder.setup_with_gmin(
         option("temp", 27.)? + 273.15,
         pins,

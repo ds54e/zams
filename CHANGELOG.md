@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.1] - 2026-12-22
+
+- `pdk install --from-archive`, `pdk doctor` and simulation now share the active model bundle. Reinstalling repairs a damaged `current` pointer. BSIM4 release archives require the batch evaluation export.
+- Batch runs keep requested voltages with `.option savecurrents`, execute transfer, sensitivity and Fourier analyses in deck order, and include sweep coordinates in JSON and CSV. Unresolved measurements leave results available and return a failing exit status.
+- Invalid sweep parameters, duplicate SPEF or DSPF net blocks, incompatible waveform formats and unknown MX overrides now produce errors.
+- Corrected local resistor temperature in noise calculations, BJT substrate conductance, high-bias diode multiplicity and noise scaling at extreme gain.
+- Co-simulation handles initial four-state clock edges, preserves non-UTF-8 display bytes and allows replacement of recognized recordings with executable permissions.
+
 ## [0.15.0] - 2026-12-22
 
 ### Characterization & PVT

@@ -140,11 +140,75 @@ impl ControlState {
     }
 }
 
+/// One vocabulary for dot cards, control commands and native batch analyses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Analysis {
+    Op,
+    Dc,
+    Ac,
+    Noise,
+    Tran,
+    Tf,
+    Sens,
+    Four,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Directive {
+    Execute(Analysis),
+    Configure,
+    Run,
+    Measure,
+    Marker,
+    Reject,
+}
+impl Directive {
+    pub fn parse(name: &str) -> Self {
+        use Analysis::*;
+        match lowercase(name.trim_start_matches('.')).as_ref() {
+            "op" => Self::Execute(Op),
+            "dc" => Self::Execute(Dc),
+            "ac" => Self::Execute(Ac),
+            "noise" => Self::Execute(Noise),
+            "tran" => Self::Execute(Tran),
+            "tf" => Self::Execute(Tf),
+            "sens" => Self::Execute(Sens),
+            "four" | "fourier" => Self::Execute(Four),
+            "meas" | "measure" => Self::Measure,
+            "control" => Self::Marker,
+            "run" => Self::Run,
+            "xf" | "pz" | "stb" | "sp" | "hb" | "pss" | "pac" | "pnoise" | "hbnoise" | "hbac"
+            | "pxf" | "envlp" | "disto" | "soa" | "fft" | "mc" | "dcmatch" | "acmatch"
+            | "tranmatch" | "stbmatch" | "hbmatch" => Self::Reject,
+            // The front end validates all other device and configuration cards.
+            _ => Self::Configure,
+        }
+    }
+
+    pub fn line(text: &str) -> Self {
+        let (cmd, _) = split(text);
+        if text == super::RUN {
+            Self::Run
+        } else if cmd.starts_with('.') || analysis(cmd) {
+            Self::parse(cmd)
+        } else {
+            Self::Configure
+        }
+    }
+}
+
+// FOUR consumes the current transient plot. It does not start a run.
 fn analysis(name: &str) -> bool {
-    matches!(
-        name,
-        "op" | "dc" | "tf" | "xf" | "pz" | "tran" | "ac" | "sens" | "noise" | "stb" | "sp" | "hb"
-    )
+    match Directive::parse(name) {
+        Directive::Execute(Analysis::Four)
+        | Directive::Configure
+        | Directive::Run
+        | Directive::Measure
+        | Directive::Marker => false,
+        Directive::Execute(_) => true,
+        // These commands also have a standalone reader outside batch mode.
+        Directive::Reject => matches!(lowercase(name).as_ref(), "xf" | "pz" | "stb" | "sp" | "hb"),
+    }
 }
 
 impl ControlBlock {

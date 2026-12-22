@@ -29,7 +29,9 @@ fn saturated_bjt_parallel_copies_preserve_area() -> Result<()> {
             let four = measure(&args, 1)?;
             assert_eq!(four, measure(&args, 20)?);
             if area.is_empty() {
-                close(four.0, 1.7758362538053468e-3, 1e-13);
+                // Four 1 pS shunts each from collector to base and substrate.
+                let leakage = 4. * 1e-12 * (0.05 - 0.7 + 0.05);
+                close(four.0, 1.7758362538053468e-3 + leakage, 1e-13);
             }
             close(four.0, 4. * one.0, 1e-14);
             close((four.1 - one.1 * 4.).abs(), 0., 1e-14);

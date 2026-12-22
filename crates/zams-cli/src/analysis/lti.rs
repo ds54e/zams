@@ -325,10 +325,10 @@ pub(super) fn run(
                 &Backend::Auto,
                 |point| {
                     (
-                        phasor_row(point.frequency_hz, ac_value(&point, nodes[0])),
+                        phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
                         nodes[1..]
                             .iter()
-                            .map(|&n| ac_value(&point, n))
+                            .map(|signal| signal.phasor(|n| ac_value(&point, n)))
                             .collect::<Vec<_>>(),
                         ac_readings(&point, &measures),
                     )
@@ -373,7 +373,7 @@ pub(super) fn run(
                     plot.row(&pairs)?;
                 }
             }
-            crate::measure::report(&measures, &mut table.diagnostics)?;
+            table.measure(&measures)?;
             Ok(())
         }
         "stb" => {

@@ -803,6 +803,13 @@ fn lower(
                 return Err(error(format!("{master} requires two terminals")));
             }
             let mut args = args;
+            if kind == b'r' {
+                for key in ["temp", "dtemp", "tc1", "tc2"] {
+                    if p.0.contains_key(key) {
+                        args.push_str(&format!(" {key}={{{}}}", p.take(key)?));
+                    }
+                }
+            }
             if matches!(kind, b'r' | b'c' | b'l' | b'i') && p.0.contains_key("m") {
                 args.push_str(&format!(" m={{{}}}", p.take("m")?));
             }

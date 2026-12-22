@@ -761,7 +761,7 @@ static uint32_t probe_batch(Device *dev,Card *card,double *v,double *prev,double
     return lane.ret;
 }
 
-static void check_bypass(Device *dev,Card *card) {
+static void check_bypass(Device *dev,Card *card,bool alternate) {
     Device oracle=*dev;
     oracle.shared=size_storage(dev);
     Instance *x=&dev->hot;
@@ -840,7 +840,10 @@ static void check_bypass(Device *dev,Card *card) {
             assert(!probe_batch(dev,card,v,NULL,1e-12,EVAL_BYPASS_AX|BIT_JAC,&anchor,false));
             const BSIM4instance *h=&x->device;
             const double id=fabs(h->BSIM4m*h->BSIM4mult_i)*fabs(h->BSIM4cd);
-            const double budget=mx ? 0.05*(1e-12+5e-4*id) : 5e-14;
+            // ngspice 47 b4ld.c uses |I| * reltol + abstol. Compare
+            // the 5% host reserve against an independent full device load.
+            const double budget=alternate ? 0.05*(2e-12+2e-4*id)
+                : mx ? 0.05*(1e-12+5e-4*id) : 5e-14;
             v[1]+=type*(mx ? 4.99e-5 : 9.99e-7);
             uint32_t ret=probe_batch(dev,card,v,NULL,1e-12,preset|EVAL_REPORT_HITS,&actual,false);
             assert(!probe_batch(&oracle,card,v,NULL,1e-12,0,&full,true));
@@ -1208,7 +1211,7 @@ static void check_mx_domain(Device *dev,Card *card) {
         assert(selected==GENERIC && !memcmp(&exact,&actual,sizeof exact));
         if (i==0) {
             // Exercise both sides of the configured radius outside the table.
-            double radius=bypass_options().mx_radius;
+            double radius=card->bypass.mx_radius;
             v[1]=type*(-1.99+radius-1e-7);
             assert(probe_batch(dev,card,v,NULL,1e-12,reuse,&actual,false)==RET_TAYLOR);
             v[1]=type*(-1.99+radius+1e-7);
@@ -1402,7 +1405,7 @@ static void check_sky130_fast(Device *dev,Card *card) {
         assert(!memcmp(actual.next,slow.next,(NS-1)*sizeof(double)));
         check_ulp(anchor.next[NS-1],actual.next[NS-1]);
         anchor.next[2]+=1e-7;
-        uint32_t expected=bypass_options().ax_history_free ? RET_TAYLOR : 0;
+        uint32_t expected=card->bypass.ax_history_free ? RET_TAYLOR : 0;
         assert(probe_batch(dev,card,v,anchor.next,1e-12,EVAL_BYPASS_AX|EVAL_REPORT_HITS|lim,
                            &actual,false)==expected);
         // Fail on the last callback. The fallback must publish all limited
@@ -1417,7 +1420,7 @@ static void check_sky130_fast(Device *dev,Card *card) {
 
 // Exercise every combination of collapsed and separate access nodes.
 // Compare each generated row order against the independent generic stamps.
-static void check_sky130_layouts(int type) {
+static void check_sky130_layouts(int type,bool alternate) {
     Card card={0};
     OsdiInitInfo init;
     double prev[NS]={0};
@@ -1428,6 +1431,10 @@ static void check_sky130_layouts(int type) {
     card.value[P_rsh].rValue=12.5;
     setup_model(NULL,&card,&sim.paras,&init);
     assert(!init.flags);
+    if (alternate) {
+        OSDI_ZAMS_SET_BYPASS_V1(&card,50.,0,2e-4,2e-12);
+        assert(card.bypass.mx_radius==5e-5 && !card.bypass.ax_history_free);
+    }
     for (int layout=0;layout<4;layout++) {
         Device *dev=calloc(1,OSDI_DESCRIPTORS[0].instance_size);
         assert(dev);
@@ -1440,7 +1447,7 @@ static void check_sky130_layouts(int type) {
         for (int j=0;j<N;j++) dev->hot.map[j]=j;
         for (int j=0;j<NS;j++) dev->hot.state[j]=j;
         check_sky130_fast(dev,&card);
-        check_bypass(dev,&card);
+        check_bypass(dev,&card,alternate);
         check_cutoff(dev,&card);
         check_mx_table(dev,&card);
         check_junction_cache(dev,&card);
@@ -1660,7 +1667,7 @@ static void check_card(int type,int gate,int body,int cap,int rds,int igc,int ig
     }
     for (int j=0;j<N;j++) x->map[j]=j;
     for (int j=0;j<NS;j++) x->state[j]=j;
-    if (!gate && !body && cap==2 && !igc && !igb) check_bypass(dev,&card);
+    if (!gate && !body && cap==2 && !igc && !igb) check_bypass(dev,&card,false);
     const uint32_t analyses[]={ANALYSIS_DC,ANALYSIS_AC,ANALYSIS_TRAN,ANALYSIS_TRAN|ENABLE_LIM|INIT_LIM};
     const double biases[][4]={{-0.,0.,0.,-0.},{0.82,1.2,0.,-0.11},{-0.35,0.73,0.12,-0.4},
                                {0.02,-0.2,0.,0.04},{1.5,4.5,-0.1,0.2}};
@@ -1731,17 +1738,15 @@ static void check_card(int type,int gate,int body,int cap,int rds,int igc,int ig
 
 int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--ab")) {
-        BypassOptions options=bypass_options();
-        assert(options.mx_radius==5e-5 && !options.ax_history_free);
-        check_sky130_layouts(1);
-        check_sky130_layouts(-1);
+        check_sky130_layouts(1,true);
+        check_sky130_layouts(-1,true);
         return 0;
     }
     check_identity_boundaries();
     check_math4();
     check_mx_slots();
-    check_sky130_layouts(1);
-    check_sky130_layouts(-1);
+    check_sky130_layouts(1,false);
+    check_sky130_layouts(-1,false);
     check_sky130_leakage(1);
     check_sky130_leakage(-1);
     for (int type=-1;type<=1;type+=2)

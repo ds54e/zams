@@ -72,7 +72,7 @@ pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
     Ok(transient)
 }
 
-pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
+pub(crate) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
     let label = deck.display_name(name);
     if label == name {
         if let Some((device, parameter)) = name.rsplit_once('.') {
@@ -80,6 +80,35 @@ pub(super) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
         }
     }
     label.to_owned()
+}
+
+pub(crate) fn solve(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    flags: &Flags,
+    workers: usize,
+    ac: bool,
+) -> Result<zams_solve::SensitivityTable> {
+    let grid = ac
+        .then(|| lti::prepare_sweep(deck, "sens", flags))
+        .transpose()?;
+    c.set_osdi_workers(workers);
+    deck.resistances(c)?.check_implicit_dc(c)?;
+    let card = deck.sens.as_ref();
+    let output = if let Some(expr) = flags.get("--probe") {
+        deck.resolve_pair(expr, c)?
+    } else {
+        match &card.ok_or("sens requires a .sens card or --probe")?.output {
+            SensOutput::Current(b) => (deck.resolve(&Probe::Current(b.clone()), c)?, GROUND),
+            v => v.resolve(c)?,
+        }
+    };
+    let result = if let Some(grid) = grid {
+        c.ac_sensitivity(&grid, output, &Backend::Auto)?
+    } else {
+        c.dc_sensitivity(output, &Backend::Auto)?
+    };
+    Ok(result)
 }
 
 pub(super) fn run(
@@ -101,26 +130,7 @@ pub(super) fn run(
             flags.get("--preset").is_some_and(|p| p == "ax"),
         );
     }
-    let grid = ac
-        .then(|| lti::prepare_sweep(deck, "sens", flags))
-        .transpose()?;
-    let c = circuit(deck)?;
-    c.set_osdi_workers(workers);
-    deck.resistances(&c)?.check_implicit_dc(&c)?;
-    let card = deck.sens.as_ref();
-    let output = if let Some(expr) = flags.get("--probe") {
-        deck.resolve_pair(expr, &c)?
-    } else {
-        match &card.ok_or("sens requires a .sens card or --probe")?.output {
-            SensOutput::Current(b) => (deck.resolve(&Probe::Current(b.clone()), &c)?, GROUND),
-            v => v.resolve(&c)?,
-        }
-    };
-    let result = if let Some(grid) = grid {
-        c.ac_sensitivity(&grid, output, &Backend::Auto)?
-    } else {
-        c.dc_sensitivity(output, &Backend::Auto)?
-    };
+    let result = solve(deck, &circuit(deck)?, flags, workers, ac)?;
     let cols: &[&str] = if ac {
         &[
             "frequency_hz",

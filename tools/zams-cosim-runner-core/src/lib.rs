@@ -107,14 +107,55 @@ pub enum Logic {
     Z,
 }
 
-/// Simultaneous input delivery. Clocks start low. On the first delivery
-/// an already asserted asynchronous reset also fires, even without a clock.
+/// IEEE 1800-2017 §9.4.2, Table 9-2. X and Z are distinct levels,
+/// but moving between them does not cause a positive or negative edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalEdge {
+    Rising,
+    Falling,
+}
+
+impl SignalEdge {
+    fn between(old: LogicBit, new: LogicBit) -> Option<Self> {
+        use LogicBit::{One, Zero, X, Z};
+        match (old, new) {
+            (Zero, One | X | Z) | (X | Z, One) => Some(Self::Rising),
+            (One, Zero | X | Z) | (X | Z, Zero) => Some(Self::Falling),
+            _ => None,
+        }
+    }
+}
+
+enum Levels<'a> {
+    Unknown,
+    Binary(&'a [u64]),
+    Typed(&'a [LogicVector]),
+}
+
+impl Levels<'_> {
+    fn scalar(&self, pin: usize) -> LogicBit {
+        match self {
+            Self::Unknown => LogicBit::X,
+            Self::Binary(words) => match words[pin] {
+                0 => LogicBit::Zero,
+                _ => LogicBit::One,
+            },
+            Self::Typed(bits) => bits[pin].bit(0).expect("validated scalar port"),
+        }
+    }
+}
+
+/// Simultaneous input delivery. All digital inputs have X history until
+/// first driven. The public word slices expose payloads only. Use the edge
+/// queries for triggers, including the first clock or reset assertion.
 /// Querying a trigger on anything except a scalar input fails the delivery.
 pub struct Edges<'a> {
     pub previous: &'a [u64],
     pub current: &'a [u64],
     pub first: bool,
     ports: &'a [Port],
+    before: Levels<'a>,
+    after: Levels<'a>,
     trigger_error: OnceLock<String>,
 }
 
@@ -125,6 +166,12 @@ impl<'a> Edges<'a> {
             current,
             first,
             ports,
+            before: if first {
+                Levels::Unknown
+            } else {
+                Levels::Binary(previous)
+            },
+            after: Levels::Binary(current),
             trigger_error: OnceLock::new(),
         }
     }
@@ -144,19 +191,28 @@ impl<'a> Edges<'a> {
         false
     }
 
+    pub fn edge(&self, pin: usize) -> Option<SignalEdge> {
+        if !self.scalar_trigger(pin) {
+            return None;
+        }
+        SignalEdge::between(self.before.scalar(pin), self.after.scalar(pin))
+    }
+
     pub fn rising(&self, pin: usize) -> bool {
-        self.scalar_trigger(pin) && self.previous[pin] == 0 && self.current[pin] == 1
+        self.edge(pin) == Some(SignalEdge::Rising)
     }
 
     pub fn falling(&self, pin: usize) -> bool {
-        self.scalar_trigger(pin) && self.previous[pin] == 1 && self.current[pin] == 0
+        self.edge(pin) == Some(SignalEdge::Falling)
     }
 
     /// A held reset does not retrigger except on a separate clock edge.
     pub fn async_reset(&self, pin: usize, active_high: bool) -> bool {
-        self.scalar_trigger(pin)
-            && self.current[pin] == u64::from(active_high)
-            && (self.first || self.previous[pin] != self.current[pin])
+        if active_high {
+            self.rising(pin)
+        } else {
+            self.falling(pin)
+        }
     }
 }
 

@@ -4,8 +4,6 @@ use crate::{cards::split, expr::scalar, front::comma_fields, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
-    fs::File,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -60,15 +58,14 @@ impl Files {
         if let Some(points) = data.get(&key) {
             return Ok(points.clone());
         }
-        let mut reader =
-            BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let mut reader = crate::source_text::SourceText::load(path)?;
         let mut points = Vec::new();
         let mut row = String::new();
         let mut line = 0;
         loop {
             row.clear();
             if reader
-                .read_line(&mut row)
+                .read_line(&mut row, u64::MAX)
                 .map_err(|e| format!("{}:{}: {e}", path.display(), line + 1))?
                 == 0
             {

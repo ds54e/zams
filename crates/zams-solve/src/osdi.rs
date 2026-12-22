@@ -186,7 +186,7 @@ struct ModelCard {
     inputs: Arc<ModelInputs>,
     tnom_c: Option<u64>,
     gmin: u64,
-    sim_tolerances: [u64; 2],
+    sim_tolerances: [u64; 3],
 }
 
 const MAX_LIBRARY_PATHS: usize = 64;
@@ -214,7 +214,7 @@ pub(super) struct ArenaRecipe {
     pub(super) temp_c: f64,
     pub(super) tnom_c: Option<f64>,
     pub(super) gmin: f64,
-    pub(super) sim_tolerances: [f64; 2],
+    pub(super) sim_tolerances: [f64; 3],
 }
 impl std::fmt::Debug for ArenaRecipe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -238,17 +238,32 @@ impl ArenaRecipe {
 
     pub(super) fn configure_model(&self) -> Result<zams_osdi::InstanceBuilder> {
         let mut b = self.library.instance(&self.model).map_err(native_error)?;
+        let [reltol, abstol, vntol] = self.sim_tolerances;
+        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
+        b.set_bypass_options(policy.radius_uv, policy.history_free)
+            .map_err(native_error)?;
+        b.set_newton_tolerances(reltol, abstol, vntol)
+            .map_err(native_error)?;
         self.apply_model_inputs(&mut b)?;
         Ok(b)
     }
 
     fn apply_model_inputs(&self, b: &mut zams_osdi::InstanceBuilder) -> Result<()> {
         if let Some(tnom) = self.tnom_c {
-            if !self
-                .inputs
-                .numeric
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("tnom"))
+            // Bipolar VA models own their nominal temperature. Leave it
+            // unset unless the card supplies it (including native aliases
+            // such as tref or tr). The host TNOM simparam is independent.
+            let bipolar = ["vbic", "hicum", "mextram"].iter().any(|prefix| {
+                self.model
+                    .get(..prefix.len())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+            });
+            if !bipolar
+                && !self
+                    .inputs
+                    .numeric
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("tnom"))
             {
                 match b.set_param_numeric(ParamScope::Model, "tnom", tnom) {
                     Ok(()) | Err(zams_osdi::OsdiError::UnknownParam(_)) => (),
@@ -278,8 +293,6 @@ impl ArenaRecipe {
             b.set_param_numeric(ParamScope::Instance, name, *value)
                 .map_err(native_error)?;
         }
-        let [abstol, vntol] = self.sim_tolerances;
-        b.set_sim_tolerances(abstol, vntol).map_err(native_error)?;
         let temperature = self.temp_c + 273.15;
         let tnom = self.tnom_c.unwrap_or(27.) + 273.15;
         let mut arena = b
@@ -457,10 +470,10 @@ impl Circuit {
             .native
             .as_ref()
             .is_some_and(|n| n.inner.strict_revoked.is_some());
-        if enabled && self.with_disk_mx(|_, _| ()).is_none() {
+        if enabled && !self.has_adapter_bypass() {
             // Use the cold reader's unlimited native SAMPLE, including its
             // dormant TRAL biases. This also revokes the warm stage key.
-            self.replay_limiters(time, x, tral, crate::integrate::limiter_values(image))?;
+            self.replay_limiters(time, x, tral, crate::integrate::limiter_values(image), None)?;
         }
         Ok(())
     }
@@ -688,12 +701,12 @@ impl CircuitBuilder {
     // Native setup can read $simparam and cache it in the model. Replay
     // changed recipes before constructing layouts or cloning workers.
     pub(super) fn sync_osdi_tolerances(&mut self) -> Result<()> {
-        let [_, abstol, vntol] = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        let sim_tolerances = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
         for ((recipe, report), arena) in self.libraries.recipes.iter_mut().zip(&mut self.arenas) {
-            if recipe.sim_tolerances == [abstol, vntol] {
+            if recipe.sim_tolerances == sim_tolerances {
                 continue;
             }
-            recipe.sim_tolerances = [abstol, vntol];
+            recipe.sim_tolerances = sim_tolerances;
             recipe.configured = None;
             let updated = recipe.build()?;
             // Internal node IDs were reserved when the instance was added.
@@ -980,8 +993,7 @@ impl CircuitBuilder {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let [_, abstol, vntol] = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
-        let sim_tolerances = [abstol, vntol];
+        let sim_tolerances = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
         let key = ModelCard {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
@@ -998,16 +1010,16 @@ impl CircuitBuilder {
             .get_key_value(&key)
             .map(|(key, template)| (key.inputs.clone(), Some(template.clone())))
             .unwrap_or_else(|| (key.inputs.clone(), None));
-        let bypass = *self
+        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
+        let bypass = self.libraries.bypass.unwrap_or(policy.osdi_bypass);
+        let experimental_anchor = self
             .libraries
-            .bypass
-            .get_or_insert_with(|| std::env::var_os("ZAMS_OSDI_BYPASS").is_some_and(|v| v == "1"));
-        let experimental_anchor = *self.libraries.experimental_anchor.get_or_insert_with(|| {
-            std::env::var_os("ZAMS_EXPERIMENTAL_ANCHOR").is_some_and(|v| v == "1")
-        });
-        let tral_local_wake = *self.libraries.tral_local_wake.get_or_insert_with(|| {
-            std::env::var_os("ZAMS_TRAL_LOCAL_WAKE").is_some_and(|v| v == "1")
-        });
+            .experimental_anchor
+            .unwrap_or(policy.experimental_anchor);
+        let tral_local_wake = self
+            .libraries
+            .tral_local_wake
+            .unwrap_or(policy.tral_local_wake);
         let mut recipe = ArenaRecipe {
             bypass,
             experimental_anchor,
@@ -2231,10 +2243,6 @@ struct ReducedSummary {
     frozen_mask: u16,
     #[cfg(test)]
     rhs_mask: u16,
-    #[cfg(test)]
-    affine_mask: u16,
-    #[cfg(test)]
-    direct_mask: u16,
 }
 
 impl Default for ReducedSummary {
@@ -2247,10 +2255,6 @@ impl Default for ReducedSummary {
             frozen_mask: 0,
             #[cfg(test)]
             rhs_mask: 0,
-            #[cfg(test)]
-            affine_mask: 0,
-            #[cfg(test)]
-            direct_mask: 0,
         }
     }
 }
@@ -2546,7 +2550,6 @@ impl ProbeBatch {
 pub(super) struct ReducedScratch {
     pub(super) probe_tolerances: Option<[f64; 3]>,
     probe_key: Option<[u64; 4]>,
-    affine_key: Option<([u64; 4], u64, u64)>,
     tangent_generation: Option<u64>,
     outputs: Vec<ReducedOutput>,
     summaries: Vec<ReducedSummary>,
@@ -2563,7 +2566,6 @@ pub(super) struct ReducedScratch {
 
 impl ReducedScratch {
     pub(super) fn restore_probe(&mut self, native: &Native) -> Result<()> {
-        self.affine_key = None;
         if !self.probe_history.iter().any(|b| b.touched != 0) {
             return Ok(());
         }
@@ -3552,35 +3554,18 @@ fn eval_workers(budget: usize, devices: usize) -> usize {
     workers_for(budget.min(lanes), devices, 4 * scatter::EVAL_DEVICES)
 }
 
-fn affine_radius(flags: u32, enabled: Option<&str>, uv: Option<&str>) -> Option<f64> {
-    if flags != abi::ANALYSIS_TRAN | abi::ENABLE_LIM | abi::EVAL_BYPASS_MX || enabled != Some("1") {
-        return None;
-    }
-    let uv = uv
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|x| x.is_finite() && *x >= 0.)
-        .unwrap_or(150.);
-    (uv > 0.).then_some(uv * 1e-6)
-}
-
-// Device order is the index into the existing private factors. The compact
-// binding also locates the last solve in the chunk voltage buffer if a
-// native consumer needs its limiter history before the next refresh.
+// Independent four-pin Schur reference for the assembly tests.
+#[cfg(test)]
 #[derive(Default, Clone)]
 struct CompactAffine4 {
     pins_ref: [f64; 4],
     b_red0: [f64; 4],
     schur: [[f64; 4]; 4],
     k_bits: u64,
-    base: u32,
-    rows: [u8; 9],
-    interior: u8,
     valid: bool,
-    pending: bool,
 }
 
-const _: () = assert!(std::mem::size_of::<CompactAffine4>() <= 224);
-
+#[cfg(test)]
 impl CompactAffine4 {
     fn capture(&mut self, slot: &ReducedOutput, pins: [f64; 4], k: f64) {
         self.pins_ref = pins;
@@ -3629,117 +3614,9 @@ impl CompactAffine4 {
     }
 }
 
-// SKY130 layout 3, in native row order. A source-relative displacement
-// has a zero source column. The remaining 23 G and 14 C entries, five F/Q
-// pairs, interior bias and history fit in the existing 62-word slope buffer.
-// No per-device allocation. Private F and Q must round independently.
-const PRIVATE_G: [usize; 23] = [
-    20, 24, 21, 25, 26, 31, 27, 28, 32, 33, 50, 46, 47, 51, 52, 53, 54, 56, 57, 58, 59, 60, 61,
-];
-const PRIVATE_C: [usize; 14] = [24, 21, 25, 26, 31, 28, 32, 33, 50, 47, 51, 57, 59, 61];
-const PRIVATE_WORDS: usize = 57;
-
-impl DeviceSlopes {
-    fn save_private(
-        &mut self,
-        slot: &mut ReducedOutput,
-        block: &PrivateStep<'_>,
-        rows: &[usize],
-        out: &zams_osdi::InstanceEvalOutput<'_>,
-    ) {
-        let data = if let Some(source) = &mut self.roundoff {
-            // Combined slopes remain available for physical_row.
-            &mut source.workspace
-        } else {
-            // Class B scatter reads only local. Retire the combined key
-            // so a later miss rebuilds it from the native descriptors.
-            slot.native_jac = false;
-            self.combined.truncate(PRIVATE_WORDS);
-            &mut self.combined
-        };
-        data[..5].copy_from_slice(block.sources);
-        for (dst, &r) in data[5..10].iter_mut().zip(&rows[4..]) {
-            *dst = block.x[r];
-        }
-        data[10..15].copy_from_slice(&out.f[4..9]);
-        data[15..20].copy_from_slice(&out.q[4..9]);
-        for (dst, entry) in data[20..43].iter_mut().zip(PRIVATE_G) {
-            *dst = out.jr[entry];
-        }
-        for (dst, entry) in data[43..57].iter_mut().zip(PRIVATE_C) {
-            *dst = out.jq[entry];
-        }
-    }
-
-    fn private_data(&self) -> &[f64] {
-        self.roundoff
-            .as_ref()
-            .map_or(&self.combined, |s| &s.workspace)
-    }
-
-    fn private_rhs(
-        &self,
-        anchor: &CompactAffine4,
-        block: &PrivateStep<'_>,
-        rows: &[usize],
-        pins: [f64; 4],
-        k: f64,
-    ) -> Option<[f64; 5]> {
-        let data = self.private_data();
-        let x0 = &data[5..10];
-        let x: [f64; 5] = std::array::from_fn(|i| block.x[rows[4 + i]]);
-        // A pin-box hit cannot certify an unrelated private excursion.
-        // Stay inside the identity-limiter basin and the same orientation.
-        if (x[0] < x[1]) != (x0[0] < x0[1]) || x.iter().zip(x0).any(|(a, b)| (a - b).abs() > 0.001)
-        {
-            return None;
-        }
-        let dv: [f64; 9] = std::array::from_fn(|j| {
-            if j < 4 {
-                let i = rows[j] - 5;
-                let v = anchor.pins_ref[i];
-                (pins[i] - x[1]) - (v - x0[1])
-            } else {
-                (x[j - 4] - x[1]) - (x0[j - 4] - x0[1])
-            }
-        });
-        if dv.iter().any(|v| v.abs() > 0.002) {
-            return None;
-        }
-        let g = &data[20..43];
-        let c = &data[43..57];
-        let mut f: [f64; 5] = data[10..15].try_into().unwrap();
-        let mut q: [f64; 5] = data[15..20].try_into().unwrap();
-        let mut add = |r: usize, start: usize, cols: &[usize], charge: usize, qcols: &[usize]| {
-            for (a, &col) in g[start..].iter().zip(cols) {
-                f[r] += a * dv[col];
-            }
-            for (a, &col) in c[charge..].iter().zip(qcols) {
-                q[r] += a * dv[col];
-            }
-        };
-        add(0, 0, &[0, 1, 4, 6, 8], 0, &[1, 4, 6, 8]);
-        add(1, 5, &[1, 2, 4, 6, 7], 4, &[1, 4, 6, 7]);
-        add(2, 10, &[1, 3, 4, 6, 7, 8], 8, &[1, 4, 6]);
-        add(3, 16, &[3, 6, 7], 11, &[7]);
-        add(4, 19, &[3, 4, 6, 8], 12, &[4, 8]);
-        let mut private: [f64; 5] = block.sources.try_into().unwrap();
-        for (i, value) in private.iter_mut().enumerate() {
-            for (j, &v) in block.x.iter().enumerate() {
-                let offset = i * 5 + j;
-                *value -= (block.g_ii[offset] + k * block.c_ii[offset]) * v;
-            }
-        }
-        for i in 0..5 {
-            private[rows[i + 4]] += (0. - f[i]) + k * (0. - q[i]);
-        }
-        Some(private)
-    }
-}
-
 impl ReducedDevicePlan {
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_chunk<'a, const MEASURE: bool, const AFFINE: bool>(
+    fn evaluate_chunk<'a, const MEASURE: bool>(
         &self,
         step: &ReducedStep<'_>,
         request: &DeviceEvaluation<'a>,
@@ -3747,9 +3624,6 @@ impl ReducedDevicePlan {
         first: usize,
         batch: &mut [OsdiArena],
         same_reference: bool,
-        affine: Option<(f64, bool)>,
-        anchors: &mut [CompactAffine4],
-        base: usize,
         strict: &'a mut [Option<StrictDevice>],
         tangent: Option<TangentPolicy>,
         probe: Option<[f64; 3]>,
@@ -3769,116 +3643,11 @@ impl ReducedDevicePlan {
             batch.misses = 0;
         }
         let gather = &self.gathers[first / REDUCED_CHUNK];
-        let mut skipped = 0u16;
-        let mut moved = 0u16;
-        if AFFINE {
-            if history.is_some() {
-                // A residual may restore the incoming Newton bias.
-                DeviceStorage::publish(batch, anchors, voltages, step.t, step.gmin, 0)?;
-            }
-            if let Some((radius, true)) = affine {
-                let mut candidates = gather.schur5;
-                while candidates != 0 {
-                    let j = candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
-                    let anchor = &mut anchors[j];
-                    let OsdiBoundaryOwnership::ClassB {
-                        block_id,
-                        local_rows,
-                    } = &self.devices[first + j]
-                    else {
-                        unreachable!()
-                    };
-                    let pins =
-                        std::array::from_fn(|i| step.x[self.boundaries[*block_id][i] as usize]);
-                    let Some(delta) = anchor.delta(step.k, pins, radius) else {
-                        continue;
-                    };
-                    let block = step.private[*block_id].as_ref().unwrap();
-                    let slot = &mut dst[j];
-                    if !same_state(&jac[j].private_data()[..5], block.sources)
-                        || !block.matches_rc(&slot.last_rc)
-                    {
-                        continue;
-                    }
-                    let start = anchor.interior as usize;
-                    let same = (0..4).all(|i| {
-                        pins[local_rows[i] - 5].to_bits()
-                            == voltages[anchor.rows[i] as usize].to_bits()
-                    }) && same_state(&voltages[start..start + 5], block.x);
-                    if !same {
-                        let Some(private) =
-                            jac[j].private_rhs(anchor, block, local_rows, pins, step.k)
-                        else {
-                            continue;
-                        };
-                        anchor.apply(slot, delta, private)?;
-                        slot.active_rhs.clear();
-                        if let Some(history) = &mut history {
-                            history.miss(j, &batch[j]);
-                        }
-                        // Interiors are exclusive to this device. Shared rails
-                        // must wait until every previous miss is published.
-                        voltages[start..start + 5].copy_from_slice(block.x);
-                        moved |= 1 << j;
-                    }
-                    skipped |= 1 << j;
-                }
-            }
-            // Materialize only lanes about to leave the affine path, before
-            // reusing the shared voltage buffer for the new solve.
-            if skipped.count_ones() as usize != batch.len() && history.is_none() {
-                DeviceStorage::publish(batch, anchors, voltages, step.t, step.gmin, skipped)?;
-            }
-            for (j, anchor) in anchors.iter_mut().enumerate() {
-                anchor.pending |= moved & (1 << j) != 0;
-                anchor.valid = skipped & (1 << j) != 0;
-            }
-            summary.frozen_mask = skipped;
-            #[cfg(test)]
-            {
-                summary.rhs_mask = skipped & !moved;
-                summary.direct_mask = skipped;
-                summary.affine_mask = skipped;
-            }
-        }
-        if skipped != 0 {
-            let full = skipped.count_ones() as usize == batch.len();
-            if moved != 0 || !full {
-                for (dst, &pin) in voltages.iter_mut().zip(&gather.boundary) {
-                    *dst = step.x[pin as usize];
-                }
-            }
-            if full {
-                summary.collect(dst);
-                return Ok(());
-            }
-            // Only native misses need their private voltages gathered.
-            for (j, rows) in gather.rows.iter().enumerate() {
-                if skipped & (1 << j) != 0 {
-                    continue;
-                }
-                if let OsdiBoundaryOwnership::ClassB {
-                    block_id,
-                    local_rows,
-                } = &self.devices[first + j]
-                {
-                    let x = step.private[*block_id].as_ref().unwrap().x;
-                    for (&row, &r) in local_rows.iter().zip(rows) {
-                        if row < x.len() {
-                            voltages[r as usize] = x[row];
-                        }
-                    }
-                }
-            }
-        }
         let local;
         let request = if voltages.is_empty() {
             request
         } else {
-            if skipped == 0 {
-                gather.fill(step, voltages);
-            }
+            gather.fill(step, voltages);
             local = DeviceEvaluation {
                 x: voltages,
                 ..*request
@@ -4053,16 +3822,11 @@ impl ReducedDevicePlan {
         } else {
             if let Some(history) = history {
                 for (j, arena) in batch.iter().enumerate() {
-                    if skipped & (1 << j) == 0 {
-                        history.miss(j, arena);
-                    }
+                    history.miss(j, arena);
                 }
             }
             OsdiArena::eval_batch_with_bits(
-                batch
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(j, _)| skipped & (1 << j) == 0),
+                batch.iter_mut().enumerate(),
                 request.x,
                 |j| self.binding(first + j),
                 step.t,
@@ -4078,9 +3842,6 @@ impl ReducedDevicePlan {
         }
         for (j, slot) in dst.iter_mut().enumerate() {
             let i = first + j;
-            if skipped & (1 << j) != 0 {
-                continue;
-            }
 
             let prior_native = slot.native_jac;
             if request.need_jacobian {
@@ -4277,32 +4038,6 @@ impl ReducedDevicePlan {
                 } else {
                     block.assemble::<false>(local_rows, step.k, out, slot, slopes, true)
                 };
-                if AFFINE
-                    && gather.schur5 & (1 << j) != 0
-                    && native_jac
-                    && lane_bits[j] & abi::RET_JAC_RESIDENT != 0
-                    && !slot.limit_correction
-                    && slot.bound_step.is_none()
-                    && slot.cache.is_none()
-                    && assembly.is_ok()
-                    && gather.len <= 256
-                    && base <= u32::MAX as usize
-                {
-                    let ReducedValues::Active(a) = out else {
-                        unreachable!()
-                    };
-                    let anchor = &mut anchors[j];
-                    let pins = self.boundaries[*block_id].as_slice();
-                    anchor.base = base as u32;
-                    anchor.rows = std::array::from_fn(|r| gather.rows[j][r] as u8);
-                    anchor.interior = *anchor.rows[4..].iter().min().unwrap();
-                    anchor.capture(
-                        slot,
-                        std::array::from_fn(|r| step.x[pins[r] as usize]),
-                        step.k,
-                    );
-                    slopes.save_private(slot, block, local_rows, a);
-                }
                 if let Some(start) = start {
                     let span = (start, Instant::now());
                     let replay = !request.need_jacobian || summary.frozen_mask & (1 << j) != 0;
@@ -4314,20 +4049,6 @@ impl ReducedDevicePlan {
             }
         }
         assembly?;
-        // Only the adapter can certify that this native stamp belongs
-        // to an unlimited, live MX reference. Never inspect it on a hit.
-        if AFFINE {
-            let mut refreshed = gather.schur5 & !skipped;
-            while refreshed != 0 {
-                let j = refreshed.trailing_zeros() as usize;
-                refreshed &= refreshed - 1;
-                if anchors[j].valid {
-                    anchors[j].valid = batch[j]
-                        .mx_hot_affine_anchor()
-                        .is_some_and(|a| a.layout == 3 && a.gmin.to_bits() == step.gmin.to_bits());
-                }
-            }
-        }
         summary.collect(dst);
         Ok(())
     }
@@ -4558,7 +4279,6 @@ impl ReducedDevicePlan {
                     .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Relaxed))
         });
         let same_reference = arenas.reduced_reference.as_ptr() == Arc::as_ptr(&scratch.reference);
-        let previous_generation = arenas.generation;
         arenas.invalidate()?;
         let locked = if native.is_none() && step.mode.analysis == Analysis::Tran && !step.mode.init
         {
@@ -4708,43 +4428,6 @@ impl ReducedDevicePlan {
             && mode.limit
             && !mode.init
             && !arenas.strict.is_empty();
-        static AFFINE_RADIUS: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| {
-            if std::env::var_os("ZAMS_MX_DORMANT_UV").is_some() {
-                return None;
-            }
-            affine_radius(
-                abi::ANALYSIS_TRAN | abi::ENABLE_LIM | abi::EVAL_BYPASS_MX,
-                std::env::var("ZAMS_MX_AFFINE_SCHUR").ok().as_deref(),
-                std::env::var("ZAMS_MX_AFFINE_UV").ok().as_deref(),
-            )
-        });
-        let configured = arenas.bsim4_preset == abi::EVAL_BYPASS_MX && AFFINE_RADIUS.is_some();
-        // Retire the last key on a preset change as well as on an ineligible pass.
-        let previous_affine = if arenas.devices.publication.is_some() {
-            scratch.affine_key.take()
-        } else {
-            None
-        };
-        let affine = if configured
-            && flags == abi::ANALYSIS_TRAN | abi::ENABLE_LIM | abi::EVAL_BYPASS_MX
-            && !use_strict
-            && trial.is_none()
-            && locked.is_none()
-            && slab.is_none()
-            && tangent.is_none()
-            && probe.is_none()
-        {
-            AFFINE_RADIUS.map(|radius| {
-                (
-                    radius,
-                    same_reference
-                        && previous_affine
-                            == Some((key, previous_generation, arenas.devices.snapshot_epoch())),
-                )
-            })
-        } else {
-            None
-        };
         let save_misses = !need_jacobian && mode.limit;
         if save_misses {
             scratch
@@ -4765,12 +4448,9 @@ impl ReducedDevicePlan {
             None
         };
         let mut observations = shadow.as_mut().map(|s| s.chunks.iter_mut());
-        let (batch, table, voltage_buffer) =
-            arenas
-                .devices
-                .reduced(&step, affine, configured, voltage_len)?;
-        let mut anchors = table.chunks_mut(chunk);
-        let mut voltages = &mut *voltage_buffer;
+        let batch = &mut arenas.devices.direct;
+        arenas.devices.voltages.resize(voltage_len, 0.);
+        let mut voltages = arenas.devices.voltages.as_mut_slice();
         let jobs = batch
             .chunks_mut(chunk)
             .zip(outputs.chunks_mut(chunk))
@@ -4782,8 +4462,6 @@ impl ReducedDevicePlan {
                 voltages = tail;
                 (
                     i * chunk,
-                    anchors.next().unwrap_or_default(),
-                    voltage_len - voltages.len() - local.len(),
                     pass.and_then(|p| counters.next().map(|c| (c, p))),
                     if save_misses {
                         let state = history.next().unwrap();
@@ -4819,8 +4497,6 @@ impl ReducedDevicePlan {
             workers,
             |(
                 first,
-                anchors,
-                base,
                 counter,
                 history,
                 tangents,
@@ -4838,14 +4514,7 @@ impl ReducedDevicePlan {
                 }
                 let mut local_hits = 0;
                 let start = MEASURE.then(Instant::now);
-                // Keep the ordinary native iteration free of lane masks,
-                // certificate checks and private replay when MX is off.
-                let evaluate = if anchors.is_empty() {
-                    Self::evaluate_chunk::<MEASURE, false>
-                } else {
-                    Self::evaluate_chunk::<MEASURE, true>
-                };
-                let result = evaluate(
+                let result = Self::evaluate_chunk::<MEASURE>(
                     self,
                     &step,
                     &request,
@@ -4853,9 +4522,6 @@ impl ReducedDevicePlan {
                     first,
                     batch,
                     same_reference,
-                    affine,
-                    anchors,
-                    base,
                     slots,
                     tangent,
                     probe,
@@ -4893,7 +4559,7 @@ impl ReducedDevicePlan {
                 stage,
                 need_jacobian,
                 &step,
-                voltage_buffer,
+                &arenas.devices.voltages,
                 dispatch.unwrap().elapsed(),
             );
         }
@@ -4951,9 +4617,6 @@ impl ReducedDevicePlan {
             arenas.reduced_reference = Arc::downgrade(&scratch.reference);
         }
         let status = scratch.fold_summaries(latent_bound.unwrap_or(f64::INFINITY));
-        if affine.is_some() && !status.0 && !scratch.limit_correction {
-            scratch.affine_key = Some((key, arenas.generation, arenas.devices.snapshot_epoch()));
-        }
         if !need_jacobian {
             // A derivative-free prediction has not touched any state.
             // Keep the original full tangent, never the probe's new bias.
@@ -5549,215 +5212,31 @@ impl Bsim4Batch {
     }
 }
 
-// Native consumers must see the most recent certified bias. The pending
-// rows refer to the ordinary gather buffer, never a second bias vector.
-#[derive(Default)]
-struct DeviceStorage {
-    devices: Vec<OsdiArena>,
-    affine: Vec<CompactAffine4>,
-    voltages: Vec<f64>,
-    time: f64,
-    gmin: f64,
-}
-
-impl DeviceStorage {
-    fn publish(
-        batch: &mut [OsdiArena],
-        anchors: &mut [CompactAffine4],
-        voltages: &[f64],
-        time: f64,
-        gmin: f64,
-        keep: u16,
-    ) -> Result<()> {
-        let mut mask = 0u16;
-        let mut bindings = [[0u32; 9]; REDUCED_CHUNK];
-        for (j, a) in anchors.iter_mut().enumerate() {
-            if a.pending && keep & (1 << j) == 0 {
-                a.pending = false;
-                mask |= 1 << j;
-                bindings[j] = a.rows.map(u32::from);
-            }
-        }
-        if mask == 0 {
-            return Ok(());
-        }
-        OsdiArena::eval_mapped_batch_indexed(
-            batch
-                .iter_mut()
-                .enumerate()
-                .filter(|(j, _)| mask & (1 << j) != 0),
-            voltages,
-            |j| &bindings[j],
-            time,
-            abi::ANALYSIS_TRAN | abi::ENABLE_LIM | abi::EVAL_BYPASS_MX,
-            gmin,
-            MappedStamp::Residual,
-            |j, out| {
-                if out.limited || out.bound_step.is_some() {
-                    anchors[j].valid = false;
-                }
-            },
-        )
-        .map_err(native_error)
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        for (batch, anchors) in self
-            .devices
-            .chunks_mut(REDUCED_CHUNK)
-            .zip(self.affine.chunks_mut(REDUCED_CHUNK))
-        {
-            if let Some(a) = anchors.iter().find(|a| a.pending) {
-                let voltages = &self.voltages[a.base as usize..];
-                Self::publish(batch, anchors, voltages, self.time, self.gmin, 0)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-// The ordinary path owns the device and gather vectors directly. Only an
-// opted-in MX pass needs interior mutability to publish pending lanes on read.
 #[derive(Default)]
 pub(super) struct ArenaDevices {
     direct: Vec<OsdiArena>,
     voltages: Vec<f64>,
-    publication: Option<Box<AffinePublication>>,
-}
-
-struct AffinePublication {
-    ready: std::cell::OnceCell<DeviceStorage>,
-    deferred: std::cell::Cell<Option<DeviceStorage>>,
-    snapshot_epoch: std::cell::Cell<u64>,
-    len: usize,
-}
-
-impl AffinePublication {
-    fn materialize(&self) -> Result<()> {
-        if let Some(mut storage) = self.deferred.take() {
-            let result = storage.finish();
-            assert!(self.ready.set(storage).is_ok());
-            result?;
-        }
-        Ok(())
-    }
 }
 
 impl ArenaDevices {
-    fn new(devices: Vec<OsdiArena>) -> Self {
+    fn new(direct: Vec<OsdiArena>) -> Self {
         Self {
-            direct: devices,
-            ..Default::default()
+            direct,
+            voltages: Vec::new(),
         }
-    }
-
-    fn len(&self) -> usize {
-        self.publication
-            .as_ref()
-            .map_or(self.direct.len(), |p| p.len)
-    }
-
-    fn snapshot_epoch(&self) -> u64 {
-        self.publication
-            .as_ref()
-            .map_or(0, |p| p.snapshot_epoch.get())
-    }
-
-    fn invalidate_affine(&self) {
-        if let Some(p) = &self.publication {
-            p.snapshot_epoch.set(p.snapshot_epoch.get().wrapping_add(1));
-        }
-    }
-
-    #[cfg(test)]
-    fn voltage_len(&self) -> usize {
-        if let Some(p) = &self.publication {
-            p.materialize().unwrap();
-            p.ready.get().unwrap().voltages.len()
-        } else {
-            self.voltages.len()
-        }
-    }
-
-    fn reduced(
-        &mut self,
-        step: &ReducedStep<'_>,
-        affine: Option<(f64, bool)>,
-        configured: bool,
-        voltage_len: usize,
-    ) -> Result<(&mut [OsdiArena], &mut [CompactAffine4], &mut [f64])> {
-        if !configured {
-            // A change of preset retires the table after publishing its last bias.
-            if let Some(p) = &mut self.publication {
-                p.materialize()?;
-                let storage = p.ready.take().unwrap();
-                self.direct = storage.devices;
-                self.voltages = storage.voltages;
-                self.publication = None;
-            }
-            self.voltages.resize(voltage_len, 0.);
-            return Ok((&mut self.direct, &mut [], &mut self.voltages));
-        }
-        let p = self.publication.get_or_insert_with(|| {
-            Box::new(AffinePublication {
-                len: self.direct.len(),
-                ready: DeviceStorage {
-                    devices: std::mem::take(&mut self.direct),
-                    voltages: std::mem::take(&mut self.voltages),
-                    ..Default::default()
-                }
-                .into(),
-                deferred: Default::default(),
-                snapshot_epoch: Default::default(),
-            })
-        });
-        let storage = if let Some((_, reuse)) = affine {
-            let storage = p
-                .deferred
-                .get_mut()
-                .get_or_insert_with(|| p.ready.take().unwrap());
-            if !reuse {
-                storage.finish()?;
-            }
-            storage.time = step.t;
-            storage.gmin = step.gmin;
-            storage.affine.resize(p.len, CompactAffine4::default());
-            storage
-        } else {
-            p.materialize()?;
-            p.ready.get_mut().unwrap()
-        };
-        storage.voltages.resize(voltage_len, 0.);
-        Ok((
-            &mut storage.devices,
-            if affine.is_some() {
-                &mut storage.affine
-            } else {
-                &mut []
-            },
-            &mut storage.voltages,
-        ))
     }
 }
 
 impl std::ops::Deref for ArenaDevices {
     type Target = Vec<OsdiArena>;
     fn deref(&self) -> &Self::Target {
-        let Some(p) = &self.publication else {
-            return &self.direct;
-        };
-        p.materialize().expect("certified unlimited MX publication");
-        &p.ready.get().unwrap().devices
+        &self.direct
     }
 }
 
 impl std::ops::DerefMut for ArenaDevices {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let Some(p) = &mut self.publication else {
-            return &mut self.direct;
-        };
-        p.materialize().expect("certified unlimited MX publication");
-        &mut p.ready.get_mut().unwrap().devices
+        &mut self.direct
     }
 }
 
@@ -5813,8 +5292,16 @@ pub(super) struct Arenas {
     images: [Option<NativeImage>; 2],
 }
 impl Arenas {
+    // Both AX and MX use the same negotiated pointer-free reference layout.
+    // Keep disk discovery, encoding and validation in identical lane order.
+    fn adapter_lanes(&self) -> impl Iterator<Item = (usize, &OsdiArena)> {
+        self.devices
+            .iter()
+            .enumerate()
+            .filter(|(_, arena)| arena.has_mx_bypass_layout())
+    }
+
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
-        shadow::configure();
         Self {
             shadow: None,
             bsim4_preset: *BSIM4_PRESET,
@@ -5943,7 +5430,6 @@ impl Arenas {
             .collect()
     }
     pub(super) fn snapshots(&self) -> Vec<(usize, zams_osdi::OsdiStateSnapshot)> {
-        self.devices.invalidate_affine();
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
         if self.tangent_at.is_some() {
             if let Some(revoked) = &self.strict_revoked {
@@ -5960,7 +5446,6 @@ impl Arenas {
             .collect()
     }
     fn refresh(&mut self, images: &mut [ArenaImage]) -> Result<()> {
-        self.devices.invalidate_affine();
         let lanes = workers_for(self.workers, images.len(), JOB);
         let jobs = arena_jobs(&mut self.devices, images.chunks_mut(JOB), |slots| {
             slots.last().unwrap().0
@@ -5984,7 +5469,6 @@ impl Arenas {
             *images = self.snapshots();
             return Ok(());
         }
-        self.devices.invalidate_affine();
         // Allocate each first image on its writer. Subsequent saves reuse
         // the flat storage and the arena-owned state buffers via refresh.
         let mut batches = vec![Vec::new(); self.snapshot_devices.len().div_ceil(JOB)];
@@ -6024,7 +5508,6 @@ impl Arenas {
         image.unwrap()
     }
     pub(super) fn restore(&mut self, images: &[ArenaImage]) -> Result<()> {
-        self.devices.invalidate_affine();
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
         if images.is_empty() {
             return Ok(());
@@ -6093,6 +5576,11 @@ impl Arenas {
 }
 pub(super) type ArenaPool = Arc<std::sync::Mutex<Arenas>>;
 
+pub(crate) struct AdapterBypassState {
+    pub(crate) bank: BypassSnapshot,
+    pub(crate) endpoint: bool,
+}
+
 impl Circuit {
     // Circuit::tral_stats dereferences WorkspaceNative, which revokes the
     // accepted endpoint even though reading these counters needs no arena.
@@ -6105,22 +5593,38 @@ impl Circuit {
             .map_or_else(Default::default, |n| n.inner.tral_stats)
     }
 
-    fn with_disk_mx<T>(&self, f: impl FnOnce(&Native, &Arenas) -> T) -> Option<T> {
+    fn with_adapter_bypass<T>(&self, f: impl FnOnce(&Native, &Arenas) -> T) -> Option<T> {
         let w = self.workspace.lock().unwrap();
-        // Dereferencing WorkspaceNative or taking a speculative snapshot would
-        // revoke endpoint residency or invalidate the live affine publication.
+        // Dereferencing WorkspaceNative would revoke endpoint residency.
         let native = &w.native.as_ref()?.inner;
         let arenas = native.pool.lock().unwrap();
-        if arenas.bsim4_preset != abi::EVAL_BYPASS_MX
-            || !arenas.devices.iter().any(OsdiArena::has_mx_bypass_layout)
-        {
+        if arenas.bsim4_preset == 0 || arenas.adapter_lanes().next().is_none() {
             return None;
         }
         Some(f(native, &arenas))
     }
 
-    pub(crate) fn encode_disk_mx(&self, accepted: Option<&NativeImage>) -> Option<Vec<u8>> {
-        self.with_disk_mx(|native, arenas| {
+    pub(crate) fn has_adapter_bypass(&self) -> bool {
+        self.with_adapter_bypass(|_, _| ()).is_some()
+    }
+
+    pub(crate) fn solver_policy(&self) -> Result<zams_api::SolverPolicy> {
+        use zams_api::AdapterMode;
+        let adapter = match self.with_adapter_bypass(|_, arenas| arenas.bsim4_preset) {
+            None => AdapterMode::Off,
+            Some(abi::EVAL_BYPASS_AX) => AdapterMode::Ax,
+            Some(abi::EVAL_BYPASS_MX) => AdapterMode::Mx,
+            Some(_) => return Err(error("unsupported native adapter mode")),
+        };
+        Ok(zams_api::SolverPolicy {
+            env: *self.core.env,
+            osdi_batch: OsdiArena::batch_override(),
+            adapter,
+        })
+    }
+
+    pub(crate) fn encode_adapter_bypass(&self, accepted: Option<&NativeImage>) -> Option<Vec<u8>> {
+        self.with_adapter_bypass(|native, arenas| {
             let mut out = crate::disk_io::Encoder(Vec::new());
             let endpoint = native.endpoint_generation == Some(arenas.generation)
                 && arenas.images[0]
@@ -6129,26 +5633,24 @@ impl Circuit {
                     .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
             out.flag(endpoint);
             out.word(arenas.devices.len() as u64);
-            for (i, arena) in arenas.devices.iter().enumerate() {
-                if arena.has_mx_bypass_layout() {
-                    out.word(i as u64);
-                    let at = out.0.len();
-                    out.word(0);
-                    arena.encode_mx_bypass(&mut out.0);
-                    let len = (out.0.len() - at - 8) as u64;
-                    out.0[at..at + 8].copy_from_slice(&len.to_le_bytes());
-                }
+            for (i, arena) in arenas.adapter_lanes() {
+                out.word(i as u64);
+                let at = out.0.len();
+                out.word(0);
+                arena.encode_mx_bypass(&mut out.0);
+                let len = (out.0.len() - at - 8) as u64;
+                out.0[at..at + 8].copy_from_slice(&len.to_le_bytes());
             }
             out.0
         })
     }
 
-    pub(crate) fn decode_disk_mx(
+    pub(crate) fn decode_adapter_bypass(
         &self,
         section: Option<&[u8]>,
-    ) -> Result<Option<(BypassSnapshot, bool)>> {
+    ) -> Result<Option<AdapterBypassState>> {
         use crate::disk_io::{invalid, Decoder};
-        let decoded = self.with_disk_mx(|_, arenas| {
+        let decoded = self.with_adapter_bypass(|_, arenas| {
             let mut r = Decoder(section.ok_or_else(invalid)?);
             let endpoint = r.flag()?;
             if r.size()? != arenas.devices.len() {
@@ -6157,105 +5659,27 @@ impl Circuit {
             let mut devices = Vec::new();
             // Walk the destination in canonical order. Missing, duplicate and
             // foreign lanes are invalid, even when the whole file checksums.
-            for (i, arena) in arenas.devices.iter().enumerate() {
-                if arena.has_mx_bypass_layout() {
-                    if r.size()? != i {
-                        return Err(invalid());
-                    }
-                    devices.push((i, arena.decode_mx_bypass(r.blob()?).ok_or_else(invalid)?));
+            for (i, arena) in arenas.adapter_lanes() {
+                if r.size()? != i {
+                    return Err(invalid());
                 }
+                devices.push((i, arena.decode_mx_bypass(r.blob()?).ok_or_else(invalid)?));
             }
             if !r.0.is_empty() {
                 return Err(invalid());
             }
-            Ok((
-                BypassSnapshot {
+            Ok(AdapterBypassState {
+                bank: BypassSnapshot {
                     devices,
                     endpoint: None,
                 },
                 endpoint,
-            ))
+            })
         });
         if decoded.is_none() && section.is_some() {
             return Err(invalid());
         }
         decoded.transpose()
-    }
-
-    pub(crate) fn replay_disk_limiters(
-        &self,
-        time: f64,
-        x: &[f64],
-        tral: Option<&TralImage>,
-        states: &[f64],
-        mx: Option<&mut BypassSnapshot>,
-    ) -> Result<NativeImage> {
-        use crate::disk_io::invalid;
-        let Some(mx) = mx else {
-            return self.replay_limiters(time, x, tral, states.iter().copied());
-        };
-        self.check_disk_native()?;
-        if states.iter().any(|v| !v.is_finite()) {
-            return Err(invalid());
-        }
-        let _guard = self.transaction.lock().unwrap();
-        let w = self.workspace.lock().unwrap();
-        let mut arenas = w.native.as_ref().ok_or_else(invalid)?.pool.lock().unwrap();
-        let before = arenas.native_snapshot();
-        let result = (|| {
-            let mut remaining = states;
-            let mut banks = mx.devices.iter_mut().peekable();
-            let affine = tral.filter(|_| self.tral.is_some_and(|cfg| !cfg.certify));
-            let mut biases = affine
-                .map_or(&[][..], |s| &s.limiter_biases[..])
-                .iter()
-                .peekable();
-            for &(i, _) in before.iter() {
-                let arena = &mut arenas.devices[i];
-                let values = remaining
-                    .split_off(..arena.num_states())
-                    .ok_or_else(invalid)?;
-                let bias = biases.next_if(|(lane, _)| *lane == i);
-                if let Some((_, bank)) = banks.next_if(|(lane, _)| *lane == i) {
-                    arena
-                        .import_mx_limiters(bank, values)
-                        .map_err(native_error)?;
-                    continue;
-                }
-                // Other models in a mixed bank must still reproduce their
-                // limiter history from the corresponding unlimited sample.
-                let latent = affine.and_then(|a| a.anchors[i].as_ref().filter(|b| b.step < a.step));
-                let local;
-                let pins = if let Some((_, bias)) = bias {
-                    &bias[..]
-                } else if let Some(anchor) = latent {
-                    local = anchor.rows.iter().map(|row| row[0]).collect::<Vec<_>>();
-                    &local
-                } else {
-                    local = self.core.layouts[i]
-                        .rows()
-                        .iter()
-                        .map(|&r| x[r])
-                        .collect::<Vec<_>>();
-                    &local
-                };
-                if pins.iter().any(|v| !v.is_finite()) {
-                    return Err(invalid());
-                }
-                arena
-                    .eval_dae_with_gmin(pins, time, abi::ANALYSIS_TRAN, self.core.gmin, false)
-                    .map_err(native_error)?;
-                if !same_state(arena.state_slice(), values) {
-                    return Err(invalid());
-                }
-            }
-            if !remaining.is_empty() || banks.next().is_some() || biases.next().is_some() {
-                return Err(invalid());
-            }
-            Ok(arenas.native_snapshot())
-        })();
-        arenas.restore(result.as_deref().unwrap_or(&before))?;
-        result
     }
 }
 
@@ -6265,7 +5689,6 @@ impl Native {
         if arenas.bsim4_preset == 0 {
             return None;
         }
-        arenas.devices.invalidate_affine();
         let devices: Vec<_> = arenas
             .devices
             .iter()
@@ -7149,8 +6572,7 @@ impl StrictDevice {
         let Some(digest) = library.sha256() else {
             return false;
         };
-        let root = std::env::var_os("ZAMS_OSDI_DIR").map(PathBuf::from);
-        Self::matches_toolchain_receipt(root.as_deref(), digest)
+        Self::matches_toolchain_receipt(crate::solve_env::INPUTS.osdi_dir.as_deref(), digest)
     }
 
     fn matches_toolchain_receipt(root: Option<&Path>, digest: &str) -> bool {
@@ -12355,7 +11777,7 @@ mod tests {
         // The V1 probe stops only on a four-lane call at t=42. Isolate the
         // process-wide opt-in so scalar execution cannot pass this test.
         const CHILD: &str = "ZAMS_TEST_TRAL_INDEXED";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::solve_env::test_input(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, "1")
@@ -12459,7 +11881,7 @@ mod tests {
         // The arena reads the environment once per process. Isolate both
         // modes from the rest of the suite, including parallel tests.
         const CHILD: &str = "ZAMS_TEST_REDUCED_BATCH";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::solve_env::test_input(CHILD).is_none() {
             let run = |batch: &str| {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
@@ -12572,7 +11994,7 @@ mod tests {
                         },
                     )?);
                     assert_eq!(
-                        n.pool.lock().unwrap().devices.voltage_len(),
+                        n.pool.lock().unwrap().devices.voltages.len(),
                         2 * plan.devices.len().div_ceil(REDUCED_CHUNK) + private.len()
                     );
                     assert!(scratch.outputs.iter().all(|o| o.cache.is_none()));
@@ -12584,10 +12006,7 @@ mod tests {
             bits.extend(serial);
             if model == "mos4" {
                 // Only a real four-lane V1 call stops at t=42.
-                assert_eq!(
-                    run(1, 42.).is_err(),
-                    std::env::var("ZAMS_OSDI_BATCH").unwrap() == "1"
-                );
+                assert_eq!(run(1, 42.).is_err(), OsdiArena::batch_override().unwrap());
             }
         }
         println!("reduced-bits {bits:?}");
@@ -12937,18 +12356,9 @@ mod tests {
 
     #[test]
     fn affine_schur_is_mx_only_and_switchable() {
-        let flags = abi::ANALYSIS_TRAN | abi::ENABLE_LIM;
-        for preset in [0, abi::EVAL_BYPASS_AX] {
-            assert_eq!(affine_radius(flags | preset, Some("1"), None), None);
+        for key in ["ZAMS_MX_AFFINE_SCHUR", "ZAMS_MX_AFFINE_UV"] {
+            assert!(zams_api::ZamsEnv::parse([(key, "1")]).is_err());
         }
-        let mx = flags | abi::EVAL_BYPASS_MX;
-        assert_eq!(affine_radius(mx, Some("0"), Some("150")), None);
-        assert_eq!(affine_radius(mx, None, None), None);
-        assert_eq!(affine_radius(mx, None, Some("12")), None);
-        assert_eq!(affine_radius(mx, Some("true"), None), None);
-        assert_eq!(affine_radius(mx, Some("1"), None), Some(150. * 1e-6));
-        assert_eq!(affine_radius(mx, Some("1"), Some("12")), Some(12. * 1e-6));
-        assert_eq!(affine_radius(mx | abi::INIT_LIM, Some("1"), None), None);
     }
 
     #[test]
@@ -13042,13 +12452,6 @@ mod tests {
         assert!(plan.eligible_for_reduced_newton);
         assert_eq!(plan.gathers[0].schur5, u16::MAX);
         let mut reference = None;
-        let enabled = affine_radius(
-            abi::ANALYSIS_TRAN | abi::ENABLE_LIM | abi::EVAL_BYPASS_MX,
-            std::env::var("ZAMS_MX_AFFINE_SCHUR").ok().as_deref(),
-            std::env::var("ZAMS_MX_AFFINE_UV").ok().as_deref(),
-        )
-        .is_some_and(|r| r > 1e-8)
-            && std::env::var("ZAMS_MX_DORMANT_UV").is_err();
         for workers in [1, 6, 12, 20] {
             assert_eq!(eval_workers(workers, COUNT), workers);
             let c = c.worker_clone()?;
@@ -13137,57 +12540,24 @@ mod tests {
             run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
             let saved = arenas.snapshots();
             let start = run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
-            assert_eq!(scratch.summaries[0].affine_mask, 0);
-            let combined = scratch.physical[0].jr.clone();
             let moved = run(&mut arenas, &mut scratch, 1e-9, true, k, 0., true)?;
-            if std::env::var("ZAMS_MX_AFFINE_SCHUR").as_deref() != Ok("1") {
-                assert_eq!(scratch.summaries[0].affine_mask, 0);
-                assert!(arenas.devices.publication.is_none());
-            }
-            if enabled {
-                let storage = arenas
-                    .devices
-                    .publication
-                    .as_ref()
-                    .unwrap()
-                    .ready
-                    .get()
-                    .unwrap();
-                assert_eq!(storage.affine.len(), COUNT);
-                assert!(same_state(&combined, &scratch.physical[0].jr));
-                assert!(same_state(&[0.; 62], &scratch.physical[0].jq));
-                assert_eq!(scratch.summaries[0].direct_mask, u16::MAX);
-                assert_eq!(scratch.summaries[0].affine_mask, u16::MAX);
-                assert_eq!(scratch.summaries[0].frozen_mask, u16::MAX);
-            }
             let exact = run(&mut arenas, &mut scratch, 1e-9, false, k, 0., true)?;
             assert!(same_state(&moved.0, &exact.0));
             assert_eq!(moved.1[..3], exact.1[..3]);
-            if enabled {
-                assert_eq!(scratch.summaries[0].rhs_mask, u16::MAX);
-            }
             run(&mut arenas, &mut scratch, 2e-9, false, k, -0., true)?;
-            assert_eq!(scratch.summaries[0].affine_mask & 2, 0);
-            if enabled {
-                assert_eq!(scratch.summaries[0].affine_mask, !2u16);
-            }
             run(&mut arenas, &mut scratch, 0.3, true, k, 0., true)?;
-            assert_eq!(scratch.summaries[0].affine_mask, 0);
             arenas.restore(&saved)?;
             arenas.reset_bypass();
             let retry = run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
-            assert_eq!(scratch.summaries[0].affine_mask, 0);
             assert!(same_state(&start.0, &retry.0));
             assert_eq!(start.1, retry.1);
-            // Force ordinary MxHot and full RHS assembly on this pass.
-            scratch.affine_key = None;
+            // Repeat the ordinary MxHot and full RHS assembly after rollback.
             let ordinary = run(&mut arenas, &mut scratch, 1e-9, true, k, 0., true)?;
             assert_eq!(ordinary.1, moved.1);
             for (a, b) in moved.0.into_iter().zip(ordinary.0) {
                 assert!((a - b).abs() < 1e-12, "{a} {b}");
             }
             run(&mut arenas, &mut scratch, 1e-9, true, k * 2., 0., true)?;
-            assert_eq!(scratch.summaries[0].affine_mask, 0);
             // Refresh at x0, observe one successful MX motion, then
             // contract within that certificate. No native lane should
             // execute in the reduced pass for the smaller movement.
@@ -13195,17 +12565,11 @@ mod tests {
             run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
             let before_probe = run(&mut arenas, &mut scratch, 4e-9, true, k, 0., true)?;
             let direct = run(&mut arenas, &mut scratch, 1e-9, false, k, 0., true)?;
-            if enabled {
-                assert_eq!(scratch.summaries[0].direct_mask, u16::MAX);
-                assert_eq!(scratch.summaries.last().unwrap().direct_mask, 1);
-            }
             drop(arenas);
             scratch.restore_probe(native)?;
             let mut arenas = native.pool.lock().unwrap();
             let rolled_back = run(&mut arenas, &mut scratch, 4e-9, true, k, 0., true)?;
-            assert_eq!(scratch.summaries[0].direct_mask, 0);
             assert_eq!(rolled_back.1, before_probe.1);
-            scratch.affine_key = None;
             let reference_probe = run(&mut arenas, &mut scratch, 1e-9, false, k, 0., true)?;
             assert_eq!(direct.1, reference_probe.1);
             let trace = moved
@@ -13222,9 +12586,6 @@ mod tests {
                 arenas.bsim4_preset = preset;
                 let first = run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
                 let second = run(&mut arenas, &mut scratch, 0., true, k, 0., true)?;
-                assert!(scratch.affine_key.is_none());
-                assert!(arenas.devices.publication.is_none());
-                assert_eq!(scratch.summaries[0].affine_mask, 0);
                 assert!(same_state(&first.0, &second.0));
                 assert_eq!(first.1, second.1);
             }
@@ -15216,14 +14577,17 @@ mod tests {
     #[test]
     fn osdi_ccc_shadow_transient_zero_ulp() -> Result<()> {
         const CHILD: &str = "ZAMS_TEST_CCC_TRACE";
-        const LOG: &str = "ZAMS_MX_CCC_SHADOW_LOG";
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
         };
         // Fresh processes exercise the real OnceLock without racing other
         // tests or changing the parent process environment.
-        if let Some(trace) = std::env::var_os(CHILD) {
-            let enabled = std::env::var_os(LOG).is_some();
+        if let Some(trace) = crate::solve_env::test_input(CHILD) {
+            let trace = PathBuf::from(trace);
+            let enabled = trace.ends_with("on.bits");
+            if enabled {
+                CircuitBuilder::set_osdi_shadow_log(trace.with_file_name("ccc.log"))?;
+            }
             // Resolve both quiet ramp steps and the 50 mV excursion.
             let h = 2f64.powi(-20);
             let (b, _, _) = bsim4_bypass_builder(&path, h)?;
@@ -15268,11 +14632,7 @@ mod tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, &trace)
-                .env_remove(LOG);
-            if enabled {
-                child.env(LOG, &report);
-            }
+                .env(CHILD, &trace);
             let output = child.output().unwrap();
             assert!(output.status.success(), "{output:?}");
             std::fs::read(trace).unwrap()
@@ -15565,9 +14925,10 @@ mod tests {
         };
         // Keep the verified ZAMS_OSDI_DIR and isolate each flag value from
         // parallel tests, including runs where the parent already opted in.
+        assert!(zams_api::ZamsEnv::parse([("ZAMS_EXPERIMENTAL_ANCHOR", "true")]).is_err());
         const CHILD: &str = "ZAMS_TEST_EXPECT_ANCHOR";
-        let Some(expected) = std::env::var_os(CHILD) else {
-            for value in [None, Some("0"), Some("true"), Some("1")] {
+        let Some(expected) = crate::solve_env::test_input(CHILD) else {
+            for value in [None, Some("0"), Some("1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child
                     .args(["--exact", std::thread::current().name().unwrap()])

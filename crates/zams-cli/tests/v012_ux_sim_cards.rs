@@ -71,11 +71,11 @@ fn quiet_default_help_and_opt_in_statistics() {
 
 #[test]
 fn environment_is_checked_once_before_simulation() {
-    let deck = Deck::new(".save v(out)\n.step param x list 1 2");
+    let deck = Deck::new(".save v(out)\n.param x=0\n.step param x list 1 2");
     let (baseline, _) = deck.run(&[]);
     let (csv, log) = success(
         deck.command()
-            .env("ZAMS_MX_FAST_PI", "0")
+            .env("ZAMS_MX_MAX_STEP", "6")
             .env("ZAMS_AX_FROZEN_GATE", "1")
             .env("ZAMS_TRAL_LOCAL_WAKE", "0")
             .env("ZAMS_OSDI_BATCH", "0")
@@ -89,9 +89,10 @@ fn environment_is_checked_once_before_simulation() {
     assert!(
         log.contains("warning")
             && log.contains("ZAMS_AX_FROZEN_GATE")
-            && log.contains("ZAMS_MX_FAST_PI")
+            && log.contains("ZAMS_MX_MAX_STEP")
     );
     for (key, value) in [
+        ("ZAMS_MX_FAST_PI", "0"),
         ("ZAMS_MX_SOFT_CROSSING", "NaN"),
         ("ZAMS_FAST_SOLVE", "2"),
         ("ZAMS_MX_DAMP_STEPS", "0"),
@@ -122,9 +123,11 @@ fn included_and_guarded_outputs_keep_deck_order_and_warn_once() {
     fs::write(deck.0.join("outputs.inc"), ".save v(out)\n+ i(v1) V(OUT)").unwrap();
     for _ in 0..2 {
         let (csv, log) = deck.run(&[]);
-        assert_eq!(csv.lines().next(), Some("time_s,v(out),i(v1),v(in)"));
-        assert_eq!(log.lines().count(), 1, "{log}");
-        assert!(log.contains(".save @r1[i]") && log.contains("transient"));
+        assert_eq!(
+            csv.lines().next(),
+            Some("time_s,v(out),i(v1),v(in),i(@r1[i]),i(@r2[i])")
+        );
+        assert!(log.is_empty(), "{log}");
     }
 }
 
@@ -220,7 +223,7 @@ fn singular_savecurrent_is_diagnosed_and_plural_still_selects_currents() {
     assert!(csv.starts_with("time_s,v(out)\n"));
     let (csv, log) = Deck::new(".option savecurrents").run(&[]);
     assert!(
-        log.is_empty() && csv.starts_with("time_s,i(v1)\n"),
+        log.is_empty() && csv.starts_with("time_s,v(in),v(out),i(v1)\n"),
         "{csv} {log}"
     );
 }

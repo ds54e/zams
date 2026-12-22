@@ -1,7 +1,9 @@
 //! Projection of independent stationary processes onto discrete shooting adjoints.
 use super::*;
 use crate::complex::ComplexSum;
-use crate::{Circuit, HbPhaseNoisePoint, PowerLaw};
+#[cfg(test)]
+use crate::PowerLaw;
+use crate::{Circuit, HbPhaseNoisePoint};
 
 #[derive(Clone, Copy)]
 enum Drive<'a> {
@@ -87,14 +89,7 @@ impl WhiteSample<'_> {
     }
 
     fn weighted_power(weight: f64, psd: f64, gain: Complex64) -> f64 {
-        let density = weight * psd;
-        let square = gain.norm2();
-        if density.is_normal() && square.is_normal() {
-            return density * square;
-        }
-        // Avoid losing a representable result to either intermediate.
-        let amplitude = (gain * psd.sqrt()) * weight.sqrt();
-        amplitude.norm2()
+        gain.power().weighted(psd).weighted(weight).value()
     }
 }
 
@@ -400,22 +395,7 @@ impl<'a> Projection<'a> {
                         .zip(&phases)
                         .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
                 };
-                let pwr = gain.norm2();
-                power += if pwr.is_normal() || gain == Complex64::default() {
-                    PowerLaw {
-                        pwr,
-                        exp: trace.exp,
-                    }
-                    .density(f)?
-                } else {
-                    // Scale the amplitude first when its square is out of range.
-                    PowerLaw {
-                        pwr: gain.abs(),
-                        exp: trace.exp * 0.5,
-                    }
-                    .density(f)?
-                    .powi(2)
-                };
+                power += gain.power().density(f, trace.exp)?;
             }
         }
         Ok((thermal, power))

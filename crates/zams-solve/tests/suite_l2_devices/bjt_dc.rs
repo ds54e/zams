@@ -115,11 +115,17 @@ fn each_junction_limits_independently_and_uses_the_80_vt_tangent() -> Result<()>
                 let mut x = old;
                 x[pin] = -sign * z * scale;
                 let op = stamp(&device, &x);
-                let i = 1e-16 * (z.min(80.).exp_m1() + 80f64.exp() * (z - 80.).max(0.));
-                let g = 1e-16 * z.min(80.).exp() / scale;
+                let i = 1e-16 * z.exp_m1();
+                let g = 1e-16 * z.exp() / scale;
                 // For BE excitation IC is the transport current. For BC excitation IE
                 // is its opposite. Both have unit gain in the default transport model.
                 let row = if pin == 2 { 0 } else { 2 };
+                // At 1000 VT even the scaled exponential overflows f64.
+                if z == 1e3 {
+                    assert!(!op.f[row].is_finite());
+                    assert!(!op.jf[4 * row + pin].is_finite());
+                    continue;
+                }
                 close(op.f[row], sign * i, 1e-13 * i);
                 close(op.jf[4 * row + pin], -g, 1e-13 * g);
             }
@@ -146,14 +152,21 @@ fn q_cards_match_gummel_poon_terminal_currents() -> Result<()> {
                 let r = 2e-15 * (bc / (1.06 * VT)).exp_m1();
                 let qb = (1. + (1. + 4. * (f / 2e-3 + r / 3e-3)).sqrt())
                     / (2. * (1. - bc / 70. - be / 25.));
-                let ibe = f / 64. + 4e-12 * (be / (1.4 * VT)).exp_m1();
-                let ibc = r / 3. + 3e-12 * (bc / (1.8 * VT)).exp_m1();
+                let gmin = 1e-12;
+                let ibe = f / 64. + 4e-12 * (be / (1.4 * VT)).exp_m1() + gmin * be;
+                let ibc = r / 3. + 3e-12 * (bc / (1.8 * VT)).exp_m1() + gmin * bc;
+                // In polarity-normalized voltages the substrate is at -sign * 0.4 V.
+                let (ics, ibs) = if kind == "NPN" {
+                    (gmin * (be - bc + sign * 0.4), 0.)
+                } else {
+                    (0., gmin * (be + sign * 0.4))
+                };
                 let transport = (f - r) / qb;
                 for (name, i) in [
-                    ("vc", transport - ibc),
-                    ("vb", ibe + ibc),
+                    ("vc", transport - ibc + ics),
+                    ("vb", ibe + ibc + ibs),
                     ("ve", -transport - ibe),
-                    ("vs", 0.),
+                    ("vs", -ics - ibs),
                 ] {
                     close(
                         x[c.branch(name).unwrap().0],

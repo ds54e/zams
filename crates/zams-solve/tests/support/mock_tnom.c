@@ -1,5 +1,10 @@
-// A 1 kOhm resistor with a native nominal temperature of 25 C.
+// A 1 kOhm resistor. Named variants probe the host's descriptor policy.
+#ifndef MODEL_NAME
 #define MODEL_NAME "resistor"
+#define DEFAULT_TNOM 25.
+#else
+#define DEFAULT_TNOM 27.
+#endif
 #define N 2
 #define T 2
 #define HAS_CHARGE 0
@@ -19,7 +24,8 @@ MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
 
 static char *node_names[] = {"p", "n"};
 static OsdiParamOpvar params[] = {
-    PARAM("tnom", PARA_KIND_MODEL, PARA_TY_REAL),
+    {.name=(char *[]){"tnom", "tref", "tr"}, .num_alias=2,
+     .flags=PARA_KIND_MODEL | PARA_TY_REAL},
     PARAM("given", PARA_KIND_OPVAR, PARA_TY_REAL),
 };
 
@@ -33,7 +39,7 @@ static void *access_param(void *inst, void *model, uint32_t id, uint32_t flags) 
     return id == 1 ? &((Instance *)inst)->op : NULL;
 }
 static void configure(Model *m, OsdiInitInfo *out) {
-    if (!m->r_given) m->r = 25.;
+    if (!m->r_given) m->r = DEFAULT_TNOM;
 }
 static void initialize(Instance *i, Model *m) {
     i->op = m->r_given;

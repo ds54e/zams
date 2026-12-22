@@ -66,11 +66,7 @@ fn profile_mx(
         circuit.set_reduced_preset(Some(zams_solve::ReducedPreset::Mx {
             reference_max_step: 4. * config.max_step,
         }));
-        config.max_step *= env::var("ZAMS_MX_MAX_STEP")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.)
-            .unwrap_or(6.);
+        config.max_step *= zams_api::env::ZamsEnv::from_env()?.max_step;
     }
     if deck.measures.iter().any(|m| m.analysis == "tran") {
         sim::limit_measurement_step(&mut config, &circuit);

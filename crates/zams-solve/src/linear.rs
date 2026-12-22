@@ -365,7 +365,7 @@ impl Matrix {
                         let factor = 4. * row.len() as f64 * f64::EPSILON;
                         let tail = (factor * scale.max(f64::MIN_POSITIVE)).next_up();
                         let upper = (sum.abs() + tail).next_up();
-                        if upper > (REFINEMENT_GATE * scale).next_down() {
+                        if scale > ETA_FLOOR && upper > (REFINEMENT_GATE * scale).next_down() {
                             check.eta = f64::INFINITY;
                             break;
                         }
@@ -487,6 +487,19 @@ pub(crate) enum RankPolicy {
 
 pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
 pub(crate) const BACKWARD_LIMIT: f64 = 1e-10;
+// Below this scale even an epsilon-sized perturbation can be subnormal.
+// Ignore only the componentwise ratio, never the row-scaled residual.
+pub(crate) const ETA_FLOOR: f64 = f64::MIN_POSITIVE / f64::EPSILON;
+
+// A row divisor can round a nonzero residual or RHS to zero. Preserve a
+// nonzero signal for refinement. The final check lifts tiny systems below.
+pub(crate) fn scaled_magnitude(value: f64, scaled: f64) -> f64 {
+    if scaled == 0. && value != 0. {
+        f64::from_bits(1)
+    } else {
+        scaled
+    }
+}
 
 impl ResidualCheck {
     fn row(&mut self, b: f64, r: f64, scale: f64, max: f64, rounded_ops: usize) {
@@ -494,15 +507,20 @@ impl ResidualCheck {
             self.eta = f64::INFINITY;
             return;
         }
-        if scale > 0. {
+        if scale > ETA_FLOOR {
             self.eta = self.eta.max(r.abs() / scale);
         }
         let scaling = RowScale::from_max(max);
         // An ordinary dot product may round the entire residual away. If
         // its error bound matters, repeat with compensation before deciding.
         let bound = rounded_ops as f64 * f64::EPSILON * scale;
-        self.scaled_residual = self.scaled_residual.max(scaling.apply(r.abs() + bound));
-        self.scaled_rhs = self.scaled_rhs.max(scaling.apply(b.abs()));
+        let upper = r.abs() + bound;
+        self.scaled_residual = self
+            .scaled_residual
+            .max(scaled_magnitude(upper, scaling.apply(upper)));
+        self.scaled_rhs = self
+            .scaled_rhs
+            .max(scaled_magnitude(b, scaling.apply(b.abs())));
     }
 
     fn merge(self, other: Self) -> Self {
@@ -1119,6 +1137,23 @@ fn check_reference(
     if !check.eta.is_finite() || x.iter().any(|v| !v.is_finite()) {
         return Err(error("non-finite linear solution"));
     }
+    if check.scaled_rhs.is_subnormal() && check.relative() > RELATIVE_LIMIT {
+        // The entire scaled RHS is subnormal. Lift both maxima by the
+        // same power of two before dividing so their ratio is meaningful.
+        const LIFT: f64 = f64::from_bits(2046 << 52);
+        let mut rhs = 0_f64;
+        let mut residual = 0_f64;
+        for (i, row) in live.rows().enumerate() {
+            let d = row_divisor(row.iter().map(|&(_, a)| a.abs()).fold(0., f64::max));
+            rhs = rhs.max((b[i].abs() * LIFT) / d);
+            residual = residual.max((r[i].abs() * LIFT) / d);
+        }
+        if residual > RELATIVE_LIMIT * rhs {
+            return Err(error(
+                "singular or inaccurate linear solve failed scaled residual check",
+            ));
+        }
+    }
     if check.eta > BACKWARD_LIMIT {
         for (i, row) in live.rows().enumerate() {
             let mut scale = b[i].abs();
@@ -1138,6 +1173,9 @@ fn check_reference(
                 // Round up before scaling so |v| < 0.5 still contributes.
                 // Scale before summing to avoid overflowing on large |v|.
                 subnormal_floor += quanta.ceil() * f64::from_bits(1);
+            }
+            if scale <= ETA_FLOOR {
+                continue;
             }
             let shift_allow = match referenced[i] {
                 Reference::Restored { shift_allow } => shift_allow,
@@ -2724,14 +2762,7 @@ const BURST_GAP: Duration = Duration::from_micros(100);
 const HELPER_SPIN: Duration = Duration::from_micros(20);
 
 fn helper_spin() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("ZAMS_HELPER_SPIN_US")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .map(Duration::from_micros)
-            .unwrap_or(HELPER_SPIN)
-    })
+    crate::solve_env::INPUTS.helper_spin.unwrap_or(HELPER_SPIN)
 }
 
 // Allocate the cursor bank with the dispatcher. Switching a warmed pool
@@ -7641,14 +7672,32 @@ mod worker_tests {
                 assert!(!a.dense_residual_passes(&[1., v], &[1., 0.]));
             }
         }
-        // The rounded gate product is one minsub, but the actual ratio
-        // exceeds the gate. An inward threshold must reject equality here.
+        // The rounded gate product is one minsub. At this scale only the
+        // scaled residual matters, so a one-minsub error is acceptable.
         let rhs = 4e12 * tiny;
         let x = [rhs - tiny, 0.];
         assert_eq!(REFINEMENT_GATE * (rhs + x[0]), tiny);
-        assert!(a.backward_error(&x, &[rhs, 0.]) > REFINEMENT_GATE);
-        assert!(!a.dense_residual_passes(&x, &[rhs, 0.]));
+        assert_eq!(a.backward_error(&x, &[rhs, 0.]), 0.);
+        assert!(a.dense_residual_passes(&x, &[rhs, 0.]));
         assert!(!a.dense_residual_passes(&[f64::MAX, 0.], &[f64::MAX, 0.]));
+    }
+
+    #[test]
+    fn eta_floor_is_inclusive_and_preserves_the_scaled_residual() {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(1, 1, 1.);
+        let floor = f64::MIN_POSITIVE / f64::EPSILON;
+        let x = [0., 1.];
+        assert_eq!(a.backward_error(&x, &[floor, 1.]), 0.);
+        assert!(a.dense_residual_passes(&x, &[floor, 1.]));
+        assert_eq!(a.backward_error(&x, &[floor.next_up(), 1.]), 1.);
+        assert!(!a.dense_residual_passes(&x, &[floor.next_up(), 1.]));
+        let b = [floor, 0.];
+        let check = a.residual_check(&[0.; 2], &b, Some(&mut [0.; 2]), |_, v| v, 1);
+        assert_eq!(check.eta, 0.);
+        assert_eq!(check.relative(), 1.);
+        assert!(!a.dense_residual_passes(&[0.; 2], &b));
     }
 
     // A dense factor is serial. Dispatch independent systems so the 20T

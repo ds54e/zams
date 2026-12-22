@@ -10,8 +10,6 @@ use crate::{expr::scalar, Result};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},
-    fs::File,
-    io::{BufRead, BufReader, Read},
     path::Path,
 };
 use zams_solve::CircuitBuilder;
@@ -54,7 +52,23 @@ pub(crate) enum DspfBranch<'a> {
 }
 
 #[derive(Default)]
+struct DefinedNets(HashMap<String, u64>);
+impl DefinedNets {
+    fn define(&mut self, tag: &str, name: &str, line: u64) -> Result<()> {
+        if let Some(first) = self.0.get(name) {
+            return Err(format!(
+                "duplicate {tag} {name} at line {line}, first defined at line {first}"
+            )
+            .into());
+        }
+        self.0.insert(name.to_owned(), line);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub struct Network {
+    defined: DefinedNets,
     labels: Option<DspfLabels>,
     names: HashMap<String, u32>,
     ports: BTreeSet<u32>,
@@ -306,7 +320,7 @@ impl Network {
         let mut spef = path
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("spef"));
-        let mut reader = BufReader::new(File::open(path)?);
+        let mut reader = crate::source_text::SourceText::load(path)?;
         let mut net = Self {
             labels: matches!(import, Import::Sensitivity).then(DspfLabels::default),
             // Only export needs to retain the input record layout.
@@ -327,12 +341,12 @@ impl Network {
             line.clear();
             // Bound a single allocation before parsing or expanding a name-map
             // reference. Normal import retains its streaming behavior.
-            let len = if reduction {
-                reader.by_ref().take(1024 * 1024 + 1).read_line(&mut line)
-            } else {
-                reader.read_line(&mut line)
-            }
-            .map_err(|e| format!("{}:{}: {e}", path.display(), count + 1))?;
+            let len = reader
+                .read_line(
+                    &mut line,
+                    if reduction { 1024 * 1024 + 1 } else { u64::MAX },
+                )
+                .map_err(|e| format!("{}:{}: {e}", path.display(), count + 1))?;
             if len == 0 {
                 break;
             }
@@ -364,12 +378,7 @@ impl Network {
                 )
                 .into());
             }
-            let s = if count == 1 {
-                line.trim_start_matches('\u{feff}')
-            } else {
-                &line
-            }
-            .trim();
+            let s = line.trim();
             // Plain DSPF branches need only borrowed fields. Leave escaped
             // records, comments and Unicode whitespace to the general parser.
             if !spef && !instances && lexer.block.is_none() {
@@ -540,6 +549,7 @@ impl Network {
         {
             net.map_pin_names()?;
         }
+        net.defined = DefinedNets::default();
         Ok(net)
     }
 
@@ -692,6 +702,7 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Re
             .next()
             .ok_or("missing DSPF net name")?
             .to_ascii_lowercase();
+        net.defined.define("*|NET", &name, line)?;
         if let Some(divider) = net.divider {
             net.record_owner(&name, divider);
         }
@@ -1449,6 +1460,7 @@ impl Spef {
                 self.owner = self
                     .name(w.next().ok_or("missing *D_NET name")?, scratch)?
                     .to_ascii_lowercase();
+                net.defined.define("*D_NET", &self.owner, fields[0].1)?;
                 self.cap_total = spef_value(
                     w.next().ok_or("missing *D_NET total capacitance")?,
                     self.c.unwrap_or(1.),
@@ -2390,7 +2402,7 @@ tap%2ev O
         let temp = crate::Scratch::new().unwrap();
         for ext in ["spef", "dspf"] {
             let path = temp.0.join(format!("million.{ext}"));
-            let mut w = BufWriter::new(File::create(&path).unwrap());
+            let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
             let n = 500_000;
             if ext == "spef" {
                 writeln!(w,"*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*NAME_MAP\n*1 metal\n*D_NET *1 {n}\n*CAP").unwrap();

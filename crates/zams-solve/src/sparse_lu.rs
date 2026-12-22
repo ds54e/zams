@@ -1716,8 +1716,9 @@ impl GpLu {
             let mut scaled_residual = 0_f64;
             for ((max, &r), &b) in work.iter_mut().zip(residual.iter()).zip(rhs) {
                 let d = crate::linear::row_divisor(*max);
-                scaled_rhs = scaled_rhs.max(b.abs() / d);
-                scaled_residual = scaled_residual.max(r.abs() / d);
+                scaled_rhs = scaled_rhs.max(crate::linear::scaled_magnitude(b, b.abs() / d));
+                scaled_residual =
+                    scaled_residual.max(crate::linear::scaled_magnitude(r, r.abs() / d));
                 *max = b.abs();
             }
             let excessive =
@@ -1732,7 +1733,7 @@ impl GpLu {
                 if !r.is_finite() || !scale.is_finite() {
                     return f64::INFINITY;
                 }
-                if scale > 0. {
+                if scale > crate::linear::ETA_FLOOR {
                     eta = eta.max(r.abs() / scale);
                 }
             }

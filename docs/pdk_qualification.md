@@ -1,5 +1,25 @@
 # Open-PDK qualification
 
+## Installed models
+
+With a trusted archive and its published SHA-256 digest, run
+`zams pdk install --from-archive "$archive" --sha256 "$digest"`, then
+`zams pdk doctor`. The installer, doctor and simulation use `ZamsPaths`
+and `ModelStore` to select the same engines. With default path settings,
+each run reads the `current` pointer under `$XDG_DATA_HOME/zams/osdi` (default
+`$HOME/.local/share/zams/osdi`) and keeps that generation for the run.
+Repeating the install repairs an empty or invalid pointer.
+
+The default PDK cache is `$XDG_CACHE_HOME/zams/osdi/pdk`. Relative XDG
+homes fall back to `$HOME/.local/share`, `$HOME/.cache` and `$HOME/.config`
+for data, cache and configuration respectively. Explicit `ZAMS_OSDI_DIR`,
+`ZAMS_CACHE_DIR` and `ZAMS_OPENVAF_BIN` overrides must be absolute.
+
+A model archive supplies engines. Foundry model cards and the inputs for
+live qualification are separate. Packaging and certification check that
+`bsim4_ecl.osdi` exports `ZAMS_OSDI_EVAL_BATCH_V1` for batched MX evaluation.
+Rebuild stale libraries before packaging.
+
 ## Foundry primitive results
 
 The [`v012_pdk_matrix` test](../crates/zams-cli/tests/v012_pdk_matrix.rs)

@@ -1,7 +1,7 @@
 //! Static, declaration-ordered execution of deck analyses and control writes.
 //! All solves and measurements complete before any destination is published.
 use crate::{
-    cards::{self, Cards, IncludeSite},
+    cards::{self, Analysis, Cards, Directive, IncludeSite},
     deck::{DeckPlan, LoadedDeck},
     measure, output_path,
     result_envelope::{Failure, Report, Run},
@@ -20,18 +20,7 @@ use zams_solve::{
     linear::Backend, voltage, Circuit, Complex64, DcopCache, Node, SpiceLine, GROUND,
 };
 
-pub fn deck_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "sp" | "spice" | "cir" | "scs" | "net"
-            )
-        })
-}
-
+pub(crate) use crate::cli_support::deck_name;
 fn compat() -> bool {
     env::var_os("ZAMS_NGSPICE_COMPAT").is_some_and(|v| v == "1")
 }
@@ -102,12 +91,12 @@ impl Options {
                 "-b" | "--batch" => opts.batch = true,
                 "--json" => {}
                 "--raw-ascii" => opts.ascii = true,
-                "--temp" | "--set" => {
+                "--temp" | "--set" | "--osdi" => {
                     let value = args
                         .next()
                         .filter(|v| !v.is_empty() && !v.starts_with("--"))
                         .ok_or_else(|| format!("missing value for {arg}"))?;
-                    crate::collect_override(&mut opts.overrides, arg.into(), value);
+                    crate::collect_override(&mut opts.overrides, arg.into(), value)?;
                 }
                 "--netlist" if compat() => {}
                 s if s == "-r"
@@ -186,7 +175,14 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     } else {
         write!(out, "{}", report.summary())?;
     }
-    Ok(ExitCode::SUCCESS)
+    for reason in &report.diagnostics {
+        eprintln!("zams: {reason}");
+    }
+    Ok(if report.diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 pub fn demo(cards: Cards) -> Result<Report> {
@@ -196,28 +192,47 @@ pub fn demo(cards: Cards) -> Result<Report> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Analysis {
-    Op,
-    Dc,
-    Ac,
-    Noise,
-    Tran,
+enum AxisKind {
+    Scalar,
+    Bias,
+    Frequency,
+    Time,
+}
+
+#[derive(Clone, Copy)]
+enum SinkCapability {
+    Table,
+    TimeSeries,
+    SingleTrace,
+    ControlData,
+}
+
+impl FileKind {
+    fn capability(self) -> SinkCapability {
+        match self {
+            Self::Raw | Self::Csv | Self::Json => SinkCapability::Table,
+            Self::Data => SinkCapability::ControlData,
+            Self::Zwf => SinkCapability::TimeSeries,
+            Self::Fst | Self::Vcd => SinkCapability::SingleTrace,
+        }
+    }
 }
 
 impl Analysis {
-    fn parse(card: &str) -> Option<Self> {
-        match cards::lowercase(card).as_ref() {
-            ".op" => Some(Self::Op),
-            ".dc" => Some(Self::Dc),
-            ".ac" => Some(Self::Ac),
-            ".noise" => Some(Self::Noise),
-            ".tran" => Some(Self::Tran),
-            _ => None,
+    fn axis(self) -> AxisKind {
+        match self {
+            Self::Op | Self::Tf | Self::Sens => AxisKind::Scalar,
+            Self::Dc => AxisKind::Bias,
+            Self::Ac | Self::Noise | Self::Four => AxisKind::Frequency,
+            Self::Tran => AxisKind::Time,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Tf => "tf",
+            Self::Sens => "sens",
+            Self::Four => "four",
             Self::Op => "op",
             Self::Dc => "dc",
             Self::Ac => "ac",
@@ -233,17 +248,20 @@ struct Destination {
     append: bool,
 }
 
-struct Step {
+struct AnalysisPlan {
     analysis: Analysis,
     index: usize,
+    window: Option<usize>,
     measurements: Vec<usize>,
     writes: Vec<Destination>,
 }
 
 struct BatchPlan {
     cards: Cards,
-    steps: Vec<Step>,
+    steps: Vec<AnalysisPlan>,
+    directives: Vec<Directive>,
     dcop: DcopCache,
+    flags: BTreeMap<String, String>,
     inputs: BTreeSet<PathBuf>,
 }
 
@@ -251,39 +269,45 @@ fn site(line: &SpiceLine) -> Option<IncludeSite> {
     line.source.as_ref().map(|s| (s.file.clone(), s.line))
 }
 
-impl Step {
+impl AnalysisPlan {
     fn new(analysis: Analysis, index: usize) -> Self {
         Self {
             analysis,
             index,
+            window: None,
             measurements: vec![],
             writes: vec![],
         }
     }
 
-    fn includes(&self, i: usize, line: &SpiceLine) -> bool {
-        let cmd = cards::lowercase(cards::split(&line.text).0);
-        match cmd.as_ref() {
-            ".control" => false,
-            ".meas" | ".measure" => self.measurements.contains(&i),
-            _ => i == self.index || Analysis::parse(&cmd).is_none(),
+    fn includes(&self, i: usize, directive: Directive) -> bool {
+        match directive {
+            Directive::Marker | Directive::Run | Directive::Reject => false,
+            Directive::Measure => self.measurements.contains(&i),
+            Directive::Execute(_) => i == self.index || Some(i) == self.window,
+            Directive::Configure => true,
         }
     }
 }
 
 impl BatchPlan {
     fn build(cards: Cards, opts: &Options) -> Result<Self> {
-        let mut steps: Vec<Step> = vec![];
+        let mut steps: Vec<AnalysisPlan> = vec![];
         let mut sites = BTreeMap::new();
-        let has_run = cards.lines.iter().any(|line| line.text == cards::RUN);
-        let commands = if has_run {
+        let directives: Vec<_> = cards
+            .lines
+            .iter()
+            .map(|line| Directive::line(&line.text))
+            .collect();
+        let has_run = directives.iter().any(|d| matches!(d, Directive::Run));
+        let commands = if !cards.control_blocks.is_empty() {
             control::command_sites(&cards)?
         } else {
             BTreeSet::new()
         };
         let mut declared = Vec::new();
         for (i, line) in cards.lines.iter().enumerate() {
-            if let Some(kind) = Analysis::parse(cards::split(&line.text).0) {
+            if let Directive::Execute(kind) = directives[i] {
                 if !site(line).is_some_and(|s| commands.contains(&s)) {
                     declared.push((kind, i));
                 }
@@ -293,29 +317,53 @@ impl BatchPlan {
         let mut active: Option<usize> = None;
         for (index, line) in cards.lines.iter().enumerate() {
             let (cmd, args) = cards::split(&line.text);
-            if line.text == cards::RUN {
-                if declared.is_empty() {
-                    return Err(".control run requires a deck analysis".into());
+            let in_control = site(line).is_some_and(|s| commands.contains(&s));
+            match directives[index] {
+                Directive::Run => {
+                    if declared.is_empty() {
+                        return Err(crate::front::located(
+                            line,
+                            ".control run requires a deck analysis",
+                        )
+                        .into());
+                    }
+                    steps.extend(declared.iter().map(|&(kind, i)| AnalysisPlan::new(kind, i)));
                 }
-                steps.extend(declared.iter().map(|&(kind, i)| Step::new(kind, i)));
-            } else if let Some(kind) = Analysis::parse(cmd) {
-                if has_run && !site(line).is_some_and(|s| commands.contains(&s)) {
+                Directive::Execute(kind) => {
+                    if has_run && !in_control {
+                        continue;
+                    }
+                    steps.push(AnalysisPlan::new(kind, index));
+                }
+                Directive::Measure => {
+                    let target = cards::lowercase(cards::split(args).0);
+                    if in_control {
+                        let Some(step) = active.map(|i| &mut steps[i]) else {
+                            let reason = ".control meas must follow run or a matching analysis";
+                            return Err(crate::front::located(line, reason).into());
+                        };
+                        let name = step.analysis.name();
+                        if target != name && !(target == "dc" && step.analysis == Analysis::Op) {
+                            let reason = format!(".control meas {target} must follow a matching analysis, active plot is {name}");
+                            return Err(crate::front::located(line, reason).into());
+                        }
+                        step.measurements.push(index);
+                    } else {
+                        global.push((index, target));
+                    }
                     continue;
                 }
-                steps.push(Step::new(kind, index));
-            } else {
-                if matches!(cards::lowercase(cmd).as_ref(), ".meas" | ".measure") {
-                    if let Some(i) = active
-                        .filter(|_| site(line).is_some_and(|s| cards.control_sites.contains(&s)))
-                    {
-                        steps[i].measurements.push(index);
-                    } else {
-                        global.push((index, cards::lowercase(cards::split(args).0)));
-                    }
+                Directive::Reject => {
+                    let reason = format!(
+                        "unsupported batch analysis {cmd}, run separately or remove the card"
+                    );
+                    return Err(crate::front::located(line, reason).into());
                 }
-                continue;
+                Directive::Marker | Directive::Configure => continue,
             }
-            active = Some(steps.len() - 1);
+            if in_control {
+                active = Some(steps.len() - 1);
+            }
             if let Some(s) = site(line) {
                 sites.insert(s, steps.len() - 1);
             }
@@ -337,7 +385,7 @@ impl BatchPlan {
         }
         // Native Spectre cards are lowered directly into a template.
         if !cards.spectre.is_empty() {
-            let source = fs::read_to_string(&opts.file)?;
+            let source = crate::source_text::SourceText::load(&opts.file)?.text()?;
             for line in source.lines() {
                 let (head, tail) = cards::split(cards::physical_card(line, None));
                 if head.starts_with('*') {
@@ -348,32 +396,92 @@ impl BatchPlan {
                 } else {
                     format!(".{}", cards::split(tail).0)
                 };
-                if let Some(analysis) = Analysis::parse(&name) {
+                let directive = Directive::parse(&name);
+                if matches!(directive, Directive::Reject) {
+                    return Err(format!("unsupported batch analysis {name}, run separately").into());
+                }
+                if let Directive::Execute(analysis) = directive {
                     let kind = if analysis == Analysis::Dc && tail.eq_ignore_ascii_case("dc") {
                         Analysis::Op
                     } else {
                         analysis
                     };
-                    steps.push(Step::new(kind, 0));
+                    steps.push(AnalysisPlan::new(kind, 0));
                 }
             }
         }
         if steps.is_empty() {
-            return Err("no analysis declared (expected .op, .dc, .ac, .noise or .tran)".into());
+            return Err(
+                "no analysis declared (expected .op, .dc, .ac, .noise, .tran, .tf, .sens or .four)"
+                    .into(),
+            );
+        }
+        let windows: Vec<_> = steps
+            .iter()
+            .filter(|s| s.analysis == Analysis::Tran)
+            .map(|s| s.index)
+            .collect();
+        let mut window = None;
+        for step in &mut steps {
+            match step.analysis {
+                Analysis::Tran => window = Some(step.index),
+                Analysis::Four => {
+                    step.window = Some(
+                        window
+                            .or_else(|| windows.first().copied())
+                            .ok_or(".four requires a .tran analysis")?,
+                    );
+                }
+                Analysis::Op
+                | Analysis::Ac
+                | Analysis::Dc
+                | Analysis::Tf
+                | Analysis::Noise
+                | Analysis::Sens => (),
+            }
         }
         Self::bind_outputs(&cards, opts, &mut steps, &sites)?;
+        let times = windows.len();
+        for step in &mut steps {
+            // An initial operating point can accompany a transient trace.
+            step.writes.retain(|dest| {
+                !(times > 0
+                    && step.analysis == Analysis::Op
+                    && matches!(
+                        dest.kind.capability(),
+                        SinkCapability::SingleTrace | SinkCapability::TimeSeries
+                    ))
+            });
+            for dest in &step.writes {
+                let axis = step.analysis.axis();
+                let valid = match dest.kind.capability() {
+                    SinkCapability::Table => true,
+                    SinkCapability::TimeSeries => axis == AxisKind::Time,
+                    SinkCapability::SingleTrace => axis == AxisKind::Time && times == 1,
+                    SinkCapability::ControlData => matches!(
+                        step.analysis,
+                        Analysis::Op | Analysis::Ac | Analysis::Dc | Analysis::Tran
+                    ),
+                };
+                if !valid {
+                    return Err(format!("cannot write .{} to {} (trace formats require .tran time_s, VCD and FST require one trace). Use RAW or CSV",step.analysis.name(),dest.request.file.display()).into());
+                }
+            }
+        }
         Ok(Self {
             inputs: cards.inputs.clone(),
             cards,
             steps,
+            directives,
             dcop: DcopCache::new(),
+            flags: opts.overrides.clone(),
         })
     }
 
     fn bind_outputs(
         cards: &Cards,
         opts: &Options,
-        steps: &mut [Step],
+        steps: &mut [AnalysisPlan],
         sites: &BTreeMap<IncludeSite, usize>,
     ) -> Result<()> {
         let writes = control::batch_writes(cards, opts.output.is_some())?;
@@ -438,7 +546,6 @@ impl BatchPlan {
     }
 
     fn execute(&mut self, report: &mut Report, plots: &mut Vec<Plot>) -> Result<()> {
-        let flags = BTreeMap::new();
         let lines = std::mem::take(&mut self.cards.lines);
         for step in &self.steps {
             let kind = step.analysis;
@@ -453,15 +560,24 @@ impl BatchPlan {
             self.cards.lines = lines
                 .iter()
                 .enumerate()
-                .filter(|(i, line)| step.includes(*i, line))
+                .filter(|(i, _)| step.includes(*i, self.directives[*i]))
                 .map(|(_, l)| l.clone())
                 .collect();
-            let mut plan = DeckPlan::new(&self.cards, &flags, None)?;
-            if kind != Analysis::Tran {
+            let mut plan = DeckPlan::new(&self.cards, &self.flags, None)?;
+            if !matches!(kind, Analysis::Tran | Analysis::Four) {
                 plan.line_domain = crate::mtline::Domain::Frequency;
+            }
+            if plan.template.point_count() > 1
+                && step
+                    .writes
+                    .iter()
+                    .any(|d| matches!(d.kind.capability(), SinkCapability::SingleTrace))
+            {
+                return Err("VCD and FST require one transient trace, use ZWF for a sweep".into());
             }
             for point in 0..plan.template.point_count() {
                 let mut deck = plan.point(point, &plan.models)?;
+                deck.saves = self.cards.saves_for(kind.name());
                 self.inputs.extend(deck.inputs.iter().cloned());
                 if kind == Analysis::Dc {
                     if let Some(axis) = &deck.dc {
@@ -470,7 +586,7 @@ impl BatchPlan {
                     deck.set_dc_start()?;
                 }
                 let mut circuit = deck.circuit()?;
-                if kind == Analysis::Tran {
+                if matches!(kind, Analysis::Tran | Analysis::Four) {
                     self.dcop.clear();
                 } else if self.steps.len() > 1 {
                     // Coordinates include the .alter ordinal. Keep unused
@@ -491,8 +607,36 @@ impl BatchPlan {
                 let mut readings = measure::start(&deck.measures, analysis, &circuit)?;
                 let mut run = Run {
                     analysis: kind.name(),
+                    coordinates: deck.coordinates.clone(),
                     ..Run::default()
                 };
+                if step.writes.is_empty()
+                    && deck.saves.requested()
+                    && matches!(
+                        kind,
+                        Analysis::Op | Analysis::Dc | Analysis::Ac | Analysis::Tran
+                    )
+                {
+                    let labels = deck.saves.selected(&deck, &circuit);
+                    if matches!(kind, Analysis::Op | Analysis::Dc) {
+                        crate::analysis::op::Signals::bind(
+                            &deck,
+                            &circuit,
+                            &[],
+                            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )?;
+                    } else {
+                        let bind = if kind == Analysis::Ac {
+                            raw::bind_ac
+                        } else {
+                            raw::bind_signal
+                        };
+                        for label in labels {
+                            bind(&deck, &circuit, &label)
+                                .map_err(|e| deck.saves.error(&label, e))?;
+                        }
+                    }
+                }
                 let start = plots.len();
                 for dest in &step.writes {
                     plots.push(Plot::new(
@@ -512,13 +656,10 @@ impl BatchPlan {
                     &mut plots[start..],
                     &mut run,
                 )?;
-                for reading in readings {
-                    let (name, value) = reading.finish()?;
-                    if !value.is_finite() {
-                        return Err(format!("non-finite measurement {name}").into());
-                    }
-                    run.measurements.push((name.into(), value));
-                }
+                run.measurements.record(&readings);
+                report
+                    .diagnostics
+                    .extend(run.measurements.diagnostics().map(str::to_owned));
                 report.runs.push(run);
             }
         }
@@ -541,25 +682,102 @@ fn solve(
             plot.samples.extend(
                 plot.nodes
                     .iter()
-                    .map(|&(p, n)| Sample::Real(read(p) - read(n))),
+                    .map(|&raw::BoundSignal(p, n, law)| Sample::Real(law.value(read(p) - read(n)))),
             );
         }
     };
     match kind {
+        Analysis::Tf => {
+            let tf = crate::analysis::transfer(deck, &circuit)?;
+            run.points = 1;
+            run.results.extend([
+                ("gain".into(), tf.gain),
+                ("rin".into(), tf.r_in),
+                ("rout".into(), tf.r_out),
+            ]);
+            for plot in plots {
+                plot.labels = run.results.iter().map(|(key, _)| key.clone()).collect();
+                plot.samples
+                    .extend(run.results.iter().map(|(_, v)| Sample::Real(*v)));
+            }
+        }
+        Analysis::Sens => {
+            let ac = deck.sens.as_ref().and_then(|s| s.sweep).is_some();
+            let result = crate::analysis::sens::solve(deck, &circuit, &BTreeMap::new(), 1, ac)?;
+            let labels: Vec<_> = result
+                .parameters
+                .iter()
+                .map(|(name, _)| crate::analysis::sens::parameter_label(deck, name))
+                .collect();
+            run.points = result.points.len();
+            for p in result.points {
+                for (name, d) in labels.iter().zip(&p.derivatives) {
+                    if let Some(hz) = p.frequency_hz {
+                        run.results.extend([
+                            (format!("real({name})@{hz}"), d.re),
+                            (format!("imag({name})@{hz}"), d.im),
+                        ]);
+                    } else {
+                        run.results.push((name.clone(), d.re));
+                    }
+                }
+                for plot in &mut *plots {
+                    if plot.labels.is_empty() {
+                        plot.labels = labels.clone();
+                    }
+                    if let Some(hz) = p.frequency_hz {
+                        plot.samples.push(Sample::Real(hz));
+                    }
+                    plot.samples.extend(p.derivatives.iter().map(|d| {
+                        if ac {
+                            Sample::Complex(d.re, d.im)
+                        } else {
+                            Sample::Real(d.re)
+                        }
+                    }));
+                }
+            }
+        }
+        Analysis::Four => {
+            let (_, stop) = deck.tran.ok_or(".four requires .tran")?;
+            let spectra =
+                crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)?;
+            for spectrum in spectra {
+                run.results
+                    .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
+                for (k, hz, amp, phase) in spectrum.harmonics() {
+                    run.points += 1;
+                    run.results.push((format!("h{k}({})", spectrum.label), amp));
+                    for plot in &mut *plots {
+                        plot.labels =
+                            vec!["amplitude".into(), "phase_deg".into(), "thd_percent".into()];
+                        plot.samples
+                            .extend([hz, amp, phase, spectrum.thd].map(Sample::Real));
+                    }
+                }
+            }
+        }
         Analysis::Tran => {
             control::transient(deck, circuit, readings, |time, read| real(&[time], read))?
         }
         Analysis::Op | Analysis::Dc => {
             let resistances = deck.resistances(&circuit)?;
-            let mut sample = |axes: &[f64], x: &[f64]| {
+            let mut sample = |axes: &[f64], x: &[f64], c: &Circuit| -> Result<()> {
                 for m in &mut *readings {
                     m.sample(axes.first().copied().unwrap_or(0.), |n| voltage(x, n));
                 }
-                real(axes, &|n| voltage(x, n));
+                run.points += 1;
+                for plot in &mut *plots {
+                    let signals = plot.bias.as_ref().ok_or("missing bias signals")?;
+                    signals.sample(c, x, &mut plot.values)?;
+                    plot.samples
+                        .extend(axes.iter().chain(&plot.values).copied().map(Sample::Real));
+                }
+                Ok(())
             };
             if kind == Analysis::Op {
                 let x = resistances.operating_point(&mut circuit, 0., None, None)?;
-                sample(&[], &x);
+                sample(&[], &x, &circuit)?;
             } else if let (Some(inner), Some(outer)) = (&deck.dc, &deck.dc2) {
                 let result = circuit.dc_sweep_nested(
                     &deck.solver_axis(inner),
@@ -569,7 +787,7 @@ fn solve(
                 for point in resistances.sweep_result(result, &circuit)? {
                     resistances.check(0., &point.x)?;
                     deck.check_swept_bias(&circuit, &point.x)?;
-                    sample(&[point.inner, point.outer], &point.x);
+                    sample(&[point.inner, point.outer], &point.x, &circuit)?;
                 }
             } else {
                 let values;
@@ -587,7 +805,7 @@ fn solve(
                     source,
                     grid,
                     &mut None,
-                    |bias, x| sample(&[bias], x),
+                    |bias, x, c| sample(&[bias], x, c),
                 )?;
             }
         }
@@ -634,9 +852,8 @@ fn solve(
                 }
                 for plot in &mut *plots {
                     plot.samples.push(Sample::Real(point.frequency_hz));
-                    plot.samples.extend(plot.nodes.iter().map(|&(p, n)| {
-                        let mut z = read(p);
-                        z -= read(n);
+                    plot.samples.extend(plot.nodes.iter().map(|signal| {
+                        let z = signal.phasor(read);
                         Sample::Complex(z.re, z.im)
                     }));
                 }
@@ -654,7 +871,10 @@ struct Plot {
     analysis: RawAnalysis,
     encoding: Encoding,
     labels: Vec<String>,
-    nodes: Vec<(Node, Node)>,
+    nodes: Vec<raw::BoundSignal>,
+    bias: Option<crate::analysis::op::Signals>,
+    values: Vec<f64>,
+    coordinates: BTreeMap<String, f64>,
     samples: Vec<Sample>,
     data: Option<raw::Plots<Cursor<Vec<u8>>>>,
 }
@@ -669,6 +889,12 @@ impl Plot {
         point: usize,
     ) -> Result<Self> {
         let (analysis, layout) = match kind {
+            Analysis::Tf => (RawAnalysis::Tf, None),
+            Analysis::Four => (RawAnalysis::Four, None),
+            Analysis::Sens => (
+                RawAnalysis::Sens(deck.sens.as_ref().and_then(|s| s.sweep).is_some()),
+                None,
+            ),
             Analysis::Noise => (RawAnalysis::Noise, None),
             Analysis::Tran => (RawAnalysis::Tran, Some(raw::Analysis::Tran)),
             Analysis::Op => (RawAnalysis::Op, Some(raw::Analysis::Op)),
@@ -693,7 +919,12 @@ impl Plot {
         let req = &dest.request;
         let mut labels = vec![];
         let mut data = None;
-        if kind == Analysis::Noise {
+        let computed = matches!(kind, Analysis::Tf | Analysis::Sens | Analysis::Four);
+        if computed {
+            if !req.all() {
+                return Err(format!("{} requires the complete result", kind.name()).into());
+            }
+        } else if kind == Analysis::Noise {
             if !req.all() || dest.kind == FileKind::Data {
                 return Err(
                     "batch noise requires the complete spectrum and does not support wrdata".into(),
@@ -714,7 +945,7 @@ impl Plot {
             labels.extend(probes.iter().map(ToString::to_string));
         } else {
             if req.all() {
-                labels.extend(raw::defaults(deck, circuit).iter().map(ToString::to_string));
+                labels = deck.saves.selected(deck, circuit);
             }
             for name in &req.vectors {
                 if !name.eq_ignore_ascii_case("all")
@@ -727,14 +958,34 @@ impl Plot {
                 }
             }
         }
-        if labels.is_empty() {
+        if labels.is_empty() && !computed {
             return Err("no signals selected for waveform output".into());
         }
-        let nodes = labels
-            .iter()
-            .filter(|_| kind != Analysis::Noise)
-            .map(|label| deck.resolve_pair(label, circuit))
-            .collect::<Result<_>>()?;
+        let mut nodes = Vec::new();
+        let mut bias = None;
+        let mut values = Vec::new();
+        if matches!(kind, Analysis::Op | Analysis::Dc) {
+            let signals = crate::analysis::op::Signals::bind(
+                deck,
+                circuit,
+                &[],
+                &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            )?;
+            labels = signals.names.clone();
+            values.resize(labels.len(), 0.);
+            bias = Some(signals);
+        } else if matches!(kind, Analysis::Tran | Analysis::Ac) {
+            for label in &mut labels {
+                let bind = if kind == Analysis::Ac {
+                    raw::bind_ac
+                } else {
+                    raw::bind_signal
+                };
+                let binding = bind(deck, circuit, label).map_err(|e| deck.saves.error(label, e))?;
+                nodes.push(binding);
+                *label = raw::Observable::parse(label)?.canonical_name();
+            }
+        }
         Ok(Self {
             file: req.file.clone(),
             kind: dest.kind,
@@ -748,6 +999,9 @@ impl Plot {
             },
             labels,
             nodes,
+            bias,
+            values,
+            coordinates: deck.coordinates.clone(),
             samples: vec![],
             data,
         })
@@ -755,10 +1009,12 @@ impl Plot {
 
     fn axes(&self) -> &'static [&'static str] {
         match self.analysis {
-            RawAnalysis::Op => &[],
+            RawAnalysis::Op | RawAnalysis::Tf | RawAnalysis::Sens(false) => &[],
             RawAnalysis::Dc(_, Some(_)) => &["source_value", "outer_value"],
             RawAnalysis::Dc(_, None) => &["source_value"],
-            RawAnalysis::Ac | RawAnalysis::Noise => &["frequency_hz"],
+            RawAnalysis::Ac | RawAnalysis::Four | RawAnalysis::Sens(true) | RawAnalysis::Noise => {
+                &["frequency_hz"]
+            }
             _ => &["time_s"],
         }
     }
@@ -771,7 +1027,7 @@ impl Plot {
     fn columns(&self) -> Vec<String> {
         let mut names: Vec<_> = self.axes().iter().map(|s| s.to_string()).collect();
         for label in &self.labels {
-            if self.analysis == RawAnalysis::Ac {
+            if matches!(self.analysis, RawAnalysis::Ac | RawAnalysis::Sens(true)) {
                 names.extend([format!("real({label})"), format!("imag({label})")]);
             } else {
                 names.push(label.clone());
@@ -847,7 +1103,7 @@ fn publish(
         writeln!(dest.file, "{}", report.json())?;
         staged.push(dest);
     }
-    for (path, mut group) in files {
+    for (path, group) in files {
         let kind = group[0].kind;
         if kind == FileKind::Raw {
             write_raw(&path, &group)?;
@@ -865,14 +1121,58 @@ fn publish(
                 }
             }
             FileKind::Csv => {
+                // Form the union once. A mixed deck may change both axes and
+                // signal names between analyses and .alter cases.
+                let coordinates = group
+                    .iter()
+                    .flat_map(|plot| plot.coordinates.keys().cloned())
+                    .collect::<BTreeSet<_>>();
+                let mut columns = coordinates.iter().cloned().collect::<Vec<_>>();
+                let mut indices = BTreeMap::new();
+                for plot in &group {
+                    for name in plot.columns() {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            indices.entry(name.clone())
+                        {
+                            entry.insert(columns.len());
+                            columns.push(name);
+                        }
+                    }
+                }
+                let (axes, signals) = columns.split_at_mut(coordinates.len());
+                crate::analysis::qualify_axes(signals, axes);
+                let header = columns
+                    .iter()
+                    .map(|s| {
+                        if s.contains([',', '"']) {
+                            format!("\"{}\"", s.replace('"', "\"\""))
+                        } else {
+                            s.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                writeln!(out, "{}", header.join(","))?;
                 for plot in group {
-                    writeln!(out, "{}", plot.columns().join(","))?;
+                    let positions = plot
+                        .columns()
+                        .iter()
+                        .map(|s| indices[s])
+                        .collect::<Vec<_>>();
+                    let mut fields = vec![None; columns.len()];
+                    for (field, k) in fields.iter_mut().zip(&coordinates) {
+                        *field = plot.coordinates.get(k).copied();
+                    }
                     plot.numeric_rows(|row| {
-                        for (i, x) in row.iter().enumerate() {
+                        for (&i, &v) in positions.iter().zip(row) {
+                            fields[i] = Some(v);
+                        }
+                        for (i, value) in fields.iter().enumerate() {
                             if i > 0 {
                                 write!(out, ",")?;
                             }
-                            write!(out, "{x}")?;
+                            if let Some(x) = value {
+                                write!(out, "{x}")?;
+                            }
                         }
                         writeln!(out)?;
                         Ok(())
@@ -880,19 +1180,30 @@ fn publish(
                 }
             }
             FileKind::Zwf | FileKind::Fst | FileKind::Vcd => {
-                // With an initial .op, export the time series to trace formats.
-                if group.iter().any(|p| p.analysis == RawAnalysis::Tran) {
-                    group.retain(|p| p.analysis == RawAnalysis::Tran);
-                }
                 if kind == FileKind::Zwf {
-                    let columns = group[0].columns();
+                    let schema = group[0].columns();
+                    let axes = group
+                        .iter()
+                        .flat_map(|p| p.coordinates.keys().cloned())
+                        .collect::<BTreeSet<_>>();
+                    let mut columns =
+                        crate::sim::waveform_labels(&axes.iter().cloned().collect::<Vec<_>>());
+                    columns.extend_from_slice(&schema[1..]);
                     let mut writer = zams_cli::xwf2::Writer::new(out, &columns)?;
                     for plot in group {
-                        if plot.columns() != columns {
+                        if plot.columns() != schema {
                             return Err("ZWF requires a common waveform schema".into());
                         }
                         writer.start_run();
-                        plot.numeric_rows(|row| Ok(writer.row(row)?))?;
+                        let mut fields = axes
+                            .iter()
+                            .map(|k| plot.coordinates.get(k).copied().unwrap_or(f64::NAN))
+                            .collect::<Vec<_>>();
+                        plot.numeric_rows(|row| {
+                            fields.truncate(axes.len());
+                            fields.extend_from_slice(row);
+                            Ok(writer.row(&fields)?)
+                        })?;
                     }
                     writer.finish()?;
                 } else {
@@ -951,8 +1262,7 @@ fn write_raw(path: &Path, group: &[&mut Plot]) -> Result<()> {
 
 fn trace(plot: &Plot, out: &mut BufWriter<fs::File>) -> Result<()> {
     use zams_cli::fst::{Kind, Writer};
-    let timed = plot.analysis == RawAnalysis::Tran;
-    let offset = usize::from(timed);
+    let offset = 1;
     let columns = plot.columns();
     let labels = &columns[offset..];
     let mut fst = if plot.kind == FileKind::Fst {
@@ -966,18 +1276,12 @@ fn trace(plot: &Plot, out: &mut BufWriter<fs::File>) -> Result<()> {
         writeln!(out, "$upscope $end\n$enddefinitions $end")?;
         None
     };
-    let mut index = 0;
     plot.numeric_rows(|row| {
-        let tick = if timed {
-            let fs = (row[0] * 1e15).round();
-            if !(0.0..u64::MAX as f64).contains(&fs) {
-                return Err("trace timestamp out of range".into());
-            }
-            fs as u64
-        } else {
-            index
-        };
-        index += 1;
+        let fs = (row[0] * 1e15).round();
+        if !(0.0..u64::MAX as f64).contains(&fs) {
+            return Err("trace timestamp out of range".into());
+        }
+        let tick = fs as u64;
         if let Some(writer) = &mut fst {
             writer.row(tick, &row[offset..])?;
         } else {

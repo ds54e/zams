@@ -5,8 +5,8 @@ mod bjt;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
 pub(crate) use diode_charge::{
-    diode_area, diode_limit, diode_tangent, junction_curvature, junction_tangent, Breakdown,
-    DepletionScale, DiodeCharge,
+    diode_area, diode_tangent, junction_curvature, junction_tangent, Breakdown, DepletionScale,
+    DiodeCharge, AVALANCHE_LIMIT,
 };
 pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod mos1;
@@ -97,6 +97,23 @@ impl LocalStamp {
         }
         Ok(())
     }
+    // Parallel copies share terminal voltages. Scale the entire local stamp
+    // after evaluating one device so derivatives obey the same law.
+    fn scale(&mut self, copies: f64) {
+        if copies != 1. {
+            for value in self
+                .f
+                .iter_mut()
+                .chain(&mut self.jf)
+                .chain(&mut self.q)
+                .chain(&mut self.jq)
+                .chain(&mut self.dq_dt)
+            {
+                *value *= copies;
+            }
+        }
+    }
+
     fn pair(&mut self, f: f64, g: f64, q: f64, c: f64) {
         self.clear(2);
         self.f.copy_from_slice(&[f, -f]);
@@ -109,6 +126,12 @@ impl LocalStamp {
 pub struct EvalFlags {
     pub limited: bool,
     pub bound_step: Option<f64>,
+}
+
+/// SPICE critical voltage for Newton trial steps and the cold DC seed.
+/// Taking logs separately also covers subnormal saturation currents.
+pub(crate) fn junction_critical(isat: f64, vt: f64) -> f64 {
+    vt * ((vt / 2f64.sqrt()).ln() - isat.ln())
 }
 
 pub(crate) fn shot_noise(current: f64) -> f64 {
@@ -132,21 +155,27 @@ pub struct PowerLaw {
 
 impl PowerLaw {
     pub(crate) fn density(self, hz: f64) -> crate::Result<f64> {
+        crate::complex::ScaledPower::from(self.pwr).density(hz, self.exp)
+    }
+}
+
+impl crate::complex::ScaledPower {
+    pub(crate) fn density(self, hz: f64, exp: f64) -> crate::Result<f64> {
         // A DC sideband is singular even when its projected power vanishes.
         if !hz.is_finite() || hz <= 0. {
             return Err(crate::error(format!(
                 "singular 1/f noise frequency {hz} Hz"
             )));
         }
-        if self.pwr == 0. {
+        if self.is_zero() {
             return Ok(0.);
         }
-        let scale = hz.powf(self.exp);
+        let scale = hz.powf(exp);
         let density = if scale.is_normal() {
-            self.pwr / scale
+            self.ratio(scale.into())
         } else {
             // The ratio can be representable even if its denominator is not.
-            (self.pwr.ln() - self.exp * hz.ln()).exp()
+            (self.ln() - exp * hz.ln()).exp()
         };
         if !density.is_finite() {
             return Err(crate::error(format!(
@@ -431,10 +460,7 @@ pub struct NonlinearDiode {
 }
 impl NonlinearDiode {
     fn current(&self, v: f64) -> (f64, f64) {
-        let knee = 40. * self.vt;
-        let z = v.min(knee) / self.vt;
-        let g = self.isat * z.exp() / self.vt;
-        let i = self.isat * z.exp_m1() + g * (v - v.min(knee));
+        let (_, i, g) = diode_tangent(v, self.isat, self.vt);
         (i, g)
     }
     pub fn new(a: Node, c: Node, isat: f64, vt: f64) -> Self {
@@ -454,7 +480,7 @@ impl DeviceEval for NonlinearDiode {
         self.isat >= 0. && self.vt > 0.
     }
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
-        knots.extend([40. * self.vt, 0.5 * self.pb]);
+        knots.push(0.5 * self.pb);
         Some(self.terminals)
     }
     fn noise_capability(&self) -> crate::NoiseCapability {
@@ -491,7 +517,7 @@ impl DeviceEval for NonlinearDiode {
         if a == b {
             return 1.;
         }
-        let critical = self.vt * (self.vt / (2f64.sqrt() * self.isat)).ln();
+        let critical = junction_critical(self.isat, self.vt);
         ((pnjlim(b, a, self.vt, critical) - a) / (b - a)).clamp(1e-12, 1.)
     }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {

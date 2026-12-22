@@ -164,13 +164,16 @@ struct Published {
     saved: Option<Box<[f64]>>,
 }
 
+#[cfg(test)]
 const MAX_AGE: u8 = 8;
 // Use 5% of the solver's default 1e-18 C charge tolerance, like the
 // native 5% current budget. These are per-device bounds.
 // Only a frozen F/Q replay omits the linear charge term. Affine hits
 // apply JQ * dv and use the native first-order remainder below.
+#[cfg(test)]
 const Q_BUDGET: f64 = 5e-20;
 
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct Dormant {
     tolerance: f64,
@@ -180,18 +183,7 @@ struct Dormant {
     age: u8,
 }
 
-fn dormant_tolerance() -> f64 {
-    static VOLTS: LazyLock<f64> = LazyLock::new(|| {
-        std::env::var("ZAMS_MX_DORMANT_UV")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.)
-            .unwrap_or(0.)
-            * 1e-6
-    });
-    *VOLTS
-}
-
+#[cfg(test)]
 fn table_cell(s: &State) -> Option<(i32, i32, i32)> {
     let body = body_cell(s)?;
     let vg = s[2] - s[3].min(0.);
@@ -202,6 +194,7 @@ fn table_cell(s: &State) -> Option<(i32, i32, i32)> {
     ))
 }
 
+#[cfg(test)]
 impl Dormant {
     fn refresh(&mut self, h: &Anchor, tolerance: f64) {
         self.tolerance = tolerance;
@@ -279,13 +272,13 @@ impl Dormant {
     }
 }
 
+#[derive(Default)]
 pub(super) struct MxHot {
     pub(super) anchor: Anchor,
     // Evaluation epochs are never reissued, even after branch rollback.
     // Zero means no certified first-order reference.
     generation: u64,
     last: Published,
-    dormant: Option<Box<Dormant>>,
 }
 
 // Published alone is not a replay key. The live solve and F/Q scratch may
@@ -328,23 +321,11 @@ impl Snapshot {
     }
 }
 
-impl Default for MxHot {
-    fn default() -> Self {
-        Self {
-            anchor: Anchor::default(),
-            generation: 0,
-            last: Published::default(),
-            dormant: (dormant_tolerance() > 0.).then(Box::default),
-        }
-    }
-}
-
 // Only a tag travels through the batch. State always belongs in the next
 // solve bank, including for residual calls (snapshots observe that history).
 #[derive(Clone, Copy)]
 pub(super) enum Prediction {
     Replay,
-    Dormant,
     Anchor,
     Taylor,
     StagedTaylor,
@@ -461,7 +442,6 @@ impl MxHot {
             },
             generation: self.generation,
             last: self.last.clone(),
-            dormant: self.dormant.clone(),
         }
     }
 
@@ -474,9 +454,6 @@ impl MxHot {
         self.forget_stamp();
         self.anchor.caps = 0;
         self.generation = 0;
-        if let Some(d) = &mut self.dormant {
-            **d = Dormant::default();
-        }
     }
 
     pub(super) fn before_write<const STAMP: bool>(
@@ -524,7 +501,6 @@ impl MxHot {
         if pins[1].to_bits() == committed[1].to_bits()
             && compatible()
             && same_state(pins, committed)
-            && self.dormant.as_ref().is_none_or(|d| d.age < MAX_AGE)
             && (!last.needs_validation || lane.finite(last))
         {
             return Ok(Prediction::Replay);
@@ -572,30 +548,8 @@ impl MxHot {
         // makes another copy of the state and Taylor coordinates.
         let step = affine_step(h, &v, prev, |state, dv, remainder| (state, dv, remainder));
         let (state, dv, remainder) = step.as_ref().map_err(|&miss| miss)?;
-        let Some(remainder) = *remainder else {
+        if remainder.is_none() {
             return anchor(lane.storage, state);
-        };
-        if let Some(d) = &self.dormant
-            && d.tolerance > 0.
-            && compatible()
-            && last.tangent
-            && (!last.needs_validation || lane.finite(last))
-            && d.permits(
-                h,
-                (
-                    committed,
-                    lane.storage.values(l.state[current]).try_into().unwrap(),
-                ),
-                pins,
-                state,
-                dv,
-                remainder,
-            )
-        {
-            lane.storage
-                .values_mut(l.state[next])
-                .copy_from_slice(state);
-            return Ok(Prediction::Dormant);
         }
 
         // Unlimited hits borrow a zero limiter RHS. If a preceding native
@@ -814,13 +768,6 @@ impl OsdiArena {
             gmin_bits: gmin.to_bits(),
             saved: None,
         };
-        if let Some(d) = &mut h.dormant {
-            if h.last.tangent && ret & RET_ANCHOR_HIT == 0 {
-                d.refresh(&h.anchor, dormant_tolerance());
-            }
-            d.age = 0;
-            d.origin.copy_from_slice(self.storage.values(l.solve[next]));
-        }
     }
 
     pub(super) fn mx_publish(
@@ -845,17 +792,12 @@ impl OsdiArena {
         let anchor = &h.anchor;
         let last = &mut h.last;
         let event = match out {
-            Prediction::Replay | Prediction::Dormant => {
+            Prediction::Replay => {
                 last.needs_validation = false;
                 if let Some(saved) = last.saved.take() {
                     self.storage
                         .values_mut(residual_pair(l))
                         .copy_from_slice(&saved);
-                }
-                if let Some(d) = &mut h.dormant
-                    && (matches!(out, Prediction::Dormant) || d.age != 0)
-                {
-                    d.age += 1;
                 }
                 RET_DORMANT_EXACT
             }
@@ -894,10 +836,6 @@ impl OsdiArena {
                     gmin_bits: anchor.gmin.to_bits(),
                     saved: None,
                 };
-                if let Some(d) = &mut h.dormant {
-                    d.age = 0;
-                    d.origin.copy_from_slice(self.storage.values(l.solve[next]));
-                }
                 event
             }
         };

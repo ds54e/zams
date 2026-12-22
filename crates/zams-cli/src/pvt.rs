@@ -365,8 +365,8 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
         )?;
         let mut flags = BTreeMap::new();
         for (key, value) in &corner.options {
-            if matches!(key.as_str(), "--temp" | "--set") {
-                crate::collect_override(&mut flags, key.clone(), value);
+            if matches!(key.as_str(), "--temp" | "--set" | "--osdi") {
+                crate::collect_override(&mut flags, key.clone(), value)?;
             } else {
                 flags.insert(key.clone(), value.clone());
             }
@@ -408,8 +408,8 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
         for (flag, value) in &corner.options {
             match flag.as_str() {
                 "--osdi" => {
-                    for path in value.split(',') {
-                        inputs.insert(Path::new(path.trim()).canonicalize()?);
+                    for path in crate::osdi_paths(value) {
+                        inputs.insert(Path::new(path).canonicalize()?);
                     }
                 }
                 "--parasitics" | "--vams" | "--typed-vams" | "--restart" | "--restore" => {

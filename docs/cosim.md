@@ -252,6 +252,14 @@ options retain their original checkpoint identities.
 
 ## Derived clocks and restore
 
+Celox and Veryl start digital input history at `X`. Under the IEEE 1800
+four-state edge rules, the first drive to `0` is a falling edge and the
+first drive to `1` is a rising edge. A transition from `Z` to a known
+level follows the same rule. A change from `0` to `X` or `Z` is rising,
+and from `1` to `X` or `Z` is falling. Moving between `X` and `Z` or holding
+a level produces neither edge. This applies to clocks and asynchronous
+resets on the first sample.
+
 Celox delivers coincident top-level edges together. It can also run internal
 clocks that its event plans derive from these edges, such as a register
 divider. Drive asynchronous resets through scalar top-level inputs. An
@@ -297,9 +305,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.15.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.15.1
   with:
-    version: v0.15.0
+    version: v0.15.1
     cosim-runners: 'true'
 ```
 

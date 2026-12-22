@@ -134,11 +134,21 @@ impl DigitalBackend for VerylBackend {
 }
 
 impl TypedBackend for VerylBackend {
-    fn settle_typed(&mut self, levels: &[LogicVector], _: Option<&[LogicVector]>) -> Result<()> {
+    fn settle_typed(
+        &mut self,
+        levels: &[LogicVector],
+        previous: Option<&[LogicVector]>,
+    ) -> Result<()> {
         for input in &self.inputs {
             let pin = input.index;
             let (a, b) = levels[pin].planes();
             if b[0] != 0 && !input.four_state {
+                // X history precedes the first delivery. A two-state pin
+                // has no physical X representation. Every delivered value
+                // is checked at the pre-commit settle.
+                if previous.is_none() {
+                    continue;
+                }
                 return Err(
                     format!("X/Z on two-state or trigger input {}", self.ports[pin].name).into(),
                 );

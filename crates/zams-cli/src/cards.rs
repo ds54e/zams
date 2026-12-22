@@ -6,7 +6,7 @@ use crate::{
     front::{bins, parameters, psp},
     Result,
 };
-pub(crate) use control::{ControlBlock, ControlState};
+pub(crate) use control::{Analysis, ControlBlock, ControlState, Directive};
 use std::{
     borrow::Cow,
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
@@ -84,7 +84,7 @@ pub struct Cards {
     pub(crate) defer_controls: bool,
     pub(crate) control_sites: BTreeSet<IncludeSite>,
     pub has_control_output: bool,
-    pub(crate) transient_outputs: TransientOutputs,
+    pub(crate) saves: BTreeMap<String, SaveSet>,
     pub inputs: BTreeSet<PathBuf>,
     // A deferred directive may select a file already loaded at the top level.
     pub(crate) preloaded: CardCache,
@@ -371,37 +371,138 @@ impl Subckts {
 
 // Keep column order independent of the hash seed. Resolve names only after
 // the selected circuit has been built.
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct TransientOutputs {
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct SaveSet {
     pub labels: Vec<String>,
-    pub all: bool,
-    pub device: Option<String>,
+    all_voltages: bool,
+    all_currents: bool,
+    no_sub: bool,
+    pub origins: BTreeMap<String, String>,
 }
 
-impl TransientOutputs {
-    fn collect(lines: &[SpiceLine]) -> Result<Self> {
-        let mut outputs = Self::default();
-        let mut seen = HashSet::new();
+impl SaveSet {
+    pub fn requested(&self) -> bool {
+        self.has_wildcards() || !self.labels.is_empty()
+    }
+
+    pub fn has_wildcards(&self) -> bool {
+        self.all_voltages || self.all_currents || (self.no_sub && self.labels.is_empty())
+    }
+
+    fn collect(lines: &[SpiceLine]) -> Result<BTreeMap<String, Self>> {
+        let mut sets = BTreeMap::<String, Self>::new();
         for line in lines.iter().filter(|l| l.text.starts_with(OUTPUT)) {
             let (directive, args) = split(&line.text[OUTPUT.len()..]);
             let (analysis, operands) = output_operands(directive, args);
-            if !analysis.is_empty() && !analysis.eq_ignore_ascii_case("tran") {
-                continue;
-            }
-            outputs.all |= operands.is_empty();
-            let signals = parse_signals(directive, args, |label| {
-                outputs.all |= label.eq_ignore_ascii_case("all");
-                if directive == ".save" && label.starts_with('@') && outputs.device.is_none() {
-                    outputs.device = Some(crate::front::located(line, format!(".save {label}")));
+            let mut all = operands.is_empty();
+            let mut labels = Vec::new();
+            parse_signals(directive, args, |label| {
+                if label.eq_ignore_ascii_case("all") {
+                    all = true;
+                } else if label.starts_with('@') || label.contains('(') {
+                    labels.push(label.to_ascii_lowercase());
                 }
             })?;
-            for signal in signals {
-                if seen.insert(signal.clone()) {
-                    outputs.labels.push(signal.label());
+            for key in ["tran", "dc", "ac", "op"] {
+                if !analysis.is_empty() && !analysis.eq_ignore_ascii_case(key) {
+                    continue;
+                }
+                let set = sets.entry(key.into()).or_default();
+                set.all_voltages |= all;
+                set.all_currents |= all;
+                for label in &labels {
+                    set.insert(label.clone(), crate::front::located(line, directive));
                 }
             }
         }
-        Ok(outputs)
+        Ok(sets)
+    }
+
+    fn insert(&mut self, label: String, origin: String) {
+        if let Entry::Vacant(entry) = self.origins.entry(label.clone()) {
+            entry.insert(origin);
+            self.labels.push(label);
+        }
+    }
+
+    fn control_save(&mut self, vector: &str, site: &SourceLine) {
+        let label = vector.to_ascii_lowercase();
+        match label.as_str() {
+            "all" => {
+                self.all_voltages = true;
+                self.all_currents = true;
+            }
+            "allv" => self.all_voltages = true,
+            "alli" => self.all_currents = true,
+            "nosub" => self.no_sub = true,
+            _ => {
+                // Only control save accepts bare nodes and branch vectors.
+                let label = if let Some(branch) = label.strip_suffix("#branch") {
+                    format!("i({branch})")
+                } else if label.starts_with('@') || label.contains('(') {
+                    label
+                } else {
+                    format!("v({label})")
+                };
+                self.insert(label, format!("{site}: save"));
+            }
+        }
+    }
+
+    pub fn selected(&self, deck: &crate::deck::LoadedDeck, c: &zams_solve::Circuit) -> Vec<String> {
+        use crate::deck::Probe;
+        let mut labels = Vec::new();
+        let mut seen = HashSet::new();
+        let mut add = |label: String| {
+            if seen.insert(label.clone()) {
+                labels.push(label)
+            }
+        };
+        if self.has_wildcards() || self.labels.is_empty() {
+            let defaults = !self.all_voltages && !self.all_currents;
+            for probe in crate::wave::raw::defaults(deck, c) {
+                let (name, selected) = match &probe {
+                    Probe::Voltage(name) => (name, self.all_voltages),
+                    Probe::Current(name) => (name, self.all_currents),
+                    Probe::Device(_) => continue,
+                };
+                if (defaults || selected) && !(self.no_sub && name.contains('.')) {
+                    add(probe.to_string());
+                }
+            }
+        }
+        for label in &self.labels {
+            add(label.clone());
+        }
+        for (probe, _) in deck.saved_currents(c) {
+            add(probe.to_string());
+        }
+        labels
+    }
+    pub fn error(&self, label: &str, reason: impl std::fmt::Display) -> String {
+        let original = label
+            .strip_prefix("i(@")
+            .or_else(|| label.strip_prefix("v(@"))
+            .and_then(|v| v.strip_suffix(')'))
+            .map(|v| format!("@{v}"));
+        match self.origins.get(original.as_deref().unwrap_or(label)) {
+            Some(at) => format!("{at} {label}: {reason}"),
+            None => format!("{label}: {reason}"),
+        }
+    }
+}
+
+impl Cards {
+    pub(super) fn saves_for(&self, analysis: &str) -> SaveSet {
+        let mut set = self.saves.get(analysis).cloned().unwrap_or_default();
+        for (_, site, output) in &self.control.outputs {
+            if let control::Output::Save(vectors) = output {
+                for v in vectors {
+                    set.control_save(v, site);
+                }
+            }
+        }
+        set
     }
 }
 
@@ -483,7 +584,7 @@ fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::measure::
 fn parse_signals(
     directive: &str,
     args: &str,
-    mut special: impl FnMut(&str),
+    mut emit: impl FnMut(&str),
 ) -> Result<Vec<crate::measure::Signal>> {
     use crate::measure::Signal;
     let (analysis, probes) = output_operands(directive, args);
@@ -521,7 +622,7 @@ fn parse_signals(
                         !device.is_empty() && !param.is_empty() && !label.contains(['(', ')'])
                     })
             {
-                special(label);
+                emit(label);
                 continue;
             }
             if !Signal::supports(label, analysis) {
@@ -545,6 +646,7 @@ fn parse_signals(
                 &str::to_ascii_lowercase,
             )?;
             if seen.insert(signal.clone()) {
+                emit(&signal.label());
                 signals.push(signal);
             }
         }
@@ -1277,8 +1379,7 @@ impl Cards {
         {
             return Ok(());
         }
-        let outputs = self.analysis.as_deref() == Some("tran")
-            && self.lines.iter().any(|line| line.text.starts_with(OUTPUT));
+        let outputs = self.lines.iter().any(|line| line.text.starts_with(OUTPUT));
         let deferred = self.defer_controls
             || (outputs
                 && self
@@ -1287,7 +1388,7 @@ impl Cards {
                     .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if")));
         if !deferred {
             if outputs {
-                self.transient_outputs = TransientOutputs::collect(&self.lines)?;
+                self.saves = SaveSet::collect(&self.lines)?;
             }
             return Ok(());
         }
@@ -1312,12 +1413,12 @@ impl Cards {
         for point in 0..plan.point_count() {
             let mut selected = ControlState::default();
             let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
-            if self.analysis.as_deref() == Some("tran") {
-                let outputs = TransientOutputs::collect(&lines)?;
-                if point > 0 && outputs != self.transient_outputs {
+            {
+                let outputs = SaveSet::collect(&lines)?;
+                if point > 0 && outputs != self.saves {
                     return Err("conditional output cards change across sweep points".into());
                 }
-                self.transient_outputs = outputs;
+                self.saves = outputs;
             }
             for line in lines.iter().filter(|l| l.text == ".control_block") {
                 let origin = line.source.as_ref().unwrap();
@@ -1483,27 +1584,9 @@ impl CardCache {
         path: &Path,
         ready: impl FnOnce(&Arc<String>),
     ) -> std::io::Result<(Arc<String>, String)> {
-        // Let the decoder borrow a plain UTF-8 snapshot during the hash.
-        // Hash other encodings before transforming a single byte.
-        let (src, hash) = match String::from_utf8(fs::read(path)?) {
-            Ok(text) if !text.starts_with('\u{feff}') => {
-                let src = Arc::new(text);
-                ready(&src);
-                let hash = crate::compile::digest(src.as_bytes())?;
-                return Ok((src, hash));
-            }
-            Ok(mut text) => {
-                let hash = crate::compile::digest(text.as_bytes())?;
-                text.drain(..3);
-                (text, hash)
-            }
-            Err(err) => {
-                let bytes = err.into_bytes();
-                let hash = crate::compile::digest(&bytes[..])?;
-                let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-                (raw.iter().copied().map(char::from).collect(), hash)
-            }
-        };
+        let bytes = crate::source_text::SourceText::load(path)?.bytes()?;
+        let hash = crate::compile::digest(&bytes[..])?;
+        let src = crate::source_text::SourceText::decode(bytes);
         let src = Arc::new(src);
         ready(&src);
         Ok((src, hash))

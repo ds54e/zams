@@ -19,6 +19,21 @@ pub(crate) use islands::address;
 mod map;
 mod ports;
 mod profile;
+// The library keeps publish crate-private. Share its implementation with
+// the binary, which only needs the create-only primitive.
+#[path = "publish.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::duplicate_mod,
+        reason = "publish and binary integration tests share test_dir"
+    )
+)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "installer-only publication helpers")
+)]
+mod publish;
 mod recording;
 mod scalar;
 use scalar::ScalarSink;
@@ -1892,9 +1907,7 @@ impl Clock {
                 }
                 let supported = cfg!(unix) && !pipe_only;
                 if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
-                    supported
-                        && checkpoint::uses_vpi(path)
-                            .map_err(|e| format!("{}: {e}", checkpoint::DIVERGED))?
+                    supported && checkpoint::uses_vpi(path)?
                 } else {
                     supported
                 }
@@ -2307,8 +2320,7 @@ impl Session {
         let replay = flags
             .get("--restore")
             .map(|path| checkpoint::Replay::load(Path::new(path), self.vpi))
-            .transpose()
-            .map_err(|e| format!("{}: {e}", checkpoint::DIVERGED))?;
+            .transpose()?;
         let named_islands =
             !map.islands.is_empty() && replay.as_ref().is_none_or(|p| p.named_islands);
         let mut inputs = Vec::new();
@@ -2475,7 +2487,7 @@ fn exchange(
     let mut interval: Option<(Vec<f64>, Vec<AmsBoundaryEvent>)> = None;
     let mut peak_history = circuit.bridge.solver().max_history_len();
     let mut ipc_exchanges = 0_u64;
-    let mut pending_blank = false;
+    let mut pending_blank: &[u8] = b"";
     let mut advertised = false;
     // R1 checkpoints witnessed the ACK for a fixed 16-step slice.
     let fixed_slice = replay.as_ref().is_some_and(|p| p.wire.fixed_slice());
@@ -2511,18 +2523,43 @@ fn exchange(
     let mut need_canary = map.udn != 0 && !session.vpi;
     let mut answer = String::with_capacity(circuit.senses.len().max(21));
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
-        let raw = match output {
-            PeerOutput::Line(raw) => raw,
-            PeerOutput::Text(chunk) => {
-                if replay.is_none() {
-                    if pending_blank {
-                        writeln!(out)?;
-                        pending_blank = false;
-                    }
-                    out.write_all(chunk)?;
+        let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
+            if replay.is_some() {
+                // A single flipped bit in a replay tag can leave the peer
+                // waiting for stdin. Check the original bytes, never a tail.
+                let tag = b"ZAMS_COSIM ";
+                if whole_line
+                    && bytes.get(..tag.len()).is_some_and(|prefix| {
+                        prefix
+                            .iter()
+                            .zip(tag)
+                            .map(|(a, b)| (a ^ b).count_ones())
+                            .sum::<u32>()
+                            == 1
+                    })
+                    && bytes.get(tag.len()).is_some_and(u8::is_ascii_digit)
+                {
+                    return Err("damaged SV frame header".into());
                 }
                 return Ok(());
             }
+            // Generated frames start with a newline to terminate $write.
+            // Suppress just that separator, preserving DUT line endings.
+            out.write_all(pending_blank)?;
+            pending_blank = match bytes {
+                b"\n" if whole_line => b"\n",
+                b"\r\n" if whole_line => b"\r\n",
+                _ => {
+                    out.write_all(bytes)?;
+                    b""
+                }
+            };
+            Ok(())
+        };
+        let raw = match output {
+            PeerOutput::Line(raw) => raw,
+            PeerOutput::Text(line) => return dut(line, true),
+            PeerOutput::Chunk(bytes) => return dut(bytes, false),
         };
         let line = crate::digital::line_body(raw);
         let ending = if cfg!(windows) && raw.ends_with('\n') {
@@ -2532,7 +2569,7 @@ fn exchange(
         };
         if need_canary && line == "ZAMS_COSIM_UDN_V1" {
             need_canary = false;
-            pending_blank = false;
+            pending_blank = b"";
             return Ok(());
         }
         if line == "ZAMS_COSIM_RENEW_V1" {
@@ -2546,42 +2583,13 @@ fn exchange(
                     save.wire.enable_renewals(fixed_slice);
                 }
             }
-            pending_blank = false;
+            pending_blank = b"";
             return Ok(());
         }
         let Some(frame) = line.strip_prefix("ZAMS_COSIM ") else {
-            if replay.is_some() {
-                // A damaged protocol tag can leave the peer waiting for stdin.
-                // Catch a single flipped bit even in the otherwise fixed header.
-                let tag = b"ZAMS_COSIM ";
-                if line.as_bytes().get(..tag.len()).is_some_and(|prefix| {
-                    prefix
-                        .iter()
-                        .zip(tag)
-                        .map(|(a, b)| (a ^ b).count_ones())
-                        .sum::<u32>()
-                        == 1
-                }) && line
-                    .as_bytes()
-                    .get(tag.len())
-                    .is_some_and(u8::is_ascii_digit)
-                {
-                    return Err("damaged SV frame header".into());
-                }
-                return Ok(());
-            }
-            // Each generated frame begins with a newline to terminate DUT
-            // $write output. Suppress only the blank line before a frame.
-            if pending_blank {
-                writeln!(out)?;
-            }
-            pending_blank = line.is_empty();
-            if !pending_blank {
-                writeln!(out, "{line}")?;
-            }
-            return Ok(());
+            return dut(raw.as_bytes(), true);
         };
-        pending_blank = false;
+        pending_blank = b"";
         if need_canary {
             return Err("unexpected cosim frame".into());
         }
@@ -2902,16 +2910,23 @@ fn exchange(
         .into());
     }
     if replay.is_some() {
-        return Err(checkpoint::Diverged(result.err().map_or_else(
+        return Err(checkpoint::RestoreError::Diverged(result.err().map_or_else(
             || "SV stopped before the checkpoint".into(),
             |e| e.to_string(),
         ))
         .into());
     }
-    result?;
-    if pending_blank {
-        writeln!(out)?;
-    }
+    // Only the scheduler knows the outstanding deadline. Preserve both
+    // that context and the transport's typed error for callers.
+    result.map_err(|mut error| {
+        if let (Some(range), Some(eof)) =
+            (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
+        {
+            eof.at = Some(quantum.display(*range.end()));
+        }
+        error
+    })?;
+    out.write_all(pending_blank)?;
     if let Some(range) = allowed {
         return Err(format!(
             "SV stopped before exchange at {}",
@@ -3437,9 +3452,9 @@ mod tests {
         let events = dir.0.join("events");
         let w = stage.0.join("wave");
         fs::write(&w, b"recording")?;
-        fs::hard_link(&w, &wave)?;
+        publish::create_no_clobber(&w, &wave)?;
         let log = output::Output::new(output::Format::Events, events.to_str().unwrap(), false)?;
-        // Interleave a competing writer between the two publication links.
+        // Interleave a competing writer between the two publications.
         let replacement = stage.0.join("replacement");
         fs::write(&replacement, b"other writer")?;
         fs::rename(replacement, &wave)?;

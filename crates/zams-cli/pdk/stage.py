@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -164,6 +165,34 @@ def build():
     return sha(dest)
 
 
+def sky_cards(path, cells):
+    # Certification trees omit most devices referenced by all.spice. Keep
+    # global cards (including their continuation lines) verbatim, and only
+    # follow includes belonging to the staged families. LOD is staged once
+    # at the start of each corner, also for older indexes without all.spice.
+    include = re.compile(r"""^\s*\.inc(?:lude)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;]+))""", re.I)
+    keep = False
+    for line in path.read_text().splitlines():
+        words = line.partition(";")[0].lower().split()
+        if not words or words[0].startswith("*"):
+            continue
+        if words[0].startswith("+"):
+            if keep:
+                yield line
+            continue
+        keep = words[0] in (".option", ".options", ".param", ".func", ".temp", ".global")
+        match = include.match(line)
+        if match:
+            operand = Path(next(group for group in match.groups() if group is not None))
+            if operand == Path("all.spice") and path.name != "all.spice":
+                yield from sky_cards(path.parent / operand, cells)
+                continue
+            parts = operand.parts
+            keep = len(parts) == 4 and parts[:2] == ("..", "cells") and parts[2] in cells
+        if keep or words[0] in (".lib", ".endl"):
+            yield line
+
+
 def stage_cards():
     if kit == "sg13g2":
         for sub in ("pdk_models/ihp-sg13g2-models/models", "ihp_sg13g2/models", "models", "."):
@@ -191,15 +220,18 @@ def stage_cards():
         shutil.copyfile(src / "models/parameters/lod.spice", cards / "models/lod.spice")
         sections = {}
         active = None
-        for line in index.read_text().splitlines():
+        globals_ = []
+        for line in sky_cards(index, cells):
             words = line.partition(";")[0].lower().split()
             if len(words) == 2 and words[0] == ".lib":
                 active = words[1]
                 sections.setdefault(active, [])
             elif words[:1] == [".endl"]:
                 active = None
-            elif active and any(f"/{cell}/" in line for cell in cells):
+            elif active:
                 sections[active].append(line)
+            else:
+                globals_.append(line)
         corners = ("tt", "ss", "ff", "sf", "fs")
         if not any(corner in sections for corner in corners):
             sys.exit(f"{index}: no supported SKY130 .lib corners")
@@ -208,7 +240,7 @@ def stage_cards():
                 if corner not in sections:
                     continue
                 out.write(f".lib {corner}\n.include lod.spice\n")
-                for line in sections[corner]:
+                for line in globals_ + sections[corner]:
                     out.write(line + "\n")
                 out.write(f".endl {corner}\n")
         for cell in cells:

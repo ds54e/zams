@@ -10,10 +10,12 @@ const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
 const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
-const MX_BYPASS: &[u8; 8] = b"MXBYPAS1";
+// Preserve the V1 wire spelling for every supported adapter preset.
+const ADAPTER_BYPASS: &[u8; 8] = b"MXBYPAS1";
 const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
+const MX_RESERVED: &[u8; 12] = &[0; 12];
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
 
 enum Restore {
@@ -195,8 +197,11 @@ impl Simulator {
         if let Some(states) = &cp.limiter_states {
             w.word(LIMITER_STATES);
             w.floats(states);
-            if let Some(section) = self.circuit.encode_disk_mx(self.accepted.native.as_ref()) {
-                w.0.extend(MX_BYPASS);
+            if let Some(section) = self
+                .circuit
+                .encode_adapter_bypass(self.accepted.native.as_ref())
+            {
+                w.0.extend(ADAPTER_BYPASS);
                 w.blob(&section);
                 // Bind the bank to this exact prefix, including OSDILIM1.
                 w.word(fnv1a(FNV_OFFSET, &w.0));
@@ -227,23 +232,10 @@ impl Simulator {
             if let Some(crate::ReducedPreset::Mx { reference_max_step }) =
                 self.circuit.reduced_preset
             {
-                // Samples alone cannot reconstruct a held ladder rung or a
-                // pending switch to Gear. Keep the legacy non-MX image intact.
-                let history = &c.charge_history;
+                // V1 reserved fields for retired controller experiments.
                 w.0.extend_from_slice(MX_CONTROL);
                 w.float(reference_max_step);
-                w.flag(self.mx_ladder());
-                w.flag(*MX_PROACTIVE_DAMP);
-                w.float(history.mx.last_h);
-                w.flag(history.mx.dominant.is_some());
-                if let Some((row, score)) = history.mx.dominant {
-                    w.word(row as u64);
-                    w.float(score);
-                }
-                w.flag(history.crossing_h.is_some());
-                if let Some(h) = history.crossing_h {
-                    w.float(h);
-                }
+                w.0.extend(MX_RESERVED);
             }
         }
         w.word(context.len() as u64);
@@ -268,7 +260,13 @@ impl Simulator {
                 return Ok(false);
             };
             let base = candidate.checkpoint_key_from(core, queues);
-            Ok(finish_key(candidate, &self.config, &self.guards, base)? == expected)
+            Ok(finish_key(
+                candidate,
+                &self.config,
+                &self.guards,
+                base,
+                &candidate.solver_policy()?,
+            )? == expected)
         };
         if (prepared || circuit.channels.is_empty()) && legacy_matches(&circuit, true)? {
             return Ok((circuit, true));
@@ -544,7 +542,7 @@ impl Simulator {
             }
             *states = r.floats(states.len())?;
         }
-        let section = if let Some(rest) = r.0.strip_prefix(MX_BYPASS) {
+        let section = if let Some(rest) = r.0.strip_prefix(ADAPTER_BYPASS) {
             r.0 = rest;
             let section = r.blob()?;
             let prefix = &body[..body.len() - r.0.len()];
@@ -555,7 +553,7 @@ impl Simulator {
         } else {
             None
         };
-        let mut mx = circuit.decode_disk_mx(section)?;
+        let mut adapter = circuit.decode_adapter_bypass(section)?;
         let biases = if circuit.affine_probe_limits(self.config.condense).is_some() {
             if r.word()? != PROBE_BIASES {
                 return Err(invalid());
@@ -588,31 +586,10 @@ impl Simulator {
             else {
                 return Err(invalid());
             };
-            if reduced.is_none()
-                || r.word()? != reference_max_step.to_bits()
-                || r.flag()? != self.mx_ladder()
-                || r.flag()? != *MX_PROACTIVE_DAMP
-            {
+            if reduced.is_none() || r.word()? != reference_max_step.to_bits() {
                 return Err(error("analog checkpoint MX configuration mismatch"));
             }
-            let history = &mut c.charge_history;
-            history.mx.last_h = r.nonnegative()?;
-            if history.mx.last_h > cp.time || (!self.mx_ladder() && history.mx.last_h != 0.) {
-                return Err(invalid());
-            }
-            if r.flag()? {
-                let row = r.size()?;
-                if row >= storage || history.mx.last_h == 0. {
-                    return Err(invalid());
-                }
-                history.mx.dominant = Some((row, r.nonnegative()?));
-            }
-            if r.flag()? {
-                if !*MX_PROACTIVE_DAMP || !self.mx_adaptive_trap() || history.is_empty() {
-                    return Err(invalid());
-                }
-                history.crossing_h = Some(r.nonnegative()?);
-            }
+            r.0 = r.0.strip_prefix(MX_RESERVED).ok_or_else(invalid)?;
         }
         let context_len = r.size()?;
         if r.0.len() != context_len
@@ -628,12 +605,12 @@ impl Simulator {
             .limiter_states
             .as_ref()
             .map(|states| {
-                circuit.replay_disk_limiters(
+                circuit.replay_limiters(
                     cp.time,
                     &cp.x,
                     tral.as_ref(),
-                    states,
-                    mx.as_mut().map(|(bank, _)| bank),
+                    states.iter().copied(),
+                    adapter.as_mut().map(|state| &mut state.bank),
                 )
             })
             .transpose()?;
@@ -643,11 +620,11 @@ impl Simulator {
         // Restoring the TRAL counters clears endpoint residency. Publish
         // the restored bank only after all other cache resets.
         self.circuit.restore_tral_stats(tral_stats);
-        if let Some((mut bank, endpoint)) = mx {
-            if endpoint {
-                bank.endpoint = native.clone();
+        if let Some(mut state) = adapter {
+            if state.endpoint {
+                state.bank.endpoint = native.clone();
             }
-            self.circuit.restore_bypass(Some(&bank));
+            self.circuit.restore_bypass(Some(&state.bank));
         }
         self.accepted.native = native;
         Ok(result)
@@ -679,22 +656,30 @@ fn disk_checkpoint_binds_mx_gear_policy() -> Result<()> {
     sim.advance(0.125)?;
     let image = save(&sim)?;
     const CHILD: &str = "ZAMS_TEST_GEAR_DISK";
-    if std::env::var_os(CHILD).is_some() {
+    if crate::solve_env::test_input(CHILD).is_some() {
         let err = sim.restart_analog(std::io::stdin().lock()).unwrap_err();
         assert!(err.to_string().contains("configuration mismatch"));
         assert_eq!(save(&sim)?, image);
     } else {
-        // Flip just one process-wide switch at a time. Even the PI and
-        // fused requests on their own must bind the checkpoint.
-        for (key, enabled) in [
-            ("ZAMS_MX_CAL_GEAR", *MX_CAL_GEAR),
-            ("ZAMS_MX_GEAR_FAST_PI", *MX_GEAR_FAST_PI),
-            ("ZAMS_MX_GEAR_FUSED", *MX_GEAR_FUSED),
+        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
+        for (key, value) in [
+            (
+                "ZAMS_MX_GEAR_LTE",
+                if policy.gear_lte == zams_api::GearLte::Spice {
+                    "strict"
+                } else {
+                    "spice"
+                },
+            ),
+            (
+                "ZAMS_MX_RADIUS_UV",
+                if policy.radius_uv == 50. { "100" } else { "50" },
+            ),
         ] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, "1")
-                .env(key, if enabled { "0" } else { "1" })
+                .env(key, value)
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -934,7 +919,13 @@ fn osdi_v052_fnv_checkpoint_restores_only_the_matching_library() -> Result<()> {
         let (mut cp, tral) = sim.disk_template()?;
         let core = sim.circuit.osdi_fingerprint(|_| Some(hash)).unwrap();
         let base = sim.circuit.checkpoint_key_from(core, true);
-        let (layout, params) = finish_key(&sim.circuit, &sim.config, &sim.guards, base)?;
+        let (layout, params) = finish_key(
+            &sim.circuit,
+            &sim.config,
+            &sim.guards,
+            base,
+            &sim.circuit.solver_policy()?,
+        )?;
         assert_eq!(layout, cp.layout_hash);
         assert_ne!(params, cp.static_params_hash);
         cp.static_params_hash = params;
@@ -1383,6 +1374,75 @@ fn portable_restart_across_worker_counts_matches_uninterrupted_stages() -> Resul
                 destination.stats.rejection_reasons
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_solver_policy_field_changes_prefix_and_disk_identity() -> Result<()> {
+    use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+    use zams_api::{AdapterMode, GearLte, SolverPolicy, ZamsEnv};
+
+    let sim = Simulator::new(
+        crate::parse_netlist("R1 p 0 1\nC1 p 0 1")?,
+        Config::default(),
+        vec![],
+        false,
+    )?;
+    let keys = |policy: &SolverPolicy| -> Result<_> {
+        Ok((
+            PrefixCacheKey::compute_with_policy(&sim, 0., &PrefixInputs::default(), policy)?,
+            finish_key(
+                &sim.circuit,
+                &sim.config,
+                &sim.guards,
+                sim.circuit.checkpoint_key(true)?,
+                policy,
+            )?,
+        ))
+    };
+    // Start away from the untagged default. Otherwise the tag alone could
+    // mask a missing field. Destructuring forces a mutation for each field.
+    let env = ZamsEnv {
+        radius_uv: 42.,
+        max_step: 3.,
+        ..ZamsEnv::default()
+    };
+    let base = SolverPolicy {
+        env,
+        ..SolverPolicy::default()
+    };
+    let (prefix, disk) = keys(&base)?;
+    let check = |changed: SolverPolicy, field: &str| -> Result<()> {
+        let (p, d) = keys(&changed)?;
+        assert_ne!(p, prefix, "prefix {field}");
+        assert_ne!(d, disk, "disk {field}");
+        Ok(())
+    };
+    macro_rules! mutations {
+        ($($field:ident => $value:expr),+ $(,)?) => {{
+            let SolverPolicy { env: ZamsEnv { $($field: _),+ }, osdi_batch: _, adapter: _ } = base;
+            $(
+                let change = ZamsEnv { $field: $value, ..env };
+                check(SolverPolicy { env: change, ..base }, stringify!($field))?;
+            )+
+        }};
+    }
+    mutations! {
+        max_step => env.max_step.next_up(),
+        radius_uv => env.radius_uv.next_up(),
+        gear_lte => GearLte::Strict,
+        history_free => !env.history_free,
+        osdi_bypass => !env.osdi_bypass,
+        experimental_anchor => !env.experimental_anchor,
+        tral_local_wake => !env.tral_local_wake,
+        frozen_gate => !env.frozen_gate,
+    }
+    for adapter in [AdapterMode::Ax, AdapterMode::Mx] {
+        check(SolverPolicy { adapter, ..base }, "adapter")?;
+    }
+    for osdi_batch in [Some(false), Some(true)] {
+        check(SolverPolicy { osdi_batch, ..base }, "osdi_batch")?;
     }
     Ok(())
 }

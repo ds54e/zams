@@ -1,4 +1,4 @@
-//! Offline end-to-end tests. The fixtures are inert bytes, never loaded as code.
+//! Offline installation tests. Only locally compiled mock engines are loaded.
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -9,6 +9,8 @@ use zams_cli::pdk_install::{
     sha256_bytes, sha256_file, OsdiBundleManifest,
 };
 
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -174,6 +176,14 @@ fn python_packager_round_trip_through_cli() {
     for name in MODELS {
         fs::rename(f.src.join("osdi").join(name), f.src.join(name)).unwrap();
     }
+    let engine = native::build_dir().join("bsim4_ecl.osdi");
+    // The release packager checks the dynamic export table, even for fixtures.
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk/router_model.c"),
+        &engine,
+        &["-DMOCK_BATCH", r#"-DMODEL_NAME="bsim4_ecl""#],
+    );
+    fs::copy(engine, f.src.join("bsim4_ecl.osdi")).unwrap();
     fs::write(f.src.join("LICENSE"), "Fixture license").unwrap();
     fs::write(f.src.join("NOTICE"), "Fixture notice").unwrap();
     let dist = f.root.join("dist");
@@ -499,4 +509,292 @@ fn offline_curl_fetch_has_the_same_verification() {
     let installed = fetch_and_install_bundle(&url, &digest, &f.dest).unwrap();
     assert!(fetch_and_install_bundle(&url, &"0".repeat(64), &f.dest).is_err());
     assert_eq!(current_bundle_dir(&f.dest).unwrap(), installed);
+}
+
+impl Fixture {
+    fn cli(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(&self.root)
+            .env("HOME", &self.root)
+            .env_remove("ZAMS_OSDI_DIR")
+            .env_remove("ZAMS_CACHE_DIR")
+            .env_remove("ZAMS_OPENVAF_BIN")
+            .env_remove("ZAMS_SKY130_MODELS")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .args(args);
+        cmd
+    }
+
+    fn archive_command(&self, digest: &str) -> Command {
+        self.cli(&[
+            "pdk",
+            "install",
+            "--from-archive",
+            self.archive.to_str().unwrap(),
+            "--sha256",
+            digest,
+        ])
+    }
+
+    #[cfg(unix)]
+    fn mock_bsim(&self) -> PathBuf {
+        let file = self.src.join("osdi/bsim4_ecl.osdi");
+        success(
+            Command::new("cc")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-I../zams-osdi/tests/osdi_mock",
+                    "-DMODEL_NAME=\"bsim4_ecl\"",
+                    "tests/pdk/router_model.c",
+                    "-o",
+                ])
+                .arg(&file),
+        );
+        self.write_manifest();
+        file
+    }
+}
+
+fn success(command: &mut Command) -> String {
+    let result = command.output().unwrap();
+    assert!(result.status.success(), "{command:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn cold_home_discovers_archive_and_ignores_relative_xdg_homes() {
+    let f = Fixture::new();
+    let digest = f.pack();
+    let root = f.root.join(".local/share").join("zams/osdi");
+    let bundle = root.join(&digest);
+    success(f.archive_command(&digest).env("XDG_DATA_HOME", "relative"));
+    assert_eq!(current_bundle_dir(&root).unwrap(), bundle);
+    let doctor = ["pdk", "doctor", "--format", "json"];
+    for selected in [None, Some(root), Some(bundle.join("osdi"))] {
+        let mut cmd = f.cli(&doctor);
+        if let Some(path) = selected {
+            cmd.env("ZAMS_OSDI_DIR", path);
+        }
+        let report = success(
+            cmd.env("XDG_CACHE_HOME", "relative")
+                .env("XDG_DATA_HOME", "relative"),
+        );
+        assert!(
+            report.contains(r#""bsim4-ecl":{"descriptor":"bsim4_ecl","installed":true"#),
+            "{report}"
+        );
+        assert!(report.contains(r#""sg13g2":{"descriptor":"PSP103VA","installed":false,"status":"engine installed, model cards missing"#), "{report}");
+        for path in [
+            f.root.join(".cache").join("zams/osdi").join("pdk"),
+            bundle.join("osdi").join("bsim4_ecl.osdi"),
+            bundle.join("osdi").join("psp103.osdi"),
+        ] {
+            assert!(
+                report.contains(&zams_cli::quote_json(&path.to_string_lossy())),
+                "{report}"
+            );
+        }
+    }
+    assert!(!f.root.join("relative").exists());
+}
+
+#[test]
+fn relative_zams_overrides_fail_before_publication() {
+    let f = Fixture::new();
+    let digest = f.pack();
+    for name in ["ZAMS_OSDI_DIR", "ZAMS_CACHE_DIR", "ZAMS_OPENVAF_BIN"] {
+        for mut command in [
+            f.archive_command(&digest),
+            f.cli(&["pdk", "doctor"]),
+            f.cli(&["compile", "load.vams"]),
+            f.cli(&["op", "--netlist", "dut.sp"]),
+            f.cli(&["pdk", "install", "gf180mcu", "--from", "."]),
+        ] {
+            let result = command.env(name, "relative").output().unwrap();
+            assert!(!result.status.success(), "{result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains(&format!("{name} must be an absolute path")),
+                "{result:?}"
+            );
+        }
+    }
+    assert!(!f.root.join("relative").exists());
+    assert!(!f.root.join(".local").exists());
+}
+
+#[test]
+fn reinstall_repairs_empty_malformed_and_dangling_pointers() {
+    let f = Fixture::new();
+    let digest = f.pack();
+    let root = f.root.join(".local/share").join("zams/osdi");
+    fs::create_dir_all(&root).unwrap();
+    for old in [&b""[..], b"invalid", &[0xff], &[b'a'; 64]] {
+        fs::write(root.join("current"), old).unwrap();
+        assert!(current_bundle_dir(&root).is_err());
+        success(&mut f.archive_command(&digest));
+        assert_eq!(current_bundle_dir(&root).unwrap(), root.join(&digest));
+    }
+}
+
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
+
+#[cfg(unix)]
+#[test]
+fn cold_archive_binds_native_engine_and_selects_generation_compiler() {
+    let f = Fixture::new();
+    let file = f.mock_bsim();
+    let digest = f.pack();
+    success(&mut f.archive_command(&digest));
+    let bundle = f.root.join(".local/share/zams/osdi").join(digest);
+    fs::write(
+        f.root.join("dut.sp"),
+        "test\n.model foo nmos level=54\nVd d 0 1\nR1 d out 1\nM1 out 0 0 0 foo\n.op\n.end\n",
+    )
+    .unwrap();
+    let dc = ["dc", "--netlist", "dut.sp", "--probe", "v(out)"];
+    let reference = success(f.cli(&dc).arg("--osdi").arg(&file));
+    assert_eq!(success(&mut f.cli(&dc)), reference);
+    assert_eq!(
+        success(f.cli(&dc).env("ZAMS_OSDI_DIR", file.parent().unwrap())),
+        reference
+    );
+    // Release model archives contain no compiler. Supply a stand-in at the
+    // resolved tool location and verify both discovery and XDG fallback.
+    fs::create_dir(bundle.join("bin")).unwrap();
+    executable::write(
+        &bundle.join("bin/openvaf-r"),
+        "#!/bin/sh\necho compiled > model.osdi\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("load.vams"), "module load(inout electrical a, inout electrical b); analog begin I(a,b) <+ 1e-3 * V(a,b); end endmodule").unwrap();
+    let result = success(
+        f.cli(&["compile", "load.vams"])
+            .env("XDG_CACHE_HOME", "rel"),
+    );
+    assert!(Path::new(result.trim())
+        .starts_with(f.root.canonicalize().unwrap().join(".cache/zams/osdi")));
+    fs::write(bundle.join("osdi/bsim4_ecl.osdi"), b"changed").unwrap();
+    let bad = f.cli(&dc).output().unwrap();
+    assert!(
+        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHA-256"),
+        "{bad:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn installing_cards_does_not_pin_an_obsolete_archive_engine() {
+    let f = Fixture::new();
+    let engine = f.mock_bsim();
+    let first = f.pack();
+    success(&mut f.archive_command(&first));
+    let cards = f.root.join("cards");
+    fs::create_dir(&cards).unwrap();
+    fs::write(
+        cards.join("sm141064.ngspice"),
+        ".lib typical\n.endl typical\n",
+    )
+    .unwrap();
+    success(f.cli(&["pdk", "install", "gf180mcu", "--from"]).arg(cards));
+    // Distinct bytes in the second generation, with the same descriptor.
+    let mut bytes = fs::read(&engine).unwrap();
+    bytes.extend_from_slice(b"second");
+    fs::write(&engine, bytes).unwrap();
+    f.write_manifest();
+    let second = f.pack();
+    success(&mut f.archive_command(&second));
+    let report = success(&mut f.cli(&["pdk", "doctor", "--format", "json"]));
+    assert!(
+        report.contains(r#""gf180mcu":{"descriptor":"bsim4_ecl","installed":true"#),
+        "{report}"
+    );
+    assert!(report.contains(&sha256_file(&engine).unwrap()), "{report}");
+    assert!(!report.contains(&first), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn gf180_engine_reinstall_keeps_cards_and_reports_composite_readiness() {
+    let f = Fixture::new();
+    let engine = f.mock_bsim();
+    fs::write(
+        engine.with_added_extension("sha256"),
+        sha256_file(&engine).unwrap(),
+    )
+    .unwrap();
+    let install = |from: &Path| success(f.cli(&["pdk", "install", "gf180mcu", "--from"]).arg(from));
+    let doctor = || success(&mut f.cli(&["pdk", "doctor"]));
+    install(&f.src);
+    assert!(doctor().contains("gf180mcu (bsim4_ecl) engine installed, model cards missing"));
+    let cards = f.root.join("cards");
+    fs::create_dir(&cards).unwrap();
+    fs::write(
+        cards.join("sm141064.ngspice"),
+        ".lib typical\n.model foo nmos level=54\n.endl typical\n",
+    )
+    .unwrap();
+    install(&cards);
+    let receipt = f.root.join(".cache/zams/osdi/pdk/gf180mcu");
+    let complete = fs::read_to_string(&receipt).unwrap();
+    assert!(!complete.contains(" -"));
+    install(&f.src);
+    assert_eq!(fs::read_to_string(receipt).unwrap(), complete);
+    assert!(doctor().contains("gf180mcu (bsim4_ecl) installed"));
+}
+
+#[test]
+fn sky130_stages_foundry_globals_and_only_available_cells() {
+    let f = Fixture::new();
+    let models = f.src.join("models");
+    let stage = f.root.join("stage");
+    fs::create_dir_all(models.join("parameters")).unwrap();
+    fs::write(models.join("parameters/lod.spice"), "* LOD\n").unwrap();
+    let globals = ".option scale=1.0u\n.param\n+ offset=1e-9\n";
+    fs::write(models.join("all.spice"), format!("{globals}.include \"parameters/lod.spice\"\n.include \"../cells/absent/model.spice\"\n")).unwrap();
+    let mut lines = String::new();
+    for cell in ["nfet_01v8", "pfet_01v8"] {
+        let dir = f.src.join("cells").join(cell);
+        fs::create_dir_all(&dir).unwrap();
+        let prefix = format!("sky130_fd_pr__{cell}__");
+        for suffix in ["tt.corner", "tt.pm3", "mismatch.corner"] {
+            fs::write(dir.join(format!("{prefix}{suffix}.spice")), "* model\n").unwrap();
+        }
+        lines += &format!(".include \"../cells/{cell}/{prefix}tt.corner.spice\"\n");
+    }
+    fs::write(
+        models.join("sky130.lib.spice"),
+        format!(".lib tt\n{lines}.INCLUDE 'all.spice' ; globals\n.endl tt\n"),
+    )
+    .unwrap();
+    let object = stage.join("object/bsim4_ecl.osdi");
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::write(&object, b"offline").unwrap();
+    fs::write(
+        object.with_added_extension("sha256"),
+        sha256_file(&object).unwrap(),
+    )
+    .unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    success(
+        Command::new(python)
+            .args(["-I", "-c", include_str!("../pdk/stage.py")])
+            .arg(&f.src)
+            .arg(f.root.join("cache"))
+            .arg(&stage)
+            .args(["sky130", "bsim4_ecl.osdi", "."]),
+    );
+    let index = fs::read_to_string(stage.join("cards/models/sky130.lib.spice"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        index,
+        format!(".lib tt\n.include lod.spice\n{lines}{globals}.endl tt\n")
+    );
 }

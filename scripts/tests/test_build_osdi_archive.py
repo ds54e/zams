@@ -15,7 +15,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "build_osdi_archive.py"
-ARCHIVE = "zams-osdi-bundle-v0.15.0-linux-x86_64.tar.gz"
+ARCHIVE = "zams-osdi-bundle-v0.15.1-linux-x86_64.tar.gz"
 
 
 class OsdiArchiveTests(unittest.TestCase):
@@ -25,9 +25,12 @@ class OsdiArchiveTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.source = self.root / "compiled models"
         self.source.mkdir()
+        model = self.source / "bsim4_ecl.osdi"
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", model],
+                       input=b"#include <stdint.h>\nconst uint32_t ZAMS_OSDI_MX_HOT_V1 = 1;\nvoid ZAMS_OSDI_EVAL_BATCH_V1(void) {}", check=True)
         self.files = {
             "psp103.osdi": b"PSP103\x00\xff",
-            "bsim4_ecl.osdi": b"BSIM4\x00",
+            "bsim4_ecl.osdi": model.read_bytes(),
             "bsim3v3.osdi": b"BSIM3\x00",
             "NOTICE": b"Model notices\n",
             "LICENSE": b"Model terms\n",
@@ -55,7 +58,7 @@ class OsdiArchiveTests(unittest.TestCase):
         (self.source / "unrelated.osdi").write_bytes(b"unrelated")
         for name in self.files:
             os.utime(self.source / name, (123, 123))
-        first = self.build("first", "--verify-reproducible", "--version", "v0.15.0")
+        first = self.build("first", "--verify-reproducible", "--version", "v0.15.1")
         for name in self.files:
             os.utime(self.source / name, (1700000000, 1700000000))
             (self.source / name).chmod(0o755)
@@ -84,7 +87,7 @@ class OsdiArchiveTests(unittest.TestCase):
         manifest = json.loads(data)
         entries = manifest.pop("entries")
         self.assertEqual(manifest, {"schema": "zams.osdi-bundle/1", "target": "linux-x86_64",
-                                    "version": "v0.15.0"})
+                                    "version": "v0.15.1"})
         self.assertEqual([e["name"] for e in entries], sorted(self.files))
         for item in entries:
             self.assertEqual(set(item), {"name", "size_bytes", "sha256", "license", "upstream_source"})
@@ -118,6 +121,34 @@ class OsdiArchiveTests(unittest.TestCase):
             with self.subTest(name=name):
                 changed = {**files, name: bytes([data[0] ^ 1]) + data[1:]}
                 self.cli("--check-bundle", self.repack(changed), error="manifest mismatch")
+
+    def test_batch_export_required_even_with_matching_digests(self):
+        name = "bsim4_ecl.osdi"
+        symbol = "ZAMS_OSDI_EVAL_BATCH_V1"
+        manifest = json.loads((self.build().parent / "manifest.json").read_bytes())
+        # A data string and a similarly named function must not count as an export.
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", self.source / name],
+                       input=f'char hint[] = "{symbol}"; void {symbol}_old(void) {{}}'.encode(),
+                       check=True)
+        data = (self.source / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        self.build(error=symbol)
+        entry = next(e for e in manifest["entries"] if e["name"] == name)
+        entry.update(sha256=digest, size_bytes=len(data))
+        encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+        archive = self.repack({**self.files, name: data, "manifest.json": encoded})
+        self.cli("--check-bundle", archive, error=symbol)
+
+        (self.root / "osdi").mkdir()
+        (self.root / "osdi" / name).write_bytes(data)
+        (self.root / "pdk_manifest.json").write_text(json.dumps({"osdi_libraries": [
+            {"file": name, "sha256": digest, "descriptors": [{"name": "bsim4_ecl"}]}
+        ]}))
+        verify = SCRIPT.parents[1] / "crates/zams-cli/pdk/verify_manifest.py"
+        result = subprocess.run([sys.executable, verify, self.root, name],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(symbol, result.stderr)
 
     def test_rejects_invalid_manifest(self):
         data = (self.build().parent / "manifest.json").read_bytes()
@@ -170,7 +201,7 @@ class OsdiArchiveTests(unittest.TestCase):
 
     def test_rejects_invalid_inputs(self):
         self.build("dist", "--target", "../escape", error="invalid target")
-        self.build("dist", "--version", "v0.15.0/../../escape", error="invalid version")
+        self.build("dist", "--version", "v0.15.1/../../escape", error="invalid version")
         notice = self.source / "NOTICE"
         notice.write_bytes(b"")
         self.build(error="empty file")

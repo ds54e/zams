@@ -1,4 +1,6 @@
 //! Time, boundary protocol and deterministic test support for zams.
+pub mod env;
+pub use env::{AdapterMode, GearLte, SolverPolicy, ZamsEnv};
 pub mod manifest;
 #[cfg(test)]
 pub mod mock;

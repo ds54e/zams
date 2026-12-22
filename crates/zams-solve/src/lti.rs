@@ -839,10 +839,10 @@ impl Circuit {
                         let SweepLane { lu, work, scattering, .. } = lane;
                         let h = scratch.solve(lu, matrix.noise_tails(hz), &selector, work)?;
                         let transfer =
-                            |p, n| noise_weight(h, p).difference(noise_weight(h, n)).norm2();
+                            |p, n| noise_weight(h, p).difference(noise_weight(h, n)).power();
                         let mut contributions = Vec::new();
                         let mut contribute = |p, n, density| {
-                            let power = density * transfer(p, n);
+                            let power = transfer(p, n).weighted(density).value();
                             if top_k != 0 {
                                 contributions.push((contributions.len(), power));
                             }
@@ -852,7 +852,21 @@ impl Circuit {
                             .iter()
                             .map(|src| Ok(contribute(src.p, src.n, src.density(hz)?)))
                             .sum::<Result<f64>>()?;
-                        power = if scalar {
+                        // The streaming native kernel materializes |H|². Use it only
+                        // when every possible row difference can be squared directly.
+                        let (scalar_tapes, scalar_rows);
+                        let (native, rows) = if scalar && chunk_len != usize::MAX
+                            && !h.iter().all(ComplexSum::direct_power_range)
+                        {
+                            scalar_tapes = circuit.record_noise_tapes(bias, chunk, workers)?;
+                            scalar_rows = scalar_tapes.iter().flat_map(|tape| tape.sources())
+                                .map(|(_, p, n)| (circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)))
+                                .collect::<Vec<_>>();
+                            (&scalar_tapes, &scalar_rows)
+                        } else {
+                            (&native, &rows)
+                        };
+                        power = if scalar && native.is_empty() {
                             circuit.native_noise_power(power, bias, hz, |r| {
                                 noise_weight(h, circuit.noise_tape_row(r))
                             })?
@@ -890,12 +904,12 @@ impl Circuit {
                         if !power.is_finite() {
                             return Err(error(format!("non-finite output noise PSD at {hz} Hz")));
                         }
-                        if !gain2.is_finite() || gain2 <= 0. {
+                        if !gain2.is_positive_finite() {
                             return Err(error(format!(
                                 "undefined noise input referral at {hz} Hz: zero or non-finite gain from {source}"
                             )));
                         }
-                        let input_psd = power / gain2;
+                        let input_psd = crate::complex::ScaledPower::from(power).ratio(gain2);
                         if !input_psd.is_finite() {
                             return Err(error(format!(
                                 "non-finite noise input referral for {source} at {hz} Hz"
@@ -1145,7 +1159,7 @@ impl Circuit {
                 ));
             }
             let gain = crate::voltage(current, src.p) - crate::voltage(current, src.n);
-            power += src.white * gain * gain;
+            power += Z::new(gain, 0.).power().weighted(src.white).value();
         }
         Ok(power + self.native_phase_noise_power(t, bias, current)?)
     }
@@ -1519,13 +1533,22 @@ mod tests {
                 baseline_sweep(&matrix, &grid, workers, |hz, lane| {
                     let factor = lane.lu.noise_factor(matrix.noise_tails(hz));
                     let h = factor.refined_adjoint(&selector, &mut lane.work)?;
-                    let gain = |p, n| noise_weight(&h, p).difference(noise_weight(&h, n)).norm2();
+                    let gain = |p, n| noise_weight(&h, p).difference(noise_weight(&h, n)).power();
                     let power = sources
                         .iter()
-                        .map(|s| Ok((s.white + s.flicker.density(hz)?) * gain(s.p, s.n)))
+                        .map(|s| {
+                            Ok(gain(s.p, s.n)
+                                .weighted(s.white + s.flicker.density(hz)?)
+                                .value())
+                        })
                         .sum::<Result<f64>>()?
                         + 0.;
-                    Ok([hz, power, power / gain(p, n)].map(f64::to_bits))
+                    Ok([
+                        hz,
+                        power,
+                        crate::complex::ScaledPower::from(power).ratio(gain(p, n)),
+                    ]
+                    .map(f64::to_bits))
                 })
             })
         })

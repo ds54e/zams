@@ -1415,3 +1415,151 @@ mod v2 {
         Ok(())
     }
 }
+
+#[test]
+fn table_9_2_all_four_state_transitions() {
+    use LogicBit::{One, Zero, X, Z};
+    use SignalEdge::{Falling, Rising};
+    let levels = [Zero, One, X, Z];
+    let pos = Some(Rising);
+    let neg = Some(Falling);
+    let table = [
+        [None, pos, pos, pos],
+        [neg, None, neg, neg],
+        [neg, pos, None, None],
+        [neg, pos, None, None],
+    ];
+    for (old, row) in levels.into_iter().zip(table) {
+        for (new, edge) in levels.into_iter().zip(row) {
+            assert_eq!(SignalEdge::between(old, new), edge, "{old:?} -> {new:?}");
+        }
+    }
+}
+
+#[test]
+fn both_transports_fire_initial_edges_once_and_preserve_masks() -> Result<()> {
+    struct Probe([Port; 2], u64);
+    impl DigitalBackend for Probe {
+        fn design_id(&self) -> &str {
+            "edge-probe"
+        }
+        fn ports(&self) -> &[Port] {
+            &self.0
+        }
+        fn settle(&mut self, _: &[u64]) -> Result<()> {
+            Ok(())
+        }
+        fn commit(&mut self, e: &Edges<'_>) -> Result<()> {
+            if e.falling(0) {
+                self.1 ^= 1;
+            }
+            if e.rising(0) {
+                self.1 ^= 2;
+            }
+            Ok(())
+        }
+        fn output(&self, _: usize) -> Result<Logic> {
+            Ok(Logic::Value(self.1))
+        }
+    }
+    impl TypedBackend for Probe {
+        fn settle_typed(&mut self, _: &[LogicVector], _: Option<&[LogicVector]>) -> Result<()> {
+            Ok(())
+        }
+        fn output_typed(&self, _: usize) -> Result<LogicVector> {
+            LogicVector::new(2, vec![self.1], vec![0])
+        }
+    }
+    let probe = || Probe([Port::input("clk", 1), Port::output("q", 2)], 0);
+    for (first, q) in [(0, 1), (1, 2)] {
+        let args = "-s Probe --event --stop 1 --a2d clk:1 --d2a q:2";
+        let mut out = Vec::new();
+        run(
+            args.split_whitespace(),
+            format!("{first}\n1\n{first}\n1\n").as_bytes(),
+            &mut out,
+            |_| Ok(probe()),
+        )?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            format!("ZAMS_COSIM 0\nZAMS_COSIM 0 {q:02b}\nZAMS_COSIM 1\nZAMS_COSIM 1 {q:02b}\n")
+        );
+
+        let mut input = Vec::new();
+        FrameV2::Require(ProtocolCapabilities {
+            four_state: true,
+            ..Default::default()
+        })
+        .write_line(&mut input)?;
+        // Held level, then 0/1 -> X, X -> Z, and Z -> 0.
+        let samples = [
+            (first, 0, q),
+            (first, 0, q),
+            (1, 1, 3),
+            (0, 1, 3),
+            (0, 0, 2),
+        ];
+        for (tick, (a, b, _)) in samples.into_iter().enumerate() {
+            FrameV2::Sense {
+                tick: tick as u64,
+                values: vec![PortValue::Logic(LogicVector::new(1, vec![a], vec![b])?)],
+            }
+            .write_line(&mut input)?;
+        }
+        let mut out = Vec::new();
+        typed::run_stream(probe(), None, None, input.as_slice(), &mut out)?;
+        let mut frames = out.as_slice();
+        assert!(matches!(
+            FrameV2::read_line(&mut frames)?,
+            Some(FrameV2::Capabilities(_))
+        ));
+        for (tick, (_, _, expected)) in samples.into_iter().enumerate() {
+            assert_eq!(
+                FrameV2::read_line(&mut frames)?,
+                Some(FrameV2::Drive {
+                    tick: tick as u64,
+                    values: vec![PortValue::Logic(LogicVector::new(
+                        2,
+                        vec![expected],
+                        vec![0]
+                    )?)]
+                })
+            );
+        }
+        assert!(frames.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_overflow_only_rejects_save_and_restore_restarts_history() -> Result<()> {
+    // 512 x 64 input bits per record cross 32 MiB in 1024 steps.
+    let session = |input: &str, out: &mut Vec<u8>| {
+        run(["-s", "Wide"], input.as_bytes(), out, |_| {
+            let mut ports: Vec<_> = (0..512).map(|i| Port::input(format!("i{i}"), 64)).collect();
+            ports.push(Port::output("q", 1));
+            Ok(Fixed(ports, Logic::Value(1)))
+        })
+    };
+    let steps = "step\n".repeat(1030);
+    let mut out = Vec::new();
+    let err = session(&format!("{steps}save_state\n"), &mut out)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("standalone checkpoint journal limit") && err.contains("1030"),
+        "{err}"
+    );
+    assert_eq!(out, "outputs q=1\n".repeat(1030).as_bytes());
+
+    out.clear();
+    session("save_state\n", &mut out)?;
+    let state = String::from_utf8(out)?;
+    let mut out = Vec::new();
+    session(&format!("{steps}restore_{state}save_state\n"), &mut out)?;
+    assert_eq!(
+        String::from_utf8(out)?,
+        "outputs q=1\n".repeat(1031) + &state
+    );
+    Ok(())
+}

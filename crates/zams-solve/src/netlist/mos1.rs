@@ -21,7 +21,7 @@ impl ModelCard {
             MosType::Nmos
         };
         let mut m = Mos1::new(kind, d, g, s, b);
-        m.gmin = builder.gmin.unwrap_or(1e-12);
+        m.gmin = builder.gmin.unwrap_or(crate::CircuitBuilder::DEFAULT_GMIN);
         if spice {
             // SPICE level 1 defaults differ from the built-in Mos1 constructor.
             m.w = 100e-6;
@@ -119,20 +119,7 @@ impl ModelCard {
         m.validate_parameters()?;
         m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
         m.asrc = params.get("as").copied().unwrap_or(0.) * scale * scale;
-        // Parallel copies add channel current, charge and leakage.
-        for value in [
-            &mut m.kp,
-            &mut m.isat,
-            &mut m.js,
-            &mut m.cox,
-            &mut m.cgso,
-            &mut m.cgdo,
-            &mut m.cgbo,
-            &mut m.cj,
-            &mut m.gmin,
-        ] {
-            *value *= copies;
-        }
+        m.multiplier = copies;
         if [m.pb, m.phi].iter().any(|v| !v.is_finite() || *v <= 0.)
             || m.tnom.is_some_and(|t| !t.is_finite() || t <= -273.15)
             || [
@@ -169,7 +156,8 @@ impl ModelCard {
                     };
                     builder.device(Box::new(crate::device::DiodeCharge::mos_junction(
                         nodes,
-                        cap * copies,
+                        copies,
+                        cap,
                         m.pb,
                         grading,
                         fc,

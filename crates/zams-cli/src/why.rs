@@ -306,7 +306,7 @@ fn inspect(
                         &list.source,
                         &list.values,
                         &mut None,
-                        |_, _| {},
+                        |_, _, _| Ok(()),
                     )?;
                 } else if let Some(sweep) = deck.dc.as_ref().filter(|_| sweep_dc) {
                     if let Some(outer) = &deck.dc2 {

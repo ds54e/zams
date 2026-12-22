@@ -12,6 +12,27 @@ The CLI checks sweep sizes before allocating the corresponding grids.
   by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
   The CLI rejects `.tran 1p 200u` before simulation.
 
+## MX solver settings
+
+`ZamsEnv` reads and validates solver overrides once per process. The MX
+preset accepts three settings. Invalid values and unknown `ZAMS_MX_*`
+names cause an error. Remove retired switches from the environment,
+even those set to zero.
+
+| Setting | Default | Accepted values |
+| --- | --- | --- |
+| `ZAMS_MX_MAX_STEP` | `6` | Positive finite multiplier of the transient step ceiling |
+| `ZAMS_MX_RADIUS_UV` | `100` | Finite, nonnegative bypass radius in microvolts |
+| `ZAMS_MX_GEAR_LTE` | `spice` | `spice` or `strict` Gear local truncation error policy |
+
+## Batch validation
+
+A `.step param` name must resolve in the deck or appear as a free parameter
+in an expression. Each SPEF `*D_NET` and DSPF `*|NET` must have a unique
+canonical name, including after SPEF `*NAME_MAP` expansion. Parallel
+resistors within one block are allowed. For sweeps, JSON records the
+coordinates of each run and CSV places the sweep axes under a single header.
+
 ## v0.11.0 performance and accuracy
 
 The [B01 benchmark](../README.md#benchmarks) measures four conversions on

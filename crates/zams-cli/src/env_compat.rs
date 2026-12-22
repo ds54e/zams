@@ -1,4 +1,6 @@
 //! CLI configuration names in lookup order. Empty values fall through.
+pub use crate::paths::{setting, ZamsPaths};
+use crate::pdk_install::ModelStore;
 use std::{
     env,
     ffi::OsString,
@@ -6,7 +8,10 @@ use std::{
 };
 
 /// Reject malformed arguments before either binary can act on a partial command.
-pub fn arguments() -> Result<Vec<String>, &'static str> {
+pub fn arguments() -> Result<Vec<String>, String> {
+    // Even commands that only hit an in-memory cache must reject relative
+    // Zams paths before dispatching or starting a child.
+    ZamsPaths::from_env()?;
     env::args_os()
         .skip(1)
         .map(|arg| {
@@ -14,7 +19,7 @@ pub fn arguments() -> Result<Vec<String>, &'static str> {
                 .into_string()
                 .map_err(|_| "arguments must be valid UTF-8")?;
             if value.trim().is_empty() {
-                return Err("empty argument");
+                return Err("empty argument".into());
             }
             Ok(value)
         })
@@ -89,34 +94,14 @@ fn absolute(name: &str, value: OsString) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn absolute_env_path(name: &str) -> Result<Option<PathBuf>, String> {
-    env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(|value| absolute(name, value))
-        .transpose()
-}
-
 pub fn is_source_root(path: &Path) -> bool {
     path.join("Cargo.toml").is_file() && path.join("crates/zams-cli/Cargo.toml").is_file()
 }
 
 pub fn osdi_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        return Ok(path.to_owned());
-    }
-    if let Some(path) = OSDI_DIR.absolute_path()? {
-        return Ok(path);
-    }
-    // Never discover a compiler from the caller's working directory.
-    let exe = env::current_exe().map_err(|e| format!("locating executable: {e}"))?;
-    let bin = exe.parent().ok_or("missing executable directory")?;
-    let root = bin
-        .ancestors()
-        .find(|p| p.ends_with("target"))
-        .and_then(Path::parent)
-        .filter(|p| is_source_root(p))
-        .unwrap_or(bin);
-    Ok(root.join("third_party/osdi"))
+    ModelStore::open(explicit)
+        .map(|store| store.bundle().to_owned())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ Cdust a b 2f
         cmd.current_dir(&deck.0)
             .args(["sim", "--netlist", "test.sp", "--preset", "mx"])
             .args(["--probe", "i(vsense)"]);
-        output(cmd.output().unwrap())
+        cmd.output().unwrap()
     };
     // Probing either drain would itself protect Cdust from replacement.
     // Only a two-terminal Cdust can pass the ramp to the sense branch.
@@ -84,10 +84,12 @@ Cdust a b 2f
         let (_, current) = csv.lines().last().unwrap().split_once(',').unwrap();
         current.parse::<f64>().unwrap()
     };
-    let default = run(None);
-    assert_eq!(run(Some("0")), default);
-    assert_eq!(final_current(&default), 0.);
-    assert!(final_current(&run(Some("1"))) > 1e-6);
+    assert_eq!(final_current(&output(run(None))), 0.);
+    for setting in ["0", "1"] {
+        let rejected = run(Some(setting));
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("ZAMS_MX_CCC_EXACT_CAPS"));
+    }
 }
 
 fn check_depth_error(src: &str, expected: &str) {
@@ -555,7 +557,7 @@ Rpath in out {8+temp}
     ));
     assert_eq!(
         single.trim(),
-        "{\"schema_version\":1,\"columns\":[\"temp\",\"source_value\",\"v(out)\"],\"rows\":[[0,1,25]\n,[8,1,49]\n]}"
+        "{\"schema_version\":1,\"columns\":[\"temp\",\"source_value\",\"v(out)\"],\"rows\":[[0,1,25]\n,[8,1,49]\n],\"measurement_runs\":[{\"index\":0,\"measurements\":{\"first\":2.5e1}},{\"index\":1,\"measurements\":{\"first\":4.9e1}}]}"
     );
 }
 
@@ -1418,7 +1420,11 @@ fn failed_recording_preserves_previous_waveform_and_library() {
             .success());
     }
     assert_eq!(fs::read_to_string(d.0.join("part.lib")).unwrap(), part);
-    assert_eq!(fs::read_to_string(d.0.join("run.wave")).unwrap(), "prior");
+    let published = fs::read(d.0.join("run.wave")).unwrap();
+    assert!(published.starts_with(zams_cli::xwf2::MAGIC));
+    let failure = d.run("sim", &["--probe", "v(missing)", "--wave-out", "run.wave"]);
+    assert!(!failure.status.success());
+    assert_eq!(fs::read(d.0.join("run.wave")).unwrap(), published);
 }
 
 #[test]
@@ -1536,16 +1542,19 @@ VZ in 0 PWL(0 0 1u 1)
 L1 in out 1u
 R1 out 0 1k
 .save v(out)
-+ v(unused)
-.probe TRAN v(unused)
++ v(out)
+.probe TRAN v(out)
 + i(vz)
 .tran 0.2u 1u",
     );
     let csv = output(d.run("sim", &[]));
-    assert_eq!(csv.lines().next(), Some("time_s,i(l1),i(vz)"));
-    assert_eq!(csv, output(d.run("sim", &["--probe", "i(l1),i(vz)"])));
+    assert_eq!(csv.lines().next(), Some("time_s,v(out),i(vz),i(l1)"));
+    assert_eq!(
+        csv,
+        output(d.run("sim", &["--probe", "v(out),i(vz),i(l1)"]))
+    );
     let last = csv.lines().last().unwrap().split(',').collect::<Vec<_>>();
-    close(last[1].parse().unwrap(), 1e-3, 2e-6);
+    close(last[3].parse().unwrap(), 1e-3, 2e-6);
     close(last[2].parse().unwrap(), -1e-3, 2e-6);
     assert!(output(d.run("sim", &["--probe", "v(out)"])).starts_with("time_s,v(out)\n"));
 }
@@ -1559,13 +1568,16 @@ VA in out 0
 R1 out 0 1k
 .op";
     let d = Deck::new(src);
-    assert_eq!(output(d.run("dc", &[])), "i(va),i(vz)\n0.002,-0.002\n");
+    assert_eq!(
+        output(d.run("dc", &[])),
+        "v(in),v(out),i(va),i(vz)\n2,2,0.002,-0.002\n"
+    );
     assert_eq!(output(d.run("op", &[])), output(d.run("dc", &[])));
     assert_eq!(output(d.run("dc", &["--probe", "v(out)"])), "v(out)\n2\n");
     d.write("test.sp", &format!("{src}\n.dc VZ 1 2 1"));
     assert_eq!(
         output(d.run("dc", &[])),
-        "source_value,i(va),i(vz)\n1,0.001,-0.001\n2,0.002,-0.002\n"
+        "source_value,v(in),v(out),i(va),i(vz)\n1,1,1,0.001,-0.001\n2,2,2,0.002,-0.002\n"
     );
 }
 
@@ -1599,7 +1611,10 @@ M2 out 0 0 0 bin rd=0
         assert!(!missing.status.success() && missing.stdout.is_empty());
         assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown OSDI instance missing"));
 
-        assert_eq!(output(d.run(cmd, &[])), "i(va),i(vz)\n0.002,-0.002\n");
+        assert_eq!(
+            output(d.run(cmd, &[])),
+            "v(in),v(out),i(va),i(vz)\n2,2,0.002,-0.002\n"
+        );
     }
 
     let conflict = d.run("dc", &["--probe", "v(out)", "--instance", "M2"]);
@@ -1695,7 +1710,10 @@ R1 a 0 1k
     let wave = ["--wave-out", "saved.xwf"];
     output(d.run("sim", &wave));
     let original = fs::read(d.0.join("saved.xwf")).unwrap();
-    output(d.run("sim", &["--wave-out", "explicit.xwf", "--probe", "i(v1)"]));
+    output(d.run(
+        "sim",
+        &["--wave-out", "explicit.xwf", "--probe", "v(a),i(v1)"],
+    ));
     assert_eq!(original, fs::read(d.0.join("explicit.xwf")).unwrap());
     d.write("test.sp", &format!("{src}\n.alter second branch\nV2 b 0 2"));
     let run = d.run("sim", &wave);
@@ -7054,7 +7072,7 @@ fn source_steps_rebind_every_point_without_stepping_same_named_parameters_or_loc
         "v2,v(out)\n1,5\n2,5\n"
     );
     let d = Deck::new(
-        "param\nV2 n 0 9\nI1 0 out 1\nR1 out 0 2\n.step param V2 list 1 2\n.step lin I1 2 1 -1",
+        "param\n.param v2=0\nV2 n 0 9\nI1 0 out 1\nR1 out 0 2\n.step param V2 list 1 2\n.step lin I1 2 1 -1",
     );
     assert_eq!(
         output(d.run("dc", &["--probe", "v(n)"])),
@@ -7330,7 +7348,7 @@ Vg g 0 0";
         &format!("{circuit}\n.dc Vg 0 1 0.5\n.meas dc missing when v(g)=1.5"),
     );
     let failed = deck.run("dc", &[]);
-    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(!failed.status.success() && !failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("measurement missing did not resolve"));
 }
 

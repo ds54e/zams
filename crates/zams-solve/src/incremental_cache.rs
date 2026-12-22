@@ -137,6 +137,15 @@ impl PrefixCacheKey {
     /// Fingerprint the initialized simulator's inputs, independent of its
     /// current solution. The prefix includes events exactly at `time`.
     pub fn compute(sim: &Simulator, time: f64, inputs: &PrefixInputs<'_>) -> Result<Self> {
+        Self::compute_with_policy(sim, time, inputs, &sim.circuit.solver_policy()?)
+    }
+
+    pub(crate) fn compute_with_policy(
+        sim: &Simulator,
+        time: f64,
+        inputs: &PrefixInputs<'_>,
+        policy: &zams_api::SolverPolicy,
+    ) -> Result<Self> {
         if !time.is_finite()
             || time < 0.
             || inputs.solver_version.is_empty()
@@ -169,7 +178,7 @@ impl PrefixCacheKey {
             }
         }
         encode_config(&sim.config, &mut w);
-        encode_policy(sim, &mut w)?;
+        encode_policy(sim, policy, &mut w)?;
         w.blob(b"circuit");
         encode_circuit(&sim.circuit, time, &mut w)?;
         w.blob(b"osdi");
@@ -308,7 +317,7 @@ impl Encoder {
     }
 }
 
-fn encode_policy(sim: &Simulator, w: &mut Encoder) -> Result<()> {
+fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encoder) -> Result<()> {
     let circuit = &sim.circuit;
     // Channel models, switches, drivers and transitions use the checkpoint
     // encoding, starting *after* the core that includes future source edges.
@@ -337,43 +346,7 @@ fn encode_policy(sim: &Simulator, w: &mut Encoder) -> Result<()> {
     } else {
         w.floats(&[]);
     }
-    // Process-level solver overrides must remain fixed for the run.
-    // MXCTRL01 carries ladder and predicted-crossing memory. Continue to
-    // reject the experimental calibrated Gear controller.
-    for name in [
-        "ZAMS_MX_LADDER_HYST",
-        "ZAMS_MX_PROACTIVE_DAMP",
-        "ZAMS_MX_CAL_GEAR",
-        "ZAMS_MX_PRED_GEAR",
-        "ZAMS_MX_SOFT_CROSSING",
-        "ZAMS_MX_CHARGE_TRTOL_MULT",
-        "ZAMS_MX_FAST_PI",
-        "ZAMS_MX_RING",
-        "ZAMS_MX_DAMP_STEPS",
-        "ZAMS_MX_GEAR_LTE",
-        "ZAMS_MX_GEAR_FAST_PI",
-        "ZAMS_MX_GEAR_FUSED",
-        "ZAMS_MX_ADAPTIVE_CHORD",
-        "ZAMS_MX_FLOW_DC_PATTERN",
-        "ZAMS_AX_FROZEN_GATE",
-        "ZAMS_MX_DORMANT_UV",
-        "ZAMS_MX_AFFINE_SCHUR",
-        "ZAMS_MX_AFFINE_UV",
-        "ZAMS_OSDI_BATCH",
-        "ZAMS_EXPERIMENTAL_ANCHOR",
-        "ZAMS_TRAL_LOCAL_WAKE",
-    ] {
-        let value = std::env::var_os(name);
-        if name == "ZAMS_MX_CAL_GEAR" && value.as_deref() == Some("1".as_ref()) {
-            return Err(error(format!(
-                "incremental cache does not support {name}=1: controller history is not serialized"
-            )));
-        }
-        w.flag(value.is_some());
-        if let Some(v) = value {
-            w.blob(v.as_encoded_bytes());
-        }
-    }
+    policy.encode(|word| w.word(word));
     Ok(())
 }
 
@@ -497,6 +470,9 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.flag(d.breakdown.is_some());
         if let Some(b) = d.breakdown {
             w.floats(&[b.bv, b.ibv]);
+            if d.copies != 1. {
+                w.floats(&[d.copies]);
+            }
         }
     }
     w.word(core.devices.len() as u64);

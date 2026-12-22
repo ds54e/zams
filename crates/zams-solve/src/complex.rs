@@ -69,7 +69,100 @@ impl Complex64 {
         Self::new(self.re, -self.im)
     }
     pub(crate) fn norm2(self) -> f64 {
-        self.re * self.re + self.im * self.im
+        self.power().value()
+    }
+
+    /// Keep the binary exponent separate until all PSD factors are applied.
+    /// Division by a power of two preserves the ordinary rounding order.
+    pub(crate) fn power(self) -> ScaledPower {
+        let square = |z: Self| z.re * z.re + z.im * z.im;
+        let direct = square(self);
+        if direct.is_normal() || self == Self::default() || !self.is_finite() {
+            return ScaledPower::from(direct);
+        }
+        let peak = self.re.abs().max(self.im.abs());
+        let scale = ScaledPower::from(peak);
+        let unit = peak / scale.fraction;
+        let z = Self::new(self.re / unit, self.im / unit);
+        ScaledPower {
+            fraction: square(z),
+            exponent: 2 * scale.exponent,
+        }
+    }
+}
+
+/// A power can require twice the exponent range of a phasor. Only the final
+/// weighted power or input-referred PSD must fit in a binary64.
+#[derive(Clone, Copy)]
+pub(crate) struct ScaledPower {
+    fraction: f64,
+    exponent: i32,
+}
+
+impl From<f64> for ScaledPower {
+    fn from(x: f64) -> Self {
+        if x == 0. || !x.is_finite() {
+            return Self {
+                fraction: x,
+                exponent: 0,
+            };
+        }
+        let (x, shift) = if x.is_subnormal() {
+            (x * (1_u64 << 52) as f64, 52)
+        } else {
+            (x, 0)
+        };
+        const EXP: u64 = 0x7ff << 52;
+        let bits = x.to_bits();
+        Self {
+            fraction: f64::from_bits((bits & !EXP) | 1_f64.to_bits()),
+            exponent: ((bits & EXP) >> 52) as i32 - 1023 - shift,
+        }
+    }
+}
+
+impl ScaledPower {
+    pub(crate) fn weighted(self, weight: f64) -> Self {
+        let w = Self::from(weight);
+        Self {
+            fraction: self.fraction * w.fraction,
+            exponent: self.exponent + w.exponent,
+        }
+    }
+
+    pub(crate) fn ratio(self, denominator: Self) -> f64 {
+        Self {
+            fraction: self.fraction / denominator.fraction,
+            exponent: self.exponent - denominator.exponent,
+        }
+        .value()
+    }
+
+    pub(crate) fn is_zero(self) -> bool {
+        self.fraction == 0.
+    }
+
+    pub(crate) fn is_positive_finite(self) -> bool {
+        self.fraction > 0. && self.fraction.is_finite()
+    }
+
+    pub(crate) fn ln(self) -> f64 {
+        self.fraction.ln() + f64::from(self.exponent) * std::f64::consts::LN_2
+    }
+
+    pub(crate) fn value(self) -> f64 {
+        if self.exponent == 0 || self.fraction == 0. || !self.fraction.is_finite() {
+            return self.fraction;
+        }
+        let normalized = Self::from(self.fraction);
+        let exponent = self.exponent + normalized.exponent;
+        let pow2 = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
+        match exponent {
+            ..=-1076 => 0_f64.copysign(self.fraction),
+            -1075..=-1023 => normalized.fraction * pow2(exponent + 1022) * f64::MIN_POSITIVE,
+            -1022..=1023 => normalized.fraction * pow2(exponent),
+            _ => f64::INFINITY.copysign(self.fraction),
+        }
     }
 }
 
@@ -177,6 +270,16 @@ impl ComplexSum {
         self.hi + self.lo
     }
 
+    // A scalar native noise stream squares differences before weighting.
+    // If every word is an integer multiple of 2^-511, every nonzero
+    // difference squares to at least MIN_POSITIVE. Four such words below
+    // 2^509 leave room for both quadratures in the sum of squares.
+    pub(crate) fn direct_power_range(&self) -> bool {
+        [self.hi.re, self.hi.im, self.lo.re, self.lo.im]
+            .into_iter()
+            .all(|x| x == 0. || (2_f64.powi(-511 + 52)..2_f64.powi(509)).contains(&x.abs()))
+    }
+
     pub fn difference(self, other: Self) -> Complex64 {
         (self.hi - other.hi) + (self.lo - other.lo)
     }
@@ -185,6 +288,31 @@ impl ComplexSum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_quadratures_preserve_subnormal_and_extreme_exponents() {
+        for e in [-700, 700] {
+            let x = 2_f64.powi(e);
+            let z = Complex64::new(x, -x);
+            let power = z.power();
+            assert_eq!(power.weighted(1. / x).value(), 2. * x);
+            assert_eq!(power.weighted(1. / x).weighted(1. / x).value(), 2.);
+            assert_eq!(ScaledPower::from(x).ratio(power), 0.5 / x);
+        }
+        let tiny = f64::from_bits(1);
+        let z = Complex64::new(tiny, 0.);
+        assert_eq!(
+            z.power()
+                .weighted(2_f64.powi(1023))
+                .weighted(2_f64.powi(51))
+                .value(),
+            tiny
+        );
+        assert_eq!(
+            Complex64::new(f64::MAX, 0.).power().weighted(0.).value(),
+            0.
+        );
+    }
 
     #[test]
     fn complex_projection_recovers_product_roundoff_in_both_quadratures() {

@@ -209,7 +209,10 @@ dc1 dc";
     assert!((doubled + 0.0113406).abs() < 1e-7, "{doubled}");
     assert!((doubled - 2. * unit).abs() < 1e-12, "{unit} {doubled}");
     assert_eq!(current("diode_area.scs", deck), doubled);
-    assert_eq!(current("diode_m.scs", &deck.replace("area", "m")), doubled);
+    // Multiplicity repeats the unit diode's gmin shunt, area does not.
+    let m_cur = current("diode_m.scs", &deck.replace("area", "m"));
+    assert!((m_cur - 2. * unit).abs() < 1e-15, "{m_cur} {unit}");
+    assert!((m_cur - doubled).abs() < 1e-12, "{m_cur} {doubled}");
 }
 
 #[test]
@@ -441,6 +444,44 @@ quit 0
         for name in ["out.dat", "x.txt", "waves"] {
             assert!(!d.0.join(name).exists());
         }
+    }
+}
+
+#[test]
+fn control_save_expands_keywords_and_deduplicates_bare_vectors() {
+    let d = Deck::new();
+    for (vectors, expected) in [
+        ("all", "v(in),v(out),v(x1.q),i(v1),i(x1.v2)"),
+        ("ALLV out", "v(in),v(out),v(x1.q)"),
+        ("alli V1#branch", "i(v1),i(x1.v2)"),
+        ("allv alli nosub out", "v(in),v(out),i(v1)"),
+        ("OUT v(out) V1#branch", "v(out),i(v1)"),
+    ] {
+        d.write(
+            "dut.sp",
+            &format!(
+                "save vectors
+V1 in 0 2
+R1 in out 1k
+.subckt cell p
+V2 q 0 1
+R2 p q 1k
+.ends
+X1 out cell
+.tran 1n 3n
+.control
+save {vectors}
+run
+.endc
+.end"
+            ),
+        );
+        let csv = success(d.cli().args(["sim", "dut.sp"]).output().unwrap());
+        assert_eq!(
+            csv.lines().next().unwrap(),
+            format!("time_s,{expected}"),
+            "{vectors}"
+        );
     }
 }
 

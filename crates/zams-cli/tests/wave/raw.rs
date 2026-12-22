@@ -209,12 +209,9 @@ fn transient_raw_defaults_follow_each_step_and_alter_topology() {
             assert!(stdout.is_empty());
             assert_eq!(plots.len(), 3);
             for (i, plot) in plots.iter().enumerate() {
-                let mut expected = vec![("time", "time")];
-                if !currents {
-                    expected.push(("v(a)", "voltage"));
-                    if i == 1 {
-                        expected.push(("v(b)", "voltage"));
-                    }
+                let mut expected = vec![("time", "time"), ("v(a)", "voltage")];
+                if i == 1 {
+                    expected.push(("v(b)", "voltage"));
                 }
                 expected.push(("i(v1)", "current"));
                 if i == 1 {
@@ -224,9 +221,7 @@ fn transient_raw_defaults_follow_each_step_and_alter_topology() {
                 assert_eq!(plot.rows.len(), 2);
                 if i == 1 {
                     for row in &plot.rows {
-                        if !currents {
-                            assert_eq!(f64::from_bits(row[2]), 2.);
-                        }
+                        assert_eq!(f64::from_bits(row[2]), 2.);
                         assert!((f64::from_bits(*row.last().unwrap()) + 0.002).abs() < 1e-12);
                     }
                 }

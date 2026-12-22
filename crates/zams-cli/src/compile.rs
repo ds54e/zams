@@ -1,5 +1,9 @@
 mod sha256;
-use crate::{deck::LibraryRequest, env_compat, osdi_dir, Result, Scratch};
+use crate::{
+    deck::LibraryRequest,
+    env_compat::{self, ZamsPaths},
+    Result, Scratch,
+};
 pub(crate) use sha256::digest;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -35,38 +39,17 @@ fn windows_tool_path(path: &str) -> Cow<'_, Path> {
 }
 
 fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
-    let path = if let Some(bin) = flags.get("--openvaf-bin") {
-        bin.into()
-    } else if let Some(dir) = flags.get("--osdi-dir") {
-        Path::new(dir).join("bin/openvaf-r")
-    } else if let Some(bin) = env_compat::OPENVAF_BIN.absolute_path()? {
-        bin
-    } else {
-        osdi_dir(None)?.join("bin/openvaf-r")
+    let dir = flags.get("--osdi-dir").map(Path::new);
+    let path = match flags.get("--openvaf-bin") {
+        Some(bin) => env_compat::executable_path(bin),
+        None => zams_cli::pdk_install::ModelStore::open(dir)?.compiler(),
     };
-    let path = env_compat::executable_path(path);
     path.canonicalize()
         .map_err(|e| format!("compiler {}: {e}", path.display()).into())
 }
 
 pub(super) fn cache_dir(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
-    if let Some(dir) = flags.get("--cache-dir") {
-        return Ok(dir.into());
-    }
-    if let Some(path) = env_compat::CACHE_DIR.absolute_path()? {
-        return Ok(path);
-    }
-    let mut base = env_compat::absolute_env_path("XDG_CACHE_HOME")?;
-    if cfg!(windows) && base.is_none() {
-        base = env_compat::absolute_env_path("LOCALAPPDATA")?;
-    }
-    let base = match base {
-        Some(path) => path,
-        None => env_compat::absolute_env_path("HOME")?
-            .ok_or("set --cache-dir or XDG_CACHE_HOME")?
-            .join(".cache"),
-    };
-    Ok(base.join("zams").join("osdi"))
+    Ok(ZamsPaths::from_env()?.cache_dir(flags.get("--cache-dir").map(Path::new))?)
 }
 
 pub(super) struct Artifact {

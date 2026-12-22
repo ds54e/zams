@@ -487,6 +487,9 @@ fn channels(actual: &Header, reference: &Header, analysis: Analysis) -> Result<V
                     match deck::Probe::parse(name)? {
                         deck::Probe::Voltage(_) => Metric::Voltage,
                         deck::Probe::Current(_) => Metric::Current,
+                        deck::Probe::Device(_) => {
+                            return Err("expected a voltage or branch probe".into())
+                        }
                     },
                 ),
                 Analysis::Noise if matches!(name.as_str(), "output_psd" | "input_psd") => {
@@ -1102,7 +1105,7 @@ impl<'a> Run<'a> {
             dt,
             stop,
         };
-        let resample = can_resample_tone(deck, &sim);
+        let resample = sim::project_algebraic(deck, &sim);
         let mut next = grid.first_index();
         let mut capture = None;
         let extra;
@@ -1237,7 +1240,7 @@ fn transient_config(
     let mut config = deck.noise_config(circuit, flags, stop)?;
     let preset = flags.get("--preset").map_or("cx", String::as_str);
     if preset != "cx" {
-        configure_reduced(preset, &mut config, circuit);
+        configure_reduced(preset, &mut config, circuit)?;
     } else {
         config.tral = Some(zams_solve::TralConfig::default());
     }
@@ -1269,7 +1272,7 @@ fn configure_reduced(
     preset: &str,
     config: &mut zams_solve::Config,
     circuit: &mut zams_solve::Circuit,
-) {
+) -> Result<()> {
     use zams_solve::ReducedPreset;
     config.step_ladder = true;
     config.reduced_step_control = true;
@@ -1283,14 +1286,11 @@ fn configure_reduced(
         circuit.tighten_initial_dc();
         if config.adaptive && config.noise_fmax.is_none() && config.white_noise_seed.is_none() {
             let reference_max_step = 4. * config.max_step;
-            config.max_step *= std::env::var("ZAMS_MX_MAX_STEP")
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v > 0.)
-                .unwrap_or(6.);
+            config.max_step *= zams_api::env::ZamsEnv::from_env()?.max_step;
             circuit.set_reduced_preset(Some(ReducedPreset::Mx { reference_max_step }));
         }
     }
+    Ok(())
 }
 
 // Bind everything needed to interpret the saved output in addition to the
@@ -1457,35 +1457,6 @@ impl PrintGrid {
             (time, time)
         }
     }
-}
-
-// Only resample networks known to have no charge, flux, delay or switch
-// history. Zero charge at one endpoint alone does not establish this.
-fn can_resample_tone(deck: &LoadedDeck, sim: &Simulator) -> bool {
-    use crate::devices::{Control, Extra};
-    sim.config.white_noise_seed.is_none()
-        && sim.circuit.max_source_frequency() > 0.
-        && deck.parasitics.is_none()
-        && deck.typed.is_empty()
-        && deck.rf.lines.is_empty()
-        && deck.nports.is_empty()
-        && deck
-            .elements()
-            .iter()
-            .all(|e| matches!(e.kind, 'r' | 'v' | 'i'))
-        && deck.extra.iter().all(|(device, _)| {
-            matches!(
-                device,
-                Extra::Behavior { td: None, .. }
-                    | Extra::Linear {
-                        control: Control::Current(_) | Control::Voltage { td: None, .. },
-                        ..
-                    }
-                    | Extra::Resistor(..)
-                    | Extra::Nodeset(..)
-                    | Extra::FileSource { .. }
-            )
-        })
 }
 
 fn simulate(
@@ -1839,7 +1810,7 @@ fn parse(args: Vec<String>) -> Result<Option<Plan>> {
     let threads = thread_counts(&flags)?;
     let osdi = flags.get("--osdi").map(String::as_str);
     if let Some(paths) = osdi {
-        for path in paths.split(',') {
+        for path in crate::osdi_paths(paths) {
             input(Path::new(path))?;
         }
     }

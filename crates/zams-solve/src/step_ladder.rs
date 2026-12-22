@@ -1182,106 +1182,81 @@ fn mx_crossing_prediction_requires_a_resolved_scalar_discharge() -> Result<()> {
 
 #[test]
 fn mx_proactive_damping_skips_one_trap_retry_and_replays() -> Result<()> {
-    const CHILD: &str = "ZAMS_TEST_PROACTIVE_CHILD";
-    let Ok(arm) = std::env::var(CHILD) else {
-        for arm in ["default", "off", "corner"] {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, arm)
-                .env_remove("ZAMS_MX_PRED_GEAR")
-                .env_remove("ZAMS_MX_RING")
-                .env_remove("ZAMS_MX_DAMP_STEPS")
-                .env_remove("ZAMS_MX_PROACTIVE_DAMP");
-            if arm == "off" {
-                cmd.env("ZAMS_MX_PROACTIVE_DAMP", "0");
-            }
-            assert!(cmd.status().unwrap().success(), "{arm}");
+    for corner in [false, true] {
+        // The drive samples are 0.1, 1.1, -0.9, 0.1. The third interval
+        // moves only 67 uV while the endpoint current reverses to -1 A.
+        let mut b = crate::CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, crate::GROUND, 1.);
+        b.capacitor(p, crate::GROUND, 1.);
+        b.ic(p, -1.9006);
+        b.smooth_current(crate::GROUND, p, |t| {
+            let omega = std::f64::consts::TAU / 3.;
+            let (sin, cos) = (omega * (t - 1.)).sin_cos();
+            let amplitude = 2. / 3_f64.sqrt();
+            (0.1 + amplitude * sin, amplitude * omega * cos)
+        });
+        if corner {
+            let drive = b.node("drive");
+            b.voltage(
+                drive,
+                crate::GROUND,
+                crate::Source::Pwl(vec![(0., 0.), (3.5, 0.), (5., 1.)]),
+            );
         }
-        return Ok(());
-    };
-    // The drive samples are 0.1, 1.1, -0.9, 0.1. The third interval
-    // moves only 67 uV while the endpoint current reverses to -1 A.
-    let mut b = crate::CircuitBuilder::new();
-    let p = b.node("p");
-    b.resistor(p, crate::GROUND, 1.);
-    b.capacitor(p, crate::GROUND, 1.);
-    b.ic(p, -1.9006);
-    b.smooth_current(crate::GROUND, p, |t| {
-        let omega = std::f64::consts::TAU / 3.;
-        let (sin, cos) = (omega * (t - 1.)).sin_cos();
-        let amplitude = 2. / 3_f64.sqrt();
-        (0.1 + amplitude * sin, amplitude * omega * cos)
-    });
-    if arm == "corner" {
-        let drive = b.node("drive");
-        b.voltage(
-            drive,
-            crate::GROUND,
-            crate::Source::Pwl(vec![(0., 0.), (3.5, 0.), (5., 1.)]),
-        );
+        let mut c = b.build()?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 1.,
+        }));
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            reduced_newton: true,
+            reduced_step_control: true,
+            errpreset: ErrPreset::Liberal,
+            initial_step: 1.,
+            min_step: 1.,
+            max_step: 1.,
+            rtol: 2.5e-4,
+            trtol: Some(1e6),
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], false)?;
+        sim.step(1.)?;
+        sim.config.min_step = 1e-12;
+        for t in [2., 3.] {
+            let step = sim.step(t)?.0;
+            assert_eq!(step.end, t);
+            assert_eq!(step.method, Method::SpiceTrap);
+        }
+        if corner {
+            let step = sim.step(4.)?.0;
+            assert_eq!(step.end, 3.5);
+            assert_eq!(step.method, Method::SpiceTrap);
+            continue;
+        }
+        let mark = sim.snapshot()?;
+        let mut reference = None;
+        for _ in 0..2 {
+            let mut timings = crate::profiling::StageTimings::default();
+            let before = sim.ringing_profile();
+            let step = timings.measure(|| sim.step(4.))?.0;
+            let after = sim.ringing_profile();
+            assert_eq!(step.method, Method::Gear2);
+            assert_eq!(after.predicted_gear - before.predicted_gear, 0);
+            assert!(after.ring_retry_newton_iters > before.ring_retry_newton_iters);
+            assert_eq!(sim.stats.rejection_reasons.ringing, 1);
+            assert_eq!(sim.stats.damping_steps, 1);
+            assert_eq!(sim.controller.damping(), 1);
+            let bits = (
+                step.end.to_bits(),
+                sim.x[p.0].to_bits(),
+                sim.trajectory_hash,
+            );
+            assert_eq!(*reference.get_or_insert(bits), bits);
+            sim.restore(&mark)?;
+        }
+        // A shorter caller stop lands before the predicted crossing.
+        assert_eq!(sim.step(3.05)?.0.method, Method::SpiceTrap);
     }
-    let mut c = b.build()?;
-    c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
-        reference_max_step: 1.,
-    }));
-    let cfg = Config {
-        method: Method::SpiceTrap,
-        reduced_newton: true,
-        reduced_step_control: true,
-        errpreset: ErrPreset::Liberal,
-        initial_step: 1.,
-        min_step: 1.,
-        max_step: 1.,
-        rtol: 2.5e-4,
-        trtol: Some(1e6),
-        ..Default::default()
-    };
-    let mut sim = Simulator::new(c, cfg, vec![], false)?;
-    sim.step(1.)?;
-    sim.config.min_step = 1e-12;
-    for t in [2., 3.] {
-        let step = sim.step(t)?.0;
-        assert_eq!(step.end, t);
-        assert_eq!(step.method, Method::SpiceTrap);
-    }
-    assert_eq!(
-        sim.controller.charge_history.crossing_h.is_some(),
-        arm != "off"
-    );
-    if arm == "corner" {
-        let step = sim.step(4.)?.0;
-        assert_eq!(step.end, 3.5);
-        assert_eq!(step.method, Method::SpiceTrap);
-        assert!(sim.controller.charge_history.crossing_h.is_none());
-        return Ok(());
-    }
-    let on = arm == "default";
-    let mark = sim.snapshot()?;
-    let mut reference = None;
-    for _ in 0..2 {
-        let mut timings = crate::profiling::StageTimings::default();
-        let before = sim.ringing_profile();
-        let step = timings.measure(|| sim.step(4.))?.0;
-        let after = sim.ringing_profile();
-        assert_eq!(step.method, Method::Gear2);
-        assert_eq!(after.predicted_gear - before.predicted_gear, u64::from(on));
-        assert_eq!(
-            after.ring_retry_newton_iters > before.ring_retry_newton_iters,
-            !on
-        );
-        assert_eq!(sim.stats.rejection_reasons.ringing, u64::from(!on));
-        assert_eq!(sim.stats.damping_steps, 1);
-        assert_eq!(sim.controller.damping(), 0);
-        assert!(sim.controller.charge_history.crossing_h.is_none());
-        let bits = (
-            step.end.to_bits(),
-            sim.x[p.0].to_bits(),
-            sim.trajectory_hash,
-        );
-        assert_eq!(*reference.get_or_insert(bits), bits);
-        sim.restore(&mark)?;
-    }
-    // A shorter caller stop lands before the predicted crossing.
-    assert_eq!(sim.step(3.05)?.0.method, Method::SpiceTrap);
     Ok(())
 }

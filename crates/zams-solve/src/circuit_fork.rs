@@ -298,6 +298,7 @@ impl Circuit {
         x: &[f64],
         tral: Option<&TralImage>,
         expected: impl Iterator<Item = f64>,
+        adapter: Option<&mut BypassSnapshot>,
     ) -> Result<crate::integrate::NativeImage> {
         self.check_disk_native()?;
         let _guard = self.transaction.lock().unwrap();
@@ -321,6 +322,10 @@ impl Circuit {
             let flags = zams_osdi::abi::ANALYSIS_TRAN;
             let gmin = self.core.gmin;
             let mut local = Vec::new();
+            let mut banks = adapter
+                .into_iter()
+                .flat_map(|bank| bank.devices.iter_mut())
+                .peekable();
             let mut expected = expected;
             let mut states = Vec::new();
             for &(i, _) in before.iter() {
@@ -333,7 +338,16 @@ impl Circuit {
                 if states.len() != arena.num_states() || states.iter().any(|v| !v.is_finite()) {
                     return Err(crate::disk_io::invalid());
                 }
-                if let Some((_, bias)) = biases.next_if(|(lane, _)| *lane == i) {
+                let bias = biases.next_if(|(lane, _)| *lane == i);
+                // A Taylor hit retains the reference threshold. Re-evaluation
+                // at the accepted bias would replace that limiter history.
+                if let Some((_, bank)) = banks.next_if(|(lane, _)| *lane == i) {
+                    arena
+                        .import_mx_limiters(bank, &states)
+                        .map_err(osdi::native_error)?;
+                    continue;
+                }
+                if let Some((_, bias)) = bias {
                     arena.eval_dae_with_gmin(bias, time, flags, gmin, false)
                 } else if let Some(anchor) = latent {
                     local.clear();
@@ -374,7 +388,7 @@ impl Circuit {
                     return Err(error("native limiter checkpoint did not replay exactly"));
                 }
             }
-            if biases.next().is_some() || expected.next().is_some() {
+            if banks.next().is_some() || biases.next().is_some() || expected.next().is_some() {
                 return Err(crate::disk_io::invalid());
             }
             Ok(arenas.native_snapshot())
@@ -670,6 +684,9 @@ impl Core {
             }
             if let Some(b) = d.breakdown {
                 params.numbers(&[d.isat, d.vt, b.bv, b.ibv]);
+                if d.copies != 1. {
+                    params.numbers(&[d.copies]);
+                }
             } else {
                 params.numbers(&[d.isat, d.vt]);
             }
@@ -769,8 +786,8 @@ impl Core {
             params.numbers(&[recipe.temp_c, recipe.gmin]);
             // Older checkpoints always used the default OSDI tolerances,
             // even when the solver itself had custom Newton tolerances.
-            if recipe.sim_tolerances != [1e-12, 1e-6] {
-                params.bytes(b"OSDI absolute tolerances");
+            if recipe.sim_tolerances != CircuitBuilder::DEFAULT_NEWTON_TOLERANCES {
+                params.bytes(b"OSDI Newton tolerances");
                 params.numbers(&recipe.sim_tolerances);
             }
             params.word(recipe.tnom_c.map_or(u64::MAX, f64::to_bits));

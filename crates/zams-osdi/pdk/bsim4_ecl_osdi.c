@@ -13,7 +13,30 @@
 #include "bsim4_ecl_shim.h"
 
 // Quasi-static D/G/S/B wrapper. Configured cards are shared read-only.
-typedef struct { IFvalue value[NP]; bool given[NP]; BSIM4model model; } Card;
+typedef struct { double mx_radius, reltol, abstol; bool ax_history_free, calibrated_defaults; } BypassOptions;
+typedef struct { IFvalue value[NP]; bool given[NP]; BSIM4model model; BypassOptions bypass; } Card;
+
+// Called only during private model setup. Each card retains its own immutable
+// tolerances, including when several decks share a loaded descriptor.
+#ifdef _MSC_VER
+__declspec(dllexport)
+#endif
+void OSDI_ZAMS_SET_BYPASS_V1(void *card,double radius_uv,uint32_t history_free,
+                             double reltol,double abstol) {
+    ((Card *)card)->bypass=(BypassOptions){
+        .mx_radius=radius_uv/1e6, .reltol=reltol, .abstol=abstol,
+        .ax_history_free=history_free!=0, .calibrated_defaults=reltol==1e-4 && abstol==1e-12
+    };
+}
+
+// Reserve 5% of the SPICE current convergence budget (ngspice 47,
+// src/spicelib/devices/bsim4/b4ld.c, current convergence checks).
+// Explicit tolerances apply to both presets. For the default pair keep
+// the calibrated MX envelope and the tighter absolute-only AX floor.
+static double current_budget(BypassOptions o,double id) {
+    const double relative=o.calibrated_defaults ? 5e-4 : o.reltol;
+    return 0.05*(o.abstol+relative*id);
+}
 enum { NS=12, NN=14, MAX_BYPASS=49 };
 // Host-owned mirror for negotiated transient batches only. The host
 // supplies 64-byte alignment and one pointer per compacted native lane.
@@ -38,7 +61,7 @@ typedef struct {
     // A residual load can overwrite every working buffer and device slope.
     double valid, caps, gmin, v[N], dv[N-1];
     double state[4], aux[NS-5], von;
-    double half_slope, vtm, mx_budget, f[N], q[N], jr[MAX_BYPASS], jq[MAX_BYPASS];
+    double half_slope, vtm, current_budget, f[N], q[N], jr[MAX_BYPASS], jq[MAX_BYPASS];
 } Reference;
 
 typedef struct { JunctionEntry slots[2]; } JunctionCache;
@@ -145,6 +168,7 @@ static double nominal_temp(OsdiSimParas *p) {
 static void setup_model(void *handle,void *card,OsdiSimParas *p,OsdiInitInfo *result) {
     *result=(OsdiInitInfo){.flags=EVAL_RET_FLAG_FATAL};
     Card *m=card;
+    OSDI_ZAMS_SET_BYPASS_V1(card,100.,1,1e-4,1e-12);
     if (!m->given[P_type]) m->value[P_type].iValue=1;
     if (!m->given[P_binunit]) m->value[P_binunit].iValue=1;
     if (!m->given[P_fnoimod]) m->value[P_fnoimod].iValue=1;
@@ -693,7 +717,7 @@ static void mirror_reference(const Instance *x,MxHot *hot,double radius) {
     if ((hot->caps&BIT_JAC)==BIT_JAC) {
         hot->half_slope=ref->half_slope;
         hot->vtm=ref->vtm;
-        hot->budget=ref->mx_budget;
+        hot->budget=ref->current_budget;
         memcpy(hot->jr,ref->jr,x->count*sizeof(double));
         memcpy(hot->jq,ref->jq,x->count*sizeof(double));
     }
@@ -701,7 +725,7 @@ static void mirror_reference(const Instance *x,MxHot *hot,double radius) {
 
 // The interior kernel already filled F, Q and JR in reference order.
 // Finish the tangent without installing any interpolated fields in h.
-static void interior_tangent(Instance *x,const MxSample *m,const MxTerms *t,bool forward) {
+static void interior_tangent(Instance *x,const MxSample *m,const MxTerms *t,bool forward,BypassOptions options) {
     Reference *ref=&((Device *)x)->ref;
     const BSIM4instance *h=&x->device;
     const double ob=h->pParam->BSIM4cgbo, gg=t->caps.BSIM4cggb+t->cgdo+t->cgso+ob;
@@ -714,7 +738,7 @@ static void interior_tangent(Instance *x,const MxSample *m,const MxTerms *t,bool
 #undef SKY_CAP
     const double scale=fabs(h->BSIM4m*h->BSIM4mult_i);
     const double id=scale*fabs(m->value.y[0]);
-    ref->mx_budget=0.05*(1e-12+5e-4*id);
+    ref->current_budget=current_budget(options,id);
     ref->vtm=h->pParam->thermal.BSIM4vtm;
     const double slope=scale*(fabs(m->dg.y[0])+fabs(m->dd.y[0])+fabs(m->db.y[0])+
         fabs(t->gbd)+fabs(t->gbs)+fabs(m->dg.y[1])+fabs(m->dd.y[1])+
@@ -725,7 +749,7 @@ static void interior_tangent(Instance *x,const MxSample *m,const MxTerms *t,bool
 // Store the scaled nonlinear slopes while the full device is available.
 // Linear access resistors have no Taylor remainder.
 static void save_reference(Instance *x,const double *v,const double *bias,
-                           const double *s,double g_min,uint32_t caps,MxHot *hot,double radius,
+                           const double *s,double g_min,uint32_t caps,MxHot *hot,BypassOptions options,
                            double von,bool published) {
     const BSIM4instance *h=&x->device;
     Reference *ref=&((Device *)x)->ref;
@@ -738,7 +762,7 @@ static void save_reference(Instance *x,const double *v,const double *bias,
     ref->caps=caps;
     ref->valid=true;
     if (published) {
-        if (hot) mirror_reference(x,hot,radius);
+        if (hot) mirror_reference(x,hot,options.mx_radius);
         return;
     }
     memcpy(ref->f,x->f,sizeof ref->f);
@@ -755,14 +779,14 @@ static void save_reference(Instance *x,const double *v,const double *bias,
     if ((caps&BIT_JAC)==BIT_JAC) {
         const double scale=fabs(h->BSIM4m*h->BSIM4mult_i);
         const double id=scale*fabs(h->BSIM4cd);
-        ref->mx_budget=0.05*(1e-12+5e-4*id);
+        ref->current_budget=current_budget(options,id);
         ref->vtm=h->pParam->thermal.BSIM4vtm;
         const double slope=scale*(fabs(h->BSIM4gm)+fabs(h->BSIM4gds)+fabs(h->BSIM4gmbs)+
             fabs(h->BSIM4gbd)+fabs(h->BSIM4gbs)+fabs(h->BSIM4gbgs)+fabs(h->BSIM4gbds)+
             fabs(h->BSIM4gbbs)+fabs(h->BSIM4ggidlg)+fabs(h->BSIM4ggislg));
         ref->half_slope=0.5*slope;
     }
-    if (hot) mirror_reference(x,hot,radius);
+    if (hot) mirror_reference(x,hot,options.mx_radius);
 }
 
 static void generic_taylor(const Instance *x,const Reference *ref,const double *dv,
@@ -787,7 +811,7 @@ static void sky130_taylor(unsigned layout,const Reference *ref,const double *dv,
 // the full load may need to publish it as a new reference.
 typedef enum { MISS, EXACT, MOVED } Bypass;
 static Bypass bypass(const Instance *x,const double *v,double *bias,bool *eligible,bool reuse,
-                     uint32_t preset,double v_bypass,double *f,double *q) {
+                     uint32_t preset,double v_bypass,BypassOptions options,double *f,double *q) {
     const Reference *ref=&((const Device *)x)->ref;
     const Publication *p=&x->pub;
     double dv[N]={0}, delta_max=0;
@@ -810,7 +834,8 @@ static Bypass bypass(const Instance *x,const double *v,double *bias,bool *eligib
     if (((uint32_t)ref->caps&BIT_JAC)!=BIT_JAC) return MISS;
     const double swing=MAX(delta_max,MAX(fabs(dv[p->g]-dv[p->d]),
                            MAX(fabs(dv[p->b]-dv[p->d]),fabs(dv[p->db]-dv[p->d]))));
-    const double budget=preset==EVAL_BYPASS_AX ? 5e-14 : ref->mx_budget;
+    const double budget=preset==EVAL_BYPASS_AX && options.calibrated_defaults
+        ? 0.05*options.abstol : ref->current_budget;
     // Keep the division last: a cached reciprocal changes boundary decisions.
     const double remainder=ref->half_slope*swing*swing/ref->vtm;
     if (!(remainder < budget)) return MISS;
@@ -847,29 +872,6 @@ static pthread_mutex_t mx_lock=PTHREAD_MUTEX_INITIALIZER;
 static void mx_enter(void) { pthread_mutex_lock(&mx_lock); }
 static void mx_leave(void) { pthread_mutex_unlock(&mx_lock); }
 #endif
-
-// Publish both benchmark settings once per loaded adapter, even when
-// several workers issue their first transient batch concurrently.
-typedef struct { double mx_radius; bool ax_history_free; } BypassOptions;
-static BypassOptions bypass_options(void) {
-    static MxState ready;
-    static BypassOptions options;
-    if (mx_acquire(&ready)!=MX_READY) {
-        mx_enter();
-        if (mx_acquire(&ready)!=MX_READY) {
-            const char *radius=getenv("ZAMS_MX_RADIUS_UV");
-            char *end=NULL;
-            const double uv=radius ? strtod(radius,&end) : 100.;
-            options.mx_radius=radius && end!=radius && !*end && isfinite(uv) && uv>=0.
-                ? uv/1e6 : 1e-4;
-            const char *ax=getenv("ZAMS_AX_HISTORY_FREE");
-            options.ax_history_free=!ax || strcmp(ax,"0")!=0;
-            mx_publish(&ready);
-        }
-        mx_leave();
-    }
-    return options;
-}
 
 typedef struct MxSlot {
     MxState state;
@@ -1373,14 +1375,13 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         EVAL_REPORT_HITS|EVAL_FAST_RESIDUAL|EVAL_RESET_BYPASS;
     const bool overwrite=load_targets && mx_tran && (flags&EVAL_OVERWRITE) && !(flags&~ordinary)
         && (load_jac==both || !calc_jac);
-    const BypassOptions options=preset && (flags&ANALYSIS_TRAN)
-        ? bypass_options() : (BypassOptions){0};
-    const bool ax_tran=preset==EVAL_BYPASS_AX && options.ax_history_free;
     const bool cache=preset!=0 && load_targets && !calc_noise && !(flags&(ANALYSIS_NOISE|INIT_LIM));
     const double v_bypass=preset==EVAL_BYPASS_AX ? 1e-6 : preset==EVAL_BYPASS_MX ? 1e-4 : 0.;
     for (uint32_t k=0;k<count;k++) {
         BatchLane *lane=&lanes[k];
         const Card *a=lane->model;
+        const BypassOptions options=a->bypass;
+        const bool ax_tran=preset==EVAL_BYPASS_AX && (flags&ANALYSIS_TRAN) && options.ax_history_free;
         const BSIM4model *model=&a->model;
         Device *dev=lane->inst;
         Instance *x=&dev->hot;
@@ -1486,7 +1487,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // bias. For a refresh, bypass with reuse=false only collects drops.
         preserve=eligible && !calc_jac && ref->valid && ((uint32_t)ref->caps&BIT_JAC);
         if (eligible && !(miss && preserve)) {
-            Bypass result=bypass(x,v,bias,&eligible,reuse,preset,mx ? options.mx_radius : v_bypass,
+            Bypass result=bypass(x,v,bias,&eligible,reuse,preset,mx ? options.mx_radius : v_bypass,options,
                                  predicted_f,predicted_q);
             hit=result!=MISS;
             moved=result==MOVED;
@@ -1522,7 +1523,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         } else if (interior) {
             MxTerms terms;
             error=sky130_interior(c,false,&input,ref->jr,lookup,&sample,&terms,ref->f,ref->q);
-            if (!error) interior_tangent(x,&sample,&terms,!folded.reverse);
+            if (!error) interior_tangent(x,&sample,&terms,!folded.reverse,options);
         } else if (table) {
             mx_install(h,&sample,folded.reverse);
             error=BSIM4load_sky130_table(c,false,&input,x->mat_r,lookup);
@@ -1608,7 +1609,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             if (x->pub.mid==7) dev->power[2]=0;
         }
         if (eligible && !ref->valid && !c->limited && !c->cutoff && isfinite(von))
-            save_reference(x,v,bias,s,g_min,caps | (table ? BIT_TABLE : 0),hot,options.mx_radius,von,interior || table_res);
+            save_reference(x,v,bias,s,g_min,caps | (table ? BIT_TABLE : 0),hot,options,von,interior || table_res);
     done:
         if (hot && !ref->valid) hot->caps=0;
         h->BSIM4von=saved_von;

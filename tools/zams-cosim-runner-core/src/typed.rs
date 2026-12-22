@@ -1,12 +1,12 @@
 //! Host-scheduled V2 bindings and simultaneous input delivery.
 use crate::{
-    BridgeV2, DigitalBackend, Direction, Edges, FrameV2, LogicVector, NortonNet, Port, PortValue,
-    ProtocolCapabilities, Result,
+    BridgeV2, DigitalBackend, Direction, Edges, FrameV2, Levels, LogicVector, NortonNet, Port,
+    PortValue, ProtocolCapabilities, Result,
 };
 use std::io;
 
 /// Typed pins use IEEE logic planes, including binary64 words on real pins.
-/// Only the low word is passed to the scalar trigger queries in `commit`.
+/// Scalar trigger queries in `commit` retain both planes.
 pub trait TypedBackend: DigitalBackend {
     fn is_real(&self, _pin: usize) -> bool {
         false
@@ -178,10 +178,45 @@ fn drive(backend: &impl TypedBackend, binding: &Binding) -> Result<PortValue> {
     })
 }
 
+fn initial_history(ports: &[Port], inputs: &[Binding]) -> Result<Vec<LogicVector>> {
+    let mut history = ports
+        .iter()
+        .map(|port| {
+            let zero = vec![0; port.width.div_ceil(64) as usize];
+            LogicVector::new(port.width, zero.clone(), zero)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for &binding in inputs {
+        if let Binding::Logic(pin) = binding {
+            let width = ports[pin].width;
+            let mut mask = vec![u64::MAX; width.div_ceil(64) as usize];
+            *mask.last_mut().unwrap() >>= (64 - width % 64) % 64;
+            history[pin] = LogicVector::new(width, mask.clone(), mask)?;
+        }
+    }
+    Ok(history)
+}
+
 pub(crate) fn run(
+    backend: impl TypedBackend,
+    inputs: Option<&[String]>,
+    outputs: Option<&[String]>,
+) -> Result<()> {
+    run_stream(
+        backend,
+        inputs,
+        outputs,
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+}
+
+pub(crate) fn run_stream(
     mut backend: impl TypedBackend,
     inputs: Option<&[String]>,
     outputs: Option<&[String]>,
+    reader: impl io::BufRead,
+    writer: impl io::Write,
 ) -> Result<()> {
     let ports = backend.ports().to_vec();
     let real = (0..ports.len())
@@ -189,7 +224,7 @@ pub(crate) fn run(
         .collect::<Vec<_>>();
     let inputs = bindings(&ports, &real, Direction::Input, inputs)?;
     let outputs = bindings(&ports, &real, Direction::Output, outputs)?;
-    let mut bridge = BridgeV2::accept(io::stdin().lock(), io::stdout().lock(), OFFER)?;
+    let mut bridge = BridgeV2::accept(reader, writer, OFFER)?;
     let caps = bridge.capabilities();
     for binding in inputs.iter().chain(&outputs) {
         match binding {
@@ -203,15 +238,9 @@ pub(crate) fn run(
         }
     }
 
-    let mut previous = ports
-        .iter()
-        .map(|port| {
-            let zero = vec![0; port.width.div_ceil(64) as usize];
-            LogicVector::new(port.width, zero.clone(), zero)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut previous = initial_history(&ports, &inputs)?;
     let mut current = previous.clone();
-    let mut old = vec![0; ports.len()];
+    let mut old: Vec<_> = previous.iter().map(|bits| bits.planes().0[0]).collect();
     let mut new = old.clone();
     backend.settle_typed(&previous, None)?;
     let mut last = None;
@@ -227,7 +256,11 @@ pub(crate) fn run(
         for (word, bits) in new.iter_mut().zip(&current) {
             *word = bits.planes().0[0];
         }
-        let edges = Edges::new(&ports, &old, &new, last.is_none());
+        let edges = Edges {
+            before: Levels::Typed(&previous),
+            after: Levels::Typed(&current),
+            ..Edges::new(&ports, &old, &new, last.is_none())
+        };
         backend.commit(&edges)?;
         if let Some(error) = edges.trigger_error.into_inner() {
             return Err(error.into());
@@ -248,6 +281,32 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_x_masks_are_width_limited_and_exclude_binary64() -> Result<()> {
+        let ports = [
+            Port::input("bits", 129),
+            Port::input("clk", 1),
+            Port::input("sample", 64),
+            Port::input("g", 64),
+            Port::input("i", 64),
+            Port::output("out", 32),
+        ];
+        let inputs = [
+            Binding::Logic(0),
+            Binding::Logic(1),
+            Binding::Real(2),
+            Binding::Norton { g: 3, i: 4 },
+        ];
+        let history = initial_history(&ports, &inputs)?;
+        let full = [u64::MAX, u64::MAX, 1];
+        assert_eq!(history[0].planes(), (&full[..], &full[..]));
+        assert_eq!(history[1].bit(0), Some(crate::LogicBit::X));
+        for bits in &history[2..] {
+            assert_eq!(bits.planes(), (&[0][..], &[0][..]));
+        }
+        Ok(())
+    }
 
     #[test]
     fn typed_bindings_validate_each_physical_pin_once() -> Result<()> {

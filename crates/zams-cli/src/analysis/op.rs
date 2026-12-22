@@ -66,7 +66,7 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
     let mut table = Table::for_flags(flags)?;
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
-    for file in super::required(flags, "--osdi")?.split(',') {
+    for file in crate::osdi_paths(super::required(flags, "--osdi")?) {
         let path = Path::new(file)
             .canonicalize()
             .map_err(|e| format!("OSDI library {file}: {e}"))?;
@@ -123,9 +123,9 @@ const MOS_PARAMS: [&str; 16] = [
 ];
 
 #[derive(Default)]
-struct Signals {
-    names: Vec<String>,
-    nodes: Vec<(usize, Node, Node)>,
+pub(crate) struct Signals {
+    pub names: Vec<String>,
+    nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, String)>>,
 }
 
@@ -144,7 +144,12 @@ fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
 }
 
 impl Signals {
-    fn bind(deck: &LoadedDeck, c: &Circuit, defaults: &[Probe], labels: &[&str]) -> Result<Self> {
+    pub(crate) fn bind(
+        deck: &LoadedDeck,
+        c: &Circuit,
+        defaults: &[Probe],
+        labels: &[&str],
+    ) -> Result<Self> {
         let mut signals = Self::default();
         let instances = deck
             .elements()
@@ -153,26 +158,25 @@ impl Signals {
             .enumerate();
         for probe in defaults {
             let node = deck.resolve(probe, c)?;
-            signals
-                .nodes
-                .push((signals.names.len(), node, zams_solve::GROUND));
+            signals.nodes.push((
+                signals.names.len(),
+                raw::BoundSignal(node, zams_solve::GROUND, raw::SampleLaw::Difference),
+            ));
             signals.names.push(probe.to_string());
         }
         if labels.is_empty() {
-            if !deck.save_currents() {
-                for (index, element) in instances {
-                    let device = raw_device_name(deck, &element.name);
-                    let info = c
-                        .osdi_model_info(index)
-                        .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
-                    for param in MOS_PARAMS {
-                        let observable = Observable::Device {
-                            device: device.clone(),
-                            param: param.to_owned(),
-                        };
-                        if let Some(native) = observable.resolve_opvar(info) {
-                            signals.add_opvar(index, native, &observable);
-                        }
+            for (index, element) in instances {
+                let device = raw_device_name(deck, &element.name);
+                let info = c
+                    .osdi_model_info(index)
+                    .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+                for param in MOS_PARAMS {
+                    let observable = Observable::Device {
+                        device: device.clone(),
+                        param: param.to_owned(),
+                    };
+                    if let Some(native) = observable.resolve_opvar(info) {
+                        signals.add_opvar(index, native, &observable);
                     }
                 }
             }
@@ -186,24 +190,33 @@ impl Signals {
                 .or_insert(index);
         }
         for label in labels {
-            let observable = Observable::parse(label)?;
-            if let Observable::Device { device, .. } = &observable {
-                let key = deck.element_name(device)?;
-                let index = *indices
-                    .get(key)
-                    .ok_or_else(|| format!("unknown OSDI instance {device}"))?;
-                let info = c
-                    .osdi_model_info(index)
-                    .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
-                let native = observable
-                    .resolve_opvar(info)
-                    .ok_or_else(|| format!("unknown opvar {label} for {}", info.name))?;
-                signals.add_opvar(index, native, &observable);
+            let bind = || -> Result<_> {
+                let observable = Observable::parse(label)?;
+                if let Observable::Device { device, .. } = &observable {
+                    let key = deck.element_name(device)?;
+                    if let Some(&index) = indices.get(key) {
+                        let info = c
+                            .osdi_model_info(index)
+                            .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+                        let native = observable
+                            .resolve_opvar(info)
+                            .ok_or_else(|| format!("unknown opvar {label} for {}", info.name))?;
+                        return Ok(Some((index, native.to_owned(), observable)));
+                    }
+                }
+                Ok(None)
+            };
+            if let Some((index, native, observable)) =
+                bind().map_err(|e| deck.saves.error(label, e))?
+            {
+                signals.add_opvar(index, &native, &observable);
             } else {
-                let name = observable.canonical_name();
-                let (p, n) = deck.resolve_pair(&name, c)?;
-                signals.nodes.push((signals.names.len(), p, n));
-                signals.names.push(name);
+                let signal =
+                    raw::bind_signal(deck, c, label).map_err(|e| deck.saves.error(label, e))?;
+                signals.nodes.push((signals.names.len(), signal));
+                signals
+                    .names
+                    .push(Observable::parse(label)?.canonical_name());
             }
         }
         Ok(signals)
@@ -217,9 +230,9 @@ impl Signals {
         self.names.push(observable.canonical_name());
     }
 
-    fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
-        for &(column, p, n) in &self.nodes {
-            values[column] = voltage(x, p) - voltage(x, n);
+    pub(crate) fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
+        for &(column, signal) in &self.nodes {
+            values[column] = signal.voltage(x);
         }
         for (&index, bindings) in &self.devices {
             // dc_opvars takes a fixed-size array. Empty names have no output.
@@ -281,7 +294,7 @@ impl StreamOpvars {
             .collect::<Vec<_>>();
         let defaults = if request.all() { probes } else { &[] };
         let signals = Signals::bind(deck, circuit, defaults, &labels)?;
-        if signals.devices.is_empty() {
+        if signals.devices.is_empty() && !labels.iter().any(|v| v.contains('@')) {
             return Ok(None);
         }
         let inputs = probes
@@ -293,7 +306,7 @@ impl StreamOpvars {
         let private = signals
             .nodes
             .iter()
-            .any(|(_, p, n)| !nodes.contains(p) || !nodes.contains(n))
+            .any(|(_, raw::BoundSignal(p, n, _))| !nodes.contains(p) || !nodes.contains(n))
             || (0..x.len())
                 .any(|i| !nodes.contains(&Node(i)) && circuit.osdi_node_name(i).is_some());
         let (circuit, state) = if private {
@@ -409,11 +422,15 @@ pub(crate) fn write_raw(
     }
     let c = dc_circuit(&deck, workers)?;
     table.osdi_warnings.extend(deck.osdi_warnings(false));
-    let labels = flags
+    let saved = deck.saves.selected(&deck, &c);
+    let mut labels = flags
         .get("--probe")
         .into_iter()
         .flat_map(|list| crate::deck::probe::list(list))
         .collect::<Vec<_>>();
+    if labels.is_empty() && deck.saves.requested() {
+        labels = saved.iter().map(String::as_str).collect();
+    }
     let defaults = if labels.is_empty() {
         raw::defaults(&deck, &c)
     } else {
@@ -499,27 +516,24 @@ pub(super) fn table(
         Some(SourceSweep::Single { label, .. }) => &[label],
     };
     let axes = axes.iter().copied().map(str::to_owned);
-    if !device_table && matches!(command, "dc" | "op") && deck.save_currents() {
+    if !device_table
+        && matches!(command, "dc" | "op")
+        && (deck.save_currents() || deck.saves.requested())
+    {
         let c = dc_circuit(deck, workers)?;
         table.osdi_warnings.extend(deck.osdi_warnings(false));
-        let currents = deck.saved_currents(&c);
-        if currents.is_empty() {
-            return Err(".option savecurrents: no named branch currents available".into());
-        }
-        table.columns(axes.chain(currents.iter().map(|(probe, _)| probe.to_string())))?;
-        return biases(deck, c, specs, sweep, table, |table, _, x, coordinates| {
-            let mut out = coordinate_prefix(coordinates);
-            for (i, (_, node)) in currents.iter().enumerate() {
-                let value = zams_solve::voltage(x, *node);
-                if !value.is_finite() {
-                    return Err("non-finite analysis result".into());
-                }
-                if i > 0 {
-                    out.push(',');
-                }
-                write!(out, "{value}")?;
-            }
-            table.row(&out);
+        let labels = deck.saves.selected(deck, &c);
+        let signals = Signals::bind(
+            deck,
+            &c,
+            &[],
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+        table.columns(axes.chain(signals.names.iter().cloned()))?;
+        let mut values = vec![0.; signals.names.len()];
+        return biases(deck, c, specs, sweep, table, |table, c, x, coordinates| {
+            signals.sample(c, x, &mut values)?;
+            table.numeric_row(coordinates.iter().chain(&values).copied().map(Some));
             Ok(())
         });
     }
@@ -663,7 +677,7 @@ fn biases(
                 previous = Some(x);
                 prev_bias = Some(bias.1);
             }
-            crate::measure::report(&measures, &mut table.diagnostics)?;
+            table.measure(&measures)?;
         }
         None => {
             let resistances = deck.resistances(&c)?;

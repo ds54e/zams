@@ -52,10 +52,7 @@ pub const FINAL_STEP: u32 = 1 << 18;
 /// step in the same orientation. Set `ZAMS_AX_HISTORY_FREE=0` to opt out.
 pub const EVAL_BYPASS_AX: u32 = 1 << 30;
 /// Transient SKY130 uses `ZAMS_MX_RADIUS_UV` (default 100 µV). Other MX
-/// evaluations use 100 µV. The radius is read once per adapter.
-/// On negotiated SKY130 batches, `ZAMS_MX_DORMANT_UV` also permits
-/// bounded F/Q replay for up to eight calls. It is read once per process
-/// and defaults to zero (bitwise replay only).
+/// evaluations use 100 µV. Options are fixed during model setup.
 pub const EVAL_BYPASS_MX: u32 = 1 << 29;
 // Opt in to private per-lane return bits without changing the V1 stride.
 pub(crate) const EVAL_REPORT_HITS: u32 = 1 << 27;
@@ -123,8 +120,7 @@ pub const RET_ANCHOR_HIT: u32 = 1 << 19;
 pub const RET_UNCHANGED_JAC: u32 = 1 << 20;
 /// The separate host Jacobians now hold the current Berkeley reference.
 pub const RET_JAC_RESIDENT: u32 = 1 << 21;
-/// MX replayed the last published F/Q with the same tangent. With
-/// ZAMS_MX_DORMANT_UV enabled, the inputs may have moved within budget.
+/// MX replayed identical inputs with the same tangent.
 pub const RET_DORMANT_EXACT: u32 = 1 << 22;
 pub(crate) const EVAL_RESET_BYPASS: u32 = 1 << 28;
 pub(crate) const EVAL_FAST_RESIDUAL: u32 = 1 << 31;

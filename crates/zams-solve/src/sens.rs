@@ -444,21 +444,11 @@ pub(super) fn diode_partials(
     let tt = cap.tt;
     let area = d.area;
     let reverse = d.level_one && dv < -3. * d.vt;
-    let (v0, i0, g) = if reverse {
-        d.tangent(dv)
-    } else {
-        crate::device::diode_tangent(dv, d.isat, d.vt)
-    };
-    let current = i0 + g * (dv - v0);
-    let limit = crate::device::diode_limit(d.isat);
+    // Differentiate a single physical junction, excluding avalanche here
+    // because its calibration also depends on the model parameters.
+    let (_, current, g) = crate::device::junction_tangent(dv, d.unit_isat, d.vt, None, d.level_one);
     // In the reverse continuation g is proportional to VT^3 / V^4.
-    let z = if reverse {
-        -4.
-    } else if dv / d.vt < limit {
-        dv / d.vt
-    } else {
-        0.
-    };
+    let z = if reverse { -4. } else { dv / d.vt };
     let dg_dis = g / d.nominal_is;
     // VT(T) scales with nominal VT. The exponent in IS(T)
     // also varies inversely with that same nominal parameter.
@@ -473,7 +463,11 @@ pub(super) fn diode_partials(
             // Both branches scale with IS, including the linear tail.
             if let Some((over, i_rev, g_rev)) = b.unshifted_tangent(dv, d.vt) {
                 let z = over / d.vt;
-                let exponent = if z < limit { z } else { 0. };
+                let exponent = if z < crate::device::AVALANCHE_LIMIT {
+                    z
+                } else {
+                    0.
+                };
                 rhs_is += i_rev / d.nominal_is;
                 conductance_is += g_rev / d.nominal_is;
                 rhs_vt -= (g_rev * over + i_rev * d.log_is_scale) / d.nominal_vt;
@@ -485,11 +479,17 @@ pub(super) fn diode_partials(
             let (shape, slope) = b.shape(dv, d.vt);
             let u = -b.bv / d.vt;
             let z = -(b.bv + dv) / d.vt;
-            let amplitude_is = -d.isat / d.nominal_is;
-            let amplitude_log_vt = d.isat * d.log_is_scale
+            let amplitude_is = -d.unit_isat / d.nominal_is;
+            let amplitude_log_vt = d.unit_isat * d.log_is_scale
                 - b.ibv / b.normalization * (u * b.zero_exp / b.normalization);
             let shape_log_vt = -u * b.zero_exp + z * (slope * d.vt);
-            let slope_log_vt = -slope * (1. + if z < 80. { z } else { 0. });
+            let slope_log_vt = -slope
+                * (1.
+                    + if z < crate::device::AVALANCHE_LIMIT {
+                        z
+                    } else {
+                        0.
+                    });
             rhs_is -= shape * amplitude_is;
             conductance_is += slope * amplitude_is;
             rhs_vt -= (amplitude_log_vt * shape + b.amplitude * shape_log_vt) / d.nominal_vt;
@@ -497,27 +497,15 @@ pub(super) fn diode_partials(
                 (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
         }
     }
+    let scaled = |rhs: f64, g: f64| DiodePartial {
+        rhs: d.copies * rhs,
+        q: d.copies * stored(-rhs),
+        g: d.copies * g,
+        c: d.copies * stored(g),
+    };
     [
-        (
-            "is",
-            d.nominal_is,
-            DiodePartial {
-                rhs: rhs_is,
-                q: stored(-rhs_is),
-                g: conductance_is,
-                c: stored(conductance_is),
-            },
-        ),
-        (
-            "vt",
-            d.nominal_vt,
-            DiodePartial {
-                rhs: rhs_vt,
-                q: stored(-rhs_vt),
-                g: conductance_vt,
-                c: stored(conductance_vt),
-            },
-        ),
+        ("is", d.nominal_is, scaled(rhs_is, conductance_is)),
+        ("vt", d.nominal_vt, scaled(rhs_vt, conductance_vt)),
     ]
     .into_iter()
     .chain(
@@ -1348,8 +1336,8 @@ impl Circuit {
         for d in &self.core.diodes {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
             let curvature =
-                crate::device::junction_curvature(v, d.isat, d.vt, d.breakdown, d.level_one);
-            pair(&mut gradient, d.p, d.n, Z::new(curvature, 0.));
+                crate::device::junction_curvature(v, d.unit_isat, d.vt, d.breakdown, d.level_one);
+            pair(&mut gradient, d.p, d.n, Z::new(d.copies * curvature, 0.));
         }
 
         // Normalize and difference each device before scattering. An unrelated

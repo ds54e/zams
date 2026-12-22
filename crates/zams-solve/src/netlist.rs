@@ -539,48 +539,91 @@ fn passive_factor<const N: usize>(
     model: Option<&ModelCard>,
     temp: f64,
     tnom: f64,
-) -> Result<f64> {
+) -> f64 {
     let tc = |key| {
         v.get(key)
             .copied()
             .or_else(|| model?.value(key))
             .unwrap_or(0.)
     };
-    let dt = instance_temperature(v, temp)? - model.map_or(tnom, |card| card.get("tnom", tnom));
-    Ok(1. + dt * (tc("tc1") + dt * tc("tc2")))
+    let dt = temp - model.map_or(tnom, |card| card.get("tnom", tnom));
+    1. + dt * (tc("tc1") + dt * tc("tc2"))
 }
 
-fn scalar_passive(
-    kind: u8,
-    pos: &[&str],
-    fields: &[&str],
-    temp: f64,
+// Preserve the local temperature through lowering, even for a zero TC.
+// The same temperature determines both the resistance and its noise.
+fn scalar_passive<const N: usize>(
+    v: &InstanceValues<N>,
+    nominal: f64,
+    model: Option<&ModelCard>,
+    ambient: f64,
     tnom: f64,
-    eval: impl Fn(&str) -> Result<f64>,
-) -> Result<f64> {
-    let keys = if kind == b'r' {
-        &["r", "tc1", "tc2", "dtemp", "m"]
-    } else {
-        &["c", "tc1", "tc2", "dtemp", "m"]
-    };
-    let v = instance_values(fields, keys)?;
-    let key = keys[0];
-    let nominal = match (pos, v.get(key)) {
-        ([s], None) => stamp_number(s).or_else(|_| eval(s))?,
-        ([_, _, ..], None) => eval(&pos.join(" "))?,
-        ([], Some(x)) => *x,
-        _ => return Err(error(format!("expected one {key} value"))),
-    };
-    let factor = passive_factor(&v, None, temp, tnom)?;
+) -> Result<(f64, f64)> {
+    let key = v.keys[0];
+    let temp = v.get("temp").copied().unwrap_or(ambient) + v.get("dtemp").copied().unwrap_or(0.);
+    if !temp.is_finite() || temp <= -273.15 {
+        return Err(error("instance temperature must exceed absolute zero"));
+    }
+    let factor = passive_factor(v, model, temp, tnom);
     let m = v.get("m").copied().unwrap_or(1.);
+    let scale = v.get("scale").copied().unwrap_or(1.);
     crate::device::positive_parameter(key, "temperature factor", factor)?;
     crate::device::positive_parameter(key, "m", m)?;
-    let value = if kind == b'r' {
-        nominal / m
-    } else {
-        nominal * m
+    crate::device::positive_parameter(key, "scale", scale)?;
+    let value = if key == "r" { nominal / m } else { nominal * m };
+    Ok((value * scale * factor, temp + 273.15))
+}
+
+fn stamp_resistor<'a>(
+    builder: &mut CircuitBuilder,
+    nodes: (Node, Node),
+    args: &[&str],
+    lookup: impl Fn(&str) -> Option<&'a ModelCard>,
+    scale: f64,
+) -> Result<()> {
+    let (pos, fields) = args.split_at(args.len() % 2);
+    let model = pos.first().and_then(|name| lookup(name));
+    if model.is_some_and(|card| !matches!(card.model_type.as_str(), "r" | "res")) {
+        return Err(error("expected resistor model"));
+    }
+    let v = instance_values(
+        fields,
+        &["r", "m", "tc1", "tc2", "temp", "dtemp", "scale", "l", "w"],
+    )?;
+    let nominal = match (model, pos, v.get("r")) {
+        (None, [r], None) => stamp_number(r)?,
+        (None, [_], Some(_)) => return Err(error("duplicate resistance")),
+        (_, _, Some(&r)) => r,
+        (Some(card), _, None) => {
+            if let Some(r) = card.value("res") {
+                r
+            } else {
+                let sheet = card
+                    .value("rsh")
+                    .ok_or_else(|| error("expected RES or RSH"))?;
+                let length = v
+                    .get("l")
+                    .ok_or_else(|| error("sheet resistance requires L"))?
+                    * scale
+                    - card.get("dl", 0.);
+                let width =
+                    v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale) - card.get("dw", 0.);
+                crate::device::positive_parameter("resistor", "effective length", length)?;
+                crate::device::positive_parameter("resistor", "effective width", width)?;
+                sheet * (length / width)
+            }
+        }
+        _ => return Err(error("missing resistance")),
     };
-    Ok(value * factor)
+    let (r, kelvin) = scalar_passive(
+        &v,
+        nominal,
+        model,
+        builder.temp_c.unwrap_or(27.),
+        builder.tnom.unwrap_or(27.),
+    )?;
+    builder.resistor_at(nodes.0, nodes.1, r, kelvin);
+    Ok(())
 }
 
 fn semiconductor_cap(
@@ -613,7 +656,7 @@ fn semiconductor_cap(
     let l = length * scale - card.get("short", 0.);
     let default_width = card.get("defw", 10e-6);
     let w = v.get("w").map_or(default_width, |w| w * scale) - card.get("narrow", 0.);
-    let factor = passive_factor(&v, Some(card), temp, tnom)?;
+    let factor = passive_factor(&v, Some(card), instance_temperature(&v, temp)?, tnom);
     let cj = card.get("cj", 0.);
     let cjsw = card.get("cjsw", 0.);
     let m = get("m", 1.);
@@ -959,6 +1002,23 @@ impl SpiceCounts {
     }
 }
 
+fn apply_solver_options(
+    builder: &mut CircuitBuilder,
+    options: &BTreeMap<String, String>,
+    parse: impl Fn(&str) -> Result<f64>,
+) -> Result<f64> {
+    let option = |key: &str, default| options.get(key).map_or(Ok(default), |v| parse(v));
+    let [rel, abs, volt] = CircuitBuilder::DEFAULT_NEWTON_TOLERANCES;
+    builder.set_newton_tolerances(
+        option("reltol", rel)?,
+        option("abstol", abs)?,
+        option("vntol", volt)?,
+    )?;
+    let gmin = option("gmin", CircuitBuilder::DEFAULT_GMIN)?;
+    builder.set_netlist_gmin(gmin)?;
+    Ok(gmin)
+}
+
 pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let template = SpiceTemplate::spectre(
         input,
@@ -1023,12 +1083,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             } else if s.starts_with(grouped_cards)
                 || matches!(
                     s.split_whitespace().next(),
-                    Some(".param" | ".params" | ".model" | ".nodeset")
+                    Some(".param" | ".params" | ".model" | ".nodeset" | ".options" | ".option")
                 )
             {
                 s
-            } else if matches!(s.split_whitespace().next(), Some(".option" | ".options")) {
-                s.replace(['(', ')', ','], " ").replace('=', " = ")
             } else {
                 s.replace(['(', ')', ',', '='], " ")
             }
@@ -1036,14 +1094,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         .collect();
     let mut models = BTreeMap::new();
     let mut model_lines = Vec::new();
-    let mut geometry_scale = 1.;
-    let mut branch_switch = false;
     let mut params = expr::Definitions::new();
     let mut origins = BTreeMap::new();
-    let mut explicit_gmin = None;
-    let mut abstol = 1e-12;
-    let mut temp = None;
-    let mut tnom = None;
+    let mut options = BTreeMap::new();
     let mut counts = SpiceCounts::default();
     for (line, s) in lines.iter().enumerate() {
         let w: Vec<_> = s.split_whitespace().collect();
@@ -1066,36 +1119,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             }
         }
         if let [".temp", value] = w.as_slice() {
-            temp = Some(number(value)?);
+            options.insert("temp".into(), (*value).to_owned());
         }
         if matches!(w.first(), Some(&".option" | &".options")) {
-            let mut options = &w[1..];
-            while let [key, tail @ ..] = options {
-                let needs_value = matches!(
-                    *key,
-                    "switch" | "temp" | "tnom" | "scale" | "gmin" | "abstol"
-                );
-                let (value, rest) = match tail {
-                    ["=", value, rest @ ..] if *key != "=" && *value != "=" => (value, rest),
-                    [value, rest @ ..] if needs_value && *value != "=" => (value, rest),
-                    _ if needs_value || *key == "=" || tail.first() == Some(&"=") => {
-                        return Err(error("malformed .options assignment"))
-                    }
-                    _ => {
-                        options = tail;
-                        continue;
-                    }
-                };
-                match *key {
-                    "switch" => branch_switch = branch_switch_option(value)?,
-                    "temp" => temp = Some(number(value)?),
-                    "gmin" => explicit_gmin = Some(number(value)?),
-                    "abstol" => abstol = number(value)?,
-                    "tnom" => tnom = Some(number(value)?),
-                    "scale" => geometry_scale = number(value)?,
-                    _ => (),
+            let fields = hierarchy::fields(s)?;
+            let mut rest = &fields[1..];
+            while let Some((key, value)) = hierarchy::next_option(&mut rest)? {
+                if let Some(value) = value {
+                    options.insert(key, value);
                 }
-                options = rest;
             }
         }
         if w.first() == Some(&".model") {
@@ -1124,7 +1156,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let name = card.numeric_parameter(&key)?;
             let val = if matches!(
                 card.model_type.as_str(),
-                "ltra" | "mtl" | "c" | "d" | "npn" | "pnp" | "csw" | "sw"
+                "ltra" | "mtl" | "r" | "res" | "c" | "d" | "npn" | "pnp" | "csw" | "sw"
             ) {
                 eval(&value).map_err(|e| parameter_error(name, &value, e))?
             } else {
@@ -1139,6 +1171,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         models.insert(*model, card);
     }
+    let option = |key: &str| options.get(key).map(|v| eval(v)).transpose();
+    let geometry_scale = option("scale")?.unwrap_or(1.);
+    let branch_switch = options
+        .get("switch")
+        .map_or(Ok(false), |v| branch_switch_option(v))?;
+    let temp = option("temp")?;
+    let tnom = option("tnom")?;
     b.tnom = tnom;
     let temperatures = temp
         .or(tnom)
@@ -1148,9 +1187,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         return Err(error("temperature must exceed absolute zero"));
     }
     b.temp_c = Some(temp);
-    let gmin = explicit_gmin.unwrap_or(1e-12);
-    b.set_netlist_gmin(gmin)?;
-    b.set_newton_tolerances(1e-4, abstol, 1e-6)?;
+    apply_solver_options(&mut b, &options, eval)?;
     b.reserve_spice(&counts, branch_switch);
     let mut branch_controls = Vec::with_capacity(counts.branch_controls);
     for (line, s) in lines.iter().enumerate() {
@@ -1231,7 +1268,18 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     });
                     add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
-                (b'r', [r]) => b.resistor(p, n, stamp_number(r).or_else(|_| eval(r))?),
+                (b'r', [r]) if !models.contains_key(r) => {
+                    b.resistor(p, n, stamp_number(r).or_else(|_| eval(r))?)
+                }
+                (b'r', args) => {
+                    let values = hierarchy::resistor_args(
+                        args,
+                        |key| models.get_key_value(key).map(|(&name, _)| name),
+                        eval,
+                    )?;
+                    let args: Vec<_> = values.iter().map(String::as_str).collect();
+                    stamp_resistor(&mut b, (p, n), &args, |key| models.get(key), geometry_scale)?;
+                }
                 (b'd', [model, rest @ ..])
                     if models.contains_key(model) && rest.first() != Some(&"=") =>
                 {
@@ -1253,17 +1301,17 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         return Ok(());
                     }
                 }
-                (kind @ (b'r' | b'c'), args) => {
+                (b'c', args) => {
                     let end = args
                         .windows(2)
                         .position(|w| w[1] == "=")
                         .unwrap_or(args.len());
                     let (pos, rest) = args.split_at(end);
                     let mut values = Vec::new();
-                    hierarchy::model_instance_args(kind, rest, &mut values, eval)?;
-                    let model = match (kind, pos) {
-                        (b'c', [name]) => models.get(name),
-                        (b'c', [a, b]) if models.contains_key(a) || models.contains_key(b) => {
+                    hierarchy::model_instance_args(b'c', rest, &mut values, eval)?;
+                    let model = match pos {
+                        [name] => models.get(name),
+                        [a, b] if models.contains_key(a) || models.contains_key(b) => {
                             let (name, cap) = if models.contains_key(a) {
                                 (a, b)
                             } else {
@@ -1285,10 +1333,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             return Ok(());
                         }
                     } else {
-                        let value = scalar_passive(kind, pos, &fields, temp, tnom, eval)?;
-                        if kind == b'r' {
-                            b.resistor(p, n, value);
-                        } else if !b.stamp_capacitor(p, n, value) {
+                        let v = instance_values(&fields, &["c", "tc1", "tc2", "dtemp", "m"])?;
+                        let nominal = match (pos, v.get("c")) {
+                            ([], Some(&c)) => c,
+                            ([c], None) => stamp_number(c).or_else(|_| eval(c))?,
+                            ([_, _, ..], None) => eval(&pos.join(" "))?,
+                            _ => return Err(error("expected one c value")),
+                        };
+                        let (value, _) = scalar_passive(&v, nominal, None, temp, tnom)?;
+                        if !b.stamp_capacitor(p, n, value) {
                             return Ok(());
                         }
                     }
@@ -1362,7 +1415,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         .get(model)
                         .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
                     let device = card.bjt(&mut b, [p, n, e, sub], temp + 273.15, tnom, area)?;
-                    b.netlist_bjt(device, multiplier, explicit_gmin.unwrap_or(0.))?;
+                    b.netlist_bjt(device, multiplier)?;
                 }
                 (b'd', args) => {
                     let (args, copies) = match args {
@@ -1562,6 +1615,20 @@ impl ModelCard {
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
         let (kind, key) = match self.model_type.as_str() {
             "d" => ("diode", diode_parameter(key)?),
+            "r" | "res" => (
+                "resistor",
+                match key {
+                    "r" | "res" => "res",
+                    "rsh" | "dl" | "dw" | "defw" => key,
+                    "w" => "defw",
+                    "short" | "dlr" => "dl",
+                    "narrow" => "dw",
+                    "tc1" | "tc1r" => "tc1",
+                    "tc2" | "tc2r" => "tc2",
+                    "tnom" | "tref" => "tnom",
+                    _ => return Err(error(format!("unsupported resistor model parameter {key}"))),
+                },
+            ),
             "c" => {
                 if !matches!(
                     key,
@@ -2157,7 +2224,7 @@ impl SpiceDeck {
         let values = self.switch_parameters(
             &element.args,
             element.multiplier,
-            self.option("gmin", 1e-12)?,
+            self.option("gmin", CircuitBuilder::DEFAULT_GMIN)?,
         )?;
         Ok(ModelCard {
             model_type: "sw".into(),
@@ -2199,8 +2266,8 @@ impl SpiceDeck {
                 .tran_seed
                 .filter(|&(h, _)| h == step)
                 .map_or(step * 0.01, |(_, seed)| seed),
-            rtol: self.option("reltol", 1e-4)?,
-            atol: self.option("vntol", 1e-6)?,
+            rtol: self.option("reltol", CircuitBuilder::DEFAULT_NEWTON_TOLERANCES[0])?,
+            atol: self.option("vntol", CircuitBuilder::DEFAULT_NEWTON_TOLERANCES[2])?,
             ..Default::default()
         })
     }
@@ -2243,18 +2310,11 @@ impl SpiceDeck {
         if !temp.is_finite() || temp <= -273.15 {
             return Err(error("temperature must exceed absolute zero"));
         }
-        let explicit_gmin = self.options.get("gmin").map(|s| number(s)).transpose()?;
-        let gmin = explicit_gmin.unwrap_or(1e-12);
-        b.set_netlist_gmin(gmin)?;
+        let gmin = apply_solver_options(&mut b, &self.options, number)?;
         b.temp_c = Some(temp);
         // Only an explicit option overrides native model defaults.
         b.tnom = self.options.get("tnom").map(|s| number(s)).transpose()?;
         let tnom = b.tnom.unwrap_or(27.);
-        b.set_newton_tolerances(
-            self.option("reltol", 1e-4)?,
-            self.option("abstol", 1e-12)?,
-            self.option("vntol", 1e-6)?,
-        )?;
         for lib in &self.libraries {
             unsafe { cache.attach(&mut b, lib)? };
         }
@@ -2343,7 +2403,13 @@ impl SpiceDeck {
                         add_tline(b, [p, n, q, m], params, element.multiplier, name, loc)
                             .map_err(|e| located(loc, e))?;
                     }
-                    ('r', [r]) => b.resistor(p, n, stamp_number(r)?),
+                    ('r', [r]) if !self.models.contains_key(*r) => {
+                        b.resistor(p, n, stamp_number(r)?)
+                    }
+                    ('r', args) => {
+                        stamp_resistor(b, (p, n), args, |key| self.models.get(key), geometry_scale)
+                            .map_err(|e| located(loc, e))?;
+                    }
                     ('c', [name, args @ ..]) if self.models.contains_key(*name) => {
                         let c = semiconductor_cap(
                             &self.models[*name],
@@ -2415,7 +2481,7 @@ impl SpiceDeck {
                                 args.first().map_or(Ok(1.), |v| number(v))?,
                             )
                             .map_err(|e| located(loc, e))?;
-                        b.netlist_bjt(device, element.multiplier, explicit_gmin.unwrap_or(0.))
+                        b.netlist_bjt(device, element.multiplier)
                             .map_err(|e| located(loc, e))?;
                     }
                     ('d', params) => {

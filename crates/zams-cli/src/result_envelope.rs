@@ -8,7 +8,9 @@ use std::process::ExitCode;
 pub(crate) struct Run {
     pub analysis: &'static str,
     pub points: usize,
-    pub measurements: Vec<(String, f64)>,
+    pub measurements: crate::measure::Measurements,
+    pub coordinates: std::collections::BTreeMap<String, f64>,
+    pub results: Vec<(String, f64)>,
 }
 
 pub(crate) struct Report {
@@ -49,13 +51,31 @@ impl Report {
                 run.points
             )
             .unwrap();
-            for (i, (name, value)) in run.measurements.iter().enumerate() {
-                if i > 0 {
+            out.push_str(&run.measurements.json());
+            out.push_str(r#"},"coordinates":{"#);
+            for (i, (key, value)) in run.coordinates.iter().enumerate() {
+                if i != 0 {
                     out.push(',');
                 }
-                write!(out, "{}:{value}", quoted(name)).unwrap();
+                write!(out, "{}:{value}", quoted(key)).unwrap();
             }
-            out.push_str("}}");
+            out.push('}');
+            if !run.results.is_empty() {
+                out.push_str(r#","results":{"#);
+                for (i, (key, value)) in run.results.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    let number = if value.is_finite() {
+                        value.to_string()
+                    } else {
+                        "null".into()
+                    };
+                    write!(out, "{}:{number}", quoted(key)).unwrap();
+                }
+                out.push('}');
+            }
+            out.push('}');
         }
         let diagnostics = self
             .diagnostics
@@ -72,7 +92,10 @@ impl Report {
         for run in &self.runs {
             let suffix = if run.points == 1 { "" } else { "s" };
             writeln!(text, "{}  {} point{suffix}", run.analysis, run.points).unwrap();
-            for (name, value) in &run.measurements {
+            for (name, value) in &run.results {
+                writeln!(text, "  {name} = {value:.8e}").unwrap();
+            }
+            for (name, value) in run.measurements.resolved() {
                 writeln!(text, "  .meas {name} = {value:.8e}").unwrap();
             }
         }

@@ -207,6 +207,7 @@ fn scalar_sweep_rejects_axis_collision_and_discards_staged_rows_on_late_error() 
     let b = bench();
     b.put("map.json", r#"{"a2d_real":[{"port":"sense","node":"out"}],"d2a_real":[{"port":"drive","node":"pad","r_ohm":100}]}"#);
     let deck = "scalar sweep
+.param point=1
 Vout out 0 1
 Rpad pad 0 1k
 .step param point list 1 2

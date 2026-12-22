@@ -1236,7 +1236,7 @@ impl Circuit {
                 if a <= b || isat <= 0. {
                     return;
                 }
-                let critical = (vt * ((vt / 2f64.sqrt()).ln() - isat.ln())).max(0.);
+                let critical = crate::device::junction_critical(isat, vt).max(0.);
                 if a - b <= critical {
                     return;
                 }
@@ -1262,7 +1262,7 @@ impl Circuit {
                 }
             };
             for d in &self.core.diodes {
-                limit(d.p, d.n, d.isat, d.vt);
+                limit(d.p, d.n, d.unit_isat, d.vt);
             }
             for device in &self.core.devices {
                 device.0.dc_junctions(&mut limit);
@@ -1984,8 +1984,6 @@ impl<'a> DcSearch<'a> {
             1. / 2048.
         };
         let mut ramp = Ramp::new(1., min_decades, 2.);
-        ramp.mx_gmin = matches!(self.circuit.reduced_preset, Some(ReducedPreset::Mx { .. }))
-            && std::env::var("ZAMS_MX_GMIN_MEMORY").as_deref() == Ok("1");
         for _ in 0..2048 {
             if g <= floor {
                 // A pS can still dominate a high-impedance node. If removing

@@ -46,6 +46,8 @@ pub struct Mos1 {
     pub mj: f64,
     pub pb: f64,
     pub gmin: f64,
+    /// Number of parallel unit devices.
+    pub multiplier: f64,
 }
 impl Mos1 {
     pub fn new(kind: MosType, d: Node, g: Node, s: Node, b: Node) -> Self {
@@ -72,7 +74,8 @@ impl Mos1 {
             cj: 1e-15,
             mj: 0.5,
             pb: 0.8,
-            gmin: 1e-12,
+            gmin: crate::CircuitBuilder::DEFAULT_GMIN,
+            multiplier: 1.,
         }
     }
 
@@ -332,6 +335,7 @@ impl DeviceEval for Mos1 {
                 "MOS1 xqc must be 0.4 or in (0.5, 1] for Meyer AC",
             ));
         }
+        super::positive_parameter("MOS1", "m", self.multiplier)?;
         super::positive_parameter("MOS1", "w", self.w)?;
         super::positive_parameter("MOS1", "l", self.l)
     }
@@ -341,6 +345,9 @@ impl DeviceEval for Mos1 {
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"Mos1");
+        if self.multiplier != 1. {
+            h.numbers(&[self.multiplier]);
+        }
         if self.cox != 0. {
             h.bytes(b"Ward-Dutton 40/60");
             h.word(self.xqc.to_bits());
@@ -416,7 +423,7 @@ impl DeviceEval for Mos1 {
             let a = self.sign() * (old[3] - old[i]);
             let b = self.sign() * (new[3] - new[i]);
             if isat > 0. && b > a {
-                let critical = vt * (vt / (2f64.sqrt() * isat)).ln();
+                let critical = super::junction_critical(isat, vt);
                 fraction = fraction.min((pnjlim(b, a, vt, critical) - a) / (b - a));
             }
         }
@@ -475,8 +482,8 @@ impl DeviceEval for Mos1 {
             let (current, conductance) = if v <= -3. * vt {
                 (-isat, 0.)
             } else {
-                let (knee, current, g) = diode_tangent(v, isat, vt);
-                (current + g * (v - knee), g)
+                let (_, current, g) = diode_tangent(v, isat, vt);
+                (current, g)
             };
             out.f[i] -= sign * (current + self.gmin * v);
             pair(&mut out.jf, i, 3, conductance + self.gmin);
@@ -486,6 +493,7 @@ impl DeviceEval for Mos1 {
         }
         out.f[3] = -(out.f[0] + out.f[2]);
         out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
+        out.scale(self.multiplier);
         EvalFlags::default()
     }
 }

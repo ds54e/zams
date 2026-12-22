@@ -48,6 +48,7 @@ pub mod profiling;
 pub mod prove;
 pub mod sar_zoom;
 mod soa;
+mod solve_env;
 pub use soa::SoaPeak;
 pub mod sparse_lu;
 pub mod ticer;

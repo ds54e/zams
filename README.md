@@ -10,7 +10,7 @@
 
 ## First results in 60 seconds
 
-[Install Zams v0.15.0](#install) and open a POSIX shell in an empty directory. The first two circuits need only the `zams` binary.
+[Install Zams v0.15.1](#install) and open a POSIX shell in an empty directory. The first two circuits need only the `zams` binary.
 
 ### 1. Check a voltage divider
 
@@ -118,7 +118,7 @@ Celox and Veryl use `ZAMS_COSIM_RUNNER_V2` by default in v0.13.0. The [backend p
 
 ## Install
 
-Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.15.0`.
+Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.15.1`.
 
 > On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
 > Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
@@ -129,7 +129,7 @@ Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `
 ```bash
 (
   set -euo pipefail
-  tag=v0.15.0
+  tag=v0.15.1
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   curl -fsSLO "$url/SHA256SUMS"
@@ -144,11 +144,11 @@ zams --version
 
 </details>
 
-For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.15.0`. To build from a source checkout, run `cargo install --locked --path crates/zams-cli`.
+For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.15.1`. To build from a source checkout, run `cargo install --locked --path crates/zams-cli`.
 
 ## CLI reference
 
-These 17 commands cover the v0.15.0 workflows (see also the [real-circuit open-PDK corpus](docs/real_corpus.md)). Use `zams COMMAND --help` for options.
+These 17 commands cover the v0.15.1 workflows (see also the [real-circuit open-PDK corpus](docs/real_corpus.md)). Use `zams COMMAND --help` for options.
 
 | Command | What you can do |
 | --- | --- |

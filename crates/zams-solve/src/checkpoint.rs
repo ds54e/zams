@@ -152,6 +152,7 @@ impl PortableCheckpoint {
             guard.restore(memory);
         }
         Simulator {
+            tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),
             lineage,
             accepted,
@@ -195,6 +196,7 @@ fn key(
         config,
         guards,
         circuit.checkpoint_key(launch_events)?,
+        &circuit.solver_policy()?,
     )
 }
 
@@ -203,27 +205,13 @@ fn finish_key(
     config: &Config,
     guards: &[SsE2l],
     (mut layout, mut params): (crate::fingerprint::Digest, crate::fingerprint::Digest),
+    policy: &zams_api::SolverPolicy,
 ) -> Result<(u64, u64)> {
     layout.word(guards.len() as u64);
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
     }
-    // The three opt-ins, strict override and MX selection are process or
-    // preset policy, independent of the numerical tolerances below. Omit
-    // the entire tag for legacy portable and disk checkpoints.
-    if *MX_CAL_GEAR || *MX_GEAR_FAST_PI || *MX_GEAR_FUSED {
-        params.words(&[
-            u64::from_le_bytes(*b"MXGEAR01"),
-            *MX_CAL_GEAR as u64,
-            *MX_GEAR_FAST_PI as u64,
-            *MX_GEAR_FUSED as u64,
-            *MX_SPICE_GEAR as u64,
-            matches!(
-                circuit.reduced_preset,
-                Some(crate::ReducedPreset::Mx { .. })
-            ) as u64,
-        ]);
-    }
+    policy.encode(|word| params.word(word));
     params.words(&[
         config.method as u64,
         config.sparse_lu_mode as u64,

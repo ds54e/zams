@@ -761,13 +761,12 @@ R3 b VSS 4
 *|I (p M1 d I 0 0 1)
 R1 a mid 1
 R2 mid p 1
+*|I (q M2 g O 0 0 2)
+R4 q a 3
 *|NET X1/hidden 1f
 R3 X1/hidden 0 49
 *|NET bare -0.0
 C1 b 0 1p
-*|NET Z 7.50p
-*|I (q M2 g O 0 0 2)
-R4 q a 3
 *|NET unused 9f
 .ends",
         )?;

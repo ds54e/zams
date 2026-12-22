@@ -250,6 +250,10 @@ pub(crate) fn load(
     typed: Option<TypedNoise>,
 ) -> Result<Vec<Device>> {
     let kelvin = option(deck, "temp", 27.)? + 273.15;
+    let resistor_noise = |name: &str, r: f64| {
+        let temperature = deck.rf.resistor_kelvin.get(name).copied().unwrap_or(kelvin);
+        4. * 1.380649e-23 * temperature / r
+    };
     let mut devices = Vec::new();
     if let Some(typed) = typed {
         devices.push(Device {
@@ -263,11 +267,7 @@ pub(crate) fn load(
         if let Extra::Resistor(name, [p, n], resistance) = extra {
             devices.push(Device {
                 name: deck.display_name(name).to_owned(),
-                law: Law::Resistor(
-                    node(c, p)?,
-                    node(c, n)?,
-                    4. * 1.380649e-23 * kelvin / resistance,
-                ),
+                law: Law::Resistor(node(c, p)?, node(c, n)?, resistor_noise(name, *resistance)),
             });
         }
     }
@@ -307,9 +307,13 @@ pub(crate) fn load(
             Ok([node(c, p)?, node(c, n)?])
         };
         let law = match (e.kind, e.args.as_slice()) {
-            ('r', [r]) => {
+            // The front end records local Kelvin and also emits DTEMP for
+            // the solver stamp. Do not apply the temperature offset twice.
+            ('r', [r, params @ ..])
+                if params.is_empty() || matches!(params, [key, _] if key == "dtemp") =>
+            {
                 let [p, n] = resistor_pins()?;
-                Law::Resistor(p, n, 4. * 1.380649e-23 * kelvin / scalar(r)?)
+                Law::Resistor(p, n, resistor_noise(&e.name, scalar(r)?))
             }
             ('r', [table, v, t, r]) if table == "table" => {
                 let parse = |s: &str| {

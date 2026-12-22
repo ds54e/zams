@@ -7,7 +7,7 @@ directory. LICENSE collects the model terms (including the BSIM3v3 license).
 NOTICE records the exact upstream builds, attributions and Si2 CMC notice.
 
     python3 scripts/build_osdi_archive.py --input-dir staged --output-dir dist \
-        --version v0.15.0 --target linux-x86_64 --verify-reproducible
+        --version v0.15.1 --target linux-x86_64 --verify-reproducible
     python3 scripts/build_osdi_archive.py --check-bundle dist/*.tar.gz
 
 The verifier checks the contents without extracting or loading native code.
@@ -19,11 +19,17 @@ import gzip
 import hashlib
 import io
 import json
+import mmap
 from pathlib import Path
 import re
+import shutil
+import sys
 import tarfile
 import tempfile
 import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crates/zams-cli/pdk"))
+from osdi_exports import require_batch
 
 
 SCHEMA = "zams.osdi-bundle/1"
@@ -81,6 +87,8 @@ def build(source, dest, version, target):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"expected regular input file: {path}")
         data = path.read_bytes()
+        if name == "bsim4_ecl.osdi":
+            require_batch(data)
         files[name] = data
         entries.append(entry(name, len(data), hashlib.sha256(data).hexdigest()))
     files["manifest.json"] = manifest_bytes(version, target, entries)
@@ -109,6 +117,16 @@ def build(source, dest, version, target):
 
 
 def check_bundle(archive):
+    # Symbol tables require random access. Use an unnamed scratch file to
+    # avoid allocating the untrusted tar member size or loading native code.
+    with tempfile.TemporaryFile() as bsim:
+        digest = verify_contents(archive, bsim)
+        with mmap.mmap(bsim.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            require_batch(data)
+        return digest
+
+
+def verify_contents(archive, bsim):
     entries = []
     seen = []
     with gzip.open(archive, "rb") as compressed, tarfile.open(fileobj=compressed, mode="r:") as tar:
@@ -129,6 +147,10 @@ def check_bundle(archive):
                     if member.size > 65536:
                         raise ValueError("oversized manifest")
                     manifest_data = stream.read()
+                elif name == "bsim4_ecl.osdi":
+                    shutil.copyfileobj(stream, bsim)
+                    bsim.seek(0)
+                    entries.append(entry(name, member.size, sha256(bsim)))
                 else:
                     entries.append(entry(name, member.size, sha256(stream)))
         if len(seen) != len(MEMBERS):
@@ -164,7 +186,7 @@ def main():
     )
     parser.add_argument("--input-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("dist"))
-    parser.add_argument("--version", default="v0.15.0")
+    parser.add_argument("--version", default="v0.15.1")
     parser.add_argument("--target", help="release platform, e.g. linux-x86_64 or linux-aarch64")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-reproducible", action="store_true", help="compare two independent builds")

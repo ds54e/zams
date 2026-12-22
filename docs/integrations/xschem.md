@@ -57,6 +57,20 @@ filename to your schematic.
 .endc
 ```
 
+## Choose signals and inspect failed measurements
+
+Use `.save all` with `.option savecurrents` to keep node voltages and add
+branch currents such as `i(v1)`. With `.save v(out)`, the same option adds
+currents while keeping the voltage selection limited to `v(out)`.
+
+An unresolved `.meas` leaves the waveform available. For
+example, run `zams -b circuit.sp --json >results.json` directly to save the
+default RAW file and a JSON report. Check the exit status and diagnostics.
+A missing measurement is `null` in JSON and causes a nonzero exit after
+output is written. A mixed deck can include `.op`, `.tf`, `.sens`, `.tran`
+and `.four` in that order. Use RAW for multiple plots. VCD requires
+transient data and an AC-only deck is rejected before simulation.
+
 ## Find PDK files and load models
 
 Zams expands `$PDK_ROOT` and `$PDK` in `.include` and `.lib` paths.
@@ -72,8 +86,10 @@ export PDK=sky130A
 A deck can then select the typical corner with
 `.lib "$PDK_ROOT/$PDK/libs.tech/ngspice/sky130.lib.spice" tt`.
 Finding the model cards and loading their simulation engine are separate
-steps. Run `zams pdk doctor` to check installed models. For a local OSDI
-library, put a line such as `pre_osdi "/path/to/bsim4_ecl.osdi"` in the
+steps. Run `zams pdk doctor` to check engines and model cards separately.
+An [installed archive](../pdk_qualification.md#installed-models) is visible
+to Xschem under the same data home without setting `ZAMS_OSDI_DIR`.
+For a local OSDI library, put a line such as `pre_osdi "/path/to/bsim4_ecl.osdi"` in the
 deck or pass `--osdi FILE` directly to Zams. Load only trusted libraries.
 
 | Process | Model and checks |

@@ -12,7 +12,10 @@ use veryl_simulator::{Config, Simulator};
 use zams_cosim_runner_core::{Design, Language, Port, Result};
 
 fn read(path: &Path, identity: &mut String) -> Result<String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     // The runner core hashes this length-framed identity into each journal.
     write!(identity, "{}:{text}", text.len())?;
     Ok(text)

@@ -189,7 +189,7 @@ fn json_collections_are_ordered_arrays_for_single_and_multiple_corners() {
     let f = Fixture::new();
     fs::write(
         f.0.join("SS.sp"),
-        DECK.replace(".tran", ".step param r list 1 2\n.tran"),
+        DECK.replace(".tran", ".param r=1\n.step param r list 1 2\n.tran"),
     )
     .unwrap();
     for corners in [&BOTH[..2], BOTH] {

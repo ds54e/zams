@@ -45,6 +45,14 @@ if not ver:
     fail("Could not find package/workspace version in Cargo.toml")
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
+# Keep the root dependency budget independent of the optional runner workspaces.
+lock = open("Cargo.lock", encoding="utf-8").read()
+packages = lock.split("[[package]]")[1:]
+external = sorted(re.search(r'^name = "([^"]+)"', pkg, re.M)[1]
+                  for pkg in packages if re.search(r'^source = ', pkg, re.M))
+if len(lock.splitlines()) != 65 or not lock.endswith("\n") or external != ["cfg-if", "libloading", "windows-link"]:
+    fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
+
 # 2. README.md parity
 readme = open("README.md", encoding="utf-8").read()
 if f"v{ver}" not in readme or f"zams {ver}" not in readme:
@@ -131,6 +139,7 @@ checked_docs = [
     "CONTRIBUTING.md",
     "docs/roadmap.md",
     "docs/limits.md",
+    "docs/integrations/xschem.md",
     "docs/cosim.md",
     "docs/pdk_qualification.md",
     "docs/incremental_ams.md",
@@ -183,12 +192,42 @@ def check_udn(rel: str) -> None:
             if match:
                 fail(f"Retired UDN name {match[0]!r} in {rel}:{number}")
 
+# Scan C adapters as well as Rust. Only ZamsEnv owns MX configuration.
+retired_mx = re.compile(
+    r'ZAMS_MX_(?:AFFINE_SCHUR|AFFINE_UV|CAL_GEAR|GEAR_FAST_PI|GEAR_FUSED|'
+    r'CCC_EXACT_CAPS|DORMANT_UV|FAST_PI|FLOW_DC_PATTERN|GMIN_MEMORY|'
+    r'LADDER_HYST|PRED_GEAR|PROACTIVE_DAMP|SOFT_CROSSING)\b'
+)
+raw_mx = re.compile(r'\b(?:env\s*::\s*var(?:_os)?|getenv)\s*\(\s*r?#*"ZAMS_MX_')
+# Unit tests in production files exercise retired names. Mask only the
+# indented body of each test module/function, preserving source line numbers.
+test_item = re.compile(
+    r'^(?P<indent>[ \t]*)#\[(?:cfg\(test\)|test)\]\s*'
+    r'(?:mod|fn)\s+\w+[^\n{]*\{(?:[^\n]*\}$|[ \t]*\n.*?^(?P=indent)\})', re.M | re.S
+)
+
+def check_mx(rel: str) -> None:
+    if (not rel.endswith((".rs", ".c")) or rel == "crates/zams-api/src/env.rs"
+            or "/tests/" in rel or rel.endswith(("/tests.rs", "_tests.rs", "_test.rs", "_tests.c", "_test.c"))):
+        return
+    src = open(rel, encoding="utf-8").read()
+    if "ZAMS_MX_" not in src:
+        return
+    if rel.endswith(".rs"):
+        src = test_item.sub(lambda m: "\n" * m[0].count("\n"), src)
+    for pattern, reason in [(retired_mx, "removed MX override"), (raw_mx, "raw MX lookup outside ZamsEnv")]:
+        match = pattern.search(src)
+        if match:
+            line = src.count("\n", 0, match.start()) + 1
+            fail(f"{rel}:{line}: {reason}: {match[0]}")
+
 for rel in checked_docs:
     check_udn(rel)
 for root, dirs, files in os.walk("crates"):
     dirs[:] = [d for d in dirs if d != "target"]
     for name in files:
         rel = os.path.join(root, name).replace(os.sep, "/")
+        check_mx(rel)
         if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
             check_udn(rel)
 

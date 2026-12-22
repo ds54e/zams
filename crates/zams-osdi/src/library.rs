@@ -453,6 +453,7 @@ pub(crate) struct Model {
 #[repr(align(64))]
 pub struct OsdiLibrary {
     pub(crate) eval_batch: Option<EvalBatch>,
+    pub(crate) set_bypass: Option<crate::arena::SetBypass>,
     pub(crate) bsim4_overwrite: bool,
     pub(crate) mx_hot: bool,
     pub(crate) bypass_offset: usize,
@@ -775,6 +776,9 @@ impl OsdiLibrary {
     /// on fatal, finish or stop before loading that lane or touching later ones.
     /// ZAMS_OSDI_BSIM4_OVERWRITE_V1=1 additionally promises complete
     /// publication under the EVAL_OVERWRITE contract in abi.rs.
+    /// Optional OSDI_ZAMS_SET_BYPASS_V1 accepts a private setup card,
+    /// radius in µV, history-free flag, reltol and abstol by value. It may
+    /// update only that card and may not retain its pointer.
     /// ZAMS_OSDI_MX_HOT_V1 declares the size and layout of MxHot.
     /// With EVAL_MX_HOT the callback must keep the corresponding host
     /// reference synchronized or clear its capabilities on invalidation.
@@ -999,6 +1003,16 @@ impl OsdiLibrary {
                 version,
                 mx_hot: bsim4_overwrite
                     && marker(b"ZAMS_OSDI_MX_HOT_V1") == Some(size_of::<MxHot>() as u32),
+                // Optional, private-card callback. Older V1 batch adapters
+                // retain their own defaults. Reject dependency symbols.
+                set_bypass: if bsim4_overwrite {
+                    lib.get::<Option<crate::arena::SetBypass>>(b"OSDI_ZAMS_SET_BYPASS_V1")
+                        .ok()
+                        .and_then(|f| *f)
+                        .filter(|&f| local(f as *const c_void))
+                } else {
+                    None
+                },
                 bsim4_overwrite,
                 bypass_offset,
                 bypass_words,

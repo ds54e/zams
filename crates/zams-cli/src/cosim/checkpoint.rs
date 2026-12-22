@@ -18,25 +18,78 @@ use zams_solve::{
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
 const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
 const MAGIC: &[u8] = b"ZAMSCOSIMCKP1";
-pub(super) const DIVERGED: &str = "COSIM-RESTORE-DIVERGED";
 
-// Only a failure while validating the replay can trigger a fresh run.
-// Propagate ordinary solver, publication and peer errors after the cut.
+type RestoreResult<T> = std::result::Result<T, RestoreError>;
+
 #[derive(Debug)]
-pub(super) struct Diverged(pub String);
+pub(super) enum RestoreError {
+    Io {
+        path: PathBuf,
+        source: Box<dyn std::error::Error>,
+    },
+    Diverged(String),
+}
 
-impl std::fmt::Display for Diverged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{DIVERGED}: {}", self.0)
+impl RestoreError {
+    fn io(path: &Path, source: impl Into<Box<dyn std::error::Error>>) -> Self {
+        Self::Io {
+            path: path.to_owned(),
+            source: source.into(),
+        }
     }
 }
 
-impl std::error::Error for Diverged {}
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "COSIM-RESTORE-IO: {}: {source}", path.display())
+            }
+            Self::Diverged(reason) => write!(f, "COSIM-RESTORE-DIVERGED: {reason}"),
+        }
+    }
+}
 
-pub(super) fn uses_vpi(path: &str) -> Result<bool> {
-    let mut file = File::open(path)?;
-    Ok(read_bytes::<{ MAGIC.len() }>(&mut file)? == MAGIC
-        && read_bytes::<{ VPI_SYNC.len() }>(&mut file)? == *VPI_SYNC)
+impl std::error::Error for RestoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source.as_ref()),
+            Self::Diverged(_) => None,
+        }
+    }
+}
+
+// Both automatic sync detection and full restore use this boundary. Reject
+// special files before opening (in particular a FIFO can block on open).
+fn open_image(path: &Path) -> RestoreResult<(File, u64)> {
+    let open = || -> io::Result<_> {
+        let regular = |meta: fs::Metadata| {
+            if meta.is_file() {
+                Ok(meta.len())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a regular checkpoint file",
+                ))
+            }
+        };
+        regular(path.metadata()?)?;
+        let file = File::open(path)?;
+        let size = regular(file.metadata()?)?;
+        Ok((file, size))
+    };
+    open().map_err(|e| RestoreError::io(path, e))
+}
+
+pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
+    let (mut file, _) = open_image(Path::new(path))?;
+    let mut header = [0; MAGIC.len() + VPI_SYNC.len()];
+    file.read_exact(&mut header)
+        .map_err(|source| match source.kind() {
+            io::ErrorKind::UnexpectedEof => RestoreError::Diverged("truncated checkpoint".into()),
+            _ => RestoreError::io(Path::new(path), source),
+        })?;
+    Ok(header.starts_with(MAGIC) && header.ends_with(VPI_SYNC))
 }
 
 pub(super) struct Save {
@@ -427,7 +480,7 @@ impl Staged {
         save_state(&mut self.out, BufReader::new(sealed), &save.wire)?;
         let hash = digest(BufReader::new(File::open(&image)?))?;
         self.out.write_all(hash.as_bytes())?;
-        fs::hard_link(image, &save.path)?;
+        super::publish::create_no_clobber(&image, &save.path)?;
         Ok(())
     }
 }
@@ -472,29 +525,39 @@ fn part(image: &mut File, range: Range<u64>) -> Result<io::Take<&mut File>> {
 }
 
 impl Replay {
-    pub fn load(path: &Path, vpi: bool) -> Result<Self> {
+    pub fn load(path: &Path, vpi: bool) -> RestoreResult<Self> {
         // Replay can take arbitrarily long. Keep the exact file whose digest
         // was verified, even if the caller edits the original in place.
-        let source = File::open(path)?;
-        let size = source.metadata()?.len();
+        let (source, size) = open_image(path)?;
         if size > MAX_IMAGE_BYTES {
-            return Err("cosim checkpoint exceeds 1 GiB".into());
+            return Err(RestoreError::Diverged(
+                "cosim checkpoint exceeds 1 GiB".into(),
+            ));
         }
-        let temp = Scratch::new()?;
+        let temp = Scratch::new().map_err(|e| RestoreError::io(&std::env::temp_dir(), e))?;
         let copy = temp.0.join("image");
+        let mut image = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&copy)
+            .map_err(|e| RestoreError::io(&copy, e))?;
         // Bound the copy even if the input grows after the metadata check.
         let mut source = source.take(size);
-        if io::copy(&mut source, &mut File::create(&copy)?)? != size
-            || source.into_inner().read(&mut [0])? != 0
+        let input_error = |e| RestoreError::io(path, e);
+        if io::copy(&mut source, &mut image).map_err(input_error)? != size
+            || source.into_inner().read(&mut [0]).map_err(input_error)? != 0
         {
-            return Err("checkpoint size changed during copy".into());
+            return Err(RestoreError::Diverged(
+                "checkpoint size changed during copy".into(),
+            ));
         }
-        let mut image = File::open(copy)?;
-        let end = image
-            .metadata()?
-            .len()
-            .checked_sub(64)
-            .ok_or("truncated checkpoint")?;
+        image.rewind().map_err(|e| RestoreError::io(&copy, e))?;
+        Self::decode(image, size, temp, vpi).map_err(|e| RestoreError::Diverged(e.to_string()))
+    }
+
+    fn decode(mut image: File, size: u64, temp: Scratch, vpi: bool) -> Result<Self> {
+        let end = size.checked_sub(64).ok_or("truncated checkpoint")?;
         let hash = digest(BufReader::new((&mut image).take(end)))?;
         if read_bytes::<64>(&mut image)? != hash.as_bytes() {
             return Err("checkpoint checksum mismatch".into());
@@ -537,9 +600,11 @@ impl Replay {
         })
     }
 
-    pub fn check_identity(&self, key: &str) -> Result<()> {
+    pub fn check_identity(&self, key: &str) -> RestoreResult<()> {
         if self.key != key.as_bytes() {
-            return Err(format!("{DIVERGED}: checkpoint format or configuration mismatch").into());
+            return Err(RestoreError::Diverged(
+                "checkpoint format or configuration mismatch".into(),
+            ));
         }
         Ok(())
     }

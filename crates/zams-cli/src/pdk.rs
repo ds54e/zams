@@ -1,13 +1,14 @@
 //! Offline PDK installation. A kit receipt is the last file replaced on update.
 use crate::compile::tool_path;
 use crate::deck::LibraryRequest;
-use crate::{compile, env_compat, osdi_dir, quoted, Result, Scratch, SpiceDeck};
+use crate::{compile, env_compat, quoted, Result, Scratch, SpiceDeck};
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
+use zams_cli::pdk_install::{check_sidecar, Engine, EngineFile, Kit, ModelStore};
 use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format json]
@@ -24,10 +25,9 @@ Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
-const KITS: [&str; 4] = ["sg13g2", "sky130", "gf180mcu", "bsim4-ecl"];
-const GF_INDEX: &str = "sm141064.ngspice";
+const GF_INDEX: &str = Kit::GF_INDEX;
 const STAGE: &str = include_str!("../pdk/stage.py");
-pub(super) const SKY_INDEX: &str = "models/sky130.lib.spice";
+pub(super) const SKY_INDEX: &str = Kit::SKY_INDEX;
 
 fn python_bin() -> &'static str {
     if cfg!(windows) {
@@ -37,66 +37,21 @@ fn python_bin() -> &'static str {
     }
 }
 
-fn card_index(kit: &str) -> &'static str {
-    match kit {
-        "sg13g2" => "cornerMOSlv.lib",
-        "gf180mcu" => GF_INDEX,
-        _ => SKY_INDEX,
-    }
-}
-
-fn model(kit: &str) -> (&'static str, &'static str) {
-    if kit == "sg13g2" {
-        ("psp103.osdi", "PSP103VA")
-    } else {
-        ("bsim4_ecl.osdi", "bsim4_ecl")
-    }
-}
-
-fn cache() -> Result<PathBuf> {
-    Ok(compile::cache_dir(&Default::default())?.join("pdk"))
-}
-
-struct Installed {
-    path: PathBuf,
-    digest: String,
-    cards: Option<PathBuf>,
-}
-
-fn installed(base: &Path, kit: &str) -> Result<Option<Installed>> {
-    let file = base.join(kit);
-    let text = match fs::read_to_string(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    let valid = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
-    let (digest, cards) = text
-        .trim()
-        .split_once(' ')
-        .filter(|(d, c)| valid(d) && (*c == "-" || valid(c)))
-        .ok_or_else(|| format!("invalid PDK receipt {}", file.display()))?;
-    Ok(Some(Installed {
-        path: base.join(digest).join(model(kit).0),
-        digest: digest.into(),
-        cards: (cards != "-").then(|| base.join(cards)),
-    }))
-}
-
 pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
     let kit = match file.to_ascii_lowercase().as_str() {
-        "sg13g2" | "cornermoslv.lib" => "sg13g2",
-        "sky130" | "sky130.lib.spice" => "sky130",
-        "gf180mcu" | "gf180mcu.lib.spice" | "gf180mcu.lib" | GF_INDEX => "gf180mcu",
+        "sg13g2" | "cornermoslv.lib" => Kit::Sg13,
+        "sky130" | "sky130.lib.spice" => Kit::Sky130,
+        "gf180mcu" | "gf180mcu.lib.spice" | "gf180mcu.lib" | GF_INDEX => Kit::Gf180,
         _ => return Ok(None),
     };
-    let cards = installed(&cache()?, kit)?.and_then(|entry| entry.cards);
+    let cards = ModelStore::open(None)?.cards(kit)?;
     if cards.is_none() {
         return Err(format!(
             "cannot open include {file}: run zams pdk install {kit} --from DIR with model cards"
         )
         .into());
     }
-    Ok(cards.map(|dir| dir.join(card_index(kit))))
+    Ok(cards.zip(kit.index()).map(|(dir, index)| dir.join(index)))
 }
 
 // While large corner files are being hashed, prime the OSDI reader's
@@ -104,26 +59,13 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
 // marks a path verified. bind() still selects the provider, checks the
 // sidecar and receipt, and the reader rechecks every byte before reuse.
 pub(super) fn prefetch_engine(index: &Path) -> Option<()> {
-    let base = cache().ok()?;
-    let kit = installed(&base, "sky130").ok()??;
-    if kit.cards?.join(SKY_INDEX) != index {
+    let store = ModelStore::open(None).ok()?;
+    if store.cards(Kit::Sky130).ok()??.join(SKY_INDEX) != index {
         return None;
     }
-    let path = installed(&base, "bsim4-ecl")
-        .ok()?
-        .map_or(kit.path, |entry| entry.path);
-    compile::osdi_sha256(&path).ok()?;
+    let engine = store.engine(Engine::Bsim4).ok()??;
+    compile::osdi_sha256(&engine.path).ok()?;
     Some(())
-}
-
-fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
-    let recorded = fs::read_to_string(path.with_added_extension("sha256"))
-        .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
-    // A sidecar may end in LF or CRLF. Only the digest belongs in the cache path.
-    if !recorded.lines().eq([digest]) {
-        return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
-    }
-    Ok(())
 }
 
 fn checked_digest(path: &Path) -> Result<String> {
@@ -152,35 +94,25 @@ pub(super) fn bind(
         .filter(|e| matches!(e.kind, 'm' | 'n'))
     {
         if let Some(card) = deck.models.get(&e.args[0]) {
-            if card.model_type.eq_ignore_ascii_case("psp103va") {
-                needed.insert("sg13g2");
-            } else if card.model_type.eq_ignore_ascii_case("bsim4_ecl") {
-                needed.insert("bsim4-ecl");
+            if let Some(engine) = Engine::for_card(&card.model_type, &card.numeric) {
+                needed.insert(engine);
             }
-            if needed.len() == 2 {
+            if needed.len() == Engine::ALL.len() {
                 break;
             }
         }
     }
-    for kit in needed {
-        // An explicit provider takes precedence only for its own descriptors.
-        if explicit.iter().any(|lib| {
-            lib.model_names()
-                .any(|name| name.eq_ignore_ascii_case(model(kit).1))
-        }) {
-            continue;
-        }
-        let base = cache()?;
-        let mut entry = installed(&base, kit)?;
-        if kit == "bsim4-ecl" && entry.is_none() {
-            entry = installed(&base, "sky130")?;
-            if entry.is_none() {
-                entry = installed(&base, "gf180mcu")?;
-            }
-        }
-        if let Some(entry) = entry {
-            // Match the installed receipt before handing its digest to the loader.
-            check_sidecar(&entry.path, &entry.digest)?;
+    needed.retain(|engine| {
+        !explicit
+            .iter()
+            .any(|lib| lib.model_names().any(|name| engine.provides(name)))
+    });
+    if needed.is_empty() {
+        return Ok(providers);
+    }
+    let store = ModelStore::open(None)?;
+    for engine in needed {
+        if let Some(entry) = store.engine(engine)? {
             providers.push(LibraryRequest {
                 path: entry.path.canonicalize()?,
                 expected: Some(entry.digest),
@@ -212,7 +144,7 @@ pub(super) fn warn_if_stale(path: &Path, lib: &OsdiLibrary) {
     }
 }
 
-fn check_descriptor(path: &Path, kit: &str, digest: &str) -> Result<()> {
+fn check_descriptor(path: &Path, kit: Kit, digest: &str) -> Result<()> {
     let request = LibraryRequest {
         path: path.to_owned(),
         expected: Some(digest.into()),
@@ -220,20 +152,11 @@ fn check_descriptor(path: &Path, kit: &str, digest: &str) -> Result<()> {
     let libraries =
         crate::front::ModelRouter::load_libraries(&[request], &Default::default(), |_, _| {})?;
     let lib = &libraries[0];
-    let expected = model(kit).1;
+    let expected = kit.engine().descriptor();
     if !lib.model_names().any(|s| s.eq_ignore_ascii_case(expected)) {
         return Err(format!("{}: expected OSDI descriptor {expected}", path.display()).into());
     }
     warn_if_stale(path, lib);
-    Ok(())
-}
-
-fn publish(stage: &Path, dest: &Path, value: &str) -> Result<()> {
-    if fs::read_to_string(dest).as_deref().ok() != Some(value) {
-        let tmp = stage.join("record");
-        fs::write(&tmp, value)?;
-        fs::rename(tmp, dest)?;
-    }
     Ok(())
 }
 
@@ -307,14 +230,16 @@ fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn install(kit: &str, root: PathBuf) -> Result<()> {
+fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
+    let store = ModelStore::open(source)?;
+    let root = store.bundle();
     let root = root.canonicalize().map_err(|e| {
         format!(
             "bundle {}: {e}, supply --from DIR or set ZAMS_OSDI_DIR",
             root.display()
         )
     })?;
-    let base = cache()?;
+    let base = store.cache()?;
     fs::create_dir_all(&base)?;
     let base = base.canonicalize()?;
     // A temporary directory can itself be hosted under an outer checkout.
@@ -339,7 +264,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
             $(fs::write(builder.join($file), include_bytes!(concat!("../../zams-osdi/pdk/", $file)))?;)*
         }
     }
-    if kit == "sg13g2" {
+    if kit == Kit::Sg13 {
         fs::write(
             builder.join("osdi-inputs.sha256"),
             include_bytes!("../../../scripts/osdi-inputs.sha256"),
@@ -352,11 +277,11 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
             "bsim4_ecl_shim.h"
         );
     }
-    let name = model(kit).0;
+    let name = kit.engine().filename();
     let mut command = Command::new(python_bin());
     let has_cards = match kit {
-        "gf180mcu" => stage_gf180(&root, &stage.join("cards"))?,
-        "sky130" => {
+        Kit::Gf180 => stage_gf180(&root, &stage.join("cards"))?,
+        Kit::Sky130 => {
             root.join(SKY_INDEX).is_file()
                 || root
                     .join("pdk_models/sky130-models")
@@ -365,18 +290,26 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         }
         _ => false,
     };
-    if has_cards
+    let engine = if has_cards
         && !root.join("tarballs/ngspice-47.tar.gz").exists()
         && !root.join(name).exists()
         && !root.join("osdi").join(name).exists()
     {
-        let engine = installed(&base, "bsim4-ecl")?.ok_or_else(|| {
-            format!(
-                "install bsim4-ecl before installing standalone {} cards",
-                kit.to_ascii_uppercase()
-            )
-        })?;
-        verify(&engine.path, &engine.digest)?;
+        Some(
+            ModelStore::open(None)?
+                .engine(kit.engine())?
+                .ok_or_else(|| {
+                    format!(
+                        "install bsim4-ecl before installing standalone {} cards",
+                        kit.name().to_ascii_uppercase()
+                    )
+                })?,
+        )
+    } else {
+        store.archive_engine(kit.engine())?
+    };
+    if let Some(engine) = engine {
+        // stage.py checks the private copy against this pinned digest.
         fs::copy(engine.path, object.join(name))?;
         fs::write(
             object.join(name).with_added_extension("sha256"),
@@ -386,7 +319,7 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     let output = command
         .args(["-I", "-c", STAGE])
         .args([&root, &base, stage].map(|p| tool_path(p).into_owned()))
-        .args([kit, name])
+        .args([kit.name(), name])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../zams-osdi/pdk"))
         .output()
         .map_err(|e| format!("running {}: {e}", python_bin()))?;
@@ -411,26 +344,22 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
         }
         if verify(&installed_path, &digest).is_err() {
             fs::rename(&path, &installed_path)?;
-            publish(
-                stage,
-                &installed_path.with_added_extension("sha256"),
-                &digest,
-            )?;
+            ModelStore::publish_record(&installed_path.with_added_extension("sha256"), &digest)?;
         }
         let sources = path.with_added_extension("sources.sha256");
         if sources.is_file() {
-            publish(
-                stage,
+            ModelStore::publish_record(
                 &installed_path.with_added_extension("sources.sha256"),
                 &fs::read_to_string(sources)?,
             )?;
         }
     }
     verify(&installed_path, &digest)?;
-    let mut cards = "-".to_owned();
+    let mut cards = None;
     if stage.join("cards").exists() {
-        cards = fs::read_to_string(stage.join("cards-key"))?;
-        let dest = base.join(&cards);
+        let key = fs::read_to_string(stage.join("cards-key"))?;
+        let dest = base.join(&key);
+        cards = Some(key);
         if let Err(e) = fs::rename(stage.join("cards"), &dest) {
             if !dest.is_dir() {
                 return Err(e.into());
@@ -439,9 +368,9 @@ fn install(kit: &str, root: PathBuf) -> Result<()> {
     }
     if stage.join("key").exists() {
         let key = fs::read_to_string(stage.join("key"))?;
-        publish(stage, &base.join(format!("build-{key}")), &digest)?;
+        ModelStore::publish_record(&base.join(format!("build-{key}")), &digest)?;
     }
-    publish(stage, &base.join(kit), &format!("{digest} {cards}\n"))?;
+    store.publish_kit(kit, &digest, cards)?;
     println!("{}", tool_path(&installed_path).display());
     Ok(())
 }
@@ -456,15 +385,95 @@ fn probe_tool(path: &Path) -> std::io::Result<std::process::Output> {
         .output()
 }
 
+enum ComponentState<T> {
+    Ready(T),
+    Missing,
+    Invalid(String),
+}
+
+impl<T> ComponentState<T> {
+    fn probe(result: Result<Option<T>>) -> Self {
+        match result {
+            Ok(Some(value)) => Self::Ready(value),
+            Ok(None) => Self::Missing,
+            Err(error) => Self::Invalid(error.to_string()),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+}
+
+struct KitState {
+    engine: ComponentState<EngineFile>,
+    cards: ComponentState<PathBuf>,
+}
+
+impl KitState {
+    fn inspect(store: &ModelStore, kit: Kit) -> Self {
+        let engine = store.engine(kit.engine()).and_then(|entry| {
+            if let Some(file) = &entry {
+                if compile::osdi_sha256(&file.path)? != file.digest {
+                    return Err(format!("PDK SHA-256 mismatch for {}", file.path.display()).into());
+                }
+            }
+            Ok(entry)
+        });
+        let cards = store.cards(kit).and_then(|cards| {
+            let Some((cards, index)) = cards.zip(kit.index()) else {
+                return Ok(None);
+            };
+            let index = cards.join(index);
+            if !index.is_file() {
+                return Err(format!("missing {}", index.display()).into());
+            }
+            // Reuse the installer's exact path ordering and JSON encoding.
+            let check = Command::new(python_bin())
+                .args(["-I", "-c", STAGE, "--verify-cards"])
+                .arg(tool_path(&cards).as_os_str())
+                .output()
+                .map_err(|e| format!("verifying model cards with {}: {e}", python_bin()))?;
+            if !check.status.success() {
+                return Err(String::from_utf8_lossy(&check.stderr)
+                    .trim()
+                    .to_owned()
+                    .into());
+            }
+            Ok(Some(index))
+        });
+        Self {
+            engine: ComponentState::probe(engine),
+            cards: ComponentState::probe(cards),
+        }
+    }
+
+    fn ready(&self, kit: Kit) -> bool {
+        self.engine.ready() && (kit.index().is_none() || self.cards.ready())
+    }
+
+    fn status(&self, kit: Kit) -> String {
+        use ComponentState::*;
+        match (&self.engine, &self.cards) {
+            _ if self.ready(kit) => "installed".into(),
+            (Invalid(e), _) | (_, Invalid(e)) => {
+                format!("invalid: {e}, rerun zams pdk install {kit}")
+            }
+            (Ready(_), Missing) => format!(
+                "engine installed, model cards missing, run zams pdk install {kit} --from DIR"
+            ),
+            _ => format!("missing, run zams pdk install {kit} --from DIR"),
+        }
+    }
+}
+
 fn doctor(json: bool) -> Result<()> {
-    let base = cache()?;
-    let bundle = osdi_dir(None)?;
-    let compiler = env_compat::OPENVAF_BIN
-        .absolute_path()?
-        .unwrap_or_else(|| bundle.join("bin/openvaf-r"));
-    let compiler = env_compat::executable_path(compiler);
+    let store = ModelStore::open(None)?;
+    let base = store.cache()?;
+    let bundle = store.bundle();
+    let compiler = store.compiler();
     let ngspice =
-        crate::ngspice_binary(None).unwrap_or_else(|_| env_compat::bundled_ngspice(&bundle));
+        crate::ngspice_binary(None).unwrap_or_else(|_| env_compat::bundled_ngspice(bundle));
     let mut tools = Vec::new();
     let mut kits = Vec::new();
     if !json {
@@ -517,44 +526,26 @@ fn doctor(json: bool) -> Result<()> {
             );
         }
     }
-    for kit in KITS {
-        let mut fields = String::new();
-        let result = installed(&base, kit).and_then(|entry| {
-            let Some(entry) = entry else { return Ok(false) };
-            verify(&entry.path, &entry.digest)?;
-            if let Some(cards) = entry.cards {
-                let index = cards.join(card_index(kit));
-                if !index.is_file() {
-                    return Err(format!("missing {}", index.display()).into());
-                }
-                // Reuse the installer's exact path ordering and JSON encoding.
-                let check = Command::new(python_bin())
-                    .args(["-I", "-c", STAGE, "--verify-cards"])
-                    .arg(tool_path(&cards).as_os_str())
-                    .output()
-                    .map_err(|e| format!("verifying model cards with {}: {e}", python_bin()))?;
-                if !check.status.success() {
-                    return Err(String::from_utf8_lossy(&check.stderr)
-                        .trim()
-                        .to_owned()
-                        .into());
-                }
-                fields = format!(r#","library":{}"#, quoted(&index.to_string_lossy()));
-            }
+    for kit in Kit::ALL {
+        let state = KitState::inspect(&store, kit);
+        let ready = state.ready(kit);
+        let status = state.status(kit);
+        let mut fields = format!(
+            r#","engine_ready":{},"cards_ready":{}"#,
+            state.engine.ready(),
+            state.cards.ready()
+        );
+        if let ComponentState::Ready(entry) = state.engine {
             fields += &format!(
                 r#","path":{},"sha256":"{}""#,
                 quoted(&entry.path.to_string_lossy()),
                 entry.digest
             );
-            Ok(true)
-        });
-        let ready = matches!(result, Ok(true));
-        let status = match result {
-            Ok(true) => "installed".to_string(),
-            Ok(false) => format!("missing, run zams pdk install {kit} --from DIR"),
-            Err(e) => format!("invalid: {e}, rerun zams pdk install {kit}"),
-        };
-        let descriptor = model(kit).1;
+        }
+        if let ComponentState::Ready(index) = state.cards {
+            fields += &format!(r#","library":{}"#, quoted(&index.to_string_lossy()));
+        }
+        let descriptor = kit.engine().descriptor();
         kits.push(format!(
             r#""{kit}":{{"descriptor":"{descriptor}","installed":{},"status":{}{fields}}}"#,
             ready,
@@ -591,10 +582,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         ["doctor"] => return doctor(false),
         ["doctor", "--format", "json"] => return doctor(true),
-        ["install", kit, rest @ ..] if KITS.contains(kit) => {
+        ["install", name, rest @ ..] => {
+            let kit = Kit::ALL
+                .into_iter()
+                .find(|kit| kit.name() == *name)
+                .ok_or(HELP)?;
             let root = match rest {
-                [] => osdi_dir(None)?,
-                ["--from", dir] if !dir.starts_with('-') && !dir.is_empty() => PathBuf::from(dir),
+                [] => None,
+                ["--from", dir] if !dir.starts_with('-') && !dir.is_empty() => Some(Path::new(dir)),
                 _ => return Err(HELP.into()),
             };
             return install(kit, root);
@@ -633,7 +628,7 @@ mod tests {
             fs::write(src.join("extra.osdi"), "unused")?;
             assert!(stage_gf180(&root, &cards)?);
             assert_eq!(
-                fs::read(cards.join(card_index("gf180mcu")))?,
+                fs::read(cards.join(Kit::Gf180.index().unwrap()))?,
                 fs::read(src.join(index))?
             );
             assert_eq!(
@@ -660,7 +655,8 @@ mod tests {
             &["--osdi", "--format"],
         )?
         .unwrap();
-        let paths: Vec<_> = flags["--osdi"].split(',').collect();
+        assert_eq!(flags["--osdi"], format!("{drive}, {unc}\0{relative}"));
+        let paths: Vec<_> = crate::osdi_paths(&flags["--osdi"]).collect();
         assert_eq!(paths, [drive, unc, relative]);
         let converted: Vec<_> = paths.into_iter().map(crate::ngspice_windows_path).collect();
         assert_eq!(
@@ -689,7 +685,7 @@ mod tests {
         ] {
             fs::create_dir_all(path)?;
         }
-        let name = model("sg13g2").0;
+        let name = Kit::Sg13.engine().filename();
         let src = root.join("osdi").join(name);
         let dest = stage.join("object").join(name);
         fs::write(&src, b"offline model\0\xff")?;
@@ -762,13 +758,13 @@ mod tests {
         fs::create_dir(path.parent().unwrap())?;
         fs::write(&path, b"offline model")?;
         fs::write(path.with_added_extension("sha256"), format!("{digest}\r\n"))?;
-        for (kit, key) in [("sky130", cards.as_str()), ("bsim4-ecl", "-")] {
-            fs::write(base.join(kit), format!("{digest} {key}\r\n"))?;
-            let entry = installed(&base, kit)?.unwrap();
-            assert_eq!(entry.path, path);
+        for (kit, key) in [(Kit::Sky130, cards.as_str()), (Kit::Bsim4Ecl, "-")] {
+            fs::write(base.join(kit.name()), format!("{digest} {key}\r\n"))?;
+            let entry = zams_cli::pdk_install::Receipt::read(&base, kit)?.unwrap();
+            assert_eq!(base.join(&entry.digest).join(kit.engine().filename()), path);
             assert_eq!(entry.digest, digest);
-            assert_eq!(entry.cards, (kit == "sky130").then(|| base.join(&cards)));
-            verify(&entry.path, &entry.digest)?;
+            assert_eq!(entry.cards, (kit == Kit::Sky130).then(|| cards.clone()));
+            verify(&path, &entry.digest)?;
         }
         Ok(())
     }

@@ -318,7 +318,7 @@ fn invalid_ports_and_conflicting_touchstone_outputs_fail_before_writing() {
         (deck.replace("P1 a 0", "P1 a a"), vec![], "distinct"),
         (deck.to_string(), vec!["--touchstone", "dut.s3p"], ".s2p"),
         (
-            format!("{deck}\n.step param a list 1 2"),
+            format!("{deck}\n.param a=1\n.step param a list 1 2"),
             vec!["--touchstone", "dut.s2p"],
             "single deck point",
         ),

@@ -451,6 +451,14 @@ impl digital::HostProtocol for RunnerV2 {
         mut output: ChildStdin,
         handle: &mut digital::Dispatch<'_>,
     ) -> Result<()> {
+        // Peek without consuming. Only EOF after the final Drive is normal.
+        fn expect(input: &mut impl BufRead, phase: &'static str) -> Result<()> {
+            if input.fill_buf()?.is_empty() {
+                return Err(digital::PeerEof::awaiting(phase).into());
+            }
+            Ok(())
+        }
+        expect(&mut input, "capabilities")?;
         self.negotiate(&mut input, &mut output)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
@@ -481,6 +489,7 @@ impl digital::HostProtocol for RunnerV2 {
         loop {
             let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
             self.sense(&mut output, tick, &senses)?;
+            expect(&mut input, "Drive")?;
             let frame = self.drive_frame(&mut input, tick)?;
             let grant = dispatch(&frame)?;
             if tick == self.stop {

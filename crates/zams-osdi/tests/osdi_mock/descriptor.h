@@ -92,6 +92,8 @@ typedef struct {
     uint32_t ret;
 } BatchLane;
 
+MOCK_EXPORT uint32_t ZAMS_OSDI_MX_HOT_V1 = 1;
+
 MOCK_EXPORT void ZAMS_OSDI_EVAL_BATCH_V1(BatchLane *lanes, uint32_t count,
         OsdiSimParas *paras, double time, uint32_t flags, uint32_t jacobians) {
     for (uint32_t j=0; j<count; ++j) {

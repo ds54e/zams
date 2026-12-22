@@ -57,11 +57,7 @@ impl Destination {
 }
 
 // As in ngspice, default to named terminal voltages and branch currents.
-// Explicit .option savecurrents retains the CLI's currents-only selection.
 pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
-    if deck.save_currents() {
-        return deck.saved_currents(c).into_iter().map(|(p, _)| p).collect();
-    }
     let mut pins = BTreeSet::new();
     for e in deck.elements() {
         pins.extend(&e.nodes);
@@ -95,6 +91,94 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .map(Probe::Voltage)
         .chain(branches.into_iter().map(Probe::Current))
         .collect()
+}
+
+/// A static observable bound to circuit unknowns. Native model opvars use
+/// the descriptor-backed bias sampler instead.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SampleLaw {
+    Difference,
+    Current(f64),
+    Constant(f64),
+    Power(f64),
+}
+impl SampleLaw {
+    pub fn value(self, v: f64) -> f64 {
+        match self {
+            Self::Difference => v,
+            Self::Current(r) => v / r,
+            Self::Constant(x) => x,
+            Self::Power(r) => v * v / r,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BoundSignal(pub zams_solve::Node, pub zams_solve::Node, pub SampleLaw);
+
+impl BoundSignal {
+    pub fn voltage(self, x: &[f64]) -> f64 {
+        self.2
+            .value(zams_solve::voltage(x, self.0) - zams_solve::voltage(x, self.1))
+    }
+    pub fn phasor(
+        self,
+        read: impl Fn(zams_solve::Node) -> zams_solve::Complex64,
+    ) -> zams_solve::Complex64 {
+        let mut z = read(self.0);
+        z -= read(self.1);
+        z.re = self.2.value(z.re);
+        z.im = self.2.value(z.im);
+        z
+    }
+}
+
+pub(crate) fn bind_ac(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
+    let binding = bind_signal(deck, c, label)?;
+    match binding.2 {
+        SampleLaw::Difference | SampleLaw::Current(_) => Ok(binding),
+        SampleLaw::Power(_) | SampleLaw::Constant(_) => {
+            Err("expected a small-signal voltage or current".into())
+        }
+    }
+}
+
+pub(crate) fn bind_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
+    use SampleLaw::*;
+    let observable = Observable::parse(label)?;
+    let Observable::Device { device, param } = observable else {
+        let (p, n) = deck.resolve_pair(&observable.canonical_name(), c)?;
+        return Ok(BoundSignal(p, n, Difference));
+    };
+    let key = deck.element_name(&device)?;
+    if param == "i" {
+        if let Some(node) = c.branch(key) {
+            return Ok(BoundSignal(node, GROUND, Difference));
+        }
+    }
+    if let Some(element) = deck.elements().iter().find(|e| e.name == key) {
+        if let ('r', [r], [p, n]) = (
+            element.kind,
+            element.args.as_slice(),
+            element.nodes.as_slice(),
+        ) {
+            let r = crate::expr::scalar(r)?;
+            let law = match param.as_str() {
+                "i" => Current(r),
+                "v" => Difference,
+                "p" | "power" => Power(r),
+                "r" | "resistance" => Constant(r),
+                "g" | "conductance" => Constant(r.recip()),
+                _ => return Err(format!("unknown resistor observable {label}").into()),
+            };
+            return Ok(BoundSignal(
+                c.probe_node(p).ok_or("unknown resistor terminal")?,
+                c.probe_node(n).ok_or("unknown resistor terminal")?,
+                law,
+            ));
+        }
+    }
+    Err(format!("unknown or unsupported device observable {label}").into())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -153,8 +237,8 @@ impl RawType {
     fn parameter(param: &str) -> Self {
         match param {
             "id" | "ids" | "ide" | "ib" | "ic" | "ie" | "ig" | "is" | "i" => Self::Current,
-            "vth" | "vdsat" | "vdss" | "vgs" | "vds" | "vbs" | "vbe" | "vbc" | "vce" | "vgt"
-            | "von" => Self::Voltage,
+            "v" | "vth" | "vdsat" | "vdss" | "vgs" | "vds" | "vbs" | "vbe" | "vbc" | "vce"
+            | "vgt" | "von" => Self::Voltage,
             "gm" | "gds" | "gmbs" | "gmb" => Self::Conductance,
             "cgg" | "cgdo" | "cgso" | "cgdol" | "cgsol" | "cgs" | "cgd" | "cdd" | "css" | "cdb"
             | "csb" | "cgb" | "cbg" | "cbd" | "cbs" => Self::Capacitance,
@@ -281,6 +365,9 @@ impl Sweep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawAnalysis {
+    Tf,
+    Sens(bool),
+    Four,
     Op,
     /// Inner sweep followed by the optional outer sweep.
     Dc(Sweep, Option<Sweep>),
@@ -359,6 +446,7 @@ fn start_plot<W: Write + Seek>(
     for probe in probes {
         signals.push(match probe {
             Probe::Voltage(_) => probe.to_string(),
+            Probe::Device(label) => label.clone(),
             Probe::Current(branch) => format!("i({})", deck.probe_name(deck.element_name(branch)?)),
         });
     }
@@ -385,6 +473,9 @@ impl RawAnalysis {
     // The short name identifies the underlying analysis in a trial header.
     fn names(self) -> (&'static str, &'static str) {
         match self {
+            Self::Tf => ("Transfer Function", "tf"),
+            Self::Sens(_) => ("Sensitivity Analysis", "sens"),
+            Self::Four => ("Fourier Analysis", "four"),
             Self::Op => ("Operating Point", "op"),
             Self::Dc(..) => ("DC transfer characteristic", "dc"),
             Self::Ac => ("AC Analysis", "ac"),
@@ -401,7 +492,7 @@ impl RawAnalysis {
     fn variables(self, signals: &[impl AsRef<str>]) -> io::Result<Vec<(String, RawType)>> {
         let mut vars = Vec::new();
         match self {
-            Self::Op => {}
+            Self::Op | Self::Tf | Self::Sens(false) => {}
             Self::Dc(inner, outer) => {
                 vars.push(inner.axis(false));
                 if let Some(source) = outer {
@@ -412,6 +503,12 @@ impl RawAnalysis {
             _ => vars.push(("frequency".into(), RawType::Frequency)),
         }
         match self {
+            Self::Tf | Self::Sens(_) | Self::Four => {
+                for signal in signals {
+                    validate_raw_name(signal.as_ref())?;
+                    vars.push((signal.as_ref().to_owned(), RawType::NoType));
+                }
+            }
             Self::Noise => {
                 vars.push(("onoise_spectrum".into(), RawType::VoltageDensity));
                 vars.push(("inoise_spectrum".into(), RawType::VoltageDensity));
@@ -473,7 +570,11 @@ impl<W: Write + Seek> Plot<W> {
         let ascii = encoding == Encoding::Ascii;
         let complex = matches!(
             analysis,
-            RawAnalysis::Ac | RawAnalysis::Stb | RawAnalysis::Sp(_) | RawAnalysis::Hb
+            RawAnalysis::Ac
+                | RawAnalysis::Sens(true)
+                | RawAnalysis::Stb
+                | RawAnalysis::Sp(_)
+                | RawAnalysis::Hb
         );
         let variables = analysis.variables(signals)?;
         let mut reserved = BTreeSet::new();
@@ -820,6 +921,7 @@ impl Default for Wrdata {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Format {
     Raw(bool),
     Data(Wrdata),
@@ -832,6 +934,7 @@ pub(crate) enum Target {
     Transient(usize),
 }
 
+#[derive(Clone)]
 pub(crate) struct Request {
     pub file: PathBuf,
     pub format: Format,

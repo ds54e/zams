@@ -135,13 +135,8 @@ pub(super) fn new_output(key: &str, name: &str) -> Result<PathBuf> {
 }
 
 fn protected(path: &Path, meta: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o111 != 0 {
-            return true;
-        }
-    }
+    // drvfs may report every file as executable. Only replace a regular
+    // file with the requested recording signature after checking all inputs.
     !meta.is_file()
         || path.ends_with("Veryl.toml")
         || matches!(
@@ -248,7 +243,7 @@ impl Output {
             fs::rename(self.file(), &self.path)?;
         } else {
             // Never replace a file first created while the simulation ran.
-            fs::hard_link(self.file(), &self.path)?;
+            super::publish::create_no_clobber(&self.file(), &self.path)?;
         }
         Ok(())
     }

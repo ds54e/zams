@@ -9,7 +9,7 @@
 //! The target describes the archive and need not match the staging machine.
 #![forbid(unsafe_code)]
 
-use crate::cosim_config::reader::Json;
+use crate::{cosim_config::reader::Json, paths::ZamsPaths, publish};
 use std::{
     collections::BTreeSet,
     fmt::Write,
@@ -263,23 +263,12 @@ impl OsdiBundleManifest {
     }
 }
 
-/// Prefer an explicit destination, then the bundle environment setting, then
-/// the per-user data directory. Empty environment values fall through.
+/// Compatibility for callers with a known-valid environment. Commands use
+/// the fallible resolver before creating any files.
 pub fn resolve_install_root(explicit: Option<&Path>) -> PathBuf {
-    explicit
-        .map(Path::to_owned)
-        .or_else(|| crate::env_compat::OSDI_DIR.get().map(PathBuf::from))
-        .unwrap_or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| {
-                    std::env::home_dir()
-                        .unwrap_or_default()
-                        .join(".local/share")
-                })
-                .join("zams/osdi")
-        })
+    ZamsPaths::from_env()
+        .and_then(|paths| paths.install_root(explicit))
+        .expect("invalid Zams installation paths")
 }
 
 fn require_dir(path: &Path) -> Result<()> {
@@ -417,8 +406,8 @@ fn extract(stage: &Path) -> Result<PathBuf> {
 
 impl OsdiBundleEntry {
     fn model_alias(&self) -> Option<PathBuf> {
-        (self.path == Path::new(&self.name) && MODELS.contains(&self.name.as_str()))
-            .then(|| Path::new("osdi").join(&self.name))
+        let alias = Path::new("osdi").join(&self.name);
+        (self.path != alias && MODELS.contains(&self.name.as_str())).then_some(alias)
     }
 
     fn verify(&self, path: &Path) -> Result<()> {
@@ -498,12 +487,9 @@ fn install(
     let payload = extract(&stage.0)?;
     let manifest = verify_bundle(&payload, Layout::Archive)?;
     let installed = dest.join(&digest);
-    let next = stage.0.join("current");
-    fs::write(&next, &digest)?;
     let current = dest.join("current");
-    if exists_without_following(&current)? {
-        current_bundle_dir(dest)?;
-    }
+    // Reject links before leaving even an inactive generation behind.
+    publish::check_pointer(&current)?;
     if exists_without_following(&installed)? {
         // Never trust an existing directory solely because of its name.
         if verify_bundle(&installed, Layout::Installed)? != manifest {
@@ -515,14 +501,17 @@ fn install(
         for entry in &manifest.entries {
             if let Some(alias) = entry.model_alias() {
                 fs::create_dir_all(payload.join("osdi"))?;
-                fs::hard_link(payload.join(&entry.path), payload.join(alias))?;
+                publish::create_no_clobber(&payload.join(&entry.path), &payload.join(alias))?;
             }
         }
         fs::rename(payload, &installed)?;
     }
-    // A single file replacement is atomic even on platforms where rename
-    // cannot replace a non-empty directory. No fallible steps after commit.
-    fs::rename(next, current)?;
+    let next = stage.0.join("current");
+    let mut pointer = File::create_new(&next)?;
+    io::Write::write_all(&mut pointer, digest.as_bytes())?;
+    pointer.sync_all()?;
+    drop(pointer);
+    publish::repair_pointer(&next, &current)?;
     Ok(installed)
 }
 
@@ -593,7 +582,7 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
         }
     }
     let digest = digest.ok_or("archive install requires --sha256 HEX")?;
-    let dest = resolve_install_root(dest.map(Path::new));
+    let dest = ZamsPaths::from_env()?.install_root(dest.map(Path::new))?;
     match (archive, url) {
         (Some(path), None) => install_bundle_from_archive(Path::new(path), digest, &dest),
         (None, Some(url)) => fetch_and_install_bundle(url, digest, &dest),
@@ -614,4 +603,280 @@ pub fn run_install(args: &[&str]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Engine {
+    Bsim4,
+    Psp103,
+    Bsim3,
+}
+
+impl Engine {
+    pub const ALL: [Self; 3] = [Self::Bsim4, Self::Psp103, Self::Bsim3];
+
+    pub fn descriptor(self) -> &'static str {
+        match self {
+            Self::Bsim4 => "bsim4_ecl",
+            Self::Psp103 => "PSP103VA",
+            Self::Bsim3 => "bsim3v3",
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::Bsim4 => MODELS[0],
+            Self::Psp103 => MODELS[1],
+            Self::Bsim3 => MODELS[2],
+        }
+    }
+
+    pub fn provides(self, descriptor: &str) -> bool {
+        match self {
+            Self::Bsim3 => zams_osdi::mos::is_bsim3(descriptor),
+            _ => self.descriptor().eq_ignore_ascii_case(descriptor),
+        }
+    }
+
+    pub fn for_card(kind: &str, params: &[(String, f64)]) -> Option<Self> {
+        match kind {
+            "nmos" | "pmos" => {
+                let (_, level) = params
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("level"))?;
+                match *level {
+                    8. | 49. | 53. => Some(Self::Bsim3),
+                    14. | 54. => Some(Self::Bsim4),
+                    _ => None,
+                }
+            }
+            "bsim4" => Some(Self::Bsim4),
+            _ => Self::ALL.into_iter().find(|engine| engine.provides(kind)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kit {
+    Bsim4Ecl,
+    Sky130,
+    Gf180,
+    Sg13,
+}
+
+impl Kit {
+    // Provider priority for engines shared by multiple kits.
+    pub const ALL: [Self; 4] = [Self::Bsim4Ecl, Self::Sky130, Self::Gf180, Self::Sg13];
+    pub const SKY_INDEX: &str = "models/sky130.lib.spice";
+    pub const GF_INDEX: &str = "sm141064.ngspice";
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bsim4Ecl => "bsim4-ecl",
+            Self::Sky130 => "sky130",
+            Self::Gf180 => "gf180mcu",
+            Self::Sg13 => "sg13g2",
+        }
+    }
+
+    pub fn engine(self) -> Engine {
+        match self {
+            Self::Sg13 => Engine::Psp103,
+            Self::Bsim4Ecl | Self::Gf180 | Self::Sky130 => Engine::Bsim4,
+        }
+    }
+
+    pub fn index(self) -> Option<&'static str> {
+        match self {
+            Self::Sg13 => Some("cornerMOSlv.lib"),
+            Self::Gf180 => Some(Self::GF_INDEX),
+            Self::Sky130 => Some(Self::SKY_INDEX),
+            Self::Bsim4Ecl => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Kit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+pub struct EngineFile {
+    pub path: PathBuf,
+    pub digest: String,
+}
+
+pub struct Receipt {
+    pub digest: String,
+    pub cards: Option<String>,
+}
+
+impl Receipt {
+    pub fn read(base: &Path, kit: Kit) -> Result<Option<Self>> {
+        let file = base.join(kit.name());
+        let text = match fs::read_to_string(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let (digest, cards) = text
+            .trim()
+            .split_once(' ')
+            .filter(|(d, c)| check_digest(d).is_ok() && (*c == "-" || check_digest(c).is_ok()))
+            .ok_or_else(|| format!("invalid PDK receipt {}", file.display()))?;
+        Ok(Some(Self {
+            digest: digest.into(),
+            cards: (cards != "-").then(|| cards.to_owned()),
+        }))
+    }
+}
+
+/// A snapshot pins one archive generation across all descriptor lookups.
+/// A legacy bundle may instead contain flat engines, tools and foundry inputs.
+pub struct ModelStore {
+    paths: ZamsPaths,
+    bundle: PathBuf,
+    archive: Option<OsdiBundleManifest>,
+}
+
+impl ModelStore {
+    pub fn open(explicit: Option<&Path>) -> Result<Self> {
+        let mut paths = ZamsPaths::from_env()?;
+        // A bundle requested on the command line overrides the compiler environment.
+        if explicit.is_some() {
+            paths.openvaf = None;
+        }
+        let selected = explicit.or(paths.osdi.as_deref());
+        let (bundle, archive) = match paths.install_root(explicit) {
+            Ok(root) if exists_without_following(&root.join("current"))? => {
+                let bundle = current_bundle_dir(&root)?;
+                let file = bundle.join("manifest.json");
+                require_file(&file)?;
+                let manifest = OsdiBundleManifest::parse(&fs::read_to_string(file)?)?;
+                (bundle, Some(manifest))
+            }
+            _ => (
+                match selected {
+                    Some(path) => path.to_owned(),
+                    None => ZamsPaths::packaged_bundle()?,
+                },
+                None,
+            ),
+        };
+        Ok(Self {
+            paths,
+            bundle,
+            archive,
+        })
+    }
+
+    pub fn bundle(&self) -> &Path {
+        &self.bundle
+    }
+
+    pub fn cache(&self) -> Result<PathBuf> {
+        Ok(self.paths.cache_dir(None)?.join("pdk"))
+    }
+
+    pub fn compiler(&self) -> PathBuf {
+        self.paths.compiler(&self.bundle, self.archive.is_some())
+    }
+
+    pub fn cards(&self, kit: Kit) -> Result<Option<PathBuf>> {
+        let base = self.cache()?;
+        Ok(Receipt::read(&base, kit)?
+            .and_then(|entry| entry.cards)
+            .map(|key| base.join(key)))
+    }
+
+    pub fn publish_kit(&self, kit: Kit, digest: &str, cards: Option<String>) -> Result<()> {
+        check_digest(digest)?;
+        if let Some(key) = &cards {
+            check_digest(key)?;
+        }
+        let base = self.cache()?;
+        // Serialize the merge so concurrent engine-only updates cannot discard cards.
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(base.join(format!("{kit}.lock")))?;
+        lock.lock()?;
+        let cards = match (cards, kit.index()) {
+            (None, Some(_)) => Receipt::read(&base, kit)?.and_then(|r| r.cards),
+            (new, _) => new,
+        };
+        let cards = cards.as_deref().unwrap_or("-");
+        Self::publish_record(&base.join(kit.name()), &format!("{digest} {cards}\n"))
+    }
+
+    pub fn archive_engine(&self, engine: Engine) -> Result<Option<EngineFile>> {
+        let Some(manifest) = &self.archive else {
+            return Ok(None);
+        };
+        let name = engine.filename();
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("missing archive engine {name}"))?;
+        let dir = self.bundle.join("osdi");
+        require_dir(&dir)?;
+        let path = dir.join(name);
+        require_file(&path)?;
+        Ok(Some(EngineFile {
+            path,
+            digest: entry.sha256.clone(),
+        }))
+    }
+
+    pub fn engine(&self, engine: Engine) -> Result<Option<EngineFile>> {
+        // A card-only install may have copied the former generation into
+        // the cache. Never let that copy pin readers after a current switch.
+        if let Some(file) = self.archive_engine(engine)? {
+            return Ok(Some(file));
+        }
+        let base = self.cache()?;
+        // Keep the same engine precedence for the loader and doctor.
+        for kit in Kit::ALL.into_iter().filter(|kit| kit.engine() == engine) {
+            if let Some(record) = Receipt::read(&base, kit)? {
+                let path = base.join(&record.digest).join(engine.filename());
+                check_sidecar(&path, &record.digest)?;
+                return Ok(Some(EngineFile {
+                    path,
+                    digest: record.digest,
+                }));
+            }
+        }
+        // A directly selected flat directory is a trusted native input, like
+        // --osdi. Never auto-load loose files from a source tree fallback.
+        if self.paths.osdi.is_some() {
+            let path = self.bundle.join(engine.filename());
+            if path.is_file() {
+                let digest = sha256_file(&path)?;
+                if exists_without_following(&path.with_added_extension("sha256"))? {
+                    check_sidecar(&path, &digest)?;
+                }
+                return Ok(Some(EngineFile { path, digest }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn publish_record(path: &Path, value: &str) -> Result<()> {
+        if fs::read_to_string(path).as_deref().ok() != Some(value) {
+            publish::write_atomic_synced(path, value.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
+    let recorded = fs::read_to_string(path.with_added_extension("sha256"))
+        .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
+    if !recorded.lines().eq([digest]) {
+        return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
+    }
+    Ok(())
 }

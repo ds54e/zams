@@ -30,7 +30,7 @@ Sweep axes precede time in waveform columns and label each JSON run.
 .four FREQ PROBE ... reports harmonics 0 through 9 and THD over the final period.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
-With .option savecurrents, omitting --probe selects all available named branch currents.
+With .option savecurrents, named branch currents supplement default or requested voltages.
   --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
@@ -284,7 +284,11 @@ impl Preset {
         Ok(())
     }
 
-    fn configure_steps(self, config: &mut zams_solve::Config) -> Option<zams_solve::ReducedPreset> {
+    fn configure_steps(
+        self,
+        config: &mut zams_solve::Config,
+        env: &zams_api::env::ZamsEnv,
+    ) -> Option<zams_solve::ReducedPreset> {
         use zams_solve::ReducedPreset;
         config.reduced_step_control = self != Self::Cx && config.reduced_newton;
         if !config.reduced_step_control {
@@ -299,15 +303,8 @@ impl Preset {
         // Apply before measurement, Fourier and source sampling limits.
         // Preserve the original fourfold ceiling for edge resolution.
         const REFERENCE: f64 = 4.;
-        static MULTIPLIER: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
-            std::env::var("ZAMS_MX_MAX_STEP")
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v > 0.)
-                .unwrap_or(6.)
-        });
         let reference_max_step = config.max_step * REFERENCE;
-        config.max_step *= *MULTIPLIER;
+        config.max_step *= env.max_step;
         Some(ReducedPreset::Mx { reference_max_step })
     }
 }
@@ -597,7 +594,8 @@ impl<'a> RollingCache<'a> {
 
 // Validate before any solver LazyLock reads the environment. Never mutate
 // process settings, and keep the warning stable across environment orderings.
-fn check_solver_environment() -> Result<()> {
+fn check_solver_environment() -> Result<&'static zams_api::env::ZamsEnv> {
+    let env = zams_api::env::ZamsEnv::from_env()?;
     let mut overrides = std::collections::BTreeMap::new();
     for (key, value) in std::env::vars_os() {
         let Ok(key) = key.into_string() else { continue };
@@ -615,21 +613,8 @@ fn check_solver_environment() -> Result<()> {
     }
     for (key, value) in &overrides {
         let v = value.to_str().unwrap_or_default();
-        let valid = match key.as_str() {
-            "ZAMS_MX_MAX_STEP" | "ZAMS_MX_CHARGE_TRTOL_MULT" => {
-                v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.)
-            }
-            "ZAMS_MX_PRED_GEAR"
-            | "ZAMS_MX_SOFT_CROSSING"
-            | "ZAMS_MX_DORMANT_UV"
-            | "ZAMS_MX_AFFINE_UV"
-            | "ZAMS_MX_RADIUS_UV" => v.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.),
-            "ZAMS_MX_DAMP_STEPS" => v.parse::<usize>().is_ok_and(|n| (1..=3).contains(&n)),
-            "ZAMS_MX_RING" => matches!(v, "direct" | "probe"),
-            "ZAMS_MX_GEAR_LTE" => matches!(v, "spice" | "strict"),
-            _ => matches!(v, "0" | "1"),
-        };
-        if !valid {
+        if matches!(key.as_str(), "ZAMS_FAST_SOLVE" | "ZAMS_OSDI_BATCH") && !matches!(v, "0" | "1")
+        {
             return Err(format!("invalid solver environment override {key}={value:?}").into());
         }
     }
@@ -643,25 +628,13 @@ fn check_solver_environment() -> Result<()> {
                 .join(", ")
         );
     }
-    Ok(())
-}
-
-// RAW uses a comma-separated voltage label for a differential field.
-// Keep that same label for CSV and XWF, but resolve and protect both nodes.
-fn transient_probe(label: &str) -> Result<Probe> {
-    if label.contains(',') {
-        let (p, n) = crate::deck::voltage_terminals(label)?;
-        if let Some(n) = n {
-            return Ok(Probe::Voltage(format!("{p},{n}").to_ascii_lowercase()));
-        }
-    }
-    Probe::parse(label)
+    Ok(env)
 }
 
 fn differential(probe: &Probe) -> Option<(&str, &str)> {
     match probe {
         Probe::Voltage(pair) => pair.split_once(','),
-        Probe::Current(_) => None,
+        Probe::Current(_) | Probe::Device(_) => None,
     }
 }
 
@@ -672,7 +645,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         println!("--wave-grid selects the samples for both --raw-out and --wave-out.");
         return Ok(());
     };
-    check_solver_environment()?;
+    let solver_env = check_solver_environment()?;
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
     let fold = preset != Preset::Cx;
     raw::validate_flags(&flags)?;
@@ -728,7 +701,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .get("--probe")
         .into_iter()
         .flat_map(|s| crate::deck::probe::list(s))
-        .map(transient_probe)
+        .map(Probe::waveform)
         .collect::<Result<Vec<_>>>()?;
     let explicit_probes = !cli_probes.is_empty();
     let verify = flags.contains_key("--verify-ngspice");
@@ -756,17 +729,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let verbose = profile || flags.contains_key("--verbose");
     let load_start = profile.then(Instant::now);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
-    let card_outputs = &cards.transient_outputs;
+    let card_outputs = cards.saves_for("tran");
     let card_probes = card_outputs
         .labels
         .iter()
-        .map(|s| transient_probe(s))
+        .map(|s| Probe::waveform(s))
         .collect::<Result<Vec<_>>>()?;
-    if let Some(request) = &card_outputs.device {
-        eprintln!(
-            "warning: {request} ignored, device parameters are unavailable in transient output"
-        );
-    }
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
     let optimizations = (fold || fmax.is_some())
@@ -836,7 +804,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         options.protect_outputs(
             &protected,
-            card_outputs.all || (!requests.is_empty() && !explicit_probes),
+            card_outputs.has_wildcards() || (!requests.is_empty() && !explicit_probes),
         );
         if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
             options.preserve_all();
@@ -900,6 +868,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .then(|| TransientCsv::new(&mut result));
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
+    let mut unresolved = false;
     let mut osdi_warnings = std::collections::BTreeSet::new();
     let mut condense_notice_emitted = false;
     let mut delay_notice_emitted = false;
@@ -968,21 +937,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         // each point independently and can add fields for named writes.
         let mut signals = if explicit_probes {
             cli_probes.clone()
-        } else if deck.save_currents() {
-            deck.saved_currents(&circuit)
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect()
-        } else if card_outputs.all {
-            let mut all = raw::defaults(&deck, &circuit);
-            for probe in &card_probes {
-                if !all.contains(probe) {
-                    all.push(probe.clone());
-                }
-            }
-            all
+        } else if card_outputs.requested() || deck.save_currents() {
+            card_outputs
+                .selected(&deck, &circuit)
+                .iter()
+                .map(|s| Probe::waveform(s))
+                .collect::<Result<_>>()?
         } else {
-            card_probes.clone()
+            Vec::new()
         };
         let mut plot = None;
         if !raw.is_empty() {
@@ -1002,14 +964,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("inconsistent sweep output columns".into());
         }
         probes = signals;
+        let mut transforms = Vec::with_capacity(probes.len());
         let nodes = probes
             .iter()
-            .map(|p| {
-                if differential(p).is_some() {
-                    deck.resolve_pair(&p.to_string(), &circuit)
-                } else {
-                    Ok((deck.resolve(p, &circuit)?, zams_solve::GROUND))
-                }
+            .map(|probe| {
+                let label = probe.to_string();
+                let raw::BoundSignal(p, n, law) = raw::bind_signal(&deck, &circuit, &label)
+                    .map_err(|e| card_outputs.error(&label, e))?;
+                transforms.push(law);
+                Ok((p, n))
             })
             .collect::<Result<Vec<_>>>()?;
         if point == 0 {
@@ -1046,7 +1009,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if probes.is_empty()
             && ((!plan.template.has_control_output()
                 && !cards.control.display
-                && cards.transient_outputs.device.is_none()
                 && !deck.measures.iter().any(|m| m.analysis == "tran")
                 && deck.four.is_empty()
                 && save_state.is_none()
@@ -1066,7 +1028,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut config = deck.noise_config(&circuit, &flags, stop)?;
         config.reduced_newton = reduced_newton;
-        circuit.set_reduced_preset(preset.configure_steps(&mut config));
+        circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
         let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -1135,7 +1097,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             condense_notice_emitted = true;
         }
         let solve_print_rows =
-            !accepted_grid && !nodes.is_empty() && can_resample_tone(&deck, &sim);
+            !accepted_grid && !nodes.is_empty() && project_algebraic(&deck, &sim);
         let recording_wave = recording.is_some() || plot.is_some();
         let identity;
         let mut cache = if let Some(root) = cache_dir.as_deref() {
@@ -1216,6 +1178,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 let atol = match probe {
                     Probe::Voltage(_) => voltage_atol,
                     Probe::Current(_) => current_atol,
+                    Probe::Device(label) if label.starts_with("i(") => current_atol,
+                    Probe::Device(_) => voltage_atol,
                 };
                 if !expected.is_finite() || (value - expected).abs() > atol + rtol * expected.abs()
                 {
@@ -1299,8 +1263,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
             let mut changed = row[coords.len()] != time;
             row[coords.len()] = time;
-            for (value, &(p, n)) in row[coords.len() + 1..].iter_mut().zip(&nodes) {
-                let next = voltage(state, p) - voltage(state, n);
+            for ((value, &(p, n)), law) in row[coords.len() + 1..]
+                .iter_mut()
+                .zip(&nodes)
+                .zip(&transforms)
+            {
+                let next = law.value(voltage(state, p) - voltage(state, n));
                 changed |= *value != next;
                 *value = next;
             }
@@ -1466,10 +1434,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                             Some(drive) => drive.sample(step, u, time, &mut drive_inputs),
                             None => step.node_at(node, u),
                         };
-                    for ((value, &(p, n)), &(pos, neg)) in
-                        row[coords.len() + 1..].iter_mut().zip(&nodes).zip(&laws)
+                    for (((value, &(p, n)), &(pos, neg)), law) in row[coords.len() + 1..]
+                        .iter_mut()
+                        .zip(&nodes)
+                        .zip(&laws)
+                        .zip(&transforms)
                     {
-                        *value = sample_node(p, pos) - sample_node(n, neg);
+                        *value = law.value(sample_node(p, pos) - sample_node(n, neg));
                     }
                 }
                 emit(row, false)?;
@@ -1730,17 +1701,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let stats = sim.tral_stats();
         let latent_hits = stats.latent_hits;
         let active_evals = stats.active_evals;
-        let mut results = Vec::new();
-        for m in &measurements {
-            let (name, v) = m.finish()?;
-            eprintln!("{name} = {v:.17e}");
-            results.push(format!("{}:{v:e}", crate::quoted(name)));
-        }
-        let measures = if results.is_empty() {
-            String::new()
-        } else {
-            format!(",\"measurements\":{{{}}}", results.join(","))
-        };
+        let mut outcomes = crate::measure::Measurements::default();
+        outcomes.record(&measurements);
+        outcomes.report(io::stderr().lock())?;
+        unresolved |= outcomes.diagnostics().next().is_some();
+        let measures = outcomes.fields();
         let mut spectra = Vec::new();
         if let Some(initial) = four_initial {
             for r in four {
@@ -1826,12 +1791,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             fs::rename(report_path, dest)?;
         }
     }
-    Ok(())
+    crate::measure::status(unresolved)
 }
 
 // Only the waveform header needs aliases. Coordinate lookup and JSON use
 // the original axis names, even when an axis is named like the sample clock.
-fn waveform_labels(axes: &[String]) -> Vec<String> {
+pub(super) fn waveform_labels(axes: &[String]) -> Vec<String> {
     let mut labels = axes.to_vec();
     if axes.iter().any(|axis| axis.eq_ignore_ascii_case("time_s")) {
         let mut reserved: std::collections::BTreeSet<_> =
@@ -2156,10 +2121,10 @@ impl PrintGrid {
 
 // Only resample networks known to have no charge, flux, delay or switch
 // history. Zero charge at one endpoint alone does not establish this.
-fn can_resample_tone(deck: &LoadedDeck, sim: &Simulator) -> bool {
+pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
     use crate::devices::{Control, Extra};
     sim.config.white_noise_seed.is_none()
-        && sim.circuit.max_source_frequency() > 0.
+        && (sim.circuit.traits().nl_static || sim.circuit.max_source_frequency() > 0.)
         && deck.parasitics.is_none()
         && deck.typed.is_empty()
         && deck.rf.lines.is_empty()
@@ -2317,7 +2282,7 @@ fn ng_waveform(
         matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.independent(false))
     });
     let print_grid =
-        accepted.is_empty() && edges.is_empty() && (behavioral || can_resample_tone(deck, sim));
+        accepted.is_empty() && edges.is_empty() && (behavioral || project_algebraic(deck, sim));
     if print_grid || !breaks.is_empty() {
         let mut name = "i__zams_breaks".to_owned();
         let lower = body.to_ascii_lowercase();
@@ -2488,7 +2453,7 @@ mod tests {
             preset.configure_deck(&mut deck, &flags)?;
             let mut config = deck.transient_config()?;
             config.reduced_newton = newton_and_step_ladder(&flags)?.0;
-            preset.configure_steps(&mut config);
+            preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
             Ok((
                 config.method,
                 config.errpreset,
@@ -2548,7 +2513,7 @@ mod tests {
                 preset.configure_deck(&mut point, &flags)?;
                 let mut config = point.transient_config()?;
                 config.reduced_newton = newton_and_step_ladder(&flags)?.0;
-                preset.configure_steps(&mut config);
+                preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
                 assert_eq!(
                     config.reduced_step_control,
                     config.reduced_newton
@@ -2583,7 +2548,8 @@ mod tests {
             for preset in [Preset::Cx, Preset::Ax, Preset::Mx] {
                 let mut config = base.clone();
                 config.rtol = rtol;
-                let policy = preset.configure_steps(&mut config);
+                let policy =
+                    preset.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
                 assert_eq!(config.max_step, if preset == Preset::Mx { 6. } else { 1. });
                 if preset == Preset::Mx {
                     // Edge resolution still uses the fourfold reference,
@@ -2614,7 +2580,7 @@ mod tests {
                 ..base
             },
         ] {
-            Preset::Mx.configure_steps(&mut config);
+            Preset::Mx.configure_steps(&mut config, &zams_api::env::ZamsEnv::default());
             assert_eq!(config.max_step, 1.);
         }
     }

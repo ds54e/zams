@@ -411,7 +411,10 @@ struct Diode {
     log_is_scale: f64,
     p: Node,
     n: Node,
+    // Aggregate IS identifies the assembled branch in cache fingerprints.
     isat: f64,
+    unit_isat: f64,
+    copies: f64,
     vt: f64,
 }
 /// Structural properties used by Newton, factor caching, and quiescence proofs.
@@ -1054,7 +1057,8 @@ impl CircuitBuilder {
         self.sens_devices.reserve(counts.elements - counts.bjts);
     }
 
-    const DEFAULT_NEWTON_TOLERANCES: [f64; 3] = [1e-4, 1e-12, 1e-6];
+    pub(crate) const DEFAULT_GMIN: f64 = 1e-12;
+    pub(crate) const DEFAULT_NEWTON_TOLERANCES: [f64; 3] = [1e-4, 1e-12, 1e-6];
 
     pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
         if ![reltol, abstol, vntol]
@@ -1762,11 +1766,22 @@ impl CircuitBuilder {
         Ok(())
     }
 
-    pub(crate) fn diode_series_resistor(&mut self, p: Node, j: Node, r: f64, kelvin: f64) {
+    // Temperature is independent of the resistance law. Store only overrides
+    // in the same index space as the electrical and KVL branch records.
+    fn record_resistor_temperature(&mut self, kelvin: f64) {
         if kelvin != self.temp_c.unwrap_or(27.) + 273.15 {
             self.resistor_temperatures
                 .insert(self.resistors.len(), kelvin);
         }
+    }
+
+    pub(crate) fn resistor_at(&mut self, p: Node, n: Node, r: f64, kelvin: f64) {
+        self.record_resistor_temperature(kelvin);
+        self.resistor(p, n, r);
+    }
+
+    pub(crate) fn diode_series_resistor(&mut self, p: Node, j: Node, r: f64, kelvin: f64) {
+        self.record_resistor_temperature(kelvin);
         // At one volt a microohm conductance stamp can lose ~0.1 nA
         // when subtracting the two terminal currents. Solve for I directly
         // with Vp - Vj - R I = 0, retaining the physical resistor index.
@@ -1781,13 +1796,12 @@ impl CircuitBuilder {
         }
     }
 
-    // One noiseless shunt across the intrinsic junction, after RS. SPICE
-    // includes its current in TT charge, even for a multiplied diode.
-    pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64) {
+    // The noiseless shunt is inside RS and contributes to TT charge.
+    pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64, copies: f64) {
         if tt != 0. {
             self.diffusion_nodes.extend([p, n]);
         }
-        let g = self.gmin.unwrap_or(0.);
+        let g = self.gmin.unwrap_or(0.) * copies;
         if g != 0. {
             self.stamp_vccs(p, n, p, n, g);
             if tt != 0. {
@@ -1806,17 +1820,19 @@ impl CircuitBuilder {
         copies: f64,
     ) -> Result<()> {
         let level_one = model.foundry.is_some();
-        let area = crate::device::diode_area(model.foundry.map_or(1., |p| p.area), copies, false)?;
-        let isat = model.isat * area * log_is_scale.exp();
+        let unit_area = model.foundry.map_or(1., |p| p.area);
+        let area = crate::device::diode_area(unit_area, copies, false)?;
+        let unit_isat = model.isat * unit_area * log_is_scale.exp();
+        let isat = unit_isat * copies;
         let vt = model.vt * (kelvin / nominal);
         let (cap, cap_scale) = model.capacitance.at_temperature(kelvin, nominal)?;
-        let cap = cap.scaled_area(area)?;
+        let cap = cap.scaled_area(unit_area)?;
         if !isat.is_finite() {
             return Err(error("invalid scaled diode parameters"));
         }
         let breakdown = model
             .breakdown
-            .map(|(bv, ibv)| Breakdown::new(bv, ibv * copies, isat, vt))
+            .map(|(bv, ibv)| Breakdown::new(bv, ibv, unit_isat, vt))
             .transpose()?;
         if !model.rs.is_finite() || model.rs < 0. {
             return Err(error("diode RS must be finite and nonnegative"));
@@ -1841,7 +1857,7 @@ impl CircuitBuilder {
         } else {
             (p, None)
         };
-        self.diode_gmin(p, n, cap.tt);
+        self.diode_gmin(p, n, cap.tt, copies);
         if cap.enabled() {
             self.diode_charge_count += 1;
             // The junction itself is limited by diode_damping.
@@ -1850,7 +1866,8 @@ impl CircuitBuilder {
                 Arc::new(DiodeCharge {
                     level_one,
                     nodes: [p, n],
-                    isat,
+                    isat: unit_isat,
+                    copies,
                     vt,
                     breakdown,
                     cap,
@@ -1866,6 +1883,8 @@ impl CircuitBuilder {
             p,
             n,
             isat,
+            unit_isat,
+            copies,
             vt,
             cap_scale,
             area,
@@ -2045,19 +2064,21 @@ impl CircuitBuilder {
         self.bjts.push(bjt);
         self.bjts.len() - 1
     }
-    pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64, gmin: f64) -> Result<()> {
+    pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64) -> Result<()> {
         let bjt = bjt.parallel(multiplier)?;
         // Noiseless leakage across each intrinsic junction, inside RB/RC/RE.
-        let g = gmin * multiplier;
+        let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
+        let g = bjt.junction_gmin(gmin);
         if !g.is_finite() {
             return Err(error(format!(
                 "non-finite BJT conductance for gmin={gmin} m={multiplier}"
             )));
         }
         if g != 0. {
-            let pins = bjt.nodes();
-            for other in [pins[0], pins[2]] {
-                self.stamp_vccs(pins[1], other, pins[1], other, g);
+            for (p, n) in bjt.junction_pairs() {
+                if p != n {
+                    self.stamp_vccs(p, n, p, n, g);
+                }
             }
         }
         self.bjt(bjt);
@@ -2123,6 +2144,7 @@ impl CircuitBuilder {
         if let Some(e) = self.invalid_device {
             return Err(e);
         }
+        let (env, inputs) = crate::solve_env::from_env()?;
         self.sync_osdi_tolerances()?;
         self.validate_mutual()?;
         self.stamp_stiff_links();
@@ -2504,10 +2526,9 @@ impl CircuitBuilder {
         let norton_drives = vec![NortonRamp::default(); self.norton_ports.len()].into();
         let line_history =
             vec![LineHistory::default(); self.tlines.len() + self.delay_taps.len()].into();
-        let fast_solve =
-            std::env::var_os("ZAMS_FAST_SOLVE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let mut core = Core {
-            affine_probe_limits: circuit_probe::affine_probe_limits(),
+            env,
+            affine_probe_limits: circuit_probe::affine_probe_limits(inputs),
             // A PWL input need not produce a linear output through a
             // static I(V) law or behavioral source. Preserve the restart
             // mesh for opaque devices with their own time dependence.
@@ -2556,7 +2577,7 @@ impl CircuitBuilder {
                 && self.drivers.is_empty(),
             norton_ports: self.norton_ports,
             rf_ports: self.rf_ports,
-            gmin: self.gmin.unwrap_or(1e-12),
+            gmin: self.gmin.unwrap_or(Self::DEFAULT_GMIN),
             tolerances: self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES),
             // SPICE decks supply VNTOL here. Bare builders without a
             // tolerance declaration retain the historical 1 pV resolution
@@ -2699,7 +2720,7 @@ impl CircuitBuilder {
             &self.switches,
             &self.drivers,
             native.then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(self.arenas)))),
-            fast_solve,
+            inputs.fast_solve,
         );
         let circuit = Circuit {
             dcop_cache: None,
@@ -2797,6 +2818,7 @@ pub(crate) struct HistoryLte {
 
 #[derive(Clone, Debug)]
 struct Core {
+    env: &'static zams_api::env::ZamsEnv,
     // Inherit the same probe policy in new worker and replay workspaces.
     affine_probe_limits: Option<(f64, f64)>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
@@ -5694,13 +5716,9 @@ impl ReducedNewton {
         let mut frozen_norm = None;
         // Local to this stage and discarded before any live restamp.
         let mut certificate = FactorCertificate::Unavailable;
-        static ADAPTIVE_CHORD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("ZAMS_MX_ADAPTIVE_CHORD").as_deref() != Ok("0")
-        });
         let mut adaptive = probing
             && circuit.chord_depth == 2
-            && matches!(circuit.reduced_preset, Some(ReducedPreset::Mx { .. }))
-            && *ADAPTIVE_CHORD;
+            && matches!(circuit.reduced_preset, Some(ReducedPreset::Mx { .. }));
         let mut strong = 0;
         let mut frozen_failed = false;
         let mut previous_small = false;
@@ -5749,12 +5767,8 @@ impl ReducedNewton {
                     // a resolved residual or contraction toward one before
                     // paying for expansion and the unlimited endpoint SAMPLE.
                     let contracts = before.is_some_and(|old| norm * (norm / old) <= 1.);
-                    static AX_FROZEN_GATE: std::sync::LazyLock<bool> =
-                        std::sync::LazyLock::new(|| {
-                            std::env::var("ZAMS_AX_FROZEN_GATE").as_deref() != Ok("0")
-                        });
                     let ax_gate = matches!(circuit.reduced_preset, Some(ReducedPreset::Ax))
-                        && *AX_FROZEN_GATE;
+                        && core.env.frozen_gate;
                     let promising = if reltol >= 2.5e-4 || ax_gate {
                         norm <= 1.
                             || contracts
@@ -7261,51 +7275,6 @@ impl std::ops::DerefMut for WorkspaceNative {
     }
 }
 
-// The shared CSR stamp must still contain all Q slots for transient,
-// projection and native bindings. Give the ordering experiment its own
-// symbolic and numeric LU, gathering only conductive coordinates.
-#[derive(Debug)]
-struct DcFlowPattern {
-    matrix: Matrix,
-    slots: Vec<usize>,
-    lu: Option<CachedNewtonLu>,
-    active: bool,
-}
-
-impl DcFlowPattern {
-    fn new(mut matrix: Matrix, full: &Matrix) -> Self {
-        matrix.freeze();
-        let mut slots = Vec::with_capacity(matrix.nnz());
-        for i in 0..matrix.dim() {
-            slots.extend(matrix.row(i).iter().map(|&(j, _)| full.slot(i, j)));
-        }
-        Self {
-            matrix,
-            slots,
-            lu: None,
-            active: false,
-        }
-    }
-
-    fn gather(&mut self, full: &Matrix) -> Result<()> {
-        let mut entries = self
-            .matrix
-            .entries_mut()
-            .iter_mut()
-            .zip(&self.slots)
-            .peekable();
-        for (i, bits) in full.value_bits().enumerate() {
-            if entries.peek().is_some_and(|(_, slot)| **slot == i) {
-                let (entry, _) = entries.next().unwrap();
-                entry.1 = f64::from_bits(bits);
-            } else if f64::from_bits(bits) != 0. {
-                return Err(error("nonzero DC stamp outside conductive pattern"));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug)]
 struct Workspace {
     stage_tangent: Option<StageTangent>,
@@ -7365,7 +7334,6 @@ struct Workspace {
     dc_scratch: Option<Box<dc::DcScratch>>,
     newton_scratch: NewtonScratch,
     sparse: [Option<CachedNewtonLu>; 2],
-    dc_flow: Option<Box<DcFlowPattern>>,
     // Promotion survives numeric cache invalidation, separately for jump
     // projection and ordinary Newton matrices.
     dense_promoted: [bool; 2],
@@ -7593,18 +7561,6 @@ impl Workspace {
                 crate::sparse_lu::dc_blocks(&dc).map(Arc::new)
             });
         }
-        let dc_flow = (core.traits.nonlinear()
-            && std::env::var("ZAMS_MX_FLOW_DC_PATTERN").as_deref() == Ok("1"))
-        .then(|| {
-            let mut dc = pattern.clone();
-            core.stamp_device_flow_pattern(&mut dc);
-            core.stamp_short_pattern(&mut dc);
-            for &i in &core.gmin_nodes {
-                stamp(&mut dc, i, i, 1.);
-            }
-            stamp_ic(&mut dc);
-            dc
-        });
         pattern.add_scaled(&core.q.pat, 1.);
         for dev in &core.devices {
             for &i in dev.0.nodes() {
@@ -7623,7 +7579,6 @@ impl Workspace {
         }
         stamp_ic(&mut pattern);
         pattern.freeze();
-        let dc_flow = dc_flow.map(|dc| Box::new(DcFlowPattern::new(dc, &pattern)));
         let shorts = core
             .shorts
             .iter()
@@ -7835,7 +7790,6 @@ impl Workspace {
             dc_scratch: None,
             newton_scratch: NewtonScratch::new(core),
             sparse: [None, None],
-            dc_flow,
             dense_promoted: [false; 2],
             lu_calls: (0, 0),
             #[cfg(test)]
@@ -8179,12 +8133,8 @@ impl Workspace {
         }
         for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
             let v = voltage(x, d.p) - voltage(x, d.n);
-            let (v0, i0, g) = d.tangent(v);
-            let offset = if delta {
-                -(i0 + g * (v - v0))
-            } else {
-                g * v0 - i0
-            };
+            let (_, i, g) = d.tangent(v);
+            let offset = if delta { -i } else { g * v - i };
             slots.add(entries, g);
             inject(&mut self.rhs, d.p, offset);
             inject(&mut self.rhs, d.n, -offset);
@@ -8898,16 +8848,7 @@ impl Workspace {
             && (a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
             && !requires_numeric_dispatch(plan, a);
         let sparse = self.use_cached_sparse(a, plan, nonlinear, jump);
-        let (a, cache) = if let Some(flow) = self
-            .dc_flow
-            .as_mut()
-            .filter(|p| p.active && matches!(eq, Equation::Dc(_)) && sparse)
-        {
-            flow.gather(a)?;
-            (&flow.matrix, &mut flow.lu)
-        } else {
-            (a, &mut self.sparse[usize::from(jump)])
-        };
+        let cache = &mut self.sparse[usize::from(jump)];
         // On the first iteration re-run dispatch for patterns where the star
         // or Schur decision depends on numerical values. A speculative solve
         // may previously have selected a sparse fallback for the same pattern.
@@ -9346,12 +9287,18 @@ impl Diode {
 
     fn operating_point(&self, bias: &[f64]) -> (f64, f64, f64) {
         let v = voltage(bias, self.p) - voltage(bias, self.n);
-        let (v0, i0, g) = self.tangent(v);
-        (v, i0 + g * (v - v0), g)
+        self.tangent(v)
     }
 
     fn tangent(&self, v: f64) -> (f64, f64, f64) {
-        crate::device::junction_tangent(v, self.isat, self.vt, self.breakdown, self.level_one)
+        let (_, i, g) = crate::device::junction_tangent(
+            v,
+            self.unit_isat,
+            self.vt,
+            self.breakdown,
+            self.level_one,
+        );
+        (v, self.copies * i, self.copies * g)
     }
 }
 fn merge_row(m: &mut Matrix, keep: Node, tie: Node) {
@@ -9551,6 +9498,10 @@ impl Circuit {
         } else {
             rtol * magnitude
         }
+    }
+    /// Effective Newton tolerances in RELTOL, ABSTOL, VNTOL order.
+    pub fn newton_tolerances(&self) -> [f64; 3] {
+        self.core.tolerances
     }
     pub(crate) fn current_tolerance(&self) -> f64 {
         self.core.tolerances[1]
@@ -12326,8 +12277,7 @@ impl Circuit {
                 continue;
             }
             let v = voltage(x, d.p) - voltage(x, d.n);
-            let (v0, i0, g) = d.tangent(v);
-            let current = i0 + g * (v - v0);
+            let (_, current, _) = d.tangent(v);
             add(d.p, current);
             add(d.n, -current);
         }
@@ -12770,24 +12720,7 @@ impl Circuit {
         };
         let fixed_sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false)
             && !requires_numeric_dispatch(plan, &w.matrix);
-        let flow_dc = fixed_sparse
-            && matches!(eq, Equation::Dc(_))
-            && matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. }))
-            && w.dc_flow.is_some();
-        if let Some(flow) = &mut w.dc_flow {
-            flow.active = flow_dc;
-        }
-        if flow_dc {
-            let workers = w.workers;
-            let flow = w.dc_flow.as_mut().unwrap();
-            CachedNewtonLu::prepare(
-                &mut flow.lu,
-                &flow.matrix,
-                plan,
-                workers,
-                &Default::default(),
-            )?;
-        } else if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
+        if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
             let Workspace {
                 matrix,
                 sparse,
@@ -14180,7 +14113,12 @@ impl Circuit {
                 Some(b) if new < -b.bv - 2. * d.vt && new < old => {
                     -b.bv - pnjlim(-b.bv - new, -b.bv - old, d.vt, 0.)
                 }
-                _ => pnjlim(new, old, d.vt, d.vt * (d.vt / (2f64.sqrt() * d.isat)).ln()),
+                _ => pnjlim(
+                    new,
+                    old,
+                    d.vt,
+                    crate::device::junction_critical(d.unit_isat, d.vt),
+                ),
             };
             if new != old {
                 alpha = alpha.min(((limit - old) / (new - old)).clamp(1e-12, 1.))
@@ -15667,7 +15605,6 @@ mod decomposition_tests {
         let passive = b.node("passive");
         b.resistor(passive, GROUND, 1.);
         let c = b.build()?;
-        let enabled = std::env::var("ZAMS_MX_ADAPTIVE_CHORD").as_deref() != Ok("0");
         for mx in [false, true] {
             let mut c = c.worker_clone()?;
             if mx {
@@ -15685,7 +15622,7 @@ mod decomposition_tests {
             assert!(report.balance.is_some());
             assert!(((1. + 2f64.powi(-26) + 64. * x[0]) * x[0] - drive).abs() < 1e-12);
             let depth = c.workspace.lock().unwrap().chords.deepest;
-            assert_eq!(depth, if mx && enabled { 3 } else { 2 });
+            assert_eq!(depth, if mx { 3 } else { 2 });
         }
         Ok(())
     }
@@ -17050,7 +16987,7 @@ mod decomposition_tests {
         // The V1 fixture stops at t=42 only on a four-lane call. Each
         // original tile has two moving devices, separated by latent hits.
         const CHILD: &str = "ZAMS_TEST_REDUCED_ENDPOINT_BATCH";
-        if std::env::var_os(CHILD).is_none() {
+        if crate::solve_env::test_input(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, "1")

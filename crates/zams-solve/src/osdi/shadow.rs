@@ -5,18 +5,20 @@ use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-static LOG: OnceLock<Option<PathBuf>> = OnceLock::new();
-pub(super) fn configure() {
-    LOG.get_or_init(|| {
-        std::env::var_os("ZAMS_MX_CCC_SHADOW_LOG")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-    });
+static LOG: OnceLock<PathBuf> = OnceLock::new();
+
+impl CircuitBuilder {
+    /// Enable process-wide CCC trace output. Diagnostic destinations have no
+    /// effect on numerical policy or checkpoint identity.
+    pub fn set_osdi_shadow_log(path: PathBuf) -> Result<()> {
+        LOG.set(path)
+            .map_err(|_| error("OSDI shadow log already configured"))
+    }
 }
 
 #[inline]
 pub(super) fn enabled() -> bool {
-    matches!(LOG.get(), Some(Some(_)))
+    LOG.get().is_some()
 }
 
 // Read WorkspaceNative.inner directly. Dereferencing WorkspaceNative would
@@ -511,7 +513,7 @@ impl Drop for Shadow {
         if self.passes == 0 {
             return;
         }
-        let Some(Some(path)) = LOG.get() else { return };
+        let Some(path) = LOG.get() else { return };
         let mut report = Vec::new();
         if let Err(e) = self.report(&mut report).and_then(|()| {
             std::fs::OpenOptions::new()

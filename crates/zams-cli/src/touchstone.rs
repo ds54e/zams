@@ -147,10 +147,10 @@ struct Network {
     model: Arc<PassiveModel>,
 }
 
-// The extension supplies the port count in v1. Hash the exact bytes within
+// The extension supplies the port count in v1. Hash the decoded source within
 // that namespace, so aliases share a fit and same-path edits invalidate it.
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<(usize, Vec<u8>), Network>>);
+pub(super) struct Cache(Mutex<HashMap<(usize, String), Network>>);
 
 pub(super) struct Bound {
     name: String,
@@ -212,12 +212,12 @@ impl Cache {
         if terminals != 2 * n {
             return Err(format!("expected {n} terminal pairs, got {} terminals", terminals).into());
         }
-        let bytes = std::fs::read(canonical)?;
+        let text = crate::source_text::SourceText::load(canonical)?.text()?;
         let mut entries = self.0.lock().unwrap();
-        let network = match entries.entry((n, bytes)) {
+        let network = match entries.entry((n, text)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let data = parse::read(std::str::from_utf8(&entry.key().1)?, n)?;
+                let data = parse::read(&entry.key().1, n)?;
                 let network = Network {
                     model: Arc::new(data.fit()?),
                     references: data.references,

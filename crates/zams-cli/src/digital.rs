@@ -14,6 +14,7 @@ use std::{
     io::{BufRead, BufReader, LineWriter, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 use zams_api::{AmsBoundaryEvent, AmsBridge, BoundaryChange, Certification, PhysTime, SvTick};
 use zams_solve::Logic;
@@ -706,17 +707,20 @@ impl std::error::Error for PeerStartError {}
 
 pub(super) enum PeerOutput<'a> {
     Line(&'a str),
-    // Ordinary DUT output too long to buffer as a line. All chunks, including
-    // the last, stay on this path so their contents cannot impersonate a frame.
+    // IEEE 1800 §21.2.1: %c can emit arbitrary bytes.
     Text(&'a [u8]),
+    // Never reinterpret a continuation as a frame or blank separator.
+    Chunk(&'a [u8]),
 }
 
 impl PeerOutput<'_> {
     // Controller stdout carries only protocol frames. Check the original
     // bytes before the SV path normalizes CRLF or forwards DUT messages.
     pub(super) fn controller_frame(&self) -> Result<&str> {
-        let Self::Line(raw) = self else {
-            return Err("controller frame exceeds size limit".into());
+        let raw = match self {
+            Self::Line(raw) => *raw,
+            Self::Chunk(_) => return Err("controller frame exceeds size limit".into()),
+            Self::Text(_) => return Err("invalid controller frame header".into()),
         };
         let line = raw
             .strip_suffix('\n')
@@ -733,46 +737,138 @@ impl PeerOutput<'_> {
     }
 }
 
+#[derive(Default)]
+struct PeerLines {
+    line: Vec<u8>,
+    streaming: bool,
+}
+
+impl PeerLines {
+    // EOF is a transport observation. Only the protocol owner knows whether
+    // it has committed its final exchange.
+    fn next(&mut self, reader: &mut impl BufRead, limit: usize) -> Result<Option<PeerOutput<'_>>> {
+        self.line.clear();
+        let n = reader
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut self.line)?;
+        let line = self.line.as_slice();
+        if n == 0 {
+            return Ok(None);
+        }
+        let output = if !self.streaming && line.starts_with(b"ZAMS_COSIM") {
+            if n > limit {
+                return Err("SV protocol line exceeds frame size limit".into());
+            }
+            if !line.ends_with(b"\n") {
+                return Err(PeerEof::awaiting("a protocol frame ending in LF").into());
+            }
+            if !line.is_ascii() {
+                return Err("expected an ASCII SV protocol frame".into());
+            }
+            PeerOutput::Line(std::str::from_utf8(line)?)
+        } else if self.streaming || n > limit {
+            self.streaming = !line.ends_with(b"\n");
+            PeerOutput::Chunk(line)
+        } else {
+            PeerOutput::Text(line)
+        };
+        Ok(Some(output))
+    }
+}
+
+// VPI uses a separate socket with its own completion checks.
+#[cfg(any(unix, test))]
 fn read_peer_output(
     mut reader: impl BufRead,
     limit: usize,
     mut handle: impl FnMut(PeerOutput<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut line = Vec::new();
-    let mut streaming = false;
-    loop {
-        line.clear();
-        let n = reader
-            .by_ref()
-            .take(limit as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if streaming || n > limit {
-            if !streaming && line.starts_with(b"ZAMS_COSIM") {
-                return Err("SV protocol line exceeds frame size limit".into());
-            }
-            handle(PeerOutput::Text(&line))?;
-            streaming = !line.ends_with(b"\n");
-        } else {
-            handle(PeerOutput::Line(std::str::from_utf8(&line)?))?;
-        }
+    let mut lines = PeerLines::default();
+    while let Some(output) = lines.next(&mut reader, limit)? {
+        handle(output)?;
     }
+    Ok(())
 }
 
 pub(super) type Reply = Option<Box<dyn std::io::Write>>;
 
+#[derive(Debug)]
+pub(super) struct PeerEof {
+    expected: &'static str,
+    pub(super) at: Option<String>,
+    exit_error: Option<Box<dyn std::error::Error>>,
+}
+
+impl PeerEof {
+    pub(super) fn awaiting(expected: &'static str) -> Self {
+        Self {
+            expected,
+            at: None,
+            exit_error: None,
+        }
+    }
+}
+
+impl std::fmt::Display for PeerEof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(at) = &self.at {
+            write!(f, "SV stopped before exchange at {at}: ")?;
+        }
+        write!(
+            f,
+            "digital peer closed stdout (unexpected EOF awaiting {})",
+            self.expected
+        )?;
+        if let Some(error) = &self.exit_error {
+            write!(f, ": {error}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for PeerEof {}
+
+fn wait_with_deadline(child: &mut Child) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(2_000);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("SV simulation exited with {status}").into())
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for digital peer to exit".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn finish(mut child: Child, result: Result<()>) -> Result<()> {
-    if result.is_err() {
+    let result = match result {
+        Ok(()) => wait_with_deadline(&mut child),
+        Err(mut error) => {
+            // Pipe EOF can precede process exit. Keep the typed EOF so the
+            // scheduler can still attach the outstanding exchange time.
+            if let Some(eof) = error.downcast_mut::<PeerEof>() {
+                eof.exit_error = wait_with_deadline(&mut child).err();
+            }
+            Err(error)
+        }
+    };
+    if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        // A command wrapper can leave descendants holding inherited stderr.
+        // Pipe peers own a private process group. Signal it while the leader
+        // is unreaped, then always kill and reap the direct child ourselves.
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
         let _ = child.kill();
+        let _ = child.wait();
     }
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err(format!("SV simulation exited with {status}").into());
-    }
-    Ok(())
+    result
 }
 
 impl PreparedSv {
@@ -826,7 +922,7 @@ impl PreparedSv {
     ) -> Result<()> {
         self.exchange_wire_lines(false, false, 1024 * 1024, |output, reply| match output {
             PeerOutput::Line(raw) => handle(line_body(raw), reply),
-            PeerOutput::Text(_) => Err("SV output line exceeds 1 MiB".into()),
+            PeerOutput::Text(_) | PeerOutput::Chunk(_) => Err("expected SV protocol frame".into()),
         })
     }
 
@@ -847,28 +943,31 @@ impl PreparedSv {
         let (_dir, mut child) = self
             .spawn(isolated)
             .map_err(|e| PeerStartError(e.to_string()))?;
-        if let Some(runner) = &self.program.runner {
-            let result = runner.exchange(
-                BufReader::new(child.stdout.take().unwrap()),
-                child.stdin.take().unwrap(),
-                &mut handle,
-            );
-            return finish(child, result);
-        }
-        let mut reply: Reply = child
-            .stdin
-            .take()
-            .map(|p| Box::new(LineWriter::new(p)) as _);
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let result = read_peer_output(stdout, max_line, |output| handle(output, &mut reply));
-        drop(reply);
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let stdin = child.stdin.take().unwrap();
+        let result = if let Some(runner) = &self.program.runner {
+            runner.exchange(stdout, stdin, &mut handle)
+        } else {
+            let mut lines = PeerLines::default();
+            let mut reply: Reply = Some(Box::new(LineWriter::new(stdin)));
+            (|| loop {
+                match lines.next(&mut stdout, max_line)? {
+                    Some(output) => handle(output, &mut reply)?,
+                    // Only the scheduler can close the reply pipe after its final ACK.
+                    None if reply.is_none() => return Ok(()),
+                    None => return Err(PeerEof::awaiting("SV protocol termination").into()),
+                }
+            })()
+        };
         finish(child, result)
     }
 
     pub(super) fn spawn(&self, isolated: bool) -> Result<(Scratch, Child)> {
         let dir = Scratch::new()?;
-        let child = self
-            .command(&dir, isolated)?
+        let mut command = self.command(&dir, isolated)?;
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -900,7 +999,7 @@ mod tests {
         let mut lines = Vec::new();
         read_peer_output(&input[..], 64, |output| {
             match output {
-                PeerOutput::Text(chunk) => {
+                PeerOutput::Text(chunk) | PeerOutput::Chunk(chunk) => {
                     assert!(chunk.len() <= 65);
                     chunks.extend_from_slice(chunk);
                 }

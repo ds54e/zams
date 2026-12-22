@@ -149,12 +149,15 @@ fn verified_path_version_and_runtime_failure_do_not_trigger_retry() {
 case "$1" in
   -V) echo 'xezim version 0.11.10'; exit 0 ;;
   --compile) exit 0 ;;
-esac"#,
+esac
+echo 'runtime sentinel' >&2"#,
     );
     i.icarus();
     let error = i.run(&["--sv", "sar.sv"]);
     assert!(error.contains("auto-selected xezim 0.11.10"), "{error}");
-    assert!(error.contains("exited with"), "{error}");
+    for detail in ["runtime sentinel", "unexpected EOF", "exited with", "42"] {
+        assert!(error.contains(detail), "{error}");
+    }
     assert_eq!(
         i.calls(),
         "zams-xezim -V\nbin/xezim -V\nbin/xezim --compile\nbin/xezim --error-exit\n"

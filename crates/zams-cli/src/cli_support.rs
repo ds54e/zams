@@ -14,6 +14,79 @@ pub(crate) fn number(flag: &str, value: &str) -> Result<f64> {
         .map_err(|_| format!("{flag} requires a finite number, got {value:?}").into())
 }
 
+// Commands with a positional netlist accept arbitrary file names. Only the
+// ambiguous bare-deck and recorded-wave syntaxes need an extension hint.
+pub(crate) struct DeckGrammar {
+    commands: &'static [&'static str],
+    extensions: &'static [&'static str],
+}
+
+pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
+    commands: &[
+        "sim",
+        "tran",
+        "op",
+        "dc",
+        "ac",
+        "noise",
+        "stb",
+        "sens",
+        "rf",
+        "mc",
+        "why",
+        "soa",
+        "tf",
+        "gm-id",
+        "xf",
+        "pz",
+        "dcmatch",
+        "acmatch",
+        "tranmatch",
+        "hbmatch",
+        "stbmatch",
+        "four",
+        "fft",
+        "check-bin",
+        "sp",
+        "hb",
+        "pss",
+        "pac",
+        "pnoise",
+        "check",
+        "envlp",
+    ],
+    extensions: &["sp", "spice", "cir", "ckt", "scs", "net"],
+};
+
+impl DeckGrammar {
+    pub fn positional(&self, cmd: &str, arg: &str) -> Option<&'static str> {
+        (self.commands.contains(&cmd) && !arg.starts_with('-')).then_some("--netlist")
+    }
+    fn bare(&self, name: &str) -> bool {
+        !name.starts_with('-')
+            && Path::new(name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    self.extensions
+                        .iter()
+                        .any(|hint| ext.eq_ignore_ascii_case(hint))
+                })
+    }
+}
+
+pub(crate) fn deck_name(name: &str) -> bool {
+    DECK_GRAMMAR.bare(name)
+}
+
+pub(crate) fn osdi_paths(value: &str) -> impl Iterator<Item = &str> {
+    value.split('\0').flat_map(|arg| {
+        let single = Path::new(arg).is_file();
+        arg.split(move |c| !single && c == ',')
+            .map(move |p| if single { p } else { p.trim() })
+    })
+}
+
 #[cfg(test)]
 // Quantize the round-trip decimal voltages with integer division. A binary
 // quotient can land on either side of a code edge, and adding an epsilon
@@ -154,19 +227,8 @@ pub(crate) fn parse_flags_with_inputs(
                 .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-h")
                 .ok_or_else(|| format!("missing value for {flag}"))?
         };
-        if matches!(flag.as_str(), "--set" | "--temp") {
-            collect_override(&mut flags, flag, &value);
-        } else if flag == "--osdi" {
-            let libraries = flags.entry(flag).or_insert_with(String::new);
-            for path in value.split(',').map(str::trim) {
-                if path.is_empty() {
-                    return Err("empty path in --osdi".into());
-                }
-                if !libraries.is_empty() {
-                    libraries.push(',');
-                }
-                libraries.push_str(path);
-            }
+        if matches!(flag.as_str(), "--set" | "--temp" | "--osdi") {
+            collect_override(&mut flags, flag, &value)?;
         } else if !collect_repeated(&flag, &value) && flags.insert(flag.clone(), value).is_some() {
             return Err(format!("repeated option {flag}").into());
         }
@@ -175,13 +237,21 @@ pub(crate) fn parse_flags_with_inputs(
 }
 
 // A NUL cannot occur in argv. Preserve assignment order and comma lists.
-pub(crate) fn collect_override(flags: &mut BTreeMap<String, String>, flag: String, value: &str) {
+pub(crate) fn collect_override(
+    flags: &mut BTreeMap<String, String>,
+    flag: String,
+    value: &str,
+) -> Result<()> {
+    if flag == "--osdi" && osdi_paths(value).any(str::is_empty) {
+        return Err("empty path in --osdi".into());
+    }
     let separator = if flag == "--temp" { ',' } else { '\0' };
     let values = flags.entry(flag).or_default();
     if !values.is_empty() {
         values.push(separator);
     }
     values.push_str(value);
+    Ok(())
 }
 
 // Resolve the parent even for a destination that has not been created yet.
@@ -380,11 +450,11 @@ mod tests {
         let parse =
             |args: &[&str]| parse_flags(args.iter().map(|s| s.to_string()), &["--osdi", "--probe"]);
         let flags = parse(&["--osdi", "z, a b", "--probe", "v(out)", "--osdi", "c,d"])?.unwrap();
-        assert_eq!(flags["--osdi"], "z,a b,c,d");
+        assert_eq!(flags["--osdi"], "z, a b\0c,d");
         let drive = r"C:\Model Kit\a.osdi";
         let unc = r"\\host\share\b.osdi";
         let flags = parse(&["--osdi", drive, "--osdi", unc])?.unwrap();
-        assert_eq!(flags["--osdi"], format!("{drive},{unc}"));
+        assert_eq!(flags["--osdi"], format!("{drive}\0{unc}"));
         for bad in [",a", "b,", "a, ,c", "a,,b"] {
             assert!(parse(&["--osdi", "first", "--osdi", bad]).is_err());
         }

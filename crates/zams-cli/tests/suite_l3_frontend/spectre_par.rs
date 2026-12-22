@@ -2258,6 +2258,7 @@ V1 out in {vdrive}
 fn spice_alter_step_cannot_reuse_parameters_from_another_point_or_row() {
     assert_dc_error(
         "cases
+.param y=0
 V1 out 0 1
 .alter guarded
 .step param x list 0 1
@@ -2265,7 +2266,7 @@ V1 out 0 1
 .param n=2
 .endif
 .step param y list {n}",
-        8,
+        9,
         "undefined parameter n",
     );
     assert_dc_error(

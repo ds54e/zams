@@ -9,13 +9,12 @@ use celox::{
 };
 use std::process::ExitCode;
 use zams_cosim_runner_core::{
-    run_dual_stdio, DigitalBackend, Direction, Edges, Logic, Port, Protocol, Result,
+    run_dual_stdio, DigitalBackend, Direction, Edges, Logic, Port, Protocol, Result, SignalEdge,
 };
 
 struct Trigger<Event> {
     pin: usize,
     event: Event,
-    async_low: bool,
 }
 
 struct InternalClock {
@@ -89,8 +88,6 @@ impl<B: SimBackend> Celox<B> {
                         triggers.push(Trigger {
                             pin: ports.len(),
                             event,
-                            async_low: s.info.type_kind == PortTypeKind::ResetAsyncLow
-                                || events[event.id()].kind == Some(DomainKind::ResetAsyncLow),
                         });
                     }
                     Err(AddrLookupError::NotAnEvent { .. }) => data_pins.push(ports.len()),
@@ -236,21 +233,17 @@ impl<B: SimBackend> Celox<B> {
         check_runtime_events(self.sim.drain_runtime_events())
     }
 
-    fn commit_levels(&mut self, first: bool, levels: impl Fn(usize) -> (bool, bool)) -> Result<()> {
+    fn commit_edges(&mut self, edges: &Edges<'_>) -> Result<()> {
         self.moves.clear();
         for trigger in &self.triggers {
             let pin = trigger.pin;
-            let (old, new) = levels(pin);
-            let edge = match (old, new) {
-                (false, true) => Edge::Rising,
-                (true, false) => Edge::Falling,
-                (false, false) if first && trigger.async_low => Edge::Falling,
-                _ => continue,
+            let edge = match edges.edge(pin) {
+                Some(SignalEdge::Rising) => Edge::Rising,
+                Some(SignalEdge::Falling) => Edge::Falling,
+                None => continue,
             };
-            // settle() already exposed the new levels for --split. Celox
-            // detects transitions from stored levels, so re-arm just these
-            // pins without evaluating anything between writes. The first
-            // asserted low reset needs a synthetic 1 -> 0 transition.
+            // The new levels are already exposed for --split. Re-arm Celox
+            // without evaluation so X -> 0/1 also generates a transition.
             self.sim.set(self.signals[pin], edge.opposite().level());
             self.moves.push((trigger.event, edge));
         }
@@ -284,9 +277,7 @@ impl<B: SimBackend> DigitalBackend for Celox<B> {
     }
 
     fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
-        self.commit_levels(edges.first, |pin| {
-            (edges.previous[pin] != 0, edges.current[pin] != 0)
-        })
+        self.commit_edges(edges)
     }
 
     fn output(&self, port: usize) -> Result<Logic> {

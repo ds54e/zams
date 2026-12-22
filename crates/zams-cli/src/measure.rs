@@ -74,6 +74,7 @@ impl Signal {
             Ok(())
         };
         match &mut self.probe {
+            Probe::Device(_) => return Err("device vectors require .save".into()),
             Probe::Current(name) => *name = deck.element_name(name)?.to_owned(),
             Probe::Voltage(name) => bind_node(name)?,
         }
@@ -92,7 +93,7 @@ impl Signal {
     pub(super) fn display_label(&self, deck: &crate::deck::LoadedDeck) -> String {
         match &self.probe {
             Probe::Current(name) => format!("i({})", deck.probe_name(name)),
-            Probe::Voltage(_) => self.label(),
+            Probe::Voltage(_) | Probe::Device(_) => self.label(),
         }
     }
     pub(super) fn nodes(&self, c: &Circuit) -> Result<(Node, Node)> {
@@ -110,6 +111,7 @@ impl Signal {
                 .ok_or_else(|| format!("unknown HB output node {s}"))
         };
         let p = match &self.probe {
+            Probe::Device(_) => return Err("device vectors require .save".into()),
             Probe::Voltage(s) => node(s)?,
             Probe::Current(s) => b.lookup_branch(s)?,
         };
@@ -2004,10 +2006,82 @@ pub fn start<'a>(specs: &'a [Measure], analysis: &str, c: &Circuit) -> Result<Ve
     }
     Ok(readings)
 }
-pub fn report(readings: &[Reading], mut out: impl std::io::Write) -> Result<()> {
-    for m in readings {
-        let (name, value) = m.finish()?;
-        writeln!(out, "{name} = {value:.17e}")?;
+pub(crate) enum MeasOutcome {
+    Resolved(f64),
+    Unresolved(String),
+}
+
+#[derive(Default)]
+pub(crate) struct Measurements(Vec<(String, MeasOutcome)>);
+
+impl Measurements {
+    pub fn record(&mut self, readings: &[Reading]) {
+        self.0.extend(readings.iter().map(|m| {
+            let outcome = match m.finish() {
+                Ok((_, v)) => MeasOutcome::Resolved(v),
+                Err(e) => MeasOutcome::Unresolved(e.to_string()),
+            };
+            (m.name().to_owned(), outcome)
+        }));
+    }
+
+    pub fn diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().filter_map(|(_, value)| match value {
+            MeasOutcome::Unresolved(reason) => Some(reason.as_str()),
+            MeasOutcome::Resolved(_) => None,
+        })
+    }
+
+    pub fn resolved(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.0.iter().filter_map(|(name, value)| match value {
+            MeasOutcome::Unresolved(_) => None,
+            MeasOutcome::Resolved(v) => Some((name.as_str(), *v)),
+        })
+    }
+
+    pub fn report(&self, mut out: impl std::io::Write) -> Result<()> {
+        for (name, value) in self.resolved() {
+            writeln!(out, "{name} = {value:.17e}")?;
+        }
+        for reason in self.diagnostics() {
+            writeln!(out, "{reason}")?;
+        }
+        Ok(())
+    }
+
+    pub fn json(&self) -> String {
+        self.0
+            .iter()
+            .map(|(name, value)| {
+                let number = match value {
+                    MeasOutcome::Resolved(v) => format!("{v:e}"),
+                    MeasOutcome::Unresolved(_) => "null".into(),
+                };
+                format!("{}:{number}", crate::quoted(name))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn fields(&self) -> String {
+        if self.0.is_empty() {
+            return String::new();
+        }
+        let mut fields = format!(r#","measurements":{{{}}}"#, self.json());
+        let diagnostics = self.diagnostics().map(crate::quoted).collect::<Vec<_>>();
+        if !diagnostics.is_empty() {
+            fields.push_str(&format!(
+                r#","measurement_diagnostics":[{}]"#,
+                diagnostics.join(",")
+            ));
+        }
+        fields
+    }
+}
+
+pub(crate) fn status(unresolved: bool) -> Result<()> {
+    if unresolved {
+        return Err("one or more measurements did not resolve".into());
     }
     Ok(())
 }

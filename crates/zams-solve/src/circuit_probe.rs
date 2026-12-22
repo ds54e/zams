@@ -52,10 +52,9 @@ const SAMPLE_LIMITS: (f64, f64) = (10e-6, 0.01);
 
 // Latch overrides before the first stage. In particular, an explicit zero
 // must remain distinguishable from an unset radius when condense is enabled.
-pub(super) fn affine_probe_limits() -> Option<(f64, f64)> {
-    let value = std::env::var("ZAMS_PROBE_RADIUS").ok()?;
-    let radius = probe_radius(Some(&value));
-    let theta = probe_theta(std::env::var("ZAMS_PROBE_THETA").ok().as_deref());
+pub(super) fn affine_probe_limits(inputs: &crate::solve_env::SolveInputs) -> Option<(f64, f64)> {
+    let radius = probe_radius(Some(inputs.probe_radius.as_deref()?));
+    let theta = probe_theta(inputs.probe_theta.as_deref());
     Some((radius, theta))
 }
 

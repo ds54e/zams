@@ -1177,6 +1177,10 @@ impl MosPartial {
         let mut model = mos.clone();
         let mut gate_scale = None;
         let sign = if mos.kind == MosType::Pmos { -1. } else { 1. };
+        // SPICE keeps per-copy coefficients and Mos1::evaluate scales the
+        // entire stamp. Only front ends that folded m into the coefficients
+        // (leaving the stamp multiplier at unity) need it here too.
+        let folded = if mos.multiplier == 1. { copies } else { 1. };
         // Remove junction and overlap terms independent of the channel.
         model.gmin = 0.;
         model.isat = 0.;
@@ -1199,21 +1203,21 @@ impl MosPartial {
             "cox" | "cgdo" | "cgso" | "cgbo" => {
                 // Each capacitance coefficient scales only its own charge.
                 model.kp = 0.;
-                model.cox = copies * f64::from(axis == "cox");
-                model.cgdo = copies * f64::from(axis == "cgdo");
-                model.cgso = copies * f64::from(axis == "cgso");
-                model.cgbo = copies * f64::from(axis == "cgbo");
+                model.cox = folded * f64::from(axis == "cox");
+                model.cgdo = folded * f64::from(axis == "cgdo");
+                model.cgso = folded * f64::from(axis == "cgso");
+                model.cgbo = folded * f64::from(axis == "cgbo");
                 (match axis {
                     "cox" => mos.cox,
                     "cgdo" => mos.cgdo,
                     "cgso" => mos.cgso,
                     _ => mos.cgbo,
-                }) / copies
+                }) / folded
             }
             "kp" => {
-                model.kp = copies;
+                model.kp = folded;
                 model.cox = 0.;
-                mos.kp / copies
+                mos.kp / folded
             }
             "lambda" => {
                 model.lambda = 0.;

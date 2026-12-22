@@ -36,6 +36,7 @@ mod rows;
 mod scaled;
 mod sim;
 mod soa;
+mod source_text;
 mod spectre;
 mod touchstone;
 #[path = "bin/bench/vacask/deck.rs"]
@@ -112,13 +113,7 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
         ("mismatch", "hb") => "hbmatch",
         ("pdk", "compile" | "check-bin" | "rc") | ("wave", "zoom") => sub,
         // Recorded waveforms still go through the XWF2 query reader.
-        ("wave", "four" | "fft")
-            if rest
-                .iter()
-                .any(|a| a == "--netlist" || batch_plan::deck_name(a)) =>
-        {
-            sub
-        }
+        ("wave", "four" | "fft") if rest.iter().any(|a| a == "--netlist" || deck_name(a)) => sub,
         _ => "",
     };
     if !target.is_empty() {
@@ -132,36 +127,11 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
         args[0] = mode.into();
         args.remove(i + 1);
     }
-    if args.get(1).is_some_and(|a| batch_plan::deck_name(a))
-        && matches!(
-            args[0].as_str(),
-            "sim"
-                | "tran"
-                | "op"
-                | "dc"
-                | "ac"
-                | "noise"
-                | "stb"
-                | "sens"
-                | "rf"
-                | "mc"
-                | "why"
-                | "soa"
-                | "tf"
-                | "gm-id"
-                | "xf"
-                | "pz"
-                | "dcmatch"
-                | "acmatch"
-                | "tranmatch"
-                | "hbmatch"
-                | "stbmatch"
-                | "four"
-                | "fft"
-                | "check-bin"
-        )
+    if let Some(flag) = args
+        .get(1)
+        .and_then(|arg| DECK_GRAMMAR.positional(&args[0], arg))
     {
-        args.insert(1, "--netlist".into());
+        args.insert(1, flag.into());
     }
     args
 }

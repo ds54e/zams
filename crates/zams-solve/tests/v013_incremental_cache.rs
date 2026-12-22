@@ -75,54 +75,36 @@ fn bits(v: &[f64]) -> Vec<u64> {
 
 #[test]
 fn experimental_mx_controllers_prevent_prefix_reuse() -> Result<()> {
-    const CONTROLLERS: [&str; 3] = [
+    for name in [
         "ZAMS_MX_LADDER_HYST",
         "ZAMS_MX_PROACTIVE_DAMP",
         "ZAMS_MX_CAL_GEAR",
-    ];
-    let mut sim = adversary(84)?; // MX preset
-    let inputs = PrefixInputs::default();
-    let key = PrefixCacheKey::compute(&sim, CUT, &inputs);
+    ] {
+        let err = zams_api::ZamsEnv::parse([(name, "1")]).unwrap_err();
+        assert!(err.contains(name));
+    }
+    // The native radius changes accepted Taylor references even when
+    // everything in the deck and the source prefix is identical.
+    let sim = adversary(84)?;
+    let key = PrefixCacheKey::compute(&sim, CUT, &PrefixInputs::default())?;
     if let Ok(baseline) = std::env::var("ZAMS_TEST_PREFIX_BASELINE") {
-        assert_ne!(key?.as_hex(), baseline);
+        assert_ne!(key.as_hex(), baseline);
         return Ok(());
     }
-    if let Ok(name) = std::env::var("ZAMS_TEST_PREFIX_CONTROLLER") {
-        let err = key.unwrap_err();
-        assert!(err.to_string().contains(&name), "{err}");
-        let dir = TestDir::new();
-        let store = PrefixCacheStore::new(&dir.0, 1)?;
-        assert!(store.save(&sim, &inputs).is_err());
-        assert!(store.resume(&mut sim, CUT, &inputs).is_err());
-        assert_eq!(sim.time, 0.);
-        return Ok(());
-    }
-    // The controller switches are process-wide and read lazily.
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args([
-        "--exact",
-        "experimental_mx_controllers_prevent_prefix_reuse",
-    ]);
-    // Even an explicit off value must be fingerprinted separately from unset.
-    let damp = "ZAMS_MX_PROACTIVE_DAMP";
-    if std::env::var_os(damp).is_some() {
-        cmd.env_remove(damp);
-    } else {
-        cmd.env(damp, "0");
-    }
-    cmd.env("ZAMS_TEST_PREFIX_BASELINE", key?.as_hex());
-    assert!(cmd.status().unwrap().success());
-    for name in CONTROLLERS {
-        // MXCTRL01 now stores ladder and crossing history. Enabling either
-        // must miss the original key. Calibrated Gear remains unsupported.
-        if name == "ZAMS_MX_CAL_GEAR" {
-            cmd.env_remove("ZAMS_TEST_PREFIX_BASELINE");
-            cmd.env("ZAMS_TEST_PREFIX_CONTROLLER", name);
-        }
-        cmd.env(name, "1");
-        assert!(cmd.status().unwrap().success(), "{name}");
-        cmd.env_remove(name);
-    }
+    let radius = zams_api::ZamsEnv::from_env().unwrap().radius_uv;
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "experimental_mx_controllers_prevent_prefix_reuse"
+        ])
+        .env("ZAMS_TEST_PREFIX_BASELINE", key.as_hex())
+        .env(
+            "ZAMS_MX_RADIUS_UV",
+            if radius == 50. { "100" } else { "50" }
+        )
+        .status()
+        .unwrap()
+        .success());
     Ok(())
 }
 

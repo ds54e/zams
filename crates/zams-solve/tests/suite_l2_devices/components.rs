@@ -637,10 +637,10 @@ fn conservation_records_worst_subinterval_without_signed_cancellation() {
 fn forward_diode_continuation_is_tangent_at_the_clamp() {
     let mut b = CircuitBuilder::new();
     let n = b.node("n");
-    let vt = 0.025;
+    let vt = 0.025_f64;
     let isat = 1e-34;
     let v = 81. * vt;
-    let current = isat * (80f64.exp_m1() + 80f64.exp() * (v / vt - 80.));
+    let current = isat * (v / vt).exp_m1();
     b.diode(n, GROUND, isat, vt);
     b.current(GROUND, n, Source::Dc(current));
     b.ic(n, 80. * vt);

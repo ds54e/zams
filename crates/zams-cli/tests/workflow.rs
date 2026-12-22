@@ -1536,7 +1536,7 @@ fn mx_ringing_retries_without_probes_and_replays_across_workers() {
         "Discharge\nR1 p 0 1k\nC1 p 0 1p\n.ic V(p)=1\n.options trtol=1e6\n.tran 300n 600n\n.end",
     )
     .unwrap();
-    let run = |threads: &str, mode: Option<(&str, &str)>| {
+    let run = |threads: &str, mode: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(&f.0)
             .args([
@@ -1554,22 +1554,16 @@ fn mx_ringing_retries_without_probes_and_replays_across_workers() {
             .env_remove("ZAMS_MX_RING")
             .env_remove("ZAMS_MX_DAMP_STEPS")
             .env_remove("ZAMS_MX_GEAR_LTE");
-        if let Some((ring, lte)) = mode {
-            cmd.env("ZAMS_MX_RING", ring)
-                .env(
-                    "ZAMS_MX_DAMP_STEPS",
-                    if ring == "probe" { "2" } else { "1" },
-                )
-                .env("ZAMS_MX_GEAR_LTE", lte);
+        if let Some(lte) = mode {
+            cmd.env("ZAMS_MX_GEAR_LTE", lte);
         }
         let output = cmd.output().unwrap();
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{log}");
         let count = |key| log_field(&log, key).parse::<u64>().unwrap();
-        let probe = matches!(mode, Some(("probe", _)));
         assert!(count("suspects=") > 0, "{log}");
-        assert_eq!(count("probe_pairs=") > 0, probe, "{log}");
-        assert_eq!(count("direct_retries=") > 0, !probe, "{log}");
+        assert_eq!(count("probe_pairs="), 0, "{log}");
+        assert!(count("direct_retries=") > 0, "{log}");
         (
             output.stdout,
             log_field(&log, "trajectory_hash=").to_owned(),
@@ -1577,9 +1571,9 @@ fn mx_ringing_retries_without_probes_and_replays_across_workers() {
     };
     let reference = run("1", None);
     for threads in ["1", "12", "20"] {
-        assert_eq!(run(threads, Some(("direct", "spice"))), reference);
+        assert_eq!(run(threads, Some("spice")), reference);
     }
-    run("1", Some(("probe", "strict")));
+    run("1", Some("strict"));
 }
 
 #[test]

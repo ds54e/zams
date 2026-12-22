@@ -1,7 +1,10 @@
 //! Expand only PDK variables in file operands. Never interpret shell syntax
 //! or rescan a substituted value (a real directory name can contain '$').
 use super::below_root;
-use crate::Result;
+use crate::{
+    env_compat::{setting, ZamsPaths},
+    Result,
+};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -27,42 +30,6 @@ pub(super) fn starts_variable(text: &str) -> bool {
 pub(super) fn has_variable(text: &str) -> bool {
     text.match_indices('$')
         .any(|(i, _)| starts_variable(&text[i..]))
-}
-
-fn setting(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn roots() -> Vec<PathBuf> {
-    let mut roots: Vec<_> = ["VOLARE_HOME", "CIEL_HOME", "IHP_PDK_ROOT", "IHP_OPEN_PDK"]
-        .into_iter()
-        .filter_map(setting)
-        .filter(|p| p.is_absolute())
-        .collect();
-    if let Some(home) = setting("HOME").filter(|p| p.is_absolute()) {
-        for sub in [
-            ".volare",
-            ".ciel",
-            ".local/share/ciel",
-            "ciel",
-            "IHP-Open-PDK",
-        ] {
-            roots.push(home.join(sub));
-        }
-    }
-    roots.extend(
-        [
-            "/usr/local/share/pdk",
-            "/usr/share/pdk",
-            "/opt/pdk",
-            "/opt/IHP-Open-PDK",
-            "/foss/pdks", // IIC-OSIC-TOOLS
-        ]
-        .map(PathBuf::from),
-    );
-    roots
 }
 
 fn substitute(name: &str, root: &Path, kit: &Path) -> PathBuf {
@@ -130,7 +97,10 @@ fn enclosing_kit<'a>(dir: &Path, roots: &'a [PathBuf]) -> Option<(&'a Path, &'st
 // Do not enumerate directories or choose a version from a manager's archive.
 fn discover_kit(dir: &Path, name: &str, root: Option<PathBuf>) -> Result<PathBuf> {
     if starts_variable(name) {
-        let roots = root.map_or_else(roots, |r| vec![r]);
+        let roots = match root {
+            Some(r) => vec![r],
+            None => ZamsPaths::from_env()?.pdk_roots(),
+        };
         if let Some((root, kit)) = enclosing_kit(dir, &roots) {
             let relative = substitute(name, Path::new("."), Path::new(kit));
             // A missing file in a selected kit must not silently bind to
@@ -212,7 +182,7 @@ pub(super) fn expand(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     // Only look up the requested file in known layouts.
     if starts_variable(name) && below_root(&relative) {
         let parent = kit.is_absolute().then(|| kit.parent()).flatten();
-        let roots = roots();
+        let roots = ZamsPaths::from_env()?.pdk_roots();
         if let Some((root, selected)) = enclosing_kit(dir, &roots) {
             if kit.as_os_str().is_empty() || kit == Path::new(selected) {
                 return contained(root, &relative, name).map(Some);
@@ -233,7 +203,10 @@ mod tests {
 
     #[test]
     fn iic_osic_tools_is_the_last_discovery_root() {
-        assert_eq!(roots().last().unwrap(), Path::new("/foss/pdks"));
+        assert_eq!(
+            ZamsPaths::from_env().unwrap().pdk_roots().last().unwrap(),
+            Path::new("/foss/pdks")
+        );
     }
 
     #[test]

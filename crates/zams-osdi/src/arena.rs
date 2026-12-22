@@ -562,6 +562,7 @@ enum Value {
 // instances of a configured card. Keep them off the per-instance hot path.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct SimTolerances {
+    reltol: u64,
     abstol: u64,
     vntol: u64,
 }
@@ -569,8 +570,34 @@ struct SimTolerances {
 impl Default for SimTolerances {
     fn default() -> Self {
         Self {
+            reltol: 1e-4_f64.to_bits(),
             abstol: 1e-12_f64.to_bits(),
             vntol: 1e-6_f64.to_bits(),
+        }
+    }
+}
+
+// Only private, configured model storage can be handed to the setter.
+// The transparent token cannot be constructed by the library's callers.
+#[repr(transparent)]
+pub(crate) struct SetupCard<'a>(Data, std::marker::PhantomData<&'a mut OsdiModel>);
+impl<'a> SetupCard<'a> {
+    fn new(model: &'a mut OsdiModel) -> Self {
+        Self(model.storage.ptr(0), std::marker::PhantomData)
+    }
+}
+pub(crate) type SetBypass = extern "C" fn(SetupCard<'_>, f64, u32, f64, f64);
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct BypassOptions {
+    radius_uv: u64,
+    history_free: bool,
+}
+impl Default for BypassOptions {
+    fn default() -> Self {
+        Self {
+            radius_uv: 100_f64.to_bits(),
+            history_free: true,
         }
     }
 }
@@ -580,6 +607,7 @@ impl Default for SimTolerances {
 pub struct OsdiModel {
     setup_conditions: Option<(u64, u64)>,
     tolerances: SimTolerances,
+    bypass: BypassOptions,
     storage: Arc<Allocation>,
     sizes: Mutex<HashSet<Arc<Vec<u64>>>>,
     settings: Vec<Setting>,
@@ -591,6 +619,7 @@ impl OsdiModel {
             storage: Allocation::new(bytes.max(1))?,
             setup_conditions: None,
             tolerances: SimTolerances::default(),
+            bypass: BypassOptions::default(),
             sizes: Mutex::default(),
             settings: Vec::new(),
         }))
@@ -630,6 +659,7 @@ struct ModelKey {
     tnom: u64,
     gmin: u64,
     tolerances: SimTolerances,
+    bypass: BypassOptions,
     settings: Vec<(u32, Value)>,
 }
 
@@ -657,6 +687,12 @@ impl ModelKey {
         order.sort_unstable_by_key(|&i| (inputs[i].param.id, std::cmp::Reverse(i)));
         order.dedup_by_key(|i| inputs[*i].param.id);
         self.settings.clear();
+        // The qualification wire format encodes the two absolute tolerances
+        // and this canonical list. Reserve a host-only setting for reltol.
+        // Every native parameter ID is strictly below the u32 parameter count.
+        const HOST_RELTOL: u32 = u32::MAX;
+        self.settings
+            .push((HOST_RELTOL, Value::Real(tolerances.reltol)));
         self.settings.extend(order.iter().map(|&i| {
             let s = &inputs[i];
             (s.param.id, s.value.clone())
@@ -683,6 +719,7 @@ impl ModelCache {
             &arena.configured_model.settings,
             &mut self.order,
         );
+        self.lookup.bypass = arena.configured_model.bypass;
         let result = self.lookup_or_setup(arena);
         // Release string references on both success and failure, keeping capacity.
         self.lookup.settings.clear();
@@ -912,36 +949,50 @@ impl Drop for OsdiArena {
     }
 }
 
-fn with_paras<T>(
-    gmin: f64,
-    tnom: f64,
-    tolerances: SimTolerances,
-    f: impl FnOnce(&mut OsdiSimParas) -> T,
-) -> T {
-    // OSDI models scan until the null name and supply their own defaults for
-    // absent keys. Keep "iteration" absent so probes and replays see the same inputs.
-    let imax = 1.0;
-    let params = [
-        (c"gmin".as_ptr(), gmin),
-        (c"tnom".as_ptr(), tnom - 273.15), // Verilog-A uses degrees Celsius.
-        (c"gdev".as_ptr(), gmin),          // Follow the active gmin through homotopy.
-        (c"scale".as_ptr(), 1.),
-        (c"shrink".as_ptr(), 0.), // CMC/Verilog-A shrink percentage (0.0 = no shrink).
-        (c"abstol".as_ptr(), f64::from_bits(tolerances.abstol)),
-        (c"vntol".as_ptr(), f64::from_bits(tolerances.vntol)),
-        (c"imax".as_ptr(), imax),
-        (c"pnjmaxi".as_ptr(), imax),
-        (ptr::null(), 0.),
-    ];
-    let mut names = params.map(|(name, _)| name.cast_mut());
-    let mut vals = params.map(|(_, value)| value);
-    let mut empty = [ptr::null_mut()];
-    f(&mut OsdiSimParas {
-        names: names.as_mut_ptr(),
-        vals: vals.as_mut_ptr(),
-        names_str: empty.as_mut_ptr(),
-        vals_str: ptr::null_mut(),
-    })
+/// OSDI 0.4 OsdiSimParas, numeric null-terminated name/value arrays.
+/// ngspice 47 src/osdi/osdiload.c get_simparams supplies temperatures in
+/// Celsius, convergence options and source scaling. Advertise compatibility
+/// version 47 and full source scale. CMC Verilog-A $simparam geometry and
+/// junction defaults use unity scale, zero shrink and 1 A current limits.
+/// Deliberately omit iteration so setup, trials and replay agree.
+struct HostSimParamTable;
+
+impl HostSimParamTable {
+    fn with_paras<T>(
+        gmin: f64,
+        tnom: f64,
+        tolerances: SimTolerances,
+        f: impl FnOnce(&mut OsdiSimParas) -> T,
+    ) -> T {
+        // OSDI models scan until the null name and supply their own defaults for
+        // absent keys. Keep "iteration" absent so probes and replays see the same inputs.
+        let imax = 1.0;
+        let params = [
+            (c"gmin".as_ptr(), gmin),
+            (c"tnom".as_ptr(), tnom - 273.15), // Verilog-A uses degrees Celsius.
+            (c"gdev".as_ptr(), gmin),          // Follow the active gmin through homotopy.
+            (c"scale".as_ptr(), 1.),
+            (c"shrink".as_ptr(), 0.), // CMC/Verilog-A shrink percentage (0.0 = no shrink).
+            (c"reltol".as_ptr(), f64::from_bits(tolerances.reltol)),
+            (c"epsmin".as_ptr(), 1e-28),
+            (c"sourceScaleFactor".as_ptr(), 1.),
+            (c"simulatorVersion".as_ptr(), 47.),
+            (c"abstol".as_ptr(), f64::from_bits(tolerances.abstol)),
+            (c"vntol".as_ptr(), f64::from_bits(tolerances.vntol)),
+            (c"imax".as_ptr(), imax),
+            (c"pnjmaxi".as_ptr(), imax),
+            (ptr::null(), 0.),
+        ];
+        let mut names = params.map(|(name, _)| name.cast_mut());
+        let mut vals = params.map(|(_, value)| value);
+        let mut empty = [ptr::null_mut()];
+        f(&mut OsdiSimParas {
+            names: names.as_mut_ptr(),
+            vals: vals.as_mut_ptr(),
+            names_str: empty.as_mut_ptr(),
+            vals_str: ptr::null_mut(),
+        })
+    }
 }
 
 fn setup_status(stage: &'static str, call: impl FnOnce(*mut OsdiInitInfo)) -> Result<()> {
@@ -1085,10 +1136,24 @@ impl InstanceBuilder {
     /// Set the absolute current and voltage tolerances seen by $simparam.
     /// Templates inherit the original model's tolerances and cannot change them.
     pub fn set_sim_tolerances(&mut self, abstol: f64, vntol: f64) -> Result<()> {
-        if ![abstol, vntol].iter().all(|v| v.is_finite() && *v > 0.) {
-            return Err(invalid("abstol and vntol must be finite and positive"));
+        self.set_newton_tolerances(
+            f64::from_bits(self.0.configured_model.tolerances.reltol),
+            abstol,
+            vntol,
+        )
+    }
+
+    pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
+        if ![reltol, abstol, vntol]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        {
+            return Err(invalid(
+                "reltol, abstol and vntol must be finite and positive",
+            ));
         }
         let tolerances = SimTolerances {
+            reltol: reltol.to_bits(),
             abstol: abstol.to_bits(),
             vntol: vntol.to_bits(),
         };
@@ -1097,6 +1162,24 @@ impl InstanceBuilder {
             Arc::get_mut(&mut self.0.configured_model)
                 .expect("private model")
                 .tolerances = tolerances;
+        }
+        Ok(())
+    }
+
+    /// Fixed before sharing a configured card with worker instances.
+    pub fn set_bypass_options(&mut self, radius_uv: f64, history_free: bool) -> Result<()> {
+        if !radius_uv.is_finite() || radius_uv < 0. {
+            return Err(invalid("invalid bypass radius"));
+        }
+        let bypass = BypassOptions {
+            radius_uv: radius_uv.to_bits(),
+            history_free,
+        };
+        if self.0.configured_model.bypass != bypass {
+            self.0.private_builder_model()?;
+            Arc::get_mut(&mut self.0.configured_model)
+                .expect("private model")
+                .bypass = bypass;
         }
         Ok(())
     }
@@ -1373,7 +1456,7 @@ impl InstanceBuilder {
                     .ptr::<Data>(m.inst_bytes - size_of::<Data>())
                     .write(size.as_mut_ptr().cast());
             }
-            with_paras(gmin, tnom, a.configured_model.tolerances, |paras| {
+            HostSimParamTable::with_paras(gmin, tnom, a.configured_model.tolerances, |paras| {
                 setup_status("instance", |out| {
                     (m.setup_instance)(
                         ptr::null_mut(),
@@ -1483,7 +1566,7 @@ impl OsdiArena {
     fn setup_private_model(&mut self, key: &ModelKey) -> Result<()> {
         self.private_builder_model()?;
         let model = self.configured_model.storage.ptr(0);
-        with_paras(
+        HostSimParamTable::with_paras(
             f64::from_bits(key.gmin),
             f64::from_bits(key.tnom),
             key.tolerances,
@@ -1494,6 +1577,17 @@ impl OsdiArena {
             },
         )?;
         let model = Arc::get_mut(&mut self.configured_model).expect("private model");
+        if let Some(set) = self.lib.set_bypass {
+            let opts = model.bypass;
+            let tol = model.tolerances;
+            set(
+                SetupCard::new(model),
+                f64::from_bits(opts.radius_uv),
+                opts.history_free.into(),
+                f64::from_bits(tol.reltol),
+                f64::from_bits(tol.abstol),
+            );
+        }
         model.setup_conditions = Some((key.tnom, key.gmin));
         Ok(())
     }
@@ -2125,7 +2219,7 @@ impl OsdiArena {
             || values.len() != self.num_states()
             || values.iter().any(|v| !v.is_finite())
         {
-            return Err(invalid("incompatible MX limiter image"));
+            return Err(invalid("incompatible adapter limiter image"));
         }
         self.issue_epoch()?;
         self.restore_state_values(values);
@@ -2612,21 +2706,23 @@ impl OsdiArena {
         unsafe {
             match accept {
                 Accept::Basic(call) => call(inst, model),
-                Accept::WithInfo(call) => with_paras(step.gmin, self.tnom, tolerances, |paras| {
-                    let states = self.model().layout.state;
-                    let mut info = OsdiSimInfo05 {
-                        base: OsdiSimInfo {
-                            paras: *paras,
-                            abstime: time,
-                            prev_solve: self.storage.buffer_ptr(self.prev_solve()),
-                            prev_state: self.storage.buffer_ptr(states[!self.current as usize]),
-                            next_state: self.storage.buffer_ptr(states[self.current as usize]),
-                            flags: step.flags,
-                        },
-                        dt: step.dt,
-                    };
-                    call(inst, model, (&raw mut info).cast());
-                }),
+                Accept::WithInfo(call) => {
+                    HostSimParamTable::with_paras(step.gmin, self.tnom, tolerances, |paras| {
+                        let states = self.model().layout.state;
+                        let mut info = OsdiSimInfo05 {
+                            base: OsdiSimInfo {
+                                paras: *paras,
+                                abstime: time,
+                                prev_solve: self.storage.buffer_ptr(self.prev_solve()),
+                                prev_state: self.storage.buffer_ptr(states[!self.current as usize]),
+                                next_state: self.storage.buffer_ptr(states[self.current as usize]),
+                                flags: step.flags,
+                            },
+                            dt: step.dt,
+                        };
+                        call(inst, model, (&raw mut info).cast());
+                    })
+                }
             }
         }
         Ok(())
@@ -2882,6 +2978,16 @@ impl OsdiArena {
             Self::batch_policy(),
             emit,
         )
+    }
+
+    /// The effective process override, including automatic Berkeley dispatch.
+    /// Key writers and native evaluations share the same latched selection.
+    pub fn batch_override() -> Option<bool> {
+        match Self::batch_policy() {
+            BatchPolicy::Berkeley => None,
+            BatchPolicy::Scalar => Some(false),
+            BatchPolicy::Native => Some(true),
+        }
     }
 
     fn batch_policy() -> BatchPolicy {
@@ -3254,7 +3360,7 @@ impl OsdiArena {
                 // SAFETY: the loaded single descriptor owns this callback.
                 // Each lane borrows disjoint, fixed-address arena buffers.
                 // Parameters and lane pointers live through this call only.
-                with_paras(gmin, tnom, tolerances, |paras| {
+                HostSimParamTable::with_paras(gmin, tnom, tolerances, |paras| {
                     let mut extended;
                     let parameters = if mx {
                         native_flags |= EVAL_MX_HOT;
@@ -3585,25 +3691,30 @@ impl OsdiArena {
         let bound_step;
         let ret;
         unsafe {
-            ret = with_paras(gmin, self.tnom, self.configured_model.tolerances, |paras| {
-                let mut info = OsdiSimInfo05 {
-                    base: OsdiSimInfo {
-                        paras: *paras,
-                        abstime,
-                        prev_solve: solve,
-                        prev_state,
-                        next_state,
-                        flags,
-                    },
-                    dt,
-                };
-                (m.eval)(
-                    ptr::null_mut(),
-                    inst,
-                    model,
-                    (&raw mut info).cast::<OsdiSimInfo>(),
-                )
-            });
+            ret = HostSimParamTable::with_paras(
+                gmin,
+                self.tnom,
+                self.configured_model.tolerances,
+                |paras| {
+                    let mut info = OsdiSimInfo05 {
+                        base: OsdiSimInfo {
+                            paras: *paras,
+                            abstime,
+                            prev_solve: solve,
+                            prev_state,
+                            next_state,
+                            flags,
+                        },
+                        dt,
+                    };
+                    (m.eval)(
+                        ptr::null_mut(),
+                        inst,
+                        model,
+                        (&raw mut info).cast::<OsdiSimInfo>(),
+                    )
+                },
+            );
             Self::check_return(ret)?;
             bound_step = if m.bound != u32::MAX {
                 let dt = self.storage.ptr::<f64>(m.bound as usize).read();
@@ -3820,7 +3931,13 @@ impl ParamProbe {
                     // owned strings and given flags), then regenerate derived fields.
                     let mut b = base.lib.instance(&base.model().name)?;
                     let t = base.configured_model.tolerances;
-                    b.set_sim_tolerances(f64::from_bits(t.abstol), f64::from_bits(t.vntol))?;
+                    b.set_newton_tolerances(
+                        f64::from_bits(t.reltol),
+                        f64::from_bits(t.abstol),
+                        f64::from_bits(t.vntol),
+                    )?;
+                    let opts = base.configured_model.bypass;
+                    b.set_bypass_options(f64::from_bits(opts.radius_uv), opts.history_free)?;
                     for input in &base.configured_model.settings {
                         b.apply(input.clone())?;
                     }
@@ -3944,7 +4061,14 @@ fn normalized_model_key_reuses_capacity_without_stale_or_rounded_values() {
     key.normalize(0, 300_f64.next_up(), 0., tolerances, &inputs, &mut order);
     assert!(key != original);
     key.normalize(0, 300., 0., tolerances, &[], &mut order);
-    assert!(key.settings.is_empty() && order.is_empty());
+    assert!(order.is_empty());
+    let empty_card = key.settings.clone();
+    let other = SimTolerances {
+        reltol: 2e-4_f64.to_bits(),
+        ..tolerances
+    };
+    key.normalize(0, 300., 0., other, &[], &mut order);
+    assert!(key.settings != empty_card);
     assert_eq!(buffers, (key.settings.as_ptr(), order.as_ptr()));
 }
 
@@ -4691,13 +4815,8 @@ macro_rules! include {
                 }
                 mx_floats(out, &self.pins);
                 mx_floats(out, &self.state);
-                mx_floats(out, &[dormant_tolerance()]);
-                if let Some(d) = &self.hot.dormant {
-                    mx_floats(out, &[d.tolerance]);
-                    mx_floats(out, &d.norms);
-                    mx_floats(out, &d.origin);
-                    out.push(d.age);
-                }
+                // Reserved zero from the original V1 mirror layout.
+                mx_floats(out, &[0.]);
             }
 
             pub(super) fn decode(
@@ -4722,31 +4841,18 @@ macro_rules! include {
                 };
                 let pins = r.array()?;
                 let state = r.array()?;
-                if r.finite()?.to_bits() != dormant_tolerance().to_bits() {
+                if r.finite()?.to_bits() != 0 {
                     return None;
                 }
-                let mut hot = MxHot {
+                let hot = MxHot {
                     anchor,
                     last,
                     generation: certified.into(),
-                    ..Default::default()
                 };
                 if ((certified || hot.last.tangent) && !hot.finite_tangent())
                     || (valid && hot.anchor.caps == 0)
                 {
                     return None;
-                }
-                if let Some(d) = &mut hot.dormant {
-                    d.tolerance = r.finite()?;
-                    d.norms = r.array()?;
-                    d.origin = r.array()?;
-                    [d.age] = r.bytes()?;
-                    if d.age > MAX_AGE
-                        || d.norms.iter().any(|&v| v < 0.)
-                        || !(d.tolerance == 0. || d.tolerance == dormant_tolerance())
-                    {
-                        return None;
-                    }
                 }
                 Some(Self { hot, pins, state })
             }

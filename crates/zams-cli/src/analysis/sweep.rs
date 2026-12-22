@@ -34,9 +34,35 @@ fn qualify_ac(columns: &mut [String]) {
     }
 }
 
+pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
+    if axes.is_empty() {
+        return;
+    }
+    // Prefixes already use the original coordinate keys. Reserve every
+    // unchanged header before allocating display names for conflicts.
+    let mut used: BTreeSet<_> = columns.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut conflicts = Vec::new();
+    for axis in axes {
+        if !used.insert(axis.to_ascii_lowercase()) {
+            conflicts.push(axis);
+        }
+    }
+    for axis in conflicts {
+        let base = format!("step_{axis}");
+        let mut label = base.clone();
+        let mut suffix = 2;
+        while !used.insert(label.to_ascii_lowercase()) {
+            label = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        *axis = label;
+    }
+}
+
 // Keep the formatted rows in their point buffers until all points succeed.
 #[derive(Default)]
 struct Output {
+    measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
     osdi_warnings: BTreeSet<String>,
     columns: Vec<String>,
@@ -112,6 +138,7 @@ impl Output {
 
     fn commit(&mut self, point: Point) -> Result<()> {
         let table = point.table;
+        self.measurements.extend(table.measurements);
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
         // Commit once per descriptor and extension, in the first point's order.
@@ -178,35 +205,6 @@ impl Output {
         Ok(spool.write_all(rows.as_bytes())?)
     }
 
-    fn qualify_axes(&self, axes: &mut [String]) {
-        if axes.is_empty() {
-            return;
-        }
-        // Prefixes already use the original coordinate keys. Reserve every
-        // unchanged header before allocating display names for conflicts.
-        let mut used: BTreeSet<_> = self
-            .columns
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        let mut conflicts = Vec::new();
-        for axis in axes {
-            if !used.insert(axis.to_ascii_lowercase()) {
-                conflicts.push(axis);
-            }
-        }
-        for axis in conflicts {
-            let base = format!("step_{axis}");
-            let mut label = base.clone();
-            let mut suffix = 2;
-            while !used.insert(label.to_ascii_lowercase()) {
-                label = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            *axis = label;
-        }
-    }
-
     fn finish(
         self,
         mut axes: Vec<String>,
@@ -214,7 +212,7 @@ impl Output {
         envelope_files: impl Iterator<Item = std::path::PathBuf>,
         writer: impl io::Write,
     ) -> Result<()> {
-        self.qualify_axes(&mut axes);
+        qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);
         if json {
             let schema = crate::JSON_V1_PREFIX;
@@ -271,6 +269,20 @@ impl Output {
         }
         if json {
             out.write_all(b"]")?;
+            match self.measurements.as_slice() {
+                [] => (),
+                [one] => write!(out, "{}", one.fields())?,
+                runs => {
+                    write!(out, ",\"measurement_runs\":[")?;
+                    for (index, run) in runs.iter().enumerate() {
+                        if index > 0 {
+                            write!(out, ",")?;
+                        }
+                        write!(out, "{{\"index\":{index}{}}}", run.fields())?;
+                    }
+                    write!(out, "]")?;
+                }
+            }
             if let Some(counts) = self.counters {
                 write!(out, r#","phase_counters":{}"#, counts.json())?;
             }
@@ -279,7 +291,12 @@ impl Output {
             eprintln!("phase_counters={}", counts.stderr_json());
         }
         out.flush()?;
-        raw::Destination::publish_all(self.raw)
+        raw::Destination::publish_all(self.raw)?;
+        crate::measure::status(
+            self.measurements
+                .iter()
+                .any(|m| m.diagnostics().next().is_some()),
+        )
     }
 }
 
@@ -545,6 +562,7 @@ fn ac_sweep_reserves_result_and_coordinate_names_before_qualification() -> Resul
     std::fs::write(
         &path,
         "AC sweep
+.param frequency_hz=1 magnitude=1 step_magnitude=1
 .step param frequency_hz list -0
 .step param magnitude list 3
 .step param step_magnitude list 4

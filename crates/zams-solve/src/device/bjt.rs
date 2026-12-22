@@ -225,6 +225,7 @@ pub struct Bjt {
     external: [usize; 3],
     kelvin: f64,
     isat_bc: f64,
+    area: f64,
     multiplier: f64,
     kind: BjtType,
     model: BjtModel,
@@ -378,6 +379,7 @@ impl Bjt {
             external,
             kelvin,
             isat_bc,
+            area,
             multiplier: 1.,
             kind,
             model,
@@ -396,13 +398,31 @@ impl Bjt {
         usize::from(self.model.lateral.unwrap_or(self.kind == BjtType::Pnp))
     }
 
+    // Zams treats the shunt as a unit-area conductance. Like the intrinsic
+    // depletion capacitances, it is extensive in both AREA and M.
+    pub(crate) fn junction_gmin(&self, gmin: f64) -> f64 {
+        gmin * self.area * self.multiplier
+    }
+
+    // ngspice-47 bjtload.c:485-502 uses the same substrate connection
+    // for its leakage conductance as for substrate charge.
+    pub(crate) fn junction_pairs(&self) -> [(Node, Node); 3] {
+        let n = &self.nodes;
+        [
+            (n[1], n[2]),
+            (n[1], n[0]),
+            (n[self.substrate_terminal()], n[3]),
+        ]
+    }
+
     fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
         let n = self.nodes.len();
         out.clear(n);
         let m = self.model;
         let [vbe, vbc] = self.junctions(x);
-        let (ifwd, gf) = junction(vbe, m.isat, m.nf * self.vt);
-        let (irev, gr) = junction(vbc, self.isat_bc, m.nr * self.vt);
+        let [(is_be, vt_be), (is_bc, vt_bc)] = self.transport_parameters();
+        let (ifwd, gf) = junction(vbe, is_be, vt_be);
+        let (irev, gr) = junction(vbc, is_bc, vt_bc);
         let (ile, gle) = junction(vbe, m.ise, m.ne * self.vt);
         let (ilc, glc) = junction(vbc, m.isc, m.nc * self.vt);
 
@@ -535,6 +555,13 @@ impl Bjt {
         sources
     }
 
+    fn transport_parameters(&self) -> [(f64, f64); 2] {
+        [
+            (self.model.isat, self.model.nf * self.vt),
+            (self.isat_bc, self.model.nr * self.vt),
+        ]
+    }
+
     fn junctions(&self, x: &[f64]) -> [f64; 2] {
         let sign = self.kind.sign();
         [sign * (x[1] - x[2]), sign * (x[1] - x[0])]
@@ -572,8 +599,8 @@ fn scale_depletion(
 }
 
 fn junction(v: f64, isat: f64, vt: f64) -> (f64, f64) {
-    let (knee, i, g) = diode_tangent(v, isat, vt);
-    (i + g * (v - knee), g)
+    let (_, i, g) = diode_tangent(v, isat, vt);
+    (i, g)
 }
 
 /// Distributed base resistance weight and derivative w.r.t. ln(Ib/IRB).
@@ -708,18 +735,27 @@ impl DeviceEval for Bjt {
                 .any(|(pin, &ext)| (row == pin || row == ext) && (col == pin || col == ext))
     }
 
+    fn dc_junctions(&self, visit: &mut dyn FnMut(Node, Node, f64, f64)) {
+        for ((p, n), (isat, vt)) in self
+            .junction_pairs()
+            .into_iter()
+            .zip(self.transport_parameters())
+        {
+            let (anode, cathode) = match self.kind {
+                BjtType::Npn => (p, n),
+                BjtType::Pnp => (n, p),
+            };
+            visit(anode, cathode, isat, vt);
+        }
+    }
+
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         let prev = self.junctions(old);
         let next = self.junctions(new);
         let mut alpha = 1f64;
-        for ((a, b), n) in prev
-            .into_iter()
-            .zip(next)
-            .zip([self.model.nf, self.model.nr])
-        {
+        for ((a, b), (isat, vt)) in prev.into_iter().zip(next).zip(self.transport_parameters()) {
             if a != b {
-                let vt = n * self.vt;
-                let critical = vt * (vt / (2f64.sqrt() * self.model.isat)).ln();
+                let critical = super::junction_critical(isat, vt);
                 alpha = alpha.min(((pnjlim(b, a, vt, critical) - a) / (b - a)).clamp(1e-12, 1.));
             }
         }
@@ -749,19 +785,7 @@ impl DeviceEval for Bjt {
                 }
             }
         }
-        // Identical copies share the same prime-node voltages. Sum the
-        // complete stamps, including series branches, after evaluating one.
-        if self.multiplier != 1. {
-            for v in out
-                .f
-                .iter_mut()
-                .chain(&mut out.jf)
-                .chain(&mut out.q)
-                .chain(&mut out.jq)
-            {
-                *v *= self.multiplier;
-            }
-        }
+        out.scale(self.multiplier);
         EvalFlags::default()
     }
 }

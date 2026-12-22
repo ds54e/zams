@@ -300,6 +300,7 @@ impl TransientOptions {
         self.outputs.all |= all;
         for probe in probes {
             match probe {
+                crate::deck::Probe::Device(_) => self.outputs.all = true,
                 crate::deck::Probe::Voltage(n) => {
                     self.outputs.nodes.insert(n.clone());
                 }
@@ -1326,18 +1327,12 @@ impl BoundLayout {
         // Spend the shared budget on the smallest couplings first. Keep
         // the order of all surviving cards (including TICER inputs) intact.
         let mut candidates = Vec::new();
-        // Keep the before/after profile comparable when measuring MX with
-        // the original two-terminal capacitors instead of grounded shunts.
-        let exact_caps = std::env::var("ZAMS_MX_CCC_EXACT_CAPS").as_deref() == Ok("1");
         for &(e, c) in passives.iter() {
             let (a, b) = (e.nodes[0].as_str(), e.nodes[1].as_str());
             if e.kind != 'c' || a == b || is_spice_ground(a) || is_spice_ground(b) {
                 continue;
             }
             stats.coupling_caps += 1;
-            if exact_caps {
-                continue;
-            }
             let (Some(left), Some(right)) = (nodes.get(a), nodes.get(b)) else {
                 continue;
             };
@@ -2013,7 +2008,64 @@ impl<'a> Template<'a> {
         // Margin serializes a standalone transient point as a witness. DeckPlan
         // supplies no analysis selector for standalone loads, so preserve names
         // for that path while allowing ordinary analysis runs to share models.
-        Self::build(cards, seed, pins, grid_key, cards.analysis.is_none())
+        let template = Self::build(cards, seed, pins, grid_key, cards.analysis.is_none())?;
+        template.validate_step_bindings()?;
+        Ok(template)
+    }
+
+    // Validate after bounding the entire grid, including all .alter cases.
+    fn validate_step_bindings(&self) -> Result<()> {
+        // A base sweep may be consumed only in an .alter section. Resolve
+        // each physical card across the cases that actually inherit it.
+        let mut bindings = BTreeMap::new();
+        let cases = match &self.body {
+            Body::Alter { cases, .. } => cases.as_slice(),
+            _ => &[],
+        };
+        for case in std::iter::once(self).chain(cases.iter().map(|(_, case)| case)) {
+            if let Body::Specialized { root, .. } = &case.body {
+                for &line in &root.parameter_steps {
+                    let header = step_header(split(&line.text).1).unwrap();
+                    let name = header.name.to_ascii_lowercase();
+                    let binding = root.binding(&name);
+                    let (_, _, prior) = bindings
+                        .entry((
+                            line.source.as_ref().map(|at| (&at.file, at.line)),
+                            name.clone(),
+                        ))
+                        .or_insert((line, name, ParamBinding::Unknown));
+                    if matches!(prior, ParamBinding::Unknown)
+                        || matches!(binding, ParamBinding::Root)
+                    {
+                        *prior = binding;
+                    }
+                }
+            }
+        }
+        for (line, name, binding) in bindings.into_values() {
+            match binding {
+                ParamBinding::Root => (),
+                ParamBinding::Local(scope) => {
+                    return Err(located(
+                        line,
+                        format!(
+                        "unknown .step param {name} at top level, declared only in .subckt {scope}"
+                    ),
+                    )
+                    .into())
+                }
+                ParamBinding::Unknown => {
+                    return Err(located(
+                        line,
+                        format!(
+                            "unknown .step param {name}, declare a top-level .param {name}=VALUE"
+                        ),
+                    )
+                    .into())
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build(
@@ -2145,7 +2197,7 @@ impl<'a> Template<'a> {
                 || dc_list_args(&c, args).is_some()
                 || crate::rows::data_reference(&c, args)?.is_some()
                 || dialect_expression(args)
-                || (c.starts_with('r') && behavioral_resistance(args))
+                || (c.starts_with('r') && (behavioral_resistance(args) || (args.contains('=') && args.to_ascii_lowercase().contains("temp"))))
                 || (c == ".model"
                     && (args.contains(['{', '\''])
                         || model_parts(args).0.eq_ignore_ascii_case("w")
@@ -2374,6 +2426,14 @@ impl<'a> Template<'a> {
         original_reference: bool,
         prior: usize,
     ) -> Result<Body<'a>> {
+        root.parameter_steps = Block::merge(root.grid_lines.clone(), root.grid_changes.clone())
+            .into_iter()
+            .filter(|l| {
+                let (cmd, args) = split(&l.text);
+                cmd.eq_ignore_ascii_case(".step")
+                    && step_header(args).is_some_and(|h| h.explicit_param)
+            })
+            .collect();
         if !cards.sets.is_empty() {
             root.apply_sets(cards, seed, prior)?;
         }
@@ -4209,12 +4269,51 @@ struct Block<'a> {
     deferred_temperature: bool,
     guarded_temperature_list: bool,
     step_parameters: BTreeSet<String>,
+    parameter_steps: Vec<&'a SpiceLine>,
     grid_lines: Vec<&'a SpiceLine>,
     grid_changes: Vec<&'a SpiceLine>,
     // Definitions are emitted in call order, never in hash iteration order.
     children: HashMap<String, Arc<Block<'a>>>,
 }
+enum ParamBinding<'a> {
+    Root,
+    Local(&'a str),
+    Unknown,
+}
+
 impl<'a> Block<'a> {
+    fn local_binding(&self, name: &str) -> Option<&str> {
+        self.children
+            .values()
+            .filter_map(|child| {
+                if child.params.defs.contains_key(name) {
+                    Some(child.name.as_str())
+                } else {
+                    child.local_binding(name)
+                }
+            })
+            .min()
+    }
+
+    fn binding(&self, name: &str) -> ParamBinding<'_> {
+        // SPICE also permits free parameters in expressions without a default.
+        if matches!(name, "temp" | "temper")
+            || self.params.defs.contains_key(name)
+            || self.literals.as_ref().is_some_and(|l| l.contains_key(name))
+            || self.references(name)
+            || self.parameter_steps.iter().any(|l| {
+                step_header(split(&l.text).1)
+                    .is_some_and(|h| crate::expr::references_name(h.operands, name))
+            })
+        {
+            ParamBinding::Root
+        } else if let Some(scope) = self.local_binding(name) {
+            ParamBinding::Local(scope)
+        } else {
+            ParamBinding::Unknown
+        }
+    }
+
     fn check_port_count(&self, instance: &str, sub: &str, actual: usize) -> Result<()> {
         let expected = self.ports.len();
         if actual != expected {
@@ -6968,6 +7067,7 @@ struct Expansion<'a> {
     startup: Startup,
     dc_list: Option<DcList>,
     passives: passive::Models,
+    model_resistor_offsets: BTreeMap<String, BTreeMap<String, f64>>,
     rf: crate::rf::Deck,
     statistics: Option<&'a Trial<'a>>,
     bound_statistics: BTreeSet<String>,
@@ -7047,7 +7147,47 @@ fn select_condition(
     Ok(Some(selected))
 }
 
+// The compact and hierarchical SPICE readers have separate grammars.
+// A scalar-only reader takes the temperature-corrected resistance, with
+// Kelvin retained separately for the shooting noise sampler.
+#[derive(Clone, Copy)]
+enum ResistorSyntax {
+    Scalar,
+    Dtemp,
+}
+
+impl ResistorSyntax {
+    fn hierarchy() -> Self {
+        static SYNTAX: std::sync::LazyLock<ResistorSyntax> = std::sync::LazyLock::new(|| {
+            let card = SpiceLine {
+                text: "r1 x 0 1 dtemp=1".into(),
+                source: None,
+            };
+            match parse_spice_lines(vec![card]) {
+                Ok(_) => ResistorSyntax::Dtemp,
+                Err(_) => ResistorSyntax::Scalar,
+            }
+        });
+        *SYNTAX
+    }
+
+    fn emit(self, text: &mut String, offset: f64) -> std::fmt::Result {
+        match self {
+            Self::Dtemp => write!(text, " dtemp={offset:e}"),
+            Self::Scalar => Ok(()),
+        }
+    }
+}
+
 impl<'a> Expansion<'a> {
+    fn resistor_syntax(&self) -> ResistorSyntax {
+        if self.reference {
+            ResistorSyntax::Dtemp
+        } else {
+            ResistorSyntax::hierarchy()
+        }
+    }
+
     fn bind_spice_devices(
         &mut self,
         hierarchy: &crate::spectre::sampling::Hierarchy,
@@ -7075,6 +7215,9 @@ impl<'a> Expansion<'a> {
         self.initial = devices.initial;
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
+        self.rf
+            .resistor_kelvin
+            .append(&mut devices.rf.resistor_kelvin);
         self.measures.append(&mut devices.measures);
         self.soa.append(&mut devices.soa);
         self.current_multipliers
@@ -7201,6 +7344,30 @@ impl<'a> Expansion<'a> {
         self.bound_devices.clear();
         self.bound_statistics.clear();
         std::mem::take(&mut self.passives).finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+        // Geometry binding supplies the resistance only after scale is final.
+        if !self.model_resistor_offsets.is_empty() {
+            let syntax = self.resistor_syntax();
+            let mut scopes = vec![String::new()];
+            for line in &mut *out {
+                let (cmd, args) = split(&line.text);
+                match cmd {
+                    ".subckt" => scopes.push(split(args).0.to_owned()),
+                    ".ends" => {
+                        scopes.pop();
+                    }
+                    _ if cmd.starts_with('r') => {
+                        if let Some(offset) = self
+                            .model_resistor_offsets
+                            .get(scopes.last().unwrap())
+                            .and_then(|offsets| offsets.get(cmd))
+                        {
+                            syntax.emit(&mut line.text, *offset)?;
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
         std::mem::take(&mut self.bins).render(
             out,
             self.scale.unwrap_or(1.),
@@ -7255,10 +7422,27 @@ impl<'a> Expansion<'a> {
         } else {
             None
         };
+        let dtemp = if cmd.starts_with('r') {
+            match (dtemp, take_passive_parameter(&mut fields, &["temp"])?) {
+                (Some(_), Some(_)) => {
+                    return Err(format!("{cmd}: specify only one of temp and dtemp").into())
+                }
+                (None, Some(expr)) => Some(scope.value(&expr, seed.named("temp"))? - ambient),
+                (other, None) => other,
+            }
+        } else {
+            dtemp
+        };
         let temp = match dtemp {
             Some(offset) => check_temperature(ambient + offset)?,
             None => ambient,
         };
+        let offset = dtemp.unwrap_or_default();
+        if cmd.starts_with('r') && offset != 0. {
+            self.rf
+                .resistor_kelvin
+                .insert(scope.name(&cmd), temp + 273.15);
+        }
         if try_model {
             let mut binding = Cow::Borrowed(frames);
             let mut local;
@@ -7290,6 +7474,12 @@ impl<'a> Expansion<'a> {
                 .passives
                 .bind(&cmd, &fields, &binding, self.seed, seed, ic)?
             {
+                if cmd.starts_with('r') && offset != 0. {
+                    self.model_resistor_offsets
+                        .entry(scope.definition.clone())
+                        .or_default()
+                        .insert(cmd.to_string(), offset);
+                }
                 return Ok(Some(text));
             }
         }
@@ -7439,6 +7629,9 @@ impl<'a> Expansion<'a> {
             return Ok(None);
         }
         let mut text = format!("{cmd} {} {x:e}", pins.join(" "));
+        if kind == "r" && offset != 0. {
+            self.resistor_syntax().emit(&mut text, offset)?;
+        }
         if let Some(value) = ic.filter(|_| kind == "l" || self.ngspice) {
             write!(text, " ic={value:e}")?;
         }
@@ -12593,6 +12786,28 @@ R2 a 0 35 tc1=.003 tc2=.00004",
             "L1 a 0 1n dtemp=1",
         ] {
             assert!(elaborate(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reference_resistors_keep_local_temperature_after_geometry_binding() -> Result<()> {
+        let input = cards(
+            ".temp 27
+.model sheet r(rsh=1k)
+R1 x 0 1k temp=107
+R2 x 0 sheet l=1u w=1u dtemp=80
+R3 x 0 1k",
+        );
+        let template = Template::new(&input, 0)?;
+        let reference = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+        for name in ["r1", "r2", "r3"] {
+            let line = &reference
+                .iter()
+                .find(|line| split(&line.text).0.eq_ignore_ascii_case(name))
+                .unwrap()
+                .text;
+            assert_eq!(line.ends_with(" dtemp=8e1"), name != "r3", "{line}");
         }
         Ok(())
     }

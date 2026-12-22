@@ -94,7 +94,11 @@ M1 in 0 0 0 bin rd=0
 M2 in 0 0 0 bin rd=0
 .end";
     let path = library.to_str().unwrap();
-    assert!(op(deck, &["--osdi", path]).starts_with("i(v1)\n"));
+    let saved = op(deck, &["--osdi", path]);
+    let header = saved.lines().next().unwrap();
+    for label in ["v(in)", "i(v1)"] {
+        assert!(header.split(',').any(|name| name == label), "{saved}");
+    }
     let all = op(deck, &["--devices", "--osdi", path]);
     assert!(all.starts_with("instance,gm_S,gds_S,"));
     assert_eq!(all.lines().count(), 3);

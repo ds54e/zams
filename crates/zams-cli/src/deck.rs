@@ -59,11 +59,30 @@ pub(super) fn voltage_terminals(label: &str) -> Result<(&str, Option<&str>)> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Probe {
+    /// Canonical observable label, bound by the waveform or bias sampler.
+    Device(String),
     Voltage(String),
     Current(String),
 }
 
 impl Probe {
+    // RAW uses a comma-separated voltage label for a differential field.
+    // Keep that same label for CSV and XWF, but resolve and protect both nodes.
+    pub(super) fn waveform(label: &str) -> Result<Probe> {
+        if label.starts_with('@') {
+            return Ok(Probe::Device(
+                crate::wave::raw::Observable::parse(label)?.canonical_name(),
+            ));
+        }
+        if label.contains(',') {
+            let (p, n) = crate::deck::voltage_terminals(label)?;
+            if let Some(n) = n {
+                return Ok(Probe::Voltage(format!("{p},{n}").to_ascii_lowercase()));
+            }
+        }
+        Probe::parse(label)
+    }
+
     pub(super) fn parse(label: &str) -> Result<Self> {
         let (probe, reference) = Self::parse_pair(label)?;
         if reference.is_some() {
@@ -101,6 +120,7 @@ impl Probe {
 
     pub(super) fn resolve(&self, circuit: &Circuit) -> Result<Node> {
         match self {
+            Self::Device(_) => None,
             Self::Voltage(name) => circuit.probe_node(name),
             Self::Current(name) => circuit.branch(name),
         }
@@ -118,6 +138,7 @@ impl Probe {
             return Ok("0*time".into());
         }
         let (kind, mut vector) = match self {
+            Self::Device(label) => return Ok(label.clone()),
             Self::Voltage(name) => ('v', crate::spice_spelling(deck.node_name(name)?)),
             Self::Current(name) => ('i', hierarchy.current(deck.element_name(name)?)),
         };
@@ -134,6 +155,7 @@ impl Probe {
 impl fmt::Display for Probe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Device(label) => f.write_str(label),
             Self::Voltage(name) => write!(f, "v({name})"),
             Self::Current(name) => write!(f, "i({name})"),
         }
@@ -226,6 +248,7 @@ pub(super) struct DcList {
 }
 
 pub(super) struct LoadedDeck {
+    pub saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
     pub osdi_load: Duration,
@@ -507,6 +530,7 @@ impl LoadedDeck {
     }
     pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
         match probe {
+            Probe::Device(_) => None,
             Probe::Current(name) => circuit.branch(self.element_name(name)?),
             Probe::Voltage(name) => circuit.probe_node(self.node_name(name)?),
         }
@@ -963,6 +987,7 @@ fn load_single_deck(
 }
 
 pub(super) struct DeckPlan<'a> {
+    saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
@@ -1167,6 +1192,7 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
+            saves: cards.saves_for(cards.analysis.as_deref().unwrap_or_default()),
             template,
             line_domain: crate::mtline::Domain::Transient,
             transient: cards.analysis.as_deref() == Some("tran"),
@@ -1340,7 +1366,7 @@ impl<'a> DeckPlan<'a> {
         let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
         if let Some(paths) = self.flags.get("--osdi") {
             deck.libraries
-                .splice(0..0, paths.split(',').map(PathBuf::from));
+                .splice(0..0, crate::osdi_paths(paths).map(PathBuf::from));
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
@@ -1444,6 +1470,7 @@ impl<'a> DeckPlan<'a> {
         }
         deck.capacitor_ic = startup.capacitors;
         let mut loaded = LoadedDeck {
+            saves: self.saves.clone(),
             osdi_libraries: loaded_libraries,
             osdi_load,
             uic,

@@ -135,10 +135,7 @@ fn install(work: &Work, bundle: &Path, kit: &Kit) -> super::Result<Installed> {
     let (model, lib) = if key == "sg13g2" {
         ("psp103.osdi", "cornerMOSlv.lib mos_tt")
     } else {
-        (
-            "bsim4_ecl.osdi",
-            "models/sky130.lib.spice tt\n.options scale=1u",
-        )
+        ("bsim4_ecl.osdi", "models/sky130.lib.spice tt")
     };
     Ok(Installed {
         model: format!("cache/pdk/{engine}/{model}"),

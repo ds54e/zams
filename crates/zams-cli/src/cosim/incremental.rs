@@ -181,7 +181,13 @@ pub(super) fn run(
         recording.save = Some(save());
     }
     let result = match session.run(&runner, trial, Some(&mut recording)) {
-        Err(e) if hit && e.is::<checkpoint::Diverged>() => {
+        Err(e)
+            if hit
+                && matches!(
+                    e.downcast_ref::<checkpoint::RestoreError>(),
+                    Some(checkpoint::RestoreError::Diverged(_))
+                ) =>
+        {
             // Discard all partially installed latches, solver state and
             // staged output. The new exchange also starts a fresh peer.
             eprintln!("incremental prefix diverged, running cold: {e}");
