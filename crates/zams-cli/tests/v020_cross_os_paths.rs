@@ -283,7 +283,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
             .next()
             .unwrap();
         for marker in [
-            "runs-on: macos-14",
+            "runs-on: macos-15",
             MAC,
             "cargo build",
             "cargo test",
@@ -309,7 +309,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
     }
     for marker in [
         MAC,
-        "runner: macos-14",
+        "runner: macos-15",
         "shasum -a 256",
         "v020_cross_os_paths",
         "\"$bin\" demo",
@@ -322,7 +322,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
     let (_, mac) = archive.split_once("\n  archive-macos:").unwrap();
     for marker in [
         "inputs.run_macos",
-        "macos-14",
+        "macos-15",
         MAC,
         "lipo -archs",
         "*package",
@@ -340,11 +340,11 @@ except ModuleNotFoundError:
     raise SystemExit(0)
 jobs = {p.stem: yaml.safe_load(p.read_text(encoding="utf-8"))["jobs"] for p in pathlib.Path(".").glob("*.yml")}
 matrix = jobs["release"]["build"]["strategy"]["matrix"]
-assert {"package": "cli", "platform": {"os": "macos", "arch": "aarch64", "runner": "macos-14"}} in matrix["include"]
+assert {"package": "cli", "platform": {"os": "macos", "arch": "aarch64", "runner": "macos-15"}} in matrix["include"]
 archive = jobs["osdi-archive"]
 assert {x["arch"] for x in archive["archive"]["strategy"]["matrix"]["include"]} == {"x86_64", "aarch64"}
 mac = archive["archive-macos"]
-assert "inputs.run_macos" in mac["if"] and mac["runs-on"] == "macos-14"
+assert "inputs.run_macos" in mac["if"] and mac["runs-on"] == "macos-15"
 assert mac["env"]["TARGET"] == "aarch64-apple-darwin"
 steps = "\n".join(step.get("run", "") for step in mac["steps"])
 for check in ("lipo -archs", "--verify-reproducible", "shasum -a 256", "--check-bundle", "manifest.json"):
