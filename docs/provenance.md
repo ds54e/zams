@@ -10,6 +10,8 @@ Verilator installed by the runner when comparing timings or waveforms.
 
 ## Base toolchain
 
+> **Note:** No prebuilt OSDI model archive is published on GitHub Releases yet. Use the Linux x86_64 source setup below to build `psp103.osdi` and `bsim4_ecl.osdi` locally (or supply your own trusted archive via `zams pdk install --from-archive`).
+
 On Linux x86_64, use a writable directory for the external bundle. Setup uses
 Bash, curl, tar, Git, SHA-256 tools, OpenVAF's LLVM runtime, a C toolchain with
 an ELF linker, make, readline development headers and Python 3.9 or newer.

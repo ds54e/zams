@@ -1,5 +1,25 @@
 # Simulation limits
 
+## Transient `.ic` and `uic` on foundry OSDI MOS circuits
+
+Transients starting from `.ic` or `uic` on foundry OSDI MOS decks with an
+ideal voltage supply can fail with `"incompatible charge and algebraic
+constraints"`, `"underdetermined jump state"` or `"Newton iteration limit"`
+(the `i(vdd)` column named in the diagnostic is not the cause). For ring
+oscillators, omit `.ic` and start the ring with a short current pulse
+instead (for example `Ik n0 0 PULSE(0 50u 10p 1p 1p 50p 1)`).
+
+## Active documentation errata (v0.15.2)
+
+Until the full reference consolidation lands, note these verified behaviors
+where older guides lag the `v0.15.2` CLI:
+
+- **`zams check --manifest`:** requires `"schema_version": 2` (v1 manifests are rejected with exit code `2`). Exit codes are `0` (pass), `1` (`FAIL`), `2` (usage/input error), and **`5`** (`INCONCLUSIVE`).
+- **`zams wave query` vs `zoom`:** `wave query FILE.zwf` returns sample rows and rejects empty windows; `wave zoom --wave-in FILE.zwf` returns `samples,min,max` (and permits empty windows).
+- **`.control` output cards:** `run`, `write`, `wrdata`, `meas`, and `.save` execute in batch mode (they are not ignored).
+- **`zams cosim` defaults:** SystemVerilog selects **Xezim first, then Icarus**. Successful runs may replace existing recognized recordings unless you pass `--no-clobber` (checkpoints remain create-only). Default recording filename is `cosim.xwf2` unless `--wave-out` overrides it.
+- **PDK installation:** no prebuilt OSDI archive is published on GitHub Releases yet; use the Linux x86_64 source toolchain in [docs/provenance.md](provenance.md#base-toolchain). `zams pdk install --from-archive|--url` is Python-free; named offline kit staging invokes Python.
+
 ## Pre-allocation point limits
 
 The CLI checks sweep sizes before allocating the corresponding grids.
@@ -25,15 +45,6 @@ Avoid `--accuracy fast` for timing signoff or nodes below 10 fF. Edge times
 can shift by tens of picoseconds. Changing `chgtol` prevents reuse of
 checkpoints and incremental results made with a different charge tolerance.
 
-## Transient `.ic` and `uic` on foundry OSDI MOS circuits
-
-Transients starting from `.ic` or `uic` on foundry OSDI MOS decks with an
-ideal voltage supply can fail with `"incompatible charge and algebraic
-constraints"`, `"underdetermined jump state"` or `"Newton iteration limit"`
-(the `i(vdd)` column named in the diagnostic is not the cause). For ring
-oscillators, omit `.ic` and start the ring with a short current pulse
-instead (for example `Ik n0 0 PULSE(0 50u 10p 1p 1p 50p 1)`).
-
 ## MX solver settings
 
 `ZamsEnv` reads and validates solver overrides once per process. The MX
@@ -55,22 +66,15 @@ canonical name, including after SPEF `*NAME_MAP` expansion. Parallel
 resistors within one block are allowed. For sweeps, JSON records the
 coordinates of each run and CSV places the sweep axes under a single header.
 
-## v0.11.0 performance and accuracy
-
-The [B01 benchmark](../README.md#benchmarks) measures four conversions on
-one idle EX44. Single-rate reduced Newton peaked at **15.1×** (39.18 s on
-six P-cores) against `ngspice-47` KLU 1T (591.49 s). More threads took
-longer. The `0.0 LSB` comparison covers five ADC samples against ngspice.
-The `0 ULP` comparison covers complete Zams waveforms across thread counts.
-The **20×** target (`≤ 29.57 s`) from the
-[earlier profiling proposal](roadmap.md#v0150-b01-profiler-decision) remains open.
+## Qualification scope
 
 The 18 decks in [`tests/pdk_qual/`](../tests/pdk_qual) are an **offline
 built-in-device smoke pack**. They provide no foundry qualification.
 The [foundry tests](pdk_qualification.md) use `v012_pdk_matrix` for the
 450/450 primitive cases and `v012_public_designs` for the 270/270 public
 design cases across three PDKs (**720/720**, zero skips in v0.12.0), plus
-`silicon_corpus` for circuit comparisons.
+`silicon_corpus` for circuit comparisons. See [README Benchmarks](../README.md#benchmarks)
+for current `v0.15.2` speedups.
 
 <a id="experimental-previews-in-v0110"></a>
 
@@ -125,8 +129,8 @@ counts before quoting a result. An unavailable simulator provides no comparison.
   non-quasi-static support. The SKY130 test library covers the two 1.8 V MOS
   families used by the corpus.
 - **OSDI 0.5 fail-closed compatibility boundary**: `zams-osdi` supports OSDI
-  `0.3`, `0.4` (`352 B`), and byte-strided OSDI `0.5` descriptors
-  (`360 / 368 / 400 B`). Modules requesting unsupported behavioral or
+  `0.3`, `0.4` (`352 / 360 B`), and byte-strided OSDI `0.5` descriptors
+  (`360 / 368 / 376 / 400 B`). Modules requesting unsupported behavioral or
   time-discontinuity features (`HIDDEN_STATE`, `INITIAL_STEP`, `FINAL_STEP`,
   `absdelay`, `transition`, or `discontinuity`) fail closed with a clear
   diagnostic rather than silently approximating behavior.

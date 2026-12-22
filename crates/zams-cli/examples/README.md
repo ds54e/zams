@@ -1,11 +1,11 @@
 # Zams circuit examples
 
-Run these commands from this directory with `zams` on your path. The first three circuits use built-in analog devices. The SAR also uses Icarus Verilog (`iverilog` and `vvp`). Choose fresh recording paths when repeating the waveform and co-simulation examples.
+Run these commands from this directory with `zams` on your path. The first three circuits use built-in analog devices. The SAR uses Xezim (`zams-xezim`) or Icarus Verilog (`iverilog` and `vvp`). Pass `--no-clobber` if you want Zams to refuse replacing an existing recording path.
 
 ## RF mixer sidebands
 
 ```sh
-zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k
+zams rf --engine hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k
 ```
 
 A 1 MHz local oscillator multiplies a unit 100 kHz probe. The two first-order sidebands appear at signed frequencies of −900 kHz and 1.1 MHz, each with a magnitude of 0.5 V/V.
@@ -21,9 +21,9 @@ The filter implements a single pole with a 1 µs time constant. The gain falls f
 ## Coupled transmission line and recovered eye
 
 ```sh
-zams sim --netlist mtline_crosstalk.sp --probe 'v(rx),v(victim)' --wave-out link.xwf2
-zams wave soa link.xwf2 --probe 'v(victim)' --limit 0.1
-zams wave eye link.xwf2 --probe 'v(rx)' --ui 1e-9 --cdr pll
+zams sim --netlist mtline_crosstalk.sp --probe 'v(rx),v(victim)' --wave-out link.zwf
+zams wave soa link.zwf --probe 'v(victim)' --limit 0.1
+zams wave eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll
 ```
 
 Alternating bits travel down one conductor of a 10 cm lossless pair. At the far end, the quiet conductor sees about 75 mV of peak crosstalk. The PLL recovers the driven conductor’s 1 ns bit interval and measures an eye height near 0.5 V.
@@ -45,7 +45,7 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 | [ngspice comparison](spice-front.md#transient-verification-with-ngspice) | `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` | Each sample agrees with ngspice within tolerance. Requires ngspice. |
 | [Hierarchical SPEF](spice-front.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
 | [Spectre statistics](spice-front.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |
-| [Verilog-AMS connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
+| [Verilog-AMS connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams pdk compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
 
 ## Workflow guides
 

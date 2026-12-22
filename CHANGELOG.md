@@ -15,6 +15,22 @@
 - On `cx` and `ax`, set a charge floor with `.options chgtol=<value>` or select `--accuracy fast` for `chgtol=1e-14` and `trtol=7`. Explicit deck values take precedence. Neither option relaxes `mx`. Checkpoint and incremental-cache keys now include `chgtol`.
 - For circuits without native `bsim4_ecl` devices, `mx` automatically enables transient device latency (TRAL) where supported and defaults to chord depth 1 while keeping SKY130 adapters on TRAL-off and chord depth 2 (v0.15.1 mx checkpoints without bsim4_ecl are rejected due to the updated policy).
 
+### Benchmarks compared with Zams v0.15.1
+
+End-to-end CLI runs on an idle Ubuntu 24.04 x86_64 workstation comparing release LTO binaries (`v0.15.2` vs `v0.15.1`, same preset unless noted):
+
+| Workload | `v0.15.1` | `v0.15.2` | Speedup vs `v0.15.1` | Runs (`v0.15.1`/`v0.15.2`) | Accuracy / notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 16-bit multiplier DCOP (11,228 MOS, 1T) | 52.156 s | 354.94 ms | 146.94× | 1 / 5 | `0 ULP`; `19.80×` vs `ngspice-47` (`7.028 s`) |
+| 204,800-node RC+MOS chain DCOP (1T) | 70.073 s | 3.638 s | 19.26× | 1 / 3 | Linear `O(N)` block-local SCC; `0 ULP` |
+| TICER `MaxTau` 10,240-node 2D grid (4T) | 10.218 s | 19.29 ms | 529.68× | 1 / 3 | Zero-elimination early exit; byte-identical |
+| VBIC 5 GHz periodic stage (1T) | 614.46 ms | 25.77 ms | 23.84× | 5 / 5 | `0.006 mV` vs tight `ngspice-47` |
+| IHP SG13G2 PSP103 512-node PEX (`cx`, 1T) | 278.37 ms | 221.74 ms | 1.26× | 5 / 5 | Separate 10×20 RC PEX check: `0.38 mV` max error |
+| IHP SG13G2 PSP103 512-node PEX (`mx`, 1T) | 98.69 ms | 91.94 ms | 1.07× | 5 / 5 | Same-preset `mx` comparison |
+| BSIM4 ECL 1,024-node PEX (`cx`, 1T) | 232.11 ms | 169.89 ms | 1.37× | 5 / 5 | Separate 10×20 SKY130 PEX check: `2.1 mV` max error |
+
+Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PEX `274.09 ms → 149.39 ms` (`1.83×`, `5/5` runs), BSIM4 ECL PEX `232.66 ms → 93.83 ms` (`2.48×`, `5/5` runs).
+
 ## [0.15.1] - 2026-12-22
 
 - `pdk install --from-archive`, `pdk doctor` and simulation now share the active model bundle. Reinstalling repairs a damaged `current` pointer. BSIM4 release archives require the batch evaluation export.
@@ -52,7 +68,7 @@
 
 ### Zero-Python PDK installer & portable prebuilt OSDI archives
 
-- `zams pdk install` now runs with zero Python dependency, using pure-Rust SHA-256 verification and OS-native `curl`/`tar` while keeping the root `Cargo.lock` at 65 lines and 3 external crates.
+- `zams pdk install --from-archive` and `--url` run with zero Python dependency, using pure-Rust SHA-256 verification and OS-native `curl`/`tar` while keeping the root `Cargo.lock` at 65 lines and 3 external crates (named offline kit staging via `zams pdk install sky130|sg13g2|...` still invokes Python).
 - Added a reproducible packaging and baseline-ISA verification pipeline for staged OSDI bundles. `.github/workflows/osdi-archive.yml` checks the source run, ELF machine and disassembly of precompiled Linux x86-64 and AArch64 libraries. `scripts/build_osdi_archive.py` packages the three libraries with `LICENSE` and `NOTICE`, compares two builds and verifies the archive manifest and SHA-256 receipt.
 
 ### SPICE3 `.raw` export for all analyses
@@ -93,7 +109,7 @@
 
 ### Single-rate FastSPICE
 
-On the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`), single-rate reduced Newton peaked at **15.10×** with six P-cores. We ran Zams on one idle EX44 (Intel Core i5-13500, load 0.00) with `bsim4_ecl.osdi` and default `--preset mx` settings. All ratios use `ngspice-47` KLU 1T at **591.49 s**.
+On the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`), single-rate reduced Newton peaked at **15.10×** with six P-cores. We ran Zams on an idle Intel Core i5-13500 (load 0.00) with `bsim4_ecl.osdi` and default `--preset mx` settings. All ratios use `ngspice-47` KLU 1T at **591.49 s**.
 
 | Threads | Wall time | Speedup |
 | --- | ---: | ---: |
@@ -104,7 +120,7 @@ On the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`), single-rate reduced Newt
 
 The 1T time fell from 106.32 s in the v0.10.0 comparison run to 101.79 s. The [original v0.10.0 release table](#0100---2026-12-21) recorded a separate 113.53 s 1T run and a best time of 44.19 s (13.38×) at 12T.
 
-All four thread counts reproduced the ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`. Zams waveforms were bit-identical across 1T, 6T, 12T and 20T (`0 ULP`, SHA-256 prefix `0bcebd74c14120fd`). The **20×** target (`≤ 29.57 s`) moves to [v0.15.0 asynchronous multi-rate FastSPICE](docs/roadmap.md#v0150-b01-profiler-decision), conditional on a GO from the real B01 CCC activity profiler.
+All four thread counts reproduced the ngspice codes `[951, 1093, 1231, 1364, 1487]` at `0.0 LSB`. Zams waveforms were bit-identical across 1T, 6T, 12T and 20T (`0 ULP`, SHA-256 prefix `0bcebd74c14120fd`). Further multi-rate acceleration is tracked in the [roadmap](docs/roadmap.md#v0150-b01-profiler-decision) (not currently scheduled).
 
 ### Fixes
 
@@ -114,13 +130,13 @@ Resolved **16/16 open GitHub issues** (#392, #393, #403, #409, #419, #430, #439,
 
 - The [foundry primitive matrix](docs/pdk_qualification.md) passed **450/450** cases against pinned `ngspice-47` with zero skips and `0 ULP` between 1T and 4T. Each kit passed 150/150. Maximum DC relative errors were 0.000261% for SKY130, 0.0463% for GF180MCU and 1.05e-10% for IHP SG13G2. Maximum AC errors were 0.000409 dB and 0.0000445 degrees.
 - `zams check` v2 supports interpolated grids and `.meas` bounds. The 18 decks in `tests/pdk_qual/` form a separate offline built-in-device smoke pack.
-- [Incremental AMS](docs/incremental_ams.md) and [checkpointed transient adjoints](docs/sens_checkpointed.md) are experimental previews. Restoring an MX disk checkpoint can leave the limiter in a different state from a cold run. The fix is planned for v0.13.0. The adjoint preview uses a fixed grid. Adaptive stepping and sparse transpose LU are planned for v0.14.0.
+- [Incremental AMS](docs/incremental_ams.md) and [checkpointed transient adjoints](docs/sens_checkpointed.md) are experimental previews. Restoring an MX disk checkpoint in v0.11.0 could leave the limiter in a different state from a cold run (fixed in v0.15.0). The adjoint preview uses a fixed grid (adaptive stepping and sparse transpose LU remain future work).
 
 ## [0.10.0] - 2026-12-21
 
 ### Pure-SPICE Transient & DC Acceleration (13.38×)
 
-On EX44 (Intel Core i5-13500), `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, about 3,700 transistors and 12,000 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
+On an idle Intel Core i5-13500, `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, about 3,700 transistors and 12,000 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
 
 | Simulator / preset | 1T | 6T (P-cores) | 12T | 20T | `{1T, 6T, 12T}` determinism | Accuracy |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -148,6 +164,9 @@ All seven four-conversion runs (three with `ax` and four with `mx`) reproduced t
 - Hardened `.meas`, the Spectre frontend, the Verilog-AMS compiler and SPICE netlist parsing, expression evaluation and model binning.
 - Added checks for AC, noise, pole-zero and sensitivity analyses and for co-simulation protocol messages and filelists.
 
+<details>
+<summary>Earlier releases (v0.2.0–v0.9.0)</summary>
+
 ## [0.9.0] - 2026-12-20
 
 ### External co-simulation runners
@@ -161,7 +180,7 @@ All seven four-conversion runs (three with `ax` and four with `mx`) reproduced t
 
 ### Pure-SPICE transient performance
 
-On EX44 `b01_4conv`, ngspice-47 took **591.49 s**. The Zams presets produced the following wall times and speedups against that run.
+On an Intel Core i5-13500 running `b01_4conv`, ngspice-47 took **591.49 s**. The Zams presets produced the following wall times and speedups against that run.
 
 | Zams preset | Threads | Wall time | Speedup |
 | --- | ---: | ---: | ---: |
@@ -205,7 +224,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 - **Opt-in large-PEX speedup** — Improved reuse of intermediate solver results during transient analysis. Enable RC condensation with `--condense on` and batched device evaluation with `ZAMS_OSDI_BATCH=1` on supported models. Both remain off by default.
 
 ### Benchmark tooling
-- Tier-3 reports record the Zams version and explicit condensation setting. The Qiita pack checks recorded versions and separates historical speedups from paired run timings.
+- Tier-3 reports record the Zams version and explicit condensation setting, separating historical speedups from paired run timings.
 
 ## [0.6.1] - 2026-12-18
 
@@ -294,7 +313,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 - **Front-End & Solver Acceleration**: Added subcircuit `.include` caching, post-evaluation model-card deduplication, shared immutable binned-model storage, sparse LU cross-stage pivot reuse, BTF-block AMD ordering, counting-sort CSC assembly, and zero-allocation DC/transient/AC scratch reuse preserving exact `{1, 20}`-thread bit-identical (`0 ULP`) determinism.
 
 ### Fixed
-- **Correctness & Robustness**: Fixed transient `UIC` charge conservation in `zams-solve` across capacitive dividers, nonlinear/OSDI capacitors, series `0 V` ammeters, and ungrounded supernodes (the `v0.4.3` CLI still requires DC initialization; CLI `.tran ... UIC` wire-up is scheduled for `v0.4.4`); scoped `.func` expansion under `.if`/`.else`/`.subckt`/`.alter`/`.step`; fixed STB mismatch resistance sensitivity scaling, RFC 8259 JSON serialization for non-finite sensitivity nominals, probe-name unit normalization (`V(3V)` / `V (3V)`), and `TrialCircuit` current-source multiplier scaling on Monte Carlo DC sweeps.
+- **Correctness & Robustness**: Fixed transient `UIC` charge conservation in `zams-solve` across capacitive dividers, nonlinear/OSDI capacitors, series `0 V` ammeters, and ungrounded supernodes (CLI `.tran ... UIC` wire-up shipped later in `v0.5.0`); scoped `.func` expansion under `.if`/`.else`/`.subckt`/`.alter`/`.step`; fixed STB mismatch resistance sensitivity scaling, RFC 8259 JSON serialization for non-finite sensitivity nominals, probe-name unit normalization (`V(3V)` / `V (3V)`), and `TrialCircuit` current-source multiplier scaling on Monte Carlo DC sweeps.
 
 ## [0.4.2] - 2026-12-14
 
@@ -344,3 +363,5 @@ The six Zams crates and the CLI shipped as `0.2.0`. The standalone Icarus solver
 - **Measurements.** Added ADC spectra and energy metrics, clock jitter, power rail measurements and setup and hold checks.
 
 See the [analysis examples](crates/zams-cli/examples/spice-front.md) and the [co-simulation guide](crates/zams-cli/examples/cosim.md) for inputs, commands and limits.
+
+</details>

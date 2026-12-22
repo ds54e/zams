@@ -1,47 +1,10 @@
 # Zams roadmap
 
-The v0.x milestones below describe release goals. See the
-[changelog](../CHANGELOG.md) for shipped features. Zams earns v1.0.0 when
-it meets the [graduation criteria](#v100-graduation-criteria).
-
-## v0.12.0 Open-PDK parity and CLI
-
-- Match `ngspice-47` on the [primitive and public design cases](pdk_qualification.md)
-  with zero skips (**450 + 270 = 720/720**).
-- Streamline the interface to a 17-command CLI. Add `zams check` v2,
-  evaluate Monte Carlo specifications with `zams mc --spec` and record
-  waveforms in `.zwf`.
-- Bundle Xezim as [`zams-xezim` on Linux](cosim.md), provide a
-  [drop-in simulator for Xschem and IIC-OSIC-TOOLS](integrations/xschem.md),
-  and ship native Windows `zams.exe` + `zams-celox-cosim.exe` (with **WSL2 Ubuntu 24.04**
-  recommended on Windows for Xschem and bundled `zams-xezim`).
-
-## v0.13.0 Mixed-signal co-simulation
-
-Use `RUNNER_V2` to unify Veryl and SystemVerilog (SV) in one runner.
-Preserve four-state logic (`0/1/X/Z`) and provide bit-exact transfers of
-`wreal` and `real`. Support native `norton_net` resolution and preserve hierarchy
-in scoped `.fst` traces.
-
-## v0.14.0 Real-circuit open-PDK corpus I
-
-- Qualify real designs from SKY130, GF180MCU, IHP SG13G2, ISHI-kai
-  OpenRule1um and Tiny Tapeout.
-- Make `zams pdk install` work without Python and publish reproducible
-  prebuilt OSDI archives for BSIM4, PSP103 and BSIM3v3.
-- Write SPICE3 `.raw` files for every analysis.
-
-## v0.15.0 Characterization and PVT sweeps
-
-Sweep process, voltage and temperature with `--corner`, `--temp` and `--set`.
-Enforce a yield threshold with `--min-yield` and provide CACE templates.
-Reuse one DC operating point (DCOP) across analyses with `0 ULP` difference
-from independent solves. [`cosim --incremental`](incremental_ams.md) now reuses a coupled checkpoint.
+Shipped milestones through `v0.15.2` are recorded in [CHANGELOG.md](../CHANGELOG.md). The items below describe upcoming `v0.x` goals and the [v1.0.0 graduation criteria](#v100-graduation-criteria).
 
 <a id="v0150-b01-profiler-decision"></a>
 
-See the [benchmark results](../README.md#benchmarks) for the earlier
-profiling proposal.
+*Historical note:* further multi-rate FastSPICE work beyond single-rate `--preset mx` is not currently scheduled; see [README Benchmarks](../README.md#benchmarks) for current `v0.15.2` measurements.
 
 ## v0.16.0 RF and BiCMOS qualification
 
