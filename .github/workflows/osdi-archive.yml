@@ -204,7 +204,7 @@ jobs:
 
   archive-macos:
     if: ${{ inputs.run_macos }}
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 15
     env:
       VERSION: ${{ inputs.version }}

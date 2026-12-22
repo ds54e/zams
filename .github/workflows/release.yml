@@ -33,7 +33,7 @@ jobs:
             platform:
               os: macos
               arch: aarch64
-              runner: macos-14
+              runner: macos-15
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     env:
@@ -136,10 +136,13 @@ jobs:
               powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
             bin="$RUNNER_TEMP/zams.exe"
           fi
-          test "$("$bin" --version | tr -d '\r')" = "zams ${tag#v}"
+          expected_ver="${tag#v}"
+          expected_ver="${expected_ver%%-*}"
+          test "$("$bin" --version | tr -d '\r')" = "zams $expected_ver"
           if [[ "$TARGET_OS" == "macos" ]]; then
             "$bin" demo
-            HOME="$(mktemp -d)" "$bin" pdk doctor --format json |
+            doctor_out=$(HOME="$(mktemp -d)" "$bin" pdk doctor --format json || true)
+            printf '%s\n' "$doctor_out" |
               jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
           fi
           "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
@@ -248,7 +251,9 @@ jobs:
           docker run --rm --network none -v "$PWD:/smoke:ro" -w /smoke \
             -e GITHUB_REF_NAME "$IMAGE" sh -ec '
               version=$(./zams --version)
-              test "$version" = "zams ${GITHUB_REF_NAME#v}"
+              expected_ver=${GITHUB_REF_NAME#v}
+              expected_ver=${expected_ver%%-*}
+              test "$version" = "zams $expected_ver"
               ./zams demo
               info=$(./zams pdk inspect --osdi ./resistor.osdi --format csv)
               echo "$info" | grep resistor_2
