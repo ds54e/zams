@@ -16,7 +16,7 @@ const H: f64 = 1. / (1u64 << 32) as f64;
 const LANES: usize = 12 * 64;
 const STEPS: usize = 16;
 
-fn circuit(path: &Path, sky: bool) -> Result<Circuit> {
+fn circuit(path: &Path, sky: bool, tail: f64) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     // SAFETY: built from the in-tree fixture or pinned offline Berkeley bundle.
     unsafe { b.load_osdi_library(path)? };
@@ -30,7 +30,7 @@ fn circuit(path: &Path, sky: bool) -> Result<Circuit> {
             (0., 0.75),
             (7. * H, 0.75000014),
             (8. * H, 0.8),
-            (16. * H, 0.80000016),
+            (16. * H, tail),
         ]),
     );
     let body = [("rbodymod".into(), 1.)];
@@ -301,13 +301,16 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *info) {
 #include "descriptor.h"
 "#;
 
-fn offline_mos() -> Result<Circuit> {
-    let dir = native::build_dir();
+fn compile_mos(dir: &Path) -> std::path::PathBuf {
     let mock = dir.join("mos.osdi");
     let source = dir.join("mos.c");
     std::fs::write(&source, MOS).unwrap();
     native::compile(&source, &mock, &[]);
-    circuit(&mock, false)
+    mock
+}
+
+fn offline_mos() -> Result<Circuit> {
+    circuit(&compile_mos(&native::build_dir()), false, 0.80000016)
 }
 
 #[test]
@@ -340,10 +343,54 @@ fn mx_disk_checkpoint_sky130() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = berkeley::library() {
-        let sky = circuit(&path, true)?;
+        let sky = circuit(&path, true, 0.80000016)?;
         for workers in [1, 4, 12] {
             parity(&sky, workers, true)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mx_prefix_preserves_the_bypass_checksum_after_a_tail_edit() -> Result<()> {
+    use zams_solve::incremental_cache::{PrefixCacheStore, PrefixInputs};
+    if !run_mx() {
+        return Ok(());
+    }
+    let dir = native::build_dir();
+    let mock = compile_mos(&dir);
+    let store = PrefixCacheStore::new(&dir, 1)?;
+    let inputs = PrefixInputs::default();
+    let start = |tail| {
+        Simulator::new(
+            circuit(&mock, false, tail)?,
+            Config {
+                method: Method::SpiceTrap,
+                reduced_newton: true,
+                reduced_step_control: true,
+                initial_step: H,
+                max_step: H,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let cut = 6. * H;
+    let mut original = start(0.80000016)?;
+    original.advance(cut)?;
+    let key = store.save(&original, &inputs)?;
+    let checkpoint = store.get(&key).unwrap().checkpoint;
+    assert!(checkpoint.windows(8).any(|tag| tag == b"MXBYPAS1"));
+    let mut resumed = start(0.825)?;
+    assert!(resumed.restart_analog(&checkpoint[..]).is_err());
+    assert!(store.resume(&mut resumed, cut, &inputs)?);
+    let mut cold = start(0.825)?;
+    cold.advance(cut)?;
+    assert_eq!(bits(&resumed), bits(&cold));
+    for sim in [&mut resumed, &mut cold] {
+        sim.advance(16. * H)?;
+    }
+    assert_eq!(bits(&resumed), bits(&cold));
     Ok(())
 }

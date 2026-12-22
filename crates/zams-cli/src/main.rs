@@ -22,6 +22,7 @@ mod four;
 )]
 mod front;
 mod help;
+mod limits;
 mod measure;
 mod mtline;
 mod native;
@@ -54,7 +55,15 @@ use zams_cli::{quote_json as quoted, JSON_V1_PREFIX};
 use zams_solve::SpiceDeck;
 
 fn run() -> Result<ExitCode> {
-    let mut args = env_compat::arguments()?;
+    let mut args = env_compat::arguments().map_err(|message| {
+        // Empty operands are rejected before the command parser sees them.
+        let mut args = env::args_os().skip(1);
+        if args.next().is_some_and(|cmd| cmd == "mc") && args.any(|arg| arg == "--min-yield") {
+            usage_error(format!("mc --min-yield: {message}").into())
+        } else {
+            message.into()
+        }
+    })?;
     if matches!(args.as_slice(), [cmd, flag, topic]
         if cmd == "cosim" && help::is_help(flag) && topic == "map")
     {
@@ -242,12 +251,31 @@ fn result_output() -> io::Result<io::Stdout> {
     Ok(io::stdout())
 }
 
+#[derive(Debug)]
+struct UsageError(Box<dyn std::error::Error>);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    Box::new(UsageError(error))
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("zams: {e}");
-            ExitCode::FAILURE
+            if e.is::<UsageError>() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

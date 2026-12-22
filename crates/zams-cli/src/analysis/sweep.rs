@@ -333,6 +333,9 @@ pub(super) fn run(
     };
     let writer = crate::result_output()?;
     let count = plan.template.point_count();
+    if command == "mc" {
+        crate::limits::trials(count, super::count(flags, "--runs")?)?;
+    }
     let (outer, inner) = worker_counts(count, budget);
     if flags.contains_key("--parallel-dc") {
         eprintln!("dc deck_workers={outer} solver_workers={inner} source_biases=ordered");
@@ -457,7 +460,8 @@ pub(super) fn run(
     let envelope_files = envelope_dir
         .iter()
         .flat_map(|dir| (0..count).map(|i| dir.0.join(i.to_string())));
-    output.finish(axes, json, envelope_files, writer)
+    output.finish(axes, json, envelope_files, writer)?;
+    spool.as_ref().map_or(Ok(()), super::mc::Spool::status)
 }
 
 fn run_parallel(

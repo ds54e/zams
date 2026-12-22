@@ -645,7 +645,7 @@ impl TypedAnalogIr {
         Self::hash_law(&format!("{self:?}"))
     }
 
-    /// IR portion of the 9a094ef typed-device checkpoint identity. That
+    /// IR portion of the legacy typed-device checkpoint identity. That
     /// writer hashed the expanded, span-free law before appending temperature.
     pub fn legacy_fingerprint(&self) -> u64 {
         Self::hash_law(&format!("{self:#?}"))

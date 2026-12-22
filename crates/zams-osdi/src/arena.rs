@@ -558,10 +558,28 @@ enum Value {
     String(Arc<CString>),
 }
 
+// Setup and evaluation share these exact $simparam inputs across all
+// instances of a configured card. Keep them off the per-instance hot path.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct SimTolerances {
+    abstol: u64,
+    vntol: u64,
+}
+
+impl Default for SimTolerances {
+    fn default() -> Self {
+        Self {
+            abstol: 1e-12_f64.to_bits(),
+            vntol: 1e-6_f64.to_bits(),
+        }
+    }
+}
+
 /// Fixed-address native model data and the strings referenced by its parameter slots.
 #[repr(align(64))]
 pub struct OsdiModel {
     setup_conditions: Option<(u64, u64)>,
+    tolerances: SimTolerances,
     storage: Arc<Allocation>,
     sizes: Mutex<HashSet<Arc<Vec<u64>>>>,
     settings: Vec<Setting>,
@@ -572,6 +590,7 @@ impl OsdiModel {
         Ok(Arc::new(Self {
             storage: Allocation::new(bytes.max(1))?,
             setup_conditions: None,
+            tolerances: SimTolerances::default(),
             sizes: Mutex::default(),
             settings: Vec::new(),
         }))
@@ -610,6 +629,7 @@ struct ModelKey {
     descriptor: usize,
     tnom: u64,
     gmin: u64,
+    tolerances: SimTolerances,
     settings: Vec<(u32, Value)>,
 }
 
@@ -619,6 +639,7 @@ impl ModelKey {
         descriptor: usize,
         tnom: f64,
         gmin: f64,
+        tolerances: SimTolerances,
         inputs: &[Setting],
         order: &mut Vec<usize>,
     ) {
@@ -627,6 +648,7 @@ impl ModelKey {
         // remains an exact input to setup_instance and qualification.
         self.tnom = tnom.to_bits();
         self.gmin = gmin.to_bits();
+        self.tolerances = tolerances;
 
         // Keep the replay log intact. Sort indices so the last setter of each
         // descriptor ID (including aliases) wins without a stable sort buffer.
@@ -657,6 +679,7 @@ impl ModelCache {
             arena.id,
             arena.tnom,
             arena.gmin,
+            arena.configured_model.tolerances,
             &arena.configured_model.settings,
             &mut self.order,
         );
@@ -889,14 +912,29 @@ impl Drop for OsdiArena {
     }
 }
 
-fn with_paras<T>(gmin: f64, tnom: f64, f: impl FnOnce(&mut OsdiSimParas) -> T) -> T {
-    let mut names = [
-        c"gmin".as_ptr().cast_mut(),
-        c"tnom".as_ptr().cast_mut(),
-        ptr::null_mut(),
+fn with_paras<T>(
+    gmin: f64,
+    tnom: f64,
+    tolerances: SimTolerances,
+    f: impl FnOnce(&mut OsdiSimParas) -> T,
+) -> T {
+    // OSDI models scan until the null name and supply their own defaults for
+    // absent keys. Keep "iteration" absent so probes and replays see the same inputs.
+    let imax = 1.0;
+    let params = [
+        (c"gmin".as_ptr(), gmin),
+        (c"tnom".as_ptr(), tnom - 273.15), // Verilog-A uses degrees Celsius.
+        (c"gdev".as_ptr(), gmin),          // Follow the active gmin through homotopy.
+        (c"scale".as_ptr(), 1.),
+        (c"shrink".as_ptr(), 0.), // CMC/Verilog-A shrink percentage (0.0 = no shrink).
+        (c"abstol".as_ptr(), f64::from_bits(tolerances.abstol)),
+        (c"vntol".as_ptr(), f64::from_bits(tolerances.vntol)),
+        (c"imax".as_ptr(), imax),
+        (c"pnjmaxi".as_ptr(), imax),
+        (ptr::null(), 0.),
     ];
-    // Verilog-A $simparam("tnom") is specified in degrees Celsius.
-    let mut vals = [gmin, tnom - 273.15];
+    let mut names = params.map(|(name, _)| name.cast_mut());
+    let mut vals = params.map(|(_, value)| value);
     let mut empty = [ptr::null_mut()];
     f(&mut OsdiSimParas {
         names: names.as_mut_ptr(),
@@ -1043,6 +1081,26 @@ impl InstanceBuilder {
                 || model.eq_ignore_ascii_case("bsim4va")
                 || model.eq_ignore_ascii_case("bsim4_ecl"))
     }
+
+    /// Set the absolute current and voltage tolerances seen by $simparam.
+    /// Templates inherit the original model's tolerances and cannot change them.
+    pub fn set_sim_tolerances(&mut self, abstol: f64, vntol: f64) -> Result<()> {
+        if ![abstol, vntol].iter().all(|v| v.is_finite() && *v > 0.) {
+            return Err(invalid("abstol and vntol must be finite and positive"));
+        }
+        let tolerances = SimTolerances {
+            abstol: abstol.to_bits(),
+            vntol: vntol.to_bits(),
+        };
+        if self.0.configured_model.tolerances != tolerances {
+            self.0.private_builder_model()?;
+            Arc::get_mut(&mut self.0.configured_model)
+                .expect("private model")
+                .tolerances = tolerances;
+        }
+        Ok(())
+    }
+
     pub fn set_param_numeric(&mut self, scope: ParamScope, name: &str, value: f64) -> Result<()> {
         let param = self.0.scalar_parameter(scope, name)?;
         let value = if param.flags & PARA_TY_MASK != PARA_TY_INT {
@@ -1315,7 +1373,7 @@ impl InstanceBuilder {
                     .ptr::<Data>(m.inst_bytes - size_of::<Data>())
                     .write(size.as_mut_ptr().cast());
             }
-            with_paras(gmin, tnom, |paras| {
+            with_paras(gmin, tnom, a.configured_model.tolerances, |paras| {
                 setup_status("instance", |out| {
                     (m.setup_instance)(
                         ptr::null_mut(),
@@ -1428,6 +1486,7 @@ impl OsdiArena {
         with_paras(
             f64::from_bits(key.gmin),
             f64::from_bits(key.tnom),
+            key.tolerances,
             |paras| {
                 setup_status("model", |out| unsafe {
                     (self.model().setup_model)(ptr::null_mut(), model, paras, out)
@@ -2546,13 +2605,14 @@ impl OsdiArena {
         self.epoch = self.last_issued_epoch;
         runtime.pending = None;
         let (inst, model) = self.data();
+        let tolerances = self.configured_model.tolerances;
         // SAFETY: the checked descriptor stride selects the callback ABI.
         // The successful evaluation and its two state buffers are still
         // live (or restored from the same image), with exclusive access.
         unsafe {
             match accept {
                 Accept::Basic(call) => call(inst, model),
-                Accept::WithInfo(call) => with_paras(step.gmin, self.tnom, |paras| {
+                Accept::WithInfo(call) => with_paras(step.gmin, self.tnom, tolerances, |paras| {
                     let states = self.model().layout.state;
                     let mut info = OsdiSimInfo05 {
                         base: OsdiSimInfo {
@@ -2723,8 +2783,8 @@ impl OsdiArena {
             .is_some_and(|report| report.periodic_memoryless() && report.limiter_replays)
     }
 
-    // One V1 call fixes the descriptor, evaluation flags, time, gmin and
-    // nominal temperature. The configured card also fixes setup gmin.
+    // One V1 call fixes the descriptor, evaluation flags, time, gmin,
+    // nominal temperature and tolerances. The card also fixes setup gmin.
     fn same_finger(&self, other: &Self, anchor: Buffer) -> bool {
         let bits = |v: &f64| v.to_bits();
         Arc::ptr_eq(&self.configured_model, &other.configured_model)
@@ -3066,6 +3126,7 @@ impl OsdiArena {
             };
             let library = Arc::as_ptr(&first.lib);
             let tnom = first.tnom;
+            let tolerances = first.configured_model.tolerances;
             let ordinary = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
             let taylor = ordinary && matches!(preset, EVAL_BYPASS_AX | EVAL_BYPASS_MX);
             // Only opt in for plain transient loads. Exclude initialization,
@@ -3110,6 +3171,7 @@ impl OsdiArena {
                         && (!taylor || a.transient.can_reuse() == reuse)
                         && Arc::as_ptr(&a.lib) == library
                         && a.tnom.to_bits() == tnom.to_bits()
+                        && a.configured_model.tolerances == tolerances
                         && !a.combine_psp
                         && !a.combined
                         && a.junctions.is_none()
@@ -3192,7 +3254,7 @@ impl OsdiArena {
                 // SAFETY: the loaded single descriptor owns this callback.
                 // Each lane borrows disjoint, fixed-address arena buffers.
                 // Parameters and lane pointers live through this call only.
-                with_paras(gmin, tnom, |paras| {
+                with_paras(gmin, tnom, tolerances, |paras| {
                     let mut extended;
                     let parameters = if mx {
                         native_flags |= EVAL_MX_HOT;
@@ -3523,7 +3585,7 @@ impl OsdiArena {
         let bound_step;
         let ret;
         unsafe {
-            ret = with_paras(gmin, self.tnom, |paras| {
+            ret = with_paras(gmin, self.tnom, self.configured_model.tolerances, |paras| {
                 let mut info = OsdiSimInfo05 {
                     base: OsdiSimInfo {
                         paras: *paras,
@@ -3757,6 +3819,8 @@ impl ParamProbe {
                     // A native blob may contain pointers. Clone the inputs (including
                     // owned strings and given flags), then regenerate derived fields.
                     let mut b = base.lib.instance(&base.model().name)?;
+                    let t = base.configured_model.tolerances;
+                    b.set_sim_tolerances(f64::from_bits(t.abstol), f64::from_bits(t.vntol))?;
                     for input in &base.configured_model.settings {
                         b.apply(input.clone())?;
                     }
@@ -3774,6 +3838,7 @@ impl ParamProbe {
                     base.id,
                     base.tnom,
                     base.gmin,
+                    b.0.configured_model.tolerances,
                     &b.0.configured_model.settings,
                     &mut Vec::new(),
                 );
@@ -3851,19 +3916,34 @@ fn normalized_model_key_reuses_capacity_without_stale_or_rounded_values() {
     };
     let mut key = ModelKey::default();
     let mut order = Vec::new();
+    let tolerances = SimTolerances::default();
     let inputs = [real(2, 5.), real(1, -0.), real(2, 7.)];
-    key.normalize(0, 300., 0., &inputs, &mut order);
+    key.normalize(0, 300., 0., tolerances, &inputs, &mut order);
     let original = key.clone();
     let buffers = (key.settings.as_ptr(), order.as_ptr());
-    key.normalize(0, 300., 0., &[real(2, 7.), real(1, -0.)], &mut order);
+    key.normalize(
+        0,
+        300.,
+        0.,
+        tolerances,
+        &[real(2, 7.), real(1, -0.)],
+        &mut order,
+    );
     assert!(key == original);
-    key.normalize(0, 300., 0., &[real(1, 0.), real(2, 7.)], &mut order);
+    key.normalize(
+        0,
+        300.,
+        0.,
+        tolerances,
+        &[real(1, 0.), real(2, 7.)],
+        &mut order,
+    );
     assert!(key != original);
-    key.normalize(0, 300., -0., &inputs, &mut order);
+    key.normalize(0, 300., -0., tolerances, &inputs, &mut order);
     assert!(key != original);
-    key.normalize(0, 300_f64.next_up(), 0., &inputs, &mut order);
+    key.normalize(0, 300_f64.next_up(), 0., tolerances, &inputs, &mut order);
     assert!(key != original);
-    key.normalize(0, 300., 0., &[], &mut order);
+    key.normalize(0, 300., 0., tolerances, &[], &mut order);
     assert!(key.settings.is_empty() && order.is_empty());
     assert_eq!(buffers, (key.settings.as_ptr(), order.as_ptr()));
 }

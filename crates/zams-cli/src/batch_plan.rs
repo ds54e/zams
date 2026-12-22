@@ -16,7 +16,9 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use zams_solve::{linear::Backend, voltage, Circuit, Complex64, Node, SpiceLine, GROUND};
+use zams_solve::{
+    linear::Backend, voltage, Circuit, Complex64, DcopCache, Node, SpiceLine, GROUND,
+};
 
 pub fn deck_name(name: &str) -> bool {
     Path::new(name)
@@ -81,6 +83,7 @@ struct Options {
     file: PathBuf,
     output: Option<(FileKind, PathBuf)>,
     ascii: bool,
+    overrides: BTreeMap<String, String>,
 }
 
 impl Options {
@@ -99,6 +102,13 @@ impl Options {
                 "-b" | "--batch" => opts.batch = true,
                 "--json" => {}
                 "--raw-ascii" => opts.ascii = true,
+                "--temp" | "--set" => {
+                    let value = args
+                        .next()
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or_else(|| format!("missing value for {arg}"))?;
+                    crate::collect_override(&mut opts.overrides, arg.into(), value);
+                }
                 "--netlist" if compat() => {}
                 s if s == "-r"
                     || s == "--out"
@@ -154,8 +164,12 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     };
     report.input = Some(opts.file.display().to_string());
     report.batch = opts.batch;
-    let plan = Cards::load_with_line_meters(&opts.file, false, Some("tran"), false)
-        .and_then(|cards| BatchPlan::build(cards, &opts));
+    let plan = Cards::load_with_line_meters(&opts.file, false, Some("tran"), false).and_then(
+        |mut cards| {
+            crate::deck::apply_overrides(&mut cards, &opts.overrides)?;
+            BatchPlan::build(cards, &opts)
+        },
+    );
     let mut plan = match plan {
         Ok(plan) => plan,
         Err(e) => return report.failure(Failure::Deck, &e, json, &mut out),
@@ -186,6 +200,7 @@ enum Analysis {
     Op,
     Dc,
     Ac,
+    Noise,
     Tran,
 }
 
@@ -195,6 +210,7 @@ impl Analysis {
             ".op" => Some(Self::Op),
             ".dc" => Some(Self::Dc),
             ".ac" => Some(Self::Ac),
+            ".noise" => Some(Self::Noise),
             ".tran" => Some(Self::Tran),
             _ => None,
         }
@@ -205,6 +221,7 @@ impl Analysis {
             Self::Op => "op",
             Self::Dc => "dc",
             Self::Ac => "ac",
+            Self::Noise => "noise",
             Self::Tran => "tran",
         }
     }
@@ -226,6 +243,7 @@ struct Step {
 struct BatchPlan {
     cards: Cards,
     steps: Vec<Step>,
+    dcop: DcopCache,
     inputs: BTreeSet<PathBuf>,
 }
 
@@ -341,13 +359,14 @@ impl BatchPlan {
             }
         }
         if steps.is_empty() {
-            return Err("no analysis declared (expected .op, .dc, .ac or .tran)".into());
+            return Err("no analysis declared (expected .op, .dc, .ac, .noise or .tran)".into());
         }
         Self::bind_outputs(&cards, opts, &mut steps, &sites)?;
         Ok(Self {
             inputs: cards.inputs.clone(),
             cards,
             steps,
+            dcop: DcopCache::new(),
         })
     }
 
@@ -445,9 +464,29 @@ impl BatchPlan {
                 let mut deck = plan.point(point, &plan.models)?;
                 self.inputs.extend(deck.inputs.iter().cloned());
                 if kind == Analysis::Dc {
+                    if let Some(axis) = &deck.dc {
+                        crate::limits::dc(axis, deck.dc2.as_ref())?;
+                    }
                     deck.set_dc_start()?;
                 }
-                let circuit = deck.circuit()?;
+                let mut circuit = deck.circuit()?;
+                if kind == Analysis::Tran {
+                    self.dcop.clear();
+                } else if self.steps.len() > 1 {
+                    // Coordinates include the .alter ordinal. Keep unused
+                    // parameters distinct even when the stamps are identical.
+                    let mut context = Vec::new();
+                    for map in [&deck.coordinates, &deck.parameters] {
+                        context.extend(map.len().to_le_bytes());
+                        for (name, value) in map {
+                            context.extend(name.len().to_le_bytes());
+                            context.extend(name.as_bytes());
+                            context.extend(value.to_le_bytes());
+                        }
+                    }
+                    self.dcop.set_context(&context);
+                    self.dcop.attach(&mut circuit);
+                }
                 control::check_bindings(&self.cards, &deck, &circuit)?;
                 let mut readings = measure::start(&deck.measures, analysis, &circuit)?;
                 let mut run = Run {
@@ -552,6 +591,27 @@ fn solve(
                 )?;
             }
         }
+        Analysis::Noise => {
+            let freqs = crate::analysis::prepare_sweep(deck, "noise", &BTreeMap::new())?;
+            let card = deck.noise.as_ref().ok_or("missing .noise sweep")?;
+            let output = card.resolve_output(&circuit)?;
+            deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
+            let points =
+                circuit.noise_sweep_with_workers(&freqs, output, &card.input, 1, &Backend::Auto)?;
+            run.points = points.len();
+            for point in points {
+                for plot in &mut *plots {
+                    // SPICE RAW uses amplitude densities. Tabular outputs
+                    // follow the standalone noise command's power spectra.
+                    let mut spectra = [point.output_psd, point.input_psd];
+                    if plot.kind == FileKind::Raw {
+                        spectra = spectra.map(f64::sqrt);
+                    }
+                    plot.samples.push(Sample::Real(point.frequency_hz));
+                    plot.samples.extend(spectra.map(Sample::Real));
+                }
+            }
+        }
         Analysis::Ac => {
             let freqs = crate::analysis::prepare_sweep(deck, "ac", &BTreeMap::new())?;
             deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
@@ -609,9 +669,10 @@ impl Plot {
         point: usize,
     ) -> Result<Self> {
         let (analysis, layout) = match kind {
-            Analysis::Tran => (RawAnalysis::Tran, raw::Analysis::Tran),
-            Analysis::Op => (RawAnalysis::Op, raw::Analysis::Op),
-            Analysis::Ac => (RawAnalysis::Ac, raw::Analysis::Ac),
+            Analysis::Noise => (RawAnalysis::Noise, None),
+            Analysis::Tran => (RawAnalysis::Tran, Some(raw::Analysis::Tran)),
+            Analysis::Op => (RawAnalysis::Op, Some(raw::Analysis::Op)),
+            Analysis::Ac => (RawAnalysis::Ac, Some(raw::Analysis::Ac)),
             Analysis::Dc => {
                 let source = deck
                     .dc_list
@@ -625,21 +686,28 @@ impl Plot {
                         raw::dc_axis(deck, source)?,
                         outer.map(|s| raw::dc_axis(deck, s)).transpose()?,
                     ),
-                    raw::Analysis::Dc(source, outer),
+                    Some(raw::Analysis::Dc(source, outer)),
                 )
             }
         };
         let req = &dest.request;
         let mut labels = vec![];
         let mut data = None;
-        if dest.kind == FileKind::Data {
+        if kind == Analysis::Noise {
+            if !req.all() || dest.kind == FileKind::Data {
+                return Err(
+                    "batch noise requires the complete spectrum and does not support wrdata".into(),
+                );
+            }
+            labels.extend(["output_psd".into(), "input_psd".into()]);
+        } else if dest.kind == FileKind::Data {
             let (streams, probes) = raw::Plots::start(
                 std::slice::from_ref(req),
                 std::iter::once(Cursor::default()),
                 run,
                 deck,
                 circuit,
-                layout,
+                layout.unwrap(),
                 vec![],
             )?;
             data = Some(streams);
@@ -664,6 +732,7 @@ impl Plot {
         }
         let nodes = labels
             .iter()
+            .filter(|_| kind != Analysis::Noise)
             .map(|label| deck.resolve_pair(label, circuit))
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -689,7 +758,7 @@ impl Plot {
             RawAnalysis::Op => &[],
             RawAnalysis::Dc(_, Some(_)) => &["source_value", "outer_value"],
             RawAnalysis::Dc(_, None) => &["source_value"],
-            RawAnalysis::Ac => &["frequency_hz"],
+            RawAnalysis::Ac | RawAnalysis::Noise => &["frequency_hz"],
             _ => &["time_s"],
         }
     }
@@ -853,7 +922,12 @@ fn write_raw(path: &Path, group: &[&mut Plot]) -> Result<()> {
             title: &p.title,
             analysis: p.analysis,
             encoding: p.encoding,
-            signals: &labels[i],
+            // RAW supplies both standard noise vectors itself.
+            signals: if p.analysis == RawAnalysis::Noise {
+                &[]
+            } else {
+                &labels[i]
+            },
             rows: &rows[i],
         })
         .collect();
@@ -918,4 +992,40 @@ fn trace(plot: &Plot, out: &mut BufWriter<fs::File>) -> Result<()> {
         writer.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_reuses_only_matching_cold_bias() -> Result<()> {
+        let cards = Cards {
+            lines: "V1 in 0 1 AC 1
+R1 in out 1k
+D1 out 0 dm
+.model dm d(is=1e-14)
+.op
+.ac lin 2 10 20
+.noise v(out) V1 lin 2 10 20
+.dc V1 1 2 0.5
+.dc V1 0 1 0.5
+.op"
+            .lines()
+            .map(|line| SpiceLine {
+                text: line.into(),
+                source: None,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let mut plan = BatchPlan::build(cards, &Options::default())?;
+        let mut report = Report::new("batch");
+        plan.execute(&mut report, &mut vec![])?;
+        assert_eq!(report.runs.len(), 6);
+        // AC, noise and the first sweep start at the original OP. The
+        // changed sweep start and return to nominal each require a solve.
+        assert_eq!((plan.dcop.hits(), plan.dcop.misses()), (3, 3));
+        Ok(())
+    }
 }

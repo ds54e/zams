@@ -1358,13 +1358,18 @@ impl Circuit {
         } else {
             DcSearch::new(self, t, backend, terms, &stop)
         };
-        let result = self.dc_attempt(guess, &search, prev_bias, scratch);
+        if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
+            return cache.get_or_solve(self, t, terms, backend, || {
+                self.dc_attempt(guess, &search, prev_bias, scratch, true)
+            });
+        }
+        let result = self.dc_attempt(guess, &search, prev_bias, scratch, !warm);
         if warm && result.as_ref().is_err_and(|e| !is_fatal_osdi_error(e)) {
             // Only restart initialization and nodesets after exhausting the
             // warm portfolio. Never reset the accepted switch configuration.
             search.resume()?;
             search.terms.cold_init = true;
-            return self.dc_attempt(&self.core.init, &search, None, scratch);
+            return self.dc_attempt(&self.core.init, &search, None, scratch, true);
         }
         result
     }
@@ -1375,6 +1380,7 @@ impl Circuit {
         search: &DcSearch<'_>,
         prev_bias: Option<f64>,
         scratch: &mut DcScratch,
+        last_attempt: bool,
     ) -> Result<Vec<f64>> {
         let (t, backend, terms, stop) = (search.t, search.backend, search.terms, search.stop);
         let history = &search.history;
@@ -1616,6 +1622,15 @@ impl Circuit {
                     // the original seed with the full set of shunts.
                     series_gmin = false;
                     next = 0;
+                }
+            }
+            // A warm sweep still has a cold restart. Only after that
+            // portfolio also fails may a zero-source ramp choose a root.
+            if last_attempt {
+                match self.nested_dc(t, backend, terms, history) {
+                    Ok(root) => return Ok(root),
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    Err(_) => (), // Preserve the original portfolio diagnostic.
                 }
             }
             if let AmsError::ProtocolViolation(message) = &mut cause {

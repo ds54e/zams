@@ -63,9 +63,8 @@ impl VerylProject {
 
     /// Collect regular .veryl files owned by this manifest. Do not follow
     /// symlinks or descend into hidden directories or other projects.
-    pub fn compilation_plan(self) -> Result<VerylCompilationPlan, String> {
-        let root = self
-            .manifest_path
+    pub fn source_files(manifest_path: &Path) -> Result<Vec<PathBuf>, String> {
+        let root = manifest_path
             .parent()
             .ok_or("missing Veryl project directory")?;
         let root = if root.as_os_str().is_empty() {
@@ -95,6 +94,11 @@ impl VerylProject {
             }
         }
         sources.sort();
+        Ok(sources)
+    }
+
+    pub fn compilation_plan(self) -> Result<VerylCompilationPlan, String> {
+        let sources = Self::source_files(&self.manifest_path)?;
         let mut modules = BTreeMap::new();
         for path in &sources {
             let src = fs::read_to_string(path).map_err(io_error(path))?;

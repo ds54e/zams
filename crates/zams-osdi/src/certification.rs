@@ -109,8 +109,9 @@ thread_local! {
     static WITNESS: RefCell<WitnessScratch> = Default::default();
 }
 
-// Increment when the probes, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x04";
+// Increment when probe inputs, class equivalence rules or record encoding change.
+// Model setup and evaluation can branch on either absolute tolerance.
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x06";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -149,6 +150,8 @@ impl Encoding {
         self.count(key.descriptor);
         self.0.extend(key.tnom.to_le_bytes());
         self.0.extend(key.gmin.to_le_bytes());
+        self.0.extend(key.tolerances.abstol.to_le_bytes());
+        self.0.extend(key.tolerances.vntol.to_le_bytes());
         self.count(key.settings.len());
         for (id, value) in &key.settings {
             self.0.extend(id.to_le_bytes());
@@ -513,6 +516,7 @@ impl OsdiArena {
                 self.id,
                 self.tnom,
                 self.gmin,
+                self.configured_model.tolerances,
                 &self.configured_model.settings,
                 &mut lookup.order,
             );
@@ -652,6 +656,34 @@ mod tests {
         };
         assert_eq!(stamp(&mut cold), stamp(&mut warm));
         assert!(build(&lib, &cache, 1e-6_f64.next_up(), false).last_issued_epoch > 1);
+    }
+
+    #[test]
+    fn certificates_distinguish_each_absolute_tolerance_by_one_ulp() {
+        let dir = fixture();
+        let lib = load_mos4(&dir);
+        let path = dir.join("cache");
+        let cache = QualificationCache::with_disk_cache(&path);
+        let setup = |cache: &QualificationCache, abstol, vntol| {
+            let mut b = lib.instance("mos4").unwrap();
+            b.set_sim_tolerances(abstol, vntol).unwrap();
+            b.setup_cached(300., &[0, 1, GROUND, GROUND], 2, 300.15, 1e-12, cache)
+                .unwrap()
+        };
+        let (a, v) = (1e-12_f64, 1e-6_f64);
+        let original = setup(&cache, a, v);
+        assert!(original.last_issued_epoch > 1);
+        for (abstol, vntol) in [(a.next_up(), v), (a, v.next_up())] {
+            let changed = setup(&cache, abstol, vntol);
+            assert!(!Arc::ptr_eq(
+                original.configured_model(),
+                changed.configured_model()
+            ));
+            assert!(changed.last_issued_epoch > 1);
+            let disk = QualificationCache::with_disk_cache(&path);
+            assert_eq!(setup(&disk, abstol, vntol).last_issued_epoch, 1);
+        }
+        assert_eq!(setup(&cache, a, v).last_issued_epoch, 1);
     }
 
     #[test]
@@ -888,7 +920,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x04");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x06");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -942,6 +974,8 @@ mod tests {
             corrupt,
             replace(schema, &[2]),
             replace(0, b"ZAMS-OSDI-QUAL\x03"), // valid checksum, stale probes
+            replace(0, b"ZAMS-OSDI-QUAL\x04"), // only gmin and tnom
+            replace(0, b"ZAMS-OSDI-QUAL\x05"), // fixed absolute tolerances
             replace(abi - 1, &[valid[abi - 1] ^ 1]),
             replace(abi, &[5]),
             replace(abi + 1, &0_u64.to_le_bytes()),

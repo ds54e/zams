@@ -20,6 +20,19 @@ const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
 const MAGIC: &[u8] = b"ZAMSCOSIMCKP1";
 pub(super) const DIVERGED: &str = "COSIM-RESTORE-DIVERGED";
 
+// Only a failure while validating the replay can trigger a fresh run.
+// Propagate ordinary solver, publication and peer errors after the cut.
+#[derive(Debug)]
+pub(super) struct Diverged(pub String);
+
+impl std::fmt::Display for Diverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{DIVERGED}: {}", self.0)
+    }
+}
+
+impl std::error::Error for Diverged {}
+
 pub(super) fn uses_vpi(path: &str) -> Result<bool> {
     let mut file = File::open(path)?;
     Ok(read_bytes::<{ MAGIC.len() }>(&mut file)? == MAGIC

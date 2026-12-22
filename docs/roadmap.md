@@ -36,7 +36,7 @@ in scoped `.fst` traces.
 Sweep process, voltage and temperature with `--corner`, `--temp` and `--set`.
 Enforce a yield threshold with `--min-yield` and provide CACE templates.
 Reuse one DC operating point (DCOP) across analyses with `0 ULP` difference
-from independent solves. Extend `cosim --incremental` to coupled runs.
+from independent solves. [`cosim --incremental`](incremental_ams.md) now reuses a coupled checkpoint.
 
 <a id="v0150-b01-profiler-decision"></a>
 

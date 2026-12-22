@@ -186,6 +186,7 @@ struct ModelCard {
     inputs: Arc<ModelInputs>,
     tnom_c: Option<u64>,
     gmin: u64,
+    sim_tolerances: [u64; 2],
 }
 
 const MAX_LIBRARY_PATHS: usize = 64;
@@ -213,6 +214,7 @@ pub(super) struct ArenaRecipe {
     pub(super) temp_c: f64,
     pub(super) tnom_c: Option<f64>,
     pub(super) gmin: f64,
+    pub(super) sim_tolerances: [f64; 2],
 }
 impl std::fmt::Debug for ArenaRecipe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -276,6 +278,8 @@ impl ArenaRecipe {
             b.set_param_numeric(ParamScope::Instance, name, *value)
                 .map_err(native_error)?;
         }
+        let [abstol, vntol] = self.sim_tolerances;
+        b.set_sim_tolerances(abstol, vntol).map_err(native_error)?;
         let temperature = self.temp_c + 273.15;
         let tnom = self.tnom_c.unwrap_or(27.) + 273.15;
         let mut arena = b
@@ -681,6 +685,30 @@ impl crate::SpiceDeck {
 }
 
 impl CircuitBuilder {
+    // Native setup can read $simparam and cache it in the model. Replay
+    // changed recipes before constructing layouts or cloning workers.
+    pub(super) fn sync_osdi_tolerances(&mut self) -> Result<()> {
+        let [_, abstol, vntol] = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        for ((recipe, report), arena) in self.libraries.recipes.iter_mut().zip(&mut self.arenas) {
+            if recipe.sim_tolerances == [abstol, vntol] {
+                continue;
+            }
+            recipe.sim_tolerances = [abstol, vntol];
+            recipe.configured = None;
+            let updated = recipe.build()?;
+            // Internal node IDs were reserved when the instance was added.
+            if updated.scatter().local_to_external != arena.scatter().local_to_external
+                || updated.scatter().node_mapping != arena.scatter().node_mapping
+            {
+                return Err(error("OSDI node mapping changed with Newton tolerances"));
+            }
+            recipe.configured = Some(updated.instance_template());
+            *report = updated.purity_report().clone();
+            *arena = updated;
+        }
+        Ok(())
+    }
+
     /// Enable voltage bypass during transient Newton solves with exact endpoint checks.
     /// Overrides ZAMS_OSDI_BYPASS, which defaults to off and is sampled
     /// when the first OSDI instance is bound.
@@ -952,12 +980,15 @@ impl CircuitBuilder {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        let [_, abstol, vntol] = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        let sim_tolerances = [abstol, vntol];
         let key = ModelCard {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
             inputs,
             tnom_c: tnom_c.map(f64::to_bits),
             gmin: self.gmin.unwrap_or(1e-12).to_bits(),
+            sim_tolerances: sim_tolerances.map(f64::to_bits),
         };
         let (inputs, configured) = self
             .libraries
@@ -994,6 +1025,7 @@ impl CircuitBuilder {
             temp_c: temperature,
             tnom_c,
             gmin: self.gmin.unwrap_or(1e-12),
+            sim_tolerances,
         };
         let arena = recipe.build()?;
         let template = arena.instance_template();

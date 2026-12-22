@@ -25,6 +25,7 @@ fn fixtures() -> &'static Fixtures {
     BUILT.get_or_init(|| {
         let dir = mock::build_dir();
         compile(&dir, "mock_bsim.c", "bsim3v3", &[], true);
+        compile(&dir, "mock_simparam.c", "simparam", &[], true);
         for (name, flags) in [
             ("bsim_charge", &[][..]),
             ("bsim_flat", &["-DDROP_BULK_TANGENT"]),
@@ -138,6 +139,71 @@ fn open(name: &str) -> zams_osdi::Result<Arc<OsdiLibrary>> {
 }
 fn builder(name: &str) -> InstanceBuilder {
     open(name).unwrap().instance(name).unwrap()
+}
+
+#[test]
+fn simparam_gdev_tracks_gmin_in_scalar_and_native_batch_evaluation() -> zams_osdi::Result<()> {
+    let lib = open("simparam")?;
+    assert_eq!(lib.version(), AbiVersion::V0_4);
+    let mut arenas = Vec::new();
+    for key in ["gmin", "gdev"] {
+        let mut b = lib.instance("simparam")?;
+        b.set_string_param(Model, "key", key)?;
+        let mut arena = b.setup_with_gmin(300.15, &[0, GROUND], 1, 310.15, 2e-9, None)?;
+        assert_eq!(arena.dc_opvars(&[1.], ["value"])?, [Some(2e-9)]);
+        arenas.push(arena);
+    }
+    for native in [false, true] {
+        for gmin in [1e-3, 0., -0., 1e-12] {
+            OsdiArena::eval_mapped_batch_with_native(
+                &mut arenas,
+                &[1.],
+                [&[0][..], &[0][..]].into_iter(),
+                1e-9,
+                ANALYSIS_TRAN,
+                gmin,
+                MappedStamp::Newton,
+                native,
+                |_| {},
+            )?;
+            for a in &mut arenas {
+                assert_eq!(a.get_opvar("value")?.to_bits(), gmin.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_batch_splits_when_either_simparam_tolerance_changes() -> zams_osdi::Result<()> {
+    let lib = open("simparam")?;
+    let (a, v) = (1e-12_f64, 1e-6_f64);
+    let mut arenas = Vec::new();
+    let mut expected = Vec::new();
+    for (abstol, vntol) in [(a, v), (a.next_up(), v), (a.next_up(), v.next_up())] {
+        for (key, value) in [("abstol", abstol), ("vntol", vntol)] {
+            let mut b = lib.instance("simparam")?;
+            b.set_string_param(Model, "key", key)?;
+            b.set_sim_tolerances(abstol, vntol)?;
+            arenas.push(b.setup(300.15, &[0, GROUND], 1)?);
+            expected.push(value.to_bits());
+        }
+    }
+    OsdiArena::eval_mapped_batch_with_native(
+        &mut arenas,
+        &[1.],
+        std::iter::repeat_n(&[0][..], expected.len()),
+        1e-9,
+        ANALYSIS_TRAN,
+        1e-12,
+        MappedStamp::Newton,
+        true,
+        |_| {},
+    )?;
+    for (arena, bits) in arenas.iter_mut().zip(expected) {
+        assert_eq!(arena.get_opvar("value")?.to_bits(), bits);
+    }
+    Ok(())
 }
 
 #[test]

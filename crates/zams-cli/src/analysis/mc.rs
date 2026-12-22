@@ -4,29 +4,22 @@ mod summary;
 use super::*;
 use scalar::ScalarRequest;
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
-// The sweep owns its spool and publishes all rows before returning. Capture
-// the command's counter when the spool is created on the coordinator thread.
-// Workers only update that spool's counter, once per corner.
-thread_local! {
-    static FAILURES: Arc<AtomicU64> = Arc::default();
-}
-
-pub(super) fn with_status(run: impl FnOnce() -> Result<()>) -> Result<()> {
-    FAILURES.with(|failures| {
-        failures.store(0, Ordering::Relaxed);
-        run()?;
-        let count = failures.load(Ordering::Relaxed);
-        if count > 0 {
-            return Err(format!("MC solver failures: {count}").into());
-        }
-        Ok(())
-    })
+pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
+    let Some(pct) = flags.get("--min-yield") else {
+        return Ok(None);
+    };
+    if !flags.contains_key("--spec") {
+        return Err("--min-yield requires --spec".into());
+    }
+    let target = pct
+        .parse::<f64>()
+        .ok()
+        .filter(|n| (0.0..=100.0).contains(n))
+        .ok_or("--min-yield requires a percentage from 0 through 100")?;
+    Ok(Some(target))
 }
 
 pub(super) struct Spool {
@@ -35,7 +28,9 @@ pub(super) struct Spool {
     summary: bool,
     raw: bool,
     specs: Vec<summary::Spec>,
-    failures: Arc<AtomicU64>,
+    failures: AtomicU64,
+    min_yield_pct: Option<f64>,
+    below_target: AtomicU64,
 }
 
 #[derive(Default)]
@@ -251,10 +246,30 @@ impl Spool {
             raw: flags.contains_key("--raw-out") || flags.contains_key("-o"),
             summary: hb::summary::requested(flags)? || !specs.is_empty(),
             specs,
-            failures: FAILURES.with(Arc::clone),
+            failures: AtomicU64::default(),
+            min_yield_pct: min_yield(flags)?,
+            below_target: AtomicU64::default(),
             directory: crate::Scratch::new()?,
             workers,
         })
+    }
+
+    // Report failures only after every corner's summary has been published.
+    pub(super) fn status(&self) -> Result<()> {
+        let failed = self.failures.load(Ordering::Relaxed);
+        if failed > 0 {
+            return Err(format!("MC solver failures: {failed}").into());
+        }
+        if let Some(target) = self.min_yield_pct {
+            let missed = self.below_target.load(Ordering::Relaxed);
+            if missed > 0 {
+                return Err(format!(
+                    "MC joint yield below --min-yield {target}% at {missed} corner(s)"
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     // Stage ordered worker ranges on disk so even a late schema failure
@@ -343,7 +358,13 @@ impl Spool {
             result.paths.push(path);
         }
         if let Some(samples) = samples {
-            samples.write(table, metrics, runs, failed)?;
+            let passed = samples.write(table, metrics, runs, failed, self.min_yield_pct)?;
+            if self
+                .min_yield_pct
+                .is_some_and(|target| 100. * passed as f64 / (runs as f64) < target)
+            {
+                self.below_target.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.failures.fetch_add(failed, Ordering::Relaxed);
         Ok(result)

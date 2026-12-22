@@ -112,9 +112,14 @@ fn experimental_mx_controllers_prevent_prefix_reuse() -> Result<()> {
     }
     cmd.env("ZAMS_TEST_PREFIX_BASELINE", key?.as_hex());
     assert!(cmd.status().unwrap().success());
-    cmd.env_remove("ZAMS_TEST_PREFIX_BASELINE");
     for name in CONTROLLERS {
-        cmd.env("ZAMS_TEST_PREFIX_CONTROLLER", name).env(name, "1");
+        // MXCTRL01 now stores ladder and crossing history. Enabling either
+        // must miss the original key. Calibrated Gear remains unsupported.
+        if name == "ZAMS_MX_CAL_GEAR" {
+            cmd.env_remove("ZAMS_TEST_PREFIX_BASELINE");
+            cmd.env("ZAMS_TEST_PREFIX_CONTROLLER", name);
+        }
+        cmd.env(name, "1");
         assert!(cmd.status().unwrap().success(), "{name}");
         cmd.env_remove(name);
     }

@@ -158,7 +158,7 @@ impl TypedDevice {
             legacy_fingerprint: false,
         })
     }
-    /// Match the alternate Debug formatting used by the 9a094ef disk writer.
+    /// Match the alternate Debug formatting used by the legacy disk writer.
     pub fn use_legacy_checkpoint_fingerprint(&mut self) {
         self.legacy_fingerprint = true;
     }

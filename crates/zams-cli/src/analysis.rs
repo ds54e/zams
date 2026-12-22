@@ -87,6 +87,8 @@ const CONTROL_DESTINATION: &str = "control destination ";
 
 const COMMON_HELP: &str =
     "  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
@@ -189,6 +191,8 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --spec 'delay < 100p' Repeat for <, <=, > or >= limits on probes or measurements.
                        Selects summary. spec_1, spec_2, ... follow argument order.
                        Each yield and the joint yield divide passes by all requested trials.
+  --min-yield PCT       Require joint yield >= PCT (0..100) at every corner. Requires --spec.
+                       Reports min_yield_pct. Exit 1 below target, 2 for an invalid target.
   --threads auto|N      Worker budget, 1 through 256 (default 20). Auto uses up to 8 CPUs.
   --jobs auto|N         MC workers within the thread budget (alias --workers)";
 
@@ -359,6 +363,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--variation",
                 "--report",
                 "--spec",
+                "--min-yield",
                 "--jobs",
                 "--workers",
                 "--seed",
@@ -406,6 +411,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             "--format",
             "--parasitics",
             "--param-seed",
+            "--set",
+            "--temp",
         ][..],
         if sweep_analysis {
             &["--threads"][..]
@@ -492,6 +499,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         args = normalized;
     }
+    let gated = command == "mc" && args.iter().any(|s| s == "--min-yield");
     let mut specs = Vec::new();
     let Some(mut flags) = parse_flags_with(args, &allowed, |key, value| {
         if key != "--spec" {
@@ -499,7 +507,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         specs.push(value.to_owned());
         true
-    })?
+    })
+    .map_err(|e| if gated { crate::usage_error(e) } else { e })?
     else {
         println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
         if matches!(command, "op" | "gm-id" | "dc") {
@@ -555,6 +564,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         // A NUL cannot occur in an argv operand, including a quoted probe name.
         flags.insert("--spec".into(), specs.join("\0"));
     }
+    if gated {
+        mc::min_yield(&flags).map_err(crate::usage_error)?;
+    }
     raw::validate_flags(&flags)?;
     if command == "op" {
         if flags.contains_key("--probe") && !flags.contains_key("--raw-out") {
@@ -587,9 +599,6 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         {
             return Err("STB shooting options require --periodic".into());
         }
-    }
-    if command == "mc" {
-        return mc::with_status(|| run_flags(command, flags, sweep_analysis));
     }
     run_flags(
         if envelope { "envlp" } else { command },
@@ -624,6 +633,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         None
     };
     if command == "mc" {
+        crate::limits::trials(1, count(&flags, "--runs")?)?;
         flags
             .entry("--analysis".into())
             .or_insert_with(|| "op".into());
@@ -688,6 +698,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             if rc.has_pins() {
                 cards.spice_lines()?;
             }
+            crate::deck::apply_overrides(&mut cards, &flags)?;
             cards.inputs.insert(extraction);
             (cards, Some(rc.into()))
         } else {
@@ -1290,6 +1301,7 @@ enum SourceSweep {
 
 impl SourceSweep {
     fn stepped(axis: &DcSweep) -> Result<Self> {
+        crate::limits::dc(axis, None)?;
         Ok(Self::Single {
             source: axis.source.clone(),
             label: "source_value".into(),
@@ -1339,10 +1351,13 @@ fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
         }));
     }
     match (&deck.dc, &deck.dc2) {
-        (Some(inner), Some(outer)) => Ok(Some(SourceSweep::Nested {
-            inner: inner.clone(),
-            outer: outer.clone(),
-        })),
+        (Some(inner), Some(outer)) => {
+            crate::limits::dc(inner, Some(outer))?;
+            Ok(Some(SourceSweep::Nested {
+                inner: inner.clone(),
+                outer: outer.clone(),
+            }))
+        }
         (Some(inner), None) => SourceSweep::stepped(inner).map(Some),
         (None, _) => Ok(None),
     }

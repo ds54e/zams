@@ -1,14 +1,53 @@
-# Incremental AMS with `zams check`
+# Incremental AMS with `zams check` and `zams cosim`
 
-**Experimental preview in v0.11.0.** `zams check --incremental` reuses a
-single transient prefix. The preview binds cache keys to the build identity
-and uses a versioned `DigitalCheckpoint` envelope for co-simulation.
+In **v0.15.0**, `zams cosim --incremental` reuses a coupled prefix
+checkpoint on repeated runs of the same design. Use `zams check --incremental`
+for an analog transient when you want to edit a stimulus after the prefix.
+Both commands bind the cache to the simulator build.
 
-Restoring an MX disk checkpoint can leave the limiter in a different state
-from a cold run. Use `--verify-cold` and rely on a fresh run if verification
-fails. Matching MX limiter state after disk restore, rolling checkpoints
-and full wall-time qualification on B01 and co-simulation workloads remain
-[v0.15.0 roadmap targets](roadmap.md).
+MX disk checkpoints preserve the accepted native limiter values, the bypass
+bank and the adaptive controller's last interval, dominant error row and
+predicted crossing. The [MX restore tests](../crates/zams-solve/tests/v015_mx_limiter_restore.rs)
+verify `0 ULP` agreement with an uninterrupted run at every accepted step
+after restore.
+Older images without the `MXCTRL01` section still load with empty ladder
+and crossing history. Regenerate them for exact continuation with ladder
+hysteresis or proactive damping.
+
+## Reuse a coupled boundary
+
+Run the same command twice with a compatible digital backend installed.
+
+```sh
+zams cosim deck.sp dut.sv --top dut --connect map.json \
+  --incremental --incremental-dir ./cache --verify-cold
+```
+
+The default cache directory is `.zams/cosim`. The first run saves one
+checkpoint at the first sealed exchange at or after half the stop time.
+Use `--prefix-time SEC` to choose another target on the tick grid, strictly
+inside the transient. Zams preserves the normal exchange schedule, so a
+quiet circuit may reach its final exchange before saving.
+
+The key covers the build, solver settings, deck files, SV sources,
+literal includes, connection map and recording grid. Even a late source edit causes
+a miss. On a hit the digital peer starts from zero, receives the saved
+replies and must reproduce the recorded frames through the cut. Zams
+restores the analog bridge, host latches, measurements and recording
+prefixes, checks the pending ACK and solves the remaining intervals.
+A damaged image or divergent replay starts a fresh run and replaces the
+entry on success. The cache holds one file per key. Remove unused entries
+when space is limited.
+
+Standard error reports `cache_hit`, `checkpoints_saved` and
+`verify_cold_0_ulp`. The `exchanges_replay` counter shows how many exchanges
+used the journal. On hits and misses, `--verify-cold` runs a second independent
+trial and compares trajectory and event hashes, complete XWF2 and event
+files, and scalar bits before publishing results. A mismatch exits nonzero.
+With `--no-wave`, recordings stay private. Automatic reuse is incompatible
+with `--sweep`, `--save-at` and `--restore`.
+
+## Reuse an analog prefix with `zams check`
 
 Use `--incremental` when a transient has an expensive start and you expect
 to change a later stimulus. Pick a prefix time just before the earliest
@@ -100,7 +139,7 @@ establish a match.
   including the transient grid, probes, sweep coordinates and measurements.
   Keep these fixed to reuse prefix rows.
 
-The CLI keeps up to 128 checkpoints with least-recently-used eviction.
+`zams check` keeps up to 128 checkpoints with least-recently-used eviction.
 A hit needs both the analog checkpoint (`.zprefix`) and the saved output
 and measurement state (`.zcheck`). Missing files or failed file checksums
 cause a miss. If the two restored trajectory digests disagree, the check
@@ -115,7 +154,7 @@ of B01 warm wall time ≤ 10% of cold time at `0 ULP` remains open.
 From the repository root, run the
 [conversion test](../crates/zams-solve/tests/v013_incremental_bench.rs)
 and the [100-mutation cache test](../crates/zams-solve/tests/v013_incremental_cache.rs)
-for the [v0.15.0 roadmap targets](roadmap.md).
+for context on the [roadmap](roadmap.md).
 
 ```sh
 cargo test --offline --locked -p zams-solve --test v013_incremental_bench -- --nocapture

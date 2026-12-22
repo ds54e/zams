@@ -322,7 +322,7 @@ impl Recordings {
             }
         }
         if files.outputs().any(|f| f.prior.is_some()) {
-            let inputs = digital_inputs(flags, include_dirs)?;
+            let inputs = digital_inputs(flags, include_dirs, None)?;
             for file in files.outputs() {
                 if inputs
                     .iter()
@@ -390,8 +390,16 @@ impl Recordings {
 // Opaque peers can read additional files at runtime. Protect explicit paths,
 // nested filelist sources and literal include and memory-file references even
 // when a file happens to start with recording magic.
-fn digital_inputs(flags: &Flags, include_dirs: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
+pub(super) fn digital_inputs(
+    flags: &Flags,
+    include_dirs: &[PathBuf],
+    manifest: Option<&Path>,
+) -> Result<BTreeSet<PathBuf>> {
     let mut inputs = BTreeSet::new();
+    if let Some(manifest) = manifest {
+        inputs.extend(zams_vams::VerylProject::source_files(manifest)?);
+        inputs.insert(manifest.canonicalize()?);
+    }
     for key in [
         "--netlist",
         "-f",

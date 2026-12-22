@@ -153,6 +153,7 @@ impl LoadedDeck {
     pub(crate) fn transient_noise_settings(&self, flags: &Map, stop: f64) -> Result<Config> {
         // This path consumes the noise settings before returning the configuration.
         let mut config = self.base.transient_config()?;
+        crate::limits::transient(config.max_step, stop)?;
         let options = &self.options;
         let fmax = setting(flags, options, "fmax", scalar)?;
         let seed = setting(flags, options, "seed", |v| Ok(crate::integer::<u64>(v)?))?;

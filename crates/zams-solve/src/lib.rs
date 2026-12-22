@@ -16,6 +16,11 @@ pub use checkpoint_sens::{
 mod circuit {
     include!("circuit.rs");
     pub mod checkpoint_sens;
+    #[path = "circuit/dcop.rs"]
+    mod dcop;
+    pub use dcop::DcopCache;
+    #[path = "circuit/homotopy.rs"]
+    mod homotopy;
     pub mod incremental_cache;
 }
 mod complex;

@@ -112,9 +112,11 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-fn read_sources(paths: &[PathBuf]) -> Result<Vec<(String, &Path)>> {
+fn read_sources<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<Vec<(String, &'a Path)>> {
     paths
-        .iter()
+        .into_iter()
         .map(|path| Ok((read(path)?, path.as_path())))
         .collect()
 }
@@ -124,7 +126,10 @@ fn sv_sources<'a>(
     paths: &'a [PathBuf],
     hash: &mut blake3::Hasher,
 ) -> Result<Vec<(String, &'a Path)>> {
-    let texts = read_sources(paths)?;
+    // Match Celox's CLI: keep the first occurrence of each exact root path.
+    // The preprocessor still expands includes at every use.
+    let mut seen = HashSet::new();
+    let texts = read_sources(paths.iter().filter(|path| seen.insert(path.as_os_str())))?;
     let mut active = !design.defines.is_empty() || !design.include_dirs.is_empty();
     for (text, path) in &texts {
         if active {
@@ -164,11 +169,11 @@ pub fn compile(design: &Design, protocol: Protocol) -> Result<Box<dyn TypedBacke
         _ => None,
     };
     let mixed = design.lang == Language::Mixed;
+    // These tags identify the V1 checkpoint format across Celox upgrades.
     if mixed {
         hash.update(b"celox-0.16.1-mixed-v1");
         hash.update(&[u8::from(project.is_some())]);
     } else {
-        // Preserve the single-language checkpoint format.
         hash.update(b"celox-0.16.1-interpreter-v1");
     }
     let (paths, metadata) = if let Some(path) = project {

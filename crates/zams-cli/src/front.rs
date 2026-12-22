@@ -507,7 +507,7 @@ impl Template<'_> {
                     None,
                     &self.cards.preloaded.bins,
                 )?;
-                self.body = Self::specialized(root, self.draw_key(0), self.cards, true)?;
+                self.body = Self::specialized(root, self.draw_key(0), self.cards, true, 0)?;
             }
             _ => (),
         }
@@ -2076,7 +2076,8 @@ impl<'a> Template<'a> {
         } else {
             None
         };
-        let mut specialize = deferred_views.is_some()
+        let mut specialize = !cards.sets.is_empty()
+            || deferred_views.is_some()
             || swaps.is_some()
             || cards.rows.is_some()
             || cards.hb_spectrum
@@ -2217,11 +2218,15 @@ impl<'a> Template<'a> {
                 None,
                 &cards.preloaded.bins,
                 0,
-                parameters::literal_table(cards),
+                if cards.sets.is_empty() {
+                    parameters::literal_table(cards)
+                } else {
+                    None
+                },
             )?;
             root.swaps = swaps;
             root.deferred_views = deferred_views;
-            Self::specialized(root, grid_key, cards, !expand_reference)?
+            Self::specialized(root, grid_key, cards, !expand_reference, 0)?
         } else {
             let sources = Sources::new(cards.lines.iter().map(|l| l.text.as_str()), cards);
             let mut lines: Vec<SpiceLine> = cards
@@ -2277,12 +2282,12 @@ impl<'a> Template<'a> {
         })
     }
 
-    fn specialized(
-        mut root: Block<'a>,
+    fn specialized_grid(
+        root: &mut Block<'a>,
         seed: DrawKey,
         cards: &Cards,
-        original_reference: bool,
-    ) -> Result<Body<'a>> {
+        prior: usize,
+    ) -> Result<(StepGrid, TemperaturePlan, Sources, Vec<SpiceLine>)> {
         let rows = cards.rows.as_ref();
         let mut axes = Block::merge(root.grid_lines.clone(), root.grid_changes.clone());
         // A default for a swept parameter cannot select a guard until that
@@ -2296,7 +2301,7 @@ impl<'a> Template<'a> {
             if let Some(step) = step_header(args) {
                 let name = step.name.to_ascii_lowercase();
                 if sources::step_source(args).is_none()
-                    || sources::step_target(&root, &name) != sources::StepTarget::Source
+                    || sources::step_target(root, &name) != sources::StepTarget::Source
                 {
                     root.step_parameters.insert(name);
                 }
@@ -2326,7 +2331,7 @@ impl<'a> Template<'a> {
             let provisional_temp = inherited_list && root.step_parameters.insert("temp".into());
             let initial = GridPlan::from_lines(&root.params.defs, axes.iter().copied(), seed)?;
             selected = initial
-                .select_declarations(&root, seed, Env::new())?
+                .select_declarations(root, seed, Env::new())?
                 .sections;
             let [base, changes] = &selected;
             axes = Block::merge(
@@ -2346,23 +2351,40 @@ impl<'a> Template<'a> {
         let sources = Sources::new(axes.iter().map(|l| l.text.as_str()), cards);
         root.remove_axes(!root.guarded_temperature_list && swept_temp);
         let plan = GridPlan::from_lines(&root.params.defs, axes.iter().copied(), seed)?;
-        let (grid, temperature) = plan.build(rows, Some((&root, seed)), BTreeSet::new(), false)?;
+        let (grid, temperature) =
+            plan.build(rows, Some((root, seed)), BTreeSet::new(), false, prior)?;
         // Keep the expressions when coordinates can depend on a draw. The
         // initial grid still determines scheduling and Cartesian point order.
         let resample = !grid.shape.axes().is_empty()
             && (grid.statistical
                 || root.params.defs.values().any(|v| statistical_expression(v))
                 || axes.iter().any(|l| statistical_expression(&l.text)));
+        let trial_axes = if resample {
+            axes.into_iter().cloned().collect()
+        } else {
+            vec![]
+        };
+        Ok((grid, temperature, sources, trial_axes))
+    }
+
+    fn specialized(
+        mut root: Block<'a>,
+        seed: DrawKey,
+        cards: &'a Cards,
+        original_reference: bool,
+        prior: usize,
+    ) -> Result<Body<'a>> {
+        if !cards.sets.is_empty() {
+            root.apply_sets(cards, seed, prior)?;
+        }
+        let (grid, temperature, sources, trial_axes) =
+            Self::specialized_grid(&mut root, seed, cards, prior)?;
         Ok(Body::Specialized {
             original_reference: original_reference && grid.shape.axes().is_empty(),
-            plots: ControlPlots::build(cards, &root, &grid, &temperature, &sources, seed)?,
+            plots: ControlPlots::build(cards, &root, &grid, &temperature, &sources, seed, prior)?,
             hb_spectrum: cards.hb_spectrum,
             dc_replaced: cards.dc_replaced,
-            trial_axes: if resample {
-                axes.into_iter().cloned().collect()
-            } else {
-                vec![]
-            },
+            trial_axes,
             sources,
             temperature,
             root: Box::new(root),
@@ -2386,9 +2408,12 @@ impl<'a> Template<'a> {
             &cards.preloaded.bins,
         )?;
         let mut cases = Vec::new();
+        let mut prior = 0usize;
         // Keep adjacent and trailing empty sections. Their ordinals still
         // identify independent runs of the original base sweep.
         for (epoch, section) in std::iter::once(None).chain(sections.map(Some)).enumerate() {
+            // Every case contributes at least one point, even without axes.
+            crate::limits::sweep(".alter sweep", prior, 1)?;
             let mut root = base.clone();
             if let Some(lines) = section {
                 let overlay = Block::indexed(&mut lines.iter(), None, &cards.preloaded.bins)?;
@@ -2405,7 +2430,7 @@ impl<'a> Template<'a> {
             let case = Self {
                 transient: None,
                 rows: cards.rows.as_ref(),
-                body: Self::specialized(root, grid_key, cards, false)?,
+                body: Self::specialized(root, grid_key, cards, false, prior)?,
                 preserve_transient_names: false,
                 seed,
                 cards,
@@ -2413,6 +2438,7 @@ impl<'a> Template<'a> {
                 pins: pins.clone(),
             }
             .validate_rows()?;
+            prior = prior.saturating_add(case.point_count());
             cases.push((epoch, case));
         }
         Self::alter_cases(cards, seed, pins, cases)
@@ -2443,6 +2469,7 @@ impl<'a> Template<'a> {
             count = count
                 .checked_add(case.point_count())
                 .ok_or(".alter point count overflow")?;
+            crate::limits::points(".alter sweep", count)?;
             ends.push(count);
         }
         Ok(Self {
@@ -2694,6 +2721,7 @@ impl<'a> Template<'a> {
                 DrawKey::new(case.seed, 0),
                 cards,
                 false,
+                0,
             )?;
             &specialized
         } else {
@@ -2810,7 +2838,7 @@ impl<'a> Template<'a> {
             if !trial_axes.is_empty() {
                 let plan = GridPlan::from_lines(&root.params.defs, trial_axes, key)?;
                 let (trial, temperature) =
-                    plan.build(self.rows, Some((root, key)), BTreeSet::new(), false)?;
+                    plan.build(self.rows, Some((root, key)), BTreeSet::new(), false, 0)?;
                 // Each scheduled point must retain its ordinal on every axis.
                 fn shape(grid: &SweepGrid) -> impl Iterator<Item = (&str, usize)> {
                     grid.axes()
@@ -3898,6 +3926,7 @@ impl ControlPlots {
         temperature: &TemperaturePlan,
         sources: &Sources,
         seed: DrawKey,
+        prior: usize,
     ) -> Result<Self> {
         let mut plots = Self::default();
         if cards.analysis.as_deref() != Some("tran") {
@@ -3916,6 +3945,7 @@ impl ControlPlots {
         let total = count
             .checked_mul(rows.map_or(1, |r| r.rows.len()))
             .ok_or("row sweep size overflow")?;
+        crate::limits::sweep("control sweep", prior, total)?;
         let cache = IncludeCache::for_cards(cards);
         for point in 0..total {
             let row = point / count;
@@ -3934,7 +3964,17 @@ impl ControlPlots {
             data.set_point_temperature(root, &coords, temperature, row, &mut BTreeSet::new())?;
             data.control = Some(ControlSelection::plan(&cards.control_sites));
             data.render(root, &[], Scope::point(coords), &mut Vec::new())?;
-            plots.push(point, data.control.unwrap());
+            let active = data.control.unwrap();
+            crate::limits::sweep(
+                "control sweep",
+                prior,
+                plots
+                    .points
+                    .len()
+                    .max(point)
+                    .saturating_add(active.count.max(1)),
+            )?;
+            plots.push(point, active);
         }
         plots.points.sort_unstable();
         if !plots.points.is_empty()
@@ -4058,7 +4098,7 @@ struct Selection<'a> {
 
 impl Selection<'_> {
     fn predicate(
-        &self,
+        &mut self,
         args: &str,
         params: &Parameters,
         scope: &mut Scope,
@@ -4096,6 +4136,11 @@ impl Selection<'_> {
             });
         }
         eval_constant(expr, &args, &mut |k| {
+            if let Some(grid) = &mut self.grid {
+                if scope.overrides.contains_key(k) {
+                    grid.guard_reads.insert(k.to_owned());
+                }
+            }
             if !self.functions.is_empty()
                 && matches!(bindings, Cow::Borrowed(_))
                 && !scope.env.contains_key(k)
@@ -4153,6 +4198,7 @@ struct Block<'a> {
     params: Parameters,
     literals: Option<Arc<Env>>,
     alter_params: BTreeSet<String>,
+    cli_params: BTreeSet<String>,
     fold_checks: std::sync::OnceLock<FoldChecks>,
     bin_cards: bins::CardCache,
     bin_plan: Option<Arc<bins::Plan<'a>>>,
@@ -4178,6 +4224,188 @@ impl<'a> Block<'a> {
             .into());
         }
         Ok(())
+    }
+
+    fn matches_set(line: &SpiceLine, name: &str, source: bool) -> bool {
+        let (cmd, args) = split(&line.text);
+        cmd.eq_ignore_ascii_case(".step")
+            && step_header(args).is_some_and(|step| {
+                step.name.eq_ignore_ascii_case(name) && (step.explicit_param || !source)
+            })
+    }
+
+    fn apply_sets(&mut self, cards: &'a Cards, seed: DrawKey, prior: usize) -> Result<()> {
+        // CLI values can select a guard, but their generated cards must never
+        // count as evidence that the deck declares the parameter.
+        let sets = &cards.sets;
+        let axes = Self::merge(self.grid_lines.clone(), self.grid_changes.clone());
+        let plan = GridPlan::from_lines(&self.params.defs, axes, seed)?;
+        let initial: Env = sets.iter().map(|s| (s.name.clone(), s.initial)).collect();
+        let mut known = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut inspect = |coordinates| -> Result<bool> {
+            let selected = plan.select_declarations(self, seed, coordinates)?;
+            let [base, changes] = &selected.sections;
+            let mut active = Block::read(&mut base.iter(), None)?;
+            active.overlay(Block::read(&mut changes.iter(), None)?);
+            for set in sets {
+                let name = set.name.as_str();
+                let source = name.starts_with(['v', 'i'])
+                    && sources::step_target(&active, name) == sources::StepTarget::Source;
+                if source {
+                    sources.insert(name);
+                }
+                if selected.defs.contains_key(name)
+                    || selected.guards.guard_reads.contains(name)
+                    || selected
+                        .defs
+                        .values()
+                        .any(|rhs| crate::expr::references_name(rhs, name))
+                    || active
+                        .grid_lines
+                        .iter()
+                        .chain(&active.grid_changes)
+                        .any(|line| Self::matches_set(line, name, source))
+                    || active.references(name)
+                    || self.children.values().any(|child| child.references(name))
+                {
+                    known.insert(name);
+                }
+            }
+            // A known parameter can still share its name with a later source.
+            Ok(known.len() == sets.len()
+                && sets.iter().all(|set| {
+                    !set.name.starts_with(['v', 'i']) || sources.contains(set.name.as_str())
+                }))
+        };
+        if self.has_deferred_parameters()
+            || self
+                .lines
+                .iter()
+                .chain(&self.changes)
+                .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if"))
+        {
+            // Schedule parameter overrides on a copy. The normal grid builder
+            // bounds the Cartesian product and evaluates dependent LIST axes.
+            let mut preview = self.clone();
+            preview.install_sets(sets, &BTreeSet::new())?;
+            let (grid, _, steps, _) = Template::specialized_grid(&mut preview, seed, cards, prior)?;
+            let count = grid.shape.point_count();
+            let rows = cards.rows.as_ref();
+            let total = count.saturating_mul(rows.map_or(1, |r| r.rows.len()));
+            crate::limits::sweep("sweep", prior, total)?;
+            for point in 0..total {
+                let bindings = rows
+                    .into_iter()
+                    .flat_map(|r| r.bindings(point / count))
+                    .map(|(k, v)| (k.clone(), v))
+                    .collect();
+                let mut coordinates =
+                    grid.coordinates(point % count, seed, &preview, &steps, bindings)?;
+                coordinates.retain(|name, _| {
+                    !steps.is_stepped(name) || preview.step_parameters.contains(name)
+                });
+                for (name, value) in &initial {
+                    coordinates.entry(name.clone()).or_insert(*value);
+                }
+                if inspect(coordinates)? {
+                    break;
+                }
+            }
+        } else {
+            inspect(initial)?;
+        }
+        for set in sets {
+            let name = &set.name;
+            if !known.contains(name.as_str()) {
+                return Err(format!("unknown --set parameter {name:?}").into());
+            }
+        }
+        self.install_sets(sets, &sources)
+    }
+
+    fn install_sets(
+        &mut self,
+        sets: &'a [crate::cards::ParameterOverride],
+        sources: &BTreeSet<&str>,
+    ) -> Result<()> {
+        for set in sets {
+            let name = &set.name;
+            let source = sources.contains(name.as_str());
+            // The grid can be rebuilt from the original sections after
+            // temperature selection. Replace the axis in both views.
+            let keep = |line: &&SpiceLine| !Self::matches_set(line, name, source);
+            self.lines.retain(keep);
+            self.changes.retain(keep);
+            self.grid_lines.retain(keep);
+            self.grid_changes.retain(keep);
+            let line = &set.card;
+            let (cmd, args) = split(&line.text);
+            if cmd == ".step" {
+                self.grid_lines.push(line);
+                self.lines.push(line);
+            } else {
+                self.params.extend(Parameters::parse(args, line)?);
+                // Protect the CLI value during both base and .alter replay,
+                // including guards after a deferred declaration of this name.
+                self.alter_params.insert(name.clone());
+                self.cli_params.insert(name.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn references(&self, name: &str) -> bool {
+        use crate::cards::{positional, positional_pair};
+        use crate::expr::references_name;
+        if self.params.defs.contains_key(name) {
+            return false;
+        }
+        self.params
+            .defs
+            .values()
+            .any(|rhs| references_name(rhs, name))
+            || self.children.values().any(|child| child.references(name))
+            || self.lines.iter().chain(&self.changes).any(|line| {
+                let (cmd, args) = split(&line.text);
+                let values = match lowercase(cmd).as_ref() {
+                    ".ac" | "ac" => positional(args).1,
+                    ".dc" | "dc" => {
+                        let rest = positional(args).1;
+                        let (kind, tail) = positional(rest);
+                        if kind.eq_ignore_ascii_case("list") {
+                            tail
+                        } else {
+                            rest
+                        }
+                    }
+                    ".step" => {
+                        let Some(header) = step_header(args) else {
+                            return false;
+                        };
+                        header.operands
+                    }
+                    ".temp" | ".tran" | "tran" | ".if" | ".elseif" => args,
+                    c if c.starts_with(['v', 'i']) => {
+                        let Ok((_, rhs)) = sources::prefix(args) else {
+                            return false;
+                        };
+                        return comma_fields(rhs).is_ok_and(|fields| {
+                            fields.iter().enumerate().any(|(i, field)| {
+                                !field.eq_ignore_ascii_case("dc")
+                                    && !field.eq_ignore_ascii_case("ac")
+                                    && !field.eq_ignore_ascii_case("tran")
+                                    && !sources::is_waveform(field)
+                                    && fields.get(i + 1) != Some(&"=")
+                                    && references_name(field, name)
+                            })
+                        });
+                    }
+                    c if c.starts_with(['r', 'c', 'l']) => positional_pair(args).2,
+                    _ => &args[args.find(['=', '{', '\'']).unwrap_or(args.len())..],
+                };
+                references_name(values, name)
+            })
     }
 
     fn has_deferred_parameters(&self) -> bool {
@@ -4647,6 +4875,7 @@ struct SelectedTemperature {
 #[derive(Clone, Copy)]
 struct StepHeader<'a> {
     name: &'a str,
+    operands: &'a str,
     explicit_param: bool,
     kind: StepKind,
 }
@@ -4658,11 +4887,13 @@ enum StepKind {
     Logarithmic(&'static str),
 }
 
+pub(super) fn is_temperature_step(args: &str) -> bool {
+    step_header(args).is_some_and(|step| step.name.eq_ignore_ascii_case("temp"))
+}
+
 fn step_header(args: &str) -> Option<StepHeader<'_>> {
-    let mut fields = args
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|s| !s.is_empty());
-    let mut name = fields.next()?;
+    use crate::cards::positional;
+    let (mut name, mut rest) = positional(args);
     let scale = if name.eq_ignore_ascii_case("dec") {
         Some(StepKind::Logarithmic("decade"))
     } else if name.eq_ignore_ascii_case("oct") {
@@ -4673,24 +4904,23 @@ fn step_header(args: &str) -> Option<StepHeader<'_>> {
         None
     };
     if scale.is_some() {
-        name = fields.next()?;
+        (name, rest) = positional(rest);
     }
     let explicit_param = name.eq_ignore_ascii_case("param");
     if explicit_param {
-        name = fields.next()?;
+        (name, rest) = positional(rest);
     }
-    let kind = if let Some(kind) = scale {
-        kind
-    } else if fields
-        .next()
-        .is_some_and(|s| s.eq_ignore_ascii_case("list"))
-    {
-        StepKind::List
+    let (first, tail) = positional(rest);
+    let (kind, operands) = if let Some(kind) = scale {
+        (kind, rest)
+    } else if first.eq_ignore_ascii_case("list") {
+        (StepKind::List, tail)
     } else {
-        StepKind::Linear
+        (StepKind::Linear, rest)
     };
-    Some(StepHeader {
+    (!name.is_empty()).then_some(StepHeader {
         name,
+        operands,
         explicit_param,
         kind,
     })
@@ -4698,7 +4928,15 @@ fn step_header(args: &str) -> Option<StepHeader<'_>> {
 
 impl StepHeader<'_> {
     // SweepGrid requests the logarithmic count before START and STOP.
-    fn check_operand(self, operand: usize, value: f64, previous: f64) -> Result<()> {
+    fn check_operand(
+        self,
+        operand: usize,
+        value: f64,
+        first: f64,
+        previous: f64,
+        prefix: usize,
+        prior: usize,
+    ) -> Result<()> {
         match (self.kind, operand) {
             (StepKind::Logarithmic(unit), 1) if value <= 0. || value.fract() != 0. => {
                 Err(format!("points per {unit} must be a positive integer").into())
@@ -4709,6 +4947,21 @@ impl StepHeader<'_> {
                 Err("STOP must be greater than or equal to START".into())
             }
             (StepKind::Linear, 3) if value == 0. => Err("expected a nonzero increment".into()),
+            // take_card allocates a range as soon as the last operand returns.
+            (StepKind::Linear, 3) => crate::limits::sweep(
+                "sweep",
+                prior,
+                prefix.saturating_mul(crate::limits::linear(first, previous, value)),
+            ),
+            (StepKind::Logarithmic(unit), 3) => {
+                let base = if unit == "decade" {
+                    std::f64::consts::LN_10
+                } else {
+                    std::f64::consts::LN_2
+                };
+                let size = crate::limits::logarithmic(previous, value, first, base);
+                crate::limits::sweep("sweep", prior, prefix.saturating_mul(size))
+            }
             _ => Ok(()),
         }
     }
@@ -4951,6 +5204,7 @@ struct GridDeclarations {
 // the bindings those arms could replace, so unrelated axes remain usable.
 #[derive(Clone, Default)]
 struct GridGuards {
+    guard_reads: BTreeSet<String>,
     unbound: BTreeSet<String>,
     params: BTreeSet<String>,
     functions: BTreeSet<String>,
@@ -5030,7 +5284,7 @@ impl<'a> GridPlan<'a> {
         source_steps: BTreeSet<String>,
         structural: bool,
     ) -> Result<StepGrid> {
-        self.build(rows, None, source_steps, structural)
+        self.build(rows, None, source_steps, structural, 0)
             .map(|(grid, _)| grid)
     }
 
@@ -5086,7 +5340,9 @@ impl<'a> GridPlan<'a> {
         source: Option<(&Block<'_>, DrawKey)>,
         source_steps: BTreeSet<String>,
         structural: bool,
+        prior: usize,
     ) -> Result<(StepGrid, TemperaturePlan)> {
+        crate::limits::sweep("sweep", prior, rows.map_or(1, |r| r.rows.len()))?;
         let selection = source.filter(|(root, _)| root.needs_temperature_pass());
         let parameters = source.filter(|(root, _)| root.has_deferred_parameters());
         let mut temperature_plan = TemperaturePlan {
@@ -5238,9 +5494,20 @@ impl<'a> GridPlan<'a> {
                 // Both endpoints are temperatures even if the increment skips
                 // STOP. The third linear operand is a difference in degrees.
                 let mut operand = 0;
+                let mut first = 0.;
                 let mut previous = 0.;
+                let prefix = grid
+                    .point_count()
+                    .saturating_mul(rows.map_or(1, |r| r.rows.len()));
                 let consumed = grid
                     .take_card(cmd, &expanded, |s| {
+                        operand += 1;
+                        if step.is_none_or(|h| h.kind == StepKind::List) {
+                            crate::limits::sweep("sweep", prior, prefix.saturating_mul(operand))
+                                .map_err(|e| {
+                                    zams_api::AmsError::ProtocolViolation(e.to_string())
+                                })?;
+                        }
                         if nested && matches!(expanded, Cow::Borrowed(_)) {
                             list.expressions.push(s.to_owned());
                             // Spectre arms can be inactive at the first
@@ -5249,7 +5516,6 @@ impl<'a> GridPlan<'a> {
                                 return Ok(0.);
                             }
                         }
-                        operand += 1;
                         let is_temp = temperature
                             && match step.map(|h| h.kind) {
                                 Some(StepKind::Linear) => operand <= 2,
@@ -5295,7 +5561,12 @@ impl<'a> GridPlan<'a> {
                         })
                         .and_then(|value| {
                             if let Some(header) = step {
-                                header.check_operand(operand, value, previous)?;
+                                header.check_operand(
+                                    operand, value, first, previous, prefix, prior,
+                                )?;
+                            }
+                            if operand == 1 {
+                                first = value;
                             }
                             previous = value;
                             Ok(value)
@@ -5311,6 +5582,7 @@ impl<'a> GridPlan<'a> {
                     })?;
                 if consumed {
                     let (name, values) = grid.axes().last().unwrap();
+                    crate::limits::sweep("sweep", prior, prefix.saturating_mul(values.len()))?;
                     let Some(&first) = values.first() else {
                         return Err(located_at(at, format!("empty sweep range for {name}")).into());
                     };
@@ -7223,6 +7495,7 @@ impl<'a> Expansion<'a> {
             return Err("multiple .dc analysis cards".into());
         }
         let fields = tokens(fields)?;
+        crate::limits::points(".dc list", fields.len())?;
         if fields.is_empty() {
             return Err("expected at least one .dc list value".into());
         }
@@ -7318,7 +7591,7 @@ impl<'a> Expansion<'a> {
             &mut scope,
             &mut params,
             selected.as_mut(),
-            &BTreeSet::new(),
+            &block.cli_params,
             &mut state,
         )?;
         params.retain(|name| {
@@ -7372,7 +7645,7 @@ impl<'a> Expansion<'a> {
                 scope,
                 params,
                 selected,
-                &BTreeSet::new(),
+                &block.cli_params,
                 state,
             )?
             .0;

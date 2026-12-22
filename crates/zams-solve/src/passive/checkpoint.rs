@@ -174,7 +174,7 @@ impl Channel {
         s.core = History::decode(r, ports, time)?;
         if let Some((td, tail)) = s.model.delay_window() {
             if !launch_events {
-                // ecc83ce saved end-left and start-right waves, but no event
+                // Legacy records saved end-left and start-right waves, but no event
                 // queues. Rebuild jumps at their exact launches. Retain each
                 // in-flight endpoint as a potential continuous corner.
                 let mut corners = VecDeque::new();

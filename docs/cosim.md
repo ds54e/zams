@@ -297,9 +297,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.14.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.15.0
   with:
-    version: v0.14.0
+    version: v0.15.0
     cosim-runners: 'true'
 ```
 
@@ -310,9 +310,10 @@ checks `zams-xezim -V` when the archive includes Xezim.
 The optional `sha256` input pins the CLI archive. If a tag has no companion
 archive, leave the option off and build the runners from source.
 
-The [release workflow](../.github/workflows/release.yml) builds Veryl with
-Rust 1.100.0 and Celox with Rust 1.100.1. Release maintainers can set the
-repository variable `RELEASE_COSIM_RUNNERS` to `false` for a CLI-only release.
+The [release workflow](../.github/workflows/release.yml) builds the Veryl runner with
+Rust 1.100.0 and `zams-celox-cosim` with Celox `0.17.0` and Rust 1.100.1.
+For a CLI-only release, maintainers can set the repository variable
+`RELEASE_COSIM_RUNNERS` to `false`.
 
 ## Build from source
 

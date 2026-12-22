@@ -79,6 +79,7 @@ fn frequency_grid(
             )?;
         }
         if spectre.is_none() {
+            crate::limits::frequency(card)?;
             return Ok(card.frequencies()?);
         }
         let mut points = Vec::new();
@@ -127,6 +128,7 @@ fn frequency_grid(
 }
 pub(crate) fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Result<Vec<f64>> {
     let mut frequencies = Vec::new();
+    crate::limits::points("frequency sweep", usize::try_from(points)?)?;
     frequencies.try_reserve_exact(usize::try_from(points)?)?;
     for i in 0..points {
         let hz = if i == 0 {

@@ -3,8 +3,9 @@ resolver = "2"
 
 [package]
 name = "zams-cosim-celox"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 description = "Celox SystemVerilog and Veryl backend for Zams co-simulation"
 
@@ -14,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 zams-cosim-runner-core = { path = "../zams-cosim-runner-core" }
-celox = "=0.16.1"
-celox-sv-syntax = "=0.16.1"
+celox = "=0.17.0"
+celox-sv-syntax = "=0.17.0"
 veryl-metadata = "=0.23.0"
 blake3 = "1"
 

@@ -7,7 +7,7 @@ use std::process::Command;
 use std::{env, thread};
 
 const HELP: &str =
-    "Usage: zams pvt sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
+    "Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
@@ -19,7 +19,10 @@ pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
 K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
-Each corner deck sets its model cards, supply and temperature. Remaining options
+--temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
+--set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
+For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
@@ -55,10 +58,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let mut args = args.into_iter();
-    let analysis = args
-        .next()
-        .filter(|s| matches!(s.as_str(), "sim" | "pss"))
-        .ok_or("pvt requires sim or pss")?;
+    let analysis = if args.as_slice().first().is_some_and(|a| a.starts_with("--")) {
+        "sim".to_owned()
+    } else {
+        args.next()
+            .filter(|s| matches!(s.as_str(), "sim" | "pss"))
+            .ok_or("pvt requires sim or pss")?
+    };
     if matches!(
         args.as_slice().first().map(String::as_str),
         Some("--help" | "-h")
@@ -127,6 +133,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if corners.is_empty() {
         return Err("pvt requires at least one --corner".into());
     }
+    // Bound the Cartesian product before replicating common options per corner.
+    let mut temperatures = 0usize;
+    let mut points = corners.len();
+    for (key, value) in &common {
+        match key.as_str() {
+            "--temp" => temperatures += value.split(',').count(),
+            "--set" | "--vctrl" => points = points.saturating_mul(value.split(',').count()),
+            _ => {}
+        }
+    }
+    crate::limits::points("PVT sweep", points.saturating_mul(temperatures.max(1)))?;
     let corners: Vec<_> = corners
         .into_iter()
         .map(|(name, file)| {
@@ -340,14 +357,22 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     for corner in corners {
         // Select the same transient sweep as the child. Other Spectre
         // analyses can have independent axes in the same corner file.
-        let cards = crate::cards::Cards::load_with_line_meters(
+        let mut cards = crate::cards::Cards::load_with_line_meters(
             Path::new(&corner.file),
             false,
             Some("tran"),
             false,
         )?;
+        let mut flags = BTreeMap::new();
+        for (key, value) in &corner.options {
+            if matches!(key.as_str(), "--temp" | "--set") {
+                crate::collect_override(&mut flags, key.clone(), value);
+            } else {
+                flags.insert(key.clone(), value.clone());
+            }
+        }
+        crate::deck::apply_overrides(&mut cards, &flags)?;
         if analysis == "sim" && cards.control.present {
-            let mut flags: BTreeMap<_, _> = corner.options.iter().cloned().collect();
             flags.insert("--netlist".into(), corner.file.clone());
             let control = crate::sim::control::requests(&cards, &flags)?;
             // An explicit raw output was already registered above and

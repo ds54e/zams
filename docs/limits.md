@@ -1,5 +1,17 @@
 # Simulation limits
 
+## Pre-allocation point limits
+
+The CLI checks sweep sizes before allocating the corresponding grids.
+
+- A sweep may contain up to `1_000_000` points. For a deck sweep, multiply
+  the axis lengths within each case and add the counts for the base deck and
+  all `.alter` cases. The same limit applies to explicit DC lists, nested DC
+  sweeps, frequency sweeps and Monte Carlo runs across corners.
+- The `.tran` limit is `100_000_000` points, measured as stop time divided
+  by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
+  The CLI rejects `.tran 1p 200u` before simulation.
+
 ## v0.11.0 performance and accuracy
 
 The [B01 benchmark](../README.md#benchmarks) measures four conversions on
@@ -7,8 +19,8 @@ one idle EX44. Single-rate reduced Newton peaked at **15.1×** (39.18 s on
 six P-cores) against `ngspice-47` KLU 1T (591.49 s). More threads took
 longer. The `0.0 LSB` comparison covers five ADC samples against ngspice.
 The `0 ULP` comparison covers complete Zams waveforms across thread counts.
-The **20×** target (`≤ 29.57 s`) moves to v0.15.0 asynchronous multi-rate
-FastSPICE, conditional on a [GO from the real B01 CCC activity profiler](roadmap.md#v0150-b01-profiler-decision).
+The **20×** target (`≤ 29.57 s`) from the
+[earlier profiling proposal](roadmap.md#v0150-b01-profiler-decision) remains open.
 
 The 18 decks in [`tests/pdk_qual/`](../tests/pdk_qual) are an **offline
 built-in-device smoke pack**. They provide no foundry qualification.
@@ -17,12 +29,18 @@ The [foundry tests](pdk_qualification.md) use `v012_pdk_matrix` for the
 design cases across three PDKs (**720/720**, zero skips in v0.12.0), plus
 `silicon_corpus` for circuit comparisons.
 
-## Experimental previews in v0.11.0
+<a id="experimental-previews-in-v0110"></a>
 
-- [`zams check --incremental`](incremental_ams.md) reuses a transient
-  prefix. Restoring an MX disk checkpoint can leave the limiter in a
-  different state from a cold run. Use `--verify-cold` to compare results.
-  Matching limiter state is planned for v0.15.0 alongside coupled `cosim --incremental`.
+## Incremental simulation and checkpoint limits
+
+- In v0.15.0, [incremental AMS](incremental_ams.md) restores the MX step
+  limiter and pending damping decision from disk. The restored trajectory
+  matches the uninterrupted run at `0 ULP` in the limiter tests. Regenerate
+  older checkpoints that lack this history before relying on exact continuation.
+- `zams cosim --incremental` reuses one coupled prefix checkpoint. The
+  digital peer still replays from zero. Edits to the deck, SV sources, Veryl
+  project sources or connection map invalidate the prefix. Use `--verify-cold`
+  for an independent comparison.
 - [Checkpointed transient sensitivities](sens_checkpointed.md) use a fixed
   time grid and a terminal voltage objective. Run
   `zams sens --netlist ladder.sp --checkpoints 4` to use the deck's

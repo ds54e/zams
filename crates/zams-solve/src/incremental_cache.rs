@@ -338,14 +338,12 @@ fn encode_policy(sim: &Simulator, w: &mut Encoder) -> Result<()> {
         w.floats(&[]);
     }
     // Process-level solver overrides must remain fixed for the run.
-    // These controllers retain history that disk checkpoints omit. Binding
-    // the flag alone cannot reproduce that history after a prefix restore.
-    const UNSAVED_CONTROLLERS: [&str; 3] = [
+    // MXCTRL01 carries ladder and predicted-crossing memory. Continue to
+    // reject the experimental calibrated Gear controller.
+    for name in [
         "ZAMS_MX_LADDER_HYST",
         "ZAMS_MX_PROACTIVE_DAMP",
         "ZAMS_MX_CAL_GEAR",
-    ];
-    for name in UNSAVED_CONTROLLERS.into_iter().chain([
         "ZAMS_MX_PRED_GEAR",
         "ZAMS_MX_SOFT_CROSSING",
         "ZAMS_MX_CHARGE_TRTOL_MULT",
@@ -364,9 +362,9 @@ fn encode_policy(sim: &Simulator, w: &mut Encoder) -> Result<()> {
         "ZAMS_OSDI_BATCH",
         "ZAMS_EXPERIMENTAL_ANCHOR",
         "ZAMS_TRAL_LOCAL_WAKE",
-    ]) {
+    ] {
         let value = std::env::var_os(name);
-        if UNSAVED_CONTROLLERS.contains(&name) && value.as_deref() == Some("1".as_ref()) {
+        if name == "ZAMS_MX_CAL_GEAR" && value.as_deref() == Some("1".as_ref()) {
             return Err(error(format!(
                 "incremental cache does not support {name}=1: controller history is not serialized"
             )));
@@ -544,6 +542,7 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
             w.word(slot as u64);
         }
         w.floats(&[recipe.temp_c, recipe.gmin]);
+        w.floats(&recipe.sim_tolerances);
         w.optional_float(recipe.tnom_c);
         w.word(recipe.inputs.numeric.len() as u64);
         for (name, bits) in &recipe.inputs.numeric {
@@ -1206,35 +1205,8 @@ impl PrefixCacheStore {
     }
 
     fn install(sim: &mut Simulator, time: f64, entry: PrefixCacheEntry) -> Result<bool> {
-        // Ask the disk writer for its actual versioned identity. Portable
-        // in-memory checkpoints have a size limit and exclude delay lines.
-        let mut template = Vec::new();
-        sim.save_analog(&mut template)?;
-        let Some(destination) = template
-            .strip_prefix(Simulator::ANALOG_CHECKPOINT_MAGIC)
-            .and_then(|p| p.first_chunk::<16>())
-        else {
-            return Ok(false);
-        };
-        let mut image = entry.checkpoint;
-        let Some((body, tail)) = image.split_last_chunk_mut::<8>() else {
-            return Ok(false);
-        };
-        let Some((header, _)) = body.split_first_chunk_mut::<48>() else {
-            return Ok(false);
-        };
-        if entry.time.to_bits() != time.to_bits() || header[8..16] != destination[..8] {
-            return Ok(false);
-        }
-        // The ordinary ZAMSCKP parameter word includes the entire future.
-        // Only after verifying the entry SHA, original disk checksum, time,
-        // layout and destination prefix identity, rebind that one word in
-        // the private copy. The disk reader still validates every section.
-        if header[16..24] != destination[8..] {
-            header[16..24].copy_from_slice(&destination[8..]);
-            tail.copy_from_slice(&fnv1a(FNV_OFFSET, body).to_le_bytes());
-        }
-        Ok(sim.restart_analog(image.as_slice()).is_ok())
+        Ok(entry.time.to_bits() == time.to_bits()
+            && sim.restart_verified_prefix(&entry.checkpoint).is_ok())
     }
 }
 

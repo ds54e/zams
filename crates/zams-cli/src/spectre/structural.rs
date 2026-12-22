@@ -339,6 +339,7 @@ impl Source<'_> {
         let count = inner
             .checked_mul(rows.as_ref().map_or(1, |r| r.rows.len()))
             .ok_or("row sweep size overflow")?;
+        crate::limits::points("Spectre sweep", count)?;
         let mut plots = Vec::<Plot>::new();
         let mut paths = BTreeMap::new();
         for point in 0..count {

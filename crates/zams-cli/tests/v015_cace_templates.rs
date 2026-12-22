@@ -1,6 +1,8 @@
 //! Offline CACE datasheet and batch export checks.
 #![forbid(unsafe_code)]
 
+#[path = "support/cace_limits.rs"]
+mod cace_limits;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -203,17 +205,15 @@ fn ota_wrdata_and_measurements_match_at_zero_ulp() {
                 assert_eq!(samples[0][0], 1.0);
                 assert_eq!(samples[rows - 1][0], 1e8);
                 assert!((samples[0][1] - 1000.0).abs() < 0.01);
-                assert!((measure("dc_gain") - 60.0).abs() < 0.01);
+                assert!(cace_limits::gain_ok(measure("dc_gain")));
                 assert!((measure("phase_margin") - 90.0).abs() < 0.1);
-                // For a dominant pole, GBW is approximately gm / (2 pi C).
-                let gbw = 1e-3 / (std::f64::consts::TAU * 10e-12);
-                assert!((measure("gbw") / gbw - 1.0).abs() < 0.002);
+                assert!(cace_limits::gbw_ok(measure("gbw")));
             }
             "sim" => {
                 let last = &samples[rows - 1];
                 assert_eq!(samples[0][1], 0.0);
                 assert!((last[0] - 60e-6).abs() < 1e-15);
-                assert!((last[1] - 0.1).abs() < 0.001);
+                assert!(cace_limits::settled_ok(last[1]));
                 assert_eq!(last[1].to_bits(), measure("settled").to_bits());
                 assert!(samples.iter().all(|row| row[2] == -50e-6));
             }

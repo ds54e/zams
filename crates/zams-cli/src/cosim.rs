@@ -9,6 +9,7 @@ mod event_tests;
 mod filelist;
 pub(super) mod help;
 mod ie_report;
+mod incremental;
 mod io;
 mod islands;
 mod jitter;
@@ -1418,7 +1419,9 @@ fn configure(
     Ok(config)
 }
 
-const DECK_FLAGS: [&str; 6] = [
+const DECK_FLAGS: [&str; 8] = [
+    "--set",
+    "--temp",
     "--config",
     "--osdi",
     "--parasitics",
@@ -1730,6 +1733,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--min-pulse-ps",
         "--threads",
         "--restore",
+        "--incremental",
+        "--incremental-dir",
+        "--prefix-time",
+        "--verify-cold",
     ];
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
@@ -1739,6 +1746,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut definitions = Vec::new();
     let save = checkpoint::save_option(&mut args)?;
     let mut include_dirs = Vec::new();
+    let args = args.into_iter().flat_map(|arg| {
+        let switch = matches!(arg.as_str(), "--incremental" | "--verify-cold");
+        std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
+    });
     let Some(mut flags) = parse_flags_with_inputs(
         args,
         &options,
@@ -1760,6 +1771,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
+    incremental::validate(&flags, save.is_some())?;
     for (alias, key) in [
         ("--wave", "--wave-out"),
         ("--vcd", "--vcd-out"),
@@ -1823,10 +1835,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if !flags.contains_key("--no-wave") {
         session.check_wave_grid()?;
     }
-    let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
-    let recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
-    let runner = session.prepare_sv(&flags, &include_dirs)?;
-    let scalars = session.run(&runner, trial, Some(recording))?;
+    let scalars = if flags.contains_key("--incremental") {
+        incremental::run(&session, &decks, &flags, &include_dirs, profile)?
+    } else {
+        let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
+        let mut recording =
+            CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
+        let runner = session.prepare_sv(&flags, &include_dirs)?;
+        session.run(&runner, trial, Some(&mut recording))?
+    };
     write_scalars(&mut std::io::stdout().lock(), scalars.values)
 }
 
@@ -2162,7 +2179,7 @@ impl Session {
         &self,
         runner: &PreparedSv,
         mut trial: Trial<'_>,
-        recording: Option<CliRecording>,
+        recording: Option<&mut CliRecording>,
     ) -> Result<TrialResult> {
         let mut floor = None;
         if let Some(circuit) = trial.floor.take() {
@@ -2192,10 +2209,17 @@ impl Session {
     }
 }
 
+enum RecordingMode {
+    Publish,
+    Stage(Option<Vec<u8>>),
+    Verify,
+}
+
 pub(crate) struct CliRecording {
     files: Option<output::Recordings>,
     save: Option<checkpoint::Save>,
     profile: Option<Profile>,
+    mode: RecordingMode,
 }
 
 impl CliRecording {
@@ -2233,6 +2257,11 @@ impl CliRecording {
             files,
             save,
             profile: Some(profile),
+            mode: if flags.contains_key("--incremental") {
+                RecordingMode::Stage(flags.contains_key("--verify-cold").then(Vec::new))
+            } else {
+                RecordingMode::Publish
+            },
         })
     }
 }
@@ -2362,7 +2391,7 @@ fn exchange(
     session: &Session,
     runner: &PreparedSv,
     trial: Trial,
-    mut recording: Option<CliRecording>,
+    mut recording: Option<&mut CliRecording>,
     floor_only: bool,
 ) -> Result<TrialResult> {
     let Session {
@@ -2408,10 +2437,13 @@ fn exchange(
     };
     let mut discard = std::io::sink();
     let mut stdout = std::io::stdout();
-    let out: &mut dyn Write = if recording.is_some() {
-        &mut stdout
-    } else {
-        &mut discard
+    // Keep each attempt private so a divergent replay cannot leak output
+    // into the retry, and a failed cold check never reports staged hashes.
+    let mut staged = Vec::new();
+    let out: &mut dyn Write = match recording.as_ref().map(|r| &r.mode) {
+        Some(RecordingMode::Stage(Some(_))) => &mut staged,
+        Some(RecordingMode::Publish | RecordingMode::Stage(None)) => &mut stdout,
+        Some(RecordingMode::Verify) | None => &mut discard,
     };
     out.write_all(&std::mem::take(&mut circuit.island_report))?;
     if replay.is_none() {
@@ -2772,7 +2804,12 @@ fn exchange(
                             .ok_or("missing checkpoint event path")?,
                     },
                 )?;
-                eprintln!("saved cosim checkpoint at {}", quantum.display(tick));
+                if recording
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.mode, RecordingMode::Publish))
+                {
+                    eprintln!("saved cosim checkpoint at {}", quantum.display(tick));
+                }
             }
             // The cut marker belongs only on the live VPI socket, never in the journal.
             if mute && replay.is_some() {
@@ -2865,14 +2902,10 @@ fn exchange(
         .into());
     }
     if replay.is_some() {
-        return Err(format!(
-            "{}: {}",
-            checkpoint::DIVERGED,
-            result.err().map_or_else(
-                || "SV stopped before the checkpoint".into(),
-                |e| e.to_string()
-            )
-        )
+        return Err(checkpoint::Diverged(result.err().map_or_else(
+            || "SV stopped before the checkpoint".into(),
+            |e| e.to_string(),
+        ))
         .into());
     }
     result?;
@@ -2907,10 +2940,12 @@ fn exchange(
     let Some(recording) = recording else {
         return Ok(scalars);
     };
-    if let Some(files) = recording.files {
+    if recording.files.is_some() {
         wave.ok_or("missing recording wave")?.finish()?;
         log.out.take().ok_or("missing event log")?.flush()?;
-        files.publish()?;
+        if matches!(recording.mode, RecordingMode::Publish) {
+            recording.files.take().unwrap().publish()?;
+        }
     }
     profile.report(out)?;
     if map.udn != 0 {
@@ -2986,6 +3021,9 @@ fn exchange(
         scalars.trajectory_hash
     )?;
     writeln!(out, "event_log_hash={:016x}", scalars.event_hash)?;
+    if let RecordingMode::Stage(Some(buffer)) = &mut recording.mode {
+        *buffer = staged;
+    }
     Ok(scalars)
 }
 

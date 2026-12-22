@@ -154,7 +154,9 @@ pub(crate) fn parse_flags_with_inputs(
                 .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-h")
                 .ok_or_else(|| format!("missing value for {flag}"))?
         };
-        if flag == "--osdi" {
+        if matches!(flag.as_str(), "--set" | "--temp") {
+            collect_override(&mut flags, flag, &value);
+        } else if flag == "--osdi" {
             let libraries = flags.entry(flag).or_insert_with(String::new);
             for path in value.split(',').map(str::trim) {
                 if path.is_empty() {
@@ -170,6 +172,16 @@ pub(crate) fn parse_flags_with_inputs(
         }
     }
     Ok(Some(flags))
+}
+
+// A NUL cannot occur in argv. Preserve assignment order and comma lists.
+pub(crate) fn collect_override(flags: &mut BTreeMap<String, String>, flag: String, value: &str) {
+    let separator = if flag == "--temp" { ',' } else { '\0' };
+    let values = flags.entry(flag).or_default();
+    if !values.is_empty() {
+        values.push(separator);
+    }
+    values.push_str(value);
 }
 
 // Resolve the parent even for a destination that has not been created yet.

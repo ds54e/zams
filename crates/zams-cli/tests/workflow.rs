@@ -449,7 +449,7 @@ fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
 #[test]
 fn restart_opens_legacy_segmented_and_pure_delay_lines_before_fresh_initialization() {
     let f = Fixture::new();
-    // ecc83ce, --save-at 1e-12, both transmitted waves still in flight.
+    // Saved with --save-at 1e-12, both transmitted waves still in flight.
     fs::write(
         f.0.join("bench.sp"),
         "Legacy mixed line restart
@@ -504,7 +504,7 @@ fn restart_checks_legacy_typed_fingerprint_against_the_bound_law() {
         "--restart",
         "state",
     ];
-    // 9a094ef saved MODEL with --save-at 2e-9.
+    // Legacy writer saved MODEL with --save-at 2e-9.
     let suffix = check_legacy_restart(&f, &args, include_str!("data/9a094ef-restart.hex"));
     assert_eq!(suffix.lines().count(), 3);
     for row in suffix.lines().skip(1) {

@@ -138,6 +138,7 @@ fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<
     // AcSweep uses the absolute log span for the interval count and snaps
     // aligned stops. Reuse its ascending grid for sizing and validation.
     let sweep = crate::rf::sweep(scale, density, start.min(stop), start.max(stop))?;
+    crate::limits::frequency(sweep)?;
     let mut values = sweep.frequencies()?;
     if start <= stop {
         return Ok(values);
@@ -219,6 +220,7 @@ fn scalar_axis(
                     (stop - start) / steps as f64
                 }
             };
+            crate::limits::points("Spectre sweep", crate::limits::linear(start, stop, step))?;
             DcSweep {
                 source: String::new(),
                 start,

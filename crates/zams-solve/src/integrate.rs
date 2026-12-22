@@ -6764,7 +6764,7 @@ mod tests {
         let mx = Some(crate::ReducedPreset::Mx {
             reference_max_step: 2.5e-7,
         });
-        // Accepted time and state hashes from ce389fda, before hysteresis.
+        // Accepted time and state hashes before hysteresis.
         for (preset, baseline) in [
             (mx, 0xb37f4ee42e9e21fb),
             (Some(crate::ReducedPreset::Ax), 0xb37f4ee42e9e21fb),
@@ -6905,8 +6905,9 @@ mod tests {
             assert_eq!(trace(&mut sim)?, expected);
             sim.restore(&mark)?;
             sim.restart_analog(&bytes[..])?;
-            assert!(sim.controller.charge_history.mx.dominant.is_none());
+            assert_eq!(sim.controller.charge_history.mx.dominant.is_some(), enabled);
             assert!(sim.scratch.accepted_dd3.is_empty());
+            assert_eq!(trace(&mut sim)?, expected);
             assert_eq!(reference.get_or_insert_with(|| expected.clone()), &expected);
         }
         Ok(())
@@ -8724,6 +8725,7 @@ R1 zero 0 1k
             static LIMITER: OnceLock<PathBuf> = OnceLock::new();
             static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
             static TIME_CHARGE: OnceLock<PathBuf> = OnceLock::new();
+            static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
             static SERIES2: OnceLock<PathBuf> = OnceLock::new();
             let path = match name {
                 "tnom" => &RESISTOR,
@@ -8731,6 +8733,7 @@ R1 zero 0 1k
                 "quadratic" => &QUADRATIC,
                 "time_charge" => &TIME_CHARGE,
                 "series2" => &SERIES2,
+                "simparam" => &SIMPARAM,
                 _ => panic!("unknown mock model {name}"),
             };
             let lib = path

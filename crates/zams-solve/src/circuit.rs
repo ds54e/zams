@@ -1054,6 +1054,8 @@ impl CircuitBuilder {
         self.sens_devices.reserve(counts.elements - counts.bjts);
     }
 
+    const DEFAULT_NEWTON_TOLERANCES: [f64; 3] = [1e-4, 1e-12, 1e-6];
+
     pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
         if ![reltol, abstol, vntol]
             .iter()
@@ -2121,6 +2123,7 @@ impl CircuitBuilder {
         if let Some(e) = self.invalid_device {
             return Err(e);
         }
+        self.sync_osdi_tolerances()?;
         self.validate_mutual()?;
         self.stamp_stiff_links();
         for (name, value, source) in std::mem::take(&mut self.initial_conditions) {
@@ -2554,7 +2557,7 @@ impl CircuitBuilder {
             norton_ports: self.norton_ports,
             rf_ports: self.rf_ports,
             gmin: self.gmin.unwrap_or(1e-12),
-            tolerances: self.tolerances.unwrap_or([1e-4, 1e-12, 1e-6]),
+            tolerances: self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES),
             // SPICE decks supply VNTOL here. Bare builders without a
             // tolerance declaration retain the historical 1 pV resolution
             // so replay of their flux histories remains bit-exact.
@@ -2699,6 +2702,7 @@ impl CircuitBuilder {
             fast_solve,
         );
         let circuit = Circuit {
+            dcop_cache: None,
             line_history,
             active_clamps: None,
             tight_initial_dc: false,
@@ -2990,6 +2994,7 @@ pub enum ReducedPreset {
 
 #[derive(Clone, Debug)]
 pub struct Circuit {
+    dcop_cache: Option<DcopCache>,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
@@ -7030,7 +7035,8 @@ pub struct DcSteps {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DcStats {
     pub steps: DcSteps,
-    /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength, 5 for SCC.
+    /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
+    /// 5 for SCC, 6 for the final nested zero-source ramp.
     pub stage: usize,
     /// Index of the accepted homotopy worker, when direct Newton needed recovery.
     pub portfolio_index: Option<usize>,
@@ -17302,6 +17308,34 @@ mod decomposition_tests {
         assert!(report.metrics.reused_factor);
         assert!(report.balance.unwrap().flow[out.0].abs() > c.current_tolerance());
         assert_eq!(c.newton_timing().osdi_newton_evals, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn late_newton_tolerances_reach_native_setup_and_worker_replays() -> Result<()> {
+        let mut builder = CircuitBuilder::with_mock_model("simparam")?;
+        let out = builder.node("out");
+        builder.current(GROUND, out, Source::Dc(2.));
+        for key in ["abstol", "vntol"] {
+            builder.add_osdi_instance(
+                "simparam",
+                &[],
+                &[("key".into(), key.into())],
+                &[],
+                &[out, GROUND],
+                27.,
+            )?;
+        }
+        let (abstol, vntol) = (2.5e-14, 3.75e-8);
+        builder.set_newton_tolerances(1e-4, abstol, vntol)?;
+        let circuit = builder.build()?;
+        for c in [circuit.worker_clone()?, circuit] {
+            let bias = c.dc(0., &Backend::Sparse)?;
+            for (i, expected) in [abstol, vntol].into_iter().enumerate() {
+                let [value] = c.dc_opvars(i, &bias, ["value"])?;
+                assert_eq!(value.map(f64::to_bits), Some(expected.to_bits()));
+            }
+        }
         Ok(())
     }
 

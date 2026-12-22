@@ -173,7 +173,7 @@ fn twenty_workers_and_one_worker_agree_across_block_cuts() {
 
 #[test]
 fn large_rc_ladders_match_uncached_reductions() {
-    // Output bits from 5dae93d0. The series RC at port 1 forces four retries.
+    // Baseline output bits. The series RC at port 1 forces four retries.
     for (nodes, eliminated, expected) in [
         (50_000, 43_747, 0x7144_7fac_fbfc_de2a),
         (100_000, 87_499, 0xbe1c_f9fc_433b_1146),

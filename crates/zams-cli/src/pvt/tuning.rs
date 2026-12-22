@@ -12,6 +12,8 @@ fn parse(corner: &super::Corner) -> Result<BTreeMap<String, String>> {
         corner.args().cloned(),
         &[
             "--threads",
+            "--temp",
+            "--set",
             "--probe",
             "--start",
             "--period",

@@ -283,6 +283,7 @@ fn grid(
             n.checked_mul(p.template.point_count())
                 .ok_or("cosim sweep point count overflow")
         })?;
+        crate::limits::trials(points, mc.map_or(1, |(runs, _)| runs))?;
         let axes: Vec<_> = plans
             .iter()
             .flat_map(|(name, plan)| {
@@ -333,7 +334,8 @@ pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
         &[],
         Some((runs, &distribution)),
         |batch, point, decks, table| batch.trials(point, decks, table, &spool, &distribution, runs),
-    )
+    )?;
+    spool.status()
 }
 
 /// A standalone sweep evaluates the same die as ordinary cosim at every corner.

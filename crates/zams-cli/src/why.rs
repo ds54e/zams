@@ -268,6 +268,9 @@ fn inspect(
     }
     let sweep_dc = live && analysis == ConstraintAnalysis::Dc && time.is_none();
     if sweep_dc {
+        if let Some(sweep) = &deck.dc {
+            crate::limits::dc(sweep, deck.dc2.as_ref())?;
+        }
         deck.set_dc_start()?;
     }
     let builder = deck.base_builder(&deck.base, None)?;

@@ -252,6 +252,22 @@ fn plain_sv_and_mixed_checkpoints_keep_the_w1_identity() {
 }
 
 #[test]
+fn repeated_sv_paths_preserve_compilation_order_and_checkpoint_identity() {
+    for (args, repeated) in [
+        ("-s Word split.sv ports.sv", "split.sv"),
+        ("-s Word include.sv", "include.sv"),
+        (SV_TOP, "--sv-source mixed.sv"),
+    ] {
+        let commands = "step\nsave_state\n";
+        assert_eq!(
+            run_v1(&format!("{args} {repeated}"), commands),
+            run_v1(args, commands),
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn native_preprocessing_handles_relative_includes_builtins_and_options() {
     assert_eq!(run_v1("-s Word include.sv", "step a=9\n"), "outputs y=9\n");
     assert_eq!(

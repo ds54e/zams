@@ -48,8 +48,17 @@ pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Op
     Some(format!("cyclic include or .lib: {trace}"))
 }
 
+// Keep CLI assignments separate until the active deck has established
+// which names are parameters and which bare steps belong to sources.
+pub(crate) struct ParameterOverride {
+    pub name: String,
+    pub initial: f64,
+    pub card: SpiceLine,
+}
+
 #[derive(Default)]
 pub struct Cards {
+    pub(crate) sets: Vec<ParameterOverride>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,

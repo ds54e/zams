@@ -20,6 +20,7 @@ fn visit(
     sample: impl Fn(usize) -> f64,
     mut emit: impl FnMut(f64) -> Result<()>,
 ) -> Result<()> {
+    crate::limits::points("frequency sweep", count)?;
     let mut previous = None;
     for index in 0..count {
         let value = sample(index);
@@ -89,6 +90,7 @@ pub(super) fn frequencies(
             if *step <= 0. {
                 return Err("frequency step must be positive".into());
             }
+            crate::limits::points("frequency sweep", crate::limits::linear(start, stop, *step))?;
             DcSweep {
                 source: String::new(),
                 start,
@@ -125,13 +127,8 @@ pub(super) fn frequencies(
             } else {
                 std::f64::consts::LN_2
             };
-            let relative = (stop - start) / start;
-            let span = if relative.is_finite() {
-                relative.ln_1p()
-            } else {
-                stop.ln() - start.ln()
-            };
-            let (n, aligned) = intervals(span / base * points as f64)?;
+            let span = crate::limits::log_span(start, stop, points as f64, base);
+            let (n, aligned) = intervals(span)?;
             visit(
                 n + 1,
                 |i| {

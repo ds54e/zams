@@ -1149,7 +1149,7 @@ fn legacy_pretty_debug_fingerprint_binds_the_law() {
     let ir = compile("I(a) <+ V(a);");
     let moved = compile("\n    I(a)   <+ V(a);");
     let changed = compile("I(a) <+ -V(a);");
-    // FNV over the pretty Debug lines hashed by the 9a094ef writer.
+    // FNV over the pretty Debug lines hashed by the legacy writer.
     let legacy = 0x5867_6391_c60e_ef36;
     assert_eq!(ir.legacy_fingerprint(), legacy);
     assert_eq!(moved.legacy_fingerprint(), legacy);

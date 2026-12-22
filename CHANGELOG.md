@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.15.0] - 2026-12-22
+
+### Characterization & PVT
+
+- Use `--corner`, `--temp` and `--set` together to override deck settings and sweep process, temperature and parameters. Before allocation, the CLI limits sweep grids to `1_000_000` points across all `.alter` cases and `.tran` to `100_000_000` points.
+- `zams mc --min-yield PCT` reports results and exits nonzero if the percentage of runs meeting all specifications falls below the threshold at any corner.
+- Run `cargo test -p zams-cli --test v015_characterization_and_teeth teeth` to verify that measurement and yield checks detect ±5% changes to inputs and components. The tests include the SKY130 OTA from the [CACE signoff templates](integrations/cace/) shipped in v0.14.0.
+
+### Solver & OSDI Improvements
+
+- Within a `BatchPlan`, `DcopCache` shares a DC operating point across non-transient steady-state and small-signal analyses while bias inputs match. Changes to sources, parameters or temperature trigger a fresh solve. Batch results match independent runs at `0 ULP`.
+- If all standard DC attempts fail, nested zero-source homotopy ramps independent sources from zero, removes temporary shunts at each step and verifies the final residual.
+- OSDI models can read seven additional `$simparam` keys — `gdev`, `scale`, `shrink`, `abstol`, `vntol`, `imax` and `pnjmaxi`. During setup and evaluation, `gmin` and its alias `gdev`, `tnom`, `abstol` and `vntol` track circuit options. The fixed defaults are `scale=1.0`, `shrink=0.0`, `imax=1.0` and `pnjmaxi=1.0`.
+
+### Incremental Mixed-Signal & Celox 0.17.0
+
+- MX disk checkpoints preserve limiter history. Tests confirmed `0 ULP` difference from an uninterrupted run at every accepted step after restore.
+- [`zams cosim --incremental`](docs/incremental_ams.md#reuse-a-coupled-boundary) reuses a coupled prefix checkpoint by replaying digital exchanges and restoring the analog state. Use `--verify-cold` to compare against a fresh run.
+- Upgraded `zams-celox-cosim` to **Celox `0.17.0`**.
+
 ## [0.14.0] - 2026-12-22
 
 ### Real-circuit open-PDK corpus I

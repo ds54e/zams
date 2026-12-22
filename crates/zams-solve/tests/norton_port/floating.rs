@@ -226,7 +226,7 @@ fn checkpoint_distinguishes_the_return_and_preserves_explicit_ground_bytes() -> 
     }
     let image = floating.checkpoint()?;
     let before = grounded.checkpoint()?;
-    // Tick 4 from norton_port_with_ramp on a12d3bab, updated for the ZAMSCKP header.
+    // Tick 4 from norton_port_with_ramp, updated for the ZAMSCKP header.
     assert_eq!(before.as_bytes(), GROUNDED_ZAMSBRCKP1);
     let (v, i) = grounded.norton_port_readback(0, SLOT)?.unwrap();
     assert_eq!(

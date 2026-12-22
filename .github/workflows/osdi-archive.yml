@@ -12,7 +12,7 @@ on:
         description: Release version for the archive and manifest
         required: true
         type: string
-        default: v0.14.0
+        default: v0.15.0
       run_id:
         description: Actions run ID providing both prebuilt OSDI input artifacts
         required: true

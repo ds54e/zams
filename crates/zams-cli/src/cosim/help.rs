@@ -35,8 +35,14 @@ Recordings and results
   --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
   --save-at T_PS FILE             Save a new checkpoint at or after T_PS
   --restore FILE                  Resume from a saved checkpoint
+  --incremental                   Reuse a verified coupled prefix (single run)
+  --incremental-dir DIR           Cache directory (default .zams/cosim)
+  --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
+  --verify-cold                   Compare trajectory, recordings and scalars at 0 ULP
 
 Analog simulation and reporting
+  --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
+  --temp C[,C...]               Override SPICE temperature in degrees Celsius
   --sweep [--format csv|json]   Scalar results at each deck corner
   --islands [report]  --profile  --threads N (1..20)
   --max-step SEC  --errpreset liberal|moderate|conservative

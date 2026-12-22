@@ -49,6 +49,8 @@ With .option savecurrents, omitting --probe selects all available named branch c
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
                        Sources include diode KF, typed flicker_noise and pinned PSP103 (swgeo=1).
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE    Stamp a DSPF or SPEF RC extraction into the circuit
   --vams FILE          Compile and load a module instantiated by the deck
@@ -198,6 +200,8 @@ fn parse_sim_flags(
             "--noise-scale",
             "--parasitics",
             "--param-seed",
+            "--temp",
+            "--set",
             "--vams",
             "--typed-vams",
             "--top",

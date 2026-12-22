@@ -13,7 +13,16 @@ const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
 const MX_BYPASS: &[u8; 8] = b"MXBYPAS1";
 const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
+const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
+
+enum Restore {
+    Fresh,
+    Prepared,
+    // PrefixCacheStore verified all inputs through the cut. The full source
+    // schedule can differ, but MXBYPAS1 still checks the original header.
+    VerifiedPrefix,
+}
 
 impl Encoder {
     fn sample(&mut self, s: &ChargeSample) {
@@ -215,6 +224,27 @@ impl Simulator {
         }
         if self.reduced_step_control() {
             w.0.extend_from_slice(REDUCED_STEPS);
+            if let Some(crate::ReducedPreset::Mx { reference_max_step }) =
+                self.circuit.reduced_preset
+            {
+                // Samples alone cannot reconstruct a held ladder rung or a
+                // pending switch to Gear. Keep the legacy non-MX image intact.
+                let history = &c.charge_history;
+                w.0.extend_from_slice(MX_CONTROL);
+                w.float(reference_max_step);
+                w.flag(self.mx_ladder());
+                w.flag(*MX_PROACTIVE_DAMP);
+                w.float(history.mx.last_h);
+                w.flag(history.mx.dominant.is_some());
+                if let Some((row, score)) = history.mx.dominant {
+                    w.word(row as u64);
+                    w.float(score);
+                }
+                w.flag(history.crossing_h.is_some());
+                if let Some(h) = history.crossing_h {
+                    w.float(h);
+                }
+            }
         }
         w.word(context.len() as u64);
         w.0.extend_from_slice(context);
@@ -296,7 +326,7 @@ impl Simulator {
         input: impl Read,
     ) -> Result<(Self, Vec<u8>)> {
         let mut sim = Self::initialize(circuit, config, vec![], dc, false)?;
-        let context = sim.read_analog(input, false)?;
+        let context = sim.read_analog(input, Restore::Fresh)?;
         Ok((sim, context))
     }
 
@@ -308,22 +338,27 @@ impl Simulator {
 
     /// Restore the solver and return the caller-owned part of the verified image.
     pub fn restart_analog_with_context(&mut self, input: impl Read) -> Result<Vec<u8>> {
-        self.read_analog(input, true)
+        self.read_analog(input, Restore::Prepared)
     }
 
-    fn read_analog(&mut self, mut input: impl Read, prepared: bool) -> Result<Vec<u8>> {
+    fn read_analog(&mut self, mut input: impl Read, restore: Restore) -> Result<Vec<u8>> {
         let (cp, _) = self.disk_template()?;
         let mut bytes = Vec::new();
         input
             .read_to_end(&mut bytes)
             .map_err(|e| error(format!("reading analog checkpoint: {e}")))?;
-        self.read_disk(&bytes, prepared, cp, |_, context| Ok(context.to_vec()))
+        self.read_disk(&bytes, restore, cp, |_, context| Ok(context.to_vec()))
+    }
+
+    pub(crate) fn restart_verified_prefix(&mut self, bytes: &[u8]) -> Result<()> {
+        let (cp, _) = self.disk_template()?;
+        self.read_disk(bytes, Restore::VerifiedPrefix, cp, |_, _| Ok(()))
     }
 
     pub(crate) fn restore_bridge_group(&mut self, bytes: &[u8], ramps: &mut Decoder) -> Result<()> {
         let (cp, _) = self.capture_checkpoint(&[])?;
         let circuit = self.circuit.clone();
-        self.read_disk(bytes, true, cp, |cp, context| {
+        self.read_disk(bytes, Restore::Prepared, cp, |cp, context| {
             cp.decode_boundary(context, circuit.norton_ports(), ramps)
         })
     }
@@ -331,7 +366,7 @@ impl Simulator {
     fn read_disk<T>(
         &mut self,
         bytes: &[u8],
-        prepared: bool,
+        restore: Restore,
         mut cp: PortableCheckpoint,
         context: impl FnOnce(&mut PortableCheckpoint, &[u8]) -> Result<T>,
     ) -> Result<T> {
@@ -348,12 +383,14 @@ impl Simulator {
         if layout != cp.layout_hash || r.size()? != self.config.osdi_workers {
             return Err(error("analog checkpoint circuit or configuration mismatch"));
         }
-        let (mut circuit, launch_events) =
-            if params == cp.static_params_hash && (prepared || self.circuit.channels.is_empty()) {
-                (self.circuit.clone(), true)
-            } else {
-                self.historical_disk_circuit((layout, params), prepared)?
-            };
+        let prepared = !matches!(restore, Restore::Fresh);
+        let (mut circuit, launch_events) = if matches!(restore, Restore::VerifiedPrefix)
+            || (params == cp.static_params_hash && (prepared || self.circuit.channels.is_empty()))
+        {
+            (self.circuit.clone(), true)
+        } else {
+            self.historical_disk_circuit((layout, params), prepared)?
+        };
         cp.trajectory_hash = r.word()?;
         cp.time = r.float()?;
         cp.initial_dc = r.flag()?;
@@ -543,6 +580,39 @@ impl Simulator {
         }
         if let Some(rest) = reduced {
             r.0 = rest;
+        }
+        // Legacy images leave the defaults installed by charge_history.clear().
+        if let Some(rest) = r.0.strip_prefix(MX_CONTROL) {
+            r.0 = rest;
+            let Some(crate::ReducedPreset::Mx { reference_max_step }) = circuit.reduced_preset
+            else {
+                return Err(invalid());
+            };
+            if reduced.is_none()
+                || r.word()? != reference_max_step.to_bits()
+                || r.flag()? != self.mx_ladder()
+                || r.flag()? != *MX_PROACTIVE_DAMP
+            {
+                return Err(error("analog checkpoint MX configuration mismatch"));
+            }
+            let history = &mut c.charge_history;
+            history.mx.last_h = r.nonnegative()?;
+            if history.mx.last_h > cp.time || (!self.mx_ladder() && history.mx.last_h != 0.) {
+                return Err(invalid());
+            }
+            if r.flag()? {
+                let row = r.size()?;
+                if row >= storage || history.mx.last_h == 0. {
+                    return Err(invalid());
+                }
+                history.mx.dominant = Some((row, r.nonnegative()?));
+            }
+            if r.flag()? {
+                if !*MX_PROACTIVE_DAMP || !self.mx_adaptive_trap() || history.is_empty() {
+                    return Err(invalid());
+                }
+                history.crossing_h = Some(r.nonnegative()?);
+            }
         }
         let context_len = r.size()?;
         if r.0.len() != context_len

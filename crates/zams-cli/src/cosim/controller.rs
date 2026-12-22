@@ -310,6 +310,17 @@ fn source_args(
 }
 
 impl Controller {
+    // Veryl inputs follow all SV arguments, including for mixed designs.
+    // Use the resolved path so implicit project discovery is covered too.
+    pub(super) fn veryl_manifest(&self) -> Option<PathBuf> {
+        let path = PathBuf::from(self.source_args.last()?);
+        if path.is_dir() {
+            Some(path.join("Veryl.toml"))
+        } else {
+            path.ends_with("Veryl.toml").then_some(path)
+        }
+    }
+
     // The runner emits an ANSI declaration for ACMI inference. Only the
     // declaration is tokenized here, the runner executes the original sources.
     pub(super) fn interface(&self) -> Result<String> {

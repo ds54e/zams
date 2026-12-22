@@ -38,6 +38,19 @@ impl<'a> ScalarRequest<'a> {
             "dc" if deck.dc2.is_some() => return Err("scalar DC measurements require a single sweep axis; use .step for the outer source".into()),
             _ => {}
         }
+        // Reject an oversized nominal grid once, before scheduling trials.
+        // Individual draws still check their own grid when evaluated.
+        match analysis {
+            "dc" => {
+                if let Some(axis) = &deck.dc {
+                    crate::limits::dc(axis, None)?;
+                }
+            }
+            "ac" if !deck.grids.contains_key("ac") => {
+                crate::limits::frequency(deck.ac.ok_or("missing .ac")?)?;
+            }
+            _ => {}
+        }
         let mut hb = None;
         if analysis == "hb" {
             required(flags, "--probe")?;
@@ -230,6 +243,7 @@ impl<'a> ScalarRequest<'a> {
                         advance(Some(v), Some(deck.source_bias(&list.source, v)))?;
                     }
                 } else if let Some(sweep) = &deck.dc {
+                    crate::limits::dc(sweep, None)?;
                     for v in sweep.values()? {
                         advance(Some(v), Some(deck.source_bias(&sweep.source, v)))?;
                     }

@@ -175,6 +175,30 @@ fn identifier_or_probe_len(s: &str) -> usize {
     n
 }
 
+// Search expression operands without mistaking units, function names,
+// option keys or the nodes in V(...) and I(...) for parameters.
+pub(super) fn references_name(mut rest: &str, name: &str) -> bool {
+    while let Some(ch) = rest.chars().next() {
+        let n = if ch.is_ascii_digit() || ch == '.' {
+            numeric_token_len(rest)
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let n = identifier_or_probe_len(rest);
+            let tail = rest[n..].trim_start();
+            if rest[..n].eq_ignore_ascii_case(name)
+                && !tail.starts_with('(')
+                && (!tail.starts_with('=') || tail.starts_with("=="))
+            {
+                return true;
+            }
+            n
+        } else {
+            ch.len_utf8()
+        };
+        rest = &rest[n..];
+    }
+    false
+}
+
 pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Result<String> {
     use std::fmt::Write;
     let mut out = String::with_capacity(rest.len());

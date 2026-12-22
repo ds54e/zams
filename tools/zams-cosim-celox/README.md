@@ -1,7 +1,7 @@
 # Celox co-simulation runner
 
 `celox-cosim` runs zero-delay SystemVerilog and Veryl controllers with the
-Celox 0.16.1 native JIT or interpreter. The default, `--engine auto`, tries
+Celox 0.17.0 native JIT or interpreter. The default, `--engine auto`, tries
 native execution on supported targets and reports a build failure on stderr
 before retrying with the interpreter. See the
 [engine options](../../docs/cosim.md#choose-an-execution-engine) for target
@@ -37,7 +37,9 @@ are rejected.
 For SV and mixed designs, pass `-I DIR` or `--include-dir DIR` and
 `-D NAME[=VALUE]` or `--define NAME[=VALUE]` as needed. A bare definition
 expands to `1`. An ordered `-f FILE` may supply SV sources, `+incdir+` and
-`+define+`. See [SV preprocessing](../../docs/cosim.md#preprocess-systemverilog-with-celox)
+`+define+`. The runner reads each distinct SV source path once per compilation
+unit, in order of first appearance. It expands each `` `include `` at its point
+of use. See [SV preprocessing](../../docs/cosim.md#preprocess-systemverilog-with-celox)
 for search order and checkpoint identity.
 
 For a [mixed hierarchy](../../docs/cosim.md#combine-spice-veryl-and-systemverilog),

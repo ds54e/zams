@@ -767,6 +767,12 @@ impl Core {
                     .ok_or_else(|| error("cannot fingerprint native library contents"))?,
             );
             params.numbers(&[recipe.temp_c, recipe.gmin]);
+            // Older checkpoints always used the default OSDI tolerances,
+            // even when the solver itself had custom Newton tolerances.
+            if recipe.sim_tolerances != [1e-12, 1e-6] {
+                params.bytes(b"OSDI absolute tolerances");
+                params.numbers(&recipe.sim_tolerances);
+            }
             params.word(recipe.tnom_c.map_or(u64::MAX, f64::to_bits));
             params.word(recipe.inputs.numeric.len() as u64);
             for (name, bits) in &recipe.inputs.numeric {

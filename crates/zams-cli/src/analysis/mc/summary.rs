@@ -139,7 +139,8 @@ impl Samples {
         metrics: &[String],
         runs: u64,
         failed: u64,
-    ) -> Result<()> {
+        min_yield_pct: Option<f64>,
+    ) -> Result<u64> {
         if let Some(limit) = self.limits.iter().find(|limit| !limit.known) {
             return Err(format!("unknown --spec measurement {:?}", metrics[limit.column]).into());
         }
@@ -196,9 +197,13 @@ impl Samples {
             columns.extend(["passed".into(), "yield".into()]);
             fields.extend([Some(self.joint as f64), Some(self.joint as f64 / total)]);
         }
+        if let Some(target) = min_yield_pct {
+            columns.push("min_yield_pct".into());
+            fields.push(Some(target));
+        }
         table.columns = columns;
         table.numeric_row(fields);
-        Ok(())
+        Ok(self.joint)
     }
 }
 

@@ -1,3 +1,5 @@
+mod overrides;
+pub(crate) use overrides::apply_overrides;
 pub(crate) mod probe;
 mod sens_rc;
 pub(crate) use sens_rc::SensRc;
@@ -1049,6 +1051,7 @@ fn load_inputs_with(
     } else {
         load()?
     };
+    apply_overrides(&mut cards, flags)?;
     cards.hb_spectrum = analysis == Some("hb")
         && ![
             "--sens",
@@ -1136,6 +1139,7 @@ impl<'a> DeckPlan<'a> {
                     .into(),
             );
         }
+        crate::limits::points("deck sweep", template.point_count())?;
         let mut inputs = cards.inputs.clone();
         let typed = if let Some(path) = flags.get("--typed-vams") {
             if flags.contains_key("--vams") {
@@ -1317,6 +1321,11 @@ impl<'a> DeckPlan<'a> {
             Some(trial) => trial.replay(elaborate)?,
             None => elaborate()?,
         };
+        if self.transient {
+            if let Some((step, stop)) = deck.tran {
+                crate::limits::transient(step, stop)?;
+            }
+        }
         let uic = startup.resolve(self.flags, self.transient)?;
         if uic {
             // Newton guesses must never supply stored charge in a UIC run.
@@ -1523,6 +1532,25 @@ impl<'a> DeckPlan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_step_transients_pass_deck_preflight_without_running_the_grid() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("fine.sp");
+        let flags = BTreeMap::new();
+        for card in [".tran 1p 20u", ".tran 10p 1m"] {
+            std::fs::write(
+                &file,
+                format!("fine steps\nV1 out 0 1\nR1 out 0 1k\n{card}\n.end"),
+            )?;
+            let (cards, rc) = load_inputs(&file, &flags, false, Some("tran"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let deck = plan.point(0, &plan.models)?;
+            let (step, stop) = deck.tran.unwrap();
+            crate::limits::transient(step, stop)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn inline_ticer_seeds_nodeset_on_reduced_network() -> Result<()> {
