@@ -172,6 +172,40 @@ These 17 commands cover the v0.15.2 workflows (see also the [real-circuit open-P
 
 ## Benchmarks
 
+### v0.15.2 · B01 SKY130 11-bit SAR ADC PEX (`b01_4conv.sp`)
+
+**14.24× speedup at 6T with `--preset mx` (`41.54 s`)** and **5.60× at 12T with `--preset ax` (`105.68 s`)** for four conversions against the same `ngspice-47` KLU 1T baseline of **591.49 s**. Both presets ran on an idle Intel Core i5-13500 with `bsim4_ecl.osdi` (built via `prepare_bsim4_ecl.py`, `x86-64-v3`) and default preset settings.
+
+| Simulator | Threads | Wall time | Speedup vs ngspice-47 KLU 1T |
+| --- | --- | ---: | ---: |
+| ngspice-47 KLU + OpenMP | 1T | 591.49 s | 1.00× |
+| ngspice-47 KLU + OpenMP | 6T | 432.36 s | 1.37× |
+| ngspice-47 KLU + OpenMP | 12T | 493 s | 1.20× |
+| Zams AX (`--preset ax`) | 1T | 296.24 s | 2.00× |
+| Zams AX (`--preset ax`) | 6T (6 P-cores) | 114.05 s | 5.19× |
+| Zams AX (`--preset ax`) | 12T | **105.68 s** | **5.60×** |
+| Zams MX (`--preset mx`) | 1T | 101.37 s | 5.84× |
+| Zams MX (`--preset mx`) | 6T (6 P-cores) | **41.54 s** | **14.24×** |
+| Zams MX (`--preset mx`) | 12T | 42.54 s | 13.90× |
+| Zams MX (`--preset mx`) | 20T | 43.58 s | 13.57× |
+
+All five sampled ADC codes matched `ngspice-47` exactly (`0.0 LSB`, `[951, 1093, 1231, 1364, 1487]`) on both `ax` and `mx` (`AX vs MX diff = 0 LSB`). Complete Zams waveforms were bit-identical (`0 ULP`) across 1T, 6T, 12T and 20T on each preset.
+
+Earlier on the same host, [v0.11.0](CHANGELOG.md#0110---2026-12-21) measured `101.79 s` at 1T and `39.18 s` (15.10×) at 6T on `mx`, and [v0.10.0](CHANGELOG.md#0100---2026-12-21) reported `113.53 s` at 1T and `44.19 s` (13.38×) at 12T.
+
+### v0.15.2 · Large-scale DCOP, RC/PEX and RF speedups
+
+Median of 5 end-to-end CLI runs on an idle Ubuntu 24.04 x86_64 workstation (`v0.15.2` vs `v0.15.1` release LTO binaries):
+
+| Benchmark | Zams `v0.15.1` | Zams `v0.15.2` | Speedup vs `v0.15.1` | Reference / accuracy |
+| --- | ---: | ---: | ---: | --- |
+| 16-bit multiplier DCOP (11,228 MOS, 1T) | 52.156 s | **354.94 ms** | **146.94×** | **19.80×** vs `ngspice-47` (`7.028 s`); `0 ULP` |
+| 204,800-node RC+MOS chain DCOP (1T) | 70.073 s | **3.638 s** | **19.26×** | Linear `O(N)` block-local SCC; `0 ULP` |
+| TICER `MaxTau` 10,240-node 2D grid (4T) | 10.218 s | **19.29 ms** | **529.68×** | Zero-elimination early exit; byte-identical |
+| VBIC 5 GHz periodic stage (1T) | 614.46 ms | **25.77 ms** | **23.84×** | `0.006 mV` vs tight `ngspice-47` |
+| IHP SG13G2 PSP103 512-node PEX (`cx` / `fast` / `mx`) | 278.4 ms (`cx`) | **221.7 / 149.4 / 91.9 ms** | **1.26× / 1.83× / 3.03×** | `cx` `0.38 mV`, `fast` `0.12 mV` vs tight `ngspice-47` |
+| BSIM4 ECL 1,024-node PEX (`cx` / `--accuracy fast`) | 232.1 ms | **169.9 / 93.8 ms** | **1.37× / 2.48×** | Default `cx` keeps ~1 mV signoff accuracy |
+
 ### v0.12.0 · Three open PDKs
 
 **720/720 cases passed against pinned `ngspice-47` references with 0 skips.** The matrix covers 450 primitive cases and 270 public design cases across SKY130, GF180MCU and IHP SG13G2.
@@ -182,24 +216,6 @@ These 17 commands cover the v0.15.2 workflows (see also the [real-circuit open-P
 | [Public designs](crates/zams-cli/tests/v012_public_designs.rs) | 6 circuits × 15 operating conditions | 270/270 |
 
 Both suites used five process corners and three temperatures per kit. Zams produced bit-identical results at 1T and 4T (`0 ULP`). The [qualification guide](docs/pdk_qualification.md) explains the foundry inputs and the separate 18-deck offline smoke pack. These tests measure simulator agreement, with no silicon measurements or foundry sign-off.
-
-### v0.11.0 · B01 SKY130 11-bit SAR ADC PEX (`b01_4conv.sp`)
-
-**15.1× speedup at 6T** for four conversions in **39.18 s**. All speedups use the same `ngspice-47` KLU 1T baseline of **591.49 s**. The single-rate reduced-Newton benchmark ran on an idle Intel Core i5-13500 with `bsim4_ecl.osdi` and the default settings of `zams sim --preset mx`.
-
-| Simulator | Threads | Wall time | Speedup vs ngspice-47 KLU 1T |
-| --- | --- | ---: | ---: |
-| ngspice-47 KLU + OpenMP | 1T | 591.49 s | 1.00× |
-| ngspice-47 KLU + OpenMP | 6T | 432.36 s | 1.4× |
-| ngspice-47 KLU + OpenMP | 12T | 493 s | 1.2× |
-| Zams MX | 1T | 101.79 s | 5.81× |
-| Zams MX | 6T (6 P-cores) | **39.18 s** | **15.10×** |
-| Zams MX | 12T | 40.53 s | 14.59× |
-| Zams MX | 20T | 43.62 s | 13.56× |
-
-All five sampled ADC codes matched ngspice exactly (`0.0 LSB`, `[951, 1093, 1231, 1364, 1487]`). The complete Zams waveforms were bit-identical (`0 ULP`) across 1T, 6T, 12T and 20T.
-
-[1T wall time](CHANGELOG.md#0110---2026-12-21) fell from 106.32 s (the same host running v0.10.0) to 101.79 s. The [published v0.10.0 table](CHANGELOG.md#0100---2026-12-21) reported 113.53 s at 1T and a best time of 44.19 s (13.38×) at 12T. The [roadmap](docs/roadmap.md#v0150-b01-profiler-decision) discusses future work on this benchmark.
 
 ### Earlier benchmarks
 
