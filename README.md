@@ -108,7 +108,7 @@ Use `--preset cx` (default reference), `--preset ax` (reduced Newton with static
 
 Start with [llms.txt](llms.txt), the [reference pages](docs/) and [verbatim CLI help](docs/cli-help.txt). Copy this instruction into your agent.
 
-> Read llms.txt and the linked task guide, then verify every flag against docs/cli-help.txt or `zams COMMAND --help` before running Zams.
+> Read https://raw.githubusercontent.com/ds54e/zams/main/llms.txt (or local llms.txt) and the linked task guide, then verify every flag with `zams COMMAND --help` before running Zams.
 
 [Netlists](docs/netlists.md) · [Analyses](docs/analyses.md) · [Examples](crates/zams-cli/examples/README.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

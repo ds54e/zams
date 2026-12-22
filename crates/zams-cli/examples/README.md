@@ -38,14 +38,14 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 
 | Example | Command | What to look for |
 | --- | --- | --- |
-| [DC list sweep](spice-front.md#dc-list-sweeps) | `zams dc --netlist divider.sp --probe 'v(out)'` | Five rows with two consecutive visits to 2 V. |
-| [Transient measurements](spice-front.md#find-when-and-deriv-measurements) | `zams sim --netlist divider.sp --json-out -` | The last 250 mV crossing occurs at 3.5 ns. |
-| [ngspice comparison](spice-front.md#transient-verification-with-ngspice) | `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` | Each sample agrees with ngspice within tolerance. Requires ngspice. |
-| [Hierarchical SPEF](spice-front.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
-| [Spectre statistics](spice-front.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |
-| [Verilog-AMS connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams pdk compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
+| [DC list sweep](../../../docs/netlists.md#dc-list-sweeps) | `zams dc --netlist divider.sp --probe 'v(out)'` | Five rows with two consecutive visits to 2 V. |
+| [Transient measurements](../../../docs/netlists.md#find-when-and-deriv-measurements) | `zams sim --netlist divider.sp --json-out -` | The last 250 mV crossing occurs at 3.5 ns. |
+| [ngspice comparison](../../../docs/netlists.md#transient-verification-with-ngspice) | `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` | Each sample agrees with ngspice within tolerance. Requires ngspice. |
+| [Hierarchical SPEF](../../../docs/netlists.md#ieee-1481-spef-hierarchical-pins) | `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` | The extra 1 kΩ in series reduces the current magnitude to 0.5 mA. |
+| [Spectre statistics](../../../docs/netlists.md#spectre-monte-carlo) | `zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42` | The midpoint varies around 0.5 V. Try `--variation process` to hold it fixed. |
+| [Verilog-AMS connectrules](../../../docs/cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams pdk compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
 
 ## Workflow guides
 
-- [SPICE and Spectre front-end guide](spice-front.md)
-- [Co-simulation guide](cosim.md)
+- [SPICE and Spectre front-end guide](../../../docs/netlists.md)
+- [Co-simulation guide](../../../docs/cosim.md)

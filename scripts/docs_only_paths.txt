@@ -8,14 +8,9 @@ docs/analyses.md
 docs/benchmarks.md
 docs/cli.md
 docs/cosim.md
-docs/incremental_ams.md
-docs/integrations/xschem.md
 docs/integrations.md
 docs/limits.md
 docs/netlists.md
 docs/pdk.md
-docs/pdk_qualification.md
 docs/provenance.md
-docs/real_corpus.md
 docs/roadmap.md
-docs/sens_checkpointed.md

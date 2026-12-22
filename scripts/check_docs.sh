@@ -278,20 +278,10 @@ for src, link in required_badges.items():
     if badges.get(src) != link:
         fail(f"missing or misdirected badge {src}")
 
-# G2 and G3. Compatibility fragments must survive even if links move elsewhere.
-stubs = {
-    "docs/provenance.md": "published-evidence base-toolchain",
-    "docs/pdk_qualification.md": "installed-models",
-    "docs/real_corpus.md": "corpus-overview",
-    "docs/incremental_ams.md": "reuse-a-coupled-boundary",
-    "docs/sens_checkpointed.md": "try-it-on-an-rc-ladder solver-limits",
-    "docs/integrations/xschem.md": "annotate-the-operating-point",
-    examples + "cosim.md": "verilog-ams-connectrules-and-cycle-checks",
-    examples + "spice-front.md": ("dc-list-sweeps find-when-and-deriv-measurements "
-        "transient-verification-with-ngspice ieee-1481-spef-hierarchical-pins spectre-monte-carlo"),
-}
+# G2 and G3. The sealed status report links to the permanent provenance stub.
+provenance = "docs/provenance.md"
 required = {
-    **stubs,
+    provenance: "published-evidence base-toolchain",
     "README.md": "install cli-reference benchmarks release-scope",
     "docs/limits.md": ("transient-ic-and-uic-on-foundry-osdi-mos-circuits "
                        "transient-charge-tolerance experimental-previews-in-v0110"),
@@ -304,13 +294,13 @@ for rel, fragments in required.items():
     for fragment in fragments.split():
         if fragment not in ids.get(rel, set()):
             fail(f"missing {rel}#{fragment}")
-        if rel in stubs and f'<a id="{fragment}">' not in prose[rel]:
+        if rel == provenance and f'<a id="{fragment}">' not in prose[rel]:
             fail(f"{rel}: expected explicit legacy anchor {fragment}")
-    if rel in stubs:
+    if rel == provenance:
         targets = re.findall(r"\]\(([^)#]+)", prose[rel])
         if not any(os.path.normpath(os.path.join(os.path.dirname(rel), t)) in pages for t in targets):
             fail(f"{rel}: missing canonical link")
-for rel, cap in {"README.md": 140, "AGENTS.md": 30, **dict.fromkeys(stubs, 15)}.items():
+for rel, cap in {"README.md": 130, "AGENTS.md": 30, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
         fail(f"{rel}: exceeds {cap} lines")
 for rel in active:
@@ -324,7 +314,7 @@ if total > 122880:
 
 # G4. Parse the frozen transcript, including separate help topics.
 help_text = read("docs/cli-help.txt")
-topics = dict(re.findall(r"^=== zams (.*?) \(exit=0\) ===\n(.*?)(?=\n=== |\n\Z)", help_text, re.M | re.S))
+topics = dict(re.findall(r"^=== zams (.*?) \(exit=0\) ===\n(.*?)(?=\n=== |\Z)", help_text, re.M | re.S))
 primary = set(re.findall(r"^  ([a-z]+) +", topics["--help"], re.M))
 if len(primary) != 17 or any(f"{cmd} --help" not in topics for cmd in primary):
     fail("incomplete primary command help")
@@ -514,12 +504,12 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     expected = {"--version", "--help", *extra, *(cmd + " --help" for cmd in primary)}
     if set(topics) != expected:
         fail("unexpected CLI help topics")
-    transcript = f"# Zams v{ver} Verbatim CLI Help (Generated from release binary)\n\n"
+    transcript = f"# Zams v{ver} Verbatim CLI Help (Generated from release binary)\n"
     for topic, saved in topics.items():
         output = run(*topic.split())
         if saved != output:
             fail(f"cli-help.txt differs from zams {topic}")
-        transcript += f"=== zams {topic} (exit=0) ===\n{output}\n"
+        transcript += f"\n=== zams {topic} (exit=0) ===\n{output}"
     if transcript != help_text:
         fail("unexpected transcript framing")
 

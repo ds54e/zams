@@ -56,14 +56,14 @@ Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PE
 ### Incremental Mixed-Signal & Celox 0.17.0
 
 - MX disk checkpoints preserve limiter history. Tests confirmed `0 ULP` difference from an uninterrupted run at every accepted step after restore.
-- [`zams cosim --incremental`](docs/incremental_ams.md#reuse-a-coupled-boundary) reuses a coupled prefix checkpoint by replaying digital exchanges and restoring the analog state. Use `--verify-cold` to compare against a fresh run.
+- [`zams cosim --incremental`](docs/cosim.md#reuse-a-coupled-boundary) reuses a coupled prefix checkpoint by replaying digital exchanges and restoring the analog state. Use `--verify-cold` to compare against a fresh run.
 - Upgraded `zams-celox-cosim` to **Celox `0.17.0`**.
 
 ## [0.14.0] - 2026-12-22
 
 ### Real-circuit open-PDK corpus I
 
-- Added 12 Apache-2.0 [open-PDK benchmark circuits](docs/real_corpus.md) in `tests/real_circuits/`, modeled on SKY130, GF180MCU, IHP SG13G2, ISHI-kai OpenRule1um and Tiny Tapeout-style PEX. These original decks run offline by default with local MOS1 models. The corpus test checks that one- and four-thread results agree at 0 ULP.
+- Added 12 Apache-2.0 [open-PDK benchmark circuits](docs/pdk.md#real-circuit-corpus) in `tests/real_circuits/`, modeled on SKY130, GF180MCU, IHP SG13G2, ISHI-kai OpenRule1um and Tiny Tapeout-style PEX. These original decks run offline by default with local MOS1 models. The corpus test checks that one- and four-thread results agree at 0 ULP.
 - With `ZAMS_REQUIRE_PDK_BUNDLES=1`, the corpus test also runs live comparisons against `ngspice-47` using `bsim4_ecl.osdi` for SKY130 and GF180MCU and `psp103.osdi` for IHP SG13G2. OpenRule1um can also use a staged `bsim3v3.osdi` for LEVEL=8 comparisons.
 
 ### Zero-Python PDK installer & portable prebuilt OSDI archives
@@ -128,9 +128,9 @@ Resolved **16/16 open GitHub issues** (#392, #393, #403, #409, #419, #430, #439,
 
 ### Qualification and experimental previews
 
-- The [foundry primitive matrix](docs/pdk_qualification.md) passed **450/450** cases against pinned `ngspice-47` with zero skips and `0 ULP` between 1T and 4T. Each kit passed 150/150. Maximum DC relative errors were 0.000261% for SKY130, 0.0463% for GF180MCU and 1.05e-10% for IHP SG13G2. Maximum AC errors were 0.000409 dB and 0.0000445 degrees.
+- The [foundry primitive matrix](docs/pdk.md#qualification) passed **450/450** cases against pinned `ngspice-47` with zero skips and `0 ULP` between 1T and 4T. Each kit passed 150/150. Maximum DC relative errors were 0.000261% for SKY130, 0.0463% for GF180MCU and 1.05e-10% for IHP SG13G2. Maximum AC errors were 0.000409 dB and 0.0000445 degrees.
 - `zams check` v2 supports interpolated grids and `.meas` bounds. The 18 decks in `tests/pdk_qual/` form a separate offline built-in-device smoke pack.
-- [Incremental AMS](docs/incremental_ams.md) and [checkpointed transient adjoints](docs/sens_checkpointed.md) are experimental previews. Restoring an MX disk checkpoint in v0.11.0 could leave the limiter in a different state from a cold run (fixed in v0.15.0). The adjoint preview uses a fixed grid (adaptive stepping and sparse transpose LU remain future work).
+- [Incremental AMS](docs/netlists.md#incremental-ams) and [checkpointed transient adjoints](docs/analyses.md#checkpointed-transient-sensitivity) are experimental previews. Restoring an MX disk checkpoint in v0.11.0 could leave the limiter in a different state from a cold run (fixed in v0.15.0). The adjoint preview uses a fixed grid (adaptive stepping and sparse transpose LU remain future work).
 
 ## [0.10.0] - 2026-12-21
 
@@ -362,6 +362,6 @@ The six Zams crates and the CLI shipped as `0.2.0`. The standalone Icarus solver
 - **Mixed-signal simulation.** Added event-driven exchange, adaptive sampling, save and restore, independent analog islands, bidirectional pads, supply domains, real-number ports and EEnet arrays. Added rail-relative and floating drivers, VPI synchronization down to 1 fs, VCD export and live and offline FST export.
 - **Measurements.** Added ADC spectra and energy metrics, clock jitter, power rail measurements and setup and hold checks.
 
-See the [analysis examples](crates/zams-cli/examples/spice-front.md) and the [co-simulation guide](crates/zams-cli/examples/cosim.md) for inputs, commands and limits.
+See the [analysis examples](docs/netlists.md) and the [co-simulation guide](docs/cosim.md) for inputs, commands and limits.
 
 </details>

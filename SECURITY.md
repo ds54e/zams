@@ -22,5 +22,5 @@ can also start external programs and load VPI modules.
 Use trusted tools, model bundles and cache directories. Review dependencies
 before running a contributed example. Keep unreviewed inputs in an isolated
 environment without credentials or access to sensitive design files.
-[Input hashes](docs/provenance.md) help identify the files used in a run.
+[Input hashes](docs/benchmarks.md#published-evidence) help identify the files used in a run.
 A matching hash alone cannot establish that native code is safe to load.

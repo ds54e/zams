@@ -791,4 +791,3 @@ The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME, Windows LOCALAP
 Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards.
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.
-
