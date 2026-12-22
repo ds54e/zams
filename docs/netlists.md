@@ -2,7 +2,7 @@
 
 ## Do this first
 
-From the checkout, simulate the [divider](../crates/zams-cli/examples/divider.sp) and inspect the last 250 mV crossing at 3.5 ns.
+Without a checkout, skip to the [standalone RC example](#standalone-rc-example) below. From a checkout, simulate the [divider](../crates/zams-cli/examples/divider.sp) and inspect the last 250 mV crossing at 3.5 ns.
 
 ```sh
 cd crates/zams-cli/examples
@@ -122,13 +122,13 @@ From the example directory, `zams dc --netlist route.sp --parasitics route.spef 
 
 ## Recordings and restart
 
-- `sim --wave-out out.zwf` stores indexed XWF2. `--wave-grid print` is the default. `accepted` includes initial bias and accepted endpoints. The grid also applies to `--raw-out`. [Query](cli.md#waveforms) returns samples. Zoom returns bounds and accepts an empty window.
+- `sim --wave-out out.zwf` stores indexed XWF2 (requires `--probe` or a deck `.print`, `.save`, or `.probe` card; `.meas` alone selects no signals). `--wave-grid print` is the default; `accepted` includes initial bias and accepted solver endpoints (prefer in-deck `.meas tran` or `--wave-grid accepted` for tight crossing times). The grid also applies to `--raw-out`. [Query](cli.md#waveforms) returns samples. Zoom returns bounds and accepts an empty window.
 - Use `--raw-out out.raw` for SPICE3 binary plots, adding `--raw-ascii` for text. Direct `-o out.fst` requires a single transient trace. Choose RAW for multiple analyses.
 - For one transient, `sim --save-state state.bin --save-at 1e-9` saves at the first accepted endpoint at or after the target. `--restart state.bin` emits samples strictly after it. Keep solver settings fixed.
 
 ## Incremental AMS
 
-Run twice on the README deck from its working directory.
+Save `rc.sp` from the [standalone RC example](#standalone-rc-example), then run this twice from that directory.
 
 ```sh
 zams check --netlist rc.sp --probe 'v(out)' --incremental --cache-dir ./cache \

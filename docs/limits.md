@@ -2,6 +2,7 @@
 
 | Error substring | Cause | Exact fix |
 | --- | --- | --- |
+| `missing --probe` | `zams sim` with `--wave-out`, `--plot-out`, or `--verify-ngspice` has no selected signals | Pass `--probe 'v(out)'`, add `.save v(out)` / `.print tran v(out)` to the deck, or use `zams deck.sp -o out.zwf` for `.tran` |
 | `legacy v1 check manifest` | Old qualification input | Set `"schema_version": 2` and convert tolerances to [unit-specific fields](cli.md#check-manifest-v2) |
 | `meas requires min/max or target with abs_tol and/or rel_tol` | Incomplete or mixed bound | Use `{"name":"delay","min":0,"max":1e-9}` for a delay in seconds |
 | `empty waveform window` | No sample in the query interval | Widen the bounds to a saved timestamp or use `wave zoom --wave-in FILE.zwf` with probe and bounds for a count |
@@ -98,7 +99,7 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
   `flicker=yes` on `.pnoise` or `.hbnoise`. For a LAPLACE pole at the
   origin, provide feedback that yields a regular DC operating point. Lossy
   coupled lines need a common modal basis for transient analysis.
-- For [experimental workflows](../README.md#release-scope), check convergence
+- For periodic RF, OSDI 0.5, or checkpointed sensitivity workflows, check convergence
   against a simpler reference. Halve the maximum time step or increase the
   harmonic count and compare the quantity you intend to report.
 - A 1 fs tick requires matching simulator precision. Keep the event log with

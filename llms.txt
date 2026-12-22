@@ -3,11 +3,11 @@
 Read the linked task guide. Before invoking any command, verify every flag with `zams COMMAND --help` or [docs/cli-help.txt](docs/cli-help.txt). For nested modes, check mode-specific help. Never invent flags.
 
 Base raw URL (for binary-only users without a git clone): https://raw.githubusercontent.com/ds54e/zams/main/
-Fetch guides at `https://raw.githubusercontent.com/ds54e/zams/main/docs/<file>` and CLI help at https://raw.githubusercontent.com/ds54e/zams/main/docs/cli-help.txt
+Fetch guides at `https://raw.githubusercontent.com/ds54e/zams/main/docs/<file>` and CLI help at https://raw.githubusercontent.com/ds54e/zams/main/docs/cli-help.txt (resolve relative links against the page's raw URL; examples live under `crates/zams-cli/examples/<file>`).
 
 | Task | Read |
 | --- | --- |
-| Choose a command, parse JSON, validate a manifest, inspect waveforms | [CLI](docs/cli.md) |
+| Install Zams, run your own deck, parse JSON, validate a manifest, inspect waveforms | [CLI](docs/cli.md) |
 | Write SPICE or Spectre, extract RC, measure, export, reuse a transient | [Netlists](docs/netlists.md) |
 | Select analyses, RF, sensitivity, variation or yield | [Analyses](docs/analyses.md) |
 | Build models, stage a PDK, check qualification | [PDK](docs/pdk.md) |
@@ -22,12 +22,13 @@ Fetch guides at `https://raw.githubusercontent.com/ds54e/zams/main/docs/<file>` 
 
 - The 17 primary commands are `demo`, `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `rf`, `sens`, `mc`, `mismatch`, `pvt`, `cosim`, `check`, `why`, `wave`, `pdk`.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id` and `sim --soa` even if a nested help banner uses an older spelling.
-- Direct `zams deck.sp` exits 0 on success, 2 for usage, 3 for a deck error, 4 for a solve error, 5 for an output write error.
+- Run a user's deck directly with `zams deck.sp` (`--json` for `.meas`/summary, `-o out.zwf` / `-o out.fst` / `-o out.raw` for waveforms). Direct runs exit 0 on success, 1 for unresolved `.meas`/diagnostics, 2 for usage, 3 for a deck error, 4 for a solve error, 5 for an output write error.
+- `zams sim` with `--wave-out`, `--plot-out`, or `--verify-ngspice` requires `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals).
 - `zams check` exits 0 for PASS or COMPLETED (smoke only), 1 for FAIL, 2 for usage/input, 5 for INCONCLUSIVE. Inspect status before claiming a pass.
 - `zams check --manifest` requires `"schema_version": 2`. A v1 manifest exits 2.
 - `pins.json` defaults to v1. Use `"schema_version": 2` only with `auto_connect`, nonempty `domains` or v2 settings. A v2 tag alone fails. Use v2 for finite logic release via `r_off`.
 - `zams demo` with `--json` and `zams deck.sp --json` use `"schema": "zams.result/1"`. Versioned command reports use `"schema_version": 1`. Check the command's output switch.
-- `wave query FILE.zwf` emits sample rows and errors on an empty window. `wave zoom --wave-in FILE.zwf` emits `samples,min,max` and accepts empty windows.
+- `wave query FILE.zwf` emits sample rows and errors on an empty window. `wave zoom --wave-in FILE.zwf` emits `samples,min,max` and accepts empty windows. For crossings, prefer deck `.meas tran` (uses accepted solver steps); `wave find` interpolates stored `.zwf` samples (pass `sim --wave-grid accepted` to store solver steps).
 - For SystemVerilog, `cosim` selects Xezim → Icarus. Default outputs are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to change the waveform name. Successful runs replace recognized recordings unless `--no-clobber` is set. Explicit checkpoints are create-only.
 - No prebuilt OSDI archive is published on GitHub Releases yet. `pdk install --from-archive` and `--url` are Python-free. Named offline kit staging runs Python. Load trusted native code only.
 - Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` selections and check output paths.

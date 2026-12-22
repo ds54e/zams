@@ -2,16 +2,29 @@
 
 ## Install
 
-Download Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) or Windows (`x86_64`) archives and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases), or install via:
+Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) — download, verify SHA-256 in a temp directory, and install (`ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`):
 
 ```bash
-tag=v0.15.2
-asset="zams-$tag-linux-$(uname -m).tar.gz"
-url="https://github.com/ds54e/zams/releases/download/$tag"
-curl -fsSLO "$url/SHA256SUMS" && curl -fsSLO "$url/$asset"
-awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
-tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
+(
+  set -euo pipefail
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
+  tag=v0.15.2
+  asset="zams-$tag-linux-$(uname -m).tar.gz"
+  url="https://github.com/ds54e/zams/releases/download/$tag"
+  (
+    cd -- "$tmp"
+    curl -fsSLO "$url/SHA256SUMS"
+    curl -fsSLO "$url/$asset"
+    awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
+    tar -xzf "$asset" zams
+  )
+  install -Dm755 "$tmp/zams" "$bin_dir/zams"
+)
 ```
+
+If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.15.2-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.15.2), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
 
 Source build: `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.15.2`.
 
@@ -20,10 +33,12 @@ Source build: `git clone https://github.com/ds54e/zams && cd zams && cargo insta
 ```sh
 zams --version
 zams demo --json
+zams my_circuit.sp
+zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.15.2` and a 1 V divider. For scripts, keep stderr separate. Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+Expect `zams 0.15.2` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
 
 ## 17 primary commands
 
@@ -64,7 +79,7 @@ Direct runs contain `analysis`, `points`, `measurements` and `coordinates`. Miss
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/main/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -99,7 +114,7 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `query out.zwf --probe 'v(out)' --start 1u --end 1u` | Sample rows, error on empty selection. `--format json` gives columns and rows |
 | `slice out.zwf --out rows.csv` | Selected rows, optional probe list |
 | `zoom --wave-in out.zwf --probe 'v(out)' --start 0 --end 1u` | `samples,min,max`. An empty interval returns `0,,` |
-| `find out.zwf --probe 'v(out)' --cross 0.5` | Interpolated threshold crossings |
+| `find out.zwf --probe 'v(out)' --cross 0.5` | Crossings linearly interpolated between stored samples. For timing, prefer deck `.meas tran` (accepted solver steps) or record with `sim --wave-grid accepted` |
 | `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--format json` adds crossing and spectral metrics |
 | `export out.zwf --format raw --out out.raw` | Binary RAW per run. CSV also supported. FST needs a file and one run. Merge co-sim VCD/FST with `--events cosim.events` |
 | `meas out.zwf --meas '.meas tran peak MAX v(out)'` | Evaluate on stored samples |
