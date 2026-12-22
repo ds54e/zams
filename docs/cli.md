@@ -1,5 +1,20 @@
 # CLI reference
 
+## Install
+
+Download Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) or Windows (`x86_64`) archives and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases), or install via:
+
+```bash
+tag=v0.15.2
+asset="zams-$tag-linux-$(uname -m).tar.gz"
+url="https://github.com/ds54e/zams/releases/download/$tag"
+curl -fsSLO "$url/SHA256SUMS" && curl -fsSLO "$url/$asset"
+awk -v file="$asset" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check --strict -
+tar -xzf "$asset" zams && install -Dm755 zams "$HOME/.local/bin/zams"
+```
+
+Source build: `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.15.2`.
+
 ## Do this first
 
 ```sh
@@ -77,7 +92,7 @@ Use corresponding analysis CSV columns for references. For AC use full CSV or a 
 
 ## Waveforms
 
-Start with [the RC example](../README.md#first-results-in-60-seconds). Windows are inclusive. `--run N` is zero-based.
+Start with [the RC example](netlists.md#standalone-rc-example). Windows are inclusive. `--run N` is zero-based.
 
 | After `zams wave` | Result |
 | --- | --- |

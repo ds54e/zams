@@ -123,7 +123,7 @@ The [SKY130 OTA](../integrations/cace/sky130_ota_cace.yaml) and [IHP bandgap](..
 
 ## GTKWave and Surfer
 
-Run `zams rc.sp -o out.fst` on the [README circuit](../README.md#first-results-in-60-seconds), then `gtkwave out.fst` or `surfer out.fst`. Use the direct CLI for `-o`. For a [co-simulation](cosim.md), keep both default recordings and merge transitions with voltages.
+Run `zams rc.sp -o out.fst` on the [standalone RC circuit](netlists.md#standalone-rc-example), then `gtkwave out.fst` or `surfer out.fst`. Use the direct CLI for `-o`. For a [co-simulation](cosim.md), keep both default recordings and merge transitions with voltages.
 
 ```sh
 zams wave export cosim.xwf2 --format fst --events cosim.events --out out.fst

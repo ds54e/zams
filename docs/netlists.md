@@ -11,7 +11,24 @@ zams sim --netlist divider.sp --probe 'v(out)' --wave-out divider.zwf --json-out
 zams wave find divider.zwf --probe 'v(out)' --cross 0.25
 ```
 
-Without a checkout, use the [standalone RC deck](../README.md#first-results-in-60-seconds).
+<a id="standalone-rc-example"></a>
+
+Standalone RC deck (`τ = 1 µs`, `0.63 V` at `1 µs`, `0.5 V` crossing at `~0.70 µs`):
+
+```sh
+cat > rc.sp <<'SPICE'
+RC low-pass filter
+Vin in 0 PULSE(0 1 0 10n 10n 5u 10u)
+R1 in out 1k
+C1 out 0 1n
+.tran 100n 5u
+.print tran v(out)
+.end
+SPICE
+zams sim --netlist rc.sp --wave-out out.zwf
+zams wave query out.zwf --probe 'v(out)' --start 1u --end 1u
+zams wave find out.zwf --probe 'v(out)' --cross 0.5
+```
 
 ## Input grammar
 

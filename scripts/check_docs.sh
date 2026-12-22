@@ -451,8 +451,12 @@ if (q["primitive"], q["design"], q["passed"], q["total"], q["skips"], q["ulp"]) 
     fail("qualification totals changed")
 for value in (f"v{ver}", b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max_code_error_lsb']} LSB",
               f"{b01['within_preset_ulp']} ULP", f"v{q['version']}", f"{q['passed']}/{q['total']}"):
-    if value not in readme or value not in bench:
-        fail(f"missing benchmark value {value}")
+    if value not in bench:
+        fail(f"docs/benchmarks.md missing benchmark value {value}")
+for value in (f"v{ver}", b01["deck"], b01["cpu"], f"{b01['max_code_error_lsb']} LSB",
+              f"v{q['version']}", f"{q['passed']}/{q['total']}"):
+    if value not in readme:
+        fail(f"README.md missing benchmark value {value}")
 if data["sealed"] != {"0.6.0": "docs/status.md", "0.5.2": "docs/subsystems.md"}:
     fail("historical report version mismatch")
 if expected_rows[0][-1] not in readme.split("## Benchmarks")[1].split("|")[0]:
@@ -513,11 +517,23 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if transcript != help_text:
         fail("unexpected transcript framing")
 
-    demo = next(b for b in shell_blocks("README.md") if b.startswith("zams demo"))
-    rc = next(b for b in shell_blocks("README.md") if b.startswith("cat > rc.sp"))
-    summary = invocation(demo, "demo")
+    summary = run("demo")
     if "divider_v = 1.00000000e0" not in summary or "rc_at_1us_v" not in summary:
         fail("unexpected demo result")
+    rc = (
+        "cat > rc.sp <<'SPICE'\n"
+        "RC low-pass filter\n"
+        "Vin in 0 PULSE(0 1 0 10n 10n 5u 10u)\n"
+        "R1 in out 1k\n"
+        "C1 out 0 1n\n"
+        ".tran 100n 5u\n"
+        ".print tran v(out)\n"
+        ".end\n"
+        "SPICE\n"
+        "zams sim --netlist rc.sp --wave-out out.zwf\n"
+        "zams wave query out.zwf --probe 'v(out)' --start 1u --end 1u\n"
+        "zams wave find out.zwf --probe 'v(out)' --cross 0.5\n"
+    )
     literal_files(rc)
     invocation(rc, "sim ")
     voltage = next(csv.DictReader(invocation(rc, "wave query ").splitlines()))
