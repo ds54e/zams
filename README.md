@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/ds54e/zams?label=release&color=informational)](https://github.com/ds54e/zams/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. One executable runs your SPICE and Spectre netlists with open-PDK device models.
+**Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. Run SPICE and Spectre netlists with open-PDK models via OSDI, and co-simulate with SystemVerilog and Veryl.
 
 ## Why Zams
 
