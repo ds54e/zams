@@ -10,9 +10,9 @@
 
 ## Install
 
-Download the archive for Linux (`x86_64` or `aarch64`) or Windows (`x86_64`) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases), then put `zams` on your `PATH`. Prebuilt Linux binaries target **Ubuntu 24.04+ (`glibc 2.39+`)**; build from source on older distributions. Check `zams --version` for `zams 0.15.2`.
+Download the archive for Linux (`x86_64` or `aarch64`) or Windows (`x86_64`) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases), then put `zams` on your `PATH`. Prebuilt Linux binaries target **Ubuntu 24.04+ (`glibc 2.39+`)**. Build from source on older distributions. Check `zams --version` for `zams 0.15.2`.
 
-> **Windows:** **WSL2 Ubuntu 24.04** is recommended for Xschem and bundled `zams-xezim`. Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + optional Icarus Verilog.
+> **WSL2 Ubuntu 24.04** is recommended on Windows for Xschem and bundled `zams-xezim`. Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + optional Icarus Verilog.
 
 <details>
 <summary>Download and verify the Linux binary (Bash)</summary>
@@ -35,7 +35,7 @@ zams --version
 
 </details>
 
-For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.15.2`. To build from source or run repository examples: `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+For CI, use [`setup-zams`](.github/actions/setup-zams/action.yml) with `version: v0.15.2`. To build from source or run repository examples, use `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
 
 ## First results in 60 seconds
 
@@ -45,7 +45,7 @@ Open a POSIX shell in an empty directory with only the `zams` binary installed �
 zams demo
 ```
 
-Now run and measure a 1 kΩ / 1 nF RC low-pass filter (`τ = 1 µs`, expect **0.63 V** at `1 µs` and a `0.5 V` crossing near **0.70 µs**):
+Now run and measure a 1 kΩ / 1 nF RC low-pass filter (`τ = 1 µs`, expect **0.63 V** at `1 µs` and a `0.5 V` crossing near **0.70 µs**).
 
 ```sh
 cat > rc.sp <<'SPICE'
@@ -66,7 +66,7 @@ Run directly with `zams rc.sp`, or add `-o out.fst` to inspect waveforms in GTKW
 
 ## Benchmarks
 
-**Zams `v0.15.2` vs `ngspice-47` KLU:**
+**Zams `v0.15.2` ran the SAR ADC 10.41× faster than `ngspice-47` KLU at six threads each.**
 
 | Workload | Zams `v0.15.2` | `ngspice-47` KLU | Speedup |
 | --- | ---: | ---: | ---: |
@@ -75,18 +75,18 @@ Run directly with `zams rc.sp`, or add `-o out.fst` to inspect waveforms in GTKW
 | Same SAR ADC PEX, `--preset ax` (`12T` vs `1T`) | `ax` 12T · **105.68 s** | 1T · 591.49 s | **5.60×** |
 | 16-bit multiplier DC operating point (11,228 MOS) | `1T` · **354.94 ms** | 7.028 s | **19.80×** |
 
-- **SAR ADC (`b01_4conv.sp`, external deck):** four conversions on an idle Intel Core i5-13500 with production `bsim4_ecl.osdi`. All five sampled ADC codes match `ngspice-47` at **`0.0 LSB`** (`[951, 1093, 1231, 1364, 1487]`) on both `ax` (`1T: 296.24 s`, `6T: 114.05 s`, `12T: 105.68 s`) and `mx` (`1T: 101.37 s`, `6T: 41.54 s`, `12T: 42.54 s`, `20T: 43.58 s`), with bit-identical (`0 ULP`) waveforms across measured threads. `mx` relaxes time stepping.
-- **Multiplier DCOP:** `zams` ran at `1T` (median of 5); `ngspice-47` thread count was not explicitly pinned.
-- **Three open PDKs (`v0.12.0`):** **720/720** primitive and public-design cases across SKY130, GF180MCU and IHP SG13G2 agreed with pinned `ngspice-47` with `0` skips and `0 ULP` (`1T` vs `4T`). These measure simulator agreement, not silicon sign-off.
-- See [CHANGELOG.md](CHANGELOG.md#0152---2026-12-22) for `v0.15.2` vs `v0.15.1` kernel speedups, and [docs/status.md](docs/status.md) (`v0.6.0`) / [docs/subsystems.md](docs/subsystems.md) (`v0.5.2`) for historical SHA-256-sealed reports.
+- The external SAR ADC deck `b01_4conv.sp` ran four conversions on an idle Intel Core i5-13500 with production `bsim4_ecl.osdi`. All five sampled ADC codes match `ngspice-47` at **`0.0 LSB`** (`[951, 1093, 1231, 1364, 1487]`) on both `ax` and `mx`. Within each preset the waveforms are bit-identical (`0 ULP`) across measured thread counts. `mx` relaxes time stepping.
+- The multiplier result uses the median of five single-threaded Zams runs. The ngspice-47 thread count was unpinned.
+- For `v0.12.0`, **720/720** primitive and public-design cases across SKY130, GF180MCU and IHP SG13G2 agreed with pinned `ngspice-47` with `0` skips and `0 ULP` (`1T` vs `4T`). This measures simulator agreement and provides no silicon sign-off.
+- See [all measurements, run counts and reproduction steps](docs/benchmarks.md) and [raw timings](docs/benchmarks.json).
 
 ## Next steps
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Open-PDK models (SKY130, SG13G2, GF180MCU) | Linux x86_64, `git clone`, source build (no prebuilt OSDI archive published yet) | [Toolchain setup](docs/provenance.md#base-toolchain) · [PDK guide](docs/pdk_qualification.md) |
-| Xschem batch & Annotate OP | `git clone` (`transient.spice` needs no PDK) | [Xschem integration](docs/integrations/xschem.md) |
-| RF harmonic balance, P1dB & load-pull | `git clone` (no PDK required for examples) | [Circuit examples](crates/zams-cli/examples/README.md) |
+| Open-PDK models (SKY130, SG13G2, GF180MCU) | Linux x86_64, `git clone`, source build (no prebuilt OSDI archive published yet) | [PDK setup and qualification](docs/pdk.md) |
+| Xschem batch & Annotate OP | `git clone` (`transient.spice` needs no PDK) | [Xschem integration](docs/integrations.md) |
+| RF harmonic balance, P1dB & load-pull | `git clone` (no PDK required for examples) | [RF analyses](docs/analyses.md#rf) |
 | SystemVerilog / Veryl co-simulation | Companion runner archive (`zams-xezim` / `zams-celox-cosim`) or Icarus | [Co-simulation guide](docs/cosim.md) |
 
 <a id="cli-reference"></a>
@@ -94,19 +94,22 @@ Run directly with `zams rc.sp`, or add `-o out.fst` to inspect waveforms in GTKW
 
 ## Commands, presets and limits
 
-**17 primary CLI commands** (`zams COMMAND --help` for full flags; additional advanced aliases remain available):
+[**17 primary CLI commands**](docs/cli.md) cover these tasks. Use `zams COMMAND --help` for flags.
 
-- **Core analyses:** `demo`, `op`, `dc` (incl. `--gm-id`), `sim`, `ac`, `noise`, `stb`, `rf` (HB/P1dB/load-pull)
-- **Variation & sensitivity:** `sens`, `mc`, `mismatch` (`dc`/`ac`/`tran`/`stb`/`hb`), `pvt`
-- **Co-simulation & tooling:** `cosim`, `check`, `why`, `wave`, `pdk` (`install`/`compile`/`doctor`)
+- **Core analyses** · `demo`, `op`, `dc` (incl. `--gm-id`), `sim`, `ac`, `noise`, `stb`, `rf` (HB/P1dB/load-pull)
+- **Variation & sensitivity** · `sens`, `mc`, `mismatch` (`dc`/`ac`/`tran`/`stb`/`hb`), `pvt`
+- **Co-simulation & tooling** · `cosim`, `check`, `why`, `wave`, `pdk` (`install`/`compile`/`doctor`)
 
-**Presets & accuracy:** Use `--preset cx` (default reference), `--preset ax` (reduced Newton with static folding, TRAL off), or `--preset mx` (adds RC reduction and relaxed stepping — validate key metrics against `cx`). Use `--accuracy fast` (or `.options chgtol=1e-14`) only for exploratory `cx`/`ax` runs, not timing sign-off. Use `--raw-out file.raw` (`--raw-ascii` for text) for SPICE3 RAW output.
+Use `--preset cx` (default reference), `--preset ax` (reduced Newton with static folding, TRAL off), or `--preset mx` (adds RC reduction and relaxed stepping — validate key metrics against `cx`). Use `--accuracy fast` (or `.options chgtol=1e-14`) only for exploratory `cx`/`ax` runs. Use `--raw-out file.raw` (`--raw-ascii` for text) for SPICE3 RAW output.
 
-> **Known `v0.15.2` limit:** Foundry OSDI MOS ring oscillators started with `.ic` / `uic` on an ideal `Vdd` can fail at startup; omit `.ic` and inject a short current pulse instead. See [docs/limits.md](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits) for the workaround and active errata.
+> **Known `v0.15.2` limit** · Foundry OSDI MOS ring oscillators started with `.ic` / `uic` on an ideal `Vdd` can fail at startup. Omit `.ic` and `uic` and inject a short current pulse instead. See [docs/limits.md](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits) for the startup recipe.
 
 ## AI agents and documentation
 
-- **Using an AI coding agent?** Have it run `zams COMMAND --help` and read [docs/limits.md](docs/limits.md) before writing decks or commands.
-- **Guides:** [Examples](crates/zams-cli/examples/README.md) · [Co-simulation](docs/cosim.md) · [Xschem](docs/integrations/xschem.md) · [Incremental AMS](docs/incremental_ams.md) · [Limits](docs/limits.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+Start with [llms.txt](llms.txt), the [reference pages](docs/) and [verbatim CLI help](docs/cli-help.txt). Copy this instruction into your agent.
+
+> Read llms.txt and the linked task guide, then verify every flag against docs/cli-help.txt or `zams COMMAND --help` before running Zams.
+
+[Netlists](docs/netlists.md) · [Analyses](docs/analyses.md) · [Examples](crates/zams-cli/examples/README.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 Licensed under [Apache-2.0](LICENSE) ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

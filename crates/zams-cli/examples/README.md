@@ -4,9 +4,7 @@ Run these commands from this directory with `zams` on your path. The first three
 
 ## RF mixer sidebands
 
-```sh
-zams rf --engine hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k
-```
+Run `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` with the [HB interface](../../../docs/analyses.md#rf).
 
 A 1 MHz local oscillator multiplies a unit 100 kHz probe. The two first-order sidebands appear at signed frequencies of −900 kHz and 1.1 MHz, each with a magnitude of 0.5 V/V.
 

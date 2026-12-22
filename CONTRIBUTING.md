@@ -25,6 +25,10 @@ cargo +1.100.0 clippy --offline --locked -p zams-cli --all-targets -- -D warning
 cargo +1.100.0 test --offline --locked -p zams-cli --test workflow
 ```
 
+The docs gate uses Python 3 and Git. Stage new pages so the link checker sees them.
+Set `ZAMS_BIN` to the matching release executable to compare the full [help transcript](docs/cli-help.txt)
+and run the examples in a temporary directory. Icarus or Xezim enables the Norton divider check.
+
 For scheduler or solver bridge changes, run
 `KT5B_TARGET_DIR="$PWD/target" ./tests_icarus_vpi/run_kt5b.sh` with the
 same Rust toolchain active. Compare the trajectory and event hashes with
@@ -33,7 +37,7 @@ same Rust toolchain active. Compare the trajectory and event hashes with
 The [public workflow](.github/workflows/public-ci.yml) runs without a PDK.
 Tests that use external models may skip when the bundle is absent. Report
 which live checks you ran and which inputs you used. See
-[bundle requirements](docs/provenance.md) before setting `ZAMS_OSDI_DIR`.
+[bundle requirements](docs/pdk.md#base-toolchain) before setting `ZAMS_OSDI_DIR`.
 
 ## Open a pull request
 

@@ -1,4 +1,4 @@
-# D2-B5 transient references and tuning
+# Transient references and tuning
 
 Run `cargo test --offline -p zams-solve --test stateful_pdk -- --nocapture` with `ZAMS_OSDI_DIR` pointing to the archived OSDI bundle. The test sweeps SpiceTrap and TR-BDF2 at ¼, ½ and 1 times the deck's maximum step. It keeps the deck's initial step and tolerances. The two objectives are the total number of active native evaluations after initialization (including retries) and the largest absolute voltage error at the reference times across the training decks. A point dominates another if it is at least as good on both objectives and strictly better on one.
 

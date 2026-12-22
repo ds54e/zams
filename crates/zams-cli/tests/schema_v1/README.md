@@ -10,7 +10,7 @@ frozen legacy bytes after adding the version field.
 Each `argv` starts with the subcommand and uses paths relative to this directory.
 To replay a case, run `zams` with those arguments and append `--threads 1` or
 `--threads 20` and the output option below. Omit the thread flag for
-`sens`, `four`, `fft` and `soa`.
+`sens`, `wave four`, `wave fft` and `sim --soa`.
 
 | Analysis | JSON option | Default stdout |
 | --- | --- | --- |
@@ -41,10 +41,9 @@ the affected quantity independently before accepting a numerical change.
 Keep incompatible output formats in a separately versioned corpus.
 
 
-The command-specific integration tests cover the remaining reports. Run
-`upset` for file and PVT corner reports, `prove` for stdout and file agreement,
-`rescue` for policy results, `wave` for postprocessing, and
-`pdk_certification offline_pdk_install_and_doctor` for PDK diagnostics.
+For additional reports, run `cargo test -p zams-cli --test wave` for
+postprocessing and `cargo test -p zams-cli --test pdk_certification offline_pdk_install_and_doctor`
+for PDK diagnostics.
 
 Run `cargo test -p zams-cli --bin zams analysis::op::tests` without a model bundle
 to check the `gm-id` header, signed values, escaping and missing cells for NaN

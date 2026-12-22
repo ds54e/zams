@@ -1,0 +1,280 @@
+{
+  "schema_version": 1,
+  "version": "0.15.2",
+  "baseline": "0.15.1",
+  "b01": {
+    "deck": "b01_4conv.sp",
+    "cpu": "Intel Core i5-13500",
+    "conversions": 4,
+    "codes": [
+      951,
+      1093,
+      1231,
+      1364,
+      1487
+    ],
+    "max_code_error_lsb": 0.0,
+    "within_preset_ulp": 0,
+    "ngspice_47_klu_s": {
+      "1": 591.49,
+      "6": 432.36,
+      "12": 493
+    },
+    "csv_sha256_prefix": {
+      "mx": "153b5ccee83e6fdc",
+      "ax": "619a1700d05edf6b"
+    },
+    "runs": [
+      {
+        "preset": "ax",
+        "threads": 1,
+        "wall_s": 296.24,
+        "vs_1t": 2.0,
+        "vs_same_threads": 2.0
+      },
+      {
+        "preset": "ax",
+        "threads": 6,
+        "wall_s": 114.05,
+        "vs_1t": 5.19,
+        "vs_same_threads": 3.79
+      },
+      {
+        "preset": "ax",
+        "threads": 12,
+        "wall_s": 105.68,
+        "vs_1t": 5.6,
+        "vs_same_threads": 4.67
+      },
+      {
+        "preset": "ax",
+        "threads": 20,
+        "wall_s": null,
+        "vs_1t": null,
+        "vs_same_threads": null
+      },
+      {
+        "preset": "mx",
+        "threads": 1,
+        "wall_s": 101.37,
+        "vs_1t": 5.84,
+        "vs_same_threads": 5.84
+      },
+      {
+        "preset": "mx",
+        "threads": 6,
+        "wall_s": 41.54,
+        "vs_1t": 14.24,
+        "vs_same_threads": 10.41
+      },
+      {
+        "preset": "mx",
+        "threads": 12,
+        "wall_s": 42.54,
+        "vs_1t": 13.9,
+        "vs_same_threads": 11.59
+      },
+      {
+        "preset": "mx",
+        "threads": 20,
+        "wall_s": 43.58,
+        "vs_1t": 13.57,
+        "vs_same_threads": null
+      }
+    ]
+  },
+  "comparisons": [
+    {
+      "workload": "Multiplier DCOP, 11,228 MOS, 1T",
+      "old_s": 52.156080043001566,
+      "new_s": 0.35494396099238656,
+      "runs_old_new": [
+        1,
+        5
+      ],
+      "speedup": 146.94173101911232,
+      "ngspice_s": 7.027528671984328,
+      "ngspice_runs": 3,
+      "vs_ngspice": 19.798980809072184
+    },
+    {
+      "workload": "RC+MOS chain DCOP, 204,800 nodes, 1T",
+      "old_s": 70.07340285499231,
+      "new_s": 3.638102799974149,
+      "runs_old_new": [
+        1,
+        3
+      ],
+      "speedup": 19.260973839301688
+    },
+    {
+      "workload": "TICER MaxTau grid, 10,240 nodes, 4T",
+      "old_s": 10.217540269979509,
+      "new_s": 0.01928999600932002,
+      "runs_old_new": [
+        1,
+        3
+      ],
+      "speedup": 529.6807871314682
+    },
+    {
+      "workload": "VBIC 5 GHz, 1T",
+      "old_s": 0.6144589739851654,
+      "new_s": 0.025773177010705695,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 23.84102564188849
+    },
+    {
+      "workload": "IHP PSP103 PEX 512, cx → cx, 1T",
+      "old_s": 0.2783694549871143,
+      "new_s": 0.22173951301374473,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.2553894937518841
+    },
+    {
+      "workload": "IHP PSP103 PEX 512, cx → fast, 1T",
+      "old_s": 0.2740907910047099,
+      "new_s": 0.14938795199850574,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.8347583412044601
+    },
+    {
+      "workload": "IHP PSP103 PEX 512, mx → mx, 1T",
+      "old_s": 0.09869111201260239,
+      "new_s": 0.09194014000240713,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.0734279065707155
+    },
+    {
+      "workload": "BSIM4 ECL PEX 1,024, cx → cx, 1T",
+      "old_s": 0.23211134201847017,
+      "new_s": 0.16988924401812255,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.3662509557915874
+    },
+    {
+      "workload": "BSIM4 ECL PEX 1,024, cx → fast, 1T",
+      "old_s": 0.23266443601460196,
+      "new_s": 0.09383030101889744,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 2.4796300713960546
+    },
+    {
+      "workload": "RC chain 1,024, 1 fF, cx → cx, 1T",
+      "old_s": 0.173765799991088,
+      "new_s": 0.15857002598932013,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.095830053044144,
+      "ngspice_s": 0.049685731006320566,
+      "ngspice_runs": 3,
+      "vs_ngspice": 0.3133362102725956
+    },
+    {
+      "workload": "RC chain 1,024, 1 fF, cx → fast, 1T",
+      "old_s": 0.16824297301354818,
+      "new_s": 0.15187967600650154,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.1077385561867157,
+      "ngspice_s": 0.04977429399150424,
+      "ngspice_runs": 3,
+      "vs_ngspice": 0.32772188682686904
+    },
+    {
+      "workload": "RC chain 1,024, 10 fF, cx → cx, 1T",
+      "old_s": 0.1265886299952399,
+      "new_s": 0.07896652902127244,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.6030669140989946,
+      "ngspice_s": 0.05432382898288779,
+      "ngspice_runs": 3,
+      "vs_ngspice": 0.6879348713459817
+    },
+    {
+      "workload": "RC ladder 2,000, 0 V start, 1T",
+      "old_s": 0.06446445299661718,
+      "new_s": 0.06366798400995322,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.012509725241802,
+      "ngspice_s": 0.03438949098926969,
+      "ngspice_runs": 3,
+      "vs_ngspice": 0.5401378969984911
+    },
+    {
+      "workload": "IHP PSP103 200 MOS, mx → mx, 4T",
+      "old_s": 0.2724460879981052,
+      "new_s": 0.2614714039955288,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.041972788744287
+    },
+    {
+      "workload": "IHP PSP103 200 MOS, cx → cx, 4T",
+      "old_s": 0.3931356940011028,
+      "new_s": 0.38583388601546176,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 1.018924745208482
+    },
+    {
+      "workload": "RC+MOS chain DCOP, 51,200 nodes, 1T",
+      "old_s": 3.5162589140236378,
+      "new_s": 0.817147196008591,
+      "runs_old_new": [
+        5,
+        5
+      ],
+      "speedup": 4.3030912070665295
+    }
+  ],
+  "qualification": {
+    "version": "0.12.0",
+    "primitive": 450,
+    "design": 270,
+    "passed": 720,
+    "total": 720,
+    "skips": 0,
+    "threads": [
+      1,
+      4
+    ],
+    "ulp": 0
+  },
+  "sealed": {
+    "0.6.0": "docs/status.md",
+    "0.5.2": "docs/subsystems.md"
+  }
+}

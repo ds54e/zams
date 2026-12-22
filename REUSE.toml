@@ -6,8 +6,10 @@ version = 1
 path = [
     ".github/actions/setup-zams/action.yml", ".github/workflows/public-ci.yml",
     ".github/workflows/release.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
+    "AGENTS.md", "llms.txt",
     "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
-    "crates/**", "docs/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
+    "crates/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
+    "docs/**",  # Includes docs/cli-help.txt and docs/benchmarks.json
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "zams contributors"

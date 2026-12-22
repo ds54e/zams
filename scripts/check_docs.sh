@@ -1,38 +1,33 @@
 #!/usr/bin/env bash
-# Automated documentation parity and seal verification gate for Zams.
+# Documentation gate v2. Only the optional ZAMS_BIN checks run a simulator.
 set -euo pipefail
 unset CDPATH
 
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
-import json, os, re, subprocess, sys
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+def read(path):
+    return Path(path).read_text(encoding="utf-8")
 
 def fail(msg: str) -> None:
     print(f"check_docs FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
 
-def heading_slug(text: str) -> str:
-    s = re.sub(r'<[^>]+>', '', text).strip().lower()
-    s = re.sub(r'[^\w\s-]', '', s)
-    s = re.sub(r'\s+', '-', s)
-    return s
-
-def extract_anchors(md_text: str) -> set[str]:
-    anchors = set()
-    counts: dict[str, int] = {}
-    for line in md_text.splitlines():
-        m = re.match(r'^#{1,6}\s+(.+?)\s*$', line)
-        if m:
-            base = heading_slug(m.group(1))
-            n = counts.get(base, 0)
-            counts[base] = n + 1
-            anchors.add(base if n == 0 else f"{base}-{n}")
-    for m in re.finditer(r'\bid="([^"]+)"', md_text):
-        anchors.add(m.group(1))
-    return anchors
-
-# 1. Workspace version from crates/zams-cli/Cargo.toml (or Cargo.toml)
+# G7. Release parity and the existing dependency, workflow and source checks.
 ver = None
 for manifest in ("crates/zams-cli/Cargo.toml", "Cargo.toml"):
     if os.path.exists(manifest):
@@ -53,7 +48,7 @@ external = sorted(re.search(r'^name = "([^"]+)"', pkg, re.M)[1]
 if len(lock.splitlines()) != 65 or not lock.endswith("\n") or external != ["cfg-if", "libloading", "windows-link"]:
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
-# 2. README.md parity
+# README.md parity
 readme = open("README.md", encoding="utf-8").read()
 if f"v{ver}" not in readme or f"zams {ver}" not in readme:
     fail(f"README.md missing v{ver} / 'zams {ver}' parity")
@@ -64,36 +59,7 @@ if "developed in the open" in readme.lower():
 if "1.100+" in readme:
     fail("README.md contains unsupported '1.100+' MSRV claim")
 
-# 2b. Rust include_*! watchdog: no file in scripts/docs_only_paths.txt may be included by any .rs file under crates/
-if os.path.exists("scripts/docs_only_paths.txt"):
-    docs_only_files = [
-        line.strip()
-        for line in open("scripts/docs_only_paths.txt", encoding="utf-8").read().splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    inc_re = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
-    for dirpath, _dirnames, filenames in os.walk("crates"):
-        for fn in filenames:
-            if not fn.endswith(".rs"):
-                continue
-            rs_path = os.path.join(dirpath, fn)
-            rs_txt = open(rs_path, encoding="utf-8", errors="ignore").read()
-            for inc_target in inc_re.findall(rs_txt):
-                resolved = os.path.normpath(os.path.join(dirpath, inc_target))
-                if resolved in docs_only_files:
-                    fail(f"Rust source {rs_path} includes docs-only file {resolved}")
-
-# 3. Workflow badge verification vs .github/workflows + allowlist
-for wf in re.findall(r'actions/workflows/([A-Za-z0-9_.-]+\.ya?ml)/badge\.svg', readme):
-    wf_path = os.path.join(".github/workflows", wf)
-    if not os.path.exists(wf_path):
-        fail(f"README.md workflow badge references missing file: {wf_path}")
-    if os.path.exists("scripts/public_allowlist.txt"):
-        allow = open("scripts/public_allowlist.txt", encoding="utf-8").read()
-        if wf_path not in allow:
-            fail(f"README.md workflow badge {wf_path} not in scripts/public_allowlist.txt")
-
-# 4. setup-zams/action.yml and public-ci.yml parity
+# setup-zams/action.yml and public-ci.yml parity
 action_yml = open(".github/actions/setup-zams/action.yml", encoding="utf-8").read()
 if f"v{ver}" not in action_yml:
     fail(f".github/actions/setup-zams/action.yml missing v{ver} example")
@@ -107,7 +73,7 @@ if os.path.exists(public_ci_path):
     if stale_ver_checks:
         fail(f"{public_ci_path} contains stale version checks: {stale_ver_checks}")
 
-# 5. CHANGELOG.md parity, descending order, monotonic stable versions, no stale draft markers
+# Changelog parity, descending order and stale draft markers
 changelog = open("CHANGELOG.md", encoding="utf-8").read()
 headings = re.findall(r'^## \[([0-9]+\.[0-9]+\.[0-9]+)\]', changelog, re.M)
 if not headings:
@@ -118,42 +84,37 @@ parsed = [tuple(int(x) for x in h.split(".")) for h in headings]
 for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
-required_versions = {"0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.5.0", "0.5.1", "0.5.2", "0.6.0", "0.6.1", "0.6.2"}
-missing = required_versions - set(headings)
-if missing:
-    fail(f"CHANGELOG.md missing required stable versions: {sorted(missing)}")
+REQUIRED = set("""
+0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
+""".split())
+if set(headings) != REQUIRED or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
+    fail("expected exactly 23 stable CHANGELOG headings through 0.15.2")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
 
-# 6. Roadmap target version > current version
+# Roadmap targets must be future releases.
 roadmap = open("docs/roadmap.md", encoding="utf-8").read()
 rm_vers = [tuple(int(x) for x in v.split(".")) for v in re.findall(r'## v([0-9]+\.[0-9]+\.[0-9]+)', roadmap)]
-if not rm_vers or not any(v > ver_tuple for v in rm_vers):
+if not rm_vers or any(v <= ver_tuple for v in rm_vers):
     fail(f"docs/roadmap.md must contain at least one target version > v{ver}")
 
-# 7. Reject stale wire-format tags, internal identifiers and local paths in public docs
-checked_docs = [
-    "README.md",
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "docs/roadmap.md",
-    "docs/limits.md",
-    "docs/integrations/xschem.md",
-    "docs/cosim.md",
-    "docs/pdk_qualification.md",
-    "docs/incremental_ams.md",
-    "docs/sens_checkpointed.md",
-    "docs/provenance.md",
-    "docs/subsystems.md",
-    "crates/zams-cli/examples/README.md",
-    "crates/zams-cli/examples/cosim.md",
-    "crates/zams-solve/benches/ring_vco.md",
-]
+# G1. The index includes newly staged guides.
+tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")) - {""}
+docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
+sealed = {"docs/status.md", "docs/subsystems.md"}
+pages = {f"docs/{name}.md" for name in
+         "cli netlists analyses pdk cosim integrations limits benchmarks roadmap".split()}
+roots = {"README.md", "llms.txt", "AGENTS.md"}
+active = roots | ({f for f in docs if f.startswith("docs/")} - sealed)
+examples = "crates/zams-cli/examples/"
+checked_docs = set(docs) - sealed
+missing = (roots | pages | {"CHANGELOG.md", "CONTRIBUTING.md", examples + "README.md"}) - checked_docs
+if missing:
+    fail(f"missing tracked documents: {sorted(missing)}")
 for rel in checked_docs:
-    if not os.path.exists(rel):
-        fail(f"Missing required doc: {rel}")
-    txt = open(rel, encoding="utf-8").read()
+    txt = docs[rel]
     for bad in (
         "XEZIM" + "WF2", "89d6" + "170c9d33", "12a4" + "8cd2",
         "dot-worker-", "P2-01", "/" + "home/", "." + "farm/",
@@ -161,7 +122,7 @@ for rel in checked_docs:
         if bad in txt:
             fail(f"Forbidden token {bad!r} in {rel}")
 
-# 7b. Keep the retired Zams UDN vocabulary out of public docs and crate sources.
+# Keep the retired Zams UDN vocabulary out of public docs and crate sources.
 retired_udn = re.compile(
     r'EEnet|EEstruct|EEresolv|EEDriver|EE2E|zams_ee_pkg|portable_ee|ee_thv|ee_isrc|ee_host|_eenet_'
 )
@@ -223,63 +184,430 @@ def check_mx(rel: str) -> None:
 
 for rel in checked_docs:
     check_udn(rel)
-for root, dirs, files in os.walk("crates"):
-    dirs[:] = [d for d in dirs if d != "target"]
-    for name in files:
-        rel = os.path.join(root, name).replace(os.sep, "/")
-        check_mx(rel)
-        if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
-            check_udn(rel)
 
-# 8. All Markdown links AND HTML <a href="..."> links + #anchor fragments valid in checked_docs
-md_link_re = re.compile(r'\[[^\]]+\]\(([^)]+)\)')
-html_href_re = re.compile(r'<a\s+[^>]*href="([^"]+)"')
-anchor_cache: dict[str, set[str]] = {}
-
-def get_anchors(path: str) -> set[str]:
-    if path not in anchor_cache:
-        anchor_cache[path] = extract_anchors(open(path, encoding="utf-8").read())
-    return anchor_cache[path]
-
-for rel in checked_docs:
-    base_dir = os.path.dirname(rel) or "."
-    txt = open(rel, encoding="utf-8").read()
-    targets = md_link_re.findall(txt) + html_href_re.findall(txt)
-    for target in targets:
-        if target.startswith(("http://", "https://", "mailto:")):
-            continue
-        if "#" in target:
-            path_part, frag = target.split("#", 1)
-        else:
-            path_part, frag = target, ""
-        resolved = rel if not path_part else os.path.normpath(os.path.join(base_dir, path_part))
-        if not os.path.exists(resolved):
-            fail(f"Broken relative link in {rel}: {target} -> {resolved}")
-        if frag and resolved.endswith(".md"):
-            if frag.lower() not in get_anchors(resolved):
-                fail(f"Broken anchor in {rel}: {target} (missing #{frag} in {resolved})")
-
-# 9. Zero unindexed crates/zams-cli/examples/*.md files
+# Index every example guide.
 ex_readme = open("crates/zams-cli/examples/README.md", encoding="utf-8").read()
 for fn in sorted(os.listdir("crates/zams-cli/examples")):
     if fn.endswith(".md") and fn != "README.md":
         if fn not in ex_readme:
             fail(f"Unindexed example guide in crates/zams-cli/examples/README.md: {fn}")
 
-# 10. docs/status.sha256 seal intact
-res = subprocess.run(["sha256sum", "-c", "--strict", "status.sha256"], cwd="docs", capture_output=True, text=True)
-if res.returncode != 0:
-    fail(f"docs/status.sha256 seal check failed:\n{res.stdout}\n{res.stderr}")
+# Keep the fast path independent of files compiled into Rust.
+allow = set(read("scripts/docs_only_paths.txt").splitlines())
+if allow - tracked or allow & sealed or (active | {"CONTRIBUTING.md", "CHANGELOG.md", examples + "README.md"}) - allow:
+    fail("docs_only_paths.txt contains missing/sealed paths or omits a guide")
+include = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
+sources = []
+for rel in sorted(f for f in tracked if f.startswith("crates/")):
+    check_mx(rel)
+    if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
+        check_udn(rel)
+    if rel.endswith((".rs", ".c")):
+        src = read(rel)
+        if "/src/" in rel:
+            sources.append(src)
+        for target in include.findall(src):
+            resolved = os.path.normpath(os.path.join(os.path.dirname(rel), target))
+            if resolved in allow:
+                fail(f"Rust source {rel} includes docs-only file {resolved}")
 
-# The subsystem manifest uses repository-relative names. Require both entries
-# so deleting a line cannot leave one report unchecked.
-with open("docs/subsystems.sha256", encoding="ascii") as seal:
-    entries = seal.read().splitlines()
-if sorted(line[64:] for line in entries) != ["  docs/subsystems.json", "  docs/subsystems.md"]:
-    fail("expected exactly the two subsystem reports in docs/subsystems.sha256")
-res = subprocess.run(["sha256sum", "-c", "--strict", "docs/subsystems.sha256"], capture_output=True, text=True)
-if res.returncode != 0:
-    fail(f"docs/subsystems.sha256 seal check failed:\n{res.stdout}\n{res.stderr}")
+for seal, base, files in [
+    ("docs/status.sha256", "docs", {"status.md", "status.json", "timings.json"}),
+    ("docs/subsystems.sha256", ".", {"docs/subsystems.md", "docs/subsystems.json"}),
+]:
+    for line in read(seal).splitlines():
+        digest, sep, name = line.partition("  ")
+        if not sep or name not in files:
+            fail(f"{seal}: unexpected entry {line!r}")
+        files.remove(name)
+        if hashlib.sha256((Path(base) / name).read_bytes()).hexdigest() != digest:
+            fail(f"{seal}: checksum mismatch for {name}")
+    if files:
+        fail(f"{seal}: missing {files}")
 
-print(f"check_docs PASS (v{ver}, {len(headings)} changelog versions, {len(checked_docs)} docs, HTML/anchor+badge+seal verified)")
+def anchors(body):
+    result = set(re.findall(r"""<a\b[^>]*\bid=["']([^"']+)["']""", body, re.I))
+    used = set()
+    for title in re.findall(r"^ {0,3}#{1,6}[ \t]+(.+)$", body, re.M):
+        title = re.sub(r"<[^>]+>|\]\([^)]*\)", "", title.strip().lower())
+        # GitHub retains adjacent spaces when punctuation disappears.
+        base = re.sub(r"[^\w -]", "", title).replace(" ", "-")
+        slug, n = base, 0
+        while slug in used:
+            n += 1
+            slug = f"{base}-{n}"
+        used.add(slug)
+    return result | used
+
+fences = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n(.*?)^ {0,3}\1[ \t]*$", re.M | re.S)
+prose = {f: fences.sub("", body) for f, body in docs.items()}
+ids = {f: anchors(body) for f, body in prose.items()}
+directories = {str(p) for f in tracked for p in Path(f).parents}
+for rel, body in prose.items():
+    # Inline links (including nested badge images), reference definitions and HTML.
+    links = re.findall(r'\]\(\s*(<[^>]+>|(?:[^\s()]|\([^()\n]*\))+)', body)
+    links += re.findall(r'^ {0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)', body, re.M)
+    links += re.findall(r"""<(?:a|img)\b[^>]*\b(?:href|src)=["']([^"']+)["']""", body, re.I)
+    for link in links:
+        url = urlsplit(link.strip("<>"))
+        if url.scheme or url.netloc:
+            continue
+        path, fragment = unquote(url.path), unquote(url.fragment)
+        dest = os.path.normpath(os.path.join(os.path.dirname(rel), path)) if path else rel
+        if (dest not in tracked and dest not in directories) or not Path(dest).exists():
+            fail(f"{rel}: broken link {link} -> {dest}")
+        if dest in directories:
+            dest = os.path.normpath(dest + "/README.md")
+        if fragment and dest in ids and fragment not in ids[dest]:
+            fail(f"{rel}: missing #{fragment} in {dest}")
+    for wf in re.findall(r'actions/workflows/([^/]+\.ya?ml)/badge\.svg', body):
+        name = ".github/workflows/" + wf
+        if name not in tracked or not Path(name).is_file():
+            fail(f"{rel}: missing workflow for badge {wf}")
+        if Path("scripts/public_allowlist.txt").exists() and name not in read("scripts/public_allowlist.txt"):
+            fail(f"{rel}: badge workflow outside public allowlist")
+repo_url = "https://github.com/ds54e/zams"
+required_badges = {
+    repo_url + "/actions/workflows/public-ci.yml/badge.svg": repo_url + "/actions/workflows/public-ci.yml",
+    "https://img.shields.io/github/v/release/ds54e/zams": repo_url + "/releases",
+    "https://img.shields.io/badge/License-Apache%202.0-blue": "LICENSE",
+}
+badges = {src.split("?")[0]: link for src, link in
+          re.findall(r"\[!\[[^\]]*\]\(([^)]+)\)\]\(([^)]+)\)", readme)}
+for src, link in required_badges.items():
+    if badges.get(src) != link:
+        fail(f"missing or misdirected badge {src}")
+
+# G2 and G3. Compatibility fragments must survive even if links move elsewhere.
+stubs = {
+    "docs/provenance.md": "published-evidence base-toolchain",
+    "docs/pdk_qualification.md": "installed-models",
+    "docs/real_corpus.md": "corpus-overview",
+    "docs/incremental_ams.md": "reuse-a-coupled-boundary",
+    "docs/sens_checkpointed.md": "try-it-on-an-rc-ladder solver-limits",
+    "docs/integrations/xschem.md": "annotate-the-operating-point",
+    examples + "cosim.md": "verilog-ams-connectrules-and-cycle-checks",
+    examples + "spice-front.md": ("dc-list-sweeps find-when-and-deriv-measurements "
+        "transient-verification-with-ngspice ieee-1481-spef-hierarchical-pins spectre-monte-carlo"),
+}
+required = {
+    **stubs,
+    "README.md": "install cli-reference benchmarks release-scope",
+    "docs/limits.md": ("transient-ic-and-uic-on-foundry-osdi-mos-circuits "
+                       "transient-charge-tolerance experimental-previews-in-v0110"),
+    "docs/roadmap.md": "v0150-b01-profiler-decision",
+    "docs/cosim.md": ("install-prebuilt-companion-runners runner-protocol-and-backend-parity "
+                      "optional-auto-connect preprocess-systemverilog-with-celox choose-an-execution-engine "
+                      "combine-spice-veryl-and-systemverilog derived-clocks-and-restore"),
+}
+for rel, fragments in required.items():
+    for fragment in fragments.split():
+        if fragment not in ids.get(rel, set()):
+            fail(f"missing {rel}#{fragment}")
+        if rel in stubs and f'<a id="{fragment}">' not in prose[rel]:
+            fail(f"{rel}: expected explicit legacy anchor {fragment}")
+    if rel in stubs:
+        targets = re.findall(r"\]\(([^)#]+)", prose[rel])
+        if not any(os.path.normpath(os.path.join(os.path.dirname(rel), t)) in pages for t in targets):
+            fail(f"{rel}: missing canonical link")
+for rel, cap in {"README.md": 140, "AGENTS.md": 30, **dict.fromkeys(stubs, 15)}.items():
+    if len(docs[rel].splitlines()) > cap:
+        fail(f"{rel}: exceeds {cap} lines")
+for rel in active:
+    cap = 5120 if rel == "llms.txt" else 24576
+    if rel.startswith("docs/") or rel == "llms.txt":
+        if Path(rel).stat().st_size > cap:
+            fail(f"{rel}: exceeds {cap} bytes")
+total = sum(Path(f).stat().st_size for f in pages | {"llms.txt"})
+if total > 122880:
+    fail(f"reference total {total} exceeds 122880 bytes")
+
+# G4. Parse the frozen transcript, including separate help topics.
+help_text = read("docs/cli-help.txt")
+topics = dict(re.findall(r"^=== zams (.*?) \(exit=0\) ===\n(.*?)(?=\n=== |\n\Z)", help_text, re.M | re.S))
+primary = set(re.findall(r"^  ([a-z]+) +", topics["--help"], re.M))
+if len(primary) != 17 or any(f"{cmd} --help" not in topics for cmd in primary):
+    fail("incomplete primary command help")
+if topics["--version"] != f"zams {ver}\n" or ver not in docs["llms.txt"]:
+    fail("CLI transcript or llms.txt version mismatch")
+
+retired = re.compile(r"\bzams\s+(?:four|fft|compile|dcmatch|gm-id|soa|rc|check-bin)(?![\w.-])")
+def shell_blocks(rel):
+    for _, language, body in fences.findall(docs[rel]):
+        if language.strip().lower() in ("bash", "sh", "shell", "console", "zsh"):
+            yield body.replace("\\\n", " ")
+
+for rel in sorted(checked_docs):
+    body = docs[rel]
+    if rel == "docs/cli.md":
+        body = re.sub(r"^## Legacy alias migration\n\n(?:\|[^\n]*\n)+", "", body, flags=re.M)
+    match = retired.search(body)
+    if match:
+        fail(f"{rel}: retired invocation {match[0]!r}")
+    for block in shell_blocks(rel):
+        for line in block.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            # Match commands at the start of a shell pipeline or after env assignments.
+            for call in re.finditer(r"(?:^|[|;&(])\s*(?:\$ )?(?:(?:time|env|\w+=\S+)\s+)*"
+                                    r"(?:\S*/)?zams[ \t]+([^|;&]+)", line):
+                args = shlex.split(call[1], comments=True)
+                if not args:
+                    continue
+                cmd = args[0]
+                direct = re.search(r"\.(sp|spice|cir|scs)$", cmd, re.I)
+                if cmd not in primary and not direct and cmd not in ("--version", "--help", "-V", "-h", "-b", "--batch"):
+                    fail(f"{rel}: unknown command {cmd}")
+                if cmd in ("wave", "pdk", "mismatch", "pvt") and len(args) > 1 and not args[1].startswith("-"):
+                    mode = args[1]
+                    if cmd == "wave":
+                        modes = re.findall(r"^  ([a-z]+) +FILE", topics["wave --help"], re.M) + ["zoom"]
+                    elif cmd == "pvt":
+                        modes = ["sim", "pss"]
+                    else:
+                        modes = topics[cmd + " --help"].splitlines()[0].split()[3].split("|")
+                    if mode not in modes:
+                        fail(f"{rel}: unknown {cmd} mode {mode}")
+                for arg in args:
+                    flag = arg.split("=")[0]
+                    if re.match(r"^--?[A-Za-z]", flag) and not re.search(
+                            r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", help_text):
+                        fail(f"{rel}: unknown flag {flag} in {line}")
+
+# G5. Match the diagnostic column, never the commands in the fix column.
+table = docs["docs/limits.md"].split("\n\n")[1].splitlines()
+if table[0] != "| Error substring | Cause | Exact fix |" or len(table) <= 2:
+    fail("limits.md must start with the diagnostic table")
+for row in table[2:]:
+    cell = row.split("|")[1].strip()
+    messages = re.findall(r"`([^`]+)`", cell)
+    if not messages:
+        fail(f"missing verbatim error in {row}")
+    for message in messages:
+        if not any(message in src for src in sources):
+            fail(f"error absent from crates source: {message!r}")
+
+# G6. Check each baseline separately. Missing measurements must stay null.
+data = json.loads(read("docs/benchmarks.json"))
+bench = docs["docs/benchmarks.md"]
+b01 = data["b01"]
+ng = b01["ngspice_47_klu_s"]
+if data["version"] != ver or data["baseline"] != headings[1] or set(ng) != {"1", "6", "12"}:
+    fail("benchmark baseline/version mismatch")
+
+def ratio(value, baseline, elapsed):
+    if baseline is None or elapsed is None:
+        if value is not None:
+            fail("ratio without a measurement")
+        return "—"
+    if not (0 < elapsed < math.inf and 0 < baseline < math.inf and abs(value - baseline / elapsed) <= 0.02):
+        fail(f"incorrect speedup {value} for {baseline} / {elapsed}")
+    return f"{value:.2f}×"
+
+def duration(t):
+    return f"{t:.3f} s" if t >= 1 else f"{t*1000:.2f} ms"
+
+def require_row(cells):
+    row = "| " + " | ".join(cells) + " |"
+    if row not in bench.splitlines():
+        fail(f"benchmarks.md expected {row}")
+
+for count, wall in ng.items():
+    if f"{count}T {wall} s" not in bench:
+        fail(f"ngspice {count}T reference mismatch")
+runs = {(r["preset"], r["threads"]): r for r in b01["runs"]}
+if len(b01["runs"]) != 8 or set(runs) != {(p, n) for p in ("ax", "mx") for n in (1, 6, 12, 20)}:
+    fail("incomplete B01 table")
+for (preset, n), r in runs.items():
+    t = r["wall_s"]
+    if (t is None) != ((preset, n) == ("ax", 20)):
+        fail("B01 measurement coverage changed")
+    require_row([preset, f"{n}T", f"{t:.2f} s" if t else "—",
+                 ratio(r["vs_1t"], ng["1"], t), ratio(r["vs_same_threads"], ng.get(str(n)), t)])
+
+pairs = data["comparisons"]
+if len({p["workload"] for p in pairs}) != 16 or len(pairs) != 16:
+    fail("expected 16 distinct successful release comparisons")
+for p in pairs:
+    old, new = p["old_s"], p["new_s"]
+    count = "/".join(map(str, p["runs_old_new"]))
+    expected = "1/5" if p["workload"].startswith("Multiplier") else (
+        "1/3" if re.search("204,800|10,240", p["workload"]) else "5/5")
+    if count != expected:
+        fail(f"bad run count for {p['workload']}")
+    other = ratio(p.get("vs_ngspice"), p.get("ngspice_s"), new)
+    if other != "—":
+        if p["ngspice_runs"] != 3:
+            fail("ngspice needs three runs")
+        other = duration(p["ngspice_s"]) + " · " + other
+    require_row([p["workload"], duration(old), duration(new), ratio(p["speedup"], old, new), count, other])
+
+# Compare the README by workload and baseline, including the displayed units.
+rows = [line.replace("**", "").replace("`", "").split("|")[2:5]
+        for line in readme.split("## Benchmarks\n")[1].split("\n## ")[0].splitlines()
+        if line.startswith("|") and "×" in line]
+expected_rows = []
+for preset, n, ref in [("mx", 6, 6), ("mx", 6, 1), ("ax", 12, 1)]:
+    r = runs[preset, n]
+    speed = r["vs_1t"] if ref == 1 else r["vs_same_threads"]
+    expected_rows.append([f"{preset} {n}T · {r['wall_s']:.2f} s", f"{ref}T · {ng[str(ref)]} s", f"{speed:.2f}×"])
+mult = next(p for p in pairs if p["workload"].startswith("Multiplier"))
+expected_rows.append(["1T · " + duration(mult["new_s"]), duration(mult["ngspice_s"]), f"{mult['vs_ngspice']:.2f}×"])
+if [[c.strip() for c in row] for row in rows] != expected_rows:
+    fail("README benchmark rows disagree with benchmarks.json")
+
+q = data["qualification"]
+if (q["primitive"], q["design"], q["passed"], q["total"], q["skips"], q["ulp"]) != (450, 270, 720, 720, 0, 0):
+    fail("qualification totals changed")
+for value in (f"v{ver}", b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max_code_error_lsb']} LSB",
+              f"{b01['within_preset_ulp']} ULP", f"v{q['version']}", f"{q['passed']}/{q['total']}"):
+    if value not in readme or value not in bench:
+        fail(f"missing benchmark value {value}")
+if data["sealed"] != {"0.6.0": "docs/status.md", "0.5.2": "docs/subsystems.md"}:
+    fail("historical report version mismatch")
+if expected_rows[0][-1] not in readme.split("## Benchmarks")[1].split("|")[0]:
+    fail("README headline must identify the equal-thread speedup")
+for version, path in data["sealed"].items():
+    if path not in sealed or f"v{version}" not in bench:
+        fail(f"unexpected sealed report {path}")
+
+# G7. Style checks apply only to the active user documentation.
+for rel in active:
+    bad = re.search(r"\b(?:EX44|Lane\s+A|D2-B5|Qiita|KT-5b)\b|\bin\s+`?v\d+\.\d+", docs[rel], re.I)
+    if bad:
+        fail(f"{rel}: forbidden prose {bad[0]!r}")
+print(f"check_docs v2 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(docs)} documents, {total} reference bytes)")
+
+# G8. Never run a Markdown block through a shell. Extract literal input files
+# and pass the selected example arguments directly to the specified binary.
+if not os.environ.get("ZAMS_BIN"):
+    sys.exit(0)
+binary = Path(os.environ["ZAMS_BIN"]).resolve()
+if not binary.is_file() or not os.access(binary, os.X_OK):
+    fail(f"ZAMS_BIN is not executable: {binary}")
+
+def run(*args, code=0, exe=binary):
+    r = subprocess.run([exe, *args], cwd=work, text=True, capture_output=True,
+                       timeout=60, env={**os.environ, "ZAMS_BIN": str(binary)})
+    if r.returncode != code:
+        fail(f"{args}: expected exit {code}, got {r.returncode}\n{r.stderr}\n{r.stdout[:400]}")
+    return r.stdout
+
+def literal_files(block):
+    for name, delimiter, body in re.findall(
+            r"^cat > ([\w.-]+) <<'(\w+)'\n(.*?)^\2$", block, re.M | re.S):
+        (work / name).write_text(body, encoding="utf-8")
+
+def invocation(block, prefix):
+    matches = [line for line in block.splitlines() if line.startswith("zams " + prefix)]
+    if len(matches) != 1:
+        fail(f"expected one quickstart invocation for {prefix}")
+    return run(*shlex.split(matches[0])[1:])
+
+def near(actual, target, tolerance, label):
+    if not math.isclose(float(actual), target, abs_tol=tolerance):
+        fail(f"{label}: expected {target} ± {tolerance}, got {actual}")
+
+with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
+    work = Path(tmp)
+    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help"]
+    expected = {"--version", "--help", *extra, *(cmd + " --help" for cmd in primary)}
+    if set(topics) != expected:
+        fail("unexpected CLI help topics")
+    transcript = f"# Zams v{ver} Verbatim CLI Help (Generated from release binary)\n\n"
+    for topic, saved in topics.items():
+        output = run(*topic.split())
+        if saved != output:
+            fail(f"cli-help.txt differs from zams {topic}")
+        transcript += f"=== zams {topic} (exit=0) ===\n{output}\n"
+    if transcript != help_text:
+        fail("unexpected transcript framing")
+
+    demo = next(b for b in shell_blocks("README.md") if b.startswith("zams demo"))
+    rc = next(b for b in shell_blocks("README.md") if b.startswith("cat > rc.sp"))
+    summary = invocation(demo, "demo")
+    if "divider_v = 1.00000000e0" not in summary or "rc_at_1us_v" not in summary:
+        fail("unexpected demo result")
+    literal_files(rc)
+    invocation(rc, "sim ")
+    voltage = next(csv.DictReader(invocation(rc, "wave query ").splitlines()))
+    crossing = next(csv.DictReader(invocation(rc, "wave find ").splitlines()))
+    near(voltage["time_s"], 1e-6, 1e-15, "sample time")
+    near(voltage["v(out)"], 0.63, 0.01, "RC voltage")
+    near(crossing["time_s"], 0.70e-6, 0.01e-6, "RC crossing")
+    if "--cross 0.5" not in rc or crossing["direction"] != "rise":
+        fail("expected a rising 0.5 V crossing")
+    for cmd in ("demo", "rc.sp"):
+        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/1":
+            fail(f"unexpected {cmd} schema")
+
+    window = ["--probe", "v(out)", "--start", "10u", "--end", "11u"]
+    run("wave", "query", "out.zwf", *window, code=1)
+    if run("wave", "zoom", "--wave-in", "out.zwf", *window) != "samples,min,max\n0,,\n":
+        fail("expected empty zoom bounds")
+
+    # Use the documented manifest for PASS, then change one input at a time.
+    shutil.copy(examples + "divider.sp", work)
+    shutil.copy(examples + "laplace_filter.sp", work)
+    divider = next(shell_blocks("docs/netlists.md"))
+    invocation(divider, "dc ")
+    invocation(divider, "sim ")
+    edges = list(csv.DictReader(invocation(divider, "wave find ").splitlines()))
+    near(edges[-1]["time_s"], 3.5e-9, 1e-12, "divider last crossing")
+    analyses = next(shell_blocks("docs/analyses.md"))
+    points = json.loads(invocation(analyses, "dc "))["rows"]
+    if points[1:3] != [[2, 1], [2, 1]]:
+        fail("expected repeated DC bias points")
+    ac = list(csv.DictReader(invocation(analyses, "ac ").splitlines()))
+    gain = next(r["magnitude"] for r in ac if math.isclose(float(r["frequency_hz"]), 1e6))
+    near(gain, 0.157, 0.001, "filter gain")
+    manifest = json.loads(re.search(r"```json\n(.*?)```", docs["docs/cli.md"], re.S)[1])
+    def check_manifest(code, status):
+        (work / "cases.json").write_text(json.dumps(manifest))
+        output = run("check", "--manifest", "cases.json", "--json", code=code)
+        if status:
+            report = json.loads(output)
+            if report["schema_version"] != 1 or report["cases"][0]["status"] != status:
+                fail(f"expected {status}: {output}")
+    check_manifest(0, "PASS")
+    manifest["schema_version"] = 1
+    check_manifest(2, None)
+    manifest["schema_version"] = 2
+    manifest["cases"][0]["meas"] = [{"name": "sample", "min": 2}]
+    check_manifest(1, "FAIL")
+    manifest["cases"][0]["meas"] = [{"name": "missing", "min": 0}]
+    check_manifest(5, "INCONCLUSIVE")
+
+    pins = {"d2a": [{"port": "p", "node": "p"}]}
+    for patch, code in [({}, 0), ({"schema_version": 1}, 0), ({"schema_version": 2}, 1),
+                        ({"schema_version": 2, "auto_connect": False}, 0)]:
+        (work / "pins.json").write_text(json.dumps({**pins, **patch}))
+        run("cosim", "--ie-report", "--connect", "pins.json", code=code)
+
+    smoke = Path("tests/pdk_qual/tier_a_manifest.json").resolve()
+    results = json.loads(run("check", "--manifest", smoke, "--determinism-threads", "1,4", "--json"))
+    if results["total"] != 18 or not all(c["status"] == "PASS" for c in results["cases"]):
+        fail("offline smoke pack failed")
+    run("-b", Path("examples/xschem/transient.spice").resolve(),
+        exe=Path("integrations/xschem/zams-ngspice").resolve())
+    if not (work / "transient.raw").stat().st_size:
+        fail("missing Xschem waveform")
+
+    # Backend and foundry dependencies remain optional for binary-only users.
+    if (binary.parent / "zams-xezim").exists() or shutil.which("xezim") or (
+            shutil.which("iverilog") and shutil.which("vvp")):
+        block = next(shell_blocks("docs/cosim.md"))
+        literal_files(block)
+        values = invocation(block, "cosim ")
+        near(re.search(r"v\(pad\) = (\S+)", values)[1], 1.0, 1e-9, "Norton divider")
+        print("Norton divider PASS")
+    else:
+        print("Norton divider skipped (no Xezim or Icarus)")
+    if os.environ.get("ZAMS_OSDI_DIR"):
+        model = Path(os.environ["ZAMS_OSDI_DIR"]) / "osdi/psp103.osdi"
+        if model.is_file():
+            run("pdk", "inspect", "--osdi", model)
+            print("PSP103 inspection PASS")
+print(f"check_docs v2 G8 PASS ({len(topics)} help topics, RC {voltage['v(out)']} V, "
+      f"crossing {float(crossing['time_s'])*1e6:.6f} us, check exits 0/1/2/5, maps, smoke and RAW)")
 PY

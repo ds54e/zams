@@ -1,17 +1,10 @@
 # Mixed-signal co-simulation
 
-## 60-second quickstart
+## Do this first
 
-Use `zams cosim` to connect a SystemVerilog driver to three SPICE loads.
-On Linux, put bundled `zams-xezim` from the
-[companion archive](#install-prebuilt-companion-runners) beside `zams`.
-Icarus Verilog (`iverilog` and `vvp` on `PATH`) also runs this example.
-
-> On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
-> Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
-
-For this SystemVerilog example on native Windows, install Icarus.
-Paste the block into a POSIX shell in an empty directory. It needs no PDK.
+1. Verify the matching [companion runner archive](#install-prebuilt-companion-runners) against SHA256SUMS. On Linux install `zams-xezim` beside `zams`. Alternatively install Icarus (`iverilog` and `vvp`), including on native Windows.
+2. In an empty POSIX shell directory, paste the block below. It creates the complete SPICE load, SystemVerilog driver and v2 pin map. No PDK is needed.
+3. Check `v(pad)` for **1.0 V**. The Norton source drives 1.2 V through 200 Ω into 1 kΩ. The other pins test release resistance.
 
 ```sh
 cat > load.sp <<'SPICE'
@@ -61,7 +54,35 @@ and override `rz` on pins that must float. For a Norton driver, set the
 first argument of `norton_thv` to zero to release it. Remove `--no-wave`
 to record waveforms and the event log.
 
-### Optional auto-connect
+## Pin map
+
+`zams cosim --connect pins.json` reads one JSON object. Run `zams cosim --help map` for port arrays and [check the parser](../crates/zams-cli/src/cosim/map.rs) for version rules. Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
+
+| Field | Contract |
+| --- | --- |
+| `schema_version` | Optional integer 1 (default) or 2. Use v2 only with `auto_connect` (even false), nonempty `domains` or v2 settings. Relabeling an ordinary v1 map as v2 is rejected |
+| `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
+| `islands`, `instance` | Map island names to map-relative decks with equal stop time. Qualify nodes as `island.node`. Keep differential probes within one island. Instance overrides top scope |
+| `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes`. DUT outputs drive analog, DUT inputs sense analog |
+| `acmi`, `io`, `inout` | Infer crossings from HDL with `acmi`. Split pads use `out`, `oe`, `in` and `node`. A scalar raw inout wire uses `port` and `node` |
+| `d2a_real`, `a2d_real` | Drive a node using `port` with `r_ohm` or `r_port`, or `g_port` with `j_port`. Sense with `port` and `node`, optionally `ref_node` and `delta_abs` or `delta_rel` |
+| `io_real`, `io_udn` | Real pairs use `v_in` with `v_out` and resistance or `g_out` and `j_out`. Map a `norton_net` using `port` and `node` or `nodes` (up to 256) |
+| `domains`, `rules` | Objects keyed by name. Select `domain` or `rule` on a pin. Name `vdd` and `vss` rails explicitly to disambiguate. Defaults without domains are `vdd` and `0` |
+| v2 settings | Numeric `vdd` (positive volts), numeric `vss` (0), `r_on`, `r_off` (positive finite Ω), `t_rise`, `t_fall` (seconds), `mode` (auto, logic, real, norton_net) or boolean `norton_net`, string `rz` such as `"inf"` |
+| `auto_connect` | Boolean, default false. For automatic matching use a single deck with resolvable digital port names |
+| `connectmodules`, `vams` | Array of map-relative Verilog-AMS paths for named connectmodules. `vams` entries take `island` with `typed` and `top` or `driver` and `module` |
+| `timing_checks` | Array of `name`, `data` and `clock` objects. Set `setup_ps`, `hold_ps` and rising or falling `clock_edge` and `data_edge` |
+| Measurement inputs | `jitter` with `node` and `period_ps`, `adc_spectrum` with `code`, `strobe`, `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
+
+Provide at least one mapped port or measurement. For a manual v1 map with matching ports use the following object.
+
+```json
+{"vdd":"dd","sample_ps":1,"d2a":[{"port":"dac","nodes":["b0","b1"]}],"a2d":[{"port":"cmp","node":"out"}],"probes":["out"]}
+```
+
+Some keys also parse with the default v1 semantics. In particular, v1 keeps `r_off` independent of logic Z. Use `"schema_version": 2` for the finite-release behavior above. A more specific `rz` overrides release resistance. Keep `trise_ps` and `tfall_ps` in picoseconds.
+
+## Optional auto-connect
 
 Pass the map with `--connect pins.json`. With `"auto_connect": true`,
 individual bindings are optional for matching names in a single deck.
@@ -102,14 +123,14 @@ See the [controller limits](limits.md#external-digital-controllers)
 before choosing a backend.
 
 `--digital-backend verilator` is an alias for `--sv-backend verilator`.
-Both build the same [native DPI peer](../crates/zams-cli/examples/cosim.md#sv-tops-and-verilator-dpi)
+Both build the same native DPI peer
 with Verilator, Make and a C++ compiler. Use `--sv` or `-f` with the default
 `--sync sv`. The alias rejects `--veryl` and `--sync vpi`. To select a
 compiler, pair the new spelling with `--digital-bin PATH`.
 
 ## Runner protocol and backend parity
 
-In v0.13.0, `ZAMS_COSIM_RUNNER_V2` is the default protocol for Celox and
+`ZAMS_COSIM_RUNNER_V2` is the default protocol for Celox and
 Veryl. The runner advertises its capabilities and Zams requests the ones
 needed by the pin map. At each tick Zams sends a Sense frame and the runner
 returns a Drive frame for that tick. Xezim and Icarus use their own simulator
@@ -160,8 +181,7 @@ With `--digital-backend xezim`, native `io_udn` ports support struct-valued
 `?:` drivers starting in Xezim 0.11.8. The CLI checks the selected binary
 with `-V`. Older or unrecognized versions and portable lowering
 (`"portable_udn": true` or Icarus) report `COSIM-UDN-TERNARY`. Pass the
-enable to `norton_thv` or `norton_isrc` directly for compatibility. See the
-[`norton_net` examples](../crates/zams-cli/examples/cosim.md#scalar-norton_net-drivers).
+enable to `norton_thv` or `norton_isrc` directly for compatibility. See the [Norton divider](#do-this-first).
 
 Xezim 0.11.8 still has two limitations. VPI can leave native UDNs at
 zero, so `--sync auto` uses SV for these ports unless the tick is 1 fs.
@@ -366,37 +386,18 @@ three-bit code must be `101`. In both event and sampled modes the test
 compares event logs, XWF2 waveforms and checkpoints byte for byte. Each
 controller also resumes the other controllers' checkpoints at 20 ps.
 
-## Compare event-loop throughput
+## Recordings and restore
 
-On Linux or Windows x86_64, run both benchmarks from the repository root
-after fetching the dependencies. Each runner drives the same Veryl counter
-under `interp` and `jit`. Set `ZAMS_COSIM_BENCH_N` to change the default
-20,000 deliveries per engine.
+Default event-mode output is `cosim.xwf2` and `cosim.events`. Set `--wave-out FILE` and `--event-log FILE` to rename them. Successful runs atomically replace matching recordings unless `--no-clobber` is set. `--no-wave` suppresses recording and conflicts with recording options, `--min-pulse-ps` and `--save-at`. Keep the event log for [VCD or FST export](integrations.md#gtkwave-and-surfer).
 
-```sh
-(cd tools/zams-cosim-veryl && cargo +1.100.0 test --offline --locked --test runner bench_event_loop -- --ignored --nocapture)
-(cd tools/zams-cosim-celox && cargo +1.100.1 test --offline --locked --test engine bench_event_loop -- --ignored --nocapture)
-```
+Explicit `--save-at T_PS FILE` checkpoints are create-only. Use `--restore FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. SV replay stops on a drive mismatch.
 
-Timing starts at the first OPEN and includes the pipe round trips through
-the final ACK. Compare `per_s` across the four `ZAMS_COSIM_BENCH` lines
-for the same delivery count and build profile. All four `fnv` values should
-match because they cover the exact OPEN and DRIVE bytes.
+## Reuse a coupled boundary
 
-## Connect your own controller
+Run twice with `--incremental --incremental-dir ./cache --verify-cold`. The default directory is `.zams/cosim`. One checkpoint per key records the first sealed exchange at or after half the stop time or `--prefix-time SEC` on the tick grid inside the run. A quiet design can reach the end first.
 
-```sh
-target/debug/zams cosim --netlist plant.sp --top Controller \
-  --veryl controller.veryl --connect pins.json \
-  --wave-out plant.xwf2 --event-log plant.events
-```
+On a hit, the digital peer replays from zero while the analog side resumes at the cut. Even a late edit to the deck, controller, map or solver settings can invalidate reuse. A damaged image or divergent replay triggers a fresh run. Inspect `cache_hit`, `exchanges_replay` and `verify_cold_0_ulp` on stderr. Cold verification compares trajectories, recordings and scalars. Do not combine incremental mode with `--sweep`, `--save-at` or `--restore`.
 
-Bind each digital input, including clock and reset, to an analog node with
-`a2d`. Use `d2a` for driven outputs. List bus nodes least significant bit
-first. See the [pin map](../crates/zams-cli/examples/cosim.md#pin-map)
-for examples and automatic direction inference.
+## Verilog-AMS connectrules and cycle checks
 
-For [checkpoint restore](../crates/zams-cli/examples/cosim.md#save-and-restore-a-co-sim-run),
-keep the deck, map, view configuration, tick, mode and recording grid fixed.
-With `--sync sv`, the new runner replays the saved exchanges. A drive
-mismatch during replay stops the run with `COSIM-RESTORE-DIVERGED`.
+With [OpenVAF installed](pdk.md#base-toolchain), run `zams pdk compile pad.vams --top top` in [the examples directory](../crates/zams-cli/examples/pad.vams). Inspect `ams.toml` beside the printed OSDI path. The first connectrules block selects a logic-to-electrical boundary at `top.pad` with 25 Ω drive. The first matching rule wins. JSON pin rules are separate. Recursive instantiation reachable from the top produces `VAMS-ELAB009`. Break the cycle at the named instance.

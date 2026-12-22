@@ -1,0 +1,32 @@
+# Zams 0.15.2
+
+Read the task page, then verify every option in [verbatim CLI help](docs/cli-help.txt) or with `zams COMMAND --help`. Never invent flags. For nested modes ask for mode-specific help.
+
+| Task | Read |
+| --- | --- |
+| Choose a command, parse JSON, validate a manifest, inspect waveforms | [CLI](docs/cli.md) |
+| Write SPICE or Spectre, extract RC, measure, export, reuse a transient | [Netlists](docs/netlists.md) |
+| Select analyses, RF, sensitivity, variation or yield | [Analyses](docs/analyses.md) |
+| Build models, stage a PDK, check qualification | [PDK](docs/pdk.md) |
+| Connect HDL, map pins, choose a runner, resume a run | [Co-simulation](docs/cosim.md) |
+| Use Xschem, CACE, GTKWave or Surfer | [Integrations](docs/integrations.md) |
+| Diagnose errors and platform or model limits | [Limits](docs/limits.md) |
+| Cite measurements with baselines and run counts | [Benchmarks](docs/benchmarks.md) |
+| Identify future work and graduation criteria | [Roadmap](docs/roadmap.md) |
+| Look up arguments and defaults | [Help transcript](docs/cli-help.txt) |
+
+## Invocation rules
+
+- The 17 primary commands are `demo`, `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `rf`, `sens`, `mc`, `mismatch`, `pvt`, `cosim`, `check`, `why`, `wave`, `pdk`.
+- Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id` and `sim --soa` even if a nested help banner uses an older spelling.
+- Direct `zams deck.sp` exits 0 on success, 2 for usage, 3 for a deck error, 4 for a solve error, 5 for an output write error.
+- `zams check` exits 0 for PASS or COMPLETED (smoke only), 1 for FAIL, 2 for usage/input, 5 for INCONCLUSIVE. Inspect status before claiming a pass.
+- `zams check --manifest` requires `"schema_version": 2`. A v1 manifest exits 2.
+- `pins.json` defaults to v1. Use `"schema_version": 2` only with `auto_connect`, nonempty `domains` or v2 settings. A v2 tag alone fails. Use v2 for finite logic release via `r_off`.
+- `zams demo` with `--json` and `zams deck.sp --json` use `"schema": "zams.result/1"`. Versioned command reports use `"schema_version": 1`. Check the command's output switch.
+- `wave query FILE.zwf` emits sample rows and errors on an empty window. `wave zoom --wave-in FILE.zwf` emits `samples,min,max` and accepts empty windows.
+- For SystemVerilog, `cosim` selects Xezim → Icarus. Default outputs are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to change the waveform name. Successful runs replace recognized recordings unless `--no-clobber` is set. Explicit checkpoints are create-only.
+- No prebuilt OSDI archive is published on GitHub Releases yet. `pdk install --from-archive` and `--url` are Python-free. Named offline kit staging runs Python. Load trusted native code only.
+- Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` selections and check output paths.
+- Foundry OSDI MOS ring oscillators may fail with `.ic`/`uic` on ideal `Vdd`. Remove forced startup and inject a short current pulse.
+- Never set `ZAMS_OSDI_BATCH=1` for these runs. BSIM4 batches by default. Unknown `ZAMS_MX_*` variables are hard errors even at zero.

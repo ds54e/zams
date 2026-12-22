@@ -1,10 +1,6 @@
 # Zams roadmap
 
-Shipped milestones through `v0.15.2` are recorded in [CHANGELOG.md](../CHANGELOG.md). The items below describe upcoming `v0.x` goals and the [v1.0.0 graduation criteria](#v100-graduation-criteria).
-
 <a id="v0150-b01-profiler-decision"></a>
-
-*Historical note:* further multi-rate FastSPICE work beyond single-rate `--preset mx` is not currently scheduled; see [README Benchmarks](../README.md#benchmarks) for current `v0.15.2` measurements.
 
 ## v0.16.0 RF and BiCMOS qualification
 
