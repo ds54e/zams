@@ -16,7 +16,14 @@ const H: f64 = 1. / (1u64 << 32) as f64;
 const LANES: usize = 12 * 64;
 const STEPS: usize = 16;
 
-fn circuit(path: &Path, sky: bool, tail: f64) -> Result<Circuit> {
+fn compile_limiter(dir: &Path) -> std::path::PathBuf {
+    let limiter = dir.join("limiter.osdi");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_limiter.c");
+    native::compile(&source, &limiter, &[]);
+    limiter
+}
+
+fn circuit(path: &Path, limiter: Option<&Path>, sky: bool, tail: f64) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     // SAFETY: built from the in-tree fixture or pinned offline Berkeley bundle.
     unsafe { b.load_osdi_library(path)? };
@@ -44,13 +51,10 @@ fn circuit(path: &Path, sky: bool, tail: f64) -> Result<Circuit> {
             27.,
         )?;
     }
-    if !sky {
+    if let Some(limiter) = limiter {
         // Also replay a non-MX limiter in the same OSDILIM1 vector.
-        let limiter = native::build_dir().join("limiter.osdi");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_limiter.c");
-        native::compile(&source, &limiter, &[]);
         // SAFETY: the in-tree one-state fixture implements the OSDI descriptor.
-        unsafe { b.load_osdi_library(&limiter)? };
+        unsafe { b.load_osdi_library(limiter)? };
         b.add_osdi_instance("limiter", &[], &[], &[], &[d, GROUND], 27.)?;
     }
     let mut c = b.build()?;
@@ -310,7 +314,10 @@ fn compile_mos(dir: &Path) -> std::path::PathBuf {
 }
 
 fn offline_mos() -> Result<Circuit> {
-    circuit(&compile_mos(&native::build_dir()), false, 0.80000016)
+    let dir = native::build_dir();
+    let mock = compile_mos(&dir);
+    let limiter = compile_limiter(&dir);
+    circuit(&mock, Some(&limiter), false, 0.80000016)
 }
 
 #[test]
@@ -343,7 +350,7 @@ fn mx_disk_checkpoint_sky130() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = berkeley::library() {
-        let sky = circuit(&path, true, 0.80000016)?;
+        let sky = circuit(&path, None, true, 0.80000016)?;
         for workers in [1, 4, 12] {
             parity(&sky, workers, true)?;
         }
@@ -359,11 +366,12 @@ fn mx_prefix_preserves_the_bypass_checksum_after_a_tail_edit() -> Result<()> {
     }
     let dir = native::build_dir();
     let mock = compile_mos(&dir);
+    let limiter = compile_limiter(&dir);
     let store = PrefixCacheStore::new(&dir, 1)?;
     let inputs = PrefixInputs::default();
     let start = |tail| {
         Simulator::new(
-            circuit(&mock, false, tail)?,
+            circuit(&mock, Some(&limiter), false, tail)?,
             Config {
                 method: Method::SpiceTrap,
                 reduced_newton: true,
