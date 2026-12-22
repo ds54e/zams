@@ -374,18 +374,23 @@ impl Writer {
         }
         let mut header = MAGIC_VERSION.to_vec();
         header.extend(fp.digest());
+        let (reader, recovered_bytes) = if resume {
+            // Windows requires write access to truncate a torn tail. The caller
+            // holds the campaign lock across recovery and the append-only reopen.
+            let recovery_file = OpenOptions::new().read(true).write(true).open(path)?;
+            replay(&recovery_file, &header, points, metrics)?
+        } else {
+            (LedgerReader::default(), 0)
+        };
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .create_new(!resume)
             .open(path)?;
-        let (reader, recovered_bytes) = if resume {
-            replay(&file, &header, points, metrics)?
-        } else {
+        if !resume {
             file.write_all(&header)?;
             file.sync_all()?;
-            (LedgerReader::default(), 0)
-        };
+        }
         Ok(Self {
             file,
             metrics,
