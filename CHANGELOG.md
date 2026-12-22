@@ -136,7 +136,7 @@ Resolved **16/16 open GitHub issues** (#392, #393, #403, #409, #419, #430, #439,
 
 ### Pure-SPICE Transient & DC Acceleration (13.38×)
 
-On an idle Intel Core i5-13500, `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, about 3,700 transistors and 12,000 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
+On an idle Intel Core i5-13500, `ngspice-47` KLU (`+OpenMP`) took **591.49 s (1T)**, **432.36 s (6T)**, and **493 s (12T)** for four conversions of the SKY130 11-bit SAR ADC PEX deck (`b01_4conv.sp`, 1,950 MOSFETs, 2,312 MiM capacitors and 12,092 extracted capacitors). All speedups below use `ngspice-47` KLU 1T (`591.49 s`) as the `1.00×` baseline.
 
 | Simulator / preset | 1T | 6T (P-cores) | 12T | 20T | `{1T, 6T, 12T}` determinism | Accuracy |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
