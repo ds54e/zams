@@ -91,11 +91,59 @@ def pe_has_exports(data):
     return found
 
 
+def macho_has_exports(data):
+    # Thin, little-endian ARM64 MH_DYLIB. Use the section index in each
+    # external definition to distinguish instructions from the data flag.
+    magic, cpu, _, kind, count, size = struct.unpack_from("<6I", data)
+    if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 6) or 32 + size > len(data):
+        return set()
+    offset = 32
+    sections = []
+    symbols = None
+    for _ in range(count):
+        cmd, length = struct.unpack_from("<II", data, offset)
+        if length < 8 or offset + length > 32 + size:
+            return set()
+        if cmd == 0x19:  # LC_SEGMENT_64
+            nsects, = struct.unpack_from("<I", data, offset + 64)
+            if length != 72 + 80 * nsects:
+                return set()
+            for i in range(nsects):
+                sections.append(struct.unpack_from("<QQ16xI", data, offset + 72 + 80 * i + 32))
+        elif cmd == 2:  # LC_SYMTAB
+            if length != 24 or symbols is not None:
+                return set()
+            symbols = struct.unpack_from("<4I", data, offset + 8)
+        offset += length
+    if symbols is None or offset != 32 + size:
+        return set()
+    table, count, base, size = symbols
+    if table + count * 16 > len(data) or base + size > len(data):
+        return set()
+    found = set()
+    for i in range(count):
+        name, kind, section, address = struct.unpack_from("<IBB2xQ", data, table + 16 * i)
+        if kind != 0x0f or not 1 <= section <= len(sections):  # N_SECT | N_EXT
+            continue
+        start, span, flags = sections[section - 1]
+        code = flags & 0x80000400  # PURE_INSTRUCTIONS or SOME_INSTRUCTIONS
+        symbol, need = (BATCH, 1) if code else (MX_HOT, 4)
+        end = name + 1 + len(symbol)
+        if (start <= address and address + need <= start + span and end <= size
+                and data[base + name:base + end] == b"_" + symbol):
+            found.add(symbol)
+    return found
+
+
 def require_batch(data):
     found = set()
     try:
-        check = pe_has_exports if data[:2] == b"MZ" else elf_has_exports
-        found = check(data)
+        if data[:2] == b"MZ":
+            found = pe_has_exports(data)
+        elif data[:4] == b"\xcf\xfa\xed\xfe":
+            found = macho_has_exports(data)
+        else:
+            found = elf_has_exports(data)
     except (struct.error, ValueError, OverflowError):
         pass
     for required in (BATCH, MX_HOT):

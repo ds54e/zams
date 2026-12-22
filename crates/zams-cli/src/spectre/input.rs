@@ -265,18 +265,22 @@ struct ParsedLine {
 }
 
 #[derive(Default)]
-struct IncludeCache {
+struct IncludeCache<'a> {
+    campaign: Option<&'a crate::cards::CampaignSources>,
     files: BTreeMap<PathBuf, Arc<[ParsedLine]>>,
     arguments: BTreeMap<String, (String, Option<String>)>,
 }
 
-impl IncludeCache {
+impl IncludeCache<'_> {
     fn lines(&mut self, path: &Path) -> Result<Arc<[ParsedLine]>> {
         if let Some(lines) = self.files.get(path) {
             return Ok(lines.clone());
         }
         let src =
             std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        if let Some(campaign) = self.campaign {
+            campaign.record(path, src.as_bytes())?;
+        }
         let lines: Arc<[_]> = src
             .trim_start_matches('\u{feff}')
             .lines()
@@ -301,10 +305,7 @@ impl IncludeCache {
             Entry::Vacant(entry) => {
                 // Delimit the path before scanning assignment syntax. A file
                 // name can itself contain commas, brackets or equals signs.
-                let (name, tail) = crate::cards::file_arg(args)?;
-                if name.is_empty() {
-                    return Err(error("empty include path"));
-                }
+                let (name, tail) = crate::cards::include_file(args, true)?;
                 let section = match fields(tail)?.as_slice() {
                     [] if tail.is_empty() => None,
                     ["section", "=", name] => Some((*name).to_owned()),
@@ -323,7 +324,7 @@ impl IncludeCache {
 
 struct Reader<'a> {
     inputs: &'a mut BTreeSet<PathBuf>,
-    cache: IncludeCache,
+    cache: IncludeCache<'a>,
     stack: Vec<crate::cards::IncludeTarget>,
     flat: Flat,
     in_section_include: bool,
@@ -331,10 +332,17 @@ struct Reader<'a> {
 }
 
 impl<'i> Reader<'i> {
-    fn new(path: &Path, inputs: &'i mut BTreeSet<PathBuf>) -> Self {
+    fn new(
+        path: &Path,
+        inputs: &'i mut BTreeSet<PathBuf>,
+        campaign: Option<&'i crate::cards::CampaignSources>,
+    ) -> Self {
         Self {
             inputs,
-            cache: IncludeCache::default(),
+            cache: IncludeCache {
+                campaign,
+                ..Default::default()
+            },
             stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
             flat: Flat::default(),
             in_section_include: false,
@@ -423,13 +431,16 @@ impl<'i> Reader<'i> {
                     continue;
                 }
             }
-            if output.continuation(&text)? {
-                continue;
-            }
             let origin = SourceLine {
                 file: file.clone(),
                 line: start,
             };
+            if spice && selection.active() {
+                self.flat.conditions.record(&text, &origin, true);
+            }
+            if output.continuation(&text)? {
+                continue;
+            }
             let (cmd, args) = super::split(&text);
             let at = |e| located(Some(&origin), e);
             if selection.boundary(cmd, args, &origin).map_err(at)? {
@@ -538,6 +549,13 @@ impl<'i> Reader<'i> {
             }
             let (cmd, args) = super::split(&line.text);
             if line.opens_cell() {
+                // Match the solver's definition limit before any pass builds
+                // per-scope state over the flattened input (including includes).
+                if self.cells >= 64 {
+                    return Err(at(error(
+                        "subcircuit definition nesting exceeds maximum depth 64",
+                    )));
+                }
                 self.cells += 1;
             } else if line.closes_cell() {
                 self.cells = self.cells.saturating_sub(1);
@@ -604,9 +622,8 @@ impl<'i> Reader<'i> {
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case("pre_osdi") => {
-                    let path = dir.join(args.trim_matches(['\'', '"']));
                     self.flat.lines.push(Line {
-                        text: format!("pre_osdi {}", path.display()),
+                        text: crate::cards::pre_osdi(dir, args),
                         ..line
                     });
                     previous = None;
@@ -692,13 +709,14 @@ impl<'i> Reader<'i> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn read(
     src: &str,
     path: &Path,
     dir: &Path,
     inputs: &mut BTreeSet<PathBuf>,
 ) -> Result<Flat> {
-    read_bound(src, path, dir, inputs, BTreeMap::new())
+    read_bound(src, path, dir, inputs, BTreeMap::new(), None, false)
 }
 
 pub(super) fn read_bound(
@@ -707,8 +725,11 @@ pub(super) fn read_bound(
     dir: &Path,
     inputs: &mut BTreeSet<PathBuf>,
     bindings: BTreeMap<String, String>,
+    campaign: Option<&crate::cards::CampaignSources>,
+    inventory: bool,
 ) -> Result<Flat> {
-    let mut reader = Reader::new(path, inputs);
+    let mut reader = Reader::new(path, inputs, campaign);
+    reader.flat.conditions.inventory = inventory.then(Vec::new);
     reader.flat.conditions.bindings = bindings;
     let lines = src
         .trim_start_matches('\u{feff}')
@@ -718,9 +739,13 @@ pub(super) fn read_bound(
     finish(reader)
 }
 
-pub(super) fn selected_include(line: &Line, inputs: &mut BTreeSet<PathBuf>) -> Result<Vec<Line>> {
+pub(super) fn selected_include(
+    line: &Line,
+    inputs: &mut BTreeSet<PathBuf>,
+    campaign: Option<&crate::cards::CampaignSources>,
+) -> Result<Vec<Line>> {
     let path = line.origin.file.as_ref();
-    let mut reader = Reader::new(path, inputs);
+    let mut reader = Reader::new(path, inputs, campaign);
     // The file is part of the calling cell. Its own guards can also
     // depend on instance parameters.
     reader.cells = 1;

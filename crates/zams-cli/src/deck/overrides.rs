@@ -22,18 +22,6 @@ fn values(text: &str, temperature: bool) -> Result<Vec<String>> {
         .collect()
 }
 
-fn top_level() -> impl FnMut(&str) -> bool {
-    let mut depth = 0usize;
-    move |cmd| {
-        if cmd.eq_ignore_ascii_case(".subckt") {
-            depth += 1;
-        } else if cmd.eq_ignore_ascii_case(".ends") {
-            depth = depth.saturating_sub(1);
-        }
-        depth == 0
-    }
-}
-
 pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String>) -> Result<()> {
     let temp = flags.get("--temp");
     let sets = flags.get("--set");
@@ -48,11 +36,7 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
     for pair in sets.into_iter().flat_map(|s| s.split('\0')) {
         let (name, text) = pair.split_once('=').ok_or("expected --set NAME=VALUE")?;
         let name = name.trim().to_ascii_lowercase();
-        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || matches!(name.as_str(), "temp" | "temper")
-            || !names.insert(name.clone())
-        {
+        if !crate::front::parameters::ordinary_parameter(&name) || !names.insert(name.clone()) {
             return Err(format!("invalid or duplicate --set parameter {name:?}").into());
         }
         let list = values(text, false)?;
@@ -69,11 +53,11 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
     }
 
     let Some(temp) = temp else { return Ok(()) };
-    let mut at_root = top_level();
+    let mut depth = crate::cards::SpiceDepth::default();
     let mut kept = Vec::with_capacity(cards.lines.len());
     for mut line in std::mem::take(&mut cards.lines) {
         let (cmd, args) = split(&line.text);
-        if at_root(cmd) {
+        if depth.at_root(cmd) {
             if cmd.eq_ignore_ascii_case(".temp")
                 || (cmd.eq_ignore_ascii_case(".step") && crate::front::is_temperature_step(args))
             {

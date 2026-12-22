@@ -1,9 +1,9 @@
 use super::{Input, Trigger, VerylBackend};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use veryl_analyzer::ir::{Component, Ir, TypeKind, VarKind};
+use veryl_analyzer::ir::{Component, Declaration, Ir, Module, TypeKind, VarId, VarKind};
 use veryl_analyzer::{Analyzer, AnalyzerError, Context};
 use veryl_metadata::{ClockType, Metadata, ResetType};
 use veryl_parser::{resource_table, Parser, ParserError};
@@ -108,6 +108,72 @@ fn analyze(
     Ok(ir)
 }
 
+fn has_clocked_child(decl: &Declaration) -> bool {
+    let Declaration::Inst(inst) = decl else {
+        return false;
+    };
+    match inst.component.as_ref() {
+        Component::Module(child) => child
+            .declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::Ff(_)) || has_clocked_child(d)),
+        _ => true,
+    }
+}
+
+// Veryl exposes the data arm only through a whole clock event. Prove
+// that every block it will fire has this reset. Keep any error deferred
+// until an X/Z assertion actually needs that arm.
+fn reset_clocks(
+    module: &Module,
+    ir: &veryl_simulator::ir::Ir,
+    reset: VarId,
+) -> std::result::Result<Vec<Event>, String> {
+    let mut associated = BTreeSet::new();
+    let mut unrelated = HashSet::new();
+    for decl in &module.declarations {
+        match decl {
+            Declaration::Ff(ff) if ff.reset.as_ref().is_some_and(|r| r.id == reset) => {
+                associated.insert(ff.clock.id);
+            }
+            Declaration::Ff(ff) => {
+                // The simulator can fold an internal alias into a reset clock event.
+                let id = ff.clock.id;
+                let clock = module.variables.get(&id).ok_or("unresolved clock")?;
+                let path = &clock.path;
+                if clock.kind != VarKind::Input || module.ports.get(path) != Some(&id) {
+                    return Err(format!("clock {path} is not a direct top-level input"));
+                }
+                unrelated.insert(id);
+            }
+            // The simulator merges child handlers into parent events, but
+            // the top-level declarations alone cannot prove their sensitivity.
+            _ if has_clocked_child(decl) => {
+                return Err("cannot verify clock membership across instances".into())
+            }
+            _ => {}
+        }
+    }
+    if associated.is_empty() {
+        return Err("no associated clock found".into());
+    }
+    let mut clocks = Vec::new();
+    for id in associated {
+        let clock = &module.variables.get(&id).ok_or("unresolved clock")?.path;
+        if unrelated.contains(&id) {
+            return Err(format!(
+                "clock {clock} also drives registers without this reset"
+            ));
+        }
+        let port = ir
+            .ports
+            .get(clock)
+            .ok_or_else(|| format!("unresolved clock {clock}"))?;
+        clocks.push(Event::clock(*port));
+    }
+    Ok(clocks)
+}
+
 pub fn load(design: &Design) -> Result<VerylBackend> {
     let use_jit = design.engine.use_jit(cfg!(all(
         target_arch = "x86_64",
@@ -197,6 +263,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
                     _ if ty.is_reset() && ir.event_statements.contains_key(&Event::reset(id)) => {
                         Some(Trigger::AsyncReset {
                             active_high: !ir.reset_active_low(&id),
+                            clocks: reset_clocks(module, &ir, var.id),
                         })
                     }
                     _ => None,
@@ -211,7 +278,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
                     index: ports.len(),
                     id,
                     trigger,
-                    four_state: ty.is_4state() && !ty.is_clock() && !ty.is_reset(),
+                    four_state: ty.is_4state(),
                 });
                 ports.push(Port::input(name, width));
             }

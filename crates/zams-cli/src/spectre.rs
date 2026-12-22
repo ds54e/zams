@@ -67,8 +67,65 @@ fn fields(s: &str) -> Result<Vec<&str>> {
     crate::front::grouped_fields(s, true)
 }
 
+// Check masters even when the structural reader never selects the statement.
+pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Result<()> {
+    let (cmd, args) = split(text);
+    if split(args).0 == "pss" || cmd == "pss" && !args.starts_with('(') {
+        return Err("unsupported Spectre analysis pss".into());
+    }
+    if matches!(
+        cmd,
+        "simulator"
+            | "global"
+            | "parameters"
+            | "inline"
+            | "subckt"
+            | "ends"
+            | "model"
+            | "include"
+            | "ic"
+            | "nodeset"
+            | "save"
+            | "statistics"
+            | "vary"
+            | "correlate"
+            | "alter"
+            | "altergroup"
+    ) || matches!(
+        split(args).0,
+        "options" | "sweep" | "alter" | "altergroup" | "altergroup{"
+    ) || args.ends_with('{')
+        || matches!(cmd, "{" | "}")
+    {
+        return Ok(());
+    }
+    let words = fields(text)?;
+    if alter::native_analysis(&words).is_some() {
+        return Ok(());
+    }
+    let [_, tail @ ..] = words.as_slice() else {
+        return Err(format!("invalid Spectre statement {text}").into());
+    };
+    let master = front::instance_parts(tail).map_or(split(args).0, |(_, master, _)| master);
+    if !front::primitive(master) && !declared(master) {
+        return Err(format!("unknown or unsupported Spectre master {master}").into());
+    }
+    Ok(())
+}
+
 fn is_parameters(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '(').next() == Some("parameters")
+}
+
+fn temperature_option(args: &str, key: &str) -> Result<Option<String>> {
+    let ("options", params) = split(args) else {
+        return Ok(None);
+    };
+    front::Params::read(&fields(params)?)?
+        .0
+        .remove(key)
+        .map(|s| front::expression(&s))
+        .transpose()
 }
 
 fn parameter_group<'a>(words: &[&'a str]) -> Option<&'a str> {
@@ -320,6 +377,7 @@ pub struct Template {
     pub(super) startup: crate::front::Startup,
     sp: Option<SpAnalysis>,
     dc_grids: Vec<DcGrid>,
+    has_dc_sweep: bool,
     envlp_tags: Vec<String>,
     hb_tags: Vec<(String, bool)>,
     pac_sources: BTreeMap<String, String>,
@@ -385,8 +443,19 @@ impl Template {
         let expanded = crate::front::mixed_functions(src, path)?;
         cards.mixed_functions = expanded.is_some();
         let src = expanded.as_deref().unwrap_or(src);
-        let mut flat = input::read(src, path, dir, &mut cards.inputs)?;
+        let mut flat = input::read_bound(
+            src,
+            path,
+            dir,
+            &mut cards.inputs,
+            BTreeMap::new(),
+            cards.preloaded.campaign.as_deref(),
+            cards.invocation.command == Some("compat"),
+        )?;
         cards.control.present = flat.control.present;
+        if let Some(inventory) = flat.conditions.inventory.take() {
+            cards.original_cards = inventory;
+        }
         if flat.conditions.path.is_empty() {
             cards.cosim_config = merge_config(cards.cosim_config.take(), flat.amsd.take())?;
         }
@@ -408,6 +477,55 @@ impl Template {
             flat.select_control(&runs, 0)?;
         }
         let has_alters = flat.lines.iter().any(alter::is_alter);
+        // Batch needs the analysis kind before lowering sources or selecting
+        // sweep rows. Expand overlays once, then bind each declaration in
+        // its own environment, just as a single-analysis command would.
+        if crate::batch_plan::sequential()
+            && flat.conditions.path.is_empty()
+            && !flat.control.present
+            && (flat.lines.iter().any(|l| !l.spice)
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("scs")))
+            && !flat
+                .lines
+                .iter()
+                .any(|l| l.spice && split(&l.text).0.eq_ignore_ascii_case(".four"))
+        {
+            let mut compile = |epoch, lines: Vec<input::Line>| {
+                alter::batch_analyses(&lines, |mut run, kind, selected| {
+                    let mut point = crate::cards::Cards {
+                        analysis: Some(kind.into()),
+                        cosim_config: cards.cosim_config.clone(),
+                        mixed_functions: cards.mixed_functions,
+                        ..Default::default()
+                    };
+                    Self::read_lines(selected, dir, None, epoch, Some(kind), false, &mut point)?;
+                    // Only lowering knows whether a bare dc inside a
+                    // sweep became an independent-source scan or an OP.
+                    if run == crate::cards::Analysis::Dc
+                        && !point.spectre.iter().any(|t| t.has_dc_sweep)
+                        && !point
+                            .lines
+                            .iter()
+                            .any(|l| split(&l.text).0.eq_ignore_ascii_case(".dc"))
+                    {
+                        run = crate::cards::Analysis::Op;
+                    }
+                    cards.inputs.append(&mut point.inputs);
+                    cards.spectre_batch.push((run, point));
+                    Ok(())
+                })
+            };
+            if has_alters {
+                alter::epochs(flat, None, None, |index, lines, _| {
+                    compile(Some(index), lines)
+                })?;
+            } else {
+                compile(None, flat.lines)?;
+            }
+            return Ok(true);
+        }
         if !flat.conditions.path.is_empty() {
             structural::compile(src, path, dir, wanted, flat, &runs, cards)?;
         } else if runs.len() > 1 {
@@ -468,11 +586,42 @@ impl Template {
         if epoch.is_none() {
             parameters::validate(&lines)?;
         }
+        let mut saved = false;
+        let mut depth = sweep::ScopeDepth::default();
+        for line in &mut lines {
+            let top = depth.top_level(line);
+            let (cmd, args) = split(&line.text);
+            if line.spice || cmd != "save" {
+                continue;
+            }
+            if !top || args.is_empty() {
+                return Err(format!("{}: expected top-level save NODE ...", line.origin).into());
+            }
+            for node in args.split_whitespace() {
+                if node.contains([':', '=', '*', '(', ')', ',']) {
+                    return Err(format!(
+                        "{}: unsupported save selector {node}, specify a node name",
+                        line.origin
+                    )
+                    .into());
+                }
+                for analysis in ["dc", "op", "ac", "tran"] {
+                    cards.saves.entry(analysis.into()).or_default().insert(
+                        format!("v({})", node.to_ascii_lowercase()),
+                        format!("{}: save", line.origin),
+                    );
+                }
+            }
+            line.text.clear();
+            saved = true;
+        }
+        lines.retain(|line| !line.text.is_empty());
         let (rows, mut changed) = sweep::take(
             &mut lines,
             sweep::row_analysis(wanted, epoch),
             cards.use_waveform(),
         )?;
+        changed |= saved;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         if let Some(config) = &mut deferred_views {
             config.ground_alias = front::bind_ground_formals(&mut lines)?;
@@ -613,6 +762,7 @@ impl Template {
             .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
             .transpose()?;
         if let Some(layout) = &mut sampling {
+            layout.hierarchy.campaign = cards.preloaded.campaign.clone();
             layout.hierarchy.swaps = swaps;
             layout.hierarchy.deferred_views = deferred_views;
         }
@@ -639,9 +789,39 @@ impl Template {
             });
             changed = true;
         }
+        let mut depth = sweep::ScopeDepth::default();
+        let mut selected = Vec::with_capacity(lines.len());
+        for line in lines {
+            let top = depth.top_level(&line);
+            let (name, args) = split(&line.text);
+            if !line.spice && name == "save" && top {
+                let signals = crate::front::comma_fields(args)?;
+                if signals.is_empty() {
+                    return Err(format!("{}: missing save signals", line.origin).into());
+                }
+                for analysis in ["op", "dc", "tran", "ac"] {
+                    let set = cards.saves.entry(analysis.into()).or_default();
+                    for signal in &signals {
+                        if let Some(branch) = signal
+                            .strip_suffix(":p")
+                            .or_else(|| signal.strip_suffix(":1"))
+                        {
+                            set.control_save(&format!("i({branch})"), &line.origin);
+                        } else {
+                            set.control_save(signal, &line.origin);
+                        }
+                    }
+                }
+                changed = true;
+                continue;
+            }
+            selected.push(line);
+        }
+        let lines = selected;
         let mut template = Self::compile_lines(
             &lines,
             &mut cards.inputs,
+            cards.preloaded.campaign.clone(),
             dir,
             original.filter(|_| !changed && sampling.is_none()),
             rows.is_some() || dynamic_grid.is_some(),
@@ -663,6 +843,7 @@ impl Template {
     fn compile_lines(
         lines: &[input::Line],
         inputs: &mut BTreeSet<PathBuf>,
+        campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
         dir: &Path,
         original: Option<(&str, &Path)>,
         rows: bool,
@@ -677,7 +858,9 @@ impl Template {
         let mut names = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         let mut files = pwl::Files::default();
+        files.campaign = campaign;
         let mut dc_list = None;
+        let mut has_dc_sweep = false;
         let mut noise_origin = None;
         let mut measurements = Vec::new();
         let mut four = Vec::new();
@@ -824,11 +1007,23 @@ impl Template {
                 files.bind(&mut card, inputs)?;
                 if let Some((_, points)) = files.source(&card, inputs)? {
                     let (source, m) = crate::cards::take_scalar_option(&card.text, "m")?;
-                    card.text = match m {
-                        Some(m) => format!("{source} {FILE_WAVEFORM} m={m}"),
-                        None => format!("{source} {FILE_WAVEFORM}"),
+                    let (source, repeat) = crate::cards::take_scalar_option(&source, "r")?;
+                    let (source, delay) = crate::cards::take_scalar_option(&source, "td")?;
+                    // A mixed-language block elaborates timing expressions in
+                    // the SPICE reader, which needs the actual repeat points.
+                    let mut wave = if repeat.is_some() || delay.is_some() {
+                        pwl::Files::inline(&source, &points)?
+                    } else {
+                        declarations.device = Some(Device::File(points));
+                        format!("{source} {FILE_WAVEFORM}")
                     };
-                    declarations.device = Some(Device::File(points));
+                    for (key, value) in [("r", repeat), ("td", delay), ("m", m)] {
+                        if let Some(value) = value {
+                            use std::fmt::Write;
+                            write!(wave, " {key}={value}")?;
+                        }
+                    }
+                    card.text = wave;
                     changed = true;
                 }
                 true
@@ -842,10 +1037,22 @@ impl Template {
             } else {
                 false
             };
-            if lang && !line.spice && card.text.starts_with(".ic ") {
+            if lang
+                && declarations.top_level(index)
+                && split(&card.text).0.eq_ignore_ascii_case(".dc")
+            {
+                has_dc_sweep = true;
+            }
+            if lang
+                && !line.spice
+                && (card.text.starts_with(".ic ") || card.text.starts_with(".nodeset "))
+            {
                 device_lines.to_mut()[index] =
                     input::Line::directive(card.text.clone(), line.origin.clone());
                 spice_devices.insert(index);
+                if card.text.starts_with(".nodeset ") {
+                    continue;
+                }
             }
             // The native SPICE reader expects a positional C/L value before IC.
             if line.spice && card.text.starts_with(['c', 'C', 'l', 'L']) && card.text.contains('=')
@@ -968,6 +1175,7 @@ impl Template {
                 dir: dir.into(),
             }),
             sampling: None,
+            has_dc_sweep: has_dc_sweep || dc_list.is_some(),
             dc_list,
             noise_origin,
             measurements,
@@ -1234,6 +1442,8 @@ impl Template {
                                 .clone()
                                 .try_into()
                                 .map_err(|_| "expected two source terminals")?,
+                            delay: 0.,
+                            repeat: None,
                             points: pwl::scaled(points.clone(), multiplier)?,
                             ac: element.ac.unwrap_or_default(),
                             polar: metadata.ac_polar(ordinal),
@@ -1248,6 +1458,17 @@ impl Template {
             &self.inner,
             self.row_text.as_ref().map(|t| t.inner.as_str()),
         )?;
+        for origin in deck
+            .option_origins
+            .values_mut()
+            .chain(deck.model_origins.values_mut())
+        {
+            if origin.file.as_ref() == Path::new(LOWERED) {
+                if let Some(Some(original)) = self.origins.get(origin.line - 1) {
+                    *origin = original.clone();
+                }
+            }
+        }
         if mos::scale(&deck)? != 1. && deck.elements().iter().any(|e| e.kind == 'm') {
             return Err(
                 "mixed-language .options scale is unsupported for native or OSDI MOS instances"
@@ -1276,11 +1497,7 @@ impl Template {
             }) {
                 let (scope, tag) = key.split_at(key.rfind('.').map_or(0, |i| i + 1));
                 let param = |key: &str| {
-                    record
-                        .numeric
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| *v)
+                    crate::deck::first_numeric(&record, key)
                         .ok_or_else(|| error(format!("PAC source requires numeric {key}")))
                 };
                 let magnitude = param("mag")?;
@@ -1302,13 +1519,7 @@ impl Template {
             if let Some((key, _)) = record.strings.first() {
                 return Err(format!("envlp requires numeric {key}").into());
             }
-            let number = |key| {
-                record
-                    .numeric
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| *v)
-            };
+            let number = |key| crate::deck::first_numeric(&record, key);
             rf.envlp = Some(crate::rf::EnvelopeCard {
                 grid: crate::rf::carrier_grid(
                     number("fund").ok_or("missing envlp fund")?,
@@ -1327,13 +1538,7 @@ impl Template {
                 if let Some((key, _)) = record.strings.first() {
                     return Err(format!("HB requires numeric {key}").into());
                 }
-                let number = |key: &str| {
-                    record
-                        .numeric
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| *v)
-                };
+                let number = |key| crate::deck::first_numeric(&record, key);
                 let grid = if *autonomous && record.numeric.is_empty() {
                     None
                 } else {

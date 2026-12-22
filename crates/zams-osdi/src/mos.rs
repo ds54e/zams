@@ -15,7 +15,6 @@ pub fn is_bsim3(name: &str) -> bool {
 
 fn bsim3_alias(key: &str) -> &str {
     match key {
-        "m" => "$mfactor",
         "$mfactor" => "m",
         "delvt0" => "delvto",
         "vtho" => "vth0",
@@ -34,17 +33,28 @@ impl Model {
     // Use the same alias precedence when routing a setting and writing it.
     // An exact descriptor entry always wins, including native aliases.
     pub(crate) fn input_parameter(&self, name: &str) -> Option<&Parameter> {
-        self.params.get(name).or_else(|| {
-            let key = name.to_ascii_lowercase();
-            self.params.get(&key).or_else(|| {
-                if is_bsim3(&self.name) {
-                    self.params.get(bsim3_alias(&key))
-                } else {
-                    None
-                }
-            })
-        })
+        lookup_input(&self.params, &self.name, name)
     }
+}
+
+fn lookup_input<'a>(
+    params: &'a std::collections::HashMap<String, Parameter>,
+    descriptor: &str,
+    name: &str,
+) -> Option<&'a Parameter> {
+    if let Some(param) = params.get(name) {
+        return Some(param);
+    }
+    let key = name.to_ascii_lowercase();
+    params.get(&key).or_else(|| {
+        if key == "m" {
+            params.get("$mfactor")
+        } else if is_bsim3(descriptor) {
+            params.get(bsim3_alias(&key))
+        } else {
+            None
+        }
+    })
 }
 
 fn terminal_order(names: &[String]) -> Result<[usize; 4]> {
@@ -70,6 +80,15 @@ fn terminal_order(names: &[String]) -> Result<[usize; 4]> {
 }
 
 impl OsdiLibrary {
+    /// Native input ID, shared by every alias in this descriptor.
+    pub fn parameter_id(&self, descriptor: &str, name: &str) -> Option<u32> {
+        self.models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(descriptor))?
+            .input_parameter(name)
+            .map(|param| param.id)
+    }
+
     /// Scope declared by the descriptor, excluding operating-point outputs.
     pub fn parameter_scope(&self, descriptor: &str, name: &str) -> Option<crate::ParamScope> {
         use crate::abi::{PARA_KIND_INST, PARA_KIND_MASK, PARA_KIND_MODEL};
@@ -100,6 +119,25 @@ impl OsdiLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplier_fallback_requires_mfactor_and_respects_explicit_m() {
+        let mut params = std::collections::HashMap::new();
+        assert!(lookup_input(&params, "hicumL2va", "m").is_none());
+        let par = Parameter {
+            id: 1,
+            flags: 0,
+            len: 0,
+        };
+        params.insert("$mfactor".into(), par);
+        assert_eq!(lookup_input(&params, "hicumL2va", "M").unwrap().id, 1);
+        params.insert("m".into(), Parameter { id: 2, ..par });
+        assert_eq!(lookup_input(&params, "vbic13_4t", "m").unwrap().id, 2);
+        assert_eq!(
+            lookup_input(&params, "vbic13_4t", "$mfactor").unwrap().id,
+            1
+        );
+    }
 
     #[test]
     fn bsim3_aliases_preserve_size_prefixes() {

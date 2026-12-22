@@ -17,13 +17,49 @@ pub(super) fn fft_report(
     label: &str,
     rate: f64,
 ) -> Result<()> {
-    fundamental_period(rate, "--sample-rate")?;
+    let period = fundamental_period(rate, "--sample-rate")?;
     let n = rows.end - rows.start;
-    if n < 2 || !n.is_power_of_two() {
-        return Err("FFT requires a power-of-two sample count of at least two".into());
-    }
     if n > crate::four::MAX_FFT_SAMPLES as u64 {
         return Err("FFT grid is too large".into());
+    }
+    // Check only the selected run/window, including intervals across storage blocks.
+    let time = r.time_column()?;
+    let mut previous: Option<f64> = None;
+    let mut previous_dt: Option<f64> = None;
+    let mut start = rows.start;
+    while start < rows.end {
+        let end = r.block_end(start).min(rows.end);
+        for t in r.samples(time, start..end)? {
+            if let Some(last) = previous {
+                let dt = t - last;
+                // Subtracting late timestamps can lose precision relative to the step.
+                let t_max = t.abs().max(last.abs());
+                // At extreme epochs the timestamp ULP can approach the
+                // interval itself. Fail closed instead of accepting arbitrary
+                // rates inside an unbounded absolute rounding allowance.
+                let tolerance = (1e-8 * period)
+                    .max(64. * f64::EPSILON * t_max)
+                    .min(1e-4 * period);
+                // Adjacent steps share a timestamp. Check their difference
+                // separately so the rate tolerance cannot mask a short tail.
+                let jitter = (2e-8 * period).max(8. * f64::EPSILON * t_max);
+                if !dt.is_finite()
+                    || dt <= 0.
+                    || (dt - period).abs() > tolerance
+                    || previous_dt.is_some_and(|prev| (dt - prev).abs() > jitter)
+                {
+                    return Err(format!("FFT requires uniform intervals matching --sample-rate: expected {period:e} s, got {dt:e} s at {t:e} s").into());
+                }
+                previous_dt = Some(dt);
+            }
+            previous = Some(t);
+        }
+        start = end;
+    }
+    // Report a bad timebase first, even when the inclusive stop adds a
+    // sample to an otherwise power-of-two recording.
+    if n < 2 || !n.is_power_of_two() {
+        return Err("FFT requires a power-of-two sample count of at least two".into());
     }
     let bins =
         fft_bins(r, rows, signal, false)?.ok_or("non-finite FFT sample, excursion or result")?;
@@ -154,7 +190,7 @@ pub(super) fn report(
     // Keep the low part of the window boundary. Rounding either the
     // absolute start or t - stop can hide an overlapping sparse interval.
     // Pruning and integration must use the same overlap predicate.
-    let (start, low) = crate::measure::difference(stop, period);
+    let (start, low) = crate::probe_core::difference(stop, period);
     let overlap = |t: f64| (t - start) - low;
     let mut bins = vec![Z::default(); harmonics + 1];
     let mut offset = None;
@@ -184,7 +220,7 @@ pub(super) fn report(
             let left = overlap(t0);
             let width = interval.min(inside) / period;
             let a = if left < 0. {
-                crate::measure::interpolate(y[0], x[0], inside / interval)
+                crate::probe_core::interpolate(y[0], x[0], inside / interval)
             } else {
                 x[0]
             };

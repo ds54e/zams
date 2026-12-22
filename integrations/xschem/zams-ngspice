@@ -13,13 +13,13 @@ for arg do
     esac
 done
 
-# Xschem supplies one batch netlist. Zams reads .tran and .control via sim.
-if [ "${1:-}" = -b ]; then
-    if [ "$#" -ne 2 ]; then
-        echo "usage: zams-ngspice -b FILE" >&2
-        exit 2
-    fi
-    set -- sim --netlist "$2"
+# Forward -b, --batch and -r unchanged to the batch option parser.
+if [ "$#" -eq 3 ] && [ "$1" = -i ] && [ "$3" = -a ]; then
+    set -- "$2" -a
+fi
+if [ "$#" -eq 2 ] && [ "$2" = -a ]; then
+    echo "zams-ngspice: interactive mode is unavailable. Running in batch mode without a prompt." >&2
+    set -- -b "$1"
 fi
 
 if [ -z "${ZAMS_BIN:-}" ]; then

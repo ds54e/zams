@@ -30,9 +30,85 @@ impl Circuit {
 
     // Disk capture may target an earlier mark than the live worker.
     pub(crate) fn worker_without_probes(&self, overrides: &[(usize, &str, f64)]) -> Result<Self> {
-        let mut core = self.core.clone();
+        self.fork_workspace(overrides, !overrides.is_empty())
+    }
+
+    // A cold analysis on a simulator snapshot needs its declared inputs,
+    // never the last accepted native bytes, delay histories or driven ramps.
+    pub(super) fn analysis_start(&self) -> Result<Self> {
+        let mut start = self.clone();
+        start.restore_inputs()?;
+        start.worker_without_probes(&[])
+    }
+
+    pub(super) fn restore_inputs(&mut self) -> Result<()> {
+        self.finish_input_edit();
+        if let Some(inputs) = self.run_inputs.take() {
+            if !Arc::ptr_eq(&inputs.switches, &self.switches) {
+                for (switch, initial) in Arc::make_mut(&mut self.switches)
+                    .iter_mut()
+                    .zip(inputs.switches.iter())
+                {
+                    switch.on = initial.on;
+                }
+            }
+            self.drivers.clone_from(&inputs.drivers);
+            self.transitions.clone_from(&inputs.transitions);
+            self.norton_drives.clone_from(&inputs.norton_drives);
+        }
+        self.active_clamps = None;
+        self.source_limit = SourceLimit::Normal;
+        self.floating_jump = None;
+        self.tral = None;
+        self.hb_transient_control = None;
+        if !self.line_history.is_empty() {
+            Arc::make_mut(&mut self.line_history).fill_with(Default::default);
+        }
+        self.reset_channels(false, false)
+    }
+
+    pub(crate) fn start_transient(&self) -> Result<Self> {
+        let mut start = self.analysis_start()?;
+        start.run_inputs = Some(Arc::new(RunInputs {
+            editing: None,
+            switches: start.switches.clone(),
+            drivers: start.drivers.clone(),
+            transitions: start.transitions.clone(),
+            norton_drives: start.norton_drives.clone(),
+        }));
+        Ok(start)
+    }
+
+    /// Retire the entire numerical generation, including native instance
+    /// storage and solver history. Other clones and their snapshots stay live.
+    /// Use [Self::apply_parameters] for changes to elaborated device laws.
+    pub fn invalidate_caches(&mut self) -> Result<()> {
+        *self = self.fork_workspace(&[], true)?;
+        Ok(())
+    }
+
+    fn fork_workspace(&self, overrides: &[(usize, &str, f64)], cold: bool) -> Result<Self> {
+        let mut worker = self.clone();
+        if cold {
+            worker.restore_inputs()?;
+            // A simulator already supplied its time-zero controls. Only
+            // standalone DC settling can otherwise leave hysteresis behind.
+            if self.run_inputs.is_none() && worker.switches.iter().any(|s| s.control.is_some()) {
+                for (s, &on) in Arc::make_mut(&mut worker.switches)
+                    .iter_mut()
+                    .zip(&self.core.switch_initial_on)
+                {
+                    if s.control.is_some() {
+                        s.on = on;
+                    }
+                }
+            }
+            worker.dcop_cache = None;
+            Arc::make_mut(&mut worker.core).retire_plans();
+        }
+        let core = &mut worker.core;
         if !overrides.is_empty() {
-            let recipes = Arc::make_mut(&mut Arc::make_mut(&mut core).recipes);
+            let recipes = Arc::make_mut(&mut Arc::make_mut(core).recipes);
             for &(index, name, value) in overrides {
                 let (recipe, _) = recipes
                     .get_mut(index)
@@ -45,36 +121,31 @@ impl Circuit {
             }
         }
 
-        let mut arenas = Vec::with_capacity(core.recipes.len());
-        Self::worker_arenas(&mut core, !overrides.is_empty(), &mut arenas)?;
+        let arenas = Self::worker_arenas(core, !overrides.is_empty())?;
+        worker.bind_workspace(arenas);
+        Ok(worker)
+    }
+
+    pub(super) fn bind_workspace(&mut self, arenas: Vec<zams_osdi::OsdiArena>) {
         let pool = (!arenas.is_empty())
             .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
         let (workers, fast_solve) = {
             let parent = self.workspace.lock().unwrap();
             (parent.workers, parent.fast_solve)
         };
-        let mut workspace = Workspace::new(&core, &self.switches, &self.drivers, pool, fast_solve);
+        let mut workspace =
+            Workspace::new(&self.core, &self.switches, &self.drivers, pool, fast_solve);
         workspace.workers = workers;
         if let Some(native) = &mut workspace.native {
             native.set_workers(workspace.workers);
         }
-        Ok(Self {
-            workspace: Arc::new(std::sync::Mutex::new(workspace)),
-            core,
-            transaction: Default::default(),
-            topology: Arc::new(()),
-            ..self.clone()
-        })
+        self.workspace = Arc::new(std::sync::Mutex::new(workspace));
+        self.transaction = Default::default();
+        self.topology = Arc::new(());
     }
 
-    // The same layout and purity checks apply when a DC lane keeps its
-    // assembly buffers but replaces every native arena for a new draw.
-    fn worker_arenas(
-        core: &mut Arc<Core>,
-        edited: bool,
-        arenas: &mut Vec<zams_osdi::OsdiArena>,
-    ) -> Result<()> {
-        arenas.clear();
+    fn worker_arenas(core: &mut Arc<Core>, edited: bool) -> Result<Vec<zams_osdi::OsdiArena>> {
+        let mut arenas = Vec::with_capacity(core.recipes.len());
         let mut changed = false;
         let templates = core
             .recipes
@@ -103,49 +174,17 @@ impl Circuit {
                 report.clone_from(arena.purity_report());
             }
             core.stateful = arenas.iter().any(osdi::needs_snapshot);
-            core.disk_limiters = Core::disk_limiters(arenas);
-            core.pure_osdi_transient = osdi::pure_osdi_transient(arenas, core.stateful);
-            core.replayable_limiters = circuit_probe::replayable_limiters(arenas);
+            core.disk_limiters = Core::disk_limiters(&arenas);
+            core.pure_osdi_transient = osdi::pure_osdi_transient(&arenas, core.stateful);
+            core.replayable_limiters = circuit_probe::replayable_limiters(&arenas);
+            core.dc_prediction =
+                core.prediction_topology && osdi::predictable_models(&core.recipes);
+            core.retire_plans();
         }
-        if edited || changed {
-            Arc::make_mut(core).checkpoint_key.take();
+        if edited && !core.heat_capacity.is_empty() {
+            Arc::make_mut(core).heat_capacity = osdi::heat_capacities(&mut arenas, &core.init)?;
         }
-        Ok(())
-    }
-
-    // Only for a private mismatch worker with unchanged topology. No solution,
-    // switch state, callback history or fallback decision spans two trials.
-    pub(super) fn reset_dc_trial(&mut self, template: &Self, edited: bool) -> Result<()> {
-        self.switches.clone_from(&template.switches);
-        let mut w = self.workspace.lock().unwrap();
-        let native = w.native.as_mut().unwrap();
-        // The lane is discarded on setup failure. Recycle just the vector
-        // storage, never the previous trial's mutable native instances.
-        let mut arenas = std::mem::take(&mut native.pool.lock().unwrap().devices);
-        Self::worker_arenas(&mut self.core, edited, &mut arenas)?;
-        native.replace_dc_arenas(&self.core, arenas);
-        w.probe_cache = None;
-        w.jacobian_cache = None;
-        w.condense = None;
-        w.full_direct_solved = false;
-        w.constant_devices = None;
-        // Keep only pattern-based LU analysis. Iteration zero always factors
-        // the new values with fresh pivots.
-        if w.dense_promoted[0]
-            || w.sparse[0]
-                .as_ref()
-                .is_some_and(|c| requires_numeric_dispatch(&c.backend, &w.matrix))
-        {
-            w.sparse[0] = None;
-        } else if let Some(cached) = &mut w.sparse[0] {
-            cached
-                .factorization
-                .sparse_numeric()
-                .unwrap()
-                .invalidate_numeric();
-        }
-        w.dense_promoted[0] = false;
-        Ok(())
+        Ok(arenas)
     }
 
     pub(super) fn fresh_workspace(&self) -> Arc<std::sync::Mutex<Workspace>> {
@@ -170,7 +209,7 @@ impl Circuit {
         // both paths currently use dense LU. Keep that decision local while
         // retaining the original topology and native arena for rollback.
         if (self.core.g.dim() <= DENSE_MAX && self.traits().nonlinear())
-            || promoted != self.workspace.lock().unwrap().dense_promoted
+            || promoted != self.workspace.lock().unwrap().sparse.dense_promoted
             // Installing an earlier mark must leave live probe anchors intact.
             || self.affine_probe_limits(condense).is_some()
         {
@@ -220,22 +259,13 @@ impl Circuit {
         w.reset_reduced();
         w.reduced_trial = None;
         w.invalidate_probes();
-        w.full_direct_solved = false;
+        w.sparse.invalidate_direct_solve();
         if let Some(state) = &mut w.condense {
             state.reset();
         }
-        if let Some(cached) = &mut w.sparse[0] {
-            let factor = cached.factorization.sparse_numeric().unwrap();
-            if cached.frozen_pattern && factor.is_compact() {
-                factor.invalidate_numeric();
-            } else {
-                w.sparse[0] = None;
-            }
-        }
-        w.sparse[1] = None;
+        w.sparse.reset_replay_caches();
         w.constant_devices = None;
-        w.cached_schur = None;
-        w.linear_lu = None;
+        w.sparse.drop_linear_factors();
         if let Some(native) = &mut w.native {
             native.discard_trial();
             native.pool.lock().unwrap().reset_bypass();
@@ -254,22 +284,16 @@ impl Circuit {
     /// Capture only promotion flags. Another workspace may be using the
     /// shared arena's Taylor references between Newton evaluations.
     pub(crate) fn dense_promoted(&self) -> [bool; 2] {
-        self.workspace.lock().unwrap().dense_promoted
+        self.workspace.lock().unwrap().sparse.dense_promoted
     }
 
     pub(crate) fn set_dense_promoted(&self, flags: [bool; 2]) {
         let mut w = self.workspace.lock().unwrap();
-        w.dense_promoted = flags;
+        w.sparse.set_dense_promoted(flags);
         if flags[0] {
-            w.full_direct_solved = false;
             w.condense = None;
         }
-        // Rebuild promoted patterns independently of the destination's pivot history.
-        for (cache, promoted) in w.sparse.iter_mut().zip(flags) {
-            if promoted {
-                *cache = None;
-            }
-        }
+        w.sparse.drop_promoted_patterns();
     }
 
     pub(crate) fn prepare_branch(&self, osdi_workers: usize) {
@@ -401,6 +425,7 @@ impl Circuit {
     pub(crate) fn checkpoint_key(&self, launch_events: bool) -> Result<(Digest, Digest)> {
         let core = self
             .core
+            .plans
             .checkpoint_key
             .get_or_init(|| self.core.fingerprint(OsdiLibrary::file_hash))
             .clone()?;
@@ -784,12 +809,7 @@ impl Core {
                     .ok_or_else(|| error("cannot fingerprint native library contents"))?,
             );
             params.numbers(&[recipe.temp_c, recipe.gmin]);
-            // Older checkpoints always used the default OSDI tolerances,
-            // even when the solver itself had custom Newton tolerances.
-            if recipe.sim_tolerances != CircuitBuilder::DEFAULT_NEWTON_TOLERANCES {
-                params.bytes(b"OSDI Newton tolerances");
-                params.numbers(&recipe.sim_tolerances);
-            }
+            hash_osdi_simparams(&mut params, recipe.sim_tolerances, recipe.entity_seed);
             params.word(recipe.tnom_c.map_or(u64::MAX, f64::to_bits));
             params.word(recipe.inputs.numeric.len() as u64);
             for (name, bits) in &recipe.inputs.numeric {
@@ -809,6 +829,34 @@ impl Core {
         }
         Ok((layout.0, params.0))
     }
+}
+
+fn hash_osdi_simparams(params: &mut Digest, tolerances: [f64; 5], seed: u32) {
+    // Preserve the v0.15.2 stream, including its optional Newton block.
+    if tolerances[..3] != CircuitBuilder::DEFAULT_NEWTON_TOLERANCES {
+        params.bytes(b"OSDI Newton tolerances");
+        params.numbers(&tolerances[..3]);
+    }
+    if seed != 0 || tolerances[3..] != CircuitBuilder::DEFAULT_SIM_LIMITS {
+        params.bytes(b"OSDI simparams");
+        params.word(seed.into());
+        params.numbers(&tolerances[3..]);
+        params.numbers(&[zams_osdi::SIMULATOR_VERSION, 1.]);
+    }
+}
+
+#[test]
+fn default_osdi_simparams_preserve_checkpoint_stream() {
+    let hash = |limits: [f64; 2], seed| {
+        let mut params = Digest::new();
+        hash_osdi_simparams(&mut params, [1e-4, 1e-12, 1e-6, limits[0], limits[1]], seed);
+        params.0
+    };
+    let legacy = Digest::new().0;
+    assert_eq!(hash([1e-28, 0.], 0), legacy);
+    assert_ne!(hash([1e-28, 0.], 1), legacy);
+    assert_ne!(hash([1e-28_f64.next_up(), 0.], 0), legacy);
+    assert_ne!(hash([1e-28, 1.], 0), legacy);
 }
 
 // Bind the exact bytes folded into FNV to the resident image's full SHA-256.
@@ -924,4 +972,89 @@ fn fast_solve_follows_the_parent_workspace() -> Result<()> {
     sim.circuit.workspace.lock().unwrap().fast_solve = !fast;
     assert!(sim.resume(&cp).is_err());
     sim.resume(&original)
+}
+
+#[test]
+fn reset_releases_previous_generation_and_keeps_sibling_plans() -> Result<()> {
+    let mut circuit = crate::parse_netlist("V1 v 0 1\nR1 v x 2k\nC1 x 0 2p")?;
+    let sibling = circuit.clone();
+    let expected = circuit.dc(0., &Backend::Sparse)?;
+    let _ = circuit.history_lte();
+    circuit.checkpoint_key(true)?;
+    let old_core = Arc::downgrade(&circuit.core);
+    let old_workspace = Arc::downgrade(&circuit.workspace);
+    circuit.invalidate_caches()?;
+    assert!(!Arc::ptr_eq(&circuit.topology, &sibling.topology));
+    assert!(sibling.core.plans.history_lte.get().is_some());
+    assert!(sibling.core.plans.checkpoint_key.get().is_some());
+    assert!(circuit.core.plans.history_lte.get().is_none());
+    assert!(circuit.core.plans.checkpoint_key.get().is_none());
+    assert!(circuit.core.plans.newton_plan.get().is_none());
+    assert_eq!(circuit.sparse_calls(), (0, 0));
+    drop(sibling);
+    assert!(old_core.upgrade().is_none());
+    assert!(old_workspace.upgrade().is_none());
+    assert_eq!(
+        circuit
+            .dc(0., &Backend::Sparse)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn restamp_keeps_live_matrix_storage_and_retires_numeric_history() -> Result<()> {
+    let ladder = |cap| {
+        let mut b = CircuitBuilder::new();
+        let [a, mid, z] = ["in", "mid", "out"].map(|name| b.node(name));
+        b.current(GROUND, a, Source::Dc(1e-4));
+        b.resistor(a, mid, 100.);
+        b.resistor(mid, z, 100.);
+        b.capacitor(mid, GROUND, cap);
+        b.resistor(z, GROUND, 100.);
+        b.diode(z, GROUND, 1e-12, 0.026);
+        b
+    };
+    let mut c = ladder(1e-12).build()?;
+    c.reduced_newton = true;
+    c.condense = true;
+    let solve = |c: &Circuit| -> Result<_> {
+        let (x, _) = c.stage(0., &[0.; 3], 1e10, &[0.; 3], &Backend::Sparse)?;
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    let before = solve(&c)?;
+    solve(&c)?;
+    {
+        let w = c.workspace.lock().unwrap();
+        let plan = w.reduced.as_ref().unwrap();
+        assert_eq!(plan.interior, [1]);
+        assert_eq!(plan.phases().cache_misses, 1);
+        assert!(w.lu_calls.0 > 0);
+    }
+    let storage = |c: &Circuit| {
+        (
+            Arc::as_ptr(&c.core),
+            c.core.g.row(1).as_ptr(),
+            c.core.q.lin.row(1).as_ptr(),
+        )
+    };
+    let original = storage(&c);
+    assert_eq!(&*c.history_lte().rows, &[(1, Some(1e-12))]);
+    let old = Arc::downgrade(&c.workspace);
+    let c = ladder(4e-12).restamp(c)?;
+    assert_eq!(storage(&c), original);
+    assert!(old.upgrade().is_none());
+    assert_eq!(c.sparse_calls(), (0, 0));
+    assert_eq!(&*c.history_lte().rows, &[(1, Some(4e-12))]);
+    let mut cold = ladder(4e-12).build()?;
+    cold.reduced_newton = true;
+    cold.condense = true;
+    let after = solve(&c)?;
+    assert_ne!(before, after);
+    assert_eq!(after, solve(&cold)?);
+    assert!(CircuitBuilder::new().restamp(c).is_err());
+    Ok(())
 }

@@ -1344,15 +1344,9 @@ Cload out 0 20f",
     #[test]
     fn external_hbt_thermal_pin() {
         let Some(b) = Bench::installed() else { return };
-        fs::write(b.0.join("dut.sp"),format!("external HBT thermal pin\n.lib bundle/{IHP}/cornerHBT.lib hbt_typ\nX1 out in 0 0 theta npn13G2_5t\n.end\n")).unwrap();
-        let out = b.cli("dc", &library("vbic_1p3"), "v(out)");
-        assert_eq!(out.status.code(), Some(1));
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            error.contains("dut.sp:3:")
-                && error.contains("npn13G2_5t external thermal terminal is unsupported"),
-            "{error}"
-        );
+        fs::write(b.0.join("dut.sp"),format!("external HBT thermal pin\n.lib bundle/{IHP}/cornerHBT.lib hbt_typ\nX1 out in 0 0 theta npn13G2_5t\nVc out 0 1.2\nVb in 0 0.8\n.end\n")).unwrap();
+        let rows = cli_rows(b.cli("dc", &library("vbic_1p3"), "v(theta)"), "v(theta)");
+        assert!(rows[0][0] > 0., "{rows:?}");
     }
 }
 

@@ -1403,6 +1403,39 @@ fn shoot_noise(c: Circuit, workers: usize, steps: f64) -> Result<ForcedOrbit> {
 }
 
 #[test]
+fn sampled_drain_gate_checks_each_white_quadrature() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    let filtered = b.node("filtered");
+    b.resistor(out, GROUND, 1.);
+    b.resistor(filtered, GROUND, 1.);
+    b.capacitor(filtered, GROUND, T);
+    let orbit = shoot_noise(b.build()?, 1, 32.)?;
+    let sample = |probe, drain_amplitude, gate_amplitude, tau| {
+        orbit.pnoise(0.25 * F0, probe, NoiseReadout::Sampled, |_, _| {
+            Ok(vec![NoiseSource {
+                rows: vec![],
+                spectrum: NoiseSpectrum::DrainGate(zams_osdi::DrainGate {
+                    drain: out.0 as u32,
+                    gate: out.0 as u32,
+                    source: zams_osdi::abi::GROUND,
+                    drain_amplitude,
+                    gate_amplitude,
+                    tau,
+                }),
+            }])
+        })
+    };
+    for (drain, gate) in [(1., 0.), (0., 1.), (1., 1.)] {
+        let err = sample(out, drain, gate, T).unwrap_err();
+        assert!(err.to_string().contains("unbounded"), "{err}");
+    }
+    assert_eq!(sample(out, 0., 1., 0.)?, 0.);
+    assert_eq!(sample(filtered, 1., 1., T)?, 0.);
+    Ok(())
+}
+
+#[test]
 fn reactive_shooting_white_noise_weights_a_clipped_mesh_above_64_rows() -> Result<()> {
     // A bank of independent RC filters should give the same answer as a
     // single one, even above the dimension limit used for periodic stability.

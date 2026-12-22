@@ -11,19 +11,22 @@ Cload out 0 10p
 
 .option savecurrents
 .op
-.ac dec 20 1 100meg
 .meas ac dc_gain find vdb(out) at=1
 .meas ac gbw when vdb(out)=0 fall=1
 .meas ac phase find vp(out) when vdb(out)=0 fall=1
-.meas ac phase_margin param='180+phase'
+.meas ac phase_margin param='180+phase*180/3.141592653589793'
 .tran 1u 60u
 .meas tran settled find v(out) at=60u
 
-* Each Zams analysis writes its own table in the working directory.
+* Export the transient first, then run AC separately so ngspice evaluates
+* the AC measurements on the frequency plot. vp is in radians.
 .control
+  set units=radians
   set numdgt=17
   set wr_singlescale
   run
   wrdata ota.dat v(out) i(Vdd)
+  ac dec 20 1 100meg
+  quit
 .endc
 .end

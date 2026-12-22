@@ -241,7 +241,7 @@ fn hierarchical_instances_resolve_scoped_values_before_stamping() -> zams_solve:
          XA a outer size=2
          XB b outer
          .param unit = {base / 2} base = 2K
-         + amplitude = '2^3^2 / 512' eps=1.5e-6
+         + amplitude = '2^(3^2) / 512' eps=1.5e-6
          .subckt outer p params: size=3
          .subckt inner y scale=1
          .param r = {gain * unit} gain=scale
@@ -426,8 +426,9 @@ fn parameter_free_variables_use_the_definition_scope() {
         None,
     )
     .unwrap();
-    assert_eq!(deck.elements()[0].args, ["103"]);
-    assert_eq!(deck.elements()[1].args, ["104"]);
+    // Both the free variable and the explicit argument see caller's .param.
+    assert_eq!(deck.elements()[0].args, ["200"]);
+    assert_eq!(deck.elements()[1].args, ["200"]);
 }
 
 #[test]
@@ -1014,15 +1015,15 @@ fn scalar_temperature_tracks_the_last_assignment_at_each_point() -> zams_solve::
     let hot = solve(".temp 60")?[0];
     assert_eq!((cold.0, hot.0), (40., 60.));
     assert!(cold.1 > hot.1);
-    assert_eq!(solve(".temp 40\n.options temp=60")?, [hot]);
+    assert_eq!(solve(".temp 40\n.options temp=60")?, [cold]);
     assert_eq!(solve(".options temp=60\n.temp 40")?, [cold]);
     assert_eq!(
         solve(".temp 10\n.option temp=20\n.temp 30\n.options temp=40 tnom=27 TEMP = 50 + 10")?,
-        [hot]
+        solve(".temp 30")?
     );
     assert_eq!(
         solve(".step param x list 3 5\n.temp 20\n.option temp={10*x+10}")?,
-        [cold, hot]
+        [solve(".temp 20")?[0]; 2]
     );
     assert_eq!(
         solve(".temp 30\n.temp 60 40\n.option temp=20")?,
@@ -1030,10 +1031,11 @@ fn scalar_temperature_tracks_the_last_assignment_at_each_point() -> zams_solve::
     );
     assert_eq!(
         solve(".param temp=7\n.temp 40\n.option temp=60")?,
-        [(7., hot.1)]
+        [(7., cold.1)]
     );
+    assert_eq!(solve(".temp 40\n.option temp={temp+1}")?, [cold]);
     assert!(solve(".option temp=60").is_err());
-    for expr in ["{missing}", "{temp+1}", "{1/0}", ""] {
+    for expr in ["{missing}", "{1/0}", ""] {
         let err =
             parse_spice_str(&format!("bad\n.temp 20\n.option temp={expr}"), None).unwrap_err();
         assert!(err.to_string().contains("<input>:3"), "{err}");

@@ -1,14 +1,25 @@
 //! Persist the small streaming accumulator for each resolved measurement.
-use super::{Extrema, Kind, Reading, Result, Scaled, WindowIntegral};
+use super::{Kind, Reading, Result};
+use crate::{
+    probe_core::{Extrema, Reduction, WindowIntegral},
+    scaled::Scaled,
+};
 
 // Unversioned accumulators could integrate a fictitious ramp across a jump.
 const VERSION: &[u8] = b"ZAMSMEAS2";
 
+fn average(kind: &Kind) -> bool {
+    matches!(kind, Kind::Window(Reduction::Avg, ..))
+}
+
 fn version(readings: &[Reading]) -> &'static [u8] {
-    if readings.iter().any(|r| {
+    if readings.iter().any(|r| average(&r.accumulator.spec.kind)) {
+        // The accumulated area alone cannot recover the range of segment means.
+        b"ZAMSMEAS6"
+    } else if readings.iter().any(|r| {
         let spec = r.accumulator.spec;
         spec.analysis == "ac"
-            || matches!(&spec.kind, Kind::Window(op, ..) if !matches!(op.as_str(), "integ" | "avg"))
+            || matches!(&spec.kind, Kind::Window(op, ..) if !matches!(op, Reduction::Integ | Reduction::Avg))
     }) {
         // Preserve AC gaps, extremum coordinates and scaled RMS sums.
         b"ZAMSMEAS5"
@@ -74,16 +85,23 @@ pub(crate) fn encode(readings: &[Reading]) -> Result<Vec<u8>> {
             data.extend(reading.prev_defined.map(u8::from));
         }
         if r.spec.uses_scaled_window() {
-            data.push(r.window.is_some() as u8);
-            if let Some(window) = &r.window {
+            data.push(r.window.integral.is_some() as u8);
+            if let Some(window) = &r.window.integral {
                 for value in [window.length, window.area] {
                     data.extend(value.mantissa.to_le_bytes());
                     data.extend(i16::try_from(value.exponent)?.to_le_bytes());
                 }
+                if window.length.mantissa != 0. && average(&r.spec.kind) {
+                    let (lo, hi) = window
+                        .mean_bounds
+                        .ok_or("missing measurement average bounds")?;
+                    data.extend(lo.to_le_bytes());
+                    data.extend(hi.to_le_bytes());
+                }
             }
         } else if matches!(r.spec.kind, Kind::Window(..)) {
-            data.push(r.extrema.is_some() as u8);
-            if let Some(e) = r.extrema {
+            data.push(r.window.extrema.is_some() as u8);
+            if let Some(e) = r.window.extrema {
                 for v in [e.min.0, e.min.1, e.max.0, e.max.1] {
                     data.extend(v.to_le_bytes());
                 }
@@ -151,16 +169,30 @@ pub(crate) fn restore(readings: &mut [Reading], mut data: &[u8]) -> Result<()> {
             }
         }
         if r.spec.uses_scaled_window() {
-            r.window = match data.split_off_first() {
+            r.window.integral = match data.split_off_first() {
                 Some(0) => None,
-                Some(1) => Some(WindowIntegral {
-                    length: scaled(&mut data)?,
-                    area: scaled(&mut data)?,
-                }),
+                Some(1) => {
+                    let length = scaled(&mut data)?;
+                    let area = scaled(&mut data)?;
+                    let mean_bounds = if length.mantissa != 0. && average(&r.spec.kind) {
+                        let (lo, hi) = (float(&mut data)?, float(&mut data)?);
+                        if lo.is_nan() || hi.is_nan() || lo > hi {
+                            return Err("invalid measurement average bounds".into());
+                        }
+                        Some((lo, hi))
+                    } else {
+                        None
+                    };
+                    Some(WindowIntegral {
+                        length,
+                        area,
+                        mean_bounds,
+                    })
+                }
                 _ => return Err("invalid measurement window".into()),
             };
         } else if matches!(r.spec.kind, Kind::Window(..)) {
-            r.extrema = match data.split_off_first() {
+            r.window.extrema = match data.split_off_first() {
                 Some(0) => None,
                 Some(1) => Some(Extrema {
                     min: (float(&mut data)?, float(&mut data)?),

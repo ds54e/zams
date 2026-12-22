@@ -2330,7 +2330,8 @@ fn behavioral_connectmodules_dispatch_at_startup_and_on_crossings() {
     assert_eq!(column(&mut wave, "d(drv)"), [0., 0., 1., 1., 1., 0., 0.]);
     let pad = column(&mut wave, "v(pad)");
     assert!(
-        (pad[0] - 0.5).abs() < 1e-6 && pad[3].abs() < 1e-6 && pad[6] == pad[0],
+        // The 1.8 V module drives a matched 1 kΩ load through 1 kΩ.
+        (pad[0] - 0.9).abs() < 1e-6 && pad[3].abs() < 1e-6 && pad[6] == pad[0],
         "{pad:?}"
     );
     let src = String::from_utf8(b.bytes("custom.vams")).unwrap();

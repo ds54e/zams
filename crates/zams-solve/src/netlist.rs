@@ -26,98 +26,9 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-/// Apply a power-of-ten unit to a decimal literal before rounding to f64.
-/// As with `str::parse`, callers must check finiteness for their domain.
-pub fn scale_decimal(
-    number: &str,
-    power: i32,
-) -> std::result::Result<f64, std::num::ParseFloatError> {
-    if power == 0 {
-        return number.parse();
-    }
-    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
-    match exponent.parse::<i64>() {
-        Ok(e) => {
-            // Keep a single decimal-to-binary rounding, even at subnormal
-            // boundaries. Ordinary geometry literals fit on the stack.
-            use std::io::Write;
-            let exponent = e.saturating_add(i64::from(power));
-            let mut buf = [0; 64];
-            let mut out = &mut buf[..];
-            if write!(out, "{mantissa}e{exponent}").is_ok() {
-                let remaining = out.len();
-                std::str::from_utf8(&buf[..buf.len() - remaining])
-                    .unwrap()
-                    .parse()
-            } else {
-                format!("{mantissa}e{exponent}").parse()
-            }
-        }
-        // An exponent outside i64 dominates any engineering suffix. Parsing
-        // the original also rejects malformed exponents.
-        Err(_) => number.parse(),
-    }
-}
+pub use crate::expr::scale_decimal;
+use crate::expr::{number, stamp_number};
 
-fn number(s: &str) -> Result<f64> {
-    parse_number(s, scale_decimal)
-}
-
-// Raw linear stamps and PWL knots are part of the bit-exact checkpoint and
-// replay contract. Preserve their historical coefficient rounding. Parameter
-// expressions and analysis coordinates use decimal scaling throughout.
-fn stamp_number(s: &str) -> Result<f64> {
-    parse_number(s, |n, power| {
-        let value = n.parse::<f64>()? * 10_f64.powi(power);
-        if value.is_normal() {
-            Ok(value)
-        } else {
-            scale_decimal(n, power)
-        }
-    })
-}
-
-fn parse_number(
-    s: &str,
-    scale: impl Fn(&str, i32) -> std::result::Result<f64, std::num::ParseFloatError>,
-) -> Result<f64> {
-    if let Ok(v) = s.parse::<f64>() {
-        return Ok(v);
-    }
-    let invalid = || error(format!("invalid scalar {}", s.to_ascii_lowercase()));
-    let (n, power) = match s.as_bytes() {
-        [.., b'm' | b'M', b'i' | b'I', b'l' | b'L'] => {
-            let n = &s[..s.len() - 3];
-            let scaled = scale_decimal(n, -5).map_err(|_| invalid())?;
-            // Preserve normal stamp rounding. Near underflow, postpone the
-            // final power of ten so a representable mil cannot round to zero.
-            return if scaled.abs() < f64::MIN_POSITIVE {
-                scale_decimal(n, 15)
-                    .map(|v| v * 2.54e-20)
-                    .map_err(|_| invalid())
-            } else {
-                Ok(scaled * 2.54)
-            };
-        }
-        [.., b'm' | b'M', b'e' | b'E', b'g' | b'G'] => (&s[..s.len() - 3], 6),
-        [.., suffix] => {
-            let power = match suffix.to_ascii_lowercase() {
-                b't' => 12,
-                b'g' => 9,
-                b'k' => 3,
-                b'm' => -3,
-                b'u' => -6,
-                b'n' => -9,
-                b'p' => -12,
-                b'f' => -15,
-                _ => return Err(invalid()),
-            };
-            (&s[..s.len() - 1], power)
-        }
-        [] => return Err(invalid()),
-    };
-    scale(n, power).map_err(|_| invalid())
-}
 const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
 
 fn is_waveform(s: &str) -> bool {
@@ -144,7 +55,7 @@ fn source(builder: &mut CircuitBuilder, w: &[&str], (step, stop): (f64, f64)) ->
                 name, &nums, step, stop,
             )?))
         }
-        ["pulse", params @ ..] => pulse_source(params, step),
+        ["pulse", params @ ..] => pulse_source(params, step, stop),
         _ => Err(error("invalid independent source")),
     }
 }
@@ -185,8 +96,6 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
     }
     let delay = delay.unwrap_or(0.);
     let mut points = Vec::with_capacity(pairs.len());
-    let mut index = None;
-    let mut last = 0.;
     for (i, [time, level]) in pairs.iter().enumerate() {
         let pair = i + 1;
         let time = stamp_number(time.as_ref())
@@ -197,35 +106,70 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
             .ok()
             .filter(|v| v.is_finite())
             .ok_or_else(|| format!("PWL value at pair {pair} must be finite"))?;
-        if repeat == Some(time) {
-            index = Some(i);
-        }
-        last = time;
-        let time = time + delay;
-        if !time.is_finite() {
-            return Err(format!("PWL time + td at pair {pair} must be finite"));
-        }
-        if points.last().is_some_and(|&(prev, _)| time <= prev) {
-            return Err(format!(
-                "PWL times must be strictly increasing at pair {pair} (including td)"
-            ));
-        }
         points.push((time, level));
     }
-    match repeat {
-        None => Ok(Source::Pwl(points)),
-        Some(r) => {
-            if r >= last {
+    Source::timed_pwl(points, repeat, delay)
+}
+
+impl Source {
+    /// Apply the same timing rules to file-backed and inline PWL samples.
+    pub fn timed_pwl(
+        mut points: Vec<(f64, f64)>,
+        repeat: Option<f64>,
+        delay: f64,
+    ) -> std::result::Result<Self, String> {
+        if points.is_empty() {
+            return Err("empty PWL".into());
+        }
+        if !delay.is_finite() || delay < 0. {
+            return Err("PWL td must be finite and nonnegative".into());
+        }
+        if repeat.is_some_and(|v| !v.is_finite() || v < 0.) {
+            return Err("PWL r must be finite and nonnegative".into());
+        }
+        let mut index = None;
+        let mut last = 0.;
+        let mut previous = None;
+        for (i, point) in points.iter_mut().enumerate() {
+            let pair = i + 1;
+            let (time, level) = *point;
+            if !time.is_finite() || time < 0. || !level.is_finite() {
+                return Err(format!("invalid PWL pair {pair}"));
+            }
+            if repeat == Some(time) {
+                index = Some(i);
+            }
+            // Preserve genuine steps while rejecting distinct knots that
+            // round to the same time after applying the delay.
+            let repeated = time == last;
+            last = time;
+            let time = time + delay;
+            if !time.is_finite() {
+                return Err(format!("PWL time + td at pair {pair} must be finite"));
+            }
+            if previous.is_some_and(|prev| time <= prev && !repeated) {
                 return Err(format!(
-                    "PWL r={r} must be strictly before the last point ({last})"
+                    "PWL times must be nondecreasing at pair {pair} (distinct times must remain strictly increasing after td)"
                 ));
             }
-            let repeat = index.ok_or_else(|| format!("PWL r={r} must match a time point"))?;
-            Ok(Source::RepeatingPwl(crate::RepeatingPwl {
-                points,
-                repeat,
-                period: last - r,
-            }))
+            point.0 = time;
+            previous = Some(time);
+        }
+        match repeat {
+            None => Ok(Source::Pwl(points)),
+            Some(r) => {
+                if r >= last {
+                    return Err(format!(
+                        "PWL r={r} must be strictly before the last point ({last})"
+                    ));
+                }
+                let repeat = index.ok_or_else(|| format!("PWL r={r} must match a time point"))?;
+                Ok(Source::RepeatingPwl(crate::RepeatingPwl {
+                    points,
+                    repeat,
+                    period: last - r,
+                }))
+            }
         }
     }
 }
@@ -243,22 +187,29 @@ fn ac_polar(values: &[f64]) -> Result<(f64, f64)> {
     Ok((mag, phase))
 }
 fn ac_phasor((mag, phase): (f64, f64)) -> Complex64 {
-    let (sin, cos) = (phase % 360.).to_radians().sin_cos();
-    Complex64::new(mag * cos, mag * sin)
+    Complex64::unit_degrees(phase) * mag
 }
 
 // Remove the AC clause, keeping the DC value or waveform for the time-domain solver.
 fn split_ac<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a [&'a str]>) {
+    let bias_fields = |fields: &[&'a str]| {
+        let mut bias = fields.to_vec();
+        if matches!(fields,[dc,"=",..] if dc.eq_ignore_ascii_case("dc")) {
+            bias.remove(1);
+        }
+        bias
+    };
     let Some(k) = args.iter().position(|s| s.eq_ignore_ascii_case("ac")) else {
-        return (args.to_vec(), None);
+        return (bias_fields(args), None);
     };
     let tail = &args[k + 1..];
+    let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
     let end = tail
         .iter()
         .position(|s| SOURCE_KEYWORDS.iter().any(|w| s.eq_ignore_ascii_case(w)))
         .unwrap_or(tail.len());
-    let mut bias = args[..k].to_vec();
-    bias.extend_from_slice(&tail[end..]);
+    let mut bias = bias_fields(&args[..k]);
+    bias.extend(bias_fields(&tail[end..]));
     if bias.is_empty() {
         bias.push("0");
     }
@@ -461,8 +412,10 @@ fn diode_parameter(name: &str) -> Result<&str> {
         "mj" => Ok("m"),
         basic if BASIC_DIODE_PARAMETERS.contains(&basic) => Ok(name),
         "area" | "pj" | "jsw" | "ns" | "cjp" | "php" | "mjsw" | "fcs" | "isr" | "nr" | "ik"
-        | "ikp" | "rsw" | "level" | "nbv" | "tlev" | "tlevc" | "tcv" | "cta" | "ctp" | "tpb"
-        | "tphp" | "trs" | "trs2" => Ok(name),
+        | "ikp" | "ikr" | "rsw" | "level" | "nbv" | "tlev" | "tlevc" | "tcv" | "cta" | "ctp"
+        | "tpb" | "tphp" | "trs" | "trs2" | "jtun" | "jtunsw" | "ntun" | "xtitun" | "keg" => {
+            Ok(name)
+        }
         _ => Err(error(format!("unknown diode model parameter {name}"))),
     }
 }
@@ -558,7 +511,7 @@ fn scalar_passive<const N: usize>(
     model: Option<&ModelCard>,
     ambient: f64,
     tnom: f64,
-) -> Result<(f64, f64)> {
+) -> Result<(f64, f64, f64)> {
     let key = v.keys[0];
     let temp = v.get("temp").copied().unwrap_or(ambient) + v.get("dtemp").copied().unwrap_or(0.);
     if !temp.is_finite() || temp <= -273.15 {
@@ -571,11 +524,13 @@ fn scalar_passive<const N: usize>(
     crate::device::positive_parameter(key, "m", m)?;
     crate::device::positive_parameter(key, "scale", scale)?;
     let value = if key == "r" { nominal / m } else { nominal * m };
-    Ok((value * scale * factor, temp + 273.15))
+    let derivative = if key == "r" { scale / m } else { scale * m };
+    Ok((value * scale * factor, temp + 273.15, derivative * factor))
 }
 
 fn stamp_resistor<'a>(
     builder: &mut CircuitBuilder,
+    name: &str,
     nodes: (Node, Node),
     args: &[&str],
     lookup: impl Fn(&str) -> Option<&'a ModelCard>,
@@ -595,7 +550,10 @@ fn stamp_resistor<'a>(
         (None, [_], Some(_)) => return Err(error("duplicate resistance")),
         (_, _, Some(&r)) => r,
         (Some(card), _, None) => {
-            if let Some(r) = card.value("res") {
+            if let Some(r) = card
+                .value("res")
+                .filter(|_| card.get("rsh", 0.) == 0. || !v.contains_key("l"))
+            {
                 r
             } else {
                 let sheet = card
@@ -605,9 +563,9 @@ fn stamp_resistor<'a>(
                     .get("l")
                     .ok_or_else(|| error("sheet resistance requires L"))?
                     * scale
-                    - card.get("dl", 0.);
-                let width =
-                    v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale) - card.get("dw", 0.);
+                    - card.value("short").map_or(card.get("dl", 0.), |x| 2. * x);
+                let width = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale)
+                    - card.value("narrow").map_or(card.get("dw", 0.), |x| 2. * x);
                 crate::device::positive_parameter("resistor", "effective length", length)?;
                 crate::device::positive_parameter("resistor", "effective width", width)?;
                 sheet * (length / width)
@@ -615,7 +573,7 @@ fn stamp_resistor<'a>(
         }
         _ => return Err(error("missing resistance")),
     };
-    let (r, kelvin) = scalar_passive(
+    let (r, kelvin, derivative) = scalar_passive(
         &v,
         nominal,
         model,
@@ -623,6 +581,7 @@ fn stamp_resistor<'a>(
         builder.tnom.unwrap_or(27.),
     )?;
     builder.resistor_at(nodes.0, nodes.1, r, kelvin);
+    builder.record_sens_resistor(name, nominal, derivative);
     Ok(())
 }
 
@@ -741,6 +700,63 @@ fn instance_temperature<const N: usize>(params: &InstanceValues<N>, ambient: f64
     Ok(temp)
 }
 
+// The tunneling term is -It * expm1(-Vj / (NTUN * Vt)). Stamp a
+// reverse-oriented junction at the intrinsic voltage, after the shared RS.
+// The ordinary foundry stamp still owns the single numerical shunt.
+fn tunnel_junction(
+    builder: &mut CircuitBuilder,
+    [p, n]: [Node; 2],
+    card: &ModelCard,
+    model: &mut DiodeModel,
+    kelvin: f64,
+) -> Result<Node> {
+    let bottom = card.get("jtun", 0.);
+    let side = card.get("jtunsw", 0.);
+    if bottom == 0. && side == 0. {
+        return Ok(p);
+    }
+    let mut process = model.foundry.unwrap();
+    let ntun = card.get("ntun", 30.);
+    if bottom < 0. || side < 0. || ntun <= 0. {
+        return Err(error(
+            "diode jtun and jtunsw must be nonnegative and ntun positive",
+        ));
+    }
+    let density = bottom * process.area + side * process.pj;
+    if density == 0. {
+        return Ok(p);
+    }
+    if process.rsw.is_some() && (model.rs != 0. || process.rsw != Some(0.)) {
+        return Err(error(
+            "unsupported diode jtun/jtunsw with separate RSW series path",
+        ));
+    }
+    let nominal = process.tnom + 273.15;
+    process.xti = 0.;
+    let activation = process.log_saturation_scale(kelvin, nominal, ntun);
+    let scale =
+        card.get("keg", 1.) * activation + card.get("xtitun", 3.) / ntun * (kelvin / nominal).ln();
+    let isat = density * process.multiplier * scale.exp();
+    let vt = ntun * (1.380649e-23 / 1.602176634e-19) * kelvin;
+    crate::device::positive_parameter("diode jtun/jtunsw", "current", isat)?;
+    crate::device::positive_parameter("diode ntun", "thermal voltage", vt)?;
+    let mut junction = p;
+    if model.rs != 0. {
+        let dt = kelvin - nominal;
+        let r = model.rs / (process.area * process.multiplier)
+            * (1. + dt * (process.trs + dt * process.trs2));
+        crate::device::positive_parameter("diode", "scaled rs", r)?;
+        junction = builder.private_node();
+        builder.series_resistor(p, junction, r, kelvin);
+        model.rs = 0.;
+    }
+    let mut tunnel = crate::device::NonlinearDiode::new(n, junction, isat, vt);
+    tunnel.cj = 0.;
+    tunnel.tt = model.capacitance.tt;
+    builder.nonlinear_diode(tunnel);
+    Ok(junction)
+}
+
 fn stamp_diode<'a>(
     builder: &mut CircuitBuilder,
     (p, n): (crate::Node, crate::Node),
@@ -801,6 +817,7 @@ fn stamp_diode<'a>(
                 isr: get("isr", 0.),
                 nr: get("nr", 2.),
                 ik: get("ik", 0.),
+                ikr: get("ikr", 0.),
                 ikp: get("ikp", 0.),
                 rsw: card.value("rsw"),
                 nbv: card.value("nbv"),
@@ -846,6 +863,18 @@ fn stamp_diode<'a>(
                     copies,
                 )?;
                 builder.record_sens_diode(name, model.capacitance);
+                return Ok(());
+            }
+            let p = tunnel_junction(builder, [p, n], card, &mut model, kelvin)?;
+            // The core geometry validator recognizes ordinary sidewall
+            // current and charge. A tunneling-only perimeter has neither.
+            if process.area == 0.
+                && process.pj > 0.
+                && card.get("jtunsw", 0.) > 0.
+                && process.jsw == 0.
+                && process.cjp == 0.
+            {
+                builder.diode_gmin(p, n, model.capacitance.tt);
                 return Ok(());
             }
             return builder.diode_model_at(p, n, model, kelvin);
@@ -1014,8 +1043,35 @@ fn apply_solver_options(
         option("abstol", abs)?,
         option("vntol", volt)?,
     )?;
+    builder.set_osdi_limits(option("epsmin", 1e-28)?, option("inilim", 0.)?)?;
     let gmin = option("gmin", CircuitBuilder::DEFAULT_GMIN)?;
     builder.set_netlist_gmin(gmin)?;
+    if let Some(v) = options.get("rshunt") {
+        let r = parse(v)?;
+        if !r.is_finite() || r <= 0. || !r.recip().is_finite() {
+            return Err(error("rshunt must be finite and positive"));
+        }
+        builder.rshunt = Some(r);
+    }
+    if let Some(v) = options.get("cshunt") {
+        let c = parse(v)?;
+        if !c.is_finite() || c < 0. {
+            return Err(error("cshunt must be finite and nonnegative"));
+        }
+        builder.cshunt = (c > 0.).then_some(c);
+    }
+    if let Some(v) = options.get("defw") {
+        let w = parse(v)?;
+        crate::device::positive_parameter(".options", "defw", w)?;
+        builder.defw = Some(w);
+    }
+    if let Some(v) = options.get("itl1") {
+        let count = parse(v)?;
+        if count.fract() != 0. || !(1.0..=u32::MAX as f64).contains(&count) {
+            return Err(error("itl1 must be a positive integer"));
+        }
+        builder.itl1 = Some(count as usize);
+    }
     Ok(gmin)
 }
 
@@ -1097,6 +1153,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut params = expr::Definitions::new();
     let mut origins = BTreeMap::new();
     let mut options = BTreeMap::new();
+    let mut temperature = None;
     let mut counts = SpiceCounts::default();
     for (line, s) in lines.iter().enumerate() {
         let w: Vec<_> = s.split_whitespace().collect();
@@ -1119,7 +1176,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             }
         }
         if let [".temp", value] = w.as_slice() {
-            options.insert("temp".into(), (*value).to_owned());
+            temperature = Some((*value).to_owned());
         }
         if matches!(w.first(), Some(&".option" | &".options")) {
             let fields = hierarchy::fields(s)?;
@@ -1134,10 +1191,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             model_lines.push(s);
         }
     }
+    if let Some(t) = temperature {
+        options.insert("temp".into(), t);
+    }
     // Resolve once, including unused declarations, just as the hierarchical
     // reader does. Repeated device values can share the resulting bindings.
     let empty = expr::ScopedValues::default();
-    let bindings = expr::resolve(&empty, &empty, &params, &expr::Definitions::new(), &origins)?;
+    let bindings = expr::resolve(&empty, &params, &expr::Definitions::new(), &origins)?;
     let eval = |s: &str| expr::value(s, &bindings);
     for s in model_lines {
         let fields = hierarchy::fields(s)?;
@@ -1269,7 +1329,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
                 (b'r', [r]) if !models.contains_key(r) => {
-                    b.resistor(p, n, stamp_number(r).or_else(|_| eval(r))?)
+                    b.spice_resistor(p, n, stamp_number(r).or_else(|_| eval(r))?)
                 }
                 (b'r', args) => {
                     let values = hierarchy::resistor_args(
@@ -1278,7 +1338,14 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         eval,
                     )?;
                     let args: Vec<_> = values.iter().map(String::as_str).collect();
-                    stamp_resistor(&mut b, (p, n), &args, |key| models.get(key), geometry_scale)?;
+                    return stamp_resistor(
+                        &mut b,
+                        w[0],
+                        (p, n),
+                        &args,
+                        |key| models.get(key),
+                        geometry_scale,
+                    );
                 }
                 (b'd', [model, rest @ ..])
                     if models.contains_key(model) && rest.first() != Some(&"=") =>
@@ -1340,7 +1407,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             ([_, _, ..], None) => eval(&pos.join(" "))?,
                             _ => return Err(error("expected one c value")),
                         };
-                        let (value, _) = scalar_passive(&v, nominal, None, temp, tnom)?;
+                        let (value, _, _) = scalar_passive(&v, nominal, None, temp, tnom)?;
                         if !b.stamp_capacitor(p, n, value) {
                             return Ok(());
                         }
@@ -1444,7 +1511,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 (b's', [cp, cn, params @ ..]) => {
                     let (ron, roff, threshold, hysteresis) = match params {
                         [a, b, c, d] => (number(a)?, number(b)?, number(c)?, number(d)?),
-                        [name] => {
+                        [name] | [name, "on" | "off"] => {
                             let card = models
                                 .get(name)
                                 .ok_or_else(|| error("unknown switch model"))?;
@@ -1476,7 +1543,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             threshold,
                             hysteresis,
                             control,
-                            on: false,
+                            on: matches!(params, [_, "on"]),
                         },
                     );
                 }
@@ -1535,7 +1602,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     b.build()
 }
 
-fn located(source: Option<&SourceLine>, e: crate::api::AmsError) -> crate::api::AmsError {
+pub(crate) fn located(
+    source: Option<&SourceLine>,
+    e: crate::api::AmsError,
+) -> crate::api::AmsError {
     match (source, e) {
         (Some(loc), crate::api::AmsError::ProtocolViolation(msg)) => error(format!("{loc}: {msg}")),
         (Some(loc), e) => error(format!("{loc}: {e}")),
@@ -1548,6 +1618,14 @@ mod hierarchy;
 mod mos1;
 mod spectre;
 pub use hierarchy::SpiceTemplate;
+
+/// Return the first instance of a candidate terminal path at any depth.
+/// Callers resolve explicit ports first and check the instance in scope.
+/// DSPF pin taps containing ':' are literal names.
+pub fn spice_terminal_instance(name: &str) -> Option<&str> {
+    let (instance, rest) = name.split_once('.')?;
+    (!rest.is_empty() && !name.contains(':')).then_some(instance)
+}
 
 /// Encode a literal SPICE identifier as one component of a dotted path.
 pub fn escape_spice_name(name: &str) -> std::borrow::Cow<'_, str> {
@@ -1600,7 +1678,7 @@ impl ModelCard {
 
     /// Whether an M instance uses the built-in MOS1 stamp. This covers
     /// lowered Spectre MOS1 cards and SPICE NMOS/PMOS cards whose last
-    /// numeric `level` is explicitly 1.
+    /// numeric `level` is 1 or omitted.
     pub fn is_mos1(&self) -> bool {
         matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
             || (matches!(self.model_type.as_str(), "nmos" | "pmos")
@@ -1609,7 +1687,7 @@ impl ModelCard {
                     .iter()
                     .rev()
                     .find(|(k, _)| k == "level")
-                    .is_some_and(|(_, level)| *level == 1.))
+                    .is_none_or(|(_, level)| *level == 1.))
     }
 
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
@@ -1621,8 +1699,8 @@ impl ModelCard {
                     "r" | "res" => "res",
                     "rsh" | "dl" | "dw" | "defw" => key,
                     "w" => "defw",
-                    "short" | "dlr" => "dl",
-                    "narrow" => "dw",
+                    "short" | "narrow" => key,
+                    "dlr" => "dl",
                     "tc1" | "tc1r" => "tc1",
                     "tc2" | "tc2r" => "tc2",
                     "tnom" | "tref" => "tnom",
@@ -1661,12 +1739,7 @@ impl ModelCard {
                 }
                 ("LTRA", key)
             }
-            "npn" | "pnp" => {
-                if matches!(key, "kf" | "af" | "xcjc" | "itf" | "vtf" | "xtf") {
-                    return Err(error(format!("unsupported BJT model parameter {key}")));
-                }
-                ("BJT", key)
-            }
+            "npn" | "pnp" => ("BJT", if key == "tref" { "tnom" } else { key }),
             _ => return Ok(key),
         };
         if self.value(key).is_some() {
@@ -1799,10 +1872,18 @@ pub struct StbSweep {
 }
 #[derive(Clone, Debug, Default)]
 pub struct SpiceDeck {
+    /// Select before building a circuit. Source phasors and analysis cards
+    /// alone do not identify the solve that will use it.
+    pub series_branch_mode: crate::SeriesBranchMode,
+    /// Select SPICE differential gate capacitances for level-one MOS cards.
+    /// Library callers retain conservative charges unless they opt in.
+    pub meyer_mos1: bool,
     /// Effective top-level parameters at this sweep point.
     pub parameters: BTreeMap<String, f64>,
     pub options: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelCard>,
+    pub model_origins: BTreeMap<String, SourceLine>,
+    pub option_origins: BTreeMap<String, SourceLine>,
     // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
     osdi_tnom: BTreeMap<String, f64>,
     pub libraries: Vec<PathBuf>,
@@ -1816,6 +1897,8 @@ pub struct SpiceDeck {
     // legacy checkpoints. A caller may replace the public tran interval.
     tran_seed: Option<(f64, f64)>,
     pub dc: Option<DcSweep>,
+    /// Location of the selected sweep in a front-end supplied deck.
+    pub dc_origin: Option<SourceLine>,
     /// Explicit biases that cannot be represented by `dc`, in declaration
     /// order for [`Circuit::dc_sweep_values`].
     pub dc_list: Option<(String, Vec<f64>)>,
@@ -1840,24 +1923,105 @@ pub struct SpiceDeck {
     // The phasor alone loses the phase at zero magnitude and the sign of magnitude.
     ac_sources: BTreeMap<usize, (f64, f64)>,
 }
+
+impl Circuit {
+    /// Atomically replace this circuit with an independent parameter point.
+    /// Pass all overrides for the point, including any corner parameters.
+    /// The parsed hierarchy is reusable. Reassemble in declaration order
+    /// since even an R edit can add a branch or change a reduction, and
+    /// subtracting an old stamp would change rounding for parallel devices.
+    /// Resolve node handles again after edits that change topology.
+    ///
+    /// Native libraries must already be registered in the supplied cache.
+    /// For a Rust-only deck pass a default cache. A failed edit leaves
+    /// this circuit and all its clones intact.
+    pub fn apply_parameters(
+        &mut self,
+        template: &SpiceTemplate,
+        index: usize,
+        values: &[(&str, f64)],
+        cache: &crate::DeckModelCache,
+    ) -> Result<()> {
+        self.apply_parameters_with(template, index, values, cache, |_, _| Ok(()))
+    }
+
+    /// Like [Self::apply_parameters], also rebind any custom behavioral
+    /// laws or mixed-signal interfaces from the resolved deck parameters.
+    pub fn apply_parameters_with(
+        &mut self,
+        template: &SpiceTemplate,
+        index: usize,
+        values: &[(&str, f64)],
+        cache: &crate::DeckModelCache,
+        configure: impl FnOnce(&SpiceDeck, &mut CircuitBuilder) -> Result<()>,
+    ) -> Result<()> {
+        let deck = template.point_with_parameters(index, values)?;
+        let mut builder = deck.builder_with(|b, path| cache.attach_registered(b, path))?;
+        configure(&deck, &mut builder)?;
+        let next = builder.build()?;
+        if let Some(noise) = &deck.noise {
+            noise.resolve_output(&next)?;
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 pub fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
     let path = path.as_ref();
     let src =
         std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
-    hierarchy::parse(&src, path, path.parent().unwrap_or(Path::new(".")))
+    parse_source(&src, path, path.parent().unwrap_or(Path::new(".")))
 }
 pub fn parse_spice_str(src: &str, base_dir: Option<&Path>) -> Result<SpiceDeck> {
-    hierarchy::parse(
+    parse_source(
         src,
         Path::new("<input>"),
         base_dir.unwrap_or(Path::new(".")),
     )
 }
 
+fn dc_card(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case(".dc") || s.eq_ignore_ascii_case("dc"))
+}
+
+fn parse_source(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
+    let mut deck = hierarchy::parse(src, path, dir)?;
+    if deck.dc.is_some() || deck.dc_list.is_some() {
+        deck.dc_origin = src
+            .lines()
+            .enumerate()
+            .skip(1)
+            .take_while(|(_, l)| !l.trim().eq_ignore_ascii_case(".end"))
+            .filter(|(_, l)| dc_card(l))
+            .last()
+            .map(|(i, _)| SourceLine {
+                file: path.into(),
+                line: i + 1,
+            });
+    }
+    Ok(deck)
+}
+
 /// Parse title-free, continuation-folded cards from a front end, preserving
 /// their physical locations through subcircuit expansion.
 pub fn parse_spice_lines(lines: Vec<SpiceLine>) -> Result<SpiceDeck> {
-    hierarchy::parse_lines(lines, Path::new("."))
+    parse_spice_lines_with_ports(lines, &[])
+}
+
+/// Bind extraction ports as literal root terminals even when their spelling
+/// coincides with a subcircuit path. Port names are ASCII case folded.
+pub fn parse_spice_lines_with_ports(lines: Vec<SpiceLine>, ports: &[String]) -> Result<SpiceDeck> {
+    let origin = lines
+        .iter()
+        .rev()
+        .find(|line| dc_card(&line.text))
+        .and_then(|line| line.source.clone());
+    let mut deck = hierarchy::parse_lines(lines, Path::new("."), ports)?;
+    deck.dc_origin = origin;
+    Ok(deck)
 }
 
 fn pairs<'a>(tokens: &'a [&'a str]) -> Result<impl Iterator<Item = (&'a str, &'a str)>> {
@@ -2069,6 +2233,20 @@ fn validate_tran_window(step: f64, stop: f64, start: f64, max: Option<f64>) -> R
     Ok(())
 }
 
+fn source_distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<_> = (0..=b.len()).collect();
+    for x in a.bytes() {
+        let mut diagonal = row[0];
+        row[0] += 1;
+        for (i, y) in b.bytes().enumerate() {
+            let cost = diagonal + usize::from(!x.eq_ignore_ascii_case(&y));
+            diagonal = row[i + 1];
+            row[i + 1] = cost.min(1 + row[i].min(diagonal));
+        }
+    }
+    row[b.len()]
+}
+
 impl SpiceDeck {
     /// Build the local stamp of an already expanded primitive at the deck temperature.
     /// Terminal and model names here are canonical and must not be escaped again.
@@ -2086,6 +2264,8 @@ impl SpiceDeck {
         }
         let mut local = Self {
             options: self.options.clone(),
+            series_branch_mode: self.series_branch_mode,
+            meyer_mos1: self.meyer_mos1,
             tran: self.tran,
             elements: vec![element.clone()],
             ..Self::default()
@@ -2129,6 +2309,25 @@ impl SpiceDeck {
         &mut self.elements
     }
 
+    /// Resolve branch references after front-end source renaming, including
+    /// forward references and controls qualified by a subcircuit path.
+    pub fn bind_current_controls(&mut self, aliases: &BTreeMap<String, String>) {
+        if aliases.is_empty() || !self.elements().iter().any(|e| matches!(e.kind, 'f' | 'h')) {
+            return;
+        }
+        for e in self
+            .elements_mut()
+            .iter_mut()
+            .filter(|e| matches!(e.kind, 'f' | 'h'))
+        {
+            if let Some(control) = e.args.first_mut() {
+                if let Some(internal) = aliases.get(control) {
+                    control.clone_from(internal);
+                }
+            }
+        }
+    }
+
     /// Update a flattened MOS instance and its four diffusion parasitics together.
     pub fn set_mos_sizing(&mut self, name: &str, sizing: crate::dbeta::MosSizing) -> Result<()> {
         let params = sizing.parameters()?;
@@ -2162,13 +2361,56 @@ impl SpiceDeck {
     }
 
     pub fn set_dc_source(&mut self, name: &str, val: f64) -> Result<()> {
-        let e = self
-            .elements_mut()
-            .iter_mut()
-            .find(|e| e.name.eq_ignore_ascii_case(name) && matches!(e.kind, 'v' | 'i'))
-            .ok_or_else(|| error("unknown independent source"))?;
+        self.set_source_bias(name, val, false)
+    }
+
+    /// HB takes the zero bin from the SIN offset, independently of the OP bias.
+    pub fn set_hb_source(&mut self, name: &str, val: f64) -> Result<()> {
+        self.set_source_bias(name, val, true)
+    }
+
+    fn set_source_bias(&mut self, name: &str, val: f64, hb: bool) -> Result<()> {
+        if name.eq_ignore_ascii_case("temp") {
+            if !val.is_finite() || val <= -273.15 {
+                return Err(located(
+                    self.dc_origin.as_ref(),
+                    error("DC temperature must exceed absolute zero"),
+                ));
+            }
+            self.options.insert("temp".into(), val.to_string());
+            return Ok(());
+        }
+        let source = |e: &SpiceElement| matches!(e.kind, 'v' | 'i');
+        let Some(index) = self
+            .elements()
+            .iter()
+            .position(|e| source(e) && e.name.eq_ignore_ascii_case(name))
+        else {
+            let nearest = self
+                .elements()
+                .iter()
+                .filter(|e| source(e))
+                .min_by_key(|e| source_distance(name, &e.name));
+            let mut msg = format!("unknown independent source '{name}'");
+            if let Some(e) = nearest {
+                msg.push_str(&format!(", did you mean '{}'?", e.name));
+            }
+            return Err(located(self.dc_origin.as_ref(), error(msg)));
+        };
+        let e = &mut self.elements_mut()[index];
         let val = crate::circuit::SourceMultiplier::new(e.multiplier)?.apply(val)?;
         if let Some(i) = e.args.iter().position(|v| is_waveform(v)) {
+            if hb {
+                let [wave, offset, ..] = &mut e.args[i..] else {
+                    return Err(error("missing HB waveform offset"));
+                };
+                if !wave.eq_ignore_ascii_case("sin") {
+                    return Err(error(format!(
+                        "cannot sample DC offset of {wave} source {name} in HB"
+                    )));
+                }
+                *offset = val.to_string();
+            }
             e.args.splice(..i, ["dc".into(), val.to_string()]);
         } else {
             e.args = vec![val.to_string()];
@@ -2196,7 +2438,7 @@ impl SpiceDeck {
                 number(c.as_ref())?,
                 number(d.as_ref())?,
             ),
-            [model] => {
+            [model] | [model, _] => {
                 let card = self
                     .models
                     .get(model.as_ref())
@@ -2310,7 +2552,16 @@ impl SpiceDeck {
         &self,
         cache: &mut crate::DeckModelCache,
     ) -> Result<CircuitBuilder> {
+        // SAFETY: the caller accepts the native contract for every deck library.
+        self.builder_with(|b, lib| unsafe { cache.attach(b, lib) })
+    }
+
+    fn builder_with(
+        &self,
+        mut attach: impl FnMut(&mut CircuitBuilder, &Path) -> Result<()>,
+    ) -> Result<CircuitBuilder> {
         let mut b = CircuitBuilder::new();
+        b.series_branch_mode = self.series_branch_mode;
         let branch_switch = self
             .options
             .get("switch")
@@ -2328,7 +2579,7 @@ impl SpiceDeck {
         b.tnom = self.options.get("tnom").map(|s| number(s)).transpose()?;
         let tnom = b.tnom.unwrap_or(27.);
         for lib in &self.libraries {
-            unsafe { cache.attach(&mut b, lib)? };
+            attach(&mut b, lib)?;
         }
         // Visit only kind tags. Asking for elements() here would materialize
         // every qualified name and argument in a hierarchical deck.
@@ -2343,6 +2594,14 @@ impl SpiceDeck {
         }
         b.reserve_spice(&counts, branch_switch);
         b.initial_conditions.reserve(self.ic.len());
+        // Resolve instance.local ICs only for requested paths. A real net
+        // with that name still takes precedence once expansion finishes.
+        let mut internal_ic: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for name in self.ic.keys() {
+            if let Some((path, local)) = name.rsplit_once('.') {
+                internal_ic.entry(path).or_default().push(local);
+            }
+        }
         let mut ordinal = 0;
         let mut capacitor_count = 0;
         let mut branch_controls = Vec::with_capacity(counts.branch_controls);
@@ -2416,11 +2675,23 @@ impl SpiceDeck {
                             .map_err(|e| located(loc, e))?;
                     }
                     ('r', [r]) if !self.models.contains_key(*r) => {
-                        b.resistor(p, n, stamp_number(r)?)
+                        let value = stamp_number(r)?;
+                        if value.is_finite() {
+                            b.spice_resistor(p, n, value)
+                        } else {
+                            b.resistor_with_source(p, n, value, loc)
+                        }
                     }
                     ('r', args) => {
-                        stamp_resistor(b, (p, n), args, |key| self.models.get(key), geometry_scale)
-                            .map_err(|e| located(loc, e))?;
+                        return stamp_resistor(
+                            b,
+                            name,
+                            (p, n),
+                            args,
+                            |key| self.models.get(key),
+                            geometry_scale,
+                        )
+                        .map_err(|e| located(loc, e));
                     }
                     ('c', [name, args @ ..]) if self.models.contains_key(*name) => {
                         let c = semiconductor_cap(
@@ -2534,7 +2805,7 @@ impl SpiceDeck {
                                 threshold,
                                 hysteresis,
                                 control,
-                                on: false,
+                                on: matches!(params, [_, "on"]),
                             },
                         );
                     }
@@ -2545,7 +2816,14 @@ impl SpiceDeck {
                             .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
                         if element.kind == 'm' && card.is_mos1() {
                             return card
-                                .stamp_mos1(b, name, element.nodes, params, geometry_scale)
+                                .stamp_mos1(
+                                    b,
+                                    name,
+                                    element.nodes,
+                                    params,
+                                    geometry_scale,
+                                    self.meyer_mos1,
+                                )
                                 .map_err(|e| located(loc, e));
                         }
                         let scale = if card.scaled_mos() {
@@ -2560,15 +2838,32 @@ impl SpiceDeck {
                         use std::collections::btree_map::Entry;
                         let binding = match prepared.entry(key) {
                             Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(b.prepare_osdi_model(
-                                &card.model_type,
-                                &card.numeric,
-                                &card.strings,
-                                self.osdi_tnom.get(*model).copied().or(b.tnom),
-                                element.nodes,
-                            )?),
+                            Entry::Vacant(entry) => entry.insert(
+                                b.prepare_osdi_model(
+                                    &card.model_type,
+                                    &card.numeric,
+                                    &card.strings,
+                                    self.osdi_tnom.get(*model).copied().or(b.tnom),
+                                    element.nodes,
+                                )
+                                .map_err(|e| {
+                                    if card.model_type.eq_ignore_ascii_case("psp103va")
+                                        && e.to_string().contains("unknown OSDI model")
+                                    {
+                                        located(
+                                            loc,
+                                            error(format!("{e}, run `zams pdk install sg13g2`")),
+                                        )
+                                    } else {
+                                        located(loc, e)
+                                    }
+                                })?,
+                            ),
                         };
-                        b.add_osdi_instance_at(binding, ip, element.nodes, temp)?;
+                        b.add_osdi_instance_at(binding, ip, element.nodes, temp, Some(name))?;
+                        if let Some(locals) = internal_ic.remove(name) {
+                            b.bind_osdi_ics(name, &locals);
+                        }
                     }
                     _ => return Err(error(format!("unsupported element {name}"))),
                 }
@@ -2593,34 +2888,9 @@ impl SpiceDeck {
     }
 }
 
-fn pulse_source(w: &[&str], step: f64) -> Result<Source> {
-    let [v1, v2, td, tr, tf, pw, per] = w else {
-        return Err(error("expected seven PULSE parameters"));
-    };
-    let (lo, hi, delay, rise, fall, width, period) = (
-        number(v1)?,
-        number(v2)?,
-        number(td)?,
-        number(tr)?,
-        number(tf)?,
-        number(pw)?,
-        number(per)?,
-    );
-    let rise = if rise == 0. { step } else { rise };
-    let fall = if fall == 0. { step } else { fall };
-    let pulse = crate::PulseWaveform {
-        lo,
-        hi,
-        delay,
-        rise,
-        fall,
-        width,
-        period,
-    };
-    if !pulse.valid() {
-        return Err(error("invalid PULSE timing or levels"));
-    }
-    Ok(Source::Pulse(pulse))
+fn pulse_source(w: &[&str], step: f64, stop: f64) -> Result<Source> {
+    let values = w.iter().map(|s| number(s)).collect::<Result<Vec<_>>>()?;
+    crate::PulseWaveform::from_spice(&values, step, stop).map(Source::Pulse)
 }
 
 #[cfg(test)]
@@ -2649,6 +2919,20 @@ mod frequency_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dc_temperature_is_a_deck_setting_and_source_diagnostics_are_located() -> Result<()> {
+        let mut deck = parse_spice_str("test\nVbias a 0 1\n.dc temp -40 125 1", None)?;
+        deck.set_dc_source("TEMP", -40.)?;
+        assert_eq!(deck.options["temp"], "-40");
+        assert!(deck.set_dc_source("temp", -273.15).is_err());
+        let err = deck.set_dc_source("vbis", 1.).unwrap_err().to_string();
+        assert!(
+            err.contains("<input>:3:") && err.contains("vbis") && err.contains("vbias"),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -3255,9 +3539,20 @@ C3 a 0 plate 4p",
             table
                 .parameters
                 .iter()
-                .zip([100. * factor(17.), 1e-12 * factor(3.), 3e-12, 4e-12])
+                .zip([100., 1e-12 * factor(3.), 3e-12, 4e-12])
         {
             assert_eq!(value.to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_sheet_resistance_uses_model_resistance_with_dimensions() -> Result<()> {
+        let cards = ".model rm R(rsh=0 r=5k)\nR1 a 0 rm w=2u l=20u";
+        for circuit in [parse_netlist(cards)?, build_deck(cards)?] {
+            let out = (circuit.node("a").unwrap(), GROUND);
+            let table = circuit.dc_sensitivity(out, &crate::linear::Backend::Auto)?;
+            assert_eq!(table.parameters, [("r1".into(), 5000.)]);
         }
         Ok(())
     }

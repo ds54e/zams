@@ -777,7 +777,7 @@ impl BatchPlan {
                 |k| self.binding(offset + k),
                 request.t,
                 request.flags,
-                request.gmin,
+                request.bias(),
                 if request.need_jacobian {
                     MappedStamp::Newton
                 } else {
@@ -815,7 +815,7 @@ impl BatchPlan {
                 bindings,
                 request.t,
                 request.flags,
-                request.gmin,
+                request.bias(),
                 request.mapped_stamp(),
                 |out| stamps.push(Stamp(Some(out))),
             )

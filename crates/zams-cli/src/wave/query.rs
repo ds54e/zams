@@ -12,14 +12,21 @@ use zams_cli::xwf2::Reader;
 
 mod diff;
 mod post;
+mod summary;
 type Recording = Reader<File>;
 type Flags = BTreeMap<String, String>;
-const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
+const HELP: &str = "Usage: zams wave COMMAND FILE.zwf [OPTIONS]
+Indexed recordings may use .zwf or .xwf2.
+  summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]
+                                                   Compact JSON statistics for one run (default 8 signals)
+  zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
+                                                   Inspect a time interval
   slice  FILE [--probe A,B] [--out FILE]           Write the selected rows as CSV
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
                                                    Compare corresponding samples
+  zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
          [--cdr pll [--cdr-bw HZ] [--cdr-damping ZETA] [--cdr-lock-ui N]] [--target-ber BER]
@@ -36,6 +43,7 @@ const HELP: &str = "Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   export FILE --format vcd|fst --events FILE.events [--min-pulse-ps WIDTH] [--out FILE]
                                                    Merge cosim voltages and four-state transitions at 1 fs
 
+Summary accepts inclusive --from and --to bounds. Use --json to include JSON errors.
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
 Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
@@ -43,7 +51,8 @@ FST requires --run for multi-run recordings and a file destination.
 VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.digital,
 with contiguous digital bits packed MSB first). Flat keeps the original scalar labels.
 Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
-Eye defaults to a fixed clock (ideal edge at --phase, default 0). Each run starts a fresh clock.
+Eye defaults to a fixed clock centered on the circular mean of threshold crossings.
+--phase sets the time reference (default 0). The JSON phase field echoes this reference.
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
 Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
@@ -112,21 +121,8 @@ fn columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
     if let Ok(index) = column(r, probes) {
         return Ok(vec![index]);
     }
-    // A recorded differential voltage is a single column, even in a list.
-    let mut depth = 0usize;
-    probes
-        .split(|c| match c {
-            '(' => {
-                depth += 1;
-                false
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                false
-            }
-            _ => c == ',' && depth == 0,
-        })
-        .map(|p| column(r, p.trim()))
+    crate::deck::probe::list(probes)
+        .map(|p| column(r, p))
         .collect()
 }
 
@@ -138,7 +134,10 @@ impl Window {
     // Without an event log XWF2 has no tick metadata. Accept the recorder's
     // product for a decimal endpoint only when both identify the same fs.
     // Never round arbitrary cuts or the emitted CSV samples to a grid.
-    fn sampled_rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
+    fn sampled_window(&self, r: &mut Recording, run: u64) -> Result<Self> {
+        if matches!((self.start, self.end), (Some(a), Some(b)) if a > b) {
+            return Err("waveform start exceeds end".into());
+        }
         let mut bound = |s: f64, include: fn(f64, f64) -> f64| -> io::Result<f64> {
             let Some(fs) = Tick::Fs1.decimal_tick(s) else {
                 return Ok(s);
@@ -159,11 +158,14 @@ impl Window {
             }
             Ok(result)
         };
-        Self {
+        Ok(Self {
             start: self.start.map(|s| bound(s, f64::min)).transpose()?,
             end: self.end.map(|s| bound(s, f64::max)).transpose()?,
-        }
-        .rows(r, run)
+        })
+    }
+
+    fn sampled_rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
+        self.sampled_window(r, run)?.rows(r, run)
     }
 
     fn rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
@@ -184,6 +186,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let command = args
         .next()
         .ok_or("missing wave command (see wave --help)")?;
+    if command == "summary" {
+        return summary::run(args.collect());
+    }
     run_command(&command, args).map_err(|err| {
         if !matches!(command.as_str(), "eye" | "fft" | "query" | "diff") {
             return err;
@@ -289,9 +294,18 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
     if command == "find" {
         let col = column(&r, get("--probe")?)?;
         let level = number("--cross", get("--cross")?)?;
+        let window = window.sampled_window(&mut r, run)?;
         let rows = window.rows(&mut r, run)?;
+        // A window wholly between samples can still contain a crossing.
+        // Include one neighbor on each side, without crossing run boundaries.
+        let bounds = r.run_rows(run)?;
+        let brackets = rows.start.saturating_sub(1).max(bounds.start)
+            ..rows.end.saturating_add(1).min(bounds.end);
         writeln!(out, "row,time_s,direction")?;
-        r.crossings(col, rows, level, |row, time, rising| {
+        r.crossings(col, brackets, level, |row, time, rising| {
+            if window.start.is_some_and(|s| time < s) || window.end.is_some_and(|e| time > e) {
+                return Ok(());
+            }
             writeln!(out, "{row},{time},{}", if rising { "rise" } else { "fall" })
         })?;
     } else if let Some(options) = comparison {
@@ -418,6 +432,11 @@ fn export(
                     if json {
                         write!(w, "{{{}\"columns\":[", crate::JSON_V1_PREFIX)?;
                     }
+                    let coordinates = if multi_csv {
+                        csv_coordinates(r)?
+                    } else {
+                        Vec::new()
+                    };
                     for (i, &col) in cols.iter().enumerate() {
                         if i > 0 {
                             w.write_all(b",")?;
@@ -425,7 +444,7 @@ fn export(
                         if json {
                             w.write_all(crate::quoted(&r.labels()[col]).as_bytes())?;
                         } else {
-                            csv_field(w, &r.labels()[col])?;
+                            csv_field(w, coordinates.get(col).unwrap_or(&r.labels()[col]))?;
                         }
                     }
                     if json {
@@ -599,6 +618,31 @@ impl PackedRows {
     }
 }
 
+// Keep the run index, time axis and probe names stable. A generated
+// coordinate must not shadow another parameter (e.g. run and sweep_run).
+fn csv_coordinates(r: &Recording) -> Result<Vec<String>> {
+    let time = r.time_column()?;
+    let mut used = BTreeSet::from(["run".to_owned()]);
+    used.extend(r.labels()[time..].iter().map(|s| s.to_ascii_lowercase()));
+    let mut axes = r.labels()[..time].to_vec();
+    let mut collisions = Vec::new();
+    for label in &mut axes {
+        if !used.insert(label.to_ascii_lowercase()) {
+            collisions.push(label);
+        }
+    }
+    for label in collisions {
+        let base = format!("sweep_{label}");
+        *label = base.clone();
+        let mut suffix = 2;
+        while !used.insert(label.to_ascii_lowercase()) {
+            *label = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+    }
+    Ok(axes)
+}
+
 fn csv_field(w: &mut dyn Write, label: &str) -> io::Result<()> {
     if !label.contains([',', '"', '\r', '\n']) {
         return w.write_all(label.as_bytes());
@@ -627,7 +671,7 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     } else {
         return Ok("notype");
     };
-    crate::measure::Signal::parse(label, "tran", &str::to_owned, &str::to_owned)
+    crate::probe_core::Signal::parse(label, "tran", &str::to_owned, &str::to_owned)
         .map_err(|_| format!("invalid RAW {unit} probe {label:?}"))?;
     Ok(unit)
 }

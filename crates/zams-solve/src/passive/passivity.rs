@@ -1,6 +1,8 @@
 use super::{linalg::eigen, PassiveModel};
 use crate::{error, Complex64 as C, Result};
 
+pub(super) const GAIN_LIMIT: f64 = 1. + 64. * f64::EPSILON;
+
 /// One-sided complex Jacobi SVD. Gershgorin on the final Gram matrix
 /// gives an upper bound even if a cluster did not fully diagonalize.
 pub(crate) fn sigma(h: &[C], n: usize) -> f64 {
@@ -262,13 +264,12 @@ impl PassiveModel {
             (peak, h[0].abs() + h[1].abs(), h[1])
         };
         let mut work = vec![(0., end, sample(0.), sample(end))];
-        let limit = 1. + 64. * f64::EPSILON;
         for _ in 0..100_000 {
             let Some((a, b, left, right)) = work.pop() else {
                 return Ok(());
             };
             let peak = left.0.max(right.0);
-            if peak > limit {
+            if peak > GAIN_LIMIT {
                 return Err(failure());
             }
             let dx = b - a;
@@ -285,7 +286,7 @@ impl PassiveModel {
             // Use the phase-independent triangle bound when it is tighter.
             let phase = left.2.abs().max(right.2.abs()) + 2. * (right.2 - left.2).abs() / dx;
             let chord = left.1.max(right.1).min(peak + dx * dx * phase / 8.);
-            if chord + dx * dx * curvature / 8. <= limit {
+            if chord + dx * dx * curvature / 8. <= GAIN_LIMIT {
                 continue;
             }
             let mid = a + 0.5 * dx;
@@ -299,16 +300,19 @@ impl PassiveModel {
         Err(failure())
     }
 
-    pub(super) fn enforce(&mut self) -> Result<()> {
+    // In verification mode refine right up to unity, including near
+    // a lossless DC endpoint. A sampled violation rejects a candidate
+    // immediately. Otherwise estimate a conservative gain for rescaling.
+    fn gain_bound(&self, unit: f64, verify: bool) -> Result<f64> {
         let n = self.ports();
         let direct: Vec<_> = self.direct.iter().map(|&v| C::new(v, 0.)).collect();
         let at_inf = sigma(&direct, n);
-        let unit = self.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
         if !at_inf.is_finite() || !unit.is_finite() {
             return Err(error("unrepresentable passive realization"));
         }
         let mut upper = at_inf;
         let mut sampled = at_inf;
+
         if unit > 0. {
             // Compactify [0,infinity] with u=w/(unit+w). A pole term becomes
             // R b (1-u)/d(u), d=-p+(p+j)u, with dimensionless p and b.
@@ -329,7 +333,9 @@ impl PassiveModel {
                 let w = p.im.abs().max(-p.re);
                 cuts.push(w / (1. + w));
             }
-            cuts.extend(self.hamiltonian_crossings(unit));
+            if !verify {
+                cuts.extend(self.hamiltonian_crossings(unit));
+            }
             cuts.sort_by(f64::total_cmp);
             cuts.dedup();
             let value = |u: f64| {
@@ -346,6 +352,9 @@ impl PassiveModel {
                 sampled = sampled.max(right);
                 let mut work = vec![(pair[0], pair[1], left, right, 0)];
                 while let Some((lo, hi, vl, vr, depth)) = work.pop() {
+                    if verify && sampled.max(upper) > GAIN_LIMIT {
+                        return Ok(sampled.max(upper));
+                    }
                     let du = hi - lo;
                     let curvature: f64 = terms
                         .iter()
@@ -363,9 +372,9 @@ impl PassiveModel {
                     if !bound.is_finite() {
                         return Err(error("unrepresentable passivity bound"));
                     }
-                    let target = upper.max(1.);
+                    let target = upper.max(GAIN_LIMIT);
                     if bound <= target
-                        || bound - vl.max(vr) <= 2e-5 * target
+                        || (!verify && bound - vl.max(vr) <= 2e-5 * target)
                         || depth == 48
                         || (hi + lo) * 0.5 == lo
                         || (hi + lo) * 0.5 == hi
@@ -386,22 +395,90 @@ impl PassiveModel {
         if !upper.is_finite() {
             return Err(error("nonfinite scattering gain"));
         }
-        if upper > 1.
-            && (sampled > 1. + 64. * f64::EPSILON
-                || upper > 1. + 2e-5
-                || !super::modal_bound::bounded(self, unit))
+        // The chord error can be positive even for a lossless all-pass.
+        // Never allow a polynomial certificate to override a sampled peak.
+        if !verify
+            && sampled <= GAIN_LIMIT
+            && upper > GAIN_LIMIT
+            && upper <= 1. + 2e-5
+            && super::modal_bound::bounded(self, unit)
         {
-            self.scale = (1. - 64. * f64::EPSILON) / upper;
-            for v in &mut self.direct {
-                *v *= self.scale;
-            }
-            for m in &mut self.modes {
-                for z in &mut m.residue {
-                    *z = *z * self.scale;
-                }
+            return Ok(GAIN_LIMIT);
+        }
+        Ok(upper)
+    }
+
+    fn scale_core(&mut self, scale: f64) {
+        self.scale = scale;
+        for v in &mut self.direct {
+            *v *= scale;
+        }
+        for m in &mut self.modes {
+            for z in &mut m.residue {
+                *z = *z * scale;
             }
         }
-        Ok(())
+    }
+
+    pub(super) fn enforce(&mut self, fitted_dc: Option<&[f64]>) -> Result<()> {
+        let unit = self.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
+        let upper = self.gain_bound(unit, false)?;
+        if upper <= GAIN_LIMIT {
+            return Ok(());
+        }
+        let core_dc = self.core(0.);
+        let dc = match fitted_dc {
+            Some(values) => values.iter().map(|&v| C::new(v, 0.)).collect(),
+            None => core_dc.clone(),
+        };
+        let margin = 1. - 64. * f64::EPSILON;
+        let scale = margin / upper;
+        if sigma(&dc, self.ports()) > GAIN_LIMIT {
+            // An active DC sample cannot be preserved.
+            self.scale_core(scale);
+            return Ok(());
+        }
+
+        // Start the low-pass a decade below the slowest pole. At and
+        // above that pole it passes at most 1/10 of the DC correction.
+        // Reserving b of gain reduces the scale by b/upper, increasing
+        // the residual norm by at most b since ||H(0)|| <= upper.
+        // Thus (||dc - scale * H(0)|| + b) / 10 <= b suffices.
+        const RATIO: f64 = 10.;
+        let correction = |core: &[C], alpha: f64| -> Vec<C> {
+            dc.iter()
+                .zip(core)
+                .map(|(d, h)| C::new(d.re - alpha * h.re, 0.))
+                .collect()
+        };
+        let budget = sigma(&correction(&core_dc, scale), self.ports()) / (RATIO - 1.);
+        self.scale_core((margin - budget) / upper);
+
+        // Use the realized residual so cancellation in the fitted
+        // coefficients does not leak through a high-impedance DC load.
+        let residual = correction(&self.core(0.), 1.);
+        if residual.iter().all(|z| z.re == 0.) {
+            return Ok(());
+        }
+        let slowest = self.modes.iter().map(|m| m.pole.abs()).fold(unit, f64::min);
+        let mut rate = slowest / RATIO;
+        self.modes.push(super::Mode {
+            pole: C::new(-rate, 0.),
+            residue: residual,
+        });
+        // Lower the corner until the full-band bound also certifies
+        // the transition back to the original DC matrix.
+        for _ in 0..20 {
+            if rate <= 0. {
+                break;
+            }
+            self.modes.last_mut().unwrap().pole.re = -rate;
+            if self.gain_bound(unit, true)? <= GAIN_LIMIT {
+                return Ok(());
+            }
+            rate /= RATIO;
+        }
+        Err(error("unresolved DC-preserving passivity correction"))
     }
 }
 
@@ -409,6 +486,32 @@ impl PassiveModel {
 mod tests {
     use super::*;
     use crate::passive::Mode;
+
+    #[test]
+    fn enforcing_a_multipole_three_port_keeps_dc_and_bounds_the_peak() -> Result<()> {
+        // A cyclic through connection with a lossless DC singular space,
+        // two real poles and an active high-frequency feedthrough.
+        let permutation = [0., 1., 0., 0., 0., 1., 1., 0., 0.];
+        for dc in [0.25, 1.] {
+            let make_mode = |rate: f64, gain: f64| Mode {
+                pole: C::new(-rate, 0.),
+                residue: permutation.map(|r| C::new(r * gain, 0.)).to_vec(),
+            };
+            let model = PassiveModel::from_modes(
+                vec![0.; 3],
+                permutation.map(|d| 1.25 * d).to_vec(),
+                vec![make_mode(1., -0.125), make_mode(10., dc - 1.125)],
+            )?;
+            assert!(model.passivity_scale() < 1.);
+            for (s, target) in model.scattering(0.).iter().zip(permutation) {
+                assert!((s.re - dc * target).abs() <= 4. * f64::EPSILON);
+            }
+            for i in -80..=80 {
+                assert!(sigma(&model.scattering(10_f64.powf(i as f64 / 10.)), 3) <= 1. + 1e-13);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn through_phase_can_break_passivity_of_a_rational_core() -> Result<()> {

@@ -563,6 +563,7 @@ pub struct FoundryDiodeModel {
     pub isr: f64,
     pub nr: f64,
     pub ik: f64,
+    pub ikr: f64,
     pub ikp: f64,
     pub rsw: Option<f64>,
     pub nbv: Option<f64>,
@@ -597,6 +598,7 @@ impl Default for FoundryDiodeModel {
             isr: 0.,
             nr: 2.,
             ik: 0.,
+            ikr: 0.,
             ikp: 0.,
             rsw: None,
             nbv: None,
@@ -683,6 +685,7 @@ impl FoundryDiodeModel {
                 .any(|x| !x.is_finite() || *x <= 0.)
             || [
                 self.ik,
+                self.ikr,
                 self.ikp,
                 model.rs,
                 self.rsw.unwrap_or(0.),
@@ -744,6 +747,7 @@ impl FoundryDiodeModel {
             isat,
             vt: n * vt,
             knee: self.ik * area,
+            reverse_knee: self.ikr * area,
             isr,
             vtr: self.nr * vt,
             avalanche: avalanche.filter(|_| area > 0.),
@@ -754,6 +758,7 @@ impl FoundryDiodeModel {
             isat: jsw,
             vt: ns * vt,
             knee: self.ikp * perimeter,
+            reverse_knee: 0.,
             isr: 0.,
             vtr: vt,
             avalanche: avalanche.filter(|_| jsw > 0.),
@@ -785,7 +790,7 @@ impl FoundryDiodeModel {
                 p
             } else {
                 let j = builder.private_node();
-                builder.diode_series_resistor(p, j, r, temp);
+                builder.series_resistor(p, j, r, temp);
                 j
             }
         };
@@ -799,10 +804,10 @@ impl FoundryDiodeModel {
         // SPICE adds a single numerical shunt per active foundry path.
         // A shared bottom and sidewall have one such path after RS.
         if !open {
-            builder.diode_gmin(j, n, cap.tt, 1.);
+            builder.diode_gmin(j, n, cap.tt);
         }
         if has_side && (open || js != j) {
-            builder.diode_gmin(js, n, side_cap.tt, 1.);
+            builder.diode_gmin(js, n, side_cap.tt);
         }
         // A shared pair has one flicker source, but still stamps each
         // junction's charge, conduction and shot noise independently.
@@ -886,6 +891,7 @@ struct JunctionLaw {
     isat: f64,
     vt: f64,
     knee: f64,
+    reverse_knee: f64,
     isr: f64,
     vtr: f64,
     avalanche: Option<Avalanche>,
@@ -895,9 +901,16 @@ struct JunctionLaw {
 
 impl JunctionLaw {
     fn validate(&self) -> crate::Result<()> {
-        if ![self.isat, self.isr, self.knee, self.cap.vj, self.cap.m]
-            .iter()
-            .all(|v| v.is_finite())
+        if ![
+            self.isat,
+            self.isr,
+            self.knee,
+            self.reverse_knee,
+            self.cap.vj,
+            self.cap.m,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
             || (self.isr > 0. && (self.cap.vj <= 0. || self.cap.m < 0.))
             || self.avalanche.is_some_and(|a| !a.onset.is_finite())
         {
@@ -936,8 +949,11 @@ impl JunctionLaw {
                 g += generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom));
             }
         }
-        if self.knee > 0. && i > 1e-18 {
-            let s = (i / self.knee).sqrt();
+        // Both high-injection corrections have the same derivative with
+        // respect to signed junction current.
+        let knee = if i < 0. { self.reverse_knee } else { self.knee };
+        if knee > 0. && i.abs() > 1e-18 {
+            let s = (i.abs() / knee).sqrt();
             i /= 1. + s;
             g *= (1. + 0.5 * s) / (1. + s).powi(2);
         }
@@ -984,6 +1000,7 @@ impl DeviceEval for FoundryJunction {
             self.law.isat,
             self.law.vt,
             self.law.knee,
+            self.law.reverse_knee,
             self.law.isr,
             self.law.vtr,
             cap.cjo,

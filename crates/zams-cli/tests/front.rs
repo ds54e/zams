@@ -370,12 +370,7 @@ fn scs_spice_sources_resistances_and_measurements_match_spice() {
             format!("parameters gain=2\nV1 (in 0) vsource dc=1\nsimulator lang=spice\n{body}"),
         ] {
             deck.write("test.scs", &src);
-            let run = Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&deck.0)
-                .args(["dc", "--netlist", "test.scs"])
-                .args(args)
-                .output()
-                .unwrap();
+            let run = deck.run_netlist("test.scs", "dc", &args);
             let measurements = run.stderr.clone();
             assert_eq!(output(run), csv, "{src}");
             assert_eq!(measurements, log, "{src}");
@@ -417,11 +412,7 @@ drive (in 0) vsource dc=3
 load (in 0) resistor r=1k
 .DC Drive LIST 0 {high} {high / 2}",
     );
-    let run = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(&deck.0)
-        .args(["dc", "--netlist", "test.scs", "--probe", "v(in)"])
-        .output()
-        .unwrap();
+    let run = deck.run_netlist("test.scs", "dc", &["--probe", "v(in)"]);
     assert_eq!(output(run), "source_value,v(in)\n0,0\n1,1\n0.5,0.5\n");
 }
 
@@ -709,6 +700,60 @@ Rref outer 0 2k"
 }
 
 #[test]
+fn ticer_fan_51200_exports_identical_dspf_and_reports() {
+    use std::fmt::Write as _;
+    let mut input = String::from(".subckt fan\n");
+    for row in 0..800 {
+        input.push('+');
+        for p in row * 16..row * 16 + 16 {
+            write!(input, " p{p}").unwrap();
+        }
+        input.push('\n');
+    }
+    for p in 0..12_800 {
+        writeln!(
+            input,
+            "Ra{p} p{p} a{p} 1\nRb{p} a{p} b{p} 1\nRc{p} b{p} c{p} 1\nRd{p} c{p} hub 1"
+        )
+        .unwrap();
+        for name in ['p', 'a', 'b', 'c'] {
+            writeln!(input, "C{name}{p} {name}{p} 0 1f").unwrap();
+        }
+    }
+    input.push_str(".ends\n");
+    let deck = Deck::new(&input);
+    let run = |threads| {
+        let run = deck.run("rc", &["--reduce", "fan.dspf", "--threads", threads]);
+        assert!(
+            run.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report = output(run);
+        assert!(report.contains("eliminated=38400 "), "{report}");
+        (report, fs::read(deck.0.join("fan.dspf")).unwrap())
+    };
+    let serial = run("1");
+    for workers in ["4", "8"] {
+        assert!(run(workers) == serial, "{workers}T export differs from 1T");
+    }
+}
+
+#[test]
+fn inline_ticer_zero_elimination_notice_is_stderr_only() {
+    let deck = Deck::new("fixed ports\nVin in 0 1\nR1 in out 1\nC1 out 0 1p\n.tran 1p 5p\n.end");
+    let plain = output(deck.run("sim", &["--probe", "v(out)"]));
+    let run = deck.run("sim", &["--probe", "v(out)", "--rc-fmax", "1G"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(
+        stderr.matches("--rc-fmax eliminated 0 nodes").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(output(run), plain);
+}
+
+#[test]
 fn exact_reduction_keeps_unchanged_resistance_and_merges_ground_aliases() {
     let deck = Deck::new(
         ".subckt extracted a b
@@ -720,7 +765,10 @@ C2 gnd b 2p
 *|GROUND_NET Vss
 .ends",
     );
-    let report = output(deck.run("rc", &["--reduce", "exact.dspf", "--rtol", "0"]));
+    let run = deck.run("rc", &["--reduce", "exact.dspf", "--rtol", "0"]);
+    assert!(String::from_utf8_lossy(&run.stderr).contains("TICER eliminated 0 nodes"));
+    let report = output(run);
+    assert!(!report.contains("warning"));
     assert!(report.contains("eliminated=0 resistors=2 capacitors=1"));
     let file = fs::read_to_string(deck.0.join("exact.dspf")).unwrap();
     let mut branches = Vec::new();
@@ -1556,7 +1604,7 @@ R1 out 0 1k
     let last = csv.lines().last().unwrap().split(',').collect::<Vec<_>>();
     close(last[3].parse().unwrap(), 1e-3, 2e-6);
     close(last[2].parse().unwrap(), -1e-3, 2e-6);
-    assert!(output(d.run("sim", &["--probe", "v(out)"])).starts_with("time_s,v(out)\n"));
+    assert!(output(d.run("sim", &["--probe", "v(out)"])).starts_with("time_s,v(out),i(l1),i(vz)\n"));
 }
 
 #[test]
@@ -2040,20 +2088,8 @@ fn instance_pins_split_shared_net_and_survive_reduced_dspf_export() {
     let d=Deck::new("split\nVdrive metal 0 1\nXload metal 0 cell\nXother metal 0 cell\n.subckt cell A B\nRinside A B 1k\n.ends\n.end\n");
     // Two identical cells share the schematic net, but have different wire resistances.
     d.write("pins.spef","*SPEF \"IEEE 1481-1998\"\n*DELIMITER |\n*R_UNIT 1 KOHM\n*C_UNIT 1 FF\n*NAME_MAP\n*1 metal\n*2 Xload\n*3 Xother\n*PORTS\n*1 I\n*D_NET *1 1\n*CONN\n*P *1 I\n*I *2|A I\n*I *3|A I\n*CAP\n1 *1 1\n*RES\n1 *1 mid 0.5\n2 mid *2|A 0.5\n3 *1 *3|A 3\n*END\n");
-    let result = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(&d.0)
-        .args([
-            "rc",
-            "--netlist",
-            "pins.spef",
-            "--reduce",
-            "reduced.dspf",
-            "--fmax",
-            "1meg",
-        ])
-        .output()
-        .unwrap();
-    let report = output(result);
+    let args = ["--reduce", "reduced.dspf", "--fmax", "1meg"];
+    let report = output(d.run_netlist("pins.spef", "rc", &args));
     assert_eq!(report.matches("relative_delta_y=").count(), 4);
     assert!(report.contains("eliminated=1"));
     for file in ["pins.spef", "reduced.dspf"] {
@@ -2104,21 +2140,18 @@ fn reduction_preserves_formal_port_order_and_nonpassive_pivot() {
         "input.dspf",
         ".subckt extracted out\n+ in ; formal order\n*|NET aux 0\n*|I (pin X1 A B 0 0 0)\nRaux pin 0 1k\nR1 in mid 1\nR2 mid out 1\nC1 mid 0 1n\n.ends\n",
     );
-    let run = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(&d.0)
-        .args([
-            "rc",
-            "--netlist",
-            "input.dspf",
+    let run = d.run_netlist(
+        "input.dspf",
+        "rc",
+        &[
             "--reduce",
             "result.dspf",
             "--fmax",
             "1meg",
             "--rtol",
             "1e-5",
-        ])
-        .output()
-        .unwrap();
+        ],
+    );
     assert!(output(run).contains("eliminated=0"));
     assert!(fs::read_to_string(d.0.join("result.dspf"))
         .unwrap()
@@ -2322,6 +2355,7 @@ fn osdi_v5_loads_supported_strides_and_reports_rejected_abis() {
     for stride in [360, 368, 400] {
         build(&format!("-DSTRIDE={stride}"));
         let rows = output(inspect());
+        assert!(rows.contains("lifecycle unknown"), "{rows}");
         let count = if stride == 360 { 1 } else { 2 };
         assert_eq!(
             rows.matches(&format!(r#""0.5",{stride},1,false,"current""#))
@@ -6016,6 +6050,32 @@ fn port_gaussians_are_independent_and_replay_by_field() {
 }
 
 #[test]
+fn spice_scale_prefixes_accept_trailing_unit_letters() {
+    for (value, expected) in [
+        ("1um", 1e-6),
+        ("130nm", 130e-9),
+        ("1mm", 1e-3),
+        ("10pFarad", 10e-12),
+        ("1uHenry", 1e-6),
+    ] {
+        let deck = Deck::new(&format!(
+            "bare and parameterized sources in series
+.param w={value}
+V1 in 0 {value}
+V2 out in {{w}}
+.model n nmos level=1
+M1 in in 0 0 n w=1um l=1um
+C1 in 0 10pFarad
+L1 in load 1uHenry
+R1 load 0 1k"
+        ));
+        let csv = output(deck.run("dc", &["--probe", "v(out)"]));
+        let voltage = csv.lines().nth(1).unwrap().parse::<f64>().unwrap();
+        assert_eq!(voltage, 2. * expected, "{value}");
+    }
+}
+
+#[test]
 fn spice_mil_works_in_native_and_specialized_decks() {
     for expr in ["1MIL", "{dist}", "{max(dist, 1u)}"] {
         let deck = Deck::new(&format!("mil\n.param dist=1mil\nV1 out 0 {expr}"));
@@ -6127,13 +6187,7 @@ fn reduced_dspf_round_trips_dollar_names_and_pin_binding() {
     let deck = Deck::new("pins\nVdrive m$1 0 1\nR$load m$1 0 1k");
     deck.write("pins.spef", "*SPEF \"IEEE 1481-1998\"\n*DELIMITER :\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET m$1 1\n*CONN\n*P m$1 I\n*I R$load:1 I\n*CAP\n1 m$1 1\n*RES\n1 m$1 R$load:1 1000\n*END\n");
     for (src, dest) in [("pins.spef", "once.dspf"), ("once.dspf", "twice.dspf")] {
-        output(
-            Command::new(env!("CARGO_BIN_EXE_zams"))
-                .current_dir(&deck.0)
-                .args(["rc", "--netlist", src, "--reduce", dest])
-                .output()
-                .unwrap(),
-        );
+        output(deck.run_netlist(src, "rc", &["--reduce", dest]));
         let reduced = fs::read_to_string(deck.0.join(dest)).unwrap();
         assert!(reduced.contains(r"+ m\$1 r\$load:1"), "{reduced}");
         assert!(reduced.contains(r"*|I (r\$load:1 r\$load 1"), "{reduced}");
@@ -6340,21 +6394,7 @@ Bgne gne 0 V=v(cmd)!=(v(sense)>0.5)",
 }
 
 fn reduce_extraction(deck: &Deck, src: &str, dest: &str, threads: &str) -> String {
-    output(
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&deck.0)
-            .args([
-                "rc",
-                "--netlist",
-                src,
-                "--reduce",
-                dest,
-                "--threads",
-                threads,
-            ])
-            .output()
-            .unwrap(),
-    );
+    output(deck.run_netlist(src, "rc", &["--reduce", dest, "--threads", threads]));
     fs::read_to_string(deck.0.join(dest)).unwrap()
 }
 
@@ -6732,8 +6772,9 @@ fn unknown_options_fail_before_output_in_all_frontends() {
     ] {
         let run = Deck::new(src).run("dc", &["--probe", "v(n)"]);
         let err = String::from_utf8_lossy(&run.stderr);
+        assert!(err.contains(&format!("unknown .options name {key}")), "{err}");
         assert!(!run.status.success() && run.stdout.is_empty(), "{src}");
-        assert!(err.contains("unknown .options") && err.contains(key), "{err}");
+        if key != "rseries" {assert!(err.contains("test.sp:"),"{err}");}
     }
     let deck = Deck::new("selected\nV1 n 0 1\n.if 0\n.option bogus=2\n.endif\n.options TEMP=25 reltol=1e-5 abstol=1p vntol=1u method=trap");
     assert_eq!(output(deck.run("dc", &["--probe", "v(n)"])), "v(n)\n1\n");
@@ -7180,7 +7221,7 @@ L1 out 0 1u IC={-seed}
     };
     let serial = run("1");
     assert_eq!(serial, run("20"));
-    assert_eq!(serial.1.map(f64::from_bits), [1., 1., 0.]);
+    assert_eq!(serial.1.map(f64::from_bits), [1., 1., 1.]);
 }
 
 #[test]
@@ -7203,8 +7244,8 @@ R1 in 0 1k
     for (key, expected) in [
         ("low", 3.),
         ("mean", 6.),
-        ("early", 0.),
-        ("full", 5.),
+        ("early", 3.),
+        ("full", 6.5),
         ("power", (1000. - 27.) / 21_000.),
     ] {
         let prefix = format!("{key} = ");
@@ -9708,24 +9749,36 @@ X.2 p cell gain={scale}
 fn ic_release_precedes_the_first_print_and_measurement_interval() {
     // The floating capacitor holds 1 V across its terminals. The first
     // accepted step is 100 ps, well after the first print sample.
-    let d = Deck::new(
-        "clamp release
+    let circuit = "clamp release
 Ra a 0 1m
 Rb b 0 1meg
 C1 a b 1p
 .ic v(a)=1
 .tran 10n 40n 20p
 .meas tran initial find v(b) at=0
-.meas tran early find v(b) at=20p",
-    );
+.meas tran early find v(b) at=20p";
+    let d = Deck::new(circuit);
     let run = d.run("sim", &["--probe", "v(b)"]);
     let log = String::from_utf8_lossy(&run.stderr).into_owned();
-    let csv = output(run);
+    assert_eq!(run.status.code(), Some(1), "{log}");
+    assert!(log.contains("measurement initial did not resolve"), "{log}");
+    let csv = String::from_utf8(run.stdout).unwrap();
     let (t, v) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
     close(t.parse().unwrap(), 20e-12, 1e-25);
     let total = 1e6 + 1e-3;
     let expected = -1e6 / total * f64::exp(-20e-12 / (total * 1e-12));
     close(v.parse().unwrap(), expected, 1e-8);
+    let early = log
+        .lines()
+        .find_map(|s| s.strip_prefix("early = "))
+        .unwrap();
+    close(early.parse().unwrap(), expected, 1e-8);
+
+    // The initial clamp is measurable when the output includes time zero.
+    let full = Deck::new(&circuit.replace("40n 20p", "40n 0"));
+    let run = full.run("sim", &["--probe", "v(b)"]);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
     for (name, value) in [("initial", 0.), ("early", expected)] {
         let measured = log
             .lines()
@@ -9733,6 +9786,17 @@ C1 a b 1p
             .unwrap();
         close(measured.parse().unwrap(), value, 1e-8);
     }
+
+    // Omitting TSTART also retains the clamped initial bias.
+    let initial = Deck::new(&circuit.replace("40n 20p", "40n"));
+    let run = initial.run("sim", &["--probe", "v(b)"]);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    let measured = log
+        .lines()
+        .find_map(|s| s.strip_prefix("initial = "))
+        .unwrap();
+    close(measured.parse().unwrap(), 0., 1e-8);
 }
 
 #[cfg(unix)]
@@ -9827,6 +9891,23 @@ fn wnflag_only_accepts_zero_or_one_even_without_a_bin_lookup() {
 }
 
 #[test]
+fn level3_reverse_knee_matches_ngspice_and_scales_with_area() {
+    for area in [1., 2.] {
+        let deck = Deck::new(&format!(
+            "reverse knee
+V1 x 0 -0.5
+D1 x 0 j area={area}
+.model j d(level=3 js=1u ikr=4u)
+.end"
+        ));
+        let csv = output(deck.run("dc", &["--probe", "i(v1)"]));
+        let current = csv.lines().nth(1).unwrap().parse::<f64>().unwrap();
+        // ngspice-47, TEMP=TNOM=27 C, 0.5 V reverse bias.
+        close(current, area * 6.665638e-7, 1e-12);
+    }
+}
+
+#[test]
 fn level3_diode_rejects_active_fields_but_accepts_neutral_sky130_defaults() {
     let d = Deck::new("");
     let run = |params: &str, threads: &str| {
@@ -9855,8 +9936,14 @@ D1 a 0 well area=2 pj=3
         assert_eq!(output(result), baseline);
         assert_eq!(output(run("wm=2u lm=0 lp=1u wp=0", threads)), baseline);
     }
+    assert_eq!(output(run("IKR={1m+zero}", "1")), baseline);
+    for params in ["jtun=1p", "jtunsw=1p"] {
+        let active = output(run(params, "1"));
+        assert_ne!(active, baseline, "{params}");
+        assert_eq!(output(run(params, "20")), active);
+    }
     for (key, params) in [
-        ("ikr", "IKR={1m+zero}"),
+        ("ikr", "IKR={-1m+zero}"),
         ("tm1", "tm1=-1m"),
         ("tm2", "tm2=1u"),
         ("ttt1", "ttt1=1m"),
@@ -9864,8 +9951,6 @@ D1 a 0 well area=2 pj=3
         ("trise", "trise=5"),
         ("jt", "jt=1p"),
         ("jtsw", "jtsw=1p"),
-        ("jtun", "jtun=1p"),
-        ("jtunsw", "jtunsw=1p"),
         ("wm", "lm=1u wm=2u xom=10000"),
         ("lp", "wp=2u lp=1u xoi=10000"),
         ("xm", "wm=0 lm=0 xm=10n"),
@@ -11209,4 +11294,32 @@ fn dspf_ground_self_short_adds_no_branch() {
         deck.write("wire.dspf", &format!("{wire}\nR__zams_short_0 VSS 0 0"));
         assert_eq!(output(deck.run(analysis, &args)), expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pdk_inspect_binds_lifecycle_evidence_to_the_loaded_image() {
+    let deck = Deck::new("");
+    let lib = deck.0.join("mos.osdi");
+    compile_mock_mos(&lib);
+    let digest = zams_osdi::OsdiLibrary::file_sha256(&lib).unwrap();
+    let sidecar = lib.with_added_extension("lifecycle");
+    let inspect = || {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["pdk", "inspect", "--osdi"])
+            .arg(&lib)
+            .output()
+            .unwrap()
+    };
+    assert!(output(inspect()).contains("lifecycle unknown"));
+    let clean = zams_osdi::Lifecycle::scan(b"module m; analog I(p)<+V(p); endmodule");
+    std::fs::write(&sidecar, clean.receipt(&digest)).unwrap();
+    assert!(output(inspect()).contains("lifecycle free"));
+    std::fs::write(&sidecar, clean.receipt("wrong")).unwrap();
+    assert!(!inspect().status.success());
+    let hooks = zams_osdi::Lifecycle::scan(b"@(final_step)");
+    std::fs::write(sidecar, hooks.receipt(&digest)).unwrap();
+    let rejected = inspect();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("final_step"));
 }

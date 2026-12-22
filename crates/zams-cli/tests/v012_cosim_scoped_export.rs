@@ -112,7 +112,7 @@ fn default_scoped_vcd_packs_msb_first_and_keeps_each_event() {
         $scope module analog $end\n$var real 64 s2 \\v(out) $end\n$upscope $end\n\
         $scope module digital $end\n$var wire 3 s1 \\trial[2:0] $end\n\
         $var wire 1 s4 \\ready $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n\
-        #0\nb001 s1\n0s4\nr1.25e0 s2\n#125\nb0x1 s1\n#250\nb0xz s1\n\
+        #0\n0s4\nr1.25e0 s2\nb001 s1\n#125\nb0x1 s1\n#250\nb0xz s1\n\
         #500\nb1xz s1\nb0xz s1\n#1000\n1s4\n#2000\nr-5e-1 s2\n"
     );
     let clip = r.vcd(&[
@@ -267,10 +267,10 @@ fn a_repeated_pin_before_the_last_initial_bit_preserves_startup_edges() {
     )
     .unwrap();
     let vcd = r.vcd(&[]);
-    assert!(
-        vcd.contains("#0\nbxx0 s1\nbxx1 s1\nb0x1 s1\nb001 s1\n"),
-        "{vcd}"
-    );
+    // Scalar events retain both edges. The packed bus has one settled code.
+    let flat = r.vcd(&["--trace-layout", "flat"]);
+    assert!(flat.contains("#0\n0s1\n1s1\n"), "{flat}");
+    assert!(vcd.contains("#0\n0s4\nr1.25e0 s2\nb001 s1\n#125"), "{vcd}");
 }
 
 #[test]

@@ -38,8 +38,9 @@ fn match_key(name: &str) -> String {
 /// ordered nodes. Keep SV spelling and return all problems before committing
 /// any pins. Explicit bindings have already been removed by the caller.
 pub(crate) fn synthesize_auto_connect<'a>(
-    ports: &BTreeMap<String, usize>,
+    ports: &mut BTreeMap<String, usize>,
     nodes: impl IntoIterator<Item = &'a str>,
+    width_only: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     use zams_cli::quote_json;
 
@@ -54,10 +55,17 @@ pub(crate) fn synthesize_auto_connect<'a>(
     let mut result = BTreeMap::new();
     let mut issues = Vec::new();
     let mut claimed = BTreeMap::<&str, String>::new();
-    for (name, &width) in ports {
-        if ground(&match_key(name)) {
+    for (name, width) in ports {
+        let scalar = match_key(name);
+        if ground(&scalar) {
             continue;
         }
+        // Celox and Veryl emit [0:0] for both shapes. Prefer a scalar
+        // match (including an ambiguity) before trying the indexed aliases.
+        if width_only && *width == 1 && index.contains_key(&scalar) {
+            *width = 0;
+        }
+        let width = *width;
         let mut bits = Vec::new();
         for i in 0..width.max(1) {
             let port = if width == 0 {
@@ -140,6 +148,7 @@ impl Domain {
 
     fn apply(&self, e: &mut Electrical) -> Result<()> {
         e.set_vdd(&self.rails[0], self.volts);
+        e.fixed_return = 0.;
         e.rails[1].clone_from(&self.rails[1]);
         self.params.apply(e, true)
     }
@@ -179,6 +188,7 @@ impl Parameters {
                 e.ie.model.rz = r;
             }
         }
+        e.explicit_rz |= self.ie.sets_rz();
         e.ie = self.ie.apply(e.ie)?;
         e.ie.rise = self.rise.unwrap_or(e.ie.rise);
         e.ie.fall = self.fall.unwrap_or(e.ie.fall);
@@ -198,11 +208,15 @@ pub(super) struct Electrical {
     // An explicit "vdd" or "0" must survive auto inference just like any other name.
     mapped: [bool; 2],
     pub ie: IeParams,
+    explicit_rz: bool,
     pub strict_thresholds: bool,
     pub mixed_thresholds: bool,
     pub transfer: Transfer,
     pub module: Option<String>,
     pub supply: Option<Supply>,
+    // Both fixed rail voltages are relative to the named return. Overriding
+    // either rail must leave the other voltage unchanged.
+    pub fixed_return: f64,
     differential: Differential,
 }
 
@@ -216,17 +230,25 @@ impl Default for Electrical {
             bit_domains: Vec::new(),
             mapped: [false; 2],
             ie: IeParams::default(),
+            explicit_rz: false,
             strict_thresholds: false,
             mixed_thresholds: false,
             transfer: Transfer::default(),
             module: None,
             supply: None,
+            fixed_return: 0.,
             differential: Differential::default(),
         }
     }
 }
 
 impl Electrical {
+    pub(super) fn requires_release(&self) -> bool {
+        self.explicit_rz
+            || self.ie.r_off.is_some()
+            || self.ie.model.rz != IeParams::default().model.rz
+    }
+
     pub fn rails_for(&self, bit: usize) -> &[String; 2] {
         self.bit_rails.get(bit).unwrap_or(&self.rails)
     }
@@ -361,6 +383,7 @@ impl Settings {
             e.mapped[0] = true;
         }
         if let Some(ss) = &self.vss {
+            e.fixed_return = 0.;
             e.rails[1].clone_from(ss);
             e.mapped[1] = true;
         }
@@ -513,15 +536,12 @@ impl RealDrive {
         j.object(|key, j| {
             match (key, receiver.as_deref_mut()) {
                 ("port", Some(sense)) if udn => {
-                    let name = j.string()?;
-                    g_port = Some(format!("{name}__g"));
-                    j_port = Some(format!("{name}__j"));
-                    sense.port = Some(name);
+                    j.pin_name(&mut sense.port)?;
                 }
                 ("port", _) | ("v_out", Some(_)) if !udn => j.pin_name(&mut port)?,
                 ("r_port", _) | ("r_out", Some(_)) if !udn => j.pin_name(&mut r_port)?,
-                ("g_port", _) | ("g_out", Some(_)) if !udn => j.pin_name(&mut g_port)?,
-                ("j_port", _) | ("j_out", Some(_)) if !udn => j.pin_name(&mut j_port)?,
+                ("g_port", _) | ("g_out", Some(_)) => j.pin_name(&mut g_port)?,
+                ("j_port", _) | ("j_out", Some(_)) => j.pin_name(&mut j_port)?,
                 ("island", _) => island = Some(j.string()?),
                 ("node", _) if node.is_none() => node = Some(j.string()?),
                 ("nodes", Some(sense)) if udn && node.is_none() => {
@@ -548,8 +568,30 @@ impl RealDrive {
             }
             Ok(())
         })?;
-        if udn && g_port.is_none() {
-            return Err("io_udn requires port".into());
+        if let Some(sense) = receiver.filter(|_| udn) {
+            // V2 can carry a resolved Norton pair directly. A separate
+            // input for the sensed voltage is optional for drive-only RTL.
+            if let Some((g, j)) = sense.port.as_deref().and_then(|s| s.split_once(',')) {
+                if g_port.is_some() || j_port.is_some() {
+                    return Err("duplicate io_udn carrier names".into());
+                }
+                g_port = Some(g.trim().into());
+                j_port = Some(j.trim().into());
+                sense.port = None;
+            }
+            if g_port.is_some() || j_port.is_some() {
+                if g_port.is_none() || j_port.is_none() || sense.nodes.is_some() {
+                    return Err("io_udn carriers require g_port, j_port and a single node".into());
+                }
+                if sense.port.is_none() && sense.observer {
+                    return Err("io_udn observation requires a voltage input port".into());
+                }
+                sense.carriers = true;
+            } else {
+                let name = sense.port.as_ref().ok_or("io_udn requires port")?;
+                g_port = Some(format!("{name}__g"));
+                j_port = Some(format!("{name}__j"));
+            }
         }
         let source = match (port, r, r_port, g_port, j_port) {
             (Some(port), Some(resistance), None, None, None) => {
@@ -608,6 +650,8 @@ pub(super) struct RealSense {
 
 #[derive(Default, Clone)]
 struct SenseFields {
+    carriers: bool,
+    observer: bool,
     instance: Option<String>,
     nodes: Option<Vec<String>>,
     port: Option<String>,
@@ -621,6 +665,7 @@ struct SenseFields {
 
 impl SenseFields {
     fn observer_field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
+        self.observer = true;
         match key {
             "delta_abs" => self.delta_abs = Some(j.nonnegative()?),
             "delta_rel" => self.delta_rel = j.nonnegative()?,
@@ -687,17 +732,10 @@ impl RealSense {
     }
 }
 
-fn parse_pairs(j: &mut Json<'_>, udn: bool) -> Result<Vec<(RealDrive, RealSense)>> {
-    Ok(j.array(|j| expand_pair(j, udn))?
-        .into_iter()
-        .flatten()
-        .collect())
-}
-
-fn expand_pair(j: &mut Json<'_>, udn: bool) -> Result<Vec<(RealDrive, RealSense)>> {
+fn parse_pair(j: &mut Json<'_>, udn: bool) -> Result<(RealDrive, SenseFields)> {
     let mut fields = SenseFields::default();
     let drive = RealDrive::parse(j, Some(&mut fields), udn)?;
-    pair_nodes(drive, fields)
+    Ok((drive, fields))
 }
 
 fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDrive, RealSense)>> {
@@ -925,8 +963,8 @@ impl Map {
         let mut rules = BTreeMap::new();
         let mut split = Vec::new();
         let mut wires = Vec::new();
-        let mut real_pairs = Vec::new();
-        let mut udn_pairs = Vec::new();
+        let mut real_entries = Vec::new();
+        let mut udn_entries = Vec::new();
         let mut json = Json::new(src, "connect map");
         json.object(|key, j| {
             match key {
@@ -980,9 +1018,9 @@ impl Map {
                 "d2a" => map.d2a = j.array(Port::parse)?,
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
-                "io_real" => real_pairs = parse_pairs(j, false)?,
+                "io_real" => real_entries = j.array(|j| parse_pair(j, false))?,
                 "portable_udn" => map.portable_udn = j.boolean()?,
-                "io_udn" => udn_pairs = parse_pairs(j, true)?,
+                "io_udn" => udn_entries = j.array(|j| parse_pair(j, true))?,
                 "io" => split = j.array(|j| Split::parse(j, false))?,
                 "inout" => wires = j.array(|j| Split::parse(j, true))?,
                 "a2d" => map.a2d = j.array(Port::parse)?,
@@ -992,6 +1030,20 @@ impl Map {
         })?;
         if !json.rest().is_empty() {
             return Err("trailing data after connect map".into());
+        }
+        let mut udn_pairs = Vec::new();
+        let mut real_pairs = Vec::new();
+        for (drive, sense) in real_entries {
+            real_pairs.extend(pair_nodes(drive, sense)?);
+        }
+        for (drive, sense) in udn_entries {
+            if sense.carriers && sense.port.is_none() {
+                map.d2a_real.push(drive);
+            } else if sense.carriers {
+                real_pairs.extend(pair_nodes(drive, sense)?);
+            } else {
+                udn_pairs.extend(pair_nodes(drive, sense)?);
+            }
         }
         // Preserve array order within io, then inout, then inferred pads.
         split.extend(wires);
@@ -1127,7 +1179,8 @@ impl Map {
                 .iter()
                 .flat_map(|e| &e.nodes)
                 .map(String::as_str);
-            let matches = synthesize_auto_connect(&ports, nodes)?;
+            let width_only = map.controller.as_ref().is_some_and(|c| c.companion);
+            let matches = synthesize_auto_connect(&mut ports, nodes, width_only)?;
             for (name, nodes) in matches {
                 map.source.push_str(&format!("\0{name}={nodes:?}"));
                 map.auto_ports.insert(name.clone());
@@ -1214,7 +1267,7 @@ impl Map {
             .map(|p| (p, false))
             .chain(map.a2d.iter_mut().map(|p| (p, true)))
         {
-            if map.controller.is_some() && port.nodes.len() > 64 {
+            if map.controller.as_ref().is_some_and(|c| !c.wide_ports) && port.nodes.len() > 64 {
                 return Err(format!(
                     "COSIM-WIDTH: controller port {} has {} bits, expected 1..=64",
                     port.name,
@@ -1626,8 +1679,29 @@ mod tests {
     }
 
     #[test]
+    fn width_only_ports_prefer_scalars_and_reject_ambiguous_aliases() -> Result<()> {
+        let ports = BTreeMap::from([("a".into(), 1)]);
+        let mut runner = ports.clone();
+        let nodes = ["A", "a_0"];
+        assert_eq!(
+            synthesize_auto_connect(&mut runner, nodes, true)?["a"],
+            ["A"]
+        );
+        assert_eq!(runner["a"], 0);
+        assert_eq!(
+            synthesize_auto_connect(&mut ports.clone(), nodes, false)?["a"],
+            ["a_0"]
+        );
+        for aliases in [["a_0", "a[0]"], ["a", "A"]] {
+            let error = synthesize_auto_connect(&mut ports.clone(), aliases, true).unwrap_err();
+            assert!(error.to_string().contains("ambiguous"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn auto_connect_skips_ground_and_never_guesses_aliases() -> Result<()> {
-        let ports = BTreeMap::from([
+        let mut ports = BTreeMap::from([
             ("0".into(), 0),
             ("gNd".into(), 0),
             ("VSS".into(), 0),
@@ -1644,18 +1718,22 @@ mod tests {
             "q[0]",
             "sub.Din_0",
         ];
-        let bindings = synthesize_auto_connect(&ports, nodes)?;
+        let bindings = synthesize_auto_connect(&mut ports, nodes, false)?;
         assert_eq!(bindings.len(), 2);
         assert_eq!(bindings["Din_0"], ["DIN[0]"]);
         assert_eq!(bindings["Q"], ["q[0]", "q_1"]);
         for nodes in [["DIN[0]", "Din_0"], ["din_0", "DIN_0"]] {
-            let err = |ns: [&str; 2]| synthesize_auto_connect(&ports, ns).unwrap_err().to_string();
+            let mut err = |ns: [&str; 2]| {
+                synthesize_auto_connect(&mut ports, ns, false)
+                    .unwrap_err()
+                    .to_string()
+            };
             let diagnostic = err(nodes);
             assert_eq!(diagnostic, err([nodes[1], nodes[0]]));
             assert!(diagnostic.contains("ambiguous") && diagnostic.contains("unmatched"));
         }
-        let overlap = BTreeMap::from([("data".into(), 1), ("DATA_0".into(), 0)]);
-        assert!(synthesize_auto_connect(&overlap, ["data_0"])
+        let mut overlap = BTreeMap::from([("data".into(), 1), ("DATA_0".into(), 0)]);
+        assert!(synthesize_auto_connect(&mut overlap, ["data_0"], false)
             .unwrap_err()
             .to_string()
             .contains("also_claimed_by"));

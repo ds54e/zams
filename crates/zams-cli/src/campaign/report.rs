@@ -1,0 +1,285 @@
+//! Reduce only the requested prefix of each point, in ledger key order.
+use super::{CampaignFingerprint, Point, Result, Trial, TrialStatus};
+use crate::{
+    analysis::{
+        dcmatch, hb,
+        mc::summary::{statistics, Limit},
+        screening::campaign_rank::{RankSpec, RankStatus, Ranking},
+        Table,
+    },
+    front::DrawLedger,
+    quoted,
+};
+use std::fmt::Write;
+use zams_cli::campaign::LedgerReader;
+
+fn ranking(
+    point: &Point,
+    name: &str,
+    column: usize,
+    sigma: Option<f64>,
+    n: usize,
+) -> Result<Ranking> {
+    let Some(campaign_sigma) = sigma else {
+        return Ok(Ranking::unranked("no finite samples"));
+    };
+    let flags = &point.corner.flags;
+    let cmd = match flags["--analysis"].as_str() {
+        "dc" => "dcmatch",
+        "ac" => "acmatch",
+        _ => return Ok(Ranking::unranked("no transient scalar adjoint")),
+    };
+    if flags.get("--variation").is_some_and(|s| s == "process") {
+        return Ok(Ranking::unranked("process draws have no device owner"));
+    }
+    if column >= point.request.probe_count() {
+        return Ok(Ranking::unranked("no matching measurement adjoint"));
+    }
+    let ledger = DrawLedger::default();
+    let elaborate = |side: &DrawLedger| point.plan.frozen_trial(point.index, side);
+    let mut deck = elaborate(&ledger)?;
+    let spec = RankSpec {
+        spec_name: name.into(),
+        corner: point.corner.name.clone(),
+        campaign_sigma,
+        n_runs: n as u64,
+    };
+    let mut table = Table {
+        run: point.index,
+        campaign_rank: Some((spec, None)),
+        ..Default::default()
+    };
+    dcmatch::run(
+        &mut deck,
+        ledger,
+        dcmatch::Readout {
+            probe: name,
+            flags,
+            command: cmd,
+        },
+        &mut table,
+        1,
+        elaborate,
+    )?;
+    Ok(table
+        .campaign_rank
+        .and_then(|(_, last)| last)
+        .unwrap_or_else(|| Ranking::unranked("empty sweep")))
+}
+
+fn rank_json(result: Ranking, top: usize) -> String {
+    let status = match result.status {
+        RankStatus::Ranked => r#""status":"ranked""#.into(),
+        RankStatus::Unranked { reason } => {
+            format!(r#""status":"unranked","reason":{}"#, quoted(&reason))
+        }
+        RankStatus::Nonlinear {
+            adjoint_sigma,
+            campaign_sigma,
+            threshold,
+        } => format!(
+            r#""status":"nonlinear","adjoint_sigma":{adjoint_sigma},"campaign_sigma":{campaign_sigma},"threshold":{threshold}"#
+        ),
+    };
+    let rows = result.rows.iter().take(top).map(|row| {
+        let path = quoted(&row.device_path);
+        let share = row.signed_share;
+        let cumulative = row.cumulative_share;
+        let sigma = row.sigma_contribution;
+        format!(
+            r#"{{"device_path":{path},"signed_share":{share},"cumulative_share":{cumulative},"sigma_contribution":{sigma}}}"#
+        )
+    }).collect::<Vec<_>>();
+    format!(r#"{{{status},"devices":[{}]}}"#, rows.join(","))
+}
+
+struct Samples {
+    trials: u64,
+    failed: u64,
+    passed: u64,
+    specs: Vec<u64>,
+    columns: Vec<Vec<f64>>,
+}
+
+impl Samples {
+    fn new(width: usize, specs: usize) -> Self {
+        Self {
+            trials: 0,
+            failed: 0,
+            passed: 0,
+            specs: vec![0; specs],
+            columns: vec![Vec::new(); width],
+        }
+    }
+
+    fn record(&mut self, trial: &Trial, limits: &[Limit]) {
+        self.trials += 1;
+        if trial.status != TrialStatus::Ok {
+            self.failed += 1;
+            return;
+        }
+        let mut joint = true;
+        for (limit, passed) in limits.iter().zip(&mut self.specs) {
+            let pass = limit.passes(&trial.metric_bits);
+            *passed += u64::from(pass);
+            joint &= pass;
+        }
+        self.passed += u64::from(joint);
+        for (&bits, column) in trial.metric_bits.iter().zip(&mut self.columns) {
+            let v = f64::from_bits(bits);
+            if v.is_finite() {
+                column.push(v);
+            }
+        }
+    }
+
+    fn emit(
+        &mut self,
+        csv: &mut String,
+        point: Option<(usize, &Point)>,
+        names: &[String],
+        top: Option<usize>,
+    ) -> Result<String> {
+        let quote = |s: &str| hb::quoted(s, false);
+        let (mut json, prefix) = if let Some((index, p)) = point {
+            let corner = &p.corner.name;
+            let temp = p.temperature;
+            let axes = p
+                .overrides
+                .iter()
+                .map(|(k, v)| format!("{}:{v}", quoted(k)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let axes = format!("{{{axes}}}");
+            (
+                format!(
+                    r#""point_index":{index},"corner":{},"temperature":{temp},"overrides":{axes},"#,
+                    quoted(corner)
+                ),
+                format!("{index},{},{temp},{}", quote(corner), quote(&axes)),
+            )
+        } else {
+            (String::new(), "overall,,,".into())
+        };
+        let fraction = |n: u64| n as f64 / self.trials as f64;
+        let (runs, failed, passed, yield_fraction) =
+            (self.trials, self.failed, self.passed, fraction(self.passed));
+        let specs = self
+            .specs
+            .iter()
+            .map(|&n| format!(r#"{{"passed":{n},"yield":{}}}"#, fraction(n)))
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(json,
+            r#""trials":{runs},"solver_failures":{failed},"passed":{passed},"yield":{yield_fraction},"specs":[{specs}],"metrics":["#).unwrap();
+        for (i, (name, values)) in names.iter().zip(&mut self.columns).enumerate() {
+            let [mean, sigma, p05, p50, p95] = statistics(values);
+            let count = values.len();
+            if i != 0 {
+                json.push(',');
+            }
+            write!(json, r#"{{"name":{},"count":{count}"#, quoted(name)).unwrap();
+            write!(
+                csv,
+                "{prefix},{runs},{failed},{passed},{yield_fraction},{},{count}",
+                quote(name)
+            )
+            .unwrap();
+            for (key, value) in [
+                ("mean", mean),
+                ("sigma", sigma),
+                ("min", values.first().copied()),
+                ("max", values.last().copied()),
+                ("p05", p05),
+                ("p50", p50),
+                ("p95", p95),
+            ] {
+                csv.push(',');
+                if let Some(v) = value {
+                    write!(json, r#","{key}":{v}"#).unwrap();
+                    write!(csv, "{v}").unwrap();
+                } else {
+                    write!(json, r#","{key}":null"#).unwrap();
+                }
+            }
+            for &n in &self.specs {
+                write!(csv, ",{n},{}", fraction(n)).unwrap();
+            }
+            if let Some(k) = top {
+                csv.push(',');
+                if let Some((_, p)) = point {
+                    // The adjoint can be undefined even when every MC draw solved.
+                    let result = match ranking(p, name, i, sigma, count) {
+                        Ok(rank) => rank,
+                        Err(e) if super::fatal_error(e.as_ref()) => return Err(e),
+                        Err(e) => Ranking::unranked(e.to_string()),
+                    };
+                    let rank = rank_json(result, k);
+                    write!(json, r#","ranking":{rank}"#).unwrap();
+                    csv.push_str(&quote(&rank));
+                }
+            }
+            json.push('}');
+            csv.push('\n');
+        }
+        Ok(format!("{{{json}]}}"))
+    }
+}
+
+pub(super) fn render(
+    reader: &LedgerReader,
+    points: &[Point],
+    fp: &CampaignFingerprint,
+    runs: u64,
+    specs: &[String],
+    limits: &[Limit],
+    top: Option<u64>,
+) -> Result<(String, String)> {
+    let names = &fp.metric_names;
+    let top = top.map(|n| n as usize);
+    let mut csv = "point_index,corner,temperature,overrides,trials,solver_failures,passed,yield,metric,count,mean,sigma,min,max,p05,p50,p95".to_owned();
+    for i in 1..=specs.len() {
+        write!(csv, ",spec_{i}_passed,spec_{i}_yield").unwrap();
+    }
+    if top.is_some() {
+        csv.push_str(",ranking");
+    }
+    csv.push('\n');
+    let specs = specs
+        .iter()
+        .map(|s| quoted(s))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut json = format!(
+        r#"{{"schema_version":1,"schema":"zams.campaign/1","analysis":{},"seed":{},"variation":{},"runs":{runs},"specs":[{specs}],"points":["#,
+        quoted(&fp.analysis_kind),
+        fp.base_seed,
+        quoted(&fp.variation_mode)
+    );
+    let samples = || Samples::new(names.len(), limits.len());
+    let mut overall = samples();
+    let mut worst = (u64::MAX, 0);
+    let mut trials = reader
+        .collect_ordered()
+        .into_iter()
+        .filter(|row| row.trial_index < runs);
+    for (i, point) in points.iter().enumerate() {
+        let mut local = samples();
+        for run in 0..runs {
+            let row = trials
+                .next()
+                .filter(|row| row.point_index as usize == i && row.trial_index == run)
+                .ok_or("incomplete campaign ledger")?;
+            local.record(row.trial, limits);
+            overall.record(row.trial, limits);
+        }
+        worst = worst.min((local.passed, i));
+        if i != 0 {
+            json.push(',');
+        }
+        json.push_str(&local.emit(&mut csv, Some((i, point)), names, top)?);
+    }
+    let total = overall.emit(&mut csv, None, names, None)?;
+    writeln!(json, r#"],"overall":{total},"worst_point":{}}}"#, worst.1).unwrap();
+    Ok((csv, json))
+}

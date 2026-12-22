@@ -42,11 +42,9 @@ pub(super) fn bind(
         }
     }
     .to_ascii_lowercase();
-    let (owner, decl) = frames
-        .iter()
-        .rev()
-        .find_map(|f| f.declarations.get(&model).map(|&line| (f, line)))
-        .ok_or_else(|| format!("unknown W model {model}"))?;
+    let (index, decl) =
+        Frame::declaration(frames, &model).ok_or_else(|| format!("unknown W model {model}"))?;
+    let owner = &frames[index];
     let (kind, raw) = model_parts(split(&decl.text).1);
     let raw = raw
         .strip_prefix('(')

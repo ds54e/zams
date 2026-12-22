@@ -1,4 +1,5 @@
 //! Inspect the selected DUT and analog sub-instance ports before connecting them.
+pub(super) mod celox;
 mod hierarchy;
 pub(crate) mod inventory;
 mod legacy;
@@ -1275,6 +1276,10 @@ pub(super) fn infer<'a>(
         Ok(check_ports(words, top, &mapped, &BTreeMap::new(), false)?.inferred)
     };
     if let Some(controller) = controller {
+        if controller.companion && mapped.keys().any(|name| name.contains('.')) {
+            let path = controller.celox_source().ok_or("COSIM-ACMI-BACKEND: Celox and Veryl runners require top-level ports or a direct Celox SV stub in one file")?;
+            return infer(&tokens(&fs::read_to_string(path)?));
+        }
         return infer(&tokens(&controller.interface()?));
     }
     let backend = Backend::select(flags)?;
@@ -1305,9 +1310,49 @@ pub(super) fn validate(
                 };
                 reject_struct_conditionals(words, native_xezim)?;
             }
-            validate_ports(inputs, words, confirm_scales, top, map)
+            let validated = validate_ports(inputs, words, confirm_scales, top, map)?;
+            if matches!(backend, Backend::Verilator(_)) && map.v2 && map.udn == 0 {
+                // A two-state pin carries only aval. The explicit DPI adapter
+                // assigns the matching mask in the selected, preprocessed top.
+                let modules = hierarchy::modules(words);
+                let assigns = |mask| {
+                    modules.get(top).copied().flatten().is_some_and(|module| {
+                        module
+                            .windows(6)
+                            .any(|w| w == ["assign", "zams_dpi", ":", ":", mask, "="])
+                    })
+                };
+                if map.d2a.iter().any(|p| p.electrical.requires_release()) && !assigns("drive_bval")
+                {
+                    return Err("Verilator DPI two-state outputs cannot represent X/Z for rz or r_off. Assign zams_dpi::drive_bval in the top or use a four-state backend".into());
+                }
+                if map
+                    .a2d
+                    .iter()
+                    .any(|p| p.electrical.ie.policy == zams_solve::GuardPolicy::X)
+                    && !assigns("sense_four_state")
+                {
+                    return Err("Verilator DPI two-state inputs cannot represent x_policy=x. Assign zams_dpi::sense_four_state and consume sense_bval or use a four-state backend".into());
+                }
+            }
+            Ok(validated)
         },
     )
+}
+
+fn apply_edits(src: &str, mut original: Vec<(&str, String)>) -> Result<String> {
+    original.sort_unstable_by_key(|(token, _)| token.as_ptr());
+    let mut text = src.to_owned();
+    let mut limit = src.len();
+    for (token, replacement) in original.into_iter().rev() {
+        let offset = token.as_ptr() as usize - src.as_ptr() as usize;
+        if offset + token.len() > limit {
+            return Err("overlapping SV port edits".into());
+        }
+        text.replace_range(offset..offset + token.len(), &replacement);
+        limit = offset;
+    }
+    Ok(text)
 }
 
 fn validate_ports(
@@ -1347,7 +1392,7 @@ fn validate_ports(
     } else {
         // Only locate edits here. Directions were checked after preprocessing.
         mapped.retain(|_, entry| entry.0 == "inout");
-        let (index, mut original) = inputs
+        let (index, original) = inputs
             .iter()
             .enumerate()
             .find_map(|(index, src)| {
@@ -1359,18 +1404,7 @@ fn validate_ports(
                 format!("{code}: lowering requires literal pad declarations and drivers in the top source")
             })?;
         // Body edits and declarations may be interleaved across several pads.
-        original.sort_unstable_by_key(|(token, _)| token.as_ptr());
-        let src = &inputs[index];
-        let mut text = src.clone();
-        let mut limit = src.len();
-        for (token, replacement) in original.into_iter().rev() {
-            let offset = token.as_ptr() as usize - src.as_ptr() as usize;
-            if offset + token.len() > limit {
-                return Err("overlapping SV port edits".into());
-            }
-            text.replace_range(offset..offset + token.len(), &replacement);
-            limit = offset;
-        }
+        let text = apply_edits(&inputs[index], original)?;
         Some((index, text))
     };
     let delayed = untimed_delays(words, top);

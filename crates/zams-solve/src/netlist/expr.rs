@@ -1,5 +1,6 @@
 //! Numeric expressions and dependency resolution within a SPICE parameter scope.
-use super::{error, number, BTreeMap, Result};
+use super::{error, BTreeMap, Result};
+use crate::expr as core;
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -20,6 +21,13 @@ pub(super) struct Definitions {
 impl Definitions {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn append_locals(&mut self, locals: &mut Self) {
+        // A body .param replacing a formal is no longer a header default.
+        // Its self-references must still trigger the normal cycle check.
+        self.positions.retain(|name, _| !locals.contains_key(name));
+        self.expressions.append(&mut locals.expressions);
     }
 
     // An implicit M is an instance argument too. It can use an earlier
@@ -189,159 +197,93 @@ struct Parser<'a, F> {
 }
 
 impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
-    fn eat(&mut self, token: &str) -> bool {
-        self.rest = self.rest.trim_start();
-        if let Some(rest) = self.rest.strip_prefix(token) {
-            self.rest = rest;
-            true
+    fn parse(&mut self, min: u8, depth: usize) -> Result<Operand> {
+        if depth > MAX_EXPRESSION_DEPTH {
+            return Err(error(format!(
+                "parameter expression nesting exceeds maximum depth {MAX_EXPRESSION_DEPTH}"
+            )));
+        }
+        let mut lhs = if let Some((op, prec)) = core::prefix(&mut self.rest, min) {
+            self.parse(prec, depth + 1)?.map(core::unary(op).unwrap())
         } else {
-            false
-        }
-    }
-    fn expression(&mut self, depth: usize) -> Result<Operand> {
-        let mut v = self.conjunction(depth)?;
-        while self.eat("||") {
-            let active = self.active;
-            self.active = active && v == Some(0.);
-            let rhs = self.conjunction(depth)?;
-            self.active = active;
-            v = match v {
-                Some(0.) => rhs.map(|x| f64::from(x != 0.)),
-                Some(_) => Some(1.),
-                None => None,
+            self.atom(depth)?
+        };
+        // Retain the power-chain budget even though powers now fold in a loop.
+        let mut power_depth = depth;
+        while let Some((op, rhs_min)) = core::infix(&mut self.rest, min, false) {
+            power_depth = if matches!(op, "^" | "**") {
+                power_depth + 1
+            } else {
+                depth
             };
+            let active = self.active;
+            let skip = match op {
+                "&&" => lhs.is_none_or(|v| v == 0.),
+                "||" => lhs != Some(0.),
+                _ => false,
+            };
+            self.active &= !skip;
+            let rhs = self.parse(rhs_min, power_depth)?;
+            self.active = active;
+            if skip {
+                lhs = lhs.map(|x| f64::from(x != 0.));
+            } else {
+                if matches!(op, "/" | "%") && rhs == Some(0.) {
+                    return Err(error("division by zero in parameter expression"));
+                }
+                lhs = binary(lhs, rhs, core::binary(op).unwrap())?;
+            }
         }
-        if self.eat("?") {
-            return self.branches(v, ":", depth + 1);
+        if min == 0 && core::take(&mut self.rest, "?") {
+            return self.branches(lhs, ":", depth + 1);
         }
-        Ok(v)
+        Ok(lhs)
     }
 
     fn branches(&mut self, test: Operand, separator: &str, depth: usize) -> Result<Operand> {
         // With a deferred condition, defer both arms until the next visit.
         let active = self.active;
         self.active = active && test.is_some_and(|x| x != 0.);
-        let yes = self.expression(depth)?;
-        if !self.eat(separator) {
+        let yes = self.parse(0, depth)?;
+        if !core::take(&mut self.rest, separator) {
             return Err(error(format!(
                 "expression syntax: expected {separator} in conditional"
             )));
         }
         self.active = active && test == Some(0.);
-        let no = self.expression(depth)?;
+        let no = self.parse(0, depth)?;
         self.active = active;
         Ok(test.and_then(|x| if x != 0. { yes } else { no }))
     }
 
-    fn conjunction(&mut self, depth: usize) -> Result<Operand> {
-        let mut v = self.comparison(depth)?;
-        while self.eat("&&") {
-            let active = self.active;
-            self.active = active && v.is_some_and(|x| x != 0.);
-            let rhs = self.comparison(depth)?;
-            self.active = active;
-            v = match v {
-                Some(0.) => Some(0.),
-                Some(_) => rhs.map(|x| f64::from(x != 0.)),
-                None => None,
-            };
-        }
-        Ok(v)
-    }
-
-    fn comparison(&mut self, depth: usize) -> Result<Operand> {
-        let mut lhs = self.sum(depth)?;
-        loop {
-            let op: fn(f64, f64) -> bool = if self.eat("==") {
-                |a, b| a == b
-            } else if self.eat("!=") {
-                |a, b| a != b
-            } else if self.eat("<=") {
-                |a, b| a <= b
-            } else if self.eat(">=") {
-                |a, b| a >= b
-            } else if self.eat("<") {
-                |a, b| a < b
-            } else if self.eat(">") {
-                |a, b| a > b
-            } else {
-                return Ok(lhs);
-            };
-            lhs = binary(lhs, self.sum(depth)?, |a, b| f64::from(op(a, b)))?;
-        }
-    }
-    fn sum(&mut self, depth: usize) -> Result<Operand> {
-        let mut v = self.product(depth)?;
-        loop {
-            if self.eat("+") {
-                v = binary(v, self.product(depth)?, |a, b| a + b)?;
-            } else if self.eat("-") {
-                v = binary(v, self.product(depth)?, |a, b| a - b)?;
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-    fn product(&mut self, depth: usize) -> Result<Operand> {
-        let mut v = self.unary(depth)?;
-        loop {
-            if self.eat("*") {
-                v = binary(v, self.unary(depth)?, |a, b| a * b)?;
-            } else if self.eat("/") {
-                let divisor = self.unary(depth)?;
-                if divisor == Some(0.) {
-                    return Err(error("division by zero in parameter expression"));
-                }
-                v = binary(v, divisor, |a, b| a / b)?;
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-    fn unary(&mut self, depth: usize) -> Result<Operand> {
-        // Every descent, including a grouped sum or function argument, passes here.
-        if depth > MAX_EXPRESSION_DEPTH {
-            return Err(error(format!(
-                "parameter expression nesting exceeds maximum depth {MAX_EXPRESSION_DEPTH}"
-            )));
-        }
-        if self.eat("-") {
-            return Ok(self.unary(depth + 1)?.map(|v| -v));
-        }
-        if self.eat("+") {
-            return self.unary(depth + 1);
-        }
-        let v = self.atom(depth)?;
-        if self.eat("**") || self.eat("^") {
-            binary(v, self.unary(depth + 1)?, f64::powf)
-        } else {
-            Ok(v)
-        }
-    }
     fn function(&mut self, name: &str, depth: usize) -> Result<Operand> {
-        let first = self.expression(depth)?;
+        let first = self.parse(0, depth)?;
         let result = match name {
             "if" => {
-                if !self.eat(",") {
+                if !core::take(&mut self.rest, ",") {
                     return Err(error("expected if(condition, true, false)"));
                 }
                 self.branches(first, ",", depth)?
             }
-            "agauss" => {
-                // The GF180 nominal wrappers declare mismatch draws even when
-                // the multiplier is zero. Validate all arguments without sampling.
-                let mut mean = first;
-                for _ in 0..2 {
-                    if !self.eat(",") {
-                        return Err(error("expected agauss(mean, deviation, sigma)"));
+            "limit" | "agauss" => {
+                let mut next = || {
+                    if !core::take(&mut self.rest, ",") {
+                        return Err(error(format!("expected three arguments for {name}")));
                     }
-                    mean = self.expression(depth)?.and(mean);
-                }
-                if !self.active {
-                    None
-                } else {
+                    self.parse(0, depth)
+                };
+                let (b, c) = (next()?, next()?);
+                if name == "limit" {
+                    match (first, b, c) {
+                        (Some(x), Some(lo), Some(hi)) => Some(
+                            core::limit(x, lo, hi).ok_or_else(|| error("invalid limit bounds"))?,
+                        ),
+                        _ => None,
+                    }
+                } else if self.active {
+                    // Nominal GF180 wrappers validate all arguments without sampling.
                     match (self.lookup)("sw_stat_mismatch")? {
-                        Some(0.) => mean,
+                        Some(0.) => b.and(c).and(first),
                         None => None,
                         _ => {
                             return Err(error(
@@ -349,65 +291,31 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
                             ))
                         }
                     }
+                } else {
+                    None
                 }
             }
-            "limit" => {
-                if !self.eat(",") {
-                    return Err(error("expected limit(value, lower, upper)"));
-                }
-                let lo = self.expression(depth)?;
-                if !self.eat(",") {
-                    return Err(error("expected limit(value, lower, upper)"));
-                }
-                let hi = self.expression(depth)?;
-                match (first, lo, hi) {
-                    (Some(x), Some(lo), Some(hi)) if lo <= hi => Some(x.clamp(lo, hi)),
-                    (Some(_), Some(_), Some(_)) => return Err(error("invalid limit bounds")),
-                    _ => None,
-                }
-            }
-            "pwr" | "pwrs" | "pow" | "atan2" | "hypot" | "min" | "max" => {
-                let op: fn(f64, f64) -> f64 = match name {
-                    "pwr" => |x, y| x.abs().powf(y),
-                    "pwrs" => |x, y| x.abs().powf(y).copysign(x),
-                    "pow" => f64::powf,
-                    "atan2" => f64::atan2,
-                    "hypot" => f64::hypot,
-                    "min" => f64::min,
-                    _ => f64::max,
-                };
-                if !self.eat(",") {
-                    return Err(error(format!("expected second argument for {name}")));
-                }
-                let mut v = binary(first, self.expression(depth)?, op)?;
-                while matches!(name, "min" | "max") && self.eat(",") {
-                    v = binary(v, self.expression(depth)?, op)?;
+            _ if core::take(&mut self.rest, ",") => {
+                let op = core::binary(name)
+                    .ok_or_else(|| error(format!("unknown binary function {name}")))?;
+                let mut v = binary(first, self.parse(0, depth)?, op)?;
+                while matches!(name, "min" | "max") && core::take(&mut self.rest, ",") {
+                    v = binary(v, self.parse(0, depth)?, op)?;
                 }
                 v
             }
             _ => {
-                let op: fn(f64) -> f64 = match name {
-                    "sqrt" => f64::sqrt,
-                    "abs" => f64::abs,
-                    "sgn" => |x| if x == 0. { 0. } else { x.signum() },
-                    "int" => f64::trunc,
-                    "nint" => f64::round,
-                    "floor" => f64::floor,
-                    "ceil" => f64::ceil,
-                    "ln" | "log" => f64::ln,
-                    "log10" => f64::log10,
-                    "exp" => f64::exp,
-                    "sin" => f64::sin,
-                    "cos" => f64::cos,
-                    "tan" => f64::tan,
-                    "atan" => f64::atan,
-                    "tanh" => f64::tanh,
-                    _ => return Err(error(format!("unknown expression function {name}"))),
-                };
+                let op = core::unary(name)
+                    .ok_or_else(|| error(format!("unknown expression function {name}")))?;
+                if matches!(name, "ln" | "log" | "log10") && first.is_some_and(|x| x <= 0.) {
+                    return Err(error(format!(
+                        "non-finite parameter expression: {name} requires a positive argument"
+                    )));
+                }
                 first.map(|x| finite(op(x))).transpose()?
             }
         };
-        if !self.eat(")") {
+        if !core::take(&mut self.rest, ")") {
             return Err(error(format!(
                 "expression syntax: expected ) after {name} arguments"
             )));
@@ -416,26 +324,19 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
     }
     fn atom(&mut self, depth: usize) -> Result<Operand> {
         for (open, close) in [("(", ")"), ("{", "}"), ("'", "'")] {
-            if self.eat(open) {
-                let v = self.expression(depth + 1)?;
-                if !self.eat(close) {
+            if core::take(&mut self.rest, open) {
+                let v = self.parse(0, depth + 1)?;
+                if !core::take(&mut self.rest, close) {
                     return Err(error(format!("expression syntax: expected {close}")));
                 }
                 return Ok(v);
             }
         }
         let s = self.rest;
-        let bytes = s.as_bytes();
-        if bytes
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-        {
-            let n = bytes
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                .count();
+        if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            let n = core::identifier_len(s);
             self.rest = &s[n..];
-            if self.eat("(") {
+            if core::take(&mut self.rest, "(") {
                 return self.function(&s[..n].to_ascii_lowercase(), depth + 1);
             }
             if !self.active {
@@ -446,26 +347,14 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             }
             return (self.lookup)(&s[..n].to_ascii_lowercase());
         }
-        let mut n = bytes
-            .iter()
-            .take_while(|b| b.is_ascii_digit() || **b == b'.')
-            .count();
+        let n = core::numeric_token_len(s);
         if n == 0 {
             return Err(error(format!(
                 "expression syntax: expected operand near {s:?}"
             )));
         }
-        if matches!(bytes.get(n), Some(b'e' | b'E')) {
-            n += 1;
-            n += usize::from(matches!(bytes.get(n), Some(b'+' | b'-')));
-            n += bytes[n..].iter().take_while(|b| b.is_ascii_digit()).count();
-        }
-        n += bytes[n..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphabetic())
-            .count();
         self.rest = &s[n..];
-        let v = number(&s[..n])
+        let v = core::number(&s[..n])
             .map_err(|_| error(format!("expression syntax: invalid number {}", &s[..n])))?;
         self.active.then(|| finite(v)).transpose()
     }
@@ -476,7 +365,7 @@ fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Res
         lookup,
         active: true,
     };
-    let v = parser.expression(0)?;
+    let v = parser.parse(0, 0)?;
     if !parser.rest.is_empty() {
         return Err(error(format!("expression syntax near {:?}", parser.rest)));
     }
@@ -496,7 +385,6 @@ pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
     })
 }
 struct Resolver<'a> {
-    lexical: &'a ScopedValues,
     caller: &'a ScopedValues,
     defaults: &'a Definitions,
     overrides: &'a Definitions,
@@ -533,7 +421,9 @@ impl Resolver<'_> {
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
             let value = evaluate_partial(expr, |key| {
-                if override_expr.is_some() && !self.overrides.precedes(key, name) {
+                if (override_expr.is_some() && !self.overrides.precedes(key, name))
+                    || (key == name && self.defaults.positions.contains_key(name))
+                {
                     if let Some(v) = self.caller.get(key) {
                         return Ok(Some(v));
                     }
@@ -541,7 +431,7 @@ impl Resolver<'_> {
                 if let Some(&v) = self.values.get(key) {
                     return Ok(Some(v));
                 }
-                // Unresolved locals shadow lexical bindings. Only an edge
+                // Unresolved locals shadow inherited bindings. Only an edge
                 // to the current path is a cycle, not a queued sibling.
                 if let Some((key, _)) = self
                     .overrides
@@ -554,7 +444,7 @@ impl Resolver<'_> {
                     work.push(Work::Visit(key));
                     return Ok(None);
                 }
-                self.lexical
+                self.caller
                     .get(key)
                     .map(Some)
                     .ok_or_else(|| error(format!("undefined parameter {key}")))
@@ -601,7 +491,6 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
     let empty = ScopedValues::default();
     let overrides = Definitions::new();
     let mut resolver = Resolver {
-        lexical: &empty,
         caller: &empty,
         defaults,
         overrides: &overrides,
@@ -617,14 +506,12 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
 /// Earlier arguments shadow the caller in an override expression. Self and
 /// forward references still see the caller first, then the local definitions.
 pub(super) fn resolve(
-    lexical: &ScopedValues,
     caller: &ScopedValues,
     defaults: &Definitions,
     overrides: &Definitions,
     origins: &BTreeMap<String, super::SourceLine>,
 ) -> Result<ScopedValues> {
     let mut resolver = Resolver {
-        lexical,
         caller,
         defaults,
         overrides,
@@ -632,12 +519,24 @@ pub(super) fn resolve(
         origins: Some(origins),
     };
     resolver.visit(defaults.keys().chain(overrides.keys()).map(String::as_str))?;
-    Ok(lexical.child(resolver.values))
+    Ok(caller.child(resolver.values))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mil_literals_preserve_netlist_rounding() -> Result<()> {
+        let bits = |s: &str| evaluate(s, |_| unreachable!()).map(f64::to_bits);
+        assert_eq!(bits("3.0mil")?, ((3.0_f64 * 1e-5) * 2.54).to_bits());
+        for i in 1..=1000 {
+            let text = format!("{}.{}mil", i / 10, i % 10);
+            let scaled = format!("{i}e-6").parse::<f64>().unwrap();
+            assert_eq!(bits(&text)?, (scaled * 2.54).to_bits(), "{text}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn power_precedence_and_spice_functions() -> Result<()> {
@@ -646,8 +545,9 @@ mod tests {
             ("-x**2", -4.),
             ("(-x)^2", 4.),
             ("2^-2**2", 0.0625),
-            ("2**3^2", 512.),
-            ("2^3**2", 512.),
+            ("2**3^2", 64.),
+            ("2^3**2", 64.),
+            ("2^(3**2)", 512.),
             ("PWRS(-x,2)", -4.),
             ("pwr(-x,3)", 8.),
             ("pwrs(-4,.5)", -2.),
@@ -660,6 +560,10 @@ mod tests {
             ("max(1,min(5,x,7),-1)", 2.),
             ("int(-1.9)", -1.),
             ("nint(-1.5)", -2.),
+            ("nint(-2.5)", -2.),
+            ("round(-2.5)", -3.),
+            ("2^-3^2", 0.015625),
+            ("nint(2.5)", 2.),
             ("floor(-1.2)", -2.),
             ("ceil(-1.2)", -1.),
             ("atan2(1,0)", std::f64::consts::FRAC_PI_2),
@@ -790,7 +694,7 @@ mod tests {
         defs.insert("b".into(), "c**2".into());
         defs.insert("c".into(), "3".into());
         let empty = ScopedValues::default();
-        let values = resolve(&empty, &empty, &defs, &Definitions::new(), &BTreeMap::new())?;
+        let values = resolve(&empty, &defs, &Definitions::new(), &BTreeMap::new())?;
         assert_eq!(values.get("a"), Some(1.));
         assert_eq!(values.get("p0").unwrap().to_bits(), (-0.0f64).to_bits());
         assert_eq!(
@@ -819,13 +723,7 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for i in 0..1000 {
             let overrides = [("p0".into(), i.to_string())].into_iter().collect();
-            let child = resolve(
-                &parent,
-                &parent,
-                &Definitions::new(),
-                &overrides,
-                &BTreeMap::new(),
-            )?;
+            let child = resolve(&parent, &Definitions::new(), &overrides, &BTreeMap::new())?;
             let frame = child.0.as_ref().unwrap();
             assert!(Arc::ptr_eq(frame.parent.0.as_ref().unwrap(), root));
             assert_eq!(frame.local.len(), 1);

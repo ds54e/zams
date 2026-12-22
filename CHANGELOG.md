@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0] - 2026-12-23
+
+- **CLI and automation.** Added `zams compat` for deck validation, JSON reports for `wave summary` and `why --live`, and resumable `pvt mc` campaigns. The [v1.0 contract](docs/contract-v1.md) describes the CLI, data formats and runner protocol.
+- **Netlists and measurements.** Expanded Spectre, HSPICE and LTspice support. Unknown `.options` names now stop the run. Fixed AC sweep endpoints, nested DC measurements, transient branch-current output and accepted-grid waveform replay.
+- **Device accuracy.** Corrected MOS1 gate charge and sensitivities, BJT leakage scaling, and VBIC and HiCUM/L2 thermal routing and multiplicity. Transient and AC analyses support capacitance expressions with two-node voltages such as `v(1,2)` (#727).
+- **IHP SG13G2.** Unused `pspnqs103va`, `psp103tva`, `r3_cmc` and `mosvar` declarations now pass validation. Instances still require matching OSDI descriptors. Four-pin VBIC `Q` cards default to `sw_et=0` and warn when this default applies with `rth > 0`. Use `sw_et=1` or `selft=1` for self-heating. Raw OSDI `N` cards retain the model default.
+- **OSDI startup and replay.** Improved charge recovery at source and switch events and added deterministic OSDI 0.5 seeds. With node `.ic` and `uic`, internal nodes now follow their terminals before charge initialization. This invalidates older incremental cache entries. See [startup and thermal limits](docs/limits.md#transient-startup-and-thermal-limits).
+- **Solver and extraction.** Expanded sparse factor reuse and TICER reduction of R-C-R wires with shunt capacitance. Large reductions report the worst accepted pivot error alongside sampled verification.
+- **Co-simulation and output safety.** Runner discovery rejects unsupported protocol versions. JSON, waveform and checkpoint writers reject FIFOs, symlinks and colliding output paths.
+- **Verification.** Added RF and bipolar model checks, a [CMOS multiplier generator](scripts/gen_c6288.py), closed-loop SAR, PLL and LDO tests, 33 real-silicon workloads and ten analog sizing tasks. Updated the inverter-chain reference for the MOS1 gate-charge correction.
+
 ## [0.15.2] - 2026-12-22
 
 ### DC operating points and RC reduction

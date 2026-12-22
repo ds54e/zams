@@ -115,6 +115,8 @@ impl Model {
             return Ok(());
         }
         let count = d.base.num_noise_src;
+        // SAFETY: The descriptor owns count initialized type tags. array checks alignment and
+        // representable byte length.
         let types = unsafe { array(d.noise_source_type, count, "noise types")? };
         self.load_noise_params = d
             .load_noise_params

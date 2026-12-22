@@ -203,6 +203,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--sweep"
                     | "--sp"
                     | "--spectrum"
+                    | "--resume"
                     | "--no-clobber"
                     | "--no-wave"
                     | "--profile"
@@ -226,6 +227,14 @@ pub(crate) fn parse_flags_with_inputs(
             args.next()
                 .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-h")
                 .ok_or_else(|| format!("missing value for {flag}"))?
+        };
+        // Resolve once so input tracking and the RC reader agree on the
+        // physical file. CLI operands are relative to the invocation directory.
+        let value = if matches!(flag.as_str(), "--netlist" | "--parasitics") && value.contains('\\')
+        {
+            crate::cards::deck_name(Path::new("."), &value).into_owned()
+        } else {
+            value
         };
         if matches!(flag.as_str(), "--set" | "--temp" | "--osdi") {
             collect_override(&mut flags, flag, &value)?;

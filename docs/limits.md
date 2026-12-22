@@ -12,18 +12,20 @@
 | `.tran exceeds point limit` | Stop divided by step exceeds 100 million | For a 200 µs stop use `.tran 2p 200u` or shorten the interval |
 | `checkpointed adjoint does not support --preset mx` | Unsupported sensitivity preset | Rerun `sens` with `--preset cx` |
 | `checkpointed adjoint requires memoryless OSDI devices` | Native state cannot replay | Remove the checkpoint budget and check full-tape eligibility on the same grid |
-| `incompatible charge and algebraic constraints` | Forced initial conditions conflict with ideal drives | On foundry rings remove `.ic` and `uic` and apply the pulse below |
+| `incompatible charge and algebraic constraints` | Forced initial conditions conflict with ideal drives | Check for conflicting voltages. If a ring still fails, try the [pulse below](#transient-ic-and-uic-on-foundry-osdi-mos-circuits) |
 | `underdetermined jump state` | Startup leaves unconstrained storage | Check DC paths with `zams why --netlist ring.sp --analysis jump` and remove forced startup |
 | `Newton iteration limit` | Nonlinear solve failed | Run `zams why --netlist ring.sp --live` and inspect the reported sources |
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
-Transients starting from `.ic` or `uic` on foundry OSDI MOS decks with an
-ideal voltage supply can fail with `"incompatible charge and algebraic
-constraints"`, `"underdetermined jump state"` or `"Newton iteration limit"`
-(the `i(vdd)` column named in the diagnostic is not the cause). For ring
-oscillators, omit `.ic` and `uic` and start the ring with a short current pulse
-instead (for example `Ik n0 0 PULSE(0 50u 10p 1p 1p 50p 1)`).
+Zams v0.16.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
+and refines failed jumps for floating or weakly grounded charge groups.
+The [startup tests](../crates/zams-solve/tests/v0160_ic_osdi_jump.rs) cover
+loaded and capless rings, coupled nodes and latches. If a jump needs local
+charge recovery, the adjoint solver reports an unsupported jump.
+
+For a ring that still fails to start, remove `.ic` and `uic` and inject a
+short current pulse such as `Ik n0 0 PULSE(0 50u 10p 1p 1p 50p 1)`.
 
 ## Pre-allocation point limits
 
@@ -36,6 +38,83 @@ The CLI checks sweep sizes before allocating the corresponding grids.
 - The `.tran` limit is `100_000_000` points, measured as stop time divided
   by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
   The CLI rejects `.tran 1p 200u` before simulation.
+
+## TICER verification
+
+Through 512 signal ports, `zams pdk rc --reduce` compares all entries of the
+port admittance matrix at 0.001, 0.01, 0.1 and 1 times `--fmax`. Ground
+does not count as a signal port.
+
+Above 512 ports, `verification=sampled16` means that 16 fixed voltage
+probes estimate the **accumulated** error at those four frequencies.
+For positive `--rtol`, each approximate pivot also has to pass an exact
+complex star (Schur complement) check at `--fmax`. It checks mutual
+entries against both endpoint diagonals and checks each total diagonal
+change. The per-frequency lines report global estimates.
+`max_relative_error` includes the larger of the worst probe estimate
+and the worst accepted pivot error. The probes can miss combinations
+of errors, so this check cannot certify every entry of the final matrix.
+
+<a id="osdi-transient-and-thermal-limits-in-v0160"></a>
+
+## Transient startup and thermal limits
+
+With `.tran ... uic` or `--uic`, Zams holds the declared terminal voltages
+and solves the static equations for each OSDI device's private nodes before
+computing charge. Explicit internal conditions such as `.ic v(n1.inner)=0.25`
+take precedence. Thermal nodes start at ambient unless explicitly initialized.
+Islands with no static path to a held node keep their initial values.
+
+When at least one node has a nonzero initial voltage, OSDI startup also
+uses the time-zero waveform values of independent voltage sources to
+initialize undeclared terminals connected to ground through one or more
+such sources. A floating source chain fixes only voltage differences.
+Specify its terminal voltages in `.ic` to set the local bias. With no node
+`.ic` or all-zero node conditions, startup skips this step and the local
+solve, including when a capacitor has an `ic=` override.
+
+This intentionally changes early samples relative to ngspice-47 `uic`.
+For OSDI comparisons, specify every external node in `.ic` and omit `uic`
+in ngspice so DC establishes the internal bias. On the unloaded IHP ring,
+ngspice-47 `uic` reads 0.786 V at 5 fs on a node initialized to 1.2 V.
+The DC-clamped run reads 1.2 V. Waveforms can differ by up to 706 mV.
+
+If a device's local solve fails, including a model abort at a trial voltage,
+Zams keeps its declared state and warns. If charge sampling or the first
+charge projection fails after biasing, Zams retries once from the original
+state and names the affected instances. Four-terminal VBIC can require this
+fallback. Errors on the retry propagate. A restart retains the saved state.
+
+The API's transient adjoint treats the `uic` starting bias as fixed. It does
+not differentiate through the C-3 local bias solve, so sensitivities can
+omit a model parameter's effect on the initial state. The CLI rejects
+`uic` with transient sensitivity.
+
+- **Backward Euler with switches.** Some voltage-controlled switch decks
+  still fail to converge with `--method be`, with TRAL enabled or disabled.
+  Try another integration method and check the switching waveform.
+- **Built-in devices with `uic`.** Internal bias initialization applies only
+  to OSDI devices. For a built-in diode with `rs=100` and `.ic v(c)=1.0`,
+  the voltage at 1 ps can be 1.25 V with `uic` versus 1.04 V with clamped
+  DC. Omit `uic` when the internal bias must follow the specified voltages.
+- **First step with `uic`.** If Newton fails after repeated step cuts, the
+  adaptive solver can retry the largest previously converged backward Euler
+  step once without the local truncation error (LTE) check. An LTE rejection
+  alone never triggers recovery. This recovers the discharge and ring
+  oscillator tests while preserving LTE accuracy on passive RC and LC
+  circuits. An inverter can accept a tiny first step inside the
+  access-resistance boundary layer and fail on a later step, when this
+  recovery is no longer available.
+
+**Thermal accuracy.** The solver scales energy errors by heat capacity
+from the thermal Jacobian. BSIM-CMG and BSIM-BULK transients can still
+require extra steps.
+
+**VBIC self-heating.** A four-pin VBIC `Q` card without an explicit
+self-heating setting defaults to `sw_et=0`. Zams warns when the model
+specifies `rth > 0` and this default applies. Set `sw_et=1` or `selft=1`
+to request self-heating. An `N` card passes the raw OSDI settings through
+and preserves the model's own default.
 
 ## Transient charge tolerance
 
@@ -89,12 +168,28 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 - The Berkeley BSIM4 adapter supports quasi-static operation. It lacks
   non-quasi-static support. The SKY130 test library covers the two 1.8 V MOS
   families used by the corpus.
-- The [OSDI loader](../crates/zams-osdi/src/library.rs) supports OSDI
-  `0.3`, `0.4` (`352/360 B`), and byte-strided OSDI `0.5` descriptors
-  (`360/368/376/400 B`). Modules requesting unsupported behavioral or
-  time-discontinuity features (`HIDDEN_STATE`, `INITIAL_STEP`, `FINAL_STEP`,
-  `absdelay`, `transition`, or `discontinuity`) fail closed.
-  The loader also rejects unknown module flags.
+- **[OSDI compatibility](../crates/zams-osdi/src/library.rs)** includes 0.3, 0.4 (352 / 360 B) and byte-strided 0.5
+  descriptors (360 / 368 / 376 / 400 B). Hidden state requires a 0.5
+  accept callback. Transient initialization delivers the requested
+  `initial_step` once at the solved time-zero bias with `ANALYSIS_IC`.
+  Both `zams sim` and `zams cosim` deliver `final_step` at the transient stop.
+  Rust callers use `Simulator::finish_transient()` after the last communication
+  interval or `AnalogSolverBridge::finish_transient()` after sealing the stop.
+  The 400-byte descriptor can post piecewise-linear transitions and signal
+  discontinuities. The optional `RET_FLAG_STOP_STEP` hint (bit 4) marks an
+  integration corner for event models. The standard `$stop` terminates the run.
+  Transient `absdelay` uses linear interpolation of accepted samples and
+  schedules their delayed arrivals. Time-dependent inputs still need a
+  suitable step bound or an explicit source edge to resolve changes.
+  DC uses the steady-state value. AC, noise sweeps, XF, PZ and harmonic
+  balance reject OSDI models that declare `absdelay` because their delay
+  phase is unsupported.
+  Some compilers omit lifecycle flags. Zams records source scan results in
+  a digest-bound `.osdi.lifecycle` sidecar for compiled VA. The scan cannot
+  resolve arbitrary macros or includes. `pdk inspect` reports `lifecycle unknown`
+  for inconclusive scans and prebuilt libraries without provenance. These
+  libraries can load and may execute unreported hooks during qualification
+  or Newton trials. Use only trusted models with independently verified behavior.
 - Periodic noise defaults to white sources. Enable flicker noise with
   `flicker=yes` on `.pnoise` or `.hbnoise`. For a LAPLACE pole at the
   origin, provide feedback that yields a regular DC operating point. Lossy
@@ -112,11 +207,20 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 
 The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and default to
 `ZAMS_COSIM_RUNNER_V2`. V2 supports four-state logic (`0/1/X/Z`),
-`wreal`/`real` ports and Norton UDN (`norton_net`) contributions. Celox supports
-wide packed ports. Veryl limits each port to 64 bits. Legacy
+wide packed ports (Celox; the standalone Veryl runner retains a 64-bit per-port
+limit), `wreal`/`real` ports and Norton contributions carried as a conductance
+and current pair. Veryl uses packed binary64 carriers. The Celox SV adapter
+also handles one direct scalar Norton driver per pad and direct scalar
+analog stubs in a single source file. See the [binding examples](cosim.md#runner-protocol-and-backend-parity).
+Legacy
 `--protocol-version 1` restricts ports to 1–64-bit two-state logic and rejects
 sampled X/Z. Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
 features.
+
+Verilator DPI pins are two-state. Native X and Z drives can collapse to zero.
+Schema v2 release impedances and X sensing require the corresponding
+[explicit DPI masks](cosim.md#choose-a-digital-backend) or a
+four-state backend.
 
 Celox [preprocesses SystemVerilog](cosim.md#preprocess-systemverilog-with-celox)
 in source order. Use `-I` for include directories, `-D` for macro definitions

@@ -32,17 +32,10 @@ pub(super) fn instance_override(
     frames: &[Frame<'_, '_>],
     seed: DrawKey,
 ) -> Result<Option<(usize, String, SpiceLine)>> {
-    let end = fields
-        .windows(2)
-        .position(|w| w[1] == "=")
-        .unwrap_or(fields.len());
+    let end = split_assignments(fields).0.len();
     let find = |i: usize| {
         let name = fields[i].to_ascii_lowercase();
-        let (index, line) = frames
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, f)| f.declarations.get(&name).map(|line| (i, *line)))?;
+        let (index, line) = Frame::declaration(frames, &name)?;
         model_parts(split(&line.text).1)
             .0
             .eq_ignore_ascii_case("c")

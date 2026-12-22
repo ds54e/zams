@@ -162,7 +162,8 @@ pub(in crate::cosim) struct Peer {
     // Fields drop in order. Reap the simulator before deleting its working directory.
     child: Simulator,
     reader: File,
-    _dir: Scratch,
+    dir: Scratch,
+    capture_stdout: bool,
 }
 
 impl Peer {
@@ -201,8 +202,14 @@ impl Peer {
         if mute {
             mute_stdout(&mut command)?;
         }
+        let capture_stdout = runner.xezim && !isolated;
         if isolated {
             command.stdout(Stdio::null());
+        } else if capture_stdout {
+            // VPI frames travel over the socket. Stage Xezim's separate
+            // output with the trial so it goes through the same DUT filter
+            // as SV mode without blocking a peer that fills a stdout pipe.
+            command.stdout(File::create(dir.0.join("stdout"))?);
         }
         let mut child = Simulator(
             command
@@ -214,7 +221,8 @@ impl Peer {
         Ok(Self {
             child,
             reader,
-            _dir: dir,
+            dir,
+            capture_stdout,
         })
     }
 
@@ -247,6 +255,25 @@ impl Peer {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.0.try_wait()? {
+                if self.capture_stdout {
+                    let mut output = BufReader::new(File::open(self.dir.0.join("stdout"))?);
+                    let mut bytes = Vec::new();
+                    let mut continued = false;
+                    loop {
+                        bytes.clear();
+                        if output.by_ref().take(8192).read_until(b'\n', &mut bytes)? == 0 {
+                            break;
+                        }
+                        let complete = bytes.ends_with(b"\n");
+                        let text = if continued || !complete {
+                            PeerOutput::Chunk(&bytes)
+                        } else {
+                            PeerOutput::Text(&bytes)
+                        };
+                        handle(text, &mut None)?;
+                        continued = !complete;
+                    }
+                }
                 if !status.success() {
                     return Err(format!("SV simulation exited with {status}").into());
                 }

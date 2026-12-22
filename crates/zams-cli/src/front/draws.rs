@@ -62,26 +62,14 @@ impl<'a> DrawKey<'a> {
     }
 
     pub(crate) fn gaussian(self, counter: u64) -> f64 {
-        if self.1.is_some() {
-            return self.indexed(counter).frozen_value().unwrap();
+        if let Some(ledger) = self.1 {
+            return ledger.record(self.indexed(counter).0, DrawKind::Expression);
         }
         crate::analysis::normal_at(self.0, counter)
     }
 
     pub(crate) fn frozen_value(self) -> Option<f64> {
-        let ledger = self.1?;
-        ledger
-            .sites
-            .borrow_mut()
-            .labels
-            .entry(self.0)
-            .or_insert_with(|| ledger.names.borrow()[&self.0].clone());
-        Some(
-            ledger
-                .shift
-                .filter(|(key, _)| *key == self.0)
-                .map_or(0., |(_, z)| z),
-        )
+        Some(self.1?.record(self.0, DrawKind::Statistic))
     }
 
     pub(crate) fn correlate(self, other: Self, cc: f64) {
@@ -95,12 +83,26 @@ impl<'a> DrawKey<'a> {
     }
 }
 
+enum DrawKind {
+    Expression,
+    Statistic,
+}
+
+// Keep the raw key fields separate from the display label. A single field
+// may contain an entire hierarchical path, including literal dots.
+struct DrawName {
+    label: String,
+    field: String,
+    root: u64,
+    parent: u64,
+}
+
 /// Owned by one elaboration. All references to a sampled parameter see the
 /// same standardized coordinate, including re-evaluation during elaboration.
 #[derive(Default)]
 pub(crate) struct DrawLedger {
     shift: Option<(u64, f64)>,
-    names: RefCell<BTreeMap<u64, String>>,
+    names: RefCell<BTreeMap<u64, DrawName>>,
     sites: RefCell<DrawSites>,
 }
 
@@ -118,18 +120,51 @@ impl DrawLedger {
         self.sites.borrow().labels.is_empty()
     }
 
+    fn record(&self, key: u64, kind: DrawKind) -> f64 {
+        let mut sites = self.sites.borrow_mut();
+        if let std::collections::btree_map::Entry::Vacant(entry) = sites.labels.entry(key) {
+            let names = self.names.borrow();
+            let site = &names[&key];
+            let root = &names[&site.root].field;
+            // SPICE expressions start with the instance or declaring scope.
+            // Spectre keys are (mismatch, path, parameter) or (process, parameter).
+            let owner = match kind {
+                DrawKind::Expression => Some(root),
+                DrawKind::Statistic if root == "mismatch" => Some(&names[&site.parent].field),
+                DrawKind::Statistic => None,
+            };
+            entry.insert(site.label.clone());
+            if let Some(path) = owner.filter(|path| !path.is_empty()) {
+                sites.device_owner.insert(key, path.clone());
+            }
+        }
+        self.shift
+            .filter(|(id, _)| *id == key)
+            .map_or(0., |(_, z)| z)
+    }
+
     fn child(&self, parent: u64, key: u64, field: &str) {
         let mut names = self.names.borrow_mut();
         if !names.contains_key(&key) {
-            let parent = names.get(&parent).map_or("", String::as_str);
-            let label = if parent.is_empty() {
+            let (root, prefix) = names
+                .get(&parent)
+                .map_or((key, ""), |p| (p.root, p.label.as_str()));
+            let label = if prefix.is_empty() {
                 field.to_owned()
             } else if field.is_empty() {
-                parent.to_owned()
+                prefix.to_owned()
             } else {
-                format!("{parent}.{field}")
+                format!("{prefix}.{field}")
             };
-            names.insert(key, label);
+            names.insert(
+                key,
+                DrawName {
+                    label,
+                    field: field.to_owned(),
+                    root,
+                    parent,
+                },
+            );
         }
     }
 }
@@ -137,6 +172,8 @@ impl DrawLedger {
 #[derive(Default, PartialEq)]
 pub(crate) struct DrawSites {
     pub(crate) labels: BTreeMap<u64, String>,
+    // Sparse by draw key. Global and process draws have no owning device.
+    pub(crate) device_owner: BTreeMap<u64, String>,
     edges: BTreeMap<(u64, u64), f64>,
 }
 
@@ -158,4 +195,23 @@ impl DrawSites {
                 .collect()
         })
     }
+}
+
+#[test]
+fn identical_dotted_labels_retain_distinct_device_owners() {
+    let ledger = DrawLedger::default();
+    let seed = DrawKey::new(19, 7).frozen(&ledger);
+    let mismatch = seed.named("mismatch");
+    let a = mismatch.named("x.m").named("vt");
+    let b = mismatch.named("x").named("m.vt");
+    let global = mismatch.named("").named("x.m.vt");
+    for key in [a, b, global] {
+        assert_eq!(key.frozen_value(), Some(0.));
+    }
+    let sites = ledger.sites.borrow();
+    assert_eq!(sites.labels[&a.0], sites.labels[&b.0]);
+    assert_eq!(sites.labels[&a.0], sites.labels[&global.0]);
+    assert_eq!(sites.device_owner[&a.0], "x.m");
+    assert_eq!(sites.device_owner[&b.0], "x");
+    assert!(!sites.device_owner.contains_key(&global.0));
 }

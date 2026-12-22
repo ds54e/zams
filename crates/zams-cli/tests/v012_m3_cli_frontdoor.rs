@@ -91,7 +91,7 @@ fn public_help_is_exact_and_works_before_or_after_operands() {
         commands,
         [
             "demo", "sim", "op", "dc", "ac", "noise", "stb", "sens", "rf", "cosim", "mc",
-            "mismatch", "pvt", "check", "why", "wave", "pdk"
+            "mismatch", "pvt", "check", "compat", "why", "wave", "pdk"
         ]
     );
     let sim = b.run(&["sim", "--help"]);
@@ -170,7 +170,7 @@ fn summary_and_batch_fallback_are_distinct() {
     let report = envelope(&b.run(&["case.sp", "--json"]));
     assert_eq!(report["inputs"].array()[0].string(), "case.sp");
     let run = &report["runs"].array()[0];
-    assert_eq!(run["points"].number(), 10000.);
+    assert_eq!(run["points"].number(), 10001.);
     assert_eq!(run["measurements"]["last"].number(), 1.);
     assert!(!b.0.join("case.raw").exists());
     b.run(&["-b", "case.sp"]);
@@ -302,7 +302,7 @@ meas tran late find v(out) at=7n
     let report = envelope(&b.run(&["case.sp", "--json"]));
     let runs = report["runs"].array();
     assert_eq!(runs.len(), 2);
-    for (run, points, name) in [(&runs[0], 3., "early"), (&runs[1], 7., "late")] {
+    for (run, points, name) in [(&runs[0], 4., "early"), (&runs[1], 8., "late")] {
         assert_eq!(run["points"].number(), points);
         assert_eq!(run["measurements"][name].number(), 1.);
         assert!(matches!(&run["measurements"], json::Json::Object(map) if map.len()==1));

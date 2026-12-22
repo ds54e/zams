@@ -82,6 +82,13 @@ zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
 
 A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage on a fixed grid including DC initialization. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
 
+For SPICE level 1 MOS devices with `tox`, the CLI includes Meyer gate
+storage in the `.w`, `.l` and `.tox` derivatives for transient and AC
+analysis. Each row applies to one instance. The `.tox` derivative includes
+changes in process-derived channel parameters. To check a transient
+derivative by finite differences, keep the time grid fixed and refine
+the step near transitions between operating regions.
+
 For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src/checkpoint_sens.rs) uses positive finite real instance coordinates supported by the descriptor. Candidates are `w`, `l`, `m`, `$mfactor`, `mult` and explicitly set `nf`, `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, `sd`. Aliases share a column. Integer-only BSIM4 `nf` is excluded. This covers continuous geometry and multipliers on replayable devices. Check the reported rows before assuming an axis exists. Use cx/ax without UIC or startup clamps. See [checkpoint limits](limits.md#incremental-simulation-and-checkpoint-limits).
 
 ## Variation and yield

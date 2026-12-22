@@ -1,3 +1,5 @@
+#[path = "../probe_core/edge.rs"]
+mod edge;
 use super::{invalid, Bounds, Reader, Result};
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -54,21 +56,17 @@ impl<R: Read + Seek> Reader<R> {
                 let mut times = None;
                 for (i, pair) in values.windows(2).enumerate() {
                     let (a, b) = (pair[0], pair[1]);
-                    if !a.is_finite()
-                        || !b.is_finite()
-                        || !((a < level && level <= b) || (a > level && level >= b))
-                    {
+                    if !a.is_finite() || !b.is_finite() {
                         continue;
                     }
+                    let Some(direction) = edge::arrival(a, b, level) else {
+                        continue;
+                    };
                     if times.is_none() {
                         times = Some(self.samples(time, scan.clone())?);
                     }
                     let t = times.as_ref().unwrap();
-                    let f = if (b - a).is_finite() {
-                        (level - a) / (b - a)
-                    } else {
-                        (0.5 * level - 0.5 * a) / (0.5 * b - 0.5 * a)
-                    };
+                    let f = edge::fraction(a, b, level);
                     let at = if b == level {
                         t[i + 1]
                     } else if (t[i + 1] - t[i]).is_finite() {
@@ -76,7 +74,11 @@ impl<R: Read + Seek> Reader<R> {
                     } else {
                         (1. - f) * t[i] + f * t[i + 1]
                     };
-                    emit(scan.start + i as u64 + 1, at, a < level)?;
+                    emit(
+                        scan.start + i as u64 + 1,
+                        at,
+                        direction == edge::Direction::Rise,
+                    )?;
                 }
             }
             previous = bounds;

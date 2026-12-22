@@ -1,7 +1,10 @@
 mod dc;
 
 use super::{fields as tokens, input::Line, number, pwl, split};
-use crate::Result;
+use crate::{
+    front::parameters::{assignment_keys, split_assignments},
+    Result,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -28,15 +31,12 @@ pub(super) fn frequency_analysis(words: &[&str]) -> Option<usize> {
 pub(super) fn instance_parts<'a, 's>(
     tail: &'a [&'s str],
 ) -> Option<(&'a [&'s str], &'s str, &'a [&'s str])> {
-    let end = match tail {
-        [group, _, ..] if group.starts_with('(') => 2,
-        _ => tail
-            .windows(2)
-            .position(|w| w[1] == "=")
-            .unwrap_or(tail.len()),
+    let (pos, args) = match tail {
+        [group, _, ..] if group.starts_with('(') => tail.split_at(2),
+        _ => split_assignments(tail),
     };
-    let (master, pins) = tail[..end].split_last()?;
-    (!pins.is_empty()).then_some((pins, *master, &tail[end..]))
+    let (master, pins) = pos.split_last()?;
+    (!pins.is_empty()).then_some((pins, *master, args))
 }
 
 // Collect declarations before checking uses, including forward references.
@@ -151,21 +151,13 @@ pub(super) fn bind_ground_formals(lines: &mut [Line]) -> Result<Option<String>> 
         let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
         let ic_nodes;
         let pins = match words.as_slice() {
-            ["ic", args @ ..] if matches!(args, [_, "=", ..]) => {
-                ic_nodes = args
-                    .windows(2)
-                    .filter(|pair| pair[1] == "=")
-                    .map(|pair| pair[0])
+            ["ic" | "nodeset", args @ ..] if matches!(args, [_, "=", ..]) => {
+                ic_nodes = assignment_keys(args)
+                    .map(|(_, key)| key)
                     .collect::<Vec<_>>();
                 &ic_nodes[..]
             }
-            ["subckt", _, tail @ ..] => {
-                let end = tail
-                    .windows(2)
-                    .position(|w| w[1] == "=")
-                    .unwrap_or(tail.len());
-                &tail[..end]
-            }
+            ["subckt", _, tail @ ..] => split_assignments(tail).0,
             ["model" | "parameters" | "global", ..] => continue,
             [_, tail @ ..] if let Some((pins, _, _)) = instance_parts(tail) => pins,
             _ => continue,
@@ -195,7 +187,7 @@ pub(super) fn bind_ground_formals(lines: &mut [Line]) -> Result<Option<String>> 
     Ok(changed.then_some(alias))
 }
 
-fn primitive(master: &str) -> bool {
+pub(super) fn primitive(master: &str) -> bool {
     matches!(
         master,
         "resistor"
@@ -209,6 +201,10 @@ fn primitive(master: &str) -> bool {
             | "tline"
             | "mtline"
             | "nport"
+            | "vcvs"
+            | "vccs"
+            | "ccvs"
+            | "cccs"
             | "svcvs"
             | "svccs"
     )
@@ -222,11 +218,10 @@ fn model_family<'a>(words: &[&'a str]) -> Result<Option<&'a str>> {
     let Some(base) = crate::front::mos_family(name) else {
         return Ok(None);
     };
-    let bounded = super::parameter_fields(params)?.windows(2).any(|pair| {
-        pair[1] == "="
-            && crate::front::BIN_BOUNDS
-                .iter()
-                .any(|key| pair[0].eq_ignore_ascii_case(key))
+    let bounded = assignment_keys(&super::parameter_fields(params)?).any(|(_, name)| {
+        crate::front::BIN_BOUNDS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
     });
     Ok(bounded.then_some(base))
 }
@@ -419,14 +414,6 @@ impl SweepSources {
 // Only convert numeric literals. Parameter names (including embedded digits)
 // and quoted OSDI string parameters must reach the lexical evaluator intact.
 pub(super) fn expression(s: &str) -> Result<String> {
-    normalize(s, false)
-}
-
-pub(super) fn condition(s: &str) -> Result<String> {
-    normalize(s, true)
-}
-
-fn normalize(s: &str, condition: bool) -> Result<String> {
     let mut out = String::new();
     let mut rest = s;
     while !rest.is_empty() {
@@ -461,7 +448,7 @@ fn normalize(s: &str, condition: bool) -> Result<String> {
             }
             out.push_str(&format!("{:e}", number(&rest[..n])?));
             rest = &rest[n..];
-        } else if b"+-*/(){}, \t".contains(&first) || (condition && b"=!<>&|?:".contains(&first)) {
+        } else if b"+-*/(){}, \t=!<>&|?:".contains(&first) {
             out.push(char::from(first));
             rest = &rest[1..];
         } else {
@@ -491,10 +478,8 @@ impl Params {
     // OSDI aliases can name the same descriptor slot. Preserve the order of
     // the remaining assignments after consuming header fields or overrides.
     pub(super) fn in_order(mut self, fields: &[&str]) -> Result<Vec<(String, String)>> {
-        let mut ordered: Vec<_> = super::parameter_fields(fields)?
-            .windows(2)
-            .filter(|w| w[1] == "=")
-            .filter_map(|w| self.0.remove_entry(&w[0].to_ascii_lowercase()))
+        let mut ordered: Vec<_> = assignment_keys(&super::parameter_fields(fields)?)
+            .filter_map(|(_, name)| self.0.remove_entry(&name.to_ascii_lowercase()))
             .collect();
         // A sweep or alter can supply a previously omitted argument.
         ordered.extend(self.0);
@@ -502,16 +487,15 @@ impl Params {
     }
 
     pub(super) fn ordered_assignments(self, fields: &[&str]) -> Result<String> {
-        Ok(self
-            .in_order(fields)?
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" "))
+        Ok(Self::format_pairs(self.in_order(fields)?))
     }
 
     pub(super) fn assignments(self) -> String {
-        self.0
+        Self::format_pairs(self.0)
+    }
+
+    fn format_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> String {
+        pairs
             .into_iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
@@ -609,6 +593,10 @@ impl Params {
         }
         Ok(())
     }
+    pub(super) fn osdi_descriptor(&mut self) -> Option<String> {
+        self.0.remove("model").or_else(|| self.0.remove("module"))
+    }
+
     pub(super) fn model_value(key: &str, value: String) -> Result<String> {
         match (key, value.as_str()) {
             (_, v) if v.starts_with(['"', '\'']) => Ok(value),
@@ -913,14 +901,11 @@ impl Declarations {
                         )
                         .into());
                     }
-                    let positional = words
-                        .windows(2)
-                        .position(|w| w[1] == "=")
-                        .unwrap_or(words.len());
+                    let (positional, _) = split_assignments(&words);
                     // Specialization emits a SPICE header with folded ports.
                     // Check formals here while the original line is available.
                     let mut dotted_ports = BTreeSet::new();
-                    for port in words[..positional]
+                    for port in positional
                         .iter()
                         .skip(2)
                         .flat_map(|word| crate::front::terminal_fields(word))
@@ -963,7 +948,7 @@ impl Declarations {
                         {
                             Master::Builtin
                         }
-                        "diode" | "d" | "sw" => Master::Builtin,
+                        "diode" | "d" | "sw" | "resistor" | "capacitor" => Master::Builtin,
                         "nmos" | "pmos" | "mos1" if !line.spice => Master::Mos1,
                         _ => Master::Osdi,
                     };
@@ -1019,11 +1004,7 @@ impl Declarations {
             if !line.spice {
                 let mut check = |n: &str| -> Result<()> {
                     check_ground(n).map_err(|e| super::located(Some(&line.origin), e))?;
-                    if n.is_empty()
-                        || !n
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
-                    {
+                    if !super::parameters::valid_name(n) {
                         return Err(
                             format!("{}: unsupported Spectre node {n:?}", line.origin).into()
                         );
@@ -1045,13 +1026,7 @@ impl Declarations {
                 // Positional terminals can disappear into a SPICE card during
                 // lowering, so check them alongside grouped terminals here.
                 let pins = match words.as_slice() {
-                    ["subckt", _, tail @ ..] => {
-                        let end = tail
-                            .windows(2)
-                            .position(|w| w[1] == "=")
-                            .unwrap_or(tail.len());
-                        &tail[..end]
-                    }
+                    ["subckt", _, tail @ ..] => split_assignments(tail).0,
                     ["global", nodes @ ..] => nodes,
                     ["parameters" | "model" | "ends", ..] => &[],
                     [cmd, ..] if cmd.starts_with('.') => &[],
@@ -1131,16 +1106,14 @@ impl Declarations {
             .map(|master| matches!(master, Master::Cell(_)))
     }
     fn master(&self, from: usize, name: &str) -> Option<Master> {
-        let mut scope = Some(from);
         let key = name.to_ascii_lowercase();
-        while let Some(i) = scope {
-            let frame = &self.scopes[i];
-            if let Some(value) = frame.masters.get(&key).or_else(|| frame.families.get(&key)) {
-                return Some(*value);
-            }
-            scope = frame.parent;
-        }
-        None
+        crate::front::lexical_scopes(&self.scopes, Some(from), |s| s.parent).find_map(|frame| {
+            frame
+                .masters
+                .get(&key)
+                .or_else(|| frame.families.get(&key))
+                .copied()
+        })
     }
     fn unique_name(&mut self, mut tag: String) -> String {
         while !self.taken.insert(tag.clone()) {
@@ -1360,9 +1333,22 @@ impl Declarations {
                 ".model {name} __cli_mtline {}",
                 super::mtline::operands(Params::read(rest)?.0)?
             )),
-            ["model", name, "diode", rest @ ..] => {
-                let params = Params::read(rest)?.render(false)?;
-                spice(format!(".model {name} d {params}"))
+            ["model", name, ty @ ("diode" | "resistor" | "capacitor"), rest @ ..] => {
+                let mut params = Params::read(rest)?;
+                if *ty == "capacitor"
+                    && params
+                        .0
+                        .remove("c")
+                        .and_then(|c| params.0.insert("cap".into(), c))
+                        .is_some()
+                {
+                    return Err("duplicate capacitor model c and cap".into());
+                }
+                let kind = &ty[..1];
+                if *ty == "resistor" && params.0.keys().any(|k| k != "r" && k != "res") {
+                    return Err("unsupported resistor model parameter, specify a nominal r".into());
+                }
+                spice(format!(".model {name} {kind} {}", params.render(false)?))
             }
             ["model", name, ty, rest @ ..] => {
                 let mut p = Params::read(rest)?;
@@ -1387,11 +1373,9 @@ impl Declarations {
                     return spice(format!(".model {name} {model} {}", p.render(true)?));
                 }
                 let descriptor = match *ty {
-                    "osdi" => {
-                        p.0.remove("model")
-                            .or_else(|| p.0.remove("module"))
-                            .ok_or("expected OSDI model descriptor")?
-                    }
+                    "osdi" => p
+                        .osdi_descriptor()
+                        .ok_or("expected OSDI model descriptor")?,
                     "psp103" => "psp103va".into(),
                     "pspnqs103" => "pspnqs103va".into(),
                     _ => ty.to_string(),
@@ -1489,8 +1473,8 @@ impl Declarations {
                     .lower(&grouped, index, inputs, files)?
                     .or(Some((false, grouped.text))))
             }
-            ["ic", args @ ..] if matches!(args, [_, "=", ..]) => {
-                let mut card = String::from(".ic");
+            [directive @ ("ic" | "nodeset"), args @ ..] if matches!(args, [_, "=", ..]) => {
+                let mut card = format!(".{directive}");
                 for (node, value) in super::parameters::assignments(args)? {
                     check_ground(node)?;
                     card.push_str(&format!(" v({node})={{{}}}", expression(&value)?));
@@ -1921,6 +1905,11 @@ impl Declarations {
                     String::new()
                 };
                 let ty = p.0.remove("type").unwrap_or_else(|| "dc".into());
+                if ty == "sine" && !p.0.contains_key("sinedc") {
+                    if let Some(dc) = p.0.get("dc") {
+                        p.0.insert("sinedc".into(), dc.clone());
+                    }
+                }
                 let mut wave = match ty.as_str() {
                     "dc" => p.optional("dc", "0")?,
                     "pwl" | "pwlfile" if p.0.contains_key("file") => {
@@ -1935,16 +1924,22 @@ impl Declarations {
                         }
                         format!("PWL({})", v.join(" "))
                     }
-                    "pulse" => format!(
-                        "PULSE({} {} {} {} {} {} {})",
-                        p.expr("val0")?,
-                        p.expr("val1")?,
-                        p.optional("delay", "0")?,
-                        p.expr("rise")?,
-                        p.expr("fall")?,
-                        p.expr("width")?,
-                        p.expr("period")?
-                    ),
+                    "pulse" => {
+                        let mut args = vec![
+                            p.expr("val0")?,
+                            p.expr("val1")?,
+                            p.optional("delay", "0")?,
+                            p.optional("rise", "0")?,
+                            p.optional("fall", "0")?,
+                        ];
+                        if p.0.contains_key("width") || p.0.contains_key("period") {
+                            args.push(p.expr("width")?);
+                        }
+                        if p.0.contains_key("period") {
+                            args.push(p.expr("period")?);
+                        }
+                        format!("PULSE({})", args.join(" "))
+                    }
                     "sine" => format!(
                         "SIN({} {} {} {} 0 {})",
                         p.optional("sinedc", "0")?,

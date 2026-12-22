@@ -11,7 +11,10 @@ use zams_cosim_runner_core::{
 enum Trigger {
     Rising,
     Falling,
-    AsyncReset { active_high: bool },
+    AsyncReset {
+        active_high: bool,
+        clocks: std::result::Result<Vec<Event>, String>,
+    },
 }
 
 struct Input {
@@ -34,7 +37,9 @@ impl Input {
         match self.trigger {
             Some(Trigger::Rising) => edges.rising(self.index),
             Some(Trigger::Falling) => edges.falling(self.index),
-            Some(Trigger::AsyncReset { active_high }) => edges.async_reset(self.index, active_high),
+            Some(Trigger::AsyncReset { active_high, .. }) => {
+                edges.async_reset(self.index, active_high)
+            }
             None => false,
         }
     }
@@ -106,12 +111,41 @@ impl DigitalBackend for VerylBackend {
 
     fn commit(&mut self, edges: &Edges<'_>) -> Result<()> {
         self.events.clear();
-        self.events.extend(
-            self.inputs
-                .iter()
-                .filter(|pin| pin.triggered(edges))
-                .filter_map(Input::event),
-        );
+        for input in &self.inputs {
+            if let Some(Trigger::AsyncReset {
+                active_high,
+                ref clocks,
+            }) = input.trigger
+            {
+                if edges.unknown(input.index) {
+                    // A masked assertion wakes the FF, but if_reset is
+                    // false. The simulator's reset event contains only the
+                    // asserted arm. Use the clock body with reset inactive.
+                    self.simulator
+                        .set_var_by_id(&input.id, Value::new(u64::from(!active_high), 1, false));
+                    if input.triggered(edges) {
+                        let clocks = clocks.as_ref().map_err(|reason| {
+                            format!(
+                                "unsupported X/Z edge on asynchronous reset {}: {reason}",
+                                self.ports[input.index].name
+                            )
+                        })?;
+                        for clock in clocks {
+                            if !self.events.contains(clock) {
+                                self.events.push(clock.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if input.triggered(edges) {
+                let event = input.event().unwrap();
+                if !self.events.contains(&event) {
+                    self.events.push(event);
+                }
+            }
+        }
         // Clock handlers sample the settled reset level. Assertion events
         // also reach domains with no clock edge. All share one NBA commit.
         if !self.events.is_empty() {
@@ -149,9 +183,7 @@ impl TypedBackend for VerylBackend {
                 if previous.is_none() {
                     continue;
                 }
-                return Err(
-                    format!("X/Z on two-state or trigger input {}", self.ports[pin].name).into(),
-                );
+                return Err(format!("X/Z on two-state input {}", self.ports[pin].name).into());
             }
             // Veryl represents masked X with payload 0 and masked Z with 1.
             let value = Value::from_u128(

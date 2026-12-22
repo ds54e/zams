@@ -6,8 +6,9 @@
 //!
 //! [`PassiveModel::fit`] removes a diagonal delay on each side of the
 //! scattering matrix before relocating common poles and fitting residues.
-//! The lossless delay factors preserve singular values. Enforcement scales
-//! the rational core by a full-band upper bound on its largest singular value.
+//! The lossless delay factors preserve singular values. Enforcement bounds
+//! the largest singular value over the full band and retains passive DC
+//! scattering, using a stable low-pass correction when necessary.
 //!
 //! [`WaveState::advance`] integrates with the actual interval length. At fixed
 //! port count each midpoint update is linear in the pole count. Delayed input
@@ -26,6 +27,11 @@ pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
 mod noise;
 mod passivity;
 pub(crate) use passivity::sigma;
+
+/// Upper bound on the largest singular value of a square power-wave sample.
+pub fn scattering_gain(sample: &[crate::Complex64], ports: usize) -> Option<f64> {
+    (ports > 0 && ports.checked_mul(ports) == Some(sample.len())).then(|| sigma(sample, ports))
+}
 mod rc;
 pub use rc::RcStamp;
 mod rlgc;
@@ -38,6 +44,21 @@ pub use transient::WaveState;
 
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;
+
+/// Largest singular value of one row-major power-wave scattering sample.
+/// Check the measured sample before fitting, which can scale away excess gain.
+pub fn scattering_sigma_max(ports: usize, sample: &[C]) -> Result<f64> {
+    if !(1..=16).contains(&ports) || sample.len() != ports * ports {
+        return Err(error(
+            "expected a square scattering matrix for 1..=16 ports",
+        ));
+    }
+    let gain = sigma(sample, ports);
+    if !gain.is_finite() {
+        return Err(error("unrepresentable scattering gain"));
+    }
+    Ok(gain)
+}
 
 /// Handle returned when a channel is connected to a circuit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +98,7 @@ impl PassiveModel {
     /// Validate a real, stable pole-residue realization and enforce bounded
     /// realness over the full imaginary axis, including DC and feedthrough.
     pub fn from_modes(delays: Vec<f64>, direct: Vec<f64>, modes: Vec<Mode>) -> Result<Self> {
-        Self::realize(delays, direct, modes, None)
+        Self::realize(delays, direct, modes, None, None)
     }
 
     fn realize(
@@ -85,6 +106,7 @@ impl PassiveModel {
         direct: Vec<f64>,
         modes: Vec<Mode>,
         through: Option<Through>,
+        fitted_dc: Option<&[f64]>,
     ) -> Result<Self> {
         let n = delays.len();
         if !(1..=16).contains(&n)
@@ -117,7 +139,7 @@ impl PassiveModel {
         if let Some(line) = through {
             model.enforce_delayed(line.td)?;
         } else {
-            model.enforce()?;
+            model.enforce(fitted_dc)?;
             // Collapse the two reference planes only when neither can
             // reflect. Use the enforced gain, including any passivity scaling.
             if let [0., forward, reverse, 0.] = model.direct[..] {
@@ -140,8 +162,8 @@ impl PassiveModel {
     /// Supply 1..=16 ports and contiguous matrices in strictly increasing
     /// frequency order. Without a DC sample, the lowest positive frequencies
     /// must resolve the real-even and imaginary-odd response near zero.
-    /// The residue fit fixes the measured or extrapolated DC value before
-    /// full-band passivity enforcement scales the model.
+    /// The residue fit and full-band passivity enforcement preserve the
+    /// measured or extrapolated DC matrix when it is passive.
     pub fn fit(
         ports: usize,
         hz: &[f64],
@@ -166,7 +188,7 @@ impl PassiveModel {
             .map(|m| if m.pole.im == 0. { 1 } else { 2 })
             .sum()
     }
-    /// Gain applied to the complete core during passivity enforcement.
+    /// Gain applied to the original core before any DC correction.
     pub fn passivity_scale(&self) -> f64 {
         self.scale
     }

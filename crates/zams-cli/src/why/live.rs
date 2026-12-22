@@ -1,0 +1,175 @@
+//! Run each active analysis with its own source bindings and fresh solver state.
+use super::{inspect, lower_temperature_sweep, report::Report, Flags, Parasitics, Solve};
+use crate::{
+    cards::Cards,
+    deck::{DeckPlan, LoadedDeck, ModelCache},
+    front::located_at,
+    wave::raw,
+    Result,
+};
+use zams_solve::{linear::Backend, Circuit, ConstraintAnalysis};
+
+pub(super) fn plan<'a>(cards: &'a Cards, flags: &'a Flags, rc: Parasitics) -> Result<DeckPlan<'a>> {
+    let mut plan = DeckPlan::new(cards, flags, rc)?;
+    if flags.contains_key("--live") {
+        // Check explicit references even on analysis-qualified output cards
+        // without a corresponding sweep. Preserve the declaring file and line.
+        for (mode, saves) in &cards.saves {
+            for label in &saves.labels {
+                // Device observables have analysis-specific sampling rules.
+                // Voltage and branch names share the same circuit namespace.
+                if label.contains('@') && !(mode == "op" && cards.analysis.as_deref() == Some("dc"))
+                {
+                    continue;
+                }
+                plan.saves
+                    .insert(label.clone(), saves.origins[label].clone());
+            }
+        }
+    }
+    Ok(plan)
+}
+
+pub(super) fn run(
+    flags: &Flags,
+    cards: &mut Cards,
+    rc: Parasitics,
+    report: &mut Report,
+) -> Result<()> {
+    let cache = ModelCache::default();
+    let dc = Solve::Selected(ConstraintAnalysis::Dc);
+    let all = !flags.contains_key("--analysis");
+    let seed = flags
+        .get("--param-seed")
+        .map(|s| crate::integer(s))
+        .transpose()?
+        .unwrap_or(0);
+    let swept_temp = lower_temperature_sweep(cards, seed)?;
+    let mut completed = Vec::new();
+    if let Some(original_len) = swept_temp {
+        let grid = plan(cards, flags, rc.clone())?;
+        if grid.template.axes() != ["temp"] {
+            return Err("this command requires a single deck point".into());
+        }
+        for i in 0..grid.template.point_count() {
+            let temp = grid.template.point_parameters(i)?["temp"];
+            grid.point(i, &cache)
+                .and_then(|mut deck| inspect(&mut deck, flags, dc, None, report))
+                .map_err(|e| format!("DC solve at temp={temp}: {e}"))?;
+        }
+        completed.push("Dc");
+        // The lowered temperature axis applies only to .dc. Elaborate the
+        // remaining analyses at the original operating temperature.
+        cards.lines.truncate(original_len);
+    }
+    if all || swept_temp.is_none() {
+        let single = |cards: &Cards| -> Result<LoadedDeck> {
+            let mut plan = plan(cards, flags, rc.clone())?;
+            // The first pass inventories all active analyses, including UIC.
+            if all && cards.analysis.as_deref() == Some("dc") {
+                plan.transient = true;
+            }
+            if matches!(cards.analysis.as_deref(), Some("ac" | "noise")) {
+                plan.line_domain = crate::mtline::Domain::Frequency;
+            }
+            if plan.template.point_count() != 1 {
+                return Err("this command requires a single deck point".into());
+            }
+            plan.point(0, &cache)
+        };
+        let mut deck = single(cards)?;
+        let tran = all && deck.tran.is_some();
+        let ac = all && deck.ac.is_some();
+        let noise = all && deck.noise.is_some();
+        let sweep = deck.dc.is_some() || deck.dc_list.is_some();
+        if all && deck.op {
+            // A sweep changes the source bias. Verify the nominal OP first.
+            inspect(&mut deck, flags, dc, Some(0.), report)?;
+            completed.push("Op");
+        }
+        if sweep || (completed.is_empty() && !tran && !ac && !noise) {
+            inspect(&mut deck, flags, dc, None, report)?;
+            completed.push("Dc");
+        }
+        drop(deck);
+        for (active, mode, solve, label) in [
+            (
+                tran,
+                "tran",
+                Solve::Selected(ConstraintAnalysis::Transient),
+                "Transient",
+            ),
+            (ac, "ac", Solve::Ac, "Ac"),
+            (noise, "noise", Solve::Noise, "Noise"),
+        ] {
+            if !active {
+                continue;
+            }
+            if cards.spectre.is_empty() {
+                cards.analysis = Some(mode.into());
+            } else {
+                *cards = Cards::load_with_line_meters(&report.netlist, false, Some(mode), false)?;
+            }
+            inspect(&mut single(cards)?, flags, solve, None, report)?;
+            completed.push(label);
+        }
+    }
+    if !report.enabled {
+        for name in completed {
+            println!("Live {name} solve completed.");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_outputs(deck: &LoadedDeck, c: &Circuit, solve: Solve) -> Result<()> {
+    if deck.elements().is_empty() && c.initial().is_empty() {
+        return Err("deck contains no circuit elements".into());
+    }
+    for label in &deck.saves.labels {
+        if label.contains('@') && matches!(solve, Solve::Selected(ConstraintAnalysis::Dc)) {
+            crate::analysis::op::Signals::bind(deck, c, &[], &[label])?;
+        } else {
+            let bind = if matches!(solve, Solve::Ac) {
+                raw::bind_ac
+            } else {
+                raw::bind_signal
+            };
+            bind(deck, c, label).map_err(|e| deck.saves.error(label, e))?;
+        }
+    }
+    if let Some(card) = deck
+        .noise
+        .as_ref()
+        .filter(|_| !matches!(solve, Solve::Noise))
+    {
+        crate::analysis::noise_nodes(c, &card.output, deck.rf.noise_origin.as_ref())?;
+    }
+    for m in &deck.measures {
+        m.start(c).map_err(|e| {
+            located_at(
+                m.origin.as_ref(),
+                format!(".meas {} {}: {e}", m.analysis, m.name),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn frequency(deck: &LoadedDeck, c: &Circuit, solve: Solve, flags: &Flags) -> Result<()> {
+    match solve {
+        Solve::Ac => {
+            let grid = crate::analysis::prepare_sweep(deck, "ac", flags)?;
+            c.map_ac_frequencies_ref(&grid, None, 1, &Backend::Auto, |_| ())?;
+        }
+        Solve::Noise => {
+            let grid = crate::analysis::prepare_sweep(deck, "noise", flags)?;
+            let card = deck.noise.as_ref().ok_or("missing .noise card")?;
+            let output =
+                crate::analysis::noise_nodes(c, &card.output, deck.rf.noise_origin.as_ref())?;
+            c.noise_sweep_with_workers(&grid, output, &card.input, 1, &Backend::Auto)?;
+        }
+        Solve::Selected(_) => unreachable!(),
+    }
+    Ok(())
+}

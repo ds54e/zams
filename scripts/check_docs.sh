@@ -87,11 +87,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
-if set(headings) != REQUIRED or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected exactly 23 stable CHANGELOG headings through 0.15.2")
+if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
+    fail("expected all 24 releases through 0.16.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -102,8 +102,16 @@ rm_vers = [tuple(int(x) for x in v.split(".")) for v in re.findall(r'## v([0-9]+
 if not rm_vers or any(v <= ver_tuple for v in rm_vers):
     fail(f"docs/roadmap.md must contain at least one target version > v{ver}")
 
-# G1. The index includes newly staged guides.
-tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")) - {""}
+# G1. Check the public tree, including newly staged guides. The development
+# checkout also tracks private audits. Public exports omit the allowlist.
+allowlist = Path("scripts/public_allowlist.txt")
+paths = read(allowlist).splitlines() if allowlist.exists() else []
+tracked = set(subprocess.check_output(
+    ["git", "--literal-pathspecs", "ls-files", "-z", "--error-unmatch", "--", *paths]
+).decode().split("\0")) - {""}
+for rel in ("docs/cli-help.txt", "docs/benchmarks.json"):
+    if rel not in tracked:
+        fail(f"missing tracked public reference: {rel}")
 docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
 sealed = {"docs/status.md", "docs/subsystems.md"}
 pages = {f"docs/{name}.md" for name in
@@ -317,10 +325,19 @@ if total > 122880:
 # G4. Parse the frozen transcript, including separate help topics.
 help_text = read("docs/cli-help.txt")
 topics = dict(re.findall(r"^=== zams (.*?) \(exit=0\) ===\n(.*?)(?=\n=== |\Z)", help_text, re.M | re.S))
+# Compare command names, descriptions and ordering without building the CLI
+# in the docs-only job. The CLI help test also compares the complete output.
+help_rs = open("crates/zams-cli/src/help.rs", encoding="utf-8").read()
+commands = help_rs.split("const COMMANDS:", 1)[1].split("];", 1)[0]
+rows = re.findall(r'\(\s*"([^"]+)",\s*"([^"]+)",?\s*\)', commands)
+if not rows or [f"  {name:<10} {desc}" for name, desc in rows] != [
+        line for line in topics["--help"].splitlines() if re.match(r"  [a-z]", line)]:
+    fail("Refresh docs/cli-help.txt from zams --help")
+
 primary = set(re.findall(r"^  ([a-z]+) +", topics["--help"], re.M))
-if len(primary) != 17 or any(f"{cmd} --help" not in topics for cmd in primary):
+if len(primary) != 18 or any(f"{cmd} --help" not in topics for cmd in primary):
     fail("incomplete primary command help")
-if topics["--version"] != f"zams {ver}\n" or ver not in docs["llms.txt"]:
+if topics["--version"] != f"zams {ver}\n" or not docs["llms.txt"].startswith(f"# Zams {ver}\n"):
     fail("CLI transcript or llms.txt version mismatch")
 
 retired = re.compile(r"\bzams\s+(?:four|fft|compile|dcmatch|gm-id|soa|rc|check-bin)(?![\w.-])")
@@ -355,7 +372,7 @@ for rel in sorted(checked_docs):
                     if cmd == "wave":
                         modes = re.findall(r"^  ([a-z]+) +FILE", topics["wave --help"], re.M) + ["zoom"]
                     elif cmd == "pvt":
-                        modes = ["sim", "pss"]
+                        modes = ["sim", "pss", "mc"]
                     else:
                         modes = topics[cmd + " --help"].splitlines()[0].split()[3].split("|")
                     if mode not in modes:
@@ -384,8 +401,14 @@ data = json.loads(read("docs/benchmarks.json"))
 bench = docs["docs/benchmarks.md"]
 b01 = data["b01"]
 ng = b01["ngspice_47_klu_s"]
-if data["version"] != ver or data["baseline"] != headings[1] or set(ng) != {"1", "6", "12"}:
+# The last measured release and its baseline stay fixed until a new benchmark run.
+measured, baseline = data["version"], data["baseline"]
+if (measured, baseline) != ("0.15.2", "0.15.1") or set(ng) != {"1", "6", "12"}:
     fail("benchmark baseline/version mismatch")
+if (f"| Workload | Zams v{measured} | ngspice-47 | Speedup |" not in readme.splitlines()
+        or f"| Workload | v{baseline} | v{measured} | vs v{baseline} | Runs old/new | ngspice time and speedup |" not in bench.splitlines()
+        or f"Zams v{measured}," not in bench):
+    fail("benchmark labels disagree with benchmarks.json")
 
 def ratio(value, baseline, elapsed):
     if baseline is None or elapsed is None:
@@ -449,7 +472,7 @@ if [[c.strip() for c in row] for row in rows] != expected_rows:
 q = data["qualification"]
 if (q["primitive"], q["design"], q["passed"], q["total"], q["skips"], q["ulp"]) != (450, 270, 720, 720, 0, 0):
     fail("qualification totals changed")
-for value in (f"v{ver}", b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max_code_error_lsb']} LSB",
+for value in (b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max_code_error_lsb']} LSB",
               f"{b01['within_preset_ulp']} ULP", f"v{q['version']}", f"{q['passed']}/{q['total']}"):
     if value not in bench:
         fail(f"docs/benchmarks.md missing benchmark value {value}")

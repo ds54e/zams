@@ -34,10 +34,20 @@ fn visit(
 }
 
 pub(super) fn frequencies(
+    analysis: &str,
     card: AcSweep,
     spec: Option<&FrequencyGrid<f64>>,
     mut emit: impl FnMut(f64) -> Result<()>,
 ) -> Result<()> {
+    // MC consumes the native AC sweep incrementally. Spectre has its own
+    // spacing rules and can merge explicit frequencies into the range.
+    if analysis == "ac" && spec.is_none() {
+        crate::limits::frequency(card)?;
+        for hz in card.frequency_iter()? {
+            emit(hz?)?;
+        }
+        return Ok(());
+    }
     let AcSweep {
         start,
         stop,

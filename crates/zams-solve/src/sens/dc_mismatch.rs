@@ -299,7 +299,7 @@ impl Circuit {
         let devices = self.core.sens_devices.iter().filter(|(name, dev)| {
             let name = name.to_ascii_lowercase();
             match dev {
-                Device::Resistor(_) | Device::DiodeSeries(..) | Device::Gain { .. } => {
+                Device::Resistor(..) | Device::DiodeSeries(..) | Device::Gain { .. } => {
                     names.contains(&name)
                 }
                 Device::Switch(_) => {

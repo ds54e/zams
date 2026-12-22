@@ -1,6 +1,7 @@
 //! Project AC gradients onto the same standardized draws used by DC mismatch.
 use super::{
     dcmatch::{Axis, Changes, PairedValues, Projection},
+    screening::{campaign_rank::Ranking, DeviceRank},
     *,
 };
 use std::collections::BTreeSet;
@@ -11,12 +12,15 @@ use zams_solve::{
 
 pub(super) const HELP: &str = "Estimate first-order AC mismatch at zero statistical draw.
   --probe EXPR          v(p), v(p,n), or i(branch). Overrides the Spectre card output.
+  --probe rank(spec,corner,sigma_mc,n_runs,EXPR)  Rank device contributions to magnitude variance.
+Device sigma is the signed square root of its contribution. --top-k applies after grouping.
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001).
 Uses deck AC excitations and the .ac grid or a named Spectre acmatch sweep.
 Each frequency and draw reports the nominal phasor, signed complex sensitivity,
 Cartesian covariance, complex RMS and magnitude, dB and phase (degrees) sigmas.
-Polar sigmas are empty in CSV and null in JSON at an exact nominal output null.
+Polar sigmas are empty in CSV and null in JSON at an output null
+or within 1e-12 of the largest individual AC contribution at the probe.
 Select one paired transfer ratio to replace deck AC excitations at the same output.
   --cmrr VP,VN                 Common mode / differential mode
   --psrr VDD,VP,VN             Supply / differential mode (or VDD,VIN for single-ended)
@@ -163,14 +167,13 @@ pub(super) fn stability(
             correlation,
             &Backend::Auto,
         )?;
-        // The mismatch solver unwraps from the first requested frequency.
-        // Recover whole turns from DC at its refined unity crossing, keeping
-        // the solver's local derivatives and in-band crossing selection.
+        // The mismatch solver starts at the requested grid. Recover the
+        // phase branch at its refined crossing without changing derivatives.
         if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
-            lti::StabilityTrace::default().batch(&[unity.value], tian, |_, row| {
-                let phase = row[3].unwrap();
-                pm.value += 360. * ((180. + phase - pm.value) / 360.).round();
-            })?;
+            let mut trace = lti::StabilityTrace::default();
+            trace.batch(&[unity.value], tian, |_, _| {})?;
+            let margin = trace.margin_at_unity()?;
+            pm.value += 360. * ((margin - pm.value) / 360.).round();
         }
         [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
@@ -239,27 +242,31 @@ pub(super) fn report(
     } else {
         &[]
     };
-    table.columns(
-        [
-            "frequency_hz",
-            "draw",
-            "nominal_real",
-            "nominal_imag",
-            "sensitivity_real",
-            "sensitivity_imag",
-            "cov_rr",
-            "cov_ri",
-            "cov_ir",
-            "cov_ii",
-            "rms",
-            "sigma_mag",
-            "sigma_db",
-            "sigma_phase_deg",
-        ]
-        .into_iter()
-        .chain(extra.iter().copied())
-        .map(str::to_owned),
-    )?;
+    if draws.rank.is_some() {
+        DeviceRank::columns(table, &["frequency_hz"])?;
+    } else {
+        table.columns(
+            [
+                "frequency_hz",
+                "draw",
+                "nominal_real",
+                "nominal_imag",
+                "sensitivity_real",
+                "sensitivity_imag",
+                "cov_rr",
+                "cov_ri",
+                "cov_ir",
+                "cov_ii",
+                "rms",
+                "sigma_mag",
+                "sigma_db",
+                "sigma_phase_deg",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned),
+        )?;
+    }
     let parameters = ac_parameters(draws.parameters);
     let mut index = 0;
     let mut merge =
@@ -280,6 +287,10 @@ pub(super) fn report(
         let mut emit =
             |mut q: AcMismatchPoint, mut a: AcMismatchPoint, b: Complex64, iq| -> Result<()> {
                 merge(&mut q, Some(&mut a))?;
+                if let Some(rank) = &draws.rank {
+                    magnitude_rank(table, rank, &q, draws.correlation.as_deref());
+                    return Ok(());
+                }
                 // Combine the numerator columns before applying correlation. Ratio
                 // RMS also includes denominator changes when the nominal leaks.
                 let mut leakage = a.output.abs();
@@ -334,7 +345,7 @@ pub(super) fn report(
         let points = if parameters.is_empty() {
             // Declared but unused (or shadowed) draws still have output rows.
             c.map_ac_frequencies(frequencies, None, workers, &Backend::Auto, |p| {
-                let output = lti::ac_value(&p, pair.0) - lti::ac_value(&p, pair.1);
+                let output = crate::probe_core::ac_difference(&p, pair);
                 nominal(p.frequency_hz, output, draws.labels.len())
             })?
         } else {
@@ -350,10 +361,39 @@ pub(super) fn report(
         };
         for mut p in points {
             merge(&mut p, None)?;
-            rows(table, &draws.labels, p, &[]);
+            if let Some(rank) = &draws.rank {
+                magnitude_rank(table, rank, &p, draws.correlation.as_deref());
+            } else {
+                rows(table, &draws.labels, p, &[]);
+            }
         }
     }
     Ok(())
+}
+
+// MC reports |V|. Rotate each complex sensitivity into the nominal
+// frame and use its radial part before applying the draw correlation.
+fn magnitude_rank(
+    table: &mut Table,
+    rank: &DeviceRank,
+    p: &AcMismatchPoint,
+    correlation: Option<&[Vec<f64>]>,
+) {
+    let result = if let Some(polar) = &p.polar {
+        let magnitude = p.output.abs();
+        let unit = Complex64::new(p.output.re / magnitude, -p.output.im / magnitude);
+        let s: Vec<_> = p.sensitivities.iter().map(|&v| (v * unit).re).collect();
+        rank.rank(
+            polar.magnitude * polar.magnitude,
+            (0..s.len()).map(|i| contribution(&s, correlation, i)),
+        )
+    } else {
+        Ranking::unranked("AC magnitude has no adjoint at a nominal null")
+    };
+    let prefix = table.prefix.len();
+    write!(table.prefix, "{},", p.frequency_hz).unwrap();
+    rank.emit(table, result);
+    table.prefix.truncate(prefix);
 }
 
 fn nominal(frequency_hz: f64, output: Complex64, count: usize) -> AcMismatchPoint {
@@ -392,7 +432,7 @@ pub(super) fn outputs(
         return Ok(values);
     }
     let output = c.map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
-        lti::ac_value(&p, pair.0) - lti::ac_value(&p, pair.1)
+        crate::probe_core::ac_difference(&p, pair)
     })?;
     Ok(PairedValues {
         output,
@@ -424,7 +464,8 @@ fn statistics(p: &mut AcMismatchPoint, lower: Option<&[Vec<f64>]>) -> Result<()>
     }
     p.covariance = [[rr, ri], [ri, ii]];
     p.rms = rr.sqrt().hypot(ii.sqrt());
-    p.polar = (magnitude > 0.)
+    // A paired draw must not reinstate polar sigmas at a cancellation null.
+    p.polar = (p.polar.is_some() && magnitude > 0.)
         .then(|| AcMismatchPolar {
             magnitude: radial,
             db: radial / magnitude * (20. / std::f64::consts::LN_10),

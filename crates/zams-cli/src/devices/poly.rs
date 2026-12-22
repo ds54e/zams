@@ -7,22 +7,13 @@ pub(crate) fn arguments(tail: &str) -> Option<&str> {
     tail[4..].trim_start().strip_prefix('(')
 }
 
-pub(crate) struct Card<'a> {
-    pub controls: Vec<[&'a str; 2]>,
+pub(crate) struct Card<'a, T> {
+    pub controls: Vec<T>,
     coefficients: Vec<&'a str>,
 }
 
-pub(crate) fn parse(args: &str) -> Result<Card<'_>> {
-    let (dimension, tail) = args.split_once(')').ok_or("missing ) after dimension")?;
-    let n = dimension
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or("expected a positive integer dimension")?;
-    let mut fields = comma_fields(tail)?.into_iter();
-    let mut controls = Vec::new();
-    for _ in 0..n {
+pub(crate) fn parse(args: &str) -> Result<Card<'_, [&str; 2]>> {
+    parse_controls(args, |fields| {
         let first = fields.next().ok_or("missing control node pair")?;
         let (p, m) = if let Some(pair) = first.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             let mut pair = pair
@@ -35,7 +26,25 @@ pub(crate) fn parse(args: &str) -> Result<Card<'_>> {
         } else {
             (first, fields.next().ok_or("missing negative control node")?)
         };
-        controls.push([p, m]);
+        Ok([p, m])
+    })
+}
+
+fn parse_controls<'a, T>(
+    args: &'a str,
+    read: impl Fn(&mut std::vec::IntoIter<&'a str>) -> Result<T>,
+) -> Result<Card<'a, T>> {
+    let (dimension, tail) = args.split_once(')').ok_or("missing ) after dimension")?;
+    let n = dimension
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or("expected a positive integer dimension")?;
+    let mut fields = comma_fields(tail)?.into_iter();
+    let mut controls = Vec::new();
+    for _ in 0..n {
+        controls.push(read(&mut fields)?);
     }
     let coefficients = match fields.as_slice() {
         [list] if list.starts_with('(') && list.ends_with(')') => {
@@ -58,12 +67,33 @@ pub(super) fn expression(
     node: impl Fn(&str) -> String,
     value: impl Fn(usize, &str) -> Result<f64>,
 ) -> Result<Expr> {
-    let card = parse(args)?;
-    let controls: Vec<_> = card
-        .controls
-        .into_iter()
-        .map(|[p, n]| Expr::Voltage(node(p), node(n)))
-        .collect();
+    build(
+        parse(args)?,
+        |[p, n]| Expr::Voltage(node(p), node(n)),
+        value,
+    )
+}
+pub(super) fn current_expression(
+    args: &str,
+    branch: impl Fn(&str) -> String,
+    value: impl Fn(usize, &str) -> Result<f64>,
+) -> Result<Expr> {
+    build(
+        parse_controls(args, |fields| {
+            fields
+                .next()
+                .ok_or_else(|| "missing controlling branch".into())
+        })?,
+        |name| Expr::Current(branch(name)),
+        value,
+    )
+}
+fn build<T>(
+    card: Card<'_, T>,
+    control: impl Fn(T) -> Expr,
+    value: impl Fn(usize, &str) -> Result<f64>,
+) -> Result<Expr> {
+    let controls: Vec<_> = card.controls.into_iter().map(control).collect();
     let mut powers = vec![0; controls.len()];
     let mut terms = Vec::new();
     for (index, field) in card.coefficients.into_iter().enumerate() {

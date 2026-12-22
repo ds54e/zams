@@ -35,6 +35,7 @@ impl Transfer {
 
 pub(super) struct Behavior {
     vss: f64,
+    vsup: Option<f64>,
     kind: Kind,
 }
 
@@ -79,7 +80,7 @@ pub(super) fn load(
 
 impl Behavior {
     pub(super) fn bind(&self, e: &mut Electrical, sense: Option<bool>) -> Result<()> {
-        if self.vss != 0. && matches!(e.supply, Some(Supply::Volts(_))) {
+        if sense == Some(true) && self.vss != 0. && matches!(e.supply, Some(Supply::Volts(_))) {
             return Err("fixed supply requires vss=0".into());
         }
         match (&self.kind, sense) {
@@ -91,6 +92,12 @@ impl Behavior {
                 },
                 Some(false),
             ) => {
+                // Set nominal drive rails before applying map, rule and pin
+                // overrides. Unparameterized drivers still follow live rails.
+                if let Some(high) = self.vsup {
+                    e.set_vdd("", Some(high));
+                }
+                e.fixed_return = self.vss;
                 let model = &mut e.ie.model;
                 model.rhi = hi.unwrap_or(model.rhi);
                 model.rlo = lo.unwrap_or(model.rlo);
@@ -187,7 +194,9 @@ fn compile(cm: &ConnectModuleDecl) -> Result<Behavior> {
     };
     // Nominal voltages describe the same ratios on live or fixed IE rails.
     let vss = parameter("vss")?.unwrap_or(0.);
-    let span = parameter("vsup")?.or(parameter("vdd")?).unwrap_or(1.) - vss;
+    // The 1 V normalization below is only for compiling the transfer.
+    let vsup = parameter("vsup")?.or(parameter("vdd")?);
+    let span = vsup.unwrap_or(1.) - vss;
     if !span.is_finite() || span <= 0. {
         return Err("require a positive finite nominal supply span".into());
     }
@@ -299,7 +308,7 @@ fn compile(cm: &ConnectModuleDecl) -> Result<Behavior> {
         }
         _ => return Err("expected logic and electrical disciplines".into()),
     };
-    Ok(Behavior { vss, kind })
+    Ok(Behavior { vss, vsup, kind })
 }
 
 #[cfg(test)]

@@ -4,6 +4,10 @@ use crate::{
     Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use zams_solve::{
     CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node, Source, SpiceDeck, GROUND,
 };
@@ -27,8 +31,14 @@ pub type LocatedExtra = (Extra, Option<zams_solve::SourceLine>);
 #[derive(PartialEq)]
 pub enum BehaviorKind {
     Voltage,
+    /// An internal voltage observable used only by a PAR measurement.
+    Measurement,
     Current,
-    Resistance { kelvin: f64 },
+    Charge,
+    Flux,
+    Resistance {
+        kelvin: f64,
+    },
 }
 
 #[derive(PartialEq)]
@@ -39,6 +49,8 @@ pub enum Extra {
         voltage: bool,
         pins: [String; 2],
         points: crate::spectre::pwl::Points,
+        repeat: Option<f64>,
+        delay: f64,
         ac: zams_solve::Complex64,
         polar: Option<(f64, f64)>,
         dc: Option<f64>,
@@ -54,7 +66,7 @@ pub enum Extra {
         hysteresis: f64,
         on: bool,
     },
-    Mos1([String; 4], zams_solve::Mos1, String, String),
+    Mos1([String; 4], Box<zams_solve::Mos1>, String, String),
     Resistor(String, [String; 2], f64),
     Nodeset(String, f64),
     Linear {
@@ -86,10 +98,14 @@ pub enum Extra {
 
 pub(crate) fn eg_value(tail: &str) -> Option<&str> {
     let (lhs, rhs) = tail.split_once('=')?;
-    lhs.trim().eq_ignore_ascii_case("value").then_some(rhs)
+    matches!(
+        lhs.trim().to_ascii_lowercase().as_str(),
+        "value" | "vol" | "cur"
+    )
+    .then_some(rhs)
 }
 
-fn b_source(tail: &str) -> Result<(bool, Expr)> {
+fn b_source(tail: &str) -> Result<(bool, &str)> {
     let expected = "expected V= or I= assignment";
     let (mode, rhs) = tail
         .split_once('=')
@@ -125,12 +141,28 @@ fn b_source(tail: &str) -> Result<(bool, Expr)> {
     {
         return Err(format!("empty expression after {mode}=").into());
     }
-    Ok((voltage, Expr::parse(rhs)?))
+    Ok((voltage, rhs))
 }
 
 impl Extra {
+    fn constant_voltage(&self) -> Option<f64> {
+        match self {
+            Self::Behavior {
+                kind: BehaviorKind::Voltage,
+                expr,
+                td: None,
+                ..
+            } => expr.constant_value().ok(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn branch_name(&self) -> Option<&String> {
         match self {
+            Self::Behavior {
+                kind: BehaviorKind::Measurement,
+                ..
+            } => None,
             Self::FileSource { name, .. }
             | Self::CurrentSwitch { name, .. }
             | Self::Linear { name, .. }
@@ -153,7 +185,7 @@ impl Extra {
                     )),
                     _ => Ok(input.clone()),
                 })?;
-                if matches!(kind, BehaviorKind::Current) {
+                if matches!(kind, BehaviorKind::Current | BehaviorKind::Charge) {
                     let law = std::mem::replace(expr, Expr::Number(0.));
                     *expr = Expr::Op("*".into(), Box::new(law), Box::new(Expr::Number(m)));
                 }
@@ -232,6 +264,43 @@ impl Extra {
             (tail.into(), None)
         };
         let tail = tail.trim();
+        // Validate the assignment before scanning its RHS for options so
+        // malformed B laws keep the source-specific syntax diagnostic.
+        let (b_voltage, tail) = if kind == b'b' {
+            let (voltage, rhs) = b_source(tail).map_err(|e| format!("{name}: B source: {e}"))?;
+            (Some(voltage), rhs)
+        } else {
+            (None, tail)
+        };
+        let (law, multiplier) =
+            if matches!(kind, b'b' | b'f') || (kind == b'g' && eg_value(tail).is_some()) {
+                crate::cards::take_scalar_option(tail, "M")?
+            } else {
+                (tail.into(), None)
+            };
+        let m = multiplier.map(|s| coefficient(usize::MAX, s)).transpose()?;
+        let tail = law.trim();
+        if matches!(kind, b'f' | b'h') {
+            if let Some(args) = poly::arguments(tail) {
+                let mut expr = poly::current_expression(args, branch, coefficient)
+                    .map_err(|err| format!("{name} POLY: {err}"))?;
+                if let Some(m) = m {
+                    expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
+                }
+                return Ok(Self::Behavior {
+                    name: name.into(),
+                    p,
+                    n,
+                    kind: if kind == b'h' {
+                        BehaviorKind::Voltage
+                    } else {
+                        BehaviorKind::Current
+                    },
+                    expr,
+                    td,
+                });
+            }
+        }
         let mut explicit_pins = false;
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
@@ -266,6 +335,10 @@ impl Extra {
                 });
             }
             if let Some(rhs) = eg_value(tail) {
+                let mode = tail.split_once('=').unwrap().0.trim();
+                if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
+                    return Err(format!("{name}: use VOL on E or CUR on G").into());
+                }
                 Some((kind == b'e', Expr::parse(rhs)?))
             } else {
                 table::Card::recognize(tail)
@@ -277,12 +350,19 @@ impl Extra {
                     .map_err(|err| format!("{name} TABLE: {err}"))?
                     .map(|expr| (kind == b'e', expr))
             }
-        } else if kind == b'b' {
-            Some(b_source(tail).map_err(|e| format!("{name}: B source: {e}"))?)
+        } else if let Some(voltage) = b_voltage {
+            let expr = Expr::parse_behavior(tail).map_err(|e| format!("{name}: B source: {e}"))?;
+            Some((voltage, expr))
         } else {
             None
         };
         if let Some((voltage, mut expr)) = behavior {
+            if let Some(m) = m {
+                if voltage {
+                    return Err(format!("{name}: M requires a current output").into());
+                }
+                expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
+            }
             expr.bind(&mut |e| match e {
                 Expr::Voltage(p, n) if explicit_pins => Ok(Expr::Voltage(node(p), node(n))),
                 Expr::Voltage(..) | Expr::Current(_) => Ok(probe(e)),
@@ -302,9 +382,17 @@ impl Extra {
                 td,
             });
         }
-        let (a, tail) = positional(tail);
         let (control, gain) = if matches!(kind, b'e' | b'g') {
-            let (b, gain) = positional(tail);
+            let (a, b, gain) = if let Some(group) = tail.strip_prefix('(') {
+                let (pins, gain) = group.split_once(')').ok_or("missing ) in control pair")?;
+                let (a, b, rest) = positional_pair(pins);
+                if b.is_empty() || !rest.is_empty() {
+                    return Err("expected two control nodes".into());
+                }
+                (a, b, gain.trim_start_matches([',', ' ', '\t']))
+            } else {
+                positional_pair(tail)
+            };
             let gain = if kind == b'g' {
                 let (gain, m) = crate::cards::take_scalar_option(gain, "M")?;
                 let multiplier = m
@@ -328,7 +416,12 @@ impl Extra {
                 gain,
             )
         } else {
-            (Control::Current(branch(a)), value(tail)?)
+            let (a, tail) = positional(tail);
+            let gain = value(tail)? * m.unwrap_or(1.);
+            if !gain.is_finite() {
+                return Err(format!("{name}: non-finite multiplied gain").into());
+            }
+            (Control::Current(branch(a)), gain)
         };
         Ok(Self::Linear {
             name: name.into(),
@@ -513,6 +606,15 @@ impl VoltageDrive {
     }
 }
 
+// Retain the last evaluation of each behavioral law only for live
+// diagnostics. The solver may consume the circuit or clone it for a sweep.
+pub(crate) type BehaviorChecks = Vec<(usize, Arc<AtomicBool>)>;
+
+pub(crate) enum Observer<'a> {
+    Drives(&'a mut BTreeMap<Node, VoltageDrive>),
+    Nonfinite(&'a mut BehaviorChecks),
+}
+
 pub fn stamp(
     inductances: &BTreeMap<String, f64>,
     extra: &[LocatedExtra],
@@ -520,7 +622,7 @@ pub fn stamp(
     periodic_mutual: bool,
     default_roff: f64,
     b: &mut CircuitBuilder,
-    mut drives: Option<&mut BTreeMap<Node, VoltageDrive>>,
+    (transient, mut observer): (bool, Option<Observer<'_>>),
 ) -> Result<()> {
     let mut contact_nodes = BTreeMap::new();
     for (e, location) in extra {
@@ -542,6 +644,8 @@ pub fn stamp(
             voltage,
             pins,
             points,
+            repeat,
+            delay,
             ac,
             polar,
             dc,
@@ -549,7 +653,9 @@ pub fn stamp(
         } = e
         {
             let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
-            let wave = dc.map_or_else(|| Source::Pwl(points.to_vec()), Source::Dc);
+            let wave = Source::timed_pwl(points.to_vec(), *repeat, *delay)
+                .map_err(|e| format!("{name}: {e}"))?;
+            let wave = dc.map_or(wave, Source::Dc);
             if *voltage {
                 let id = b.named_voltage(name, p, n, wave, *ac)?;
                 if let Some(loc) = location {
@@ -578,7 +684,7 @@ pub fn stamp(
             name,
             p,
             n,
-            kind: BehaviorKind::Voltage,
+            kind: BehaviorKind::Voltage | BehaviorKind::Flux | BehaviorKind::Measurement,
             ..
         } = e
         {
@@ -586,22 +692,25 @@ pub fn stamp(
                 b.node_at(p, location.as_ref()),
                 b.node_at(n, location.as_ref()),
             );
-            let id = b.dependent_voltage(name, p, n)?;
+            // Preserve a constant law and its origin in the constraint
+            // graph. A separate behavioral stamp would hide the KVL row.
+            let id =
+                b.dependent_voltage_with_offset(name, p, n, e.constant_voltage().unwrap_or(0.))?;
             if let Some(loc) = location {
                 b.record_source_line(id, loc.clone());
             }
         }
     }
-    for (e, location) in extra {
+    for (index, (e, location)) in extra.iter().enumerate() {
         let loc = location.as_ref();
         match e {
             Extra::FileSource { .. } => (),
             Extra::Resistor(_, pins, resistance) => {
                 let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
-                b.resistor(p, n, *resistance);
+                b.spice_resistor(p, n, *resistance);
             }
             Extra::Mos1(pins, model, ..) => {
-                let mut model = model.clone();
+                let mut model = model.as_ref().clone();
                 model.terminals = pins.each_ref().map(|n| b.node_at(n, loc));
                 b.mos1(model);
             }
@@ -708,8 +817,7 @@ pub fn stamp(
             Extra::Mutual(name, a, c, k) => {
                 let (la, lb) = (inductances[a], inductances[c]);
                 let (a, b2) = (b.lookup_branch(a)?, b.lookup_branch(c)?);
-                b.record_sens_mutual(name, (a, b2), (la, lb), *k);
-                b.device(Box::new(Mutual([a, b2], k * la.sqrt() * lb.sqrt())));
+                b.mutual_inductance(name, (a, b2), (la, lb), *k);
             }
             Extra::Behavior {
                 name,
@@ -719,7 +827,14 @@ pub fn stamp(
                 expr,
                 td,
             } => {
-                let voltage = matches!(kind, BehaviorKind::Voltage);
+                if e.constant_voltage().is_some() {
+                    continue;
+                }
+                let voltage = matches!(
+                    kind,
+                    BehaviorKind::Voltage | BehaviorKind::Flux | BehaviorKind::Measurement
+                );
+                let mut dynamic = matches!(kind, BehaviorKind::Charge | BehaviorKind::Flux);
                 let mut nodes = if voltage {
                     vec![GROUND, b.lookup_branch(name)?]
                 } else {
@@ -791,11 +906,33 @@ pub fn stamp(
                 };
                 let mut tones = Vec::new();
                 let periodic = expr.forcing_tones(&mut tones);
-                if voltage
+                if dynamic {
+                    fingerprint =
+                        zams_solve::fnv1a(fingerprint, if voltage { b"flux" } else { b"charge" });
+                }
+                // For a prescribed voltage, differentiate Q analytically just
+                // like ddt(Q). Keep the charge stamp for unknown plate voltages.
+                if transient && matches!(kind, BehaviorKind::Charge) {
+                    if let Some(rate) = prescribed_derivative(&expr, b, &mut nodes) {
+                        expr = rate;
+                        dynamic = false;
+                    }
+                }
+                let mut derivatives = Vec::new();
+                bind_derivatives(
+                    &mut expr,
+                    b,
+                    &mut nodes,
+                    &mut derivatives,
+                    transient && delay.is_none(),
+                );
+                if derivatives.is_empty()
+                    && voltage
+                    && !dynamic
                     && (!delayed.is_empty()
                         || (delay.is_none() && expr.uses_time() && expr.independent(true)))
                 {
-                    if let Some(drives) = drives.as_deref_mut() {
+                    if let Some(Observer::Drives(drives)) = &mut observer {
                         let (a, z) = (b.node(p), b.node(n));
                         if a == GROUND || z == GROUND {
                             drives.insert(
@@ -810,7 +947,18 @@ pub fn stamp(
                         }
                     }
                 }
+                let nonfinite = match &mut observer {
+                    Some(Observer::Nonfinite(checks)) if resistor.is_none() => {
+                        let bad = Arc::new(AtomicBool::new(false));
+                        checks.push((index, bad.clone()));
+                        Some(bad)
+                    }
+                    _ => None,
+                };
                 b.device(Box::new(Behavior {
+                    dynamic,
+                    nonfinite,
+                    derivatives,
                     label: match (resistor.is_none(), loc) {
                         (true, Some(loc)) => format!("{loc}: {name}"),
                         _ => name.clone(),
@@ -830,15 +978,17 @@ pub fn stamp(
 }
 
 pub(super) fn apply_nodesets(extra: &[LocatedExtra], b: &mut CircuitBuilder) -> Result<()> {
-    for (extra, _) in extra {
+    for (extra, origin) in extra {
         if let Extra::Nodeset(name, value) = extra {
-            let id = b
-                .probe_node(name)
-                .ok_or_else(|| format!("unknown .nodeset node {name}"))?;
+            let id = b.probe_node(name).ok_or_else(|| {
+                crate::front::located_at(origin.as_ref(), format!("unknown .nodeset node {name}"))
+            })?;
             if id == GROUND {
-                return Err("cannot seed ground".into());
+                return Err(crate::front::located_at(origin.as_ref(), "cannot seed ground").into());
             }
+            // Preserve the startup seed and identify it as a cold DC hint.
             b.ic(id, *value);
+            b.nodeset(name, *value);
         }
     }
     Ok(())
@@ -873,51 +1023,126 @@ impl DeviceEval for PeriodicContact {
     }
 }
 
-struct Mutual([Node; 2], f64);
-impl DeviceEval for Mutual {
-    fn noise_capability(&self) -> zams_solve::NoiseCapability {
-        zams_solve::NoiseCapability::WhiteOnly
-    }
-
-    // This deterministic constitutive law adds no independent noise source.
-    fn white_noise_sources(&self, _: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
-        Ok(Vec::new())
-    }
-
-    fn checkpoint_fingerprint(&self) -> Option<u64> {
-        let tag = zams_solve::fnv1a(zams_solve::FNV_OFFSET, b"K");
-        Some(zams_solve::fnv1a(tag, &self.1.to_le_bytes()))
-    }
-    fn nodes(&self) -> &[Node] {
-        &self.0
-    }
-    fn is_time_invariant(&self) -> bool {
-        true
-    }
-    fn has_nonlinear_resist(&self) -> bool {
-        false
-    }
-    fn has_nonlinear_charge(&self) -> bool {
-        true
-    }
-    fn charge_entry(&self, r: usize, c: usize) -> bool {
-        r != c
-    }
-    fn charge_conserving_terminals(&self) -> bool {
-        false
-    }
-    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
-        s.q.copy_from_slice(&[-self.1 * p.x[1], -self.1 * p.x[0]]);
-        s.jq[1] = -self.1;
-        s.jq[2] = -self.1;
-        EvalFlags::default()
-    }
-}
 struct PhysicalResistor {
     resistance_row: Option<usize>,
     kelvin: f64,
 }
+// A prescribed voltage is an algebraic constraint. Its exact derivative
+// is another drive, not a charge history to difference (or difference
+// twice). Retain the DAE stamp for live circuit states and for AC.
+fn prescribed_derivative(
+    mut arg: &Expr,
+    b: &mut CircuitBuilder,
+    nodes: &mut Vec<Node>,
+) -> Option<Expr> {
+    // Voltage references are bound as pairs of local inputs. Keep each
+    // pair together so a floating voltage can have a prescribed derivative
+    // even if neither terminal has a known voltage relative to ground.
+    fn collect(expr: &mut Expr, nodes: &[Node], ports: &mut Vec<(Node, Node)>) -> Option<()> {
+        match expr {
+            Expr::Op(op, a, b) => {
+                if let ("-", Expr::Input(p), Expr::Input(n)) = (op.as_str(), &**a, &**b) {
+                    ports.push((nodes[*p], nodes[*n]));
+                    *expr = Expr::Input(ports.len() - 1);
+                } else {
+                    collect(a, nodes, ports)?;
+                    collect(b, nodes, ports)?;
+                }
+            }
+            Expr::Neg(arg) | Expr::Table(_, arg) => collect(arg, nodes, ports)?,
+            Expr::Call(name, args) if name != "ddt" => {
+                for arg in args {
+                    collect(arg, nodes, ports)?;
+                }
+            }
+            Expr::Time | Expr::Number(_) => (),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    let mut order = 1;
+    while let Expr::Call(name, args) = arg {
+        if name != "ddt" {
+            break;
+        }
+        order += 1;
+        arg = &args[0];
+    }
+    let mut law = arg.clone();
+    let mut ports = Vec::new();
+    collect(&mut law, nodes, &mut ports)?;
+    let y = if let Expr::Input(i) = law {
+        let (p, n) = ports[i];
+        b.prescribed_voltage_derivative(p, n, order)?
+    } else if order == 1 {
+        let mut thresholds = Vec::new();
+        crate::expr::knots::thresholds(&law, &mut thresholds, &mut Vec::new());
+        let guards = thresholds.into_iter().map(|guard| {
+            move |t, values: &[f64], rates: &[f64]| {
+                let (value, rate) = guard.time_path(values, t, rates);
+                value > 0. || (value == 0. && rate >= 0.)
+            }
+        });
+        b.prescribed_expression_derivative(
+            &ports,
+            move |t, values, rates| law.time_path(values, t, rates).1,
+            guards,
+        )?
+    } else {
+        return None;
+    };
+    if y == GROUND {
+        return Some(Expr::Number(0.));
+    }
+    let row = nodes.len();
+    nodes.push(y);
+    Some(Expr::Input(row))
+}
+
+// Give each ddt its own pair of equations, z = arg and y - dz/dt = 0.
+// The explicit z keeps the charge Jacobian constant even for time-only
+// arguments. The ordinary DAE machinery handles DC, AC and time history.
+fn bind_derivatives(
+    expr: &mut Expr,
+    b: &mut CircuitBuilder,
+    nodes: &mut Vec<Node>,
+    derivatives: &mut Vec<(usize, Expr)>,
+    transient: bool,
+) {
+    match expr {
+        Expr::Neg(arg) | Expr::Table(_, arg) => {
+            bind_derivatives(arg, b, nodes, derivatives, transient)
+        }
+        Expr::Op(_, x, y) => {
+            bind_derivatives(x, b, nodes, derivatives, transient);
+            bind_derivatives(y, b, nodes, derivatives, transient);
+        }
+        Expr::Call(name, args) => {
+            if transient && name == "ddt" {
+                if let Some(rate) = prescribed_derivative(&args[0], b, nodes) {
+                    *expr = rate;
+                    return;
+                }
+            }
+            for arg in args.iter_mut() {
+                bind_derivatives(arg, b, nodes, derivatives, transient);
+            }
+            if name == "ddt" {
+                let row = nodes.len();
+                nodes.extend([b.aux_unknown(), b.aux_unknown()]);
+                derivatives.push((row, args.pop().unwrap()));
+                *expr = Expr::Input(row + 1);
+            }
+        }
+        _ => (),
+    }
+}
+
 struct Behavior {
+    dynamic: bool,
+    nonfinite: Option<Arc<AtomicBool>>,
+    derivatives: Vec<(usize, Expr)>,
     label: String,
     resistor: Option<PhysicalResistor>,
     time_delay: Option<f64>,
@@ -928,8 +1153,34 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        // Only the two output equations receive current. Controls are
+        // read-only. An output terminal is also a control only if the
+        // expression reads it, otherwise a feedforward mixer would appear
+        // to pump the pole of its load in the HB Floquet test.
+        if let Some(r) = &self.resistor {
+            // I = (Vp - Vn)/R also reads both terminals. A time-dependent
+            // resistor has an extra equation for its instantaneous R.
+            return row < 2 || r.resistance_row == Some(row);
+        }
+        row < 2 && (col >= 2 || self.expr.reads_input(col))
+    }
+
     fn behavioral_source(&self) -> Option<&str> {
         self.resistor.is_none().then_some(&self.label)
+    }
+
+    fn behavioral_hessian(&self, bias: &[f64]) -> Option<Vec<f64>> {
+        let n = bias.len();
+        let mut hessian = vec![0.; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let d = self.expr.mixed_partial(bias, i, j)?;
+                hessian[i * n + j] = d;
+                hessian[j * n + i] = d;
+            }
+        }
+        Some(hessian)
     }
 
     fn allows_dc_prediction(&self) -> bool {
@@ -962,7 +1213,7 @@ impl DeviceEval for Behavior {
         &self.nodes
     }
     fn is_time_invariant(&self) -> bool {
-        !self.expr.uses_time()
+        !self.expr.uses_time() && self.derivatives.iter().all(|(_, arg)| !arg.uses_time())
     }
     fn soa_time_resolved(&self) -> bool {
         self.resistor.is_none() && self.expr.soa_time_resolved()
@@ -974,10 +1225,20 @@ impl DeviceEval for Behavior {
         self.expr.forcing_harmonic_order()
     }
     fn has_nonlinear_resist(&self) -> bool {
-        true
+        !self.dynamic
     }
     fn has_nonlinear_charge(&self) -> bool {
-        false
+        self.dynamic || !self.derivatives.is_empty()
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        (self.dynamic && row < 2)
+            || self
+                .derivatives
+                .iter()
+                .any(|(i, _)| *i == col && row == col + 1)
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        !self.dynamic && self.derivatives.is_empty()
     }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let m = self.nodes.len();
@@ -989,14 +1250,39 @@ impl DeviceEval for Behavior {
         // Only the literal law belongs in the residual.
         let value = self.expr.value(p.x, time);
         let Some(resistor) = &self.resistor else {
+            for (row, arg) in &self.derivatives {
+                let z = *row;
+                let y = z + 1;
+                s.f[z] = p.x[z] - arg.value(p.x, time);
+                for j in 0..m {
+                    s.jf[z * m + j] = f64::from(j == z) - arg.eval(p.x, time, j).1;
+                }
+                s.f[y] = p.x[y];
+                s.jf[y * m + y] = 1.;
+                s.q[y] = -p.x[z];
+                s.jq[y * m + z] = -1.;
+            }
             // A voltage law uses [ground, KVL row], a current law [p, n].
             // Keep domain errors visible in both the residual and tangent.
-            s.f[0] = value;
-            s.f[1] = -value;
+            // Q contributes dQ/dt to KCL. Flux uses the voltage-source
+            // branch ordering so the KVL residual is V - dFlux/dt.
+            let (residual, jacobian) = if self.dynamic {
+                (&mut s.q, &mut s.jq)
+            } else {
+                (&mut s.f, &mut s.jf)
+            };
+            residual[0] = value;
+            residual[1] = -value;
             for j in 0..m {
                 let (_, d) = self.expr.eval(p.x, time, j);
-                s.jf[j] = d;
-                s.jf[m + j] = -d;
+                jacobian[j] = d;
+                jacobian[m + j] = -d;
+            }
+            if let Some(bad) = &self.nonfinite {
+                bad.store(
+                    !value.is_finite() || jacobian[..m].iter().any(|d| !d.is_finite()),
+                    Ordering::Relaxed,
+                );
             }
             return EvalFlags::default();
         };
@@ -1336,8 +1622,14 @@ R1 out 0 1k
         use super::*;
         use zams_solve::NoiseCapability::WhiteOnly;
         let pins = [Node(0), Node(1)];
-        assert_eq!(Mutual(pins, 0.5).noise_capability(), WhiteOnly);
+        assert_eq!(
+            zams_solve::device::Mutual(pins, 0.5).noise_capability(),
+            WhiteOnly
+        );
         let device = Behavior {
+            dynamic: false,
+            nonfinite: None,
+            derivatives: vec![],
             label: "b1".into(),
             resistor: None,
             time_delay: None,

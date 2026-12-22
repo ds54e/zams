@@ -173,6 +173,31 @@ impl AnalyticWaveform {
         })
     }
 
+    /// Closed-form derivative of a sinusoidal drive on its active interval.
+    /// The caller handles the left limit at a delayed onset.
+    pub(crate) fn sine_derivative(&self) -> Option<Self> {
+        let Shape::Sin {
+            amplitude,
+            mut tone,
+            damping,
+            ..
+        } = self.shape
+        else {
+            return None;
+        };
+        let omega = TAU * tone.hz;
+        tone.phase += omega.atan2(-damping);
+        Some(Self {
+            shape: Shape::Sin {
+                offset: 0.,
+                amplitude: amplitude * omega.hypot(damping),
+                tone,
+                damping,
+            },
+            delays: self.delays,
+        })
+    }
+
     pub(crate) fn scale_drive(&mut self, gain: f64) -> bool {
         if let Shape::Sin { amplitude, .. } = &mut self.shape {
             // Report a scalable drive even when removing it to find the bias.

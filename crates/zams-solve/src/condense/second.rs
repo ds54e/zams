@@ -1505,7 +1505,11 @@ mod tests {
             first.second = Some(
                 Plan::compile(&first.matrix, first.symbolic.slots(), vec![true, false]).unwrap(),
             );
-            c.core.condense_plan.set(Some(Arc::new(first))).unwrap();
+            c.core
+                .plans
+                .condense_plan
+                .set(Some(Arc::new(first)))
+                .unwrap();
             drop(w);
             for workers in [1, 20] {
                 let c = c.worker_clone()?;
@@ -1572,7 +1576,11 @@ mod tests {
             )
             .unwrap(),
         );
-        c.core.condense_plan.set(Some(Arc::new(first))).unwrap();
+        c.core
+            .plans
+            .condense_plan
+            .set(Some(Arc::new(first)))
+            .unwrap();
         drop(w);
 
         for workers in [1, 20] {

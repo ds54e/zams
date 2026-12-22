@@ -1,0 +1,643 @@
+//! Inventory the original logical cards, retaining include locations. Acceptance
+//! requires the normal frontend and circuit builder for every selected point.
+mod inventory;
+use crate::{
+    cards::{physical_card, split},
+    deck, front, quoted,
+    source_text::SourceText,
+    Result, JSON_V1_PREFIX,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::ExitCode,
+};
+use zams_solve::{SourceLine, SpiceLine};
+
+const HELP: &str = "Usage: zams compat DECK [--json]
+Detect the dialect and check every sweep point without solving.
+Use trusted decks only. Native model libraries may be loaded.
+Exit 0 for supported decks, 1 for unsupported input.";
+
+fn dialect(path: &Path, src: &str) -> &'static str {
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let mut lt = matches!(ext.as_str(), "net" | "asc" | "ltspice")
+        || src
+            .lines()
+            .next()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("ltspice"));
+    let mut hs = matches!(ext.as_str(), "hsp" | "hspice")
+        || src
+            .lines()
+            .next()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("hspice"));
+    for raw in src.lines() {
+        let line = physical_card(raw, None).to_ascii_lowercase();
+        let (cmd, args) = split(&line);
+        if cmd == ".end" {
+            break;
+        }
+        if cmd.is_empty() || cmd.starts_with('*') {
+            continue;
+        }
+        let compact = args.split_whitespace().collect::<String>();
+        if cmd == "simulator" && compact == "lang=spectre" {
+            return "spectre";
+        }
+        lt |= cmd == ".step" && args.starts_with("param")
+            || cmd.starts_with("bv")
+            || cmd.starts_with("bi")
+            || ["plotwinsize=", "rser=", "rpar=", "cpar=", "flux="]
+                .iter()
+                .any(|k| compact.contains(k))
+            || cmd.starts_with('c') && compact.contains("q=");
+        hs |= matches!(cmd, ".protect" | ".unprotect" | ".alter" | ".prot")
+            || args.contains("temper")
+            || (cmd == ".param" && args.contains('\''))
+            || compact.contains("vol=")
+            || compact.contains("cur=")
+            || args.contains("poly(")
+            || (cmd.starts_with(".option")
+                && ["post", "accurate", "ingold", "probe"]
+                    .iter()
+                    .any(|k| args.contains(k)));
+    }
+    if ext == "scs" {
+        "spectre"
+    } else if lt {
+        "ltspice"
+    } else if hs {
+        "hspice"
+    } else {
+        "spice"
+    }
+}
+
+pub(crate) struct Card {
+    pub line: SpiceLine,
+    pub spice: bool,
+}
+
+struct Entry {
+    origin: SourceLine,
+    card: String,
+    issue: Option<String>,
+}
+impl Entry {
+    fn suggestion(&self) -> &'static str {
+        match self.issue.as_deref() {
+            Some(s) if s.contains("protect") => {
+                "Request a plaintext deck without protection markers."
+            }
+            Some(s) if s.contains("NPORT_NON_PASSIVE") => {
+                "Check port references and replace the active network with passive data."
+            }
+            Some(s) if s.contains("model") || s.contains("OSDI") => {
+                "Check the model type and parameters or install the matching OSDI provider."
+            }
+            Some(s) if s.contains("option") => {
+                "Remove the unsupported setting or use a documented solver option."
+            }
+            Some(_) => {
+                "Correct the indicated syntax or replace the card with supported primitives."
+            }
+            None => "No change required.",
+        }
+    }
+
+    fn emit(&self, json: bool, passivity: Option<&crate::touchstone::NonPassive>) {
+        let status = if self.issue.is_some() {
+            "unsupported"
+        } else {
+            "supported"
+        };
+        let reason = self.issue.as_deref().unwrap_or_default();
+        if json {
+            let mut details = String::new();
+            if let Some(sample) = passivity.filter(|s| s.origin == self.origin) {
+                let gain = if sample.sigma_max.is_finite() {
+                    sample.sigma_max.to_string()
+                } else {
+                    "null".into()
+                };
+                details = format!(
+                    r#""code":"NPORT_NON_PASSIVE","data_file":{},"frequency_hz":{},"sigma_max":{gain},"#,
+                    quoted(&sample.path.to_string_lossy()),
+                    sample.frequency_hz
+                );
+            }
+            print!(
+                r#"{{{details}"file":{},"line":{},"card":{},"status":"{status}","diagnostic":{},"suggestion":{}}}"#,
+                quoted(&self.origin.file.to_string_lossy()),
+                self.origin.line,
+                quoted(&self.card),
+                quoted(reason),
+                quoted(self.suggestion())
+            );
+        } else {
+            println!("{} {status} {}", self.origin, self.card);
+            if self.issue.is_some() {
+                println!("  {reason}\n  {}", self.suggestion());
+            }
+        }
+    }
+}
+
+fn check_models(entries: &mut [Entry], dialect: &str, known: impl Fn(&str) -> bool) {
+    // Inactive declarations have no bound parameter values.
+    // Check their type against the same providers as active cards.
+    for entry in entries.iter_mut().filter(|e| e.issue.is_none()) {
+        let (cmd, args) = split(&entry.card);
+        if !cmd.eq_ignore_ascii_case(".model") && !(cmd == "model" && dialect == "spectre") {
+            continue;
+        }
+        let ty = front::model_parts(args).0.to_ascii_lowercase();
+        if cmd == "model"
+            && matches!(
+                ty.as_str(),
+                "resistor" | "capacitor" | "diode" | "mos1" | "osdi" | "psp103" | "pspnqs103"
+            )
+        {
+            continue;
+        }
+        if !matches!(ty.as_str(), "w" | "nmos" | "pmos")
+            && !known(&ty)
+            && zams_cli::pdk_install::Engine::for_card(&ty, &[]).is_none()
+        {
+            entry.issue = Some(format!("{}: unsupported model type {ty}", entry.origin));
+        }
+    }
+}
+
+fn validate_outputs(
+    cmd: &str,
+    args: &str,
+    point: &deck::LoadedDeck,
+    circuit: &zams_solve::Circuit,
+) -> Result<()> {
+    if cmd == "save" {
+        for node in args.split_whitespace() {
+            point.resolve(&deck::Probe::Voltage(node.to_ascii_lowercase()), circuit)?;
+        }
+        return Ok(());
+    }
+    let mut devices = Vec::new();
+    let signals = crate::cards::parse_signals(cmd, args, true, |label| {
+        if let Some((device, _)) = label.strip_prefix('@').and_then(|s| s.rsplit_once('[')) {
+            devices.push(device.to_ascii_lowercase());
+        }
+    })?;
+    for device in devices {
+        let name = point.element_name(&device)?;
+        if !point.element_names().any(|n| n == name) {
+            return Err(format!("unknown probe device {device}").into());
+        }
+    }
+    for mut signal in signals {
+        signal.bind_names(point)?;
+        signal.nodes(circuit)?;
+    }
+    Ok(())
+}
+
+// Reconcile the original logical cards with the final report.
+// Generated devices may share one source location (e.g. LTspice ESR).
+type Sites = BTreeSet<crate::cards::IncludeSite>;
+fn evaluate(
+    path: &Path,
+    src: &str,
+    dialect: &str,
+    entries: &mut Vec<Entry>,
+    sites: &mut Sites,
+) -> Result<()> {
+    let flags = BTreeMap::new();
+    let tran = src.lines().any(|line| {
+        let (cmd, args) = split(physical_card(line, None));
+        cmd.eq_ignore_ascii_case(".tran") || split(args).0 == "tran"
+    });
+    // A native template can fail during loading, after branch selection.
+    // Keep the original inventory available for independent diagnostics.
+    let analysis = tran.then_some("tran");
+    let mut cards = crate::cards::Cards {
+        analysis: analysis.map(str::to_owned),
+        ..Default::default()
+    };
+    cards.invocation.command = Some("compat");
+    let read = crate::cards::Cards::load_root(&mut cards, path, analysis, None);
+    for line in cards
+        .original_cards
+        .iter()
+        .map(|card| &card.line)
+        .chain(&cards.lines)
+    {
+        if let Some(origin) = &line.source {
+            sites.insert((origin.file.clone(), origin.line));
+        }
+    }
+    let declarations = inventory::Declarations::new(&cards.original_cards);
+    let mut outputs = Vec::new();
+    let mut parasitics = Sites::new();
+    for (index, card) in cards.original_cards.iter().enumerate() {
+        let line = &card.line;
+        let SpiceLine { text, source } = line;
+        let Some(origin) = source else { continue };
+        if text.is_empty() {
+            continue;
+        }
+        let (cmd, args) = split(text);
+        let cmd = cmd.to_ascii_lowercase();
+        if declarations.scope_at[index] == 0
+            && (matches!(cmd.as_str(), ".save" | ".probe" | ".print")
+                || (!card.spice && cmd == "save"))
+        {
+            outputs.push(entries.len());
+        }
+        let ltspice = card.spice && dialect == "ltspice";
+        if ltspice && cmd.starts_with(['c', 'l', 'v']) && args.contains('=') {
+            parasitics.insert((origin.file.clone(), origin.line));
+        }
+        let mut issue = match cmd.as_str() {
+            ".probe" | ".save" | ".print" | ".ic" | ".nodeset" | ".four" | ".meas" | ".measure" => {
+                declarations
+                    .check_references(index, &cmd, args)
+                    .err()
+                    .map(|e| front::located(line, e))
+            }
+            ".option" | ".options" => front::check_option_names(line).err().map(|e| e.to_string()),
+            ".model" => front::validate_model(line, args)
+                .err()
+                .map(|e| e.to_string()),
+            ".plot" | ".width" => Some(format!(
+                "{origin}: {cmd} controls unsupported listing output, use --probe"
+            )),
+            ".ac" | ".alter" | ".control" | ".data" | ".dc" | ".else" | ".elseif" | ".end"
+            | ".endc" | ".enddata" | ".endif" | ".endl" | ".ends" | ".func" | ".global" | ".hb"
+            | ".hbnoise" | ".if" | ".inc" | ".include" | ".lib" | ".noise" | ".op" | ".param"
+            | ".params" | ".pnoise" | ".pz" | ".sens" | ".soa" | ".sp" | ".stb" | ".step"
+            | ".subckt" | ".temp" | ".tf" | ".tran" | ".trannoise" | ".xf" => None,
+            _ if cmd.starts_with('.')
+                && cmd.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) =>
+            {
+                Some(format!("{origin}: unsupported directive {cmd}"))
+            }
+            _ => declarations
+                .check(index, card, ltspice)
+                .err()
+                .map(|e| front::located(line, e)),
+        };
+        if ltspice && issue.is_none() {
+            issue = inventory::ltspice_expressions(&cmd, args)
+                .err()
+                .map(|e| front::located(line, e));
+        }
+        entries.push(Entry {
+            origin: origin.clone(),
+            card: text.clone(),
+            issue,
+        });
+    }
+    if let Err(e) = read {
+        check_models(entries, dialect, deck::LoadedDeck::builtin_model_type);
+        return Err(e);
+    }
+    // Collect independent errors from flat SPICE decks. Recovery uses only
+    // this in-memory inventory. Never run or publish a repaired deck.
+    loop {
+        let mut validate = || -> Result<()> {
+            let plan = deck::DeckPlan::new(&cards, &flags, None)?;
+            for i in 0..plan.template.point_count() {
+                let point = plan.point(i, &plan.models)?;
+                if i == 0 {
+                    check_models(entries, dialect, |ty| point.known_model_type(ty));
+                }
+                if !parasitics.is_empty() {
+                    point.check_passive_resistors(|site| {
+                        parasitics.contains(&(site.file.clone(), site.line))
+                    })?;
+                }
+                let circuit = point.circuit()?;
+                for &index in &outputs {
+                    let entry = &mut entries[index];
+                    if entry.issue.is_none() {
+                        let (cmd, args) = split(&entry.card);
+                        if let Err(e) =
+                            validate_outputs(&cmd.to_ascii_lowercase(), args, &point, &circuit)
+                        {
+                            entry.issue = Some(format!("{}: {cmd}: {e}", entry.origin));
+                        }
+                    }
+                }
+                for request in &point.four {
+                    request.resolve(&point, &circuit).map_err(|e| {
+                        front::located_at(request.origin.as_ref(), format!(".four: {e}"))
+                    })?;
+                }
+                for measure in &point.measures {
+                    measure.start(&circuit).map_err(|e| {
+                        front::located_at(
+                            measure.origin.as_ref(),
+                            format!(".meas {}: {e}", measure.name),
+                        )
+                    })?;
+                }
+                for (label, origin) in &point.saves.origins {
+                    // Top-level cards are checked individually, including duplicate
+                    // requests. Only scoped saves need the bound instance path.
+                    if !plan.saves.origins.contains_key(label)
+                        && (label.starts_with("v(") || label.starts_with("i("))
+                    {
+                        point
+                            .resolve_pair(label, &circuit)
+                            .map_err(|e| format!("{origin}: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let Err(error) = validate() else {
+            break;
+        };
+        let issue = failure(path, &error.to_string());
+        let Some(index) = entries.iter().position(|e| e.origin == issue.origin) else {
+            return Err(error);
+        };
+        let cmd = split(&entries[index].card).0.to_ascii_lowercase();
+        // A parasitic and its principal device share a single source site.
+        // Remove the whole expansion on failure so later cards can be checked.
+        let expanded = cards
+            .lines
+            .iter()
+            .filter(|l| l.source.as_ref() == Some(&issue.origin))
+            .nth(1)
+            .is_some();
+        if !cards.spectre.is_empty()
+            || (!cmd.starts_with('.') && !expanded)
+            || matches!(
+                cmd.as_str(),
+                ".if" | ".else" | ".endif" | ".subckt" | ".ends" | ".param" | ".step" | ".alter"
+            )
+        {
+            return Err(error);
+        }
+        let before = cards.lines.len();
+        cards
+            .lines
+            .retain(|line| line.source.as_ref() != Some(&issue.origin));
+        if before == cards.lines.len() {
+            return Err(error);
+        }
+        if entries[index].issue.is_none() {
+            entries[index].issue = issue.issue;
+        }
+    }
+    Ok(())
+}
+
+// The frontend also reports errors that arise before a Cards object exists,
+// e.g. a bad language header or an include that failed to open.
+fn failure(root: &Path, reason: &str) -> Entry {
+    let mut origin = SourceLine {
+        file: root.into(),
+        line: 1,
+    };
+    for (i, _) in reason.match_indices(':') {
+        let Some((number, _)) = reason[i + 1..].split_once(':') else {
+            continue;
+        };
+        let Ok(line) = number.parse() else { continue };
+        let file = reason[..i]
+            .rsplit_once('\n')
+            .map_or(&reason[..i], |(_, s)| s);
+        let file = file.find('/').map_or(file, |n| &file[n..]);
+        if Path::new(file).is_file() {
+            origin = SourceLine {
+                file: Path::new(file).into(),
+                line,
+            };
+            break;
+        }
+    }
+    let card = SourceText::load(&origin.file)
+        .and_then(SourceText::text)
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .nth(origin.line.saturating_sub(1))
+                .map(|l| l.trim().to_owned())
+        })
+        .unwrap_or_default();
+    Entry {
+        origin,
+        card,
+        issue: Some(reason.into()),
+    }
+}
+
+fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
+    let text = card.to_ascii_lowercase();
+    let (cmd, args) = split(&text);
+    if cmd.starts_with('.')
+        || matches!(
+            cmd,
+            "global" | "parameters" | "subckt" | "ic" | "nodeset" | "save" | "simulator" | "model"
+        )
+    {
+        set.insert(cmd.into());
+    }
+    let fields = front::comma_fields(args).unwrap_or_default();
+    for word in &fields {
+        if matches!(
+            *word,
+            "dc" | "ac"
+                | "tran"
+                | "stb"
+                | "noise"
+                | "alter"
+                | "altergroup"
+                | "vsource"
+                | "isource"
+                | "resistor"
+                | "capacitor"
+                | "diode"
+                | "inductor"
+                | "nport"
+                | "mos1"
+                | "bsim4"
+                | "bsim3v3"
+                | "post"
+                | "probe"
+                | "accurate"
+                | "plotwinsize"
+                | "ingold"
+                | "uic"
+                | "temp"
+                | "tnom"
+                | "poly(1)"
+                | "poly(2)"
+        ) {
+            set.insert((*word).into());
+        }
+    }
+    for (_, key) in front::parameters::assignment_keys(&fields) {
+        if matches!(
+            key,
+            "m" | "q" | "flux" | "vol" | "cur" | "rser" | "rpar" | "cpar"
+        ) {
+            set.insert(format!("{key}="));
+        }
+    }
+    if cmd == "inline" && split(args).0 == "subckt" {
+        set.insert("inline subckt".into());
+    }
+    if cmd == ".step" && split(args).0 == "param" {
+        set.insert(".step param".into());
+    }
+    if split(args).0 == "dc" && fields.contains(&"param") {
+        set.insert("dc param=".into());
+    }
+    if args
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|k| k == "temper")
+    {
+        set.insert("temper".into());
+    }
+    if !spectre {
+        let primitive = match cmd.as_bytes().first() {
+            Some(b'k') => "coupled inductors",
+            Some(b'b') => "behavioral source",
+            Some(b'r') => "resistor",
+            Some(b'c') => "capacitor",
+            Some(b'l') => "inductor",
+            Some(b'v') => "voltage source",
+            Some(b'i') => "current source",
+            Some(b'x') => "subcircuit instance",
+            Some(b'd') => "diode",
+            Some(b'm') => "MOS",
+            Some(b'q') => "BJT",
+            _ => return,
+        };
+        set.insert(primitive.into());
+    }
+}
+
+pub(super) fn run(args: &[String]) -> Result<ExitCode> {
+    let (file, json) = match args {
+        [flag] if crate::help::is_help(flag) => {
+            println!("{HELP}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        [file] if !file.starts_with('-') => (file, false),
+        [file, flag] | [flag, file] if flag == "--json" && !file.starts_with('-') => (file, true),
+        _ => return Err(HELP.into()),
+    };
+    let path = Path::new(file).canonicalize()?;
+    let src = SourceText::load(&path)?.text()?;
+    let dialect = dialect(&path, &src);
+    let mut entries = Vec::new();
+    let mut sites = Sites::new();
+    let result = evaluate(&path, &src, dialect, &mut entries, &mut sites);
+    for (i, raw) in src.lines().enumerate() {
+        let line = physical_card(raw, None);
+        let cmd = split(line).0.to_ascii_lowercase();
+        if cmd == ".end" {
+            break;
+        }
+        if matches!(
+            cmd.as_str(),
+            "simulator" | ".include" | ".inc" | "include" | "inline"
+        ) {
+            let origin = SourceLine {
+                file: path.as_path().into(),
+                line: i + 1,
+            };
+            if let Some(entry) = entries.iter_mut().find(|e| e.origin == origin) {
+                entry.card = line.into();
+            } else {
+                entries.push(Entry {
+                    origin,
+                    card: line.into(),
+                    issue: None,
+                });
+            }
+        }
+    }
+    let passivity = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<crate::touchstone::NonPassive>());
+    if let Err(e) = &result {
+        let issue = failure(&path, &e.to_string());
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.origin == issue.origin)
+        {
+            // Keep the logical card and any independent dialect warning.
+            match &mut entry.issue {
+                Some(first) if first != &e.to_string() => first.push_str(&format!("\n  {e}")),
+                Some(_) => (),
+                None => entry.issue = issue.issue,
+            }
+        } else {
+            entries.push(issue);
+        }
+    }
+    entries.sort_by(|a, b| (&a.origin.file, a.origin.line).cmp(&(&b.origin.file, b.origin.line)));
+    let mut supported = BTreeSet::new();
+    for entry in &entries {
+        if entry.issue.is_none() {
+            idioms(&entry.card, dialect == "spectre", &mut supported);
+        }
+    }
+    for entry in &entries {
+        sites.remove(&(entry.origin.file.clone(), entry.origin.line));
+    }
+    let silent = sites.len();
+    for (file, line) in sites {
+        entries.push(Entry {
+            origin: SourceLine { file, line },
+            card: String::new(),
+            issue: Some("Unclassified input after lowering".into()),
+        });
+    }
+    let count = entries.iter().filter(|e| e.issue.is_some()).count();
+    let status = if count == 0 && silent == 0 {
+        "supported"
+    } else {
+        "unsupported"
+    };
+    if json {
+        let list = supported
+            .iter()
+            .map(|s| quoted(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        print!(
+            r#"{{{JSON_V1_PREFIX}"dialect":"{dialect}","status":"{status}","silent_ignores":{silent},"unsupported_count":{count},"supported_idioms":[{list}],"cards":["#
+        );
+    } else {
+        println!(
+            "Dialect {dialect} ({status})\nRecognized {}",
+            supported.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        if json && i != 0 {
+            print!(",");
+        }
+        entry.emit(json, passivity);
+    }
+    if json {
+        println!("]}}");
+    } else {
+        println!("{count} unsupported, {silent} silent ignores");
+    }
+    Ok(if count == 0 && silent == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}

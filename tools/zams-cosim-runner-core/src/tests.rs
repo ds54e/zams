@@ -1507,7 +1507,7 @@ fn both_transports_fire_initial_edges_once_and_preserve_masks() -> Result<()> {
             .write_line(&mut input)?;
         }
         let mut out = Vec::new();
-        typed::run_stream(probe(), None, None, input.as_slice(), &mut out)?;
+        typed::run_stream(probe(), None, None, false, input.as_slice(), &mut out)?;
         let mut frames = out.as_slice();
         assert!(matches!(
             FrameV2::read_line(&mut frames)?,

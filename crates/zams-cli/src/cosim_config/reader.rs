@@ -33,6 +33,10 @@ pub struct IeOverrides {
 }
 
 impl IeOverrides {
+    pub fn sets_rz(&self) -> bool {
+        self.rz.is_some()
+    }
+
     pub fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
         const PS: f64 = 1e-12;
         match key {

@@ -10,9 +10,54 @@ pub(crate) use diode_charge::{
 };
 pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod mos1;
+pub(crate) use mos1::{MeyerGate, Oxide};
 pub use mos1::{Mos1, MosType};
+mod smooth_switch;
+pub(crate) use smooth_switch::SmoothSwitch;
 mod tabulated;
 pub use tabulated::TabulatedPassive;
+
+/// Fixed mutual flux law on two winding current rows.
+pub struct Mutual(pub [Node; 2], pub f64);
+impl DeviceEval for Mutual {
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
+
+    // This deterministic constitutive law adds no independent noise source.
+    fn white_noise_sources(&self, _: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let tag = crate::fnv1a(crate::FNV_OFFSET, b"K");
+        Some(crate::fnv1a(tag, &self.1.to_le_bytes()))
+    }
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn charge_entry(&self, r: usize, c: usize) -> bool {
+        r != c
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.q.copy_from_slice(&[-self.1 * p.x[1], -self.1 * p.x[0]]);
+        s.jq[1] = -self.1;
+        s.jq[2] = -self.1;
+        EvalFlags::default()
+    }
+}
 
 pub(crate) fn positive_parameter(device: &str, key: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() || value <= 0. {
@@ -191,6 +236,12 @@ pub trait DeviceEval: Send + Sync {
     /// established before its initial value and derivatives can be sampled.
     /// These laws stamp the first two terminals and only read any others.
     fn behavioral_source(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional row-major Hessian of a behavioral source's scalar law
+    /// at DC. The first two terminals stamp the law with opposite signs.
+    fn behavioral_hessian(&self, _bias: &[f64]) -> Option<Vec<f64>> {
         None
     }
 

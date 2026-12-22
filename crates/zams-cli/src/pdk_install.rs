@@ -1,4 +1,4 @@
-//! Install prebuilt OSDI bundles without loading native code. Supply the archive
+//! Install prebuilt OSDI bundles. Supply the archive
 //! SHA-256 from a trusted source. A bundle contains a root `manifest.json` with
 //! schema `zams.osdi-bundle/1`, a target, and an `entries` array. Each entry
 //! gives a `name` or relative `path` and a 64-hex `sha256`. If both are
@@ -6,7 +6,8 @@
 //!
 //! Each verified archive gets its own directory under the install root. Readers
 //! call [`current_bundle_dir`] once, so an update cannot mix two generations.
-//! The target describes the archive and need not match the staging machine.
+//! The CLI probes native engines in child processes after verifying all bytes.
+//! The data-only archive APIs never load code and allow cross-target staging.
 #![forbid(unsafe_code)]
 
 use crate::{cosim_config::reader::Json, paths::ZamsPaths, publish};
@@ -16,11 +17,27 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Command, ExitCode, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// Preserve the operation's error kind for callers that inspect it.
+trait AtPath<T> {
+    fn at(self, path: &Path) -> io::Result<T>;
+}
+
+impl<T> AtPath<T> for io::Result<T> {
+    fn at(self, path: &Path) -> io::Result<T> {
+        self.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    }
+}
 
 // FIPS 180-4 §§4.2.2, 5.3.3 and 6.2.2. Use the portable scalar compression
 // routine from compile/sha256.rs without its CPU-specific dispatch.
@@ -124,7 +141,8 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    Ok(hex(&sha256_reader(BufReader::new(File::open(path)?))?))
+    let file = File::open(path).at(path)?;
+    Ok(hex(&sha256_reader(BufReader::new(file)).at(path)?))
 }
 
 fn check_digest(value: &str) -> Result<()> {
@@ -134,7 +152,12 @@ fn check_digest(value: &str) -> Result<()> {
     Ok(())
 }
 
-const MODELS: [&str; 3] = ["bsim4_ecl.osdi", "psp103.osdi", "bsim3v3.osdi"];
+// VBIC is optional in version 1 archives. Keep accepting MOS-only releases.
+const REQUIRED: [&str; 3] = ["bsim4_ecl.osdi", "psp103.osdi", "bsim3v3.osdi"];
+const VBIC: &str = "vbic_1p3.osdi";
+fn engine_file(name: &str) -> bool {
+    REQUIRED.contains(&name) || name == VBIC
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OsdiBundleEntry {
@@ -154,8 +177,9 @@ pub struct OsdiBundleManifest {
     pub entries: Vec<OsdiBundleEntry>,
 }
 
-// Check portable slash-delimited names even when unpacking Windows bundles
-// on Unix. A trailing dot check also rejects both "." and ".." components.
+// Enforce slash-only names before the host interprets them. Reject Windows
+// separators, drive/stream prefixes, controls (including NUL), empty components
+// and trailing dots/spaces (including "." and "..").
 fn check_relative(path: &str) -> Result<()> {
     if path.contains(['\\', ':'])
         || path.chars().any(char::is_control)
@@ -196,7 +220,7 @@ fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
         .ok_or("missing OSDI name or path")?;
     check_relative(&path)?;
     let basename = path.rsplit('/').next().unwrap();
-    if !(MODELS.contains(&basename) || matches!(basename, "LICENSE" | "NOTICE"))
+    if !(engine_file(basename) || matches!(basename, "LICENSE" | "NOTICE"))
         || name.as_deref().is_some_and(|n| n != basename)
     {
         return Err(format!("unexpected OSDI entry or inconsistent name for {path:?}").into());
@@ -238,7 +262,11 @@ impl OsdiBundleManifest {
         let target = target.ok_or("missing OSDI target")?;
         if !matches!(
             target.as_str(),
-            "linux-x86_64" | "linux-aarch64" | "windows-x86_64"
+            "linux-x86_64"
+                | "linux-aarch64"
+                | "windows-x86_64"
+                | "aarch64-apple-darwin"
+                | "macos-aarch64"
         ) {
             return Err(format!("unsupported OSDI target {target:?}").into());
         }
@@ -247,10 +275,10 @@ impl OsdiBundleManifest {
         if names.len() != entries.len() {
             return Err("duplicate OSDI entry".into());
         }
-        if !MODELS.iter().all(|model| names.contains(model)) {
+        if !REQUIRED.iter().all(|model| names.contains(model)) {
             return Err(format!(
                 "expected exactly one entry for each of {}",
-                MODELS.join(", ")
+                REQUIRED.join(", ")
             )
             .into());
         }
@@ -272,14 +300,14 @@ pub fn resolve_install_root(explicit: Option<&Path>) -> PathBuf {
 }
 
 fn require_dir(path: &Path) -> Result<()> {
-    if !fs::symlink_metadata(path)?.is_dir() {
+    if !fs::symlink_metadata(path).at(path)?.is_dir() {
         return Err(format!("expected a directory, no symlinks: {}", path.display()).into());
     }
     Ok(())
 }
 
 fn require_file(path: &Path) -> Result<()> {
-    if !fs::symlink_metadata(path)?.is_file() {
+    if !fs::symlink_metadata(path).at(path)?.is_file() {
         return Err(format!("expected a regular file, no symlinks: {}", path.display()).into());
     }
     Ok(())
@@ -290,7 +318,7 @@ fn exists_without_following(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => Err(e).at(path),
     }
 }
 
@@ -298,36 +326,55 @@ fn exists_without_following(path: &Path) -> io::Result<bool> {
 /// reader can continue to use its returned path across an update.
 pub fn current_bundle_dir(dest_dir: &Path) -> Result<PathBuf> {
     require_dir(dest_dir)?;
-    let current = dest_dir.join("current");
-    require_file(&current)?;
-    let digest = fs::read_to_string(current)?;
-    check_digest(&digest)?;
-    let path = dest_dir.join(digest);
-    require_dir(&path)?;
-    Ok(path)
+    Ok(dest_dir.join(read_pointer(dest_dir, "current")?))
+}
+
+fn read_pointer(root: &Path, name: &str) -> Result<String> {
+    let pointer = root.join(name);
+    require_file(&pointer)?;
+    // Managed generations use exact pointer bytes. Older hand-written
+    // current files may have trailing whitespace from a text editor.
+    let legacy = name == "current" && !exists_without_following(&root.join(".install.lock"))?;
+    let mut digest = String::new();
+    File::open(&pointer)
+        .at(&pointer)?
+        .take(4097)
+        .read_to_string(&mut digest)
+        .at(&pointer)?;
+    if legacy && digest.len() <= 4096 {
+        digest.truncate(digest.trim_end().len());
+    }
+    check_digest(&digest).map_err(|e| format!("{}: {e}", pointer.display()))?;
+    let path = root.join(&digest);
+    require_dir(&path).map_err(|e| format!("invalid {name} generation: {e}"))?;
+    Ok(digest)
 }
 
 struct Stage(PathBuf);
 
 impl Stage {
     fn new(dest: &Path) -> Result<Self> {
-        fs::create_dir_all(dest)?;
+        fs::create_dir_all(dest).at(dest)?;
         require_dir(dest)?;
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        loop {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dest.join(format!(".zams-stage-{}-{seq}", std::process::id()));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
+        private_dir(dest, "stage").map(Self)
+    }
+}
+
+fn private_dir(dest: &Path, purpose: &str) -> Result<PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dest.join(format!(".zams-{purpose}-{}-{seq}", std::process::id()));
+        match builder.create(&path).at(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -356,7 +403,11 @@ fn run_tool(command: &mut Command) -> Result<Vec<u8>> {
 
 fn extract(stage: &Path) -> Result<PathBuf> {
     let mut signature = [0; 2];
-    File::open(stage.join("archive"))?.read_exact(&mut signature)?;
+    let archive = stage.join("archive");
+    File::open(&archive)
+        .at(&archive)?
+        .read_exact(&mut signature)
+        .at(&archive)?;
     let zip = signature == *b"PK";
     let tar = |flag: &str| {
         let mut command = Command::new("tar");
@@ -379,7 +430,7 @@ fn extract(stage: &Path) -> Result<PathBuf> {
         let mode = modes.next().and_then(|s| s.as_bytes().first()).copied();
         let path = name.strip_prefix("./").unwrap_or(name);
         let path = match mode {
-            Some(b'd') if path.is_empty() || path == "." => continue,
+            Some(b'd') if matches!(name, "." | "./") => continue,
             Some(b'd') => path.strip_suffix('/').unwrap_or(path),
             Some(b'-') => path,
             _ => return Err(format!("symlink or unsupported archive member {name:?}").into()),
@@ -394,7 +445,7 @@ fn extract(stage: &Path) -> Result<PathBuf> {
     }
 
     let root = stage.join("payload");
-    fs::create_dir(&root)?;
+    fs::create_dir(&root).at(&root)?;
     run_tool(tar(if zip { "-xf" } else { "-xzf" }).args([
         "--no-same-owner",
         "--no-same-permissions",
@@ -407,12 +458,12 @@ fn extract(stage: &Path) -> Result<PathBuf> {
 impl OsdiBundleEntry {
     fn model_alias(&self) -> Option<PathBuf> {
         let alias = Path::new("osdi").join(&self.name);
-        (self.path != alias && MODELS.contains(&self.name.as_str())).then_some(alias)
+        (self.path != alias && engine_file(&self.name)).then_some(alias)
     }
 
     fn verify(&self, path: &Path) -> Result<()> {
         if let Some(size) = self.size_bytes {
-            if fs::metadata(path)?.len() != size {
+            if fs::metadata(path).at(path)?.len() != size {
                 return Err(format!("size_bytes mismatch for {}", path.display()).into());
             }
         }
@@ -421,6 +472,11 @@ impl OsdiBundleEntry {
         }
         Ok(())
     }
+}
+
+fn read_manifest(file: &Path) -> Result<OsdiBundleManifest> {
+    let json = fs::read_to_string(file).at(file)?;
+    OsdiBundleManifest::parse(&json).map_err(|e| format!("{}: {e}", file.display()).into())
 }
 
 enum Layout {
@@ -434,7 +490,7 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
     require_dir(root)?;
     let file = root.join("manifest.json");
     require_file(&file)?;
-    let manifest = OsdiBundleManifest::parse(&fs::read_to_string(file)?)?;
+    let manifest = read_manifest(&file)?;
     let mut files = Vec::new();
     for entry in &manifest.entries {
         files.push((root.join(&entry.path), entry));
@@ -448,10 +504,10 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
     expected.insert(root.join("manifest.json"));
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
+        for item in fs::read_dir(&dir).at(&dir)? {
+            let item = item.at(&dir)?;
             let path = item.path();
-            let kind = item.file_type()?;
+            let kind = item.file_type().at(&path)?;
             if kind.is_dir() {
                 pending.push(path);
             } else if !kind.is_file() || !expected.remove(&path) {
@@ -461,18 +517,258 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
             }
         }
     }
-    if let Some(missing) = expected.first() {
-        return Err(format!("missing bundle file {}", missing.display()).into());
+    if expected.contains(&root.join("manifest.json")) {
+        return Err("missing bundle manifest.json".into());
     }
+    let mut errors = Vec::new();
     for (path, entry) in files {
-        entry.verify(&path)?;
+        if expected.contains(&path) {
+            errors.push(format!("missing bundle file {}", path.display()));
+        } else if let Err(e) = entry.verify(&path) {
+            errors.push(e.to_string());
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join(", ").into());
     }
     Ok(manifest)
+}
+
+fn check_host(manifest: &OsdiBundleManifest) -> Result<()> {
+    let host = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    // The macOS workflow uses the Rust triple. Also accept OS-ARCH
+    // manifests produced using std::env::consts on the same host.
+    if manifest.target != host
+        && !(host == "macos-aarch64" && manifest.target == "aarch64-apple-darwin")
+    {
+        return Err(format!("wrong OSDI target {}, expected {host}", manifest.target).into());
+    }
+    Ok(())
+}
+
+// Read both pipes concurrently. A noisy constructor can fill a pipe before it
+// exits, and a descendant can keep one open even after the probe has exited.
+fn capture_probe(
+    pipe: impl Read + Send + 'static,
+) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.take(64 * 1024).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    })?;
+    Ok(rx)
+}
+
+fn run_probe(command: &mut Command) -> Result<Vec<u8>> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + TIMEOUT;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let timeout = || format!("timed out after {} s", TIMEOUT.as_secs());
+    let result = (|| -> Result<_> {
+        let stdout = capture_probe(child.stdout.take().unwrap())?;
+        let stderr = capture_probe(child.stderr.take().unwrap())?;
+        // Drain both pipes before reaping the leader. A descendant holding
+        // either pipe open must still be in the group we can safely signal.
+        let stdout = stdout.recv_timeout(remaining()).map_err(|_| timeout())??;
+        let stderr = stderr.recv_timeout(remaining()).map_err(|_| timeout())??;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok((status, stdout, stderr));
+            }
+            if remaining().is_zero() {
+                return Err(timeout().into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    match result {
+        Ok((status, stdout, _)) if status.success() => Ok(stdout),
+        Ok((status, _, stderr)) => {
+            Err(format!("{status}: {}", String::from_utf8_lossy(&stderr).trim()).into())
+        }
+        Err(error) => {
+            // Best effort for descendants. Always stop and reap the child
+            // ourselves, including when /bin/kill is unavailable.
+            #[cfg(unix)]
+            {
+                let mut kill = Command::new("/bin/kill");
+                kill.arg("-KILL");
+                #[cfg(not(target_os = "macos"))]
+                kill.arg("--");
+                let _ = kill
+                    .arg(format!("-{}", child.id()))
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            child
+                .wait()
+                .map_err(|e| format!("{error}, cannot reap probe: {e}"))?;
+            Err(error)
+        }
+    }
+}
+
+/// Keep native constructors, diagnostics and loader failures out of the parent.
+/// The child uses the same digest-enforcing loader as simulation.
+pub fn probe_engine(path: &Path, digest: &str) -> Result<(String, Option<String>)> {
+    let output = run_probe(
+        Command::new(std::env::current_exe()?)
+            .arg("__pdk-probe")
+            .arg(path)
+            .arg(digest),
+    )
+    .map_err(|e| format!("OSDI ABI probe failed for {}: {e}", path.display()))?;
+    let output = String::from_utf8(output)?;
+    let mut lines = output.lines();
+    let version = lines
+        .next()
+        .and_then(|line| line.strip_prefix("ABI "))
+        .ok_or("missing OSDI ABI probe result")?;
+    Ok((version.to_owned(), lines.next().map(str::to_owned)))
+}
+
+fn probe_bundle(root: &Path, manifest: &OsdiBundleManifest) -> Result<()> {
+    check_host(manifest)?;
+    for entry in &manifest.entries {
+        if engine_file(&entry.name) {
+            probe_engine(&root.join(&entry.path), &entry.sha256)?;
+        }
+    }
+    Ok(())
+}
+
+// Serialize read/modify/write across CLI processes. Readers pin a generation
+// via a single atomic read of current and never need to wait for this lock.
+fn writer_lock(dest: &Path) -> Result<File> {
+    let path = dest.join(".install.lock");
+    publish::check_pointer(&path).at(&path)?;
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .at(&path)?;
+    lock.lock().at(&path)?;
+    Ok(lock)
+}
+
+fn activate(dest: &Path, digest: &str) -> Result<()> {
+    let current = dest.join("current");
+    publish::check_pointer(&current).at(&current)?;
+    // A repair must not replace a usable rollback point with a bad one.
+    if let Ok(old) = read_pointer(dest, "current") {
+        if old == digest {
+            return Ok(());
+        }
+        if verify_bundle(&dest.join(&old), Layout::Installed).is_ok() {
+            let previous = dest.join("previous");
+            publish::write_atomic_synced(&previous, old.as_bytes()).at(&previous)?;
+        }
+    }
+    publish::write_atomic_synced(&current, digest.as_bytes()).at(&current)?;
+    Ok(())
+}
+
+pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
+    let dest = ZamsPaths::from_env()?.install_root(explicit)?;
+    if !exists_without_following(&dest)? {
+        return Err(format!(
+            "no previous OSDI bundle: install root {} does not exist",
+            dest.display()
+        )
+        .into());
+    }
+    require_dir(&dest)?;
+    let pointer = dest.join("previous");
+    if !publish::check_pointer(&pointer).at(&pointer)? {
+        return Err("no previous OSDI bundle".into());
+    }
+    let _lock = writer_lock(&dest)?;
+    let digest = read_pointer(&dest, "previous")
+        .map_err(|e| format!("no valid previous OSDI bundle: {e}"))?;
+    if read_pointer(&dest, "current").is_ok_and(|current| current == digest) {
+        return Err("previous OSDI bundle is already current".into());
+    }
+    let previous = dest.join(&digest);
+    let manifest = verify_bundle(&previous, Layout::Installed)?;
+    probe_bundle(&previous, &manifest)?;
+    activate(&dest, &digest)?;
+    // A corrupt current cannot become a rollback point. Consume previous
+    // only after the switch succeeds, leaving it usable on publication failure.
+    if read_pointer(&dest, "previous").is_ok_and(|previous| previous == digest) {
+        if let Err(e) = fs::remove_file(&pointer).at(&pointer) {
+            eprintln!("zams: warning: cannot clear duplicate previous pointer: {e}");
+        }
+    }
+    Ok(previous)
+}
+
+fn cache_archive(archive: &Path, cache: &Path, digest: &str) -> Result<()> {
+    let tmp = Stage::new(cache)?;
+    let snapshot = tmp.0.join("archive");
+    publish::create_no_clobber(archive, &snapshot)?;
+    publish::replace_regular(&snapshot, &cache.join(digest))?;
+    Ok(())
+}
+
+// Keep the damaged tree outside the disposable stage. If publication fails,
+// restore its original name so no existing pointer is left dangling.
+fn repair_generation(dest: &Path, digest: &str, payload: &Path) -> Result<()> {
+    let installed = dest.join(digest);
+    require_dir(&installed)?;
+    let quarantine = private_dir(dest, "quarantine")?;
+    let damaged = quarantine.join(digest);
+    if let Err(e) = fs::rename(&installed, &damaged) {
+        let _ = fs::remove_dir(quarantine);
+        return Err(format!(
+            "cannot quarantine {} at {}: {e}",
+            installed.display(),
+            damaged.display()
+        )
+        .into());
+    }
+    if let Err(e) = fs::rename(payload, &installed) {
+        fs::rename(&damaged, &installed).map_err(|restore| {
+            format!(
+                "cannot publish repaired bundle at {}: {e}, cannot restore {}: {restore}",
+                installed.display(),
+                damaged.display()
+            )
+        })?;
+        let _ = fs::remove_dir(quarantine);
+        return Err(format!(
+            "cannot publish repaired bundle at {}: {e}",
+            installed.display()
+        )
+        .into());
+    }
+    if let Err(e) = fs::remove_dir_all(&quarantine) {
+        eprintln!(
+            "zams: warning: cannot remove quarantine {}: {e}",
+            quarantine.display()
+        );
+    }
+    Ok(())
+}
+
+enum InstallMode<'a> {
+    DataOnly,
+    Native { cache: Option<&'a Path> },
 }
 
 fn install(
     dest: &Path,
     expected: &str,
+    mode: InstallMode,
     acquire: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     check_digest(expected)?;
@@ -486,84 +782,118 @@ fn install(
 
     let payload = extract(&stage.0)?;
     let manifest = verify_bundle(&payload, Layout::Archive)?;
+    if let InstallMode::Native { cache } = mode {
+        probe_bundle(&payload, &manifest)?;
+        if let Some(cache) = cache {
+            if let Err(e) = cache_archive(&archive, cache, &digest) {
+                eprintln!(
+                    "zams: warning: cannot cache archive in {}: {e}",
+                    cache.display()
+                );
+            }
+        }
+    }
+
     let installed = dest.join(&digest);
     let current = dest.join("current");
     // Reject links before leaving even an inactive generation behind.
-    publish::check_pointer(&current)?;
-    if exists_without_following(&installed)? {
+    publish::check_pointer(&current).at(&current)?;
+    let _lock = writer_lock(dest)?;
+    let existing = exists_without_following(&installed)?;
+    if existing {
         // Never trust an existing directory solely because of its name.
-        if verify_bundle(&installed, Layout::Installed)? != manifest {
+        let verified = verify_bundle(&installed, Layout::Installed);
+        if verified.as_ref().ok() == Some(&manifest) {
+            activate(dest, &digest)?;
+            return Ok(installed);
+        }
+        // Only the native CLI has validated the replacement on this host.
+        if matches!(mode, InstallMode::DataOnly) {
+            verified?;
             return Err("existing bundle differs from the verified archive".into());
         }
-    } else {
-        // Only the installer may add these paths. Keep the builder's flat
-        // files and manifest intact for consumers of either layout.
-        for entry in &manifest.entries {
-            if let Some(alias) = entry.model_alias() {
-                fs::create_dir_all(payload.join("osdi"))?;
-                publish::create_no_clobber(&payload.join(&entry.path), &payload.join(alias))?;
-            }
-        }
-        fs::rename(payload, &installed)?;
     }
-    let next = stage.0.join("current");
-    let mut pointer = File::create_new(&next)?;
-    io::Write::write_all(&mut pointer, digest.as_bytes())?;
-    pointer.sync_all()?;
-    drop(pointer);
-    publish::repair_pointer(&next, &current)?;
+    // Finish both layouts before moving an existing generation aside.
+    for entry in &manifest.entries {
+        if let Some(alias) = entry.model_alias() {
+            let dir = payload.join("osdi");
+            fs::create_dir_all(&dir).at(&dir)?;
+            let alias = payload.join(alias);
+            publish::create_no_clobber(&payload.join(&entry.path), &alias).at(&alias)?;
+        }
+    }
+    if existing {
+        repair_generation(dest, &digest, &payload)?;
+    } else {
+        fs::rename(payload, &installed).at(&installed)?;
+    }
+    activate(dest, &digest)?;
     Ok(installed)
 }
 
-/// Install from a local .tar.gz (or .zip with BSD tar). Hash and extract a
-/// private snapshot so replacing the input cannot change the verified bytes.
+fn copy_archive(source: &Path, archive: &Path) -> Result<()> {
+    require_file(source)?;
+    let mut input = File::open(source).at(source)?;
+    let mut output = File::create_new(archive).at(archive)?;
+    io::copy(&mut input, &mut output)
+        .map_err(|e| format!("copy {} to {}: {e}", source.display(), archive.display()))?;
+    Ok(())
+}
+
+/// Data-only installation from a local .tar.gz (or .zip with BSD tar).
 pub fn install_bundle_from_archive(
     archive_path: &Path,
     expected_sha256: &str,
     dest_dir: &Path,
 ) -> Result<PathBuf> {
-    install(dest_dir, expected_sha256, |archive| {
-        require_file(archive_path)?;
-        io::copy(
-            &mut File::open(archive_path)?,
-            &mut File::create_new(archive)?,
-        )?;
-        Ok(())
-    })
+    install(
+        dest_dir,
+        expected_sha256,
+        InstallMode::DataOnly,
+        |archive| copy_archive(archive_path, archive),
+    )
 }
 
-/// Download with the OS curl and follow the same verification and commit path.
+/// Download with the OS curl and follow the same data-only installation path.
 pub fn fetch_and_install_bundle(
     url: &str,
     expected_sha256: &str,
     dest_dir: &Path,
 ) -> Result<PathBuf> {
-    install(dest_dir, expected_sha256, |archive| {
-        run_tool(
-            Command::new("curl")
-                .args([
-                    "--disable",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--location",
-                    "--globoff",
-                    "--proto",
-                    "=https,http,file",
-                    "--proto-redir",
-                    "=https,http",
-                    "--output",
-                ])
-                .arg(archive)
-                .arg("--url")
-                .arg(url),
-        )?;
-        Ok(())
-    })
+    install(
+        dest_dir,
+        expected_sha256,
+        InstallMode::DataOnly,
+        |archive| download(url, archive),
+    )
+}
+
+fn download(url: &str, archive: &Path) -> Result<()> {
+    run_tool(
+        Command::new("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--globoff",
+                "--proto",
+                "=https,http,file",
+                "--proto-redir",
+                "=https,http",
+                "--output",
+            ])
+            .arg(archive)
+            .arg("--url")
+            .arg(url),
+    )?;
+    Ok(())
 }
 
 fn install_from_args(args: &[&str]) -> Result<PathBuf> {
     let (mut archive, mut url, mut digest, mut dest) = (None, None, None, None);
+    let (mut cache, mut offline) = (None, false);
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         let slot = match flag {
@@ -571,6 +901,11 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
             "--url" => &mut url,
             "--sha256" => &mut digest,
             "--dest" => &mut dest,
+            "--cache-dir" => &mut cache,
+            "--offline" if !offline => {
+                offline = true;
+                continue;
+            }
             _ => return Err(format!("unknown install option {flag:?}").into()),
         };
         let value = args
@@ -582,16 +917,43 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
         }
     }
     let digest = digest.ok_or("archive install requires --sha256 HEX")?;
-    let dest = ZamsPaths::from_env()?.install_root(dest.map(Path::new))?;
-    match (archive, url) {
-        (Some(path), None) => install_bundle_from_archive(Path::new(path), digest, &dest),
-        (None, Some(url)) => fetch_and_install_bundle(url, digest, &dest),
-        _ => Err("specify exactly one of --from-archive and --url".into()),
+    check_digest(digest)?;
+    let paths = ZamsPaths::from_env()?;
+    let dest = paths.install_root(dest.map(Path::new))?;
+    let cache = paths
+        .cache_dir(cache.map(Path::new))
+        .map(|dir| dir.join("archives"));
+    let save = InstallMode::Native {
+        cache: cache.as_deref().ok(),
+    };
+    match (archive.map(Path::new), url) {
+        (Some(_), Some(_)) => Err("choose either --from-archive or --url".into()),
+        (Some(path), None) if !offline || exists_without_following(path)? => {
+            install(&dest, digest, save, |archive| copy_archive(path, archive))
+        }
+        _ if offline => {
+            let cached = cache
+                .map_err(|e| format!("offline cache: {e}"))?
+                .join(digest.to_ascii_lowercase());
+            install(
+                &dest,
+                digest,
+                InstallMode::Native { cache: None },
+                |archive| {
+                    copy_archive(&cached, archive)
+                        .map_err(|e| format!("offline cache {}: {e}", cached.display()).into())
+                },
+            )
+        }
+        (None, Some(url)) => install(&dest, digest, save, |archive| download(url, archive)),
+        _ => Err("specify one of --from-archive, --url or --offline".into()),
     }
 }
 
 /// Handle the arguments following `pdk install` for prebuilt bundles.
 /// Print the verified directory on success and return status 2 on any failure.
+/// Requires the `zams` executable's private probe entry point in the calling
+/// binary. Library clients can stage data with [`install_bundle_from_archive`].
 pub fn run_install(args: &[&str]) -> ExitCode {
     match install_from_args(args) {
         Ok(path) => {
@@ -610,24 +972,27 @@ pub enum Engine {
     Bsim4,
     Psp103,
     Bsim3,
+    Vbic,
 }
 
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::Bsim4, Self::Psp103, Self::Bsim3];
+    pub const ALL: [Self; 4] = [Self::Bsim4, Self::Psp103, Self::Bsim3, Self::Vbic];
 
     pub fn descriptor(self) -> &'static str {
         match self {
             Self::Bsim4 => "bsim4_ecl",
             Self::Psp103 => "PSP103VA",
             Self::Bsim3 => "bsim3v3",
+            Self::Vbic => "vbic13_4t",
         }
     }
 
     pub fn filename(self) -> &'static str {
         match self {
-            Self::Bsim4 => MODELS[0],
-            Self::Psp103 => MODELS[1],
-            Self::Bsim3 => MODELS[2],
+            Self::Bsim4 => REQUIRED[0],
+            Self::Psp103 => REQUIRED[1],
+            Self::Bsim3 => REQUIRED[2],
+            Self::Vbic => VBIC,
         }
     }
 
@@ -663,11 +1028,18 @@ pub enum Kit {
     Sky130,
     Gf180,
     Sg13,
+    Vbic,
 }
 
 impl Kit {
     // Provider priority for engines shared by multiple kits.
-    pub const ALL: [Self; 4] = [Self::Bsim4Ecl, Self::Sky130, Self::Gf180, Self::Sg13];
+    pub const ALL: [Self; 5] = [
+        Self::Bsim4Ecl,
+        Self::Sky130,
+        Self::Gf180,
+        Self::Sg13,
+        Self::Vbic,
+    ];
     pub const SKY_INDEX: &str = "models/sky130.lib.spice";
     pub const GF_INDEX: &str = "sm141064.ngspice";
 
@@ -677,12 +1049,14 @@ impl Kit {
             Self::Sky130 => "sky130",
             Self::Gf180 => "gf180mcu",
             Self::Sg13 => "sg13g2",
+            Self::Vbic => "vbic",
         }
     }
 
     pub fn engine(self) -> Engine {
         match self {
             Self::Sg13 => Engine::Psp103,
+            Self::Vbic => Engine::Vbic,
             Self::Bsim4Ecl | Self::Gf180 | Self::Sky130 => Engine::Bsim4,
         }
     }
@@ -692,7 +1066,7 @@ impl Kit {
             Self::Sg13 => Some("cornerMOSlv.lib"),
             Self::Gf180 => Some(Self::GF_INDEX),
             Self::Sky130 => Some(Self::SKY_INDEX),
-            Self::Bsim4Ecl => None,
+            Self::Bsim4Ecl | Self::Vbic => None,
         }
     }
 }
@@ -718,7 +1092,7 @@ impl Receipt {
         let file = base.join(kit.name());
         let text = match fs::read_to_string(&file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other?,
+            other => other.at(&file)?,
         };
         let (digest, cards) = text
             .trim()
@@ -749,11 +1123,14 @@ impl ModelStore {
         }
         let selected = explicit.or(paths.osdi.as_deref());
         let (bundle, archive) = match paths.install_root(explicit) {
-            Ok(root) if exists_without_following(&root.join("current"))? => {
+            Ok(root)
+                if exists_without_following(&root.join("current"))?
+                    || exists_without_following(&root.join(".install.lock"))? =>
+            {
                 let bundle = current_bundle_dir(&root)?;
                 let file = bundle.join("manifest.json");
                 require_file(&file)?;
-                let manifest = OsdiBundleManifest::parse(&fs::read_to_string(file)?)?;
+                let manifest = read_manifest(&file)?;
                 (bundle, Some(manifest))
             }
             _ => (
@@ -771,8 +1148,23 @@ impl ModelStore {
         })
     }
 
+    /// Recheck the whole pinned tree, including flat originals and osdi aliases.
+    pub fn verify_archive(&self) -> Result<()> {
+        if let Some(manifest) = &self.archive {
+            check_host(manifest)?;
+            if verify_bundle(&self.bundle, Layout::Installed)? != *manifest {
+                return Err("installed manifest changed during verification".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn bundle(&self) -> &Path {
         &self.bundle
+    }
+
+    pub fn is_archive(&self) -> bool {
+        self.archive.is_some()
     }
 
     pub fn cache(&self) -> Result<PathBuf> {
@@ -797,12 +1189,14 @@ impl ModelStore {
         }
         let base = self.cache()?;
         // Serialize the merge so concurrent engine-only updates cannot discard cards.
+        let path = base.join(format!("{kit}.lock"));
         let lock = File::options()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(base.join(format!("{kit}.lock")))?;
-        lock.lock()?;
+            .open(&path)
+            .at(&path)?;
+        lock.lock().at(&path)?;
         let cards = match (cards, kit.index()) {
             (None, Some(_)) => Receipt::read(&base, kit)?.and_then(|r| r.cards),
             (new, _) => new,
@@ -811,16 +1205,21 @@ impl ModelStore {
         Self::publish_record(&base.join(kit.name()), &format!("{digest} {cards}\n"))
     }
 
+    pub fn has_archive_engine(&self, engine: Engine) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|manifest| manifest.entries.iter().any(|e| e.name == engine.filename()))
+    }
+
     pub fn archive_engine(&self, engine: Engine) -> Result<Option<EngineFile>> {
         let Some(manifest) = &self.archive else {
             return Ok(None);
         };
         let name = engine.filename();
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or_else(|| format!("missing archive engine {name}"))?;
+        let Some(entry) = manifest.entries.iter().find(|entry| entry.name == name) else {
+            // parse already required all mandatory engines.
+            return Ok(None);
+        };
         let dir = self.bundle.join("osdi");
         require_dir(&dir)?;
         let path = dir.join(name);
@@ -866,7 +1265,7 @@ impl ModelStore {
 
     pub fn publish_record(path: &Path, value: &str) -> Result<()> {
         if fs::read_to_string(path).as_deref().ok() != Some(value) {
-            publish::write_atomic_synced(path, value.as_bytes())?;
+            publish::write_atomic_synced(path, value.as_bytes()).at(path)?;
         }
         Ok(())
     }
@@ -879,4 +1278,32 @@ pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn probe_timeout_stops_a_descendant_holding_the_pipes() {
+    let dir = crate::test_dir::create("probe-group");
+    // The leader exits successfully. Its child inherits both output pipes
+    // and holds a lock so we can detect a survivor without looking up PIDs.
+    let err = run_probe(Command::new("python3").current_dir(&dir).args([
+        "-I",
+        "-c",
+        r#"
+import fcntl, os, time
+lock = open("held", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+if os.fork() == 0:
+    time.sleep(20)
+"#,
+    ]))
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let file = File::open(dir.join("held")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while file.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "probe descendant still alive");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

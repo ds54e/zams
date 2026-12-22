@@ -13,6 +13,8 @@ const LIMITER_STATES: u64 = u64::from_le_bytes(*b"OSDILIM1");
 // Preserve the V1 wire spelling for every supported adapter preset.
 const ADAPTER_BYPASS: &[u8; 8] = b"MXBYPAS1";
 const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
+const UIC_START: &[u8; 8] = b"UICSTART";
+const FLOATING_JUMP: &[u8; 8] = b"FLTJUMP1";
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
@@ -237,6 +239,15 @@ impl Simulator {
                 w.float(reference_max_step);
                 w.0.extend(MX_RESERVED);
             }
+        }
+        if let Some(time) = cp.floating_jump {
+            w.0.extend_from_slice(FLOATING_JUMP);
+            w.float(time);
+        }
+        // Encode both modes so an absent tag unambiguously means a legacy image.
+        if cp.time == 0. {
+            w.0.extend_from_slice(UIC_START);
+            w.flag(cp.uic_start);
         }
         w.word(context.len() as u64);
         w.0.extend_from_slice(context);
@@ -590,6 +601,27 @@ impl Simulator {
                 return Err(error("analog checkpoint MX configuration mismatch"));
             }
             r.0 = r.0.strip_prefix(MX_RESERVED).ok_or_else(invalid)?;
+        }
+        // Legacy images omit the marker. Never inherit a later recovery
+        // from the destination used as the decoding template.
+        cp.floating_jump = if let Some(rest) = r.0.strip_prefix(FLOATING_JUMP) {
+            r.0 = rest;
+            let time = r.float()?;
+            if !time.is_finite() || time < 0. || time > cp.time {
+                return Err(invalid());
+            }
+            Some(time)
+        } else {
+            None
+        };
+        // v0.15.2 stored UIC only in the CLI startup identity. For untagged
+        // images use the caller's mode, which the CLI checks against that identity.
+        cp.uic_start = cp.time == 0. && self.config.uic;
+        if let Some(rest) = r.0.strip_prefix(UIC_START) {
+            r.0 = rest;
+            if cp.time != 0. || r.flag()? != self.config.uic {
+                return Err(error("analog checkpoint startup mismatch (UIC)"));
+            }
         }
         let context_len = r.size()?;
         if r.0.len() != context_len

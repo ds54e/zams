@@ -188,7 +188,7 @@ impl InputDrive {
     }
     fn apply(self, sim: &mut Simulator) {
         sim.circuit
-            .driver_mut(self.index)
+            .runtime_driver_mut(self.index)
             .drive(sim.time, self.logic, self.s0, self.s1);
     }
 }
@@ -230,7 +230,7 @@ struct Timeline {
     changed_drivers: Vec<usize>,
     stop: Option<PhysTime>,
     // Mesh ending at or before each frontier was taken under the paired stop.
-    // Only needed when a host edits the stop with unsealed noisy steps.
+    // Only needed when a host edits the stop with unsealed steps bounded by that stop.
     replay_stops: Vec<(PhysTime, PhysTime)>,
     wasted: u64,
     replayed_steps: AtomicU64,
@@ -315,8 +315,8 @@ impl Timeline {
     fn seconds(&self, t: PhysTime) -> f64 {
         t.diff_sec(self.origin, self.tick_sec)
     }
-    // Poll and seal times must never clip a natural step. Only the clocked
-    // noise grid needs the finite experiment horizon for its cell budget.
+    // Polls and seals never clip a natural step. The experiment stop bounds
+    // the noise budget and gives FINAL_STEP an accepted endpoint.
     fn natural_step_limit(&self, from: PhysTime) -> f64 {
         let index = self
             .replay_stops
@@ -324,7 +324,7 @@ impl Timeline {
         self.replay_stops
             .get(index)
             .map(|&(_, stop)| stop)
-            .or_else(|| self.noise_stop())
+            .or_else(|| self.step_stop())
             .map_or(f64::MAX, |stop| self.seconds(stop))
     }
 
@@ -333,7 +333,7 @@ impl Timeline {
             return;
         }
         self.truncate_replay_stops(self.through);
-        if let Some(old) = self.noise_stop() {
+        if let Some(old) = self.step_stop() {
             let last = self.replay_stops.last().map_or(self.anchor.at, |r| r.0);
             if last < self.through {
                 self.replay_stops.push((self.through, old));
@@ -356,8 +356,10 @@ impl Timeline {
         }
     }
 
-    fn noise_stop(&self) -> Option<PhysTime> {
-        self.stop.filter(|_| self.sim.config.noise_clock_enabled())
+    fn step_stop(&self) -> Option<PhysTime> {
+        self.stop.filter(|_| {
+            self.sim.config.noise_clock_enabled() || self.sim.circuit.native_final_step()
+        })
     }
 
     fn physical(&self, t: f64) -> Result<PhysTime> {
@@ -365,7 +367,7 @@ impl Timeline {
     }
 
     fn project_time(&self, t: f64, receiver: bool) -> Result<PhysTime> {
-        // Preserve the exact host endpoint when the finite noise limit rounds
+        // Preserve the exact host endpoint when the finite step limit rounds
         // to solver seconds and back to a neighbouring fixed-point stamp.
         let index = self
             .replay_stops
@@ -374,7 +376,7 @@ impl Timeline {
             .replay_stops
             .get(index)
             .map(|r| r.1)
-            .or_else(|| self.noise_stop());
+            .or_else(|| self.step_stop());
         if let Some(stop) = stop.filter(|&s| t == self.seconds(s)) {
             return Ok(stop);
         }
@@ -1425,6 +1427,22 @@ impl AnalogSolverBridge {
     pub fn group(&self, i: usize) -> Option<&Simulator> {
         self.groups.get(i).map(|g| &g.sim)
     }
+
+    /// Deliver FINAL_STEP to every island after sealing the declared stop.
+    pub fn finish_transient(&mut self) -> Result<()> {
+        if self
+            .groups
+            .iter()
+            .any(|g| g.sim.circuit.native_final_step() && g.through != g.committed)
+        {
+            return Err(error("OSDI final_step requires a sealed endpoint"));
+        }
+        for group in &mut self.groups {
+            group.sim.finish_transient()?;
+        }
+        Ok(())
+    }
+
     pub fn pinned_time(&self) -> PhysTime {
         self.groups[0].committed
     }

@@ -1,18 +1,27 @@
 use crate::{
-    deck::{load_inputs, DeckPlan, LoadedDeck, ModelCache},
-    number, parse_flags, Result,
+    deck::{load_inputs, LoadedDeck, ModelCache},
+    number, parse_flags_with_inputs, Result,
 };
 use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
-const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live]
+mod live;
+mod report;
+
+type Flags = std::collections::BTreeMap<String, String>;
+type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
+
+const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
 Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
-  --analysis  Defaults to DC, or initial DC for a .tran deck (tran with --live or positive --time).
+  --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
+              With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
+              analyses, defaulting to DC if none are present.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
-              Jump projects the deck's initial state at the observation time.
+              Jump advances to --time and projects the state across the jump.
+  --json      Emit zams.why/1 for a live solve (alias --format json).
   --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
                                      Static inspection uses its initial targets. Live tran executes its events.
   --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.
@@ -22,13 +31,26 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
 Static inspection exits successfully after reporting its findings. A failed live solve exits nonzero.";
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    let Some(flags) = parse_flags(
+    if args.iter().any(|a| crate::help::is_help(a)) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--json") || args.windows(2).any(|p| p == ["--format", "json"]) {
+        return report::run(args);
+    }
+    execute(args, &mut report::Report::default())
+}
+
+fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
+    let Some(flags) = parse_flags_with_inputs(
         args,
         &[
             "--netlist",
             "--analysis",
             "--time",
             "--live",
+            "--json",
+            "--format",
             "--param-seed",
             "--parasitics",
             "--typed-vams",
@@ -37,15 +59,48 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--driver-vams",
             "--module",
         ],
+        |_, _| false,
+        |_| Ok("--netlist"),
     )?
     else {
         println!("{HELP}");
         return Ok(());
     };
+    if flags.get("--format").is_some_and(|s| s != "json") {
+        return Err("--format requires json".into());
+    }
+    if report.enabled && !flags.contains_key("--live") {
+        return Err("JSON diagnostics require --live".into());
+    }
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    report.netlist = path.to_owned();
+    let live = flags.contains_key("--live");
     let requested = flags.get("--analysis").map(String::as_str);
-    let mode = requested.filter(|&s| s == "dc");
+    let schedule = live && matches!(requested, None | Some("dc")) && !flags.contains_key("--time");
+    let mode = if schedule || requested == Some("dc") {
+        Some("dc")
+    } else {
+        live.then_some("tran")
+    };
     let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
+    let result = if schedule {
+        live::run(&flags, &mut cards, parasitics, report)
+    } else {
+        evaluate(&flags, &mut cards, parasitics, report)
+    };
+    if report.enabled && result.is_err() {
+        report.lines = cards.lines;
+    }
+    result
+}
+
+fn evaluate(
+    flags: &Flags,
+    cards: &mut crate::cards::Cards,
+    parasitics: Parasitics,
+    report: &mut report::Report,
+) -> Result<()> {
+    let requested = flags.get("--analysis").map(String::as_str);
     let cache = ModelCache::default();
     let live = flags.contains_key("--live");
     let time = flags
@@ -64,50 +119,34 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     {
         cards.analysis = Some("dc".into());
     }
-    let deck = loop {
-        let sweep_temp = live
-            && time.is_none()
-            && cards.analysis.as_deref() == Some("dc")
-            && lower_temperature_sweep(
-                &mut cards,
-                flags
-                    .get("--param-seed")
-                    .map(|s| crate::integer(s))
-                    .transpose()?
-                    .unwrap_or(0),
-            )?;
-        let plan = DeckPlan::new(&cards, &flags, parasitics.clone())?;
-        if sweep_temp {
-            if plan.template.axes() != ["temp"] {
-                return Err("this command requires a single deck point".into());
-            }
-            for i in 0..plan.template.point_count() {
-                let temp = plan.template.point_parameters(i)?["temp"];
-                plan.point(i, &cache)
-                    .and_then(|deck| inspect(deck, &flags, ConstraintAnalysis::Dc, None))
-                    .map_err(|e| format!("DC solve at temp={temp}: {e}"))?;
-            }
-            println!("Live Dc solve completed.");
-            return Ok(());
-        }
+    let mut deck = loop {
+        let mut plan = live::plan(cards, flags, parasitics.clone())?;
+        // Preserve UIC until the active analysis is known.
+        plan.transient = cards.analysis.as_deref() != Some("dc");
         if plan.template.point_count() != 1 {
             return Err("this command requires a single deck point".into());
         }
         let deck = plan.point(0, &cache)?;
-        if !auto || cards.analysis.is_some() || deck.tran.is_some() {
+        if !auto || cards.analysis.as_deref() == Some("dc") || deck.tran.is_some() {
             break deck;
         }
         if cards.spectre.is_empty() {
             cards.analysis = Some("dc".into());
         } else {
             // Embedded SPICE sources were lowered when the templates were read.
-            cards = crate::cards::Cards::load_with_line_meters(path, false, Some("dc"), false)?;
+            *cards = crate::cards::Cards::load_with_line_meters(
+                &report.netlist,
+                false,
+                Some("dc"),
+                false,
+            )?;
         }
     };
     let analysis = match requested {
         None if deck.tran.is_some() && (live || time.is_some_and(|t| t > 0.)) => {
             ConstraintAnalysis::Transient
         }
+        None if deck.uic => ConstraintAnalysis::Jump,
         None if deck.tran.is_some() => ConstraintAnalysis::InitialDc,
         None | Some("dc") => ConstraintAnalysis::Dc,
         Some("initial-dc") => ConstraintAnalysis::InitialDc,
@@ -115,8 +154,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Some("jump") => ConstraintAnalysis::Jump,
         _ => return Err("--analysis requires dc, initial-dc, tran or jump".into()),
     };
-    inspect(deck, &flags, analysis, time)?;
-    if live {
+    inspect(&mut deck, flags, Solve::Selected(analysis), time, report)?;
+    if live && !report.enabled {
         println!("Live {analysis:?} solve completed.");
     }
     Ok(())
@@ -201,10 +240,10 @@ Vhot in 0 2
 
 // Temperature changes device stamps and parameter bindings. Schedule a fresh
 // deck point for each temperature, leaving any source axis for the DC solver.
-fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result<bool> {
+fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result<Option<usize>> {
     use crate::cards::split;
     let Some(mut line) = crate::front::selected_dc_for_temperature(cards, seed)? else {
-        return Ok(false);
+        return Ok(None);
     };
     // Replace only top-level analyses, including those inside guards. Keep
     // the original guards and declarations in place for point elaboration.
@@ -219,6 +258,7 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
         }
         depth != 0 || !cmd.eq_ignore_ascii_case(".dc")
     });
+    let original_len = cards.lines.len();
     let args = split(&line.text).1;
     let (source, rest) = split(args);
     let list = split(rest).0.eq_ignore_ascii_case("list");
@@ -227,7 +267,7 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
         if list || fields.len() != 8 {
             line.text = format!(".step {args}");
             cards.lines.push(line);
-            return Ok(true);
+            return Ok(Some(original_len));
         }
         if fields[4].eq_ignore_ascii_case("temp") {
             return Err(crate::front::located(&line, "duplicate .dc temperature axis").into());
@@ -237,7 +277,7 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
         (&fields[4..], &fields[..4])
     } else {
         cards.lines.push(line);
-        return Ok(false);
+        return Ok(None);
     };
     cards.lines.push(zams_solve::SpiceLine {
         text: format!(".step {}", temp.join(" ")),
@@ -245,17 +285,44 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
     });
     line.text = format!(".dc {}", other.join(" "));
     cards.lines.push(line);
-    Ok(true)
+    Ok(Some(original_len))
+}
+
+#[derive(Clone, Copy)]
+enum Solve {
+    Selected(ConstraintAnalysis),
+    Ac,
+    Noise,
 }
 
 fn inspect(
-    mut deck: LoadedDeck,
-    flags: &std::collections::BTreeMap<String, String>,
-    analysis: ConstraintAnalysis,
+    deck: &mut LoadedDeck,
+    flags: &Flags,
+    solve: Solve,
     time: Option<f64>,
+    report: &mut report::Report,
 ) -> Result<()> {
-    crate::sim::noise::reject_unsupported(&deck, "why")?;
+    report.behaviors.clear();
+    inspect_deck(deck, flags, solve, time, report).inspect_err(|err| {
+        if report.enabled {
+            report.locate(deck, &err.to_string());
+        }
+    })
+}
+
+fn inspect_deck(
+    deck: &mut LoadedDeck,
+    flags: &Flags,
+    solve: Solve,
+    time: Option<f64>,
+    report: &mut report::Report,
+) -> Result<()> {
+    crate::sim::noise::reject_unsupported(deck, "why")?;
     let live = flags.contains_key("--live");
+    let analysis = match solve {
+        Solve::Selected(analysis) => analysis,
+        Solve::Ac | Solve::Noise => ConstraintAnalysis::Dc,
+    };
     let t = time.unwrap_or_else(|| {
         if live && analysis == ConstraintAnalysis::Transient {
             deck.tran.map_or(0., |(_, stop)| stop)
@@ -266,14 +333,21 @@ fn inspect(
     if t < 0. || (analysis == ConstraintAnalysis::InitialDc && t != 0.) {
         return Err("time must be nonnegative and initial DC requires time zero".into());
     }
-    let sweep_dc = live && analysis == ConstraintAnalysis::Dc && time.is_none();
+    let sweep_dc =
+        live && matches!(solve, Solve::Selected(ConstraintAnalysis::Dc)) && time.is_none();
     if sweep_dc {
         if let Some(sweep) = &deck.dc {
             crate::limits::dc(sweep, deck.dc2.as_ref())?;
         }
         deck.set_dc_start()?;
     }
-    let builder = deck.base_builder(&deck.base, None)?;
+    if live {
+        deck.check_passive_resistors(|_| true)?;
+    }
+    let observer = report
+        .enabled
+        .then_some(crate::devices::Observer::Nonfinite(&mut report.behaviors));
+    let builder = deck.base_builder_with_observer(&deck.base, None, observer, false)?;
     let (mut builder, guards) = match (flags.get("--driver-vams"), flags.get("--module")) {
         (None, None) => (builder, vec![]),
         (Some(file), Some(module)) => {
@@ -295,12 +369,31 @@ fn inspect(
         deck.finish_circuit(builder)?
     };
     if live {
+        live::validate_outputs(deck, &c, solve)?;
+        // DC ignores startup clamps. Qualify explicit ICs against the initial
+        // voltage laws as well before declaring the deck healthy.
+        if analysis != ConstraintAnalysis::Jump && !deck.ic.is_empty() {
+            if let Some(conflict) = c.ideal_constraint_conflict(0., ConstraintAnalysis::InitialDc) {
+                for term in &conflict.terms {
+                    if term.origin.starts_with("initial condition ") {
+                        report.add(term.location.as_ref(), ".ic", 100);
+                    } else {
+                        report.add(term.location.as_ref(), &term.origin, 99);
+                    }
+                }
+                return Err(conflict.to_string().into());
+            }
+        }
         let resistances = deck.resistances(&c)?;
+        if matches!(solve, Solve::Ac | Solve::Noise) {
+            resistances.check_implicit_dc(&c)?;
+            return live::frequency(deck, &c, solve, flags);
+        }
         match analysis {
             ConstraintAnalysis::Dc => {
                 if let Some(list) = deck.dc_list.as_ref().filter(|_| sweep_dc) {
                     crate::analysis::single_dc(
-                        &deck,
+                        deck,
                         &mut c,
                         &resistances,
                         &list.source,
@@ -334,27 +427,66 @@ fn inspect(
                 resistances.start(c, Config::default(), guards)?;
             }
             ConstraintAnalysis::Transient => {
-                let mut sim = resistances.start(c, deck.transient_config()?, guards)?;
+                let mut config = deck.transient_config()?;
+                config.uic = deck.uic;
+                let mut sim = if deck.uic {
+                    zams_solve::Simulator::new(c, config, guards, false)?
+                } else {
+                    resistances.start(c, config, guards)?
+                };
                 resistances.advance(&mut sim, t)?;
             }
             ConstraintAnalysis::Jump => {
-                let x = c.solve_consistent_ic_at_jump(t, &c.initial(), &Backend::Auto)?;
+                // Start from clamped DC or the strict UIC projection. Later
+                // jumps must include the state accumulated before the event.
+                let mut config = if deck.tran.is_some() {
+                    deck.transient_config()?
+                } else {
+                    Config::default()
+                };
+                config.uic = deck.uic;
+                let mut sim = resistances.start(c, config, guards)?;
+                if deck.uic && t == 0. {
+                    return Ok(());
+                }
+                if t > 0. {
+                    resistances.advance(&mut sim, t)?;
+                }
+                let x = sim
+                    .circuit
+                    .solve_consistent_ic_at_jump(t, &sim.x, &Backend::Auto)?;
                 resistances.check(t, &x)?;
             }
         }
         return Ok(());
     }
 
-    let structural = c.structural_singularity(analysis);
+    // The charge-only projection omits currents recovered by differentiated
+    // KCL. Use the full flow and charge support for a static jump witness.
+    let pattern = if analysis == ConstraintAnalysis::Jump {
+        ConstraintAnalysis::Transient
+    } else {
+        analysis
+    };
+    let structural = c.structural_singularity(pattern);
+    let floating = match analysis {
+        ConstraintAnalysis::Dc => c.dc_path_witness(false),
+        ConstraintAnalysis::InitialDc => c.dc_path_witness(true),
+        ConstraintAnalysis::Jump if deck.tran.is_some() && !deck.uic => c.dc_path_witness(true),
+        ConstraintAnalysis::Jump | ConstraintAnalysis::Transient => c.transient_path_witness(),
+    };
     let conflict = c.ideal_constraint_conflict(t, analysis);
     println!("{analysis:?} at t={t} s");
+    if let Some(names) = &floating {
+        println!("singular matrix: no DC path to ground at {names}");
+    }
     if let Some(detail) = &structural {
-        println!("{detail}\n{}", c.structural_origins(detail, analysis, t));
+        println!("{detail}\n{}", c.structural_origins(detail, pattern, t));
     }
     if let Some(detail) = &conflict {
         println!("{detail}");
     }
-    if structural.is_none() && conflict.is_none() {
+    if floating.is_none() && structural.is_none() && conflict.is_none() {
         println!("No structural or ideal-conflict witness found.");
     }
     Ok(())

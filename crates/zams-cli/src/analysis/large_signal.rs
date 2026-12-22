@@ -3,11 +3,12 @@ mod hot_s;
 mod load_pull;
 mod qp;
 use super::{hb::summary, required, Backend, Flags, LoadedDeck, Result, Table};
+use crate::probe_core::voltage_difference;
 use crate::{devices::Extra, expr::scalar};
 use std::{f64::consts::TAU, sync::Arc};
 use zams_solve::{
     floquet::{ForcedOrbit, Shooting},
-    voltage, AnalyticWaveform, Circuit, Complex64 as Z, Config, Node, Source, GROUND,
+    AnalyticWaveform, Circuit, Complex64 as Z, Config, Node, Source, GROUND,
 };
 
 pub(super) const FLAGS: &[&str] = &[
@@ -248,8 +249,7 @@ impl Sweep<'_> {
         let z =
             tone.circuit
                 .map_ac_frequencies(&[hz], Some(AC_DRIVE), 1, &Backend::Auto, |pt| {
-                    let v = |n: Node| if n == GROUND { Z::default() } else { pt.x[n.0] };
-                    (v(p) - v(n)).abs()
+                    crate::probe_core::ac_difference(&pt, (p, n)).abs()
                 })?[0];
         // z is the output transimpedance for a unit Norton input current.
         let gain = 20. * (2f64.log10() + z.log10()) - 10. * (self.rs.log10() + self.rl.log10());
@@ -363,6 +363,8 @@ fn cubic_slope(pin: f64, last_pin: f64, im3: f64, last_im3: f64) -> bool {
         return false;
     }
     let slope_error = (im3 - last_im3) / step_db - 3.;
+    // At fixed small-signal gain, the intercept change is exactly
+    // -slope_error * step_db / 2 for both PAC and two-tone extraction.
     slope_error.abs() <= 0.1 && (0.5 * slope_error * step_db).abs() <= 0.05
 }
 
@@ -374,7 +376,7 @@ fn check_mesh(name: &str, coarse: Z, fine: Z) -> Result<()> {
 }
 
 fn fundamental(orbit: &ForcedOrbit, period: f64, p: Node, n: Node) -> Z {
-    let v = |x: &[f64]| voltage(x, p) - voltage(x, n);
+    let v = |x: &[f64]| voltage_difference(x, (p, n));
     let mut samples = orbit.samples();
     let (mut prev_t, first) = samples.next().unwrap();
     let start = prev_t;

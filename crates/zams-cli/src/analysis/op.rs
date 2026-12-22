@@ -76,13 +76,20 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
         }
     }
     let writer = crate::result_output()?;
-    let libraries =
-        crate::front::ModelRouter::libraries(&paths, &ModelCache::default(), |_, _| {})?;
+    let libraries = crate::front::ModelRouter::libraries(&paths, &ModelCache::default(), |_, _| {})
+        .map_err(|err| {
+            if !table.json {
+                if let Some(load) = err.downcast_ref::<crate::native::LoadError>() {
+                    return load.message.clone().into();
+                }
+            }
+            err
+        })?;
     table.columns(
         ["library"]
             .into_iter()
             .chain(INFO_COLUMNS[1..].iter().copied())
-            .chain(["uses_abstime", "opvar", "units", "description"])
+            .chain(["uses_abstime", "opvar", "units", "description", "lifecycle"])
             .map(str::to_owned),
     )?;
     for (path, library) in paths.iter().zip(libraries) {
@@ -108,6 +115,8 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
                             None => out.push_str(missing),
                         }
                     }
+                    out.push(',');
+                    text(out, json, library.lifecycle());
                 });
             }
         }
@@ -127,15 +136,212 @@ pub(crate) struct Signals {
     pub names: Vec<String>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, String)>>,
+    mos1: BTreeMap<String, MosProbe>,
+    polarity: BTreeMap<usize, f64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelFamily {
+    Bsim4Ecl,
+    Psp103,
+    OtherPsp,
+    OtherMos,
+    Vbic13,
+    Other,
+}
+
+impl ModelFamily {
+    pub(crate) fn classify(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("bsim4_ecl") {
+            Self::Bsim4Ecl
+        } else if name.eq_ignore_ascii_case("vbic13_4t") {
+            Self::Vbic13
+        } else if zams_osdi::mos::is_bsim3(name) || name.eq_ignore_ascii_case("bsim4va") {
+            Self::OtherMos
+        } else if name
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("psp"))
+        {
+            if ["psp103va", "psp103tva", "pspnqs103va"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+            {
+                Self::Psp103
+            } else {
+                Self::OtherPsp
+            }
+        } else {
+            Self::Other
+        }
+    }
+
+    fn mos_outputs(self, info: ModelInfo<'_>) -> bool {
+        // Other PSP descriptors use the same terminal aliases only when
+        // they qualify through the general id/vgs fallback.
+        matches!(self, Self::Bsim4Ecl | Self::Psp103 | Self::OtherMos)
+            || (info
+                .opvars
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case("id"))
+                && info
+                    .opvars
+                    .iter()
+                    .any(|v| v.name.eq_ignore_ascii_case("vgs")))
+    }
+}
+
+pub(crate) fn mos_outputs(info: ModelInfo<'_>) -> bool {
+    ModelFamily::classify(info.name).mos_outputs(info)
+}
+
+fn mos_extension<'a>(info: ModelInfo<'_>, param: &'a str) -> Option<&'a str> {
+    let family = ModelFamily::classify(info.name);
+    if !family.mos_outputs(info) {
+        return None;
+    }
+    if matches!(family, ModelFamily::Psp103 | ModelFamily::OtherPsp) {
+        // PSP distinguishes channel current ids from each external pin.
+        return match param {
+            "id" => Some("ide"),
+            "is" => Some("ise"),
+            "ib" => Some("ibe"),
+            "ig" => Some("ige"),
+            "region" => Some("region"),
+            _ => None,
+        };
+    }
+    matches!(param, "id" | "is" | "ib" | "ig" | "region").then_some(param)
+}
+
+// The extension distinguishes a positive, below-threshold gate drive
+// from cutoff. Use voltages in the active source orientation.
+fn region(drive: f64, overdrive: f64, margin: f64) -> f64 {
+    if overdrive <= 0. {
+        if drive <= 0. {
+            0.
+        } else {
+            3.
+        }
+    } else if margin < 0. {
+        1.
+    } else {
+        2.
+    }
+}
+
+struct MosProbe {
+    local: Circuit,
+    pins: [Node; 4],
+    sign: f64,
+    threshold: f64,
+    gamma: f64,
+    phi: f64,
+    fields: Vec<(usize, String)>,
+}
+
+impl MosProbe {
+    fn new(deck: &LoadedDeck, c: &Circuit, e: &zams_solve::SpiceElement) -> Result<Self> {
+        let mos = c.mos1_instance(&e.name).ok_or("missing MOS1 instance")?;
+        let sign = if mos.kind == zams_solve::MosType::Pmos {
+            -1.
+        } else {
+            1.
+        };
+        Ok(Self {
+            local: deck.mos1_probe(e)?,
+            pins: mos.terminals,
+            sign,
+            threshold: mos.vth,
+            gamma: mos.gamma,
+            phi: mos.phi,
+            fields: vec![],
+        })
+    }
+    fn sample(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        let pins = self.pins.map(|p| voltage(x, p));
+        let [d, g, s, b] = pins;
+        let currents = self.local.dc_residual(0., &pins)?;
+        let (jr, jq) = self.local.ac_jacobians(0., &pins)?;
+        // Use the active drain row for reverse-mode gm and gds.
+        let (drain, source) = if self.sign * (d - s) < 0. {
+            (2, d)
+        } else {
+            (0, s)
+        };
+        let source = self.sign * source;
+        let drive = self.sign * g - source;
+        let vbs = self.sign * b - source;
+        let root = self.phi.sqrt();
+        let body = if vbs <= 0. {
+            (self.phi - vbs).sqrt()
+        } else {
+            (root - 0.5 * vbs / root).max(0.)
+        };
+        let vt = self.threshold + self.gamma * (body - root);
+        let overdrive = drive - vt;
+        for (i, key) in &self.fields {
+            out[*i] = match key.as_str() {
+                "id" | "ids" => self.sign * currents[0],
+                "ig" => self.sign * currents[1],
+                "is" => self.sign * currents[2],
+                "ib" => self.sign * currents[3],
+                "gm" => jr.get(drain, 1),
+                "gds" => jr.get(drain, drain),
+                "cgg" => jq.get(1, 1),
+                "vgs" => self.sign * (g - s),
+                "vds" => self.sign * (d - s),
+                "vbs" => self.sign * (b - s),
+                "vth" => self.sign * vt,
+                "vdsat" => self.sign * overdrive.max(0.),
+                "region" => region(drive, overdrive, (d - s).abs() - overdrive),
+                _ => return Err(format!("unknown MOS1 opvar {key}").into()),
+            };
+        }
+        Ok(())
+    }
+}
+
+fn mos_region(c: &Circuit, index: usize, x: &[f64], polarity: f64) -> Result<f64> {
+    let [vgs, vds, vth, vdsat, vgt, vsat, ng_gs, ng_ds] = c.dc_opvars(
+        index,
+        x,
+        [
+            "vgs", "vds", "vth", "vdsat", "vgt", "vsat", "ng_vgs", "ng_vds",
+        ],
+    )?;
+    // Berkeley VON is normalized even on older engines whose terminal
+    // voltages are raw. A depletion threshold retains its negative sign.
+    let sign = if vgt.is_some() { 1. } else { polarity };
+    let ds = ng_ds
+        .or_else(|| vds.map(|v| sign * v))
+        .ok_or("region requires vds")?;
+    let drive = ng_gs
+        .or_else(|| vgs.map(|v| sign * v))
+        .ok_or("region requires vgs")?
+        - ds.min(0.);
+    let overdrive = match vgt {
+        Some(v) => v,
+        None => {
+            let vt = vth.ok_or("region requires vth")?;
+            let berkeley = ng_gs.is_some()
+                || c.osdi_model_info(index)
+                    .is_some_and(|info| ModelFamily::classify(info.name) == ModelFamily::Bsim4Ecl);
+            drive - if berkeley { vt } else { sign * vt }
+        }
+    };
+    let margin = vsat
+        .or_else(|| vdsat.map(|sat| ds.abs() - sat.abs()))
+        .ok_or("region requires vdsat or vsat")?;
+    Ok(region(drive, overdrive, margin))
 }
 
 // ngspice prefixes flattened X-device paths with the leaf device letter.
 // Keep the deck's escaped components intact for public probe lookup.
-fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
+pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
     let name = deck.probe_name(name).to_ascii_lowercase();
     if name.starts_with('x') {
         if let Some((_, leaf)) = name.rsplit_once('.') {
-            if let Some(letter @ ('m' | 'n')) = leaf.chars().next() {
+            if let Some(letter @ ('m' | 'n' | 'q')) = leaf.chars().next() {
                 return format!("{letter}.{name}");
             }
         }
@@ -143,7 +349,119 @@ fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
     name
 }
 
+// The front end routes Q cards through an N instance named nq...
+fn bipolar_alias(deck: &LoadedDeck, name: &str, info: ModelInfo<'_>) -> Option<String> {
+    if ModelFamily::classify(info.name) != ModelFamily::Vbic13 {
+        return None;
+    }
+    let public = deck.probe_name(name);
+    let (path, leaf) = public.rsplit_once('.').unwrap_or(("", public));
+    let q = leaf.strip_prefix('n').filter(|s| s.starts_with('q'))?;
+    Some(if path.is_empty() {
+        q.to_owned()
+    } else {
+        format!("q.{path}.{q}")
+    })
+}
+
+// Keep element and native instance ordinals separate. Batch AC can also
+// request individual .control vectors outside the deck's saved selection.
+pub(crate) struct DeviceIndex(BTreeMap<String, (usize, Option<usize>)>);
+
+impl DeviceIndex {
+    pub(crate) fn get<'a>(
+        deck: &'a LoadedDeck,
+        c: &Circuit,
+        key: &str,
+    ) -> Option<(&'a zams_solve::SpiceElement, Option<usize>)> {
+        let index = deck.device_index.get_or_init(|| {
+            let mut names = BTreeMap::new();
+            let mut instances = 0;
+            for (slot, e) in deck.elements().iter().enumerate() {
+                let native = osdi_instance(deck, e).then(|| {
+                    let i = instances;
+                    instances += 1;
+                    i
+                });
+                let entry = (slot, native);
+                names.insert(e.name.clone(), entry);
+                if let Some(alias) = native
+                    .and_then(|i| c.osdi_model_info(i))
+                    .and_then(|info| bipolar_alias(deck, &e.name, info))
+                {
+                    names.insert(alias, entry);
+                }
+                if native.is_some() || e.kind == 'm' {
+                    names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
+                }
+            }
+            Self(names)
+        });
+        let &(slot, native) = index.0.get(key)?;
+        Some((&deck.elements()[slot], native))
+    }
+}
+
+pub(crate) fn check_mos_current(deck: &LoadedDeck, c: &Circuit, probe: &Observable) -> Result<()> {
+    let Observable::Device { device, param } = probe else {
+        return Ok(());
+    };
+    if deck.mos_current_available(param) {
+        return Ok(());
+    }
+    // Resolve the instance first so bipolar base current (ib) remains valid.
+    let key = deck.element_name(device)?;
+    if DeviceIndex::get(deck, c, key).is_some_and(|(e, native)| {
+        e.kind == 'm'
+            || native
+                .and_then(|i| c.osdi_model_info(i))
+                .is_some_and(mos_outputs)
+    }) {
+        return Err("transient MOS terminal saves require displacement current, which is unavailable at print points".into());
+    }
+    Ok(())
+}
+
+pub(crate) struct AcBias {
+    x: Vec<f64>,
+    values: BTreeMap<String, f64>,
+}
+
 impl Signals {
+    pub(crate) fn at_bias(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<f64> {
+        let name = Observable::parse(label)?.canonical_name();
+        if deck.op_bias.get().is_none() {
+            let selected = deck.saves.selected(deck, c);
+            let mut labels: Vec<_> = selected
+                .iter()
+                .map(String::as_str)
+                .filter(|s| s.contains('@') && raw::bind_static(deck, c, s).is_err())
+                .collect();
+            // A named write may bypass the deck selection entirely.
+            if !labels
+                .iter()
+                .any(|s| Observable::parse(s).is_ok_and(|o| o.canonical_name() == name))
+            {
+                labels = vec![label];
+            }
+            let signals = Self::bind(deck, c, &[], &labels)?;
+            let mut worker = c.worker_clone()?;
+            let x = super::dc_bias(deck, &mut worker, &mut None)?;
+            let mut values = vec![0.; signals.names.len()];
+            signals.sample(c, &x, &mut values)?;
+            let values = signals.names.into_iter().zip(values).collect();
+            let _ = deck.op_bias.set(AcBias { x, values });
+        }
+        let bias = deck.op_bias.get().unwrap();
+        if let Some(&value) = bias.values.get(&name) {
+            return Ok(value);
+        }
+        let signal = Self::bind(deck, c, &[], &[label])?;
+        let mut value = [0.];
+        signal.sample(c, &bias.x, &mut value)?;
+        Ok(value[0])
+    }
+
     pub(crate) fn bind(
         deck: &LoadedDeck,
         c: &Circuit,
@@ -151,75 +469,150 @@ impl Signals {
         labels: &[&str],
     ) -> Result<Self> {
         let mut signals = Self::default();
+        signals.bind_defaults(deck, c, defaults)?;
+        if labels.is_empty() {
+            signals.bind_default_opvars(deck, c)?;
+            return Ok(signals);
+        }
+        for label in labels {
+            signals
+                .bind_label(deck, c, label)
+                .map_err(|e| deck.saves.error(label, e))?;
+        }
+        Ok(signals)
+    }
+
+    fn bind_defaults(&mut self, deck: &LoadedDeck, c: &Circuit, defaults: &[Probe]) -> Result<()> {
+        for probe in defaults {
+            let node = deck.resolve(probe, c)?;
+            self.nodes.push((
+                self.names.len(),
+                raw::BoundSignal(node, zams_solve::GROUND, raw::SampleLaw::Difference),
+            ));
+            self.names.push(probe.to_string());
+        }
+        Ok(())
+    }
+
+    fn bind_default_opvars(&mut self, deck: &LoadedDeck, c: &Circuit) -> Result<()> {
         let instances = deck
             .elements()
             .iter()
             .filter(|e| osdi_instance(deck, e))
             .enumerate();
-        for probe in defaults {
-            let node = deck.resolve(probe, c)?;
-            signals.nodes.push((
-                signals.names.len(),
-                raw::BoundSignal(node, zams_solve::GROUND, raw::SampleLaw::Difference),
-            ));
-            signals.names.push(probe.to_string());
-        }
-        if labels.is_empty() {
-            for (index, element) in instances {
-                let device = raw_device_name(deck, &element.name);
-                let info = c
-                    .osdi_model_info(index)
-                    .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
-                for param in MOS_PARAMS {
-                    let observable = Observable::Device {
-                        device: device.clone(),
-                        param: param.to_owned(),
-                    };
-                    if let Some(native) = observable.resolve_opvar(info) {
-                        signals.add_opvar(index, native, &observable);
-                    }
-                }
-            }
-            return Ok(signals);
-        }
-        let mut indices = BTreeMap::new();
         for (index, element) in instances {
-            indices.insert(element.name.clone(), index);
-            indices
-                .entry(raw_device_name(deck, &element.name))
-                .or_insert(index);
-        }
-        for label in labels {
-            let bind = || -> Result<_> {
-                let observable = Observable::parse(label)?;
-                if let Observable::Device { device, .. } = &observable {
-                    let key = deck.element_name(device)?;
-                    if let Some(&index) = indices.get(key) {
-                        let info = c
-                            .osdi_model_info(index)
-                            .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
-                        let native = observable
-                            .resolve_opvar(info)
-                            .ok_or_else(|| format!("unknown opvar {label} for {}", info.name))?;
-                        return Ok(Some((index, native.to_owned(), observable)));
-                    }
-                }
-                Ok(None)
-            };
-            if let Some((index, native, observable)) =
-                bind().map_err(|e| deck.saves.error(label, e))?
-            {
-                signals.add_opvar(index, &native, &observable);
+            let device = raw_device_name(deck, &element.name);
+            let info = c
+                .osdi_model_info(index)
+                .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+            let device = bipolar_alias(deck, &element.name, info).unwrap_or(device);
+            let params: &[_] = if ModelFamily::classify(info.name) == ModelFamily::Vbic13 {
+                &[
+                    "gm", "go", "gmu", "gpi", "gx", "vbe", "vbc", "ib", "ic", "cbe", "cbc", "cbep",
+                    "cbcp",
+                ]
             } else {
-                let signal =
-                    raw::bind_signal(deck, c, label).map_err(|e| deck.saves.error(label, e))?;
-                signals.nodes.push((signals.names.len(), signal));
-                signals
-                    .names
-                    .push(Observable::parse(label)?.canonical_name());
+                &MOS_PARAMS
+            };
+            for &param in params {
+                let observable = Observable::Device {
+                    device: device.clone(),
+                    param: param.to_owned(),
+                };
+                if let Some(native) = observable.resolve_opvar(info) {
+                    self.add_opvar(index, native, &observable);
+                }
             }
         }
-        Ok(signals)
+        Ok(())
+    }
+
+    fn bind_label(&mut self, deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<()> {
+        let observable = Observable::parse(label)?;
+        let column = self.names.len();
+        if let Observable::Device { device, param } = &observable {
+            check_mos_current(deck, c, &observable)?;
+            let key = deck.element_name(device)?;
+            let indexed = DeviceIndex::get(deck, c, key);
+            if let Some((e, None)) = indexed.filter(|(e, _)| e.kind == 'm') {
+                return self.bind_mos1(deck, c, e, param, &observable);
+            }
+            if let Some((e, Some(index))) = indexed {
+                return self.bind_osdi(deck, c, (e, index), label, &observable, (device, param));
+            }
+        }
+        self.nodes.push((column, raw::bind_static(deck, c, label)?));
+        self.names.push(observable.canonical_name());
+        Ok(())
+    }
+
+    fn bind_mos1(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        e: &zams_solve::SpiceElement,
+        param: &str,
+        observable: &Observable,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        let probe = match self.mos1.entry(e.name.clone()) {
+            Entry::Vacant(slot) => slot.insert(MosProbe::new(deck, c, e)?),
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
+        probe.fields.push((self.names.len(), param.to_owned()));
+        self.names.push(observable.canonical_name());
+        Ok(())
+    }
+
+    fn bind_osdi(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        (e, index): (&zams_solve::SpiceElement, usize),
+        label: &str,
+        observable: &Observable,
+        (device, param): (&str, &str),
+    ) -> Result<()> {
+        if matches!(param, "w" | "l") {
+            if let Some([_, value]) = e.args[1..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|[key, _]| key == param)
+            {
+                let law = raw::SampleLaw::Constant(crate::expr::scalar(value)?);
+                self.nodes.push((
+                    self.names.len(),
+                    raw::BoundSignal(zams_solve::GROUND, zams_solve::GROUND, law),
+                ));
+                self.names.push(observable.canonical_name());
+                return Ok(());
+            }
+        }
+        if param == "region" {
+            let model = &deck.models[&e.args[0]];
+            let default = if model.model_type.contains("pmos") {
+                -1.
+            } else {
+                1.
+            };
+            let polarity = model
+                .numeric
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "type")
+                .map_or(default, |(_, value)| *value);
+            self.polarity.insert(index, polarity);
+        }
+        let info = c
+            .osdi_model_info(index)
+            .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
+        let native = observable
+            .resolve_opvar(info)
+            .or_else(|| mos_extension(info, param))
+            .ok_or_else(|| format!("unknown opvar {label} for {}", info.name))?;
+        self.add_opvar(index, native, observable);
+        Ok(())
     }
 
     fn add_opvar(&mut self, index: usize, native: &str, observable: &Observable) {
@@ -230,9 +623,27 @@ impl Signals {
         self.names.push(observable.canonical_name());
     }
 
+    /// Sample a transient print point using the batch solver's node reader.
+    /// Allocate state with c.initial() once and reuse it across print points.
+    pub(crate) fn sample_from(
+        &self,
+        c: &Circuit,
+        state: &mut [f64],
+        read: impl Fn(Node) -> f64,
+        values: &mut [f64],
+    ) -> Result<()> {
+        for (i, slot) in state.iter_mut().enumerate() {
+            *slot = read(Node(i));
+        }
+        self.sample(c, state, values)
+    }
+
     pub(crate) fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
         for &(column, signal) in &self.nodes {
             values[column] = signal.voltage(x);
+        }
+        for mos in self.mos1.values() {
+            mos.sample(x, values)?;
         }
         for (&index, bindings) in &self.devices {
             // dc_opvars takes a fixed-size array. Empty names have no output.
@@ -240,7 +651,11 @@ impl Signals {
                 let names: [&str; MOS_PARAMS.len()] =
                     std::array::from_fn(|i| group.get(i).map_or("", |(_, name)| name.as_str()));
                 let samples = c.dc_opvars(index, x, names)?;
-                for ((column, _), sample) in group.iter().zip(samples) {
+                for ((column, name), sample) in group.iter().zip(samples) {
+                    if name == "region" && sample.is_none() {
+                        values[*column] = mos_region(c, index, x, self.polarity[&index])?;
+                        continue;
+                    }
                     values[*column] =
                         sample.ok_or_else(|| format!("missing opvar {}", self.names[*column]))?;
                 }
@@ -294,13 +709,13 @@ impl StreamOpvars {
             .collect::<Vec<_>>();
         let defaults = if request.all() { probes } else { &[] };
         let signals = Signals::bind(deck, circuit, defaults, &labels)?;
-        if signals.devices.is_empty() && !labels.iter().any(|v| v.contains('@')) {
+        if signals.devices.is_empty()
+            && signals.mos1.is_empty()
+            && !labels.iter().any(|v| v.contains('@'))
+        {
             return Ok(None);
         }
-        let inputs = probes
-            .iter()
-            .map(|probe| deck.resolve(probe, circuit))
-            .collect::<Result<Vec<_>>>()?;
+        let inputs = deck.resolve_probes(probes, circuit)?;
         let nodes: BTreeSet<_> = inputs.iter().copied().chain([zams_solve::GROUND]).collect();
         let x = circuit.initial();
         let private = signals
@@ -428,7 +843,7 @@ pub(crate) fn write_raw(
         .into_iter()
         .flat_map(|list| crate::deck::probe::list(list))
         .collect::<Vec<_>>();
-    if labels.is_empty() && deck.saves.requested() {
+    if labels.is_empty() && (deck.saves.requested() || deck.save_currents()) {
         labels = saved.iter().map(String::as_str).collect();
     }
     let defaults = if labels.is_empty() {
@@ -549,10 +964,7 @@ pub(super) fn table(
         let c = dc_circuit(deck, workers)?;
         table.osdi_warnings.extend(deck.osdi_warnings(false));
         let probes = crate::wave::raw::defaults(deck, &c);
-        let nodes = probes
-            .iter()
-            .map(|p| deck.resolve(p, &c))
-            .collect::<Result<Vec<_>>>()?;
+        let nodes = deck.resolve_probes(&probes, &c)?;
         table.columns(probes.iter().map(ToString::to_string))?;
         return biases(deck, c, specs, None, table, |table, _, x, _| {
             let values = nodes.iter().map(|&n| zams_solve::voltage(x, n));
@@ -671,9 +1083,7 @@ fn biases(
                 })?;
                 deck.check_swept_bias(&c, &x)?;
                 emit(table, &c, &x, &[value])?;
-                for m in &mut measures {
-                    m.sample(value, |n| zams_solve::voltage(&x, n));
-                }
+                crate::measure::sample_state(&mut measures, value, &x);
                 previous = Some(x);
                 prev_bias = Some(bias.1);
             }

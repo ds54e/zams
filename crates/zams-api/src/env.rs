@@ -1,5 +1,5 @@
 //! Immutable process inputs to simulation. Keep diagnostics out of solver identity.
-use std::{ffi::OsStr, sync::OnceLock};
+use std::{collections::BTreeMap, ffi::OsStr, sync::OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GearLte {
@@ -99,11 +99,19 @@ impl SolverPolicy {
     }
 }
 
+type Overrides = BTreeMap<String, String>;
+
 impl ZamsEnv {
     /// Latch validation errors too, so all workers see the same outcome.
     pub fn from_env() -> Result<&'static Self, String> {
-        static ENV: OnceLock<Result<ZamsEnv, String>> = OnceLock::new();
-        ENV.get_or_init(|| Self::parse(std::env::vars_os()))
+        Self::from_env_with_overrides().map(|(env, _)| env)
+    }
+
+    /// Retain the exact keys and values accepted by the policy parser for
+    /// callers that need to identify an explicitly configured simulation.
+    pub fn from_env_with_overrides() -> Result<&'static (Self, Overrides), String> {
+        static ENV: OnceLock<Result<(ZamsEnv, Overrides), String>> = OnceLock::new();
+        ENV.get_or_init(|| Self::parse_overrides(std::env::vars_os()))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -111,7 +119,14 @@ impl ZamsEnv {
     pub fn parse<K: AsRef<OsStr>, V: AsRef<OsStr>>(
         vars: impl IntoIterator<Item = (K, V)>,
     ) -> Result<Self, String> {
+        Self::parse_overrides(vars).map(|(env, _)| env)
+    }
+
+    fn parse_overrides<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<(Self, Overrides), String> {
         let mut policy = Self::default();
+        let mut overrides = Overrides::new();
         for (key, value) in vars {
             let key = key.as_ref().to_string_lossy();
             let value = value.as_ref();
@@ -154,10 +169,11 @@ impl ZamsEnv {
                         "unknown or removed solver environment override {key}"
                     ))
                 }
-                _ => {}
+                _ => continue,
             }
+            overrides.insert(key.into_owned(), v.to_owned());
         }
-        Ok(policy)
+        Ok((policy, overrides))
     }
 }
 

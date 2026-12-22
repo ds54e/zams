@@ -8,12 +8,13 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use zams_cli::pdk_install::{check_sidecar, Engine, EngineFile, Kit, ModelStore};
+use zams_cli::pdk_install::{self, check_sidecar, Engine, EngineFile, Kit, ModelStore};
 use zams_osdi::OsdiLibrary;
 
-const HELP: &str = "Usage: zams pdk doctor [--format json]
+const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk rollback [--dest DIR]
        zams pdk inspect --osdi FILE [--format csv|json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.
@@ -144,7 +145,7 @@ pub(super) fn warn_if_stale(path: &Path, lib: &OsdiLibrary) {
     }
 }
 
-fn check_descriptor(path: &Path, kit: Kit, digest: &str) -> Result<()> {
+fn load_engine(path: &Path, engine: Engine, digest: &str) -> Result<std::sync::Arc<OsdiLibrary>> {
     let request = LibraryRequest {
         path: path.to_owned(),
         expected: Some(digest.into()),
@@ -152,11 +153,20 @@ fn check_descriptor(path: &Path, kit: Kit, digest: &str) -> Result<()> {
     let libraries =
         crate::front::ModelRouter::load_libraries(&[request], &Default::default(), |_, _| {})?;
     let lib = &libraries[0];
-    let expected = kit.engine().descriptor();
-    if !lib.model_names().any(|s| s.eq_ignore_ascii_case(expected)) {
-        return Err(format!("{}: expected OSDI descriptor {expected}", path.display()).into());
+    if !lib.model_names().any(|s| engine.provides(s)) {
+        return Err(format!(
+            "{}: expected OSDI descriptor {}",
+            path.display(),
+            engine.descriptor()
+        )
+        .into());
     }
-    warn_if_stale(path, lib);
+    Ok(lib.clone())
+}
+
+fn check_descriptor(path: &Path, kit: Kit, digest: &str) -> Result<()> {
+    let lib = load_engine(path, kit.engine(), digest)?;
+    warn_if_stale(path, &lib);
     Ok(())
 }
 
@@ -230,7 +240,7 @@ fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
+fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     let store = ModelStore::open(source)?;
     let root = store.bundle();
     let root = root.canonicalize().map_err(|e| {
@@ -239,9 +249,16 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
             root.display()
         )
     })?;
+    let vbic = Engine::Vbic.filename();
+    let has_vbic = root.join(vbic).is_file() || root.join("osdi").join(vbic).is_file();
+    if kit == Kit::Vbic && !has_vbic {
+        return Err(format!("missing prebuilt {vbic} for SG13G2 HBTs").into());
+    }
     let base = store.cache()?;
-    fs::create_dir_all(&base)?;
-    let base = base.canonicalize()?;
+    fs::create_dir_all(&base).map_err(|e| format!("create PDK cache {}: {e}", base.display()))?;
+    let base = base
+        .canonicalize()
+        .map_err(|e| format!("resolve PDK cache {}: {e}", base.display()))?;
     // A temporary directory can itself be hosted under an outer checkout.
     let temp = std::env::temp_dir();
     let temp = temp.canonicalize().unwrap_or(temp);
@@ -269,7 +286,7 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
             builder.join("osdi-inputs.sha256"),
             include_bytes!("../../../scripts/osdi-inputs.sha256"),
         )?;
-    } else {
+    } else if kit != Kit::Vbic {
         embed!(
             "prepare_bsim4_ecl.py",
             "bsim4_ecl.sha256",
@@ -333,6 +350,25 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
     let path = object.join(name);
     // Recheck the staged bytes before loading any native code.
     let digest = checked_digest(&path)?;
+    // stage.py leaves only the pinned VA input and its private includes here,
+    // including on a compiler cache hit. Prebuilt objects have no source proof.
+    let inputs = stage.join("psp103");
+    if inputs.is_dir() {
+        let mut paths = fs::read_dir(inputs)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        let mut source = Vec::new();
+        for file in paths {
+            source.extend(fs::read(file)?);
+            source.push(b'\n');
+        }
+        let scan = zams_osdi::Lifecycle::scan(&source);
+        fs::write(
+            path.with_added_extension("lifecycle"),
+            scan.receipt(&digest),
+        )?;
+    }
     check_descriptor(&path, kit, &digest)?;
     let dest = base.join(&digest);
     let installed_path = dest.join(name);
@@ -340,11 +376,19 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
     // untouched, and replace a damaged file only from the validated stage.
     if let Err(e) = fs::rename(&object, &dest) {
         if !dest.is_dir() {
-            return Err(e.into());
+            return Err(format!("publish engine {}: {e}", dest.display()).into());
         }
         if verify(&installed_path, &digest).is_err() {
-            fs::rename(&path, &installed_path)?;
+            fs::rename(&path, &installed_path)
+                .map_err(|e| format!("repair engine {}: {e}", installed_path.display()))?;
             ModelStore::publish_record(&installed_path.with_added_extension("sha256"), &digest)?;
+        }
+        let receipt = path.with_added_extension("lifecycle");
+        if receipt.is_file() {
+            ModelStore::publish_record(
+                &installed_path.with_added_extension("lifecycle"),
+                &fs::read_to_string(receipt)?,
+            )?;
         }
         let sources = path.with_added_extension("sources.sha256");
         if sources.is_file() {
@@ -362,7 +406,7 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
         cards = Some(key);
         if let Err(e) = fs::rename(stage.join("cards"), &dest) {
             if !dest.is_dir() {
-                return Err(e.into());
+                return Err(format!("publish model cards {}: {e}", dest.display()).into());
             }
         }
     }
@@ -371,8 +415,12 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<()> {
         ModelStore::publish_record(&base.join(format!("build-{key}")), &digest)?;
     }
     store.publish_kit(kit, &digest, cards)?;
-    println!("{}", tool_path(&installed_path).display());
-    Ok(())
+    if kit == Kit::Sg13 && has_vbic {
+        if let Err(error) = install(Kit::Vbic, source) {
+            eprintln!("warning: skipping optional {vbic}: {error}");
+        }
+    }
+    Ok(installed_path)
 }
 
 fn probe_tool(path: &Path) -> std::io::Result<std::process::Output> {
@@ -405,21 +453,30 @@ impl<T> ComponentState<T> {
     }
 }
 
-struct KitState {
-    engine: ComponentState<EngineFile>,
+struct CheckedEngine {
+    file: EngineFile,
+    abi: String,
+    warning: Option<String>,
+}
+
+fn inspect_engine(store: &ModelStore, engine: Engine) -> Result<Option<CheckedEngine>> {
+    let Some(file) = store.engine(engine)? else {
+        return Ok(None);
+    };
+    if compile::osdi_sha256(&file.path)? != file.digest {
+        return Err(format!("PDK SHA-256 mismatch for {}", file.path.display()).into());
+    }
+    let (abi, warning) = pdk_install::probe_engine(&file.path, &file.digest)?;
+    Ok(Some(CheckedEngine { file, abi, warning }))
+}
+
+struct KitState<'a> {
+    engine: &'a ComponentState<CheckedEngine>,
     cards: ComponentState<PathBuf>,
 }
 
-impl KitState {
-    fn inspect(store: &ModelStore, kit: Kit) -> Self {
-        let engine = store.engine(kit.engine()).and_then(|entry| {
-            if let Some(file) = &entry {
-                if compile::osdi_sha256(&file.path)? != file.digest {
-                    return Err(format!("PDK SHA-256 mismatch for {}", file.path.display()).into());
-                }
-            }
-            Ok(entry)
-        });
+impl<'a> KitState<'a> {
+    fn inspect(store: &ModelStore, kit: Kit, engine: &'a ComponentState<CheckedEngine>) -> Self {
         let cards = store.cards(kit).and_then(|cards| {
             let Some((cards, index)) = cards.zip(kit.index()) else {
                 return Ok(None);
@@ -443,7 +500,7 @@ impl KitState {
             Ok(Some(index))
         });
         Self {
-            engine: ComponentState::probe(engine),
+            engine,
             cards: ComponentState::probe(cards),
         }
     }
@@ -454,7 +511,7 @@ impl KitState {
 
     fn status(&self, kit: Kit) -> String {
         use ComponentState::*;
-        match (&self.engine, &self.cards) {
+        match (self.engine, &self.cards) {
             _ if self.ready(kit) => "installed".into(),
             (Invalid(e), _) | (_, Invalid(e)) => {
                 format!("invalid: {e}, rerun zams pdk install {kit}")
@@ -467,8 +524,151 @@ impl KitState {
     }
 }
 
-fn doctor(json: bool) -> Result<()> {
-    let store = ModelStore::open(None)?;
+/// Private child process entry point. The parent captures all output so a
+/// failed native load cannot truncate a JSON report.
+pub(super) fn probe(path: &Path, digest: &str) -> Result<()> {
+    let engine = Engine::ALL
+        .into_iter()
+        .find(|engine| path.ends_with(engine.filename()))
+        .ok_or("unknown OSDI engine")?;
+    let lib = load_engine(path, engine, digest)?;
+    println!("ABI {}", lib.version());
+    if engine == Engine::Bsim4 {
+        if let Some(message) = check_bsim_outputs(&lib)? {
+            println!("{message}");
+        }
+    }
+    Ok(())
+}
+
+fn check_bsim_outputs(lib: &OsdiLibrary) -> Result<Option<String>> {
+    let info = lib
+        .model_info()
+        .find(|m| Engine::Bsim4.provides(m.name))
+        .ok_or("missing bsim4_ecl descriptor")?;
+    let missing = [
+        "ng_id", "ng_vgs", "ng_vds", "ng_vbs", "ng_cgg", "ng_cgso", "ng_cgdo",
+    ]
+    .into_iter()
+    .filter(|name| {
+        !info
+            .opvars
+            .iter()
+            .any(|op| op.name.eq_ignore_ascii_case(name))
+    })
+    .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let missing = missing.join(", ");
+    let bundle = env_compat::OSDI_DIR.primary_name();
+    Ok(Some(format!(
+        "stale bsim4_ecl missing {missing}. From the checkout with the offline source bundle, run \
+         `python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py \"${bundle}\" target/bsim4_ecl.osdi`, \
+         then `sha256sum target/bsim4_ecl.osdi | cut -d ' ' -f1 > target/bsim4_ecl.osdi.sha256` \
+         and `zams pdk install bsim4-ecl --from target`."
+    )))
+}
+
+const REPAIR: &str = "Run zams pdk rollback or zams pdk install --from-archive FILE --sha256 HEX with a trusted host bundle.";
+
+pub(super) fn doctor_error_json(error: &str, hint: &str) {
+    println!(
+        r#"{{"schema_version":1,"schema":"zams.pdk_doctor/1","ok":false,"status":"fail","error":{},"hint":{},"tools":{{}},"pdks":{{}}}}"#,
+        quoted(error),
+        quoted(hint)
+    );
+}
+
+fn doctor(json: bool, dest: Option<&Path>) -> Result<()> {
+    let result = doctor_report(json, dest);
+    if let Err(e) = &result {
+        if json {
+            doctor_error_json(&e.to_string(), REPAIR);
+        }
+        return Err(format!("{e}. {REPAIR}").into());
+    }
+    Ok(())
+}
+
+fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
+    let store = match ModelStore::open(dest) {
+        Ok(store) => store,
+        Err(error) if dest.is_none() => {
+            // Keep invalid environment overrides fatal. A broken installation
+            // is a doctor finding. Never load tools from an unverified generation.
+            let paths = env_compat::ZamsPaths::from_env()?;
+            let root = paths.install_root(None)?;
+            // Legacy inventory reports a broken pointer as a finding.
+            // Managed installations must fail and provide repair instructions.
+            if root.join(".install.lock").symlink_metadata().is_ok()
+                || root.join("current").symlink_metadata().is_err()
+            {
+                return Err(format!("cannot resolve current OSDI bundle: {error}").into());
+            }
+            let current = root.join("current");
+            let message = format!("invalid {}: {error}", current.display());
+            if json {
+                println!(
+                    r#"{{"schema_version":1,"osdi_dir":{},"cache_dir":{},"tools":{{}},"pdks":{{}},"current":{{"ok":false,"path":{},"error":{}}}}}"#,
+                    quoted(&root.to_string_lossy()),
+                    quoted(&paths.cache_dir(None)?.join("pdk").to_string_lossy()),
+                    quoted(&current.to_string_lossy()),
+                    quoted(&message)
+                );
+            } else {
+                println!("OSDI bundle {message}");
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(format!("cannot resolve current OSDI bundle: {error}").into()),
+    };
+    if let Some(root) = dest {
+        if !store.is_archive() {
+            return Err(format!("no current OSDI bundle in {}", root.display()).into());
+        }
+    }
+    store.verify_archive()?;
+    let mut engines = std::collections::BTreeMap::new();
+    let mut models = Vec::new();
+    for engine in Engine::ALL {
+        let state = ComponentState::probe(inspect_engine(&store, engine));
+        let name = engine.filename();
+        match &state {
+            ComponentState::Ready(checked) => {
+                let file = &checked.file;
+                models.push(format!(
+                    r#""{name}":{{"ok":true,"path":{},"sha256":"{}","abi":{}}}"#,
+                    quoted(&file.path.to_string_lossy()),
+                    file.digest,
+                    quoted(&checked.abi)
+                ));
+                if !json {
+                    println!("{name} SHA-256 ok, OSDI ABI {}", checked.abi);
+                }
+            }
+            ComponentState::Invalid(e) => {
+                if store.has_archive_engine(engine) {
+                    return Err(format!("{name}: {e}").into());
+                }
+                models.push(format!(r#""{name}":{{"ok":false,"error":{}}}"#, quoted(e)));
+                if !json {
+                    println!("{name} invalid: {e}");
+                }
+            }
+            ComponentState::Missing => {}
+        }
+        engines.insert(engine, state);
+    }
+    let error = engines
+        .values()
+        .find_map(|state| match state {
+            ComponentState::Invalid(e) => Some(e.as_str()),
+            _ => None,
+        })
+        .or_else(|| {
+            (!engines.values().any(ComponentState::ready)).then_some("no OSDI engines installed")
+        });
     let base = store.cache()?;
     let bundle = store.bundle();
     let compiler = store.compiler();
@@ -490,13 +690,14 @@ fn doctor(json: bool) -> Result<()> {
         (python_bin(), python_bin().into()),
         ("cc", cc.as_deref().unwrap_or("cc".as_ref()).into()),
     ] {
+        path = env_compat::executable_path(path);
         let mut output = probe_tool(&path);
         if cfg!(windows)
             && name == "cc"
             && cc.is_none()
             && !output.as_ref().is_ok_and(|out| out.status.success())
         {
-            path = "cl".into();
+            path = env_compat::executable_path("cl");
             output = probe_tool(&path);
         }
         let ok = output.as_ref().is_ok_and(|out| out.status.success());
@@ -527,7 +728,7 @@ fn doctor(json: bool) -> Result<()> {
         }
     }
     for kit in Kit::ALL {
-        let state = KitState::inspect(&store, kit);
+        let state = KitState::inspect(&store, kit, &engines[&kit.engine()]);
         let ready = state.ready(kit);
         let status = state.status(kit);
         let mut fields = format!(
@@ -536,10 +737,19 @@ fn doctor(json: bool) -> Result<()> {
             state.cards.ready()
         );
         if let ComponentState::Ready(entry) = state.engine {
+            if kit == Kit::Bsim4Ecl {
+                if let Some(message) = &entry.warning {
+                    fields += &format!(r#","warning":{}"#, quoted(message));
+                    if !json {
+                        println!("warning: {}: {message}", entry.file.path.display());
+                    }
+                }
+            }
             fields += &format!(
-                r#","path":{},"sha256":"{}""#,
-                quoted(&entry.path.to_string_lossy()),
-                entry.digest
+                r#","path":{},"sha256":"{}","abi":{}"#,
+                quoted(&entry.file.path.to_string_lossy()),
+                entry.file.digest,
+                quoted(&entry.abi)
             );
         }
         if let ComponentState::Ready(index) = state.cards {
@@ -556,8 +766,18 @@ fn doctor(json: bool) -> Result<()> {
         }
     }
     if json {
+        // Legacy kit discovery still returns the complete inventory on failure.
+        let status = match error {
+            Some(e) => format!(
+                r#""ok":false,"status":"fail","error":{},"hint":{}"#,
+                quoted(e),
+                quoted(REPAIR)
+            ),
+            None => r#""ok":true,"status":"pass""#.to_owned(),
+        };
         println!(
-            r#"{{"schema_version":1,"osdi_dir":{},"cache_dir":{},"tools":{{{}}},"pdks":{{{}}}}}"#,
+            r#"{{"schema_version":1,"schema":"zams.pdk_doctor/1",{status},"models":{{{}}},"osdi_dir":{},"cache_dir":{},"tools":{{{}}},"pdks":{{{}}}}}"#,
+            models.join(","),
             quoted(&bundle.to_string_lossy()),
             quoted(&base.to_string_lossy()),
             tools.join(","),
@@ -571,7 +791,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         [] => return Err("missing pdk command (see pdk --help)".into()),
-        ["--help" | "-h"] | ["install" | "doctor" | "inspect", "--help" | "-h"] => {
+        ["--help" | "-h"] | ["install" | "doctor" | "inspect" | "rollback", "--help" | "-h"] => {
             println!("{HELP}")
         }
         ["inspect", rest @ ..] => {
@@ -580,8 +800,25 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .ok_or(HELP)?;
             return compile::with_inspection_receipts(|| crate::analysis::op::inspect(&flags));
         }
-        ["doctor"] => return doctor(false),
-        ["doctor", "--format", "json"] => return doctor(true),
+        ["doctor", rest @ ..] => {
+            let flags =
+                crate::parse_flags(rest.iter().map(|s| s.to_string()), &["--format", "--dest"])?
+                    .ok_or(HELP)?;
+            let json = match flags.get("--format").map(String::as_str) {
+                None | Some("text") => false,
+                Some("json") => true,
+                _ => return Err(HELP.into()),
+            };
+            return doctor(json, flags.get("--dest").map(Path::new));
+        }
+        ["rollback", rest @ ..] => {
+            let dest = match rest {
+                [] => None,
+                ["--dest", dir] if !dir.starts_with('-') => Some(Path::new(dir)),
+                _ => return Err(HELP.into()),
+            };
+            println!("{}", pdk_install::rollback(dest)?.display());
+        }
         ["install", name, rest @ ..] => {
             let kit = Kit::ALL
                 .into_iter()
@@ -592,7 +829,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 ["--from", dir] if !dir.starts_with('-') && !dir.is_empty() => Some(Path::new(dir)),
                 _ => return Err(HELP.into()),
             };
-            return install(kit, root);
+            println!("{}", tool_path(&install(kit, root)?).display());
         }
         _ => return Err(HELP.into()),
     }

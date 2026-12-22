@@ -1,6 +1,6 @@
 pub(super) mod cosim;
-mod scalar;
-mod summary;
+pub(super) mod scalar;
+pub(super) mod summary;
 use super::*;
 use scalar::ScalarRequest;
 
@@ -42,16 +42,31 @@ struct Batches {
 }
 
 impl Batches {
-    fn write_trials(&self, file: RawOutput<'_>, labels: &[String]) -> Result<()> {
+    fn write_trials(
+        &self,
+        file: RawOutput<'_>,
+        labels: &[String],
+        probes: usize,
+        analysis: &str,
+    ) -> Result<()> {
         // MC reduces each run to a single scalar snapshot. There is no
         // time or frequency sweep axis in that report.
+        let name = match analysis {
+            "op" => "Operating Point",
+            "dc" => "DC Analysis",
+            "tran" => "Transient Analysis",
+            "ac" => "AC Analysis (final magnitude)",
+            "stb" => "Stability Analysis",
+            "hb" => "Harmonic Balance Analysis",
+            _ => return Err(format!("unsupported MC RAW analysis {analysis}").into()),
+        };
         let signals: Vec<_> = labels.iter().map(String::as_str).collect();
         let rows: Vec<_> = self.samples.chunks_exact(signals.len()).collect();
         let trials: Vec<_> = rows
             .iter()
             .map(|row| raw::RawPlot {
                 title: "Zams Monte Carlo",
-                analysis: raw::RawAnalysis::Op,
+                analysis: raw::RawAnalysis::Snapshot { probes, name },
                 encoding: file.encoding,
                 signals: &signals,
                 rows: std::slice::from_ref(row),
@@ -64,7 +79,7 @@ impl Batches {
 // A sampled input can fail before the solver starts. Keep these diagnostics
 // trial-local in full reports. A summary must account for every unsolved die.
 #[derive(Debug)]
-struct TrialInputError(Box<dyn std::error::Error>);
+pub(super) struct TrialInputError(Box<dyn std::error::Error>);
 
 impl std::fmt::Display for TrialInputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -511,6 +526,11 @@ pub(super) fn run(
         {
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
+        if analysis == "hb" {
+            die.op_bias.take();
+            let (_, bias) = die.source_bias(name, value);
+            return Ok(die.base.set_hb_source(name, bias)?);
+        }
         die.set_dc_source(name, value)
     };
     if let Some(name) = &source {
@@ -613,7 +633,7 @@ pub(super) fn run(
         }
     }
     if let Some(file) = output {
-        batches.write_trials(file, &labels)?;
+        batches.write_trials(file, &labels, request.probe_count(), analysis)?;
     }
     Ok(batches.paths)
 }
@@ -706,7 +726,9 @@ Mp out in vdd vdd pmos W=10u L=1u
                 .unwrap()
                 + marker.len();
             let header = std::str::from_utf8(&input[..end])?;
-            assert!(header.contains(&format!("Plotname: Monte Carlo Trial {i} (op)\n")));
+            assert!(header.contains(&format!(
+                "Plotname: Monte Carlo Operating Point Trial {i}\n"
+            )));
             assert!(header.contains("Flags: real\nNo. Variables: 1\n"));
             assert!(header.contains("\tv(out)\tvoltage\n"));
             let (_, value) = line.rsplit_once(',').unwrap();

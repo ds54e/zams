@@ -1,8 +1,9 @@
 //! Typed Xschem observables and point-major SPICE3 rawfiles.
 #![forbid(unsafe_code)]
 
-use crate::analysis::op::StreamOpvars;
-use crate::deck::{probe, LoadedDeck, Probe};
+use crate::analysis::op::{DeviceIndex, ModelFamily, Signals, StreamOpvars};
+use crate::deck::{probe, LoadedDeck, Probe, TransientProbes};
+use crate::probe_core::voltage_difference;
 use crate::{Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -69,6 +70,10 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
             | CurrentSwitch { pins: pair, .. }
             | Resistor(_, pair, _) => pins.extend(pair),
             Mos1(nodes, ..) => pins.extend(nodes),
+            Behavior {
+                kind: crate::devices::BehaviorKind::Measurement,
+                ..
+            } => {}
             Linear { p, n, .. } | Behavior { p, n, .. } => pins.extend([p, n]),
             Laplace { p, n, input, .. } => {
                 pins.extend([p, n]);
@@ -87,8 +92,17 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .collect::<BTreeSet<_>>();
     pins.into_iter()
         .filter(|name| c.node(name).is_some_and(|node| node != GROUND))
-        .cloned()
-        .map(Probe::Voltage)
+        .map(|name| {
+            // Only print a literal top-level dot if the label still binds
+            // to this node. A hierarchical path can have the same spelling.
+            if !name.contains('.') && name.contains("%2e") {
+                let public = name.replace("%2e", ".");
+                if deck.node_name(&public).is_ok_and(|id| id == name) {
+                    return Probe::Voltage(public);
+                }
+            }
+            Probe::Voltage(name.clone())
+        })
         .chain(branches.into_iter().map(Probe::Current))
         .collect()
 }
@@ -100,6 +114,7 @@ pub(crate) enum SampleLaw {
     Difference,
     Current(f64),
     Constant(f64),
+    Bias(f64),
     Power(f64),
 }
 impl SampleLaw {
@@ -107,7 +122,7 @@ impl SampleLaw {
         match self {
             Self::Difference => v,
             Self::Current(r) => v / r,
-            Self::Constant(x) => x,
+            Self::Constant(x) | Self::Bias(x) => x,
             Self::Power(r) => v * v / r,
         }
     }
@@ -118,13 +133,15 @@ pub(crate) struct BoundSignal(pub zams_solve::Node, pub zams_solve::Node, pub Sa
 
 impl BoundSignal {
     pub fn voltage(self, x: &[f64]) -> f64 {
-        self.2
-            .value(zams_solve::voltage(x, self.0) - zams_solve::voltage(x, self.1))
+        self.2.value(voltage_difference(x, (self.0, self.1)))
     }
     pub fn phasor(
         self,
         read: impl Fn(zams_solve::Node) -> zams_solve::Complex64,
     ) -> zams_solve::Complex64 {
+        if let SampleLaw::Bias(re) = self.2 {
+            return zams_solve::Complex64 { re, im: 0. };
+        }
         let mut z = read(self.0);
         z -= read(self.1);
         z.re = self.2.value(z.re);
@@ -134,9 +151,9 @@ impl BoundSignal {
 }
 
 pub(crate) fn bind_ac(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
-    let binding = bind_signal(deck, c, label)?;
+    let binding = bind_waveform(deck, c, label, Analysis::Ac)?;
     match binding.2 {
-        SampleLaw::Difference | SampleLaw::Current(_) => Ok(binding),
+        SampleLaw::Difference | SampleLaw::Current(_) | SampleLaw::Bias(_) => Ok(binding),
         SampleLaw::Power(_) | SampleLaw::Constant(_) => {
             Err("expected a small-signal voltage or current".into())
         }
@@ -144,6 +161,49 @@ pub(crate) fn bind_ac(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<Bou
 }
 
 pub(crate) fn bind_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
+    bind_waveform(deck, c, label, Analysis::Tran)
+}
+
+fn bind_waveform(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    label: &str,
+    analysis: Analysis<'_>,
+) -> Result<BoundSignal> {
+    if let Some(index) = label.strip_prefix(STATE_ROW) {
+        let i = index.parse::<usize>()?;
+        let Some(TransientProbes::Full(rows)) = &deck.transient_probes else {
+            return Err("invalid transient state row".into());
+        };
+        if i >= rows.get().copied().unwrap_or_default() {
+            return Err("invalid transient state row".into());
+        }
+        return Ok(BoundSignal(
+            zams_solve::Node(i),
+            GROUND,
+            SampleLaw::Difference,
+        ));
+    }
+    match bind_static(deck, c, label) {
+        Err(_) if label.contains('@') => {
+            if !matches!(analysis, Analysis::Ac) {
+                crate::analysis::op::check_mos_current(deck, c, &Observable::parse(label)?)?;
+                return Err(format!(
+                    "cannot sample {label} on this transient output path without the full solution. \
+                     Use zams sim --netlist FILE --raw-out FILE.raw without --wave-out for time-varying device outputs."
+                ).into());
+            }
+            let value = Signals::at_bias(deck, c, label)?;
+            Ok(BoundSignal(GROUND, GROUND, SampleLaw::Bias(value)))
+        }
+        other => other,
+    }
+}
+
+// Internal stream inputs cannot collide with valid SPICE probe syntax.
+const STATE_ROW: &str = ":state:";
+
+pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
     use SampleLaw::*;
     let observable = Observable::parse(label)?;
     let Observable::Device { device, param } = observable else {
@@ -156,13 +216,26 @@ pub(crate) fn bind_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
             return Ok(BoundSignal(node, GROUND, Difference));
         }
     }
-    if let Some(element) = deck.elements().iter().find(|e| e.name == key) {
+    if let Some((element, _)) = DeviceIndex::get(deck, c, key) {
         if let ('r', [r], [p, n]) = (
             element.kind,
             element.args.as_slice(),
             element.nodes.as_slice(),
         ) {
-            let r = crate::expr::scalar(r)?;
+            let p = c.probe_node(p).ok_or("unknown resistor terminal")?;
+            let n = c.probe_node(n).ok_or("unknown resistor terminal")?;
+            let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)?);
+            if let Some(row) = branch {
+                // In series form the sample is I, so power is I²R.
+                match param.as_str() {
+                    "i" => return Ok(BoundSignal(row, GROUND, Difference)),
+                    "p" | "power" => return Ok(BoundSignal(row, GROUND, Power(r.recip()))),
+                    _ => (),
+                }
+            }
+            // Preserve the finite legacy R/G readout for an ideal jumper.
+            // Neither its KVL equation nor its dissipated power uses this value.
+            let r = if r == 0. { 1e-12 } else { r };
             let law = match param.as_str() {
                 "i" => Current(r),
                 "v" => Difference,
@@ -171,11 +244,7 @@ pub(crate) fn bind_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
                 "g" | "conductance" => Constant(r.recip()),
                 _ => return Err(format!("unknown resistor observable {label}").into()),
             };
-            return Ok(BoundSignal(
-                c.probe_node(p).ok_or("unknown resistor terminal")?,
-                c.probe_node(n).ok_or("unknown resistor terminal")?,
-                law,
-            ));
+            return Ok(BoundSignal(p, n, law));
         }
     }
     Err(format!("unknown or unsupported device observable {label}").into())
@@ -207,6 +276,7 @@ pub enum RawType {
     Voltage,
     Current,
     VoltageDensity,
+    CurrentDensity,
     SParameter,
     Phase,
     Decibel,
@@ -214,6 +284,8 @@ pub enum RawType {
     Capacitance,
     NoType,
     Time,
+    Temperature,
+    Resistance,
     Frequency,
 }
 
@@ -223,6 +295,7 @@ impl RawType {
             Self::Voltage => "voltage",
             Self::Current => "current",
             Self::VoltageDensity => "voltage-density",
+            Self::CurrentDensity => "current-density",
             Self::SParameter => "s-param",
             Self::Phase => "phase",
             Self::Decibel => "decibel",
@@ -230,6 +303,8 @@ impl RawType {
             Self::Capacitance => "capacitance",
             Self::NoType => "notype",
             Self::Time => "time",
+            Self::Temperature => "temperature",
+            Self::Resistance => "resistance",
             Self::Frequency => "frequency",
         }
     }
@@ -239,9 +314,10 @@ impl RawType {
             "id" | "ids" | "ide" | "ib" | "ic" | "ie" | "ig" | "is" | "i" => Self::Current,
             "v" | "vth" | "vdsat" | "vdss" | "vgs" | "vds" | "vbs" | "vbe" | "vbc" | "vce"
             | "vgt" | "von" => Self::Voltage,
-            "gm" | "gds" | "gmbs" | "gmb" => Self::Conductance,
+            "gm" | "gds" | "gmbs" | "gmb" | "go" | "gmu" | "gpi" | "gx" => Self::Conductance,
             "cgg" | "cgdo" | "cgso" | "cgdol" | "cgsol" | "cgs" | "cgd" | "cdd" | "css" | "cdb"
-            | "csb" | "cgb" | "cbg" | "cbd" | "cbs" => Self::Capacitance,
+            | "csb" | "cgb" | "cbg" | "cbd" | "cbs" | "cbe" | "cbc" | "cbep" | "cbcp" | "cje"
+            | "cjc" => Self::Capacitance,
             // ft, rout, vearly and unclassified native opvars stay bare.
             _ => Self::NoType,
         }
@@ -332,7 +408,7 @@ impl Observable {
                 .find(|v| v.name.eq_ignore_ascii_case(name))
                 .map(|v| v.name.as_str())
         };
-        if model.name.eq_ignore_ascii_case("bsim4_ecl")
+        if ModelFamily::classify(model.name) == ModelFamily::Bsim4Ecl
             && matches!(
                 param.as_str(),
                 "id" | "vgs" | "vds" | "vbs" | "cgg" | "cgso" | "cgdo"
@@ -348,17 +424,23 @@ impl Observable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sweep {
+    Temperature,
+    Resistance,
     Voltage,
     Current,
 }
 
 impl Sweep {
-    fn axis(self, outer: bool) -> (String, RawType) {
+    pub(crate) fn axis(self, outer: bool) -> (&'static str, RawType) {
         match (self, outer) {
-            (Self::Voltage, false) => ("v(v-sweep)".into(), RawType::Voltage),
-            (Self::Current, false) => ("i(i-sweep)".into(), RawType::Current),
-            (Self::Voltage, true) => ("v(v-outer)".into(), RawType::Voltage),
-            (Self::Current, true) => ("i(i-outer)".into(), RawType::Current),
+            (Self::Resistance, false) => ("res-sweep", RawType::Resistance),
+            (Self::Resistance, true) => ("res-outer", RawType::Resistance),
+            (Self::Temperature, false) => ("temp-sweep", RawType::Temperature),
+            (Self::Temperature, true) => ("temp-outer", RawType::Temperature),
+            (Self::Voltage, false) => ("v(v-sweep)", RawType::Voltage),
+            (Self::Current, false) => ("i(i-sweep)", RawType::Current),
+            (Self::Voltage, true) => ("v(v-outer)", RawType::Voltage),
+            (Self::Current, true) => ("i(i-outer)", RawType::Current),
         }
     }
 }
@@ -369,11 +451,18 @@ pub enum RawAnalysis {
     Sens(bool),
     Four,
     Op,
+    /// An MC row has physical probes first, followed by named scalars.
+    Snapshot {
+        probes: usize,
+        name: &'static str,
+    },
     /// Inner sweep followed by the optional outer sweep.
     Dc(Sweep, Option<Sweep>),
     Ac,
     Tran,
-    Noise,
+    Noise {
+        current_input: bool,
+    },
     Stb,
     Sp(usize),
     Hb,
@@ -397,7 +486,17 @@ pub(crate) enum Analysis<'a> {
 }
 
 pub(crate) fn dc_axis(deck: &LoadedDeck, source: &str) -> Result<Sweep> {
+    if source.eq_ignore_ascii_case("temp") {
+        return Ok(Sweep::Temperature);
+    }
     let source = deck.element_name(source)?;
+    if deck
+        .elements()
+        .iter()
+        .any(|e| e.kind == 'r' && e.name.eq_ignore_ascii_case(source))
+    {
+        return Ok(Sweep::Resistance);
+    }
     let (_, voltage, _) = deck
         .independent_sources()
         .find(|(name, _, _)| name.eq_ignore_ascii_case(source))
@@ -462,25 +561,32 @@ fn start_plot<W: Write + Seek>(
 /// Streaming writer for one plot, including adaptive analyses with unknown lengths.
 struct Plot<W> {
     out: W,
-    ascii: bool,
-    complex: bool,
+    encoder: Encoder,
     width: usize,
     count_offset: u64,
     points: u64,
 }
 
 impl RawAnalysis {
+    pub(crate) fn noise(deck: &LoadedDeck, source: &str) -> Self {
+        let current_input = deck
+            .independent_sources()
+            .any(|(name, voltage, _)| !voltage && name.eq_ignore_ascii_case(source));
+        Self::Noise { current_input }
+    }
+
     // The short name identifies the underlying analysis in a trial header.
-    fn names(self) -> (&'static str, &'static str) {
+    pub(crate) fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Tf => ("Transfer Function", "tf"),
             Self::Sens(_) => ("Sensitivity Analysis", "sens"),
             Self::Four => ("Fourier Analysis", "four"),
             Self::Op => ("Operating Point", "op"),
+            Self::Snapshot { name, .. } => (name, "snapshot"),
             Self::Dc(..) => ("DC transfer characteristic", "dc"),
             Self::Ac => ("AC Analysis", "ac"),
             Self::Tran => ("Transient Analysis", "tran"),
-            Self::Noise => ("Noise Spectral Density Curves", "noise"),
+            Self::Noise { .. } => ("Noise Spectral Density Curves", "noise"),
             Self::Stb => ("Stability Analysis", "stb"),
             Self::Sp(_) => ("SP Analysis", "sp"),
             Self::Hb => ("Harmonic Balance Analysis", "hb"),
@@ -492,11 +598,12 @@ impl RawAnalysis {
     fn variables(self, signals: &[impl AsRef<str>]) -> io::Result<Vec<(String, RawType)>> {
         let mut vars = Vec::new();
         match self {
-            Self::Op | Self::Tf | Self::Sens(false) => {}
+            Self::Op | Self::Snapshot { .. } | Self::Tf | Self::Sens(false) => {}
             Self::Dc(inner, outer) => {
-                vars.push(inner.axis(false));
-                if let Some(source) = outer {
-                    vars.push(source.axis(true));
+                for (name, kind) in
+                    std::iter::once(inner.axis(false)).chain(outer.map(|s| s.axis(true)))
+                {
+                    vars.push((name.into(), kind));
                 }
             }
             Self::Tran | Self::Pss => vars.push(("time".into(), RawType::Time)),
@@ -509,9 +616,14 @@ impl RawAnalysis {
                     vars.push((signal.as_ref().to_owned(), RawType::NoType));
                 }
             }
-            Self::Noise => {
+            Self::Noise { current_input } => {
                 vars.push(("onoise_spectrum".into(), RawType::VoltageDensity));
-                vars.push(("inoise_spectrum".into(), RawType::VoltageDensity));
+                let input = if current_input {
+                    RawType::CurrentDensity
+                } else {
+                    RawType::VoltageDensity
+                };
+                vars.push(("inoise_spectrum".into(), input));
                 for source in signals {
                     let source = source.as_ref();
                     probe::validate_name(source, "noise contributor")
@@ -545,13 +657,88 @@ impl RawAnalysis {
                 if signals.is_empty() {
                     return Err(invalid("empty RAW signal list"));
                 }
-                for signal in signals {
+                for (i, signal) in signals.iter().enumerate() {
+                    if matches!(self, Self::Snapshot { probes, .. } if i >= probes) {
+                        validate_raw_name(signal.as_ref())?;
+                        vars.push((signal.as_ref().to_owned(), RawType::NoType));
+                        continue;
+                    }
                     let observable = Observable::parse(signal.as_ref())?;
                     vars.push((observable.canonical_name(), observable.kind()));
                 }
             }
         }
         Ok(vars)
+    }
+}
+
+/// Encode caller-validated columns verbatim, including control-defined types.
+pub(crate) struct Encoder {
+    pub(crate) ascii: bool,
+    pub(crate) complex: bool,
+}
+
+impl Encoder {
+    pub(crate) fn header<'a, W: Write, T>(
+        &self,
+        out: &mut W,
+        title: &str,
+        name: &str,
+        columns: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+        write_count: impl FnOnce(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
+        write!(out, "Title: {title}")?;
+        // Fixed epoch for reproducibility. spicelib uses Command to identify
+        // the all-double dialect. ngspice load recognizes its own prefix.
+        writeln!(
+            out,
+            "\nDate: Thu Jan  1 00:00:00 1970\nCommand: ngspice compatible (Zams)"
+        )?;
+        writeln!(out, "Plotname: {name}")?;
+        let flags = if self.complex { "complex" } else { "real" };
+        writeln!(out, "Flags: {flags}\nNo. Variables: {}", columns.len())?;
+        write!(out, "No. Points: ")?;
+        let count = write_count(out)?;
+        writeln!(out, "\nVariables:")?;
+        for (i, (label, kind)) in columns.enumerate() {
+            writeln!(out, "\t{i}\t{label}\t{kind}")?;
+        }
+        writeln!(out, "{}:", if self.ascii { "Values" } else { "Binary" })?;
+        Ok(count)
+    }
+
+    pub(crate) fn samples(
+        &self,
+        out: &mut impl Write,
+        point: u64,
+        values: impl Iterator<Item = io::Result<Sample>>,
+    ) -> io::Result<()> {
+        if self.ascii {
+            write!(out, "{point}")?;
+        }
+        for value in values {
+            // A complex plot includes a pair even for frequency and static opvars.
+            let (re, im) = match value? {
+                Sample::Real(re) => (re, 0.0),
+                Sample::Complex(re, im) => (re, im),
+            };
+            if self.ascii {
+                write!(out, "\t{re:.16e}")?;
+                if self.complex {
+                    write!(out, ",{im:.16e}")?;
+                }
+                writeln!(out)?;
+            } else {
+                out.write_all(&re.to_le_bytes())?;
+                if self.complex {
+                    out.write_all(&im.to_le_bytes())?;
+                }
+            }
+        }
+        if self.ascii {
+            writeln!(out)?;
+        }
+        Ok(())
     }
 }
 
@@ -579,36 +766,44 @@ impl<W: Write + Seek> Plot<W> {
         let variables = analysis.variables(signals)?;
         let mut reserved = BTreeSet::new();
         for (label, _) in &variables {
-            reserve_name(&mut reserved, label)?;
+            // Snapshot scalar names are literal. A measurement named rise
+            // can coexist with v(rise), but exact duplicates still fail.
+            if matches!(analysis, RawAnalysis::Snapshot { .. }) {
+                if !reserved.insert(label.to_ascii_lowercase()) {
+                    return Err(invalid(format!("ambiguous RAW variable name {label:?}")));
+                }
+            } else {
+                reserve_name(&mut reserved, label)?;
+            }
         }
-        write!(out, "Title: {title}")?;
-        // Fixed epoch for reproducibility. spicelib uses Command to identify
-        // the all-double dialect. ngspice load recognizes its own prefix.
-        writeln!(
-            out,
-            "\nDate: Thu Jan  1 00:00:00 1970\nCommand: ngspice compatible (Zams)"
-        )?;
+        let encoder = Encoder { ascii, complex };
         let (name, key) = analysis.names();
-        if let Some(index) = trial {
-            writeln!(out, "Plotname: Monte Carlo Trial {index} ({key})")?;
-        } else {
-            writeln!(out, "Plotname: {name}")?;
-        }
-        let flags = if complex { "complex" } else { "real" };
-        writeln!(out, "Flags: {flags}\nNo. Variables: {}", variables.len())?;
-        write!(out, "No. Points: ")?;
-        let count_offset = out.stream_position()?;
-        // Adaptive time steps and discontinuities make the count unknown.
-        // Reserve the decimal width of u64 and patch only the digits at EOF.
-        writeln!(out, "{:20}\nVariables:", "")?;
-        for (i, (label, unit)) in variables.iter().enumerate() {
-            writeln!(out, "\t{i}\t{label}\t{}", unit.as_str())?;
-        }
-        writeln!(out, "{}:", if ascii { "Values" } else { "Binary" })?;
+        let trial_name = trial.map(|index| {
+            if matches!(analysis, RawAnalysis::Snapshot { .. }) {
+                format!("Monte Carlo {name} Trial {index}")
+            } else {
+                format!("Monte Carlo Trial {index} ({key})")
+            }
+        });
+        let columns = variables
+            .iter()
+            .map(|(label, kind)| (label.as_str(), kind.as_str()));
+        let count_offset = encoder.header(
+            &mut out,
+            title,
+            trial_name.as_deref().unwrap_or(name),
+            columns,
+            |out| {
+                // Adaptive time steps and discontinuities make the count unknown.
+                // Reserve the decimal width of u64 and patch only the digits at EOF.
+                let offset = out.stream_position()?;
+                write!(out, "{:20}", "")?;
+                Ok(offset)
+            },
+        )?;
         Ok(Self {
             out,
-            ascii,
-            complex,
+            encoder,
             width: variables.len(),
             count_offset,
             points: 0,
@@ -617,7 +812,7 @@ impl<W: Write + Seek> Plot<W> {
 
     // Solver rows already contain both components of every complex vector.
     fn row(&mut self, values: &[f64]) -> io::Result<()> {
-        if self.complex {
+        if self.encoder.complex {
             let (pairs, tail) = values.as_chunks::<2>();
             if !tail.is_empty() {
                 return Err(invalid("incomplete complex RAW sample"));
@@ -632,32 +827,13 @@ impl<W: Write + Seek> Plot<W> {
         if values.len() != self.width {
             return Err(invalid("RAW row width mismatch"));
         }
-        if self.ascii {
-            write!(self.out, "{}", self.points)?;
-        }
-        for value in values {
-            // A complex plot includes a pair even for frequency and static opvars.
-            let (re, im) = match value {
-                Sample::Real(re) => (re, 0.0),
-                Sample::Complex(re, im) if self.complex => (re, im),
-                Sample::Complex(..) => return Err(invalid("complex sample in real RAW plot")),
-            };
-            if self.ascii {
-                write!(self.out, "\t{re:.16e}")?;
-                if self.complex {
-                    write!(self.out, ",{im:.16e}")?;
-                }
-                writeln!(self.out)?;
-            } else {
-                self.out.write_all(&re.to_le_bytes())?;
-                if self.complex {
-                    self.out.write_all(&im.to_le_bytes())?;
-                }
+        let values = values.map(|value| match value {
+            Sample::Complex(..) if !self.encoder.complex => {
+                Err(invalid("complex sample in real RAW plot"))
             }
-        }
-        if self.ascii {
-            writeln!(self.out)?;
-        }
+            _ => Ok(value),
+        });
+        self.encoder.samples(&mut self.out, self.points, values)?;
         self.points += 1;
         Ok(())
     }
@@ -702,7 +878,9 @@ pub(crate) fn noise_plot<'a>(
     RawPlot {
         title,
         encoding,
-        analysis: RawAnalysis::Noise,
+        analysis: RawAnalysis::Noise {
+            current_input: false,
+        },
         signals: contributors,
         rows,
     }
@@ -962,7 +1140,40 @@ enum Stream<W> {
 
 pub(crate) struct Plots<W> {
     streams: Vec<Stream<W>>,
+    transient: Option<Box<TransientOutputs>>,
     scratch: Vec<f64>,
+}
+
+// Verification passes the stream inputs directly to ngspice. Project its
+// public vectors into solver order only if they cover the whole solution.
+pub(crate) struct PublicState {
+    probes: Vec<Probe>,
+    columns: Vec<usize>,
+}
+
+impl PublicState {
+    pub(crate) fn new(deck: &LoadedDeck, circuit: &Circuit) -> Option<Self> {
+        let probes = defaults(deck, circuit);
+        let mut columns = vec![None; circuit.initial().len()];
+        for (column, probe) in probes.iter().enumerate() {
+            let node = deck.resolve(probe, circuit).ok()?;
+            *columns.get_mut(node.0)? = Some(column);
+        }
+        Some(Self {
+            probes,
+            columns: columns.into_iter().collect::<Option<_>>()?,
+        })
+    }
+}
+
+// Keep the full interpolated solution (including private model nodes) on
+// the input side of the stream. Only selected public vectors reach RAW.
+struct TransientOutputs {
+    circuit: Circuit,
+    signals: Signals,
+    // Verification reads named voltage and branch vectors in public order.
+    verified: Option<(Vec<usize>, Vec<f64>)>,
+    row: Vec<f64>,
 }
 
 // Variable offsets in the shared row. Only build a lookup table when a
@@ -981,10 +1192,11 @@ impl Layout {
             Analysis::Tran => ("time", 1, 1),
             Analysis::Ac => ("frequency", 1, 2),
             Analysis::Dc(source, outer) => {
-                let scale = if dc_axis(deck, source)? == Sweep::Current {
-                    "i-sweep"
-                } else {
-                    "v-sweep"
+                let scale = match dc_axis(deck, source)? {
+                    Sweep::Current => "i-sweep",
+                    Sweep::Voltage => "v-sweep",
+                    Sweep::Temperature => "temp-sweep",
+                    Sweep::Resistance => "res-sweep",
                 };
                 (scale, 1 + usize::from(outer.is_some()), 1)
             }
@@ -1021,7 +1233,9 @@ impl Layout {
         {
             return Ok((Field(0, None), None));
         }
-        let (probe, reference) = if let Some(branch) = name.strip_suffix("#branch") {
+        let (probe, reference) = if name.contains('@') {
+            (Probe::waveform(&name)?, None)
+        } else if let Some(branch) = name.strip_suffix("#branch") {
             (Probe::Current(branch.into()), None)
         } else if name.starts_with("i(") {
             (Probe::parse(&name)?, None)
@@ -1200,16 +1414,81 @@ impl<W: Write + Seek> Plots<W> {
             // Scale-only tables still require a solved analysis point.
             layout.probes.push(Probe::Voltage("0".into()));
         }
-        Ok((
-            Self {
-                streams,
-                scratch: Vec::new(),
-            },
-            layout.probes,
-        ))
+        let mut plots = Self {
+            streams,
+            transient: None,
+            scratch: Vec::new(),
+        };
+        let needs_state = |probe: &Probe| match probe {
+            Probe::Device(label) => bind_static(deck, circuit, label).is_err(),
+            _ => false,
+        };
+        if let Some(mode) = deck
+            .transient_probes
+            .as_ref()
+            .filter(|_| matches!(analysis, Analysis::Tran) && layout.probes.iter().any(needs_state))
+        {
+            let names = layout
+                .probes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let labels = names.iter().map(String::as_str).collect::<Vec<_>>();
+            let verified = match mode {
+                // Batch binds the returned probes directly to the solver.
+                TransientProbes::Batch => return Ok((plots, layout.probes)),
+                TransientProbes::Full(rows) => {
+                    let state = circuit.initial();
+                    let _ = rows.set(state.len());
+                    layout.probes = (0..state.len())
+                        .map(|i| Probe::Device(format!("{STATE_ROW}{i}")))
+                        .collect();
+                    None
+                }
+                TransientProbes::Verify(inputs) => {
+                    let public = inputs
+                        .get_or_init(|| PublicState::new(deck, circuit))
+                        .as_ref()
+                        .ok_or(
+                            "explicit device saves require private nodes unavailable to \
+                                --verify-ngspice. Run --raw-out without --verify-ngspice.",
+                        )?;
+                    layout.probes.clone_from(&public.probes);
+                    Some((public.columns.clone(), circuit.initial()))
+                }
+                TransientProbes::Scalar => {
+                    return Err("transient device saves require zams sim --netlist FILE \
+                                --raw-out FILE.raw without --wave-out"
+                        .into())
+                }
+            };
+            plots.transient = Some(Box::new(TransientOutputs {
+                circuit: circuit.clone(),
+                signals: Signals::bind(deck, circuit, &[], &labels)?,
+                verified,
+                row: vec![0.; 1 + names.len()],
+            }));
+        }
+        Ok((plots, layout.probes))
     }
 
     pub fn row(&mut self, row: &[f64]) -> Result<()> {
+        let row = if let Some(t) = &mut self.transient {
+            t.row[0] = row[0];
+            if let Some((columns, state)) = &mut t.verified {
+                t.signals.sample_from(
+                    &t.circuit,
+                    state,
+                    |node| row[1 + columns[node.0]],
+                    &mut t.row[1..],
+                )?;
+            } else {
+                t.signals.sample(&t.circuit, &row[1..], &mut t.row[1..])?;
+            }
+            &t.row[..]
+        } else {
+            row
+        };
         for stream in &mut self.streams {
             match stream {
                 Stream::Direct(plot, width) => plot.row(&row[..*width])?,

@@ -6,13 +6,15 @@ use super::{
     ReducePhaseStats, Refresh, Rook, RESIDUAL_TAU, RHS_BLOCKS, VALUE_JOB,
 };
 use crate::circuit::circuit_components::Components;
-use crate::linear::{parallel, parallel_jobs, Matrix, ReducedPlan, SparseFactor};
-use crate::sparse_lu::CscPattern;
+use crate::linear::{parallel_jobs, Matrix, PlanSlot, ReducedPlan, SparseFactor};
+use crate::sparse_lu::{CscPattern, PackedPlan};
 use crate::{error, Result};
 use std::ops::Range;
+use std::sync::Arc;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
 const CACHE_SLOTS: usize = 512;
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
 const PAR_MIN_BLOCKS: usize = 2_048;
 
 /// Fixed passive RC partition, with boundary rows/columns first. Each
@@ -26,6 +28,7 @@ pub struct PassiveSchur<const TIMED: bool = false> {
     order: Vec<usize>,
     workers: usize,
     cache: Vec<(u64, System)>,
+    cached_bytes: usize,
     // Scratch is shared across coefficients. Never reuse an endpoint or RHS.
     rhs: Vec<f64>,
     x: Vec<f64>,
@@ -33,8 +36,6 @@ pub struct PassiveSchur<const TIMED: bool = false> {
     stats: ReducePhaseStats,
 }
 
-// The reduced Newton driver will use this API independently of State::solve.
-#[cfg_attr(not(test), expect(dead_code))]
 impl PassiveSchur {
     pub fn new(g: Matrix, c: Matrix, boundary: usize, workers: usize) -> Result<Self> {
         Self::build(g, c, boundary, workers)
@@ -51,7 +52,6 @@ impl PassiveSchur {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<const TIMED: bool> PassiveSchur<TIMED> {
     fn build(g: Matrix, c: Matrix, boundary: usize, workers: usize) -> Result<Self> {
         if g.dim() != c.dim() || boundary == 0 || boundary >= g.dim() || workers == 0 {
@@ -131,9 +131,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             }
         }
         for block in &mut blocks {
-            for edges in [&mut block.bi, &mut block.ib] {
-                edges.sort_unstable_by_key(|e| (e.i, e.j));
-            }
+            block.compile()?;
         }
         let scratch = if phase_workers(blocks.len(), PAR_MIN_BLOCKS, workers) > 1 {
             n
@@ -146,7 +144,8 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             blocks,
             order,
             workers,
-            cache: Vec::with_capacity(CACHE_SLOTS),
+            cache: Vec::new(),
+            cached_bytes: 0,
             rhs: vec![0.; n],
             x: vec![0.; n],
             work: vec![0.; scratch],
@@ -156,6 +155,10 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 
     pub fn stats(&self) -> ReducePhaseStats {
         self.stats
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
     }
 
     /// Prepare and borrow H_red = A_bb - A_bi A_ii^-1 A_ib for A = G + k C.
@@ -175,10 +178,9 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             let system = self
                 .build_system(k)
                 .inspect_err(|_| self.stats.fallbacks += 1)?;
-            if self.cache.len() == CACHE_SLOTS {
-                self.cache.remove(0);
-            }
+            self.cached_bytes += system.bytes();
             self.cache.push((key, system));
+            self.evict_to(CACHE_BYTES);
         }
         Ok(&self.cache.last().unwrap().1.h)
     }
@@ -187,14 +189,32 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         self.prepare_for_k(k)
     }
 
+    // A single oversized system must remain usable. Evict only after a
+    // successful build or projection, retaining the MRU at the tail.
+    fn evict_to(&mut self, budget: usize) {
+        let mut count = 0;
+        // Bound lookup and rotation work even when each system is tiny.
+        while count + 1 < self.cache.len()
+            && (self.cache.len() - count > CACHE_SLOTS || self.cached_bytes > budget)
+        {
+            self.cached_bytes -= self.cache[count].1.bytes();
+            count += 1;
+        }
+        self.cache.drain(..count);
+    }
+
     fn build_system(&mut self, k: f64) -> Result<System> {
         let mut timer = PhaseTimer::<TIMED>::start();
         let mut results: Vec<_> = self.blocks.iter().map(|_| None).collect();
         let workers = phase_workers(results.len(), PAR_MIN_BLOCKS, self.workers);
-        parallel(&mut results, workers, 1, |id, result| {
-            *result = Some(self.blocks[id].build(k)?);
-            Ok(())
-        })?;
+        parallel_jobs(
+            self.blocks.iter_mut().zip(&mut results),
+            workers,
+            |(block, result)| {
+                *result = Some(block.build(k)?);
+                Ok(())
+            },
+        )?;
         timer.record(&mut self.stats.schur_solve_ns);
 
         // Workers never update shared boundary entries. Merge complete
@@ -204,9 +224,19 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             h.add(stamp.i, stamp.j, stamp.value(k)?);
         }
         let mut blocks = Vec::with_capacity(results.len());
+        let mut arena = Vec::with_capacity(results.iter().flatten().map(|r| r.values.len()).sum());
         for result in results {
-            let (block, corrections) = result.unwrap();
-            blocks.push(block);
+            let Built {
+                factor,
+                values,
+                corrections,
+            } = result.unwrap();
+            let start = arena.len();
+            arena.extend_from_slice(&values);
+            blocks.push(Numeric {
+                factor,
+                range: start..arena.len(),
+            });
             for (i, j, v) in corrections {
                 h.add(i, j, -v);
                 if !h.get(i, j).is_finite() {
@@ -214,8 +244,10 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 }
             }
         }
+        h.freeze();
         timer.record(&mut self.stats.assemble_red_ns);
         Ok(System {
+            arena,
             h,
             blocks,
             csc: None,
@@ -259,6 +291,8 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             for (plan, block) in plans.iter().zip(factors) {
                 let n = plan.range.len();
                 block.factor.solve(
+                    plan,
+                    &system.arena[block.range.clone()],
                     &self.rhs[plan.range.clone()],
                     take_prefix(&mut x, n),
                     &mut work[..n],
@@ -296,8 +330,9 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         let system = &self.cache.last().unwrap().1;
         for (plan, block) in self.blocks.iter().zip(&system.blocks) {
             let x = &self.x[plan.range.clone()];
-            for row in groups(&block.bi) {
-                out[row[0].0] -= dot(row, x);
+            let data = &system.arena[block.range.clone()];
+            for (i, row) in groups(&plan.bi, &data[plan.bi_slots.clone()]) {
+                out[i] -= dot(row, x);
             }
         }
         finite_solution(out)?;
@@ -352,8 +387,11 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         let system = &self.cache.last().unwrap().1;
         for (plan, block) in self.blocks.iter().zip(&system.blocks) {
             let rhs = &mut self.rhs[plan.range.clone()];
-            for &(j, i, a) in &block.ib {
-                rhs[i] -= a * x_b[j];
+            let data = &system.arena[block.range.clone()];
+            for (edge, &a) in plan.ib.iter().zip(&data[plan.ib_slots.clone()]) {
+                if a != 0. {
+                    rhs[edge.j] -= a * x_b[edge.i];
+                }
             }
         }
         finite_solution(&self.rhs)?;
@@ -630,9 +668,12 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         // The RHS reduction already selected the matching cache entry.
         let system = &mut self.passive.cache.last_mut().unwrap().1;
         if system.csc.is_none() {
-            system.csc = Some(project_passive(&system.h, &self.pattern)?);
+            let base = project_passive(&system.h, &self.pattern)?;
+            self.passive.cached_bytes += base.capacity() * size_of::<f64>();
+            system.csc = Some(base);
+            self.passive.evict_to(CACHE_BYTES);
         }
-        let base = system.csc.as_ref().unwrap();
+        let base = self.passive.cache.last().unwrap().1.csc.as_ref().unwrap();
         // A failed bind or gather can leave a partially updated stamp.
         // Only publish the key once all slots have succeeded.
         let key = k.to_bits();
@@ -755,52 +796,117 @@ struct Block {
     ii: Vec<Stamp>,
     bi: Vec<Stamp>,
     ib: Vec<Stamp>,
+    // Within a block the arena stores ii, bi, ib, then the numeric LU.
+    bi_slots: Range<usize>,
+    ib_slots: Range<usize>,
+    sparse: Option<Box<CompiledInterior>>,
+}
+
+struct CompiledInterior {
+    matrix: Matrix,
+    plan: PlanSlot,
+    // At DC or exact cancellation Matrix::add omitted the zero slots.
+    // Keep that exceptional binding separate from the union pattern.
+    subset: PlanSlot,
 }
 
 type Entry = (usize, usize, f64);
 
-fn groups(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
-    entries.chunk_by(|a, b| a.0 == b.0)
+fn groups<'a>(
+    edges: &'a [Stamp],
+    mut values: &'a [f64],
+) -> impl Iterator<Item = (usize, (&'a [Stamp], &'a [f64]))> {
+    edges.chunk_by(|a, b| a.i == b.i).filter_map(move |row| {
+        let (part, rest) = values.split_at(row.len());
+        values = rest;
+        part.iter()
+            .any(|&v| v != 0.)
+            .then_some((row[0].i, (row, part)))
+    })
 }
 
-fn dot(row: &[Entry], x: &[f64]) -> f64 {
-    row.iter().map(|&(_, i, a)| a * x[i]).sum()
+fn dot((edges, values): (&[Stamp], &[f64]), x: &[f64]) -> f64 {
+    edges
+        .iter()
+        .zip(values)
+        .filter(|&(_, &v)| v != 0.)
+        .map(|(e, &v)| v * x[e.j])
+        .sum()
 }
 
 struct System {
     h: Matrix,
     blocks: Vec<Numeric>,
-    // Project once on the first Jacobian request for this exact k. The
-    // projection is evicted with its factors and never contains active terms.
+    arena: Vec<f64>,
+    // Project once on the first Jacobian request for this exact k.
     csc: Option<Vec<f64>>,
+}
+
+impl System {
+    fn bytes(&self) -> usize {
+        // Charge even shared solve layouts in full: eviction must never
+        // depend on Arc counts, job scheduling or later rematching.
+        size_of::<(u64, Self)>()
+            + self.h.frozen_bytes()
+            + self.blocks.capacity() * size_of::<Numeric>()
+            + self.arena.capacity() * size_of::<f64>()
+            + self
+                .csc
+                .as_ref()
+                .map_or(0, |v| v.capacity() * size_of::<f64>())
+            + self
+                .blocks
+                .iter()
+                .map(|b| match &b.factor {
+                    InteriorFactor::Sparse(p) => p.bytes(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
 }
 
 struct Numeric {
     factor: InteriorFactor,
-    bi: Vec<Entry>, // rows of A_bi
-    ib: Vec<Entry>, // columns of A_ib
+    range: Range<usize>,
+}
+
+// Worker-local until the deterministic block-order merge.
+struct Built {
+    factor: InteriorFactor,
+    values: Vec<f64>,
+    corrections: Vec<Entry>,
 }
 
 impl Block {
-    fn build(&self, k: f64) -> Result<(Numeric, Vec<Entry>)> {
-        let coupling = |stamps: &[Stamp]| -> Result<Vec<Entry>> {
-            let mut edges = Vec::with_capacity(stamps.len());
-            for stamp in stamps {
-                let v = stamp.value(k)?;
-                if v != 0. {
-                    edges.push((stamp.i, stamp.j, v));
-                }
-            }
-            Ok(edges)
-        };
+    fn compile(&mut self) -> Result<()> {
+        for edges in [&mut self.ii, &mut self.bi, &mut self.ib] {
+            edges.sort_unstable_by_key(|e| (e.i, e.j));
+        }
+        self.bi_slots = self.ii.len()..self.ii.len() + self.bi.len();
+        self.ib_slots = self.bi_slots.end..self.bi_slots.end + self.ib.len();
         let n = self.range.len();
-        let block = Numeric {
-            factor: InteriorFactor::new(n, &self.ii, k)?,
-            bi: coupling(&self.bi)?,
-            ib: coupling(&self.ib)?,
-        };
-        // Only solve for incident boundary columns. Scalar and pair blocks
-        // need no heap scratch or sparse matrix assembly.
+        if n > 2 {
+            let mut matrix = Matrix::new(n);
+            for s in &self.ii {
+                matrix.add(s.i, s.j, 1.);
+            }
+            matrix.freeze();
+            self.sparse = Some(Box::new(CompiledInterior {
+                plan: PlanSlot::bind(&matrix)?,
+                matrix,
+                subset: PlanSlot::default(),
+            }));
+        }
+        Ok(())
+    }
+
+    fn build(&mut self, k: f64) -> Result<Built> {
+        let n = self.range.len();
+        let mut values = Vec::with_capacity(self.ib_slots.end);
+        for stamp in self.ii.iter().chain(&self.bi).chain(&self.ib) {
+            values.push(stamp.value(k)?);
+        }
+        let factor = InteriorFactor::new(self, &mut values)?;
         let mut small = [0.; 6];
         let mut large;
         let scratch = if n <= 2 {
@@ -812,79 +918,103 @@ impl Block {
         let (rhs, rest) = scratch.split_at_mut(n);
         let (x, work) = rest.split_at_mut(n);
         let mut corrections = Vec::new();
-        for col in groups(&block.ib) {
+        for (j, (edges, col)) in groups(&self.ib, &values[self.ib_slots.clone()]) {
             rhs.fill(0.);
-            for &(_, i, v) in col {
-                rhs[i] = v;
+            for (edge, &v) in edges.iter().zip(col) {
+                if v != 0. {
+                    rhs[edge.j] = v;
+                }
             }
-            block.factor.solve(rhs, x, work)?;
-            for row in groups(&block.bi) {
+            factor.solve(self, &values, rhs, x, work)?;
+            for (i, row) in groups(&self.bi, &values[self.bi_slots.clone()]) {
                 let v = dot(row, x);
                 if v != 0. {
-                    corrections.push((row[0].0, col[0].0, v));
+                    corrections.push((i, j, v));
                 }
             }
         }
-        Ok((block, corrections))
+        Ok(Built {
+            factor,
+            values,
+            corrections,
+        })
     }
 }
 
 enum InteriorFactor {
-    Scalar(f64),
-    Pair(Rook, [[f64; 2]; 2]),
-    Sparse(Matrix, Box<SparseFactor>),
+    Scalar,
+    Pair(Rook),
+    Sparse(Arc<PackedPlan>),
 }
 
 impl InteriorFactor {
-    fn new(n: usize, stamps: &[Stamp], k: f64) -> Result<Self> {
+    fn new(block: &mut Block, values: &mut Vec<f64>) -> Result<Self> {
+        let n = block.range.len();
+        let ii = &values[..block.ii.len()];
         match n {
             1 => {
-                let pivot = stamps.first().map_or(Ok(0.), |s| s.value(k))?;
-                if pivot == 0. {
+                if ii.first().is_none_or(|&pivot| pivot == 0.) {
                     return Err(error("singular scalar passive interior"));
                 }
-                Ok(Self::Scalar(pivot))
+                Ok(Self::Scalar)
             }
             2 => {
                 let mut rook = Rook::default();
                 let mut lu = [[0.; 2]; 2];
-                for stamp in stamps {
-                    lu[stamp.i][stamp.j] = stamp.value(k)?;
+                for (stamp, &a) in block.ii.iter().zip(ii) {
+                    lu[stamp.i][stamp.j] = a;
                 }
                 rook.factor(&mut lu, 2)
                     .map_err(|_| error("unresolved passive interior pivot"))?;
-                Ok(Self::Pair(rook, lu))
+                values.extend_from_slice(lu.as_flattened());
+                Ok(Self::Pair(rook))
             }
             _ => {
-                let mut ii = Matrix::new(n);
-                for stamp in stamps {
-                    ii.add(stamp.i, stamp.j, stamp.value(k)?);
-                }
-                let mut lu = SparseFactor::analyze(&ii)?;
-                lu.factor(&ii)?;
+                let compiled = block.sparse.as_mut().unwrap();
+                let mut subset;
+                let (matrix, slot) = if ii.contains(&0.) {
+                    subset = Matrix::new(n);
+                    for (s, &v) in block.ii.iter().zip(ii) {
+                        subset.add(s.i, s.j, v);
+                    }
+                    (&subset, &mut compiled.subset)
+                } else {
+                    for (entry, &v) in compiled.matrix.entries_mut().iter_mut().zip(ii) {
+                        entry.1 = v;
+                    }
+                    (&compiled.matrix, &mut compiled.plan)
+                };
+                let mut lu = SparseFactor::analyze_with(matrix, slot)?;
+                lu.factor(matrix)?;
                 // Check before any RHS solve. Even zero sources and zero
                 // coupling columns can hide a floating interior island.
                 let scales: Vec<f64> = (0..n)
-                    .map(|i| ii.row(i).iter().map(|&(_, a)| a.abs()).sum())
+                    .map(|i| matrix.row(i).iter().map(|&(_, a)| a.abs()).sum())
                     .collect();
                 if lu.schur_rank_warning(&scales, n) {
                     return Err(error("unresolved passive interior rank"));
                 }
-                Ok(Self::Sparse(ii, Box::new(lu)))
+                Ok(Self::Sparse(lu.pack(values)))
             }
         }
     }
 
-    fn solve(&self, b: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<()> {
+    fn solve(
+        &self,
+        block: &Block,
+        values: &[f64],
+        b: &[f64],
+        x: &mut [f64],
+        work: &mut [f64],
+    ) -> Result<()> {
+        let lu = &values[block.ib_slots.end..];
         match self {
-            Self::Scalar(pivot) => x[0] = b[0] / pivot,
-            Self::Pair(rook, lu) => {
-                x.copy_from_slice(&rook.solve(lu.as_flattened(), 2, &[b[0], b[1]]))
-            }
-            Self::Sparse(ii, lu) => {
-                x.copy_from_slice(b);
-                lu.solve(x, work);
-                if ii.backward_error(x, b) > RESIDUAL_TAU {
+            Self::Scalar => x[0] = b[0] / values[0],
+            Self::Pair(rook) => x.copy_from_slice(&rook.solve(lu, 2, &[b[0], b[1]])),
+            Self::Sparse(plan) => {
+                plan.solve(lu, b, x, work);
+                let ii = &block.sparse.as_ref().unwrap().matrix;
+                if ii.backward_error_values(&values[..block.ii.len()], x, b) > RESIDUAL_TAU {
                     return Err(error("passive interior solve failed residual check"));
                 }
             }
@@ -1015,9 +1145,10 @@ mod tests {
             branch(&mut c, 0, 1, 0.75);
             let mut block = PassiveSchur::new(g, c, 1, 4)?;
             let saved = block.h_red(1.)?.get(0, 0).to_bits();
-            for k in 2..=CACHE_SLOTS {
+            for k in 2..=512 {
                 block.h_red(k as f64)?;
             }
+            let budget = block.cached_bytes;
             let zero = vec![0.; n];
             assert!(block.h_red(0.).is_err());
             assert!(block.reduce_passive_rhs(0., &[0.], &zero).is_err());
@@ -1026,11 +1157,16 @@ mod tests {
             assert_eq!(block.h_red(1.)?.get(0, 0).to_bits(), saved);
             assert_eq!(block.stats().cache_hits, 1);
             block.h_red(1_f64.next_up())?;
+            block.evict_to(budget);
             // The hit refreshed 1.0, so 2.0 is the least recently used.
             block.h_red(2.)?;
             assert_eq!(block.stats().cache_hits, 1);
             block.h_red(1.)?;
             assert_eq!(block.stats().cache_hits, 2);
+            block.evict_to(0);
+            assert_eq!(block.cache.len(), 1);
+            assert_eq!(block.cached_bytes, block.cache[0].1.bytes());
+            assert_eq!(block.h_red(1.)?.get(0, 0).to_bits(), saved);
         }
         Ok(())
     }
@@ -1144,6 +1280,54 @@ mod tests {
         assert_eq!(hits.schur_solve_ns, built.schur_solve_ns);
         assert!(hits.gather_b_ns > 0 && hits.rhs_solve_ns > 0 && hits.expand_ns > 0);
         assert!(hits.assemble_red_ns > built.assemble_red_ns);
+        Ok(())
+    }
+
+    #[test]
+    fn passive_cache_charges_numeric_storage_and_shared_plans_deterministically() -> Result<()> {
+        assert_eq!(CACHE_BYTES, 256 << 20);
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let (g, c) = partition(8, 2048);
+            let mut schur = PassiveSchur::new(g, c, M, workers)?;
+            for k in [0., 1., 2., 1., 3.] {
+                schur.prepare_for_k(k)?;
+            }
+            let budget = schur.cache[2..].iter().map(|(_, v)| v.bytes()).sum();
+            schur.evict_to(budget);
+            assert_eq!(schur.cached_bytes, budget);
+            assert_eq!(budget, *reference.get_or_insert(budget));
+            assert_eq!(
+                schur.cache.iter().map(|e| e.0).collect::<Vec<_>>(),
+                [1f64.to_bits(), 3f64.to_bits()]
+            );
+            let [(_, a), (_, b)] = schur.cache.as_slice() else {
+                unreachable!()
+            };
+            for (a, b) in a.blocks.iter().zip(&b.blocks) {
+                let (InteriorFactor::Sparse(x), InteriorFactor::Sparse(y)) = (&a.factor, &b.factor)
+                else {
+                    unreachable!()
+                };
+                assert!(Arc::ptr_eq(x, y));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distributed_rc_arena_fits_per_coefficient_target() -> Result<()> {
+        let (g, c) = partition(64, 3200);
+        let mut schur = PassiveSchur::new(g, c, M, 4)?;
+        schur.prepare_for_k(1.)?;
+        let system = &schur.cache[0].1;
+        let numeric = system.arena.capacity() * size_of::<f64>()
+            + system.blocks.capacity() * size_of::<Numeric>();
+        eprintln!(
+            "204800 interiors numeric={numeric} charged={}",
+            schur.cached_bytes
+        );
+        assert!(numeric <= 25 << 20);
         Ok(())
     }
 

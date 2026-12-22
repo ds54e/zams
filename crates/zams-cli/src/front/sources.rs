@@ -61,35 +61,7 @@ fn check_waveform(wave: &str, params: &[String], step: f64, stop: f64) -> Result
         .map(|(i, s)| crate::expr::scalar(s).map_err(|e| format!("parameter {} ({s}): {e}", i + 1)))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if wave == "pulse" {
-        let &[_, _, delay, rise, fall, width, period] = values.as_slice() else {
-            return Err("expected seven PULSE parameters (V1 V2 TD TR TF PW PER)".into());
-        };
-        if delay < 0. {
-            return Err("delay (TD) must be nonnegative".into());
-        }
-        if rise < 0. {
-            return Err("rise time (TR) must be nonnegative".into());
-        }
-        if fall < 0. {
-            return Err("fall time (TF) must be nonnegative".into());
-        }
-        if period <= 0. {
-            return Err("period (PER) must be positive".into());
-        }
-        if width < 0. || width > period {
-            return Err(
-                "pulse width (PW) must be nonnegative and must not exceed the period (PER)".into(),
-            );
-        }
-        // Match PulseWaveform's zero-edge defaults and tolerance for a
-        // full cycle rounded slightly above PER by the two additions.
-        let edge = |time| if time == 0. { step } else { time };
-        let duration = edge(rise) + width + edge(fall);
-        if duration - period > 4. * f64::EPSILON * period {
-            return Err(
-                "rise time + pulse width + fall time must not exceed the period (PER)".into(),
-            );
-        }
+        zams_solve::PulseWaveform::from_spice(&values, step, stop)?;
     } else {
         if wave == "exp" {
             if values.get(3).is_some_and(|&t| t < 0.) {
@@ -198,17 +170,23 @@ fn take_pwl_options<'a>(name: &str, fields: &mut Vec<&'a str>) -> Result<Vec<&'a
     {
         return Ok(options);
     }
+    take_timing_options(name, fields, &mut options)?;
+    Ok(options)
+}
+
+pub(super) fn take_timing_options<'a>(
+    name: &str,
+    fields: &mut Vec<&'a str>,
+    options: &mut Vec<&'a str>,
+) -> Result<()> {
     for key in ["r", "td"] {
-        let mut matches = fields
-            .windows(2)
-            .enumerate()
-            .filter(|(_, w)| w[0].eq_ignore_ascii_case(key) && w[1] == "=");
-        let Some((i, _)) = matches.next() else {
+        let Some(range) = super::parameters::unique_assignment(fields, &[key], || {
+            format!("invalid independent source {name}: duplicate PWL {key}")
+        })?
+        else {
             continue;
         };
-        if matches.next().is_some() {
-            return Err(format!("invalid independent source {name}: duplicate PWL {key}").into());
-        }
+        let i = range.start;
         // Leave spaced arithmetic together for the scoped expression parser.
         // Otherwise the tail of TD=1 + 2 could change the last PWL value.
         let end = (i + 2..fields.len())
@@ -225,7 +203,7 @@ fn take_pwl_options<'a>(name: &str, fields: &mut Vec<&'a str>) -> Result<Vec<&'a
         }
         options.extend(fields.drain(i..end));
     }
-    Ok(options)
+    Ok(())
 }
 
 // A parenthesized pin list occupies one grouped field. Keep the original
@@ -261,13 +239,20 @@ impl<'a> Clauses<'a> {
     fn parse(name: &str, args: &'a str) -> Result<Self> {
         let (pins, rhs) = prefix(args)?;
         let mut components = comma_fields(rhs)?;
+        for i in (1..components.len()).rev() {
+            if components[i] == "="
+                && (components[i - 1].eq_ignore_ascii_case("dc")
+                    || components[i - 1].eq_ignore_ascii_case("ac"))
+            {
+                components.remove(i);
+            }
+        }
         let pwl_options = take_pwl_options(name, &mut components)?;
         // FILE= belongs to the PWL clause in mixed-language decks. Other
         // top-level assignments start the trailing instance options.
-        let options = components
-            .windows(2)
-            .position(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("file"))
-            .unwrap_or(components.len());
+        let options = super::assignment_keys(&components)
+            .find(|(_, name)| !name.eq_ignore_ascii_case("file"))
+            .map_or(components.len(), |(i, _)| i);
         let modifiers = components.split_off(options);
         let mut wave = (0..components.len()).find(|&i| positional_waveform(&components, i));
         let mut ac = Vec::new();
@@ -370,13 +355,18 @@ pub(crate) struct Sources {
     steps: BTreeMap<String, String>,
     pub(crate) use_waveform: bool,
     sampled: Option<String>,
+    sampled_hb: bool,
 }
 
 pub(super) fn step_source(args: &str) -> Option<&str> {
     let header = super::step_header(args)?;
     // Explicit PARAM stays in the parameter namespace, even when
     // an independent source happens to have the same name.
-    (!header.explicit_param && header.name.starts_with(['v', 'V', 'i', 'I'])).then_some(header.name)
+    (!header.explicit_param
+        && header
+            .name
+            .starts_with(['v', 'V', 'i', 'I', 'r', 'R', 'c', 'C', 'l', 'L']))
+    .then_some(header.name)
 }
 
 #[derive(PartialEq)]
@@ -389,6 +379,31 @@ pub(super) enum StepTarget {
 // The grid and point passes must agree on bare names. Only a top-level
 // source can claim a step, and guards or includes can defer that decision.
 pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
+    // A bare passive name is also a common parameter name (e.g. CL).
+    // Only an actual declaration wins, not a reference in the element value.
+    if name.starts_with(['r', 'c', 'l', 'R', 'C', 'L'])
+        && !block
+            .dc_resistor
+            .as_ref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(name))
+    {
+        let key = name.to_ascii_lowercase();
+        if block.params.defs.contains_key(&key)
+            || block
+                .literals
+                .as_ref()
+                .is_some_and(|env| env.contains_key(&key))
+        {
+            return StepTarget::Parameter;
+        }
+        // A selected guard or include may still declare this name.
+        if block.lines.iter().chain(&block.changes).any(|line| {
+            let cmd = split(&line.text).0;
+            cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
+        }) {
+            return StepTarget::Deferred;
+        }
+    }
     let mut depth = 0;
     let mut target = StepTarget::Parameter;
     for line in block.lines.iter().chain(&block.changes) {
@@ -414,6 +429,7 @@ impl Sources {
         Self {
             use_waveform: cards.use_waveform(),
             sampled: cards.sampled_source.clone(),
+            sampled_hb: cards.analysis.as_deref() == Some("hb"),
             ..Self::from_steps(lines)
         }
     }
@@ -449,6 +465,7 @@ impl Sources {
             steps,
             use_waveform: self.use_waveform,
             sampled: self.sampled.clone(),
+            sampled_hb: self.sampled_hb,
         })
     }
 
@@ -498,12 +515,18 @@ impl Sources {
     // A selected include can supply a top-level source. Discard values
     // derived from its provisional parameter override before the next guard.
     pub(super) fn bind_selected(&self, name: &str, scope: &mut Scope) {
+        // Passives wait for the full selected parameter scope.
         if scope.path.is_empty()
+            && name.starts_with(['v', 'i'])
             && self.steps.contains_key(name)
             && scope.overrides.remove(name).is_some()
         {
             scope.reset_to_overrides();
         }
+    }
+
+    pub(super) fn passive_value(&self, name: &str) -> Option<&str> {
+        self.steps.get(name).map(String::as_str)
     }
 
     pub(crate) fn is_stepped(&self, name: &str) -> bool {
@@ -620,7 +643,14 @@ impl Sources {
         // The native setter edits only the DC bias of a waveform. Give
         // the sampled source a scalar slot before binding the trial deck.
         // Its AC phasor and instance modifiers remain independent.
-        let sampled = sampled && !transient.is_empty();
+        // HB samples the SIN offset even without a separate DC clause.
+        // Keep the waveform for set_hb_source to update its zero bin.
+        let sine = transient.first().is_some_and(|call| {
+            call.split_once('(')
+                .map_or(*call, |(name, _)| name)
+                .eq_ignore_ascii_case("sin")
+        });
+        let sampled = sampled && !transient.is_empty() && !(self.sampled_hb && (has_dc || sine));
         if !sampled
             && !stepped
             && normalized.is_none()

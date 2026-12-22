@@ -1,5 +1,5 @@
 //! Numerical qualification of the unlimited device equations before simulation.
-use crate::abi::{ANALYSIS_DC, ANALYSIS_NOISE, ANALYSIS_STATIC, ANALYSIS_TRAN, CALC_NOISE, GROUND};
+use crate::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND};
 use crate::library::invalid;
 use crate::{OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
@@ -29,6 +29,14 @@ fn frozen_rhs_pair(
         load(&mut rhs, &mut probe);
         rhs
     })
+}
+
+// Use the measured span, including rounding of the two perturbed voltages.
+// Retain the same absolute and relative tolerances on a widened stencil.
+fn derivative_matches(fd: f64, expected: f64, floor: f64, scale: f64, span: f64) -> bool {
+    let roundoff = 16. * f64::EPSILON * scale / span;
+    let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
+    fd.is_finite() && expected.is_finite() && (fd - expected).abs() <= tol
 }
 
 impl OsdiArena {
@@ -156,7 +164,7 @@ impl OsdiArena {
         if self.model().noise_sources.is_empty() {
             return Ok(());
         }
-        self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
+        self.prepare_noise_sources(bias, 0.)?;
         let mut psd = vec![0.; self.model().noise_sources.len()];
         let mut log_density = Vec::new();
         for hz in [1., 1e6] {
@@ -206,7 +214,8 @@ impl OsdiArena {
             };
             let offset = m.charge_offsets[i];
             if rows[row].other && m.electrical[i] && offset != u32::MAX {
-                // Model::read checks the extent and alignment of every offset.
+                // SAFETY: Model::read checked the extent and alignment of this electrical charge
+                // field in the evaluated instance.
                 rows[row].charge += unsafe { self.storage.ptr::<f64>(offset as usize).read() };
             }
         }
@@ -234,12 +243,16 @@ impl OsdiArena {
                 continue;
             }
             columns.entry(col).or_insert_with(|| {
+                // SAFETY: The ABI loader belongs to this live model. Both disjoint slices span
+                // the mapped rows plus ground.
                 let resist = frozen_rhs_pair(len, col, |rhs, v| unsafe {
                     dc(inst, model, rhs.as_mut_ptr(), v.as_mut_ptr())
                 });
                 let charge = m.spice_rhs_tran.filter(|_| dynamic).map(|tran| {
                     frozen_rhs_pair(len, col, |rhs, v| {
                         let mut base = vec![0.; len];
+                        // SAFETY: The transient loader receives distinct live input and output
+                        // buffers covering all mapped rows plus ground.
                         unsafe {
                             tran(inst, model, base.as_mut_ptr(), v.as_mut_ptr(), 0.);
                             tran(inst, model, rhs.as_mut_ptr(), v.as_mut_ptr(), 1.);
@@ -280,7 +293,7 @@ impl OsdiArena {
             return Ok(None);
         }
         let mut density = vec![0.; m.noise_sources.len()];
-        self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
+        self.prepare_noise_sources(bias, 0.)?;
         // Only igig enters this calculation. The forced internal voltages
         // need not be a solved operating point for other noise sources.
         self.load_native_densities(1., &mut density, &mut Vec::new())?;
@@ -392,6 +405,7 @@ impl OsdiArena {
             trial[col] = lo;
             self.restore(start)?;
             self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+            let mut cancelled = Vec::new();
             for (kind, (upper, floor)) in plus.iter().zip([1e-10, 1e-19]).enumerate() {
                 if kind == 1 && analysis & ANALYSIS_STATIC != 0 {
                     continue;
@@ -401,6 +415,7 @@ impl OsdiArena {
                     let (mut plus, mut minus, mut step) = (upper[row], lower[row], hi - lo);
                     // Only a flat noiseless residual can omit a noise transfer.
                     // A varying residual always supplies its own derivative.
+                    let mut residual_fd = true;
                     let flat = plus == nominal[kind][row] && plus == minus;
                     if flat
                         && (row != col || plus == 0.)
@@ -412,6 +427,7 @@ impl OsdiArena {
                             rhs.charge.as_ref()
                         };
                         if let Some([hi_rhs, lo_rhs]) = samples {
+                            residual_fd = false;
                             (plus, minus, step) = (hi_rhs[row], lo_rhs[row], 2.);
                         }
                     }
@@ -423,12 +439,23 @@ impl OsdiArena {
                         && col == *flow
                     {
                         fd = gains[row];
+                        residual_fd = false;
                     }
                     let expected = jac[row][kind];
-                    // Include cancellation when a small derivative rides on a large DC offset.
-                    let roundoff = 16. * f64::EPSILON * plus.abs().max(minus.abs()) / step;
-                    let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
-                    if !fd.is_finite() || !expected.is_finite() || (fd - expected).abs() > tol {
+                    let scale = plus.abs().max(minus.abs());
+                    if !derivative_matches(fd, expected, floor, scale, step) {
+                        // Only retry unresolved current differences. Never widen
+                        // charge, a frozen RHS, or a nonfinite comparison.
+                        let resolution = 1000. * f64::EPSILON * scale;
+                        if kind == 0
+                            && residual_fd
+                            && fd.is_finite()
+                            && expected.is_finite()
+                            && (plus - minus).abs().max(expected.abs() * step) < resolution
+                        {
+                            cancelled.push((row, expected));
+                            continue;
+                        }
                         if kind == 1
                             && self.bsim3_charge_boundary(bias, col)
                             && charge_branch_matches(&nominal[1], upper, lower, &jac, h, floor)
@@ -438,6 +465,36 @@ impl OsdiArena {
                         let which = ["dF/dV", "dQ/dV"][kind];
                         return Err(invalid(format!(
                             "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
+                        )));
+                    }
+                }
+            }
+            if !cancelled.is_empty() {
+                // One 16x wider stencil per affected column, starting from
+                // identical native history. Keep the original error budget
+                // (the cancellation allowance shrinks with the wider span).
+                let hi = bias[col] + 16. * h;
+                let lo = bias[col] - 16. * h;
+                let mut sample = |voltage| -> Result<Vec<f64>> {
+                    trial[col] = voltage;
+                    self.restore(start)?;
+                    self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+                    Ok(self.residual_with_ground(false).to_vec())
+                };
+                let upper = sample(hi)?;
+                let lower = sample(lo)?;
+                for (row, expected) in cancelled {
+                    let (plus, minus) = (upper[row], lower[row]);
+                    let fd = (plus - minus) / (hi - lo);
+                    if !derivative_matches(
+                        fd,
+                        expected,
+                        1e-10,
+                        plus.abs().max(minus.abs()),
+                        hi - lo,
+                    ) {
+                        return Err(invalid(format!(
+                            "dF/dV row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
                         )));
                     }
                 }
@@ -468,9 +525,7 @@ fn charge_branch_matches(
             .zip(jac)
             .all(|((&y, &y0), &[_, expected])| {
                 let fd = (y - y0) / step;
-                let roundoff = 16. * f64::EPSILON * y.abs().max(y0.abs()) / h;
-                let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
-                fd.is_finite() && expected.is_finite() && (fd - expected).abs() <= tol
+                derivative_matches(fd, expected, floor, y.abs().max(y0.abs()), h)
             })
     })
 }

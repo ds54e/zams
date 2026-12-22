@@ -179,14 +179,20 @@ fn tr1um_noise_cannot_silently_return_only_the_load_resistor() -> Result<()> {
     for workers in [1, 20] {
         c.set_osdi_workers(workers);
         for top_k in [0, 1] {
-            let err = c
-                .ranked_noise_sweep(&[1., 1e6], output, "vin", top_k, workers, &Backend::Auto)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("unsupported noise model") && err.contains("Mos1"),
-                "{err}"
-            );
+            let sweep =
+                c.ranked_noise_sweep(&[1., 1e6], output, "vin", top_k, workers, &Backend::Auto)?;
+            // In saturation gm = KP * W/L * (Vsg - |Vto|). Both the load
+            // and the channel contribute white noise, even when unranked.
+            let gm = 50e-6 * 4. * 0.5;
+            let current_psd = 4. * 1.380649e-23 * 300.15 * (1e-3 + 2. / 3. * gm);
+            for row in sweep {
+                close(
+                    row.point.output_psd,
+                    current_psd / (1e-3_f64 + 1e-12).powi(2),
+                );
+                close(row.point.input_psd, current_psd / gm.powi(2));
+                assert_eq!(row.contributors.len(), top_k);
+            }
         }
     }
     Ok(())

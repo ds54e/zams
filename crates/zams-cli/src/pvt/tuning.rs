@@ -63,7 +63,7 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
 }
 
 fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<String> {
-    let options = autonomous::Options::parse(flags)?;
+    let mut options = autonomous::Options::parse(flags)?;
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("pvt pss requires a voltage probe".into());
     }
@@ -92,20 +92,63 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         )
         .into());
     }
-    let points = volts
-        .iter()
-        .map(|&v| -> Result<_> {
+    // Agreement in frequency alone can hide a mesh error larger than
+    // the tuning shift. Compare the same derivative on both meshes and
+    // refine the whole curve together so common errors cancel.
+    const MAX_INTERVALS: usize = 4096;
+    let mut previous_gap = vec![0.; volts.len()];
+    let (points, slopes) = loop {
+        let mut points = Vec::with_capacity(volts.len());
+        let mut coarse = Vec::with_capacity(volts.len());
+        let mut fine = Vec::with_capacity(volts.len());
+        for &v in &volts {
             deck.set_dc_source(&source, v)?;
             let (orbit, probe) = options
                 .shoot(&deck)
                 .map_err(|e| format!("Vctrl={v} V: {e}"))?;
-            Ok((orbit.period.recip(), autonomous::swing(&orbit, probe)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+            coarse.push(orbit.coarse_period.recip());
+            fine.push(orbit.period.recip());
+            points.push((orbit.period.recip(), autonomous::swing(&orbit, probe)));
+        }
+        let mut slopes = Vec::with_capacity(volts.len());
+        let mut resolved = true;
+        for i in 0..volts.len() {
+            let mut slope = derivative(&volts, &fine, i);
+            let gap = slope - derivative(&volts, &coarse, i);
+            if gap.abs() > 0.01_f64.max(0.005 * slope.abs()) {
+                // Near an extremum the error is set by the frequency
+                // resolution divided by the control voltage spacing.
+                // Keep refining weak gains before using that floor.
+                let start = stencil_start(i, volts.len());
+                let dv = volts[start..]
+                    .windows(2)
+                    .take(2)
+                    .map(|pair| (pair[1] - pair[0]).abs())
+                    .fold(f64::INFINITY, f64::min);
+                if options.intervals < MAX_INTERVALS || gap.abs() > 5e-8 * fine[i] / dv {
+                    resolved = false;
+                } else if (7.0..=9.0).contains(&(previous_gap[i] / gap)) {
+                    // AM-to-PM conversion of TR-BDF2 amplitude damping
+                    // has cubic mesh error. Extrapolate only when two
+                    // successive halvings exhibit that convergence.
+                    slope += gap / 7.;
+                }
+            }
+            previous_gap[i] = gap;
+            slopes.push(slope);
+        }
+        if resolved {
+            break (points, slopes);
+        }
+        if options.intervals >= MAX_INTERVALS {
+            return Err("unresolved tuning gain: autonomous shooting meshes disagree".into());
+        }
+        options.intervals *= 2;
+    };
 
     let mut rows = String::new();
     for (i, &(hz, swing)) in points.iter().enumerate() {
-        let slope = derivative(&volts, &points, i);
+        let slope = slopes[i];
         if !hz.is_finite() || !swing.is_finite() || !slope.is_finite() {
             return Err(format!("non-finite tuning result at Vctrl={} V", volts[i]).into());
         }
@@ -119,14 +162,18 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
     Ok(rows)
 }
 
+fn stencil_start(i: usize, n: usize) -> usize {
+    i.saturating_sub(1).min(n.saturating_sub(3))
+}
+
 // Derivative of the local quadratic interpolant, also one-sided at the ends.
 // For a two-voltage sweep only the secant is determined.
-fn derivative(v: &[f64], points: &[(f64, f64)], i: usize) -> f64 {
-    let j = i.saturating_sub(1).min(v.len().saturating_sub(3));
-    let left = (points[j + 1].0 - points[j].0) / (v[j + 1] - v[j]);
+fn derivative(v: &[f64], points: &[f64], i: usize) -> f64 {
+    let j = stencil_start(i, v.len());
+    let left = (points[j + 1] - points[j]) / (v[j + 1] - v[j]);
     if v.len() == 2 {
         return left;
     }
-    let right = (points[j + 2].0 - points[j + 1].0) / (v[j + 2] - v[j + 1]);
+    let right = (points[j + 2] - points[j + 1]) / (v[j + 2] - v[j + 1]);
     left + (right - left) * ((v[i] - v[j]) + (v[i] - v[j + 1])) / (v[j + 2] - v[j])
 }

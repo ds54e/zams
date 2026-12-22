@@ -766,7 +766,9 @@ fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
                 let expected = number(1) + f64::from(analysis == "tran");
                 assert!((number(3) - expected).abs() < 1e-12, "{row}");
                 if analysis == "hb" {
-                    assert!((number(8) - 0.5).abs() < 1e-12, "{row}");
+                    // The two in-phase SIN drives add. A sampled PWL stays DC.
+                    let h1 = if source.starts_with("SIN") { 1.5 } else { 0.5 };
+                    assert!((number(8) - h1).abs() < 1e-12, "{row}");
                 }
             }
         }
@@ -796,7 +798,8 @@ fn sampling_the_only_hb_tone_leaves_just_the_dc_bin() {
         let f: Vec<_> = row.split(',').collect();
         assert_eq!(f[2], "ok", "{row}");
         assert_eq!(f[1], f[3]);
-        assert_eq!(f[8], "0");
+        // Sampling changes only the DC bin. The 3 V tone remains.
+        assert!((f[8].parse::<f64>().unwrap() - 1.5).abs() < 1e-12, "{row}");
     }
 }
 

@@ -1,6 +1,6 @@
 //! Render native device arguments and adapt the IHP four-terminal wrapper.
 use super::{
-    located, ordered_assignments, split, tokens, value, Block, DrawKey, Frame, Model,
+    located, ordered_assignments, split, tokens, value, Block, DrawKey, FoundryModel, Frame, Model,
     OrderedParams, Result, ScopedEnv, SpiceLine,
 };
 use std::fmt::Write as _;
@@ -12,11 +12,7 @@ pub(super) fn device_header(args: &str) -> Result<(Vec<String>, OrderedParams)> 
 }
 
 pub(super) fn device_fields(fields: &[&str]) -> Result<(Vec<String>, OrderedParams)> {
-    let end = fields
-        .windows(2)
-        .position(|w| w[1] == "=")
-        .unwrap_or(fields.len());
-    let (pins, params) = fields.split_at(end);
+    let (pins, params) = super::split_assignments(fields);
     let (&first, tail) = pins.split_first().ok_or("missing device terminals")?;
     let pos = super::terminal_fields(first)
         .chain(tail.iter().copied())
@@ -41,10 +37,7 @@ pub(super) fn mos_header(
         }
         1
     } else {
-        let positional = fields
-            .windows(2)
-            .position(|w| w[1] == "=")
-            .unwrap_or(fields.len());
+        let positional = super::split_assignments(&fields).0.len();
         let model = (2..positional).rev().find(|&i| {
             // A key like W can itself be a model name. Its numeric value
             // cannot begin the parameter list of a model.
@@ -125,12 +118,7 @@ pub(super) fn diode_text(
             }
         }
     }
-    // Resolve the exact name before checking its type. Even a native card
-    // shadows an outer level-3 diode.
-    if let Some(Model::Diode(model)) = pos
-        .get(2)
-        .and_then(|name| frames.iter().rev().find_map(|f| f.models.exact.get(name)))
-    {
+    if let Some((Model::Diode(model), _)) = pos.get(2).and_then(|name| Frame::model(frames, name)) {
         let positional_area = pos.get(3).is_some_and(|arg| arg != "off");
         if let Some(rect) = model.geometry(&mut params, positional_area, env, seed)? {
             if positional_area {
@@ -176,15 +164,18 @@ pub(super) fn scale_geometry(lines: &mut [SpiceLine], scale: f64) -> Result<()> 
     Ok(())
 }
 
-fn vbic_model_index(pos: &[String], frames: &[Frame<'_, '_>]) -> Option<usize> {
-    let (i, route) = pos.iter().enumerate().skip(3).rev().find_map(|(i, name)| {
-        frames
-            .iter()
-            .rev()
-            .find_map(|f| f.models.exact.get(name))
-            .map(|route| (i, route))
-    })?;
-    matches!(route, Model::Foundry(m) if m.is_vbic()).then_some(i)
+fn bipolar_model<'a>(
+    pos: &[String],
+    frames: &'a [Frame<'_, '_>],
+) -> Option<(usize, &'a FoundryModel, &'a super::Scope)> {
+    let (i, route, scope) =
+        pos.iter().enumerate().skip(3).rev().find_map(|(i, name)| {
+            Frame::model(frames, name).map(|(model, scope)| (i, model, scope))
+        })?;
+    match route {
+        Model::Foundry(m) if m.is_bipolar() => Some((i, m, scope)),
+        _ => None,
+    }
 }
 
 impl Block<'_> {
@@ -202,7 +193,9 @@ impl Block<'_> {
                 return None;
             }
             let (pos, _) = device_header(args).ok()?;
-            (vbic_model_index(&pos, frames) == Some(5)).then(|| (line, pos[4].clone()))
+            (bipolar_model(&pos, frames)
+                .is_some_and(|(i, m, _)| i == 5 && m.descriptor == "vbic13_4t"))
+            .then(|| (line, pos[4].clone()))
         })?;
         if matches!(node.as_str(), "0" | "gnd")
             || self.ports.contains(&node)
@@ -254,44 +247,32 @@ impl Block<'_> {
 }
 
 // A Q can bind to a declaration later in the block or in a lexical parent.
-pub(super) fn vbic_instance(
+pub(super) fn bipolar_instance(
     cmd: &str,
     args: &str,
     frames: &[Frame<'_, '_>],
     thermal: Option<&str>,
     seed: DrawKey,
+    root_seed: DrawKey,
 ) -> Result<Option<String>> {
     let (mut pos, mut defs) = device_header(args)?;
-    let Some(index) = vbic_model_index(&pos, frames) else {
+    let Some((index, model, declared)) = bipolar_model(&pos, frames) else {
         return Ok(None);
     };
     let frame = frames.last().expect("current lexical frame");
     let env = &frame.scope.env;
-    if index == 5 && Some(pos[4].as_str()) == thermal {
-        pos.remove(4);
-        if let Some(selft) = env.get("selft") {
-            if !defs.iter().any(|(k, _)| k == "sw_et") {
-                defs.push(("sw_et".into(), selft.to_string()));
-            }
-        }
-    } else if index != 4 {
-        let wrapper = frame.block;
-        if index == 5 && wrapper.ports.contains(&pos[4]) {
-            return Err(
-                format!("{} external thermal terminal is unsupported", wrapper.name).into(),
-            );
-        }
-        return Err(format!("{cmd}: vbic13_4t requires four electrical terminals; external thermal terminal is unsupported").into());
+    if !(3..=5).contains(&index) || pos.len() > index + 2 {
+        return Err(format!(
+            "{cmd}: expected three to five bipolar terminals, model and optional area"
+        )
+        .into());
     }
-    if pos.len() == 6 {
+    if pos.len() == index + 2 {
         let area = pos.pop().unwrap();
         if defs.iter().any(|(k, _)| k == "area") {
-            return Err("duplicate VBIC area".into());
+            return Err("duplicate bipolar area".into());
         }
         defs.push(("area".into(), area));
-    }
-    if pos.len() != 5 {
-        return Err("expected four VBIC terminals, model and optional area".into());
     }
     if let Some((_, area)) = defs.iter().rev().find(|(k, _)| k == "area") {
         let area = value(area, env, seed.named("area"))?;
@@ -301,6 +282,36 @@ pub(super) fn vbic_instance(
         } else {
             defs.push(("m".into(), area.to_string()));
         }
+    }
+    if model.descriptor == "vbic13_4t" {
+        let dummy = index == 5 && Some(pos[4].as_str()) == thermal;
+        for (key, _) in &mut defs {
+            if key == "selft" {
+                *key = "sw_et".into();
+            }
+        }
+        if !defs.iter().chain(&model.params).any(|(k, _)| k == "sw_et") {
+            if let Some(selft) = env.get("selft").or_else(|| env.get("sw_et")) {
+                defs.push(("sw_et".into(), selft.to_string()));
+            } else if index < 5 || dummy {
+                defs.push(("sw_et".into(), "0".into()));
+                if let Some((_, rth)) = model.params.iter().rev().find(|(k, _)| k == "rth") {
+                    let key = root_seed
+                        .named(&declared.path)
+                        .named(&pos[index])
+                        .named("rth");
+                    if declared.value(rth, key)? > 0. {
+                        eprintln!("warning: {cmd} has rth > 0 but no thermal pin, defaulting to sw_et=0 (set sw_et=1 or selft=1 to enable self-heating)");
+                    }
+                }
+            }
+        }
+        if dummy {
+            pos.remove(4);
+        }
+    }
+    if index == 3 {
+        pos.insert(3, "0".into());
     }
     let text = instance_text(&format!("n{cmd}"), &pos, defs, env, seed)?;
     Ok(Some(text))

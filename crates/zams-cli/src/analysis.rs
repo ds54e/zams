@@ -11,6 +11,8 @@ use zams_solve::linear::Backend;
 use zams_solve::{voltage, Circuit, DcSweep};
 
 mod acmatch;
+#[path = "campaign/run.rs"]
+pub(crate) mod campaign;
 mod dcmatch;
 mod envelope;
 mod grid;
@@ -19,7 +21,7 @@ mod hbmatch;
 mod large_signal;
 mod lti;
 pub(crate) use lti::fixed_grid;
-pub(crate) use lti::prepare_sweep;
+pub(crate) use lti::{noise_nodes, prepare_sweep};
 mod mc;
 mod network_file;
 pub(super) mod op;
@@ -166,6 +168,8 @@ phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
 HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or an HB card).
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
+                       HD is unresolved when the carrier is below numerical resolution.
+                       Sampling a SIN source changes its offset and preserves its tone.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
 Cosim requires --top MODULE --connect MAP and a design from --sv FILE, -f PROJECT.f or --veryl FILE.
@@ -693,7 +697,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             let mut cards = crate::cards::Cards::load_with_options(
                 path, meters, analysis, false, None, false, sens_rc,
             )?;
-            if rc.has_pins() {
+            rc.bind_ground(&extraction, &mut cards, None)?;
+            if rc.needs_binding() {
                 cards.spice_lines()?;
             }
             crate::deck::apply_overrides(&mut cards, &flags)?;
@@ -729,6 +734,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         Vec::new()
     };
+    if command == "ac" && cards.control.radians {
+        flags.insert("control-radians".into(), String::new());
+    }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
@@ -815,6 +823,10 @@ fn run_point(
         return sp::run(&deck, flags, table, grid_workers);
     }
     if command == "sens" {
+        // A CLI frequency grid selects AC even without a .sens AC card.
+        if lti::sweep_override(flags) {
+            deck.series_branch_mode = zams_solve::SeriesBranchMode::SmallSignal;
+        }
         return sens::run(&deck, flags, table, frequency_workers);
     }
     if command == "tf" {
@@ -825,6 +837,11 @@ fn run_point(
     }
     if command == "xf" {
         return lti::xf(deck, flags, table, grid_workers);
+    }
+    if command == "ac" && flags.contains_key("control-radians") {
+        for m in &mut deck.measures {
+            m.phase_radians();
+        }
     }
     if matches!(command, "ac" | "noise" | "stb") {
         return lti::run(command, &deck, flags, table, grid_workers);
@@ -866,6 +883,7 @@ fn four_table(deck: LoadedDeck, flags: &Flags, table: &mut Table, fft: bool) -> 
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let circuit = circuit(&deck)?;
     for spectrum in four_spectra(&deck, circuit, flags, fft, stop)? {
+        spectrum.require_thd()?;
         spectrum_table(spectrum, table)?;
     }
     Ok(())
@@ -955,6 +973,7 @@ pub(super) fn four_spectra(
     // start the next interval from the settled value, just as sim does.
     crate::sim::advance(
         &mut sim,
+        deck,
         stop,
         &jumps,
         &resistances,
@@ -975,16 +994,11 @@ pub(super) fn four_spectra(
             (Ok(fft), Some(check)) => {
                 let dense = check.finish(&mut sim, &initial)?;
                 // Keep phases, amplitudes and THD from one projection.
-                if fft_disagrees(&fft, &dense) {
+                if fft.thd.is_nan() || fft_disagrees(&fft, &dense) {
                     dense
                 } else {
                     fft
                 }
-            }
-            // Folding can cancel sampled H1 before we have phasors to
-            // compare. Let the dense integral decide whether THD exists.
-            (Err(e), Some(check)) if e.to_string().starts_with("undefined THD for ") => {
-                check.finish(&mut sim, &initial)?
             }
             (result, _) => result?,
         };
@@ -1067,6 +1081,11 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 pub(crate) struct Table {
     pub(crate) json: bool,
     screening_limit: Option<usize>,
+    // Capture the final sweep point, the scalar used by MC probes.
+    campaign_rank: Option<(
+        screening::campaign_rank::RankSpec,
+        Option<screening::campaign_rank::Ranking>,
+    )>,
     counters: Option<PhaseCounters>,
     diagnostics: Vec<u8>,
     measurements: Vec<crate::measure::Measurements>,
@@ -1127,15 +1146,13 @@ impl Table {
                 .iter()
                 .map(|label| Probe::waveform(label))
                 .collect::<Result<Vec<_>>>()?
-        } else if requests.is_empty() {
-            vec![Probe::parse(required(flags, "--probe")?)?]
         } else {
-            flags
-                .get("--probe")
-                .into_iter()
-                .flat_map(|list| crate::deck::probe::list(list))
-                .map(Probe::parse)
-                .collect::<Result<Vec<_>>>()?
+            let list = if requests.is_empty() {
+                Some(required(flags, "--probe")?)
+            } else {
+                flags.get("--probe").map(String::as_str)
+            };
+            list.map_or_else(|| Ok(Vec::new()), Probe::parse_list)?
         };
         let probes = if requests.is_empty() {
             explicit
@@ -1535,9 +1552,7 @@ fn measure_dc_bias(
     table: &mut Table,
 ) -> Result<()> {
     let mut readings = crate::measure::start(specs, "dc", c)?;
-    for m in &mut readings {
-        m.sample(0., |n| voltage(x, n));
-    }
+    crate::measure::sample_state(&mut readings, 0., x);
     table.measure(&readings)
 }
 
@@ -1610,14 +1625,102 @@ fn nested_dc(
             resistances.check(0., &point.x)?;
             deck.check_swept_bias(c, &point.x)?;
             emit(table, point)?;
-            for m in &mut measures {
-                m.sample(point.inner, |n| voltage(&point.x, n));
-            }
+            crate::measure::sample_state(&mut measures, point.inner, &point.x);
         }
         if !measures.is_empty() {
             writeln!(table.diagnostics, "{}={}", outer.source, row[0].outer)?;
             table.measure(&measures)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn temperature_axis(deck: &LoadedDeck) -> bool {
+    deck.dc
+        .as_ref()
+        .is_some_and(|d| d.source.eq_ignore_ascii_case("temp"))
+        || deck
+            .dc_list
+            .as_ref()
+            .is_some_and(|d| d.source.eq_ignore_ascii_case("temp"))
+}
+
+// Keep the .dc metadata for batch plots while rebuilding devices for
+// each resistance or temperature, including local model coefficients.
+pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<String>> {
+    let Some(index) = cards.lines.iter().position(|line| {
+        crate::cards::split(&line.text)
+            .0
+            .eq_ignore_ascii_case(".dc")
+    }) else {
+        return Ok(None);
+    };
+    let line = &cards.lines[index];
+    let fields = crate::front::tokens(crate::cards::split(&line.text).1)?;
+    // Lower the outer coordinate first, preserving the original inner
+    // sweep card for the plot scale and the measurement engine.
+    if crate::front::mixed_dc_axes(&fields) {
+        if fields[4].starts_with(['r', 'R']) {
+            cards.dc_resistor = Some(fields[4].to_ascii_lowercase());
+        }
+        let outer = zams_solve::SpiceLine {
+            text: format!(".step {}", fields[4..].join(" ")),
+            source: line.source.clone(),
+        };
+        cards.lines[index].text = format!(".dc {}", fields[..4].join(" "));
+        cards.lines.push(outer);
+    }
+    let line = &cards.lines[index];
+    let args = crate::cards::split(&line.text).1;
+    let fields = crate::front::tokens(args)?;
+    let name = crate::cards::split(args).0.to_ascii_lowercase();
+    if name != "temp" && !name.starts_with('r') {
+        return Ok(None);
+    }
+    if fields.len() != 4
+        && !fields
+            .get(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case("list"))
+    {
+        return Err(
+            crate::front::located(line, format!("expected dc {name} START STOP STEP")).into(),
+        );
+    }
+    let grid = zams_solve::SpiceLine {
+        text: format!(".step {args}"),
+        source: line.source.clone(),
+    };
+    if name == "temp" {
+        cards
+            .lines
+            .retain(|l| !crate::cards::split(&l.text).0.eq_ignore_ascii_case(".temp"));
+    } else if !cards
+        .lines
+        .iter()
+        .any(|l| crate::cards::split(&l.text).0.eq_ignore_ascii_case(&name))
+    {
+        return Err(crate::front::located(line, format!("unknown .dc resistor {name}")).into());
+    }
+    if name != "temp" {
+        cards.dc_resistor = Some(name.clone());
+    }
+    cards.lines.push(grid);
+    Ok(Some(name))
+}
+
+pub(crate) fn rebuild_dc(
+    plan: &DeckPlan,
+    axis: &str,
+    points: std::ops::Range<usize>,
+    workers: usize,
+    mut emit: impl FnMut(f64, &[f64], &Circuit, &LoadedDeck) -> Result<()>,
+) -> Result<()> {
+    for i in points {
+        let deck = plan.point(i, &plan.models)?;
+        let value = deck.coordinates[axis];
+        let mut c = dc_circuit(&deck, workers)?;
+        let x = dc_bias(&deck, &mut c, &mut None).map_err(|e| format!("dc {axis}={value}: {e}"))?;
+        emit(value, &x, &c, &deck)?;
     }
     Ok(())
 }
@@ -1742,9 +1845,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
                 |value, x, _| {
                     rows.push(value);
                     rows.extend(nodes.iter().map(|n| n.voltage(x)));
-                    for m in &mut measurements {
-                        m.sample(value, |n| voltage(x, n));
-                    }
+                    crate::measure::sample_state(&mut measurements, value, x);
                     Ok(())
                 },
             )?;

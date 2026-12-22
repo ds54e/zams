@@ -12,6 +12,20 @@ impl Complex64 {
         Self { re, im }
     }
 
+    /// Unit AC excitation. Reduce in degrees so opposite quadrants cancel
+    /// exactly, including the zero components of cardinal directions.
+    pub fn unit_degrees(phase: f64) -> Self {
+        let angle = phase % 360.;
+        let quadrant = (angle / 90.).round();
+        let (sin, cos) = (angle - quadrant * 90.).to_radians().sin_cos();
+        match (quadrant as i32).rem_euclid(4) {
+            0 => Self::new(cos, sin),
+            1 => Self::new(-sin, cos),
+            2 => Self::new(-cos, -sin),
+            _ => Self::new(sin, -cos),
+        }
+    }
+
     pub fn abs(self) -> f64 {
         self.re.hypot(self.im)
     }
@@ -257,6 +271,15 @@ impl ComplexSum {
     pub fn add_scaled(&mut self, a: Self, scale: Complex64) {
         self.add_product(a.hi, scale);
         self.add(a.lo * scale);
+    }
+
+    /// Re(self * conj(other)), retaining both words through cancellation
+    /// between the in-phase and quadrature products.
+    pub fn real_inner(self, other: Self) -> f64 {
+        let mut sum = Self::default();
+        sum.add_scaled(self, other.hi.conj());
+        sum.add_scaled(self, other.lo.conj());
+        sum.value().re
     }
 
     pub fn conj(self) -> Self {

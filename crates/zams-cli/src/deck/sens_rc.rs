@@ -81,15 +81,11 @@ impl SensRc {
 
     pub fn append_to(&self, lines: &mut Vec<SpiceLine>) {
         // A subcircuit's R1 already has an instance prefix after elaboration.
-        let mut depth = 0usize;
+        let mut depth = crate::cards::SpiceDepth::default();
         let mut used = BTreeSet::new();
         for line in lines.iter() {
             let cmd = split(&line.text).0;
-            if cmd.eq_ignore_ascii_case(".subckt") {
-                depth += 1;
-            } else if cmd.eq_ignore_ascii_case(".ends") {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && cmd.starts_with(['R', 'r', 'C', 'c']) {
+            if depth.at_root(cmd) && cmd.starts_with(['R', 'r', 'C', 'c']) {
                 used.insert(cmd.to_ascii_lowercase());
             }
         }

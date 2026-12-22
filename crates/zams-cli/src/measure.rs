@@ -1,139 +1,20 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
 pub(super) mod checkpoint;
-use crate::{deck::Probe, expr::Expr, scaled::Scaled, Result};
+use crate::probe_core::{
+    dense_difference, interpolate, intersection, phase_near, ArcKind, Component, Direction,
+    Reduction, Signal, SignalArc, Window,
+};
+use crate::{deck::Probe, expr::Expr, Result};
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Signal {
-    probe: Probe,
-    negative: Option<String>,
-    component: Component,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Component {
-    Real,
-    Imaginary,
-    Magnitude,
-    Decibels,
-    Phase,
-}
-impl Signal {
-    fn component(kind: &str, analysis: &str) -> Option<Component> {
-        match kind {
-            "v" | "i" => Some(Component::Real),
-            _ if analysis != "ac" => None,
-            "vm" | "im" => Some(Component::Magnitude),
-            "vdb" | "idb" => Some(Component::Decibels),
-            "vi" | "ii" => Some(Component::Imaginary),
-            "vp" | "ip" => Some(Component::Phase),
-            "vr" | "ir" => Some(Component::Real),
-            _ => None,
-        }
-    }
-
-    pub(super) fn supports(label: &str, analysis: &str) -> bool {
-        label.split_once('(').is_some_and(|(kind, _)| {
-            Self::component(&kind.to_ascii_lowercase(), analysis).is_some()
-        })
-    }
-
-    pub(super) fn parse(
-        s: &str,
-        analysis: &str,
-        node: &impl Fn(&str) -> String,
-        branch: &impl Fn(&str) -> String,
-    ) -> Result<Self> {
-        let (kind, args) = s
-            .strip_suffix(')')
-            .and_then(|s| s.split_once('('))
-            .ok_or_else(|| {
-                format!("expected measurement probe v(node), v(node,ref) or i(branch), got {s:?}")
-            })?;
-        let kind = kind.to_ascii_lowercase();
-        let component = Self::component(&kind, analysis)
-            .ok_or_else(|| format!("unsupported measurement probe {s}"))?;
-        let current = kind.starts_with('i');
-        let (p, n) = crate::deck::probe::arguments(args, current)
-            .map_err(|e| format!("invalid measurement probe {s:?}: {e}"))?;
-        let probe = if current {
-            Probe::Current(branch(p))
-        } else {
-            Probe::Voltage(node(p))
-        };
-        Ok(Self {
-            probe,
-            negative: n.map(node),
-            component,
-        })
-    }
-    pub(super) fn bind_names(&mut self, deck: &crate::deck::LoadedDeck) -> Result<()> {
-        let bind_node = |name: &mut String| -> Result<()> {
-            if name.contains(['.', '%']) {
-                *name = deck.node_name(name)?.to_owned();
-            }
-            Ok(())
-        };
-        match &mut self.probe {
-            Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Current(name) => *name = deck.element_name(name)?.to_owned(),
-            Probe::Voltage(name) => bind_node(name)?,
-        }
-        if let Some(n) = &mut self.negative {
-            bind_node(n)?;
-        }
-        Ok(())
-    }
-    pub(super) fn label(&self) -> String {
-        if let (Probe::Voltage(p), Some(n)) = (&self.probe, &self.negative) {
-            format!("v({p},{n})")
-        } else {
-            self.probe.to_string()
-        }
-    }
-    pub(super) fn display_label(&self, deck: &crate::deck::LoadedDeck) -> String {
-        match &self.probe {
-            Probe::Current(name) => format!("i({})", deck.probe_name(name)),
-            Probe::Voltage(_) | Probe::Device(_) => self.label(),
-        }
-    }
-    pub(super) fn nodes(&self, c: &Circuit) -> Result<(Node, Node)> {
-        let neg = match &self.negative {
-            None => GROUND,
-            Some(n) => c
-                .probe_node(n)
-                .ok_or_else(|| format!("unknown measurement node {n}"))?,
-        };
-        Ok((self.probe.resolve(c)?, neg))
-    }
-    pub(crate) fn builder_nodes(&self, b: &zams_solve::CircuitBuilder) -> Result<(Node, Node)> {
-        let node = |s: &str| {
-            b.probe_node(s)
-                .ok_or_else(|| format!("unknown HB output node {s}"))
-        };
-        let p = match &self.probe {
-            Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Voltage(s) => node(s)?,
-            Probe::Current(s) => b.lookup_branch(s)?,
-        };
-        Ok((
-            p,
-            self.negative
-                .as_deref()
-                .map(node)
-                .transpose()?
-                .unwrap_or(GROUND),
-        ))
-    }
-    fn resolve(&self, c: &Circuit) -> Result<(Node, Node, Component)> {
-        let (p, n) = self.nodes(c)?;
-        Ok((p, n, self.component))
-    }
-}
 #[derive(Debug)]
 pub struct Measure {
+    pub(crate) origin: Option<zams_solve::SourceLine>,
     pub name: String,
     pub analysis: String,
     kind: Kind,
+    tran_start: f64,
+    radians: bool,
 }
 #[derive(Debug)]
 enum Kind {
@@ -142,20 +23,87 @@ enum Kind {
     FindWhen(Signal, Edge),
     Deriv(Signal, f64),
     DerivWhen(Signal, Edge),
-    Window(String, Signal, f64, f64),
+    Window(Reduction, Signal, f64, f64),
     Supply(Supply),
     Delay(Trigger, Trigger),
-    When(Edge),
+    When(Edge, Option<Box<WhenRhs>>),
+}
+
+// The two streaming channels hold the left probe and the other probe
+// referenced by a transient WHEN expression. Evaluate before interpolation.
+#[derive(Debug)]
+struct WhenRhs {
+    signal: Option<Signal>,
+    expr: Expr,
+    text: String,
+}
+
+impl WhenRhs {
+    fn parse(
+        text: &str,
+        lhs: &Signal,
+        probe: &impl Fn(&str) -> Result<Signal>,
+        value: &impl Fn(&str) -> Result<f64>,
+    ) -> Result<Self> {
+        // Preserve case-sensitive island names in a direct probe, just as
+        // on the left side. General SPICE expressions fold identifiers.
+        if Signal::supports(text, "tran") {
+            if let Ok(signal) = probe(text) {
+                return Ok(Self {
+                    signal: Some(signal),
+                    expr: Expr::Input(1),
+                    text: text.into(),
+                });
+            }
+        }
+        let mut signal = None;
+        let mut expr = Expr::parse_with_numbers(text, None, crate::expr::measurement_scalar)?;
+        expr.bind(&mut |term| {
+            let input = match term {
+                Expr::Name(name) => return Ok(Expr::Number(value(name)?)),
+                Expr::Voltage(p, n) if n == "0" => probe(&format!("v({p})"))?,
+                Expr::Voltage(p, n) => probe(&format!("v({p},{n})"))?,
+                Expr::Current(i) => probe(&format!("i({i})"))?,
+                _ => return Err("expected a WHEN probe or parameter".into()),
+            };
+            if &input == lhs {
+                return Ok(Expr::Input(0));
+            }
+            if signal.as_ref().is_some_and(|other| other != &input) {
+                return Err("WHEN supports up to two distinct probes".into());
+            }
+            signal = Some(input);
+            Ok(Expr::Input(1))
+        })?;
+        Ok(Self {
+            signal,
+            expr,
+            text: text.into(),
+        })
+    }
 }
 
 impl Kind {
+    fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
+        match self {
+            Self::When(e, _) | Self::FindWhen(_, e) | Self::DerivWhen(_, e) => [Some(e), None],
+            Self::Delay(a, b) => [a, b].map(|t| match t {
+                Trigger::Crossing(e) => Some(e),
+                Trigger::At(_) => None,
+            }),
+            _ => [None, None],
+        }
+        .into_iter()
+        .flatten()
+    }
+
     fn is_derivative_or_integral(&self) -> bool {
         matches!(self, Self::Deriv(..) | Self::DerivWhen(..)) || self.integral_bounds().is_some()
     }
 
     fn integral_bounds(&self) -> Option<(f64, f64)> {
         match self {
-            Self::Window(op, _, from, to) if op == "integ" => Some((*from, *to)),
+            Self::Window(Reduction::Integ, _, from, to) => Some((*from, *to)),
             Self::Supply(s) if !s.average => Some((s.from, s.to)),
             _ => None,
         }
@@ -193,10 +141,7 @@ struct Supply {
 
 impl Supply {
     fn clip(&self, t0: f64, t1: f64) -> Option<(f64, [f64; 2])> {
-        let (left, right) = (t0.max(self.from), t1.min(self.to));
-        if right < left {
-            return None;
-        }
+        let (left, right) = intersection((t0, t1), (self.from, self.to))?;
         let dt = right - left;
         if dt == 0. {
             return Some((0., [0., 0.]));
@@ -276,22 +221,34 @@ struct Edge {
     direction: String,
     count: Option<u64>,
     delay: f64,
+    to: f64,
 }
 impl Edge {
     fn parse(
         parts: &[&str],
         probe: &impl Fn(&str) -> Result<Signal>,
         clause: &str,
-        parse_value: &impl Fn(&str, &str, &str) -> Result<f64>,
+        mut parse_value: impl FnMut(&str, &str, &str) -> Result<f64>,
     ) -> Result<Self> {
         let (p, parts) = parts.split_first().ok_or("missing crossing probe")?;
         let probe = probe(p)?;
+        let (mut from, mut to) = (None, None);
         let (mut level, mut selector, mut delay) = (None, None, None);
         for pair in parts.chunks(2) {
             let [key, value] = pair else {
                 return Err("missing crossing option value".into());
             };
             match *key {
+                "from" | "to" if clause == "when" => {
+                    let slot = if *key == "from" { &mut from } else { &mut to };
+                    let bound = parse_value(clause, key, value)?;
+                    if !bound.is_finite() {
+                        return Err(format!("non-finite crossing {key}").into());
+                    }
+                    if slot.replace(bound).is_some() {
+                        return Err(format!("duplicate crossing option {key}").into());
+                    }
+                }
                 "val" if level.is_none() => level = Some(parse_value(clause, key, value)?),
                 "td" if delay.is_none() => delay = Some(parse_value(clause, key, value)?),
                 "val" | "td" => return Err(format!("duplicate crossing option {key}").into()),
@@ -321,41 +278,33 @@ impl Edge {
         if delay.is_some_and(|td| !td.is_finite()) {
             return Err("non-finite crossing TD".into());
         }
+        let from = from.unwrap_or(f64::NEG_INFINITY);
+        let to = to.unwrap_or(f64::INFINITY);
+        if from > to {
+            return Err("invalid measurement interval".into());
+        }
         Ok(Self {
             probe,
             level,
             direction: direction.into(),
             count,
-            delay: delay.unwrap_or(f64::NEG_INFINITY),
+            delay: delay.unwrap_or(f64::NEG_INFINITY).max(from),
+            to,
         })
     }
     fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<(f64, f64)> {
-        if !arc.defined() {
-            return None;
-        }
-        let SignalArc { x, y, .. } = arc;
-        let level = arc.edge_level(self.level)?;
-        let rise = x < level && y >= level && self.direction != "fall";
-        let fall = x > level && y <= level && self.direction != "rise";
-        if !rise && !fall {
-            return None;
-        }
-        let (chord, threshold) = arc.crossing_chord(level, self.probe.component);
-        let (mut hit, mut residual) = chord.crossing(threshold);
-        if hit < self.delay || (hit == self.delay && residual < 0.) {
-            // TD is inclusive. Limit rounding slack to one coordinate ulp
-            // and to the interpolation error scale of this step. At large
-            // offsets one coordinate ulp can span the entire step.
-            if y == level
-                || hit.next_up() < self.delay
-                || !arc.contains(self.delay)
-                || (self.delay - hit) - residual > f64::EPSILON * (arc.t - arc.t0).abs()
-            {
-                return None;
-            }
-            hit = self.delay;
-            residual = 0.;
-        }
+        let direction = match self.direction.as_str() {
+            "rise" => Some(Direction::Rise),
+            "fall" => Some(Direction::Fall),
+            _ => None,
+        };
+        let (hit, residual) = arc.hit(
+            self.level,
+            self.probe.component,
+            direction,
+            self.delay,
+            self.to,
+        )?;
         *count += 1;
         self.count
             .is_none_or(|n| n == *count)
@@ -363,31 +312,82 @@ impl Edge {
     }
 }
 impl Measure {
+    // The short-arc interpolator works in degrees. Convert edge thresholds
+    // on entry and phase-valued results before publishing scalar slots.
+    pub(crate) fn phase_radians(&mut self) {
+        for edge in self.kind.edges_mut() {
+            if edge.probe.component == Component::Phase {
+                edge.level = edge.level.to_degrees();
+            }
+        }
+        self.radians = match &self.kind {
+            Kind::Window(Reduction::MinAt | Reduction::MaxAt, ..) => false,
+            Kind::Find(..)
+            | Kind::FindWhen(..)
+            | Kind::Deriv(..)
+            | Kind::DerivWhen(..)
+            | Kind::Window(..) => {
+                self.signals()[0].is_some_and(|p| p.component == Component::Phase)
+            }
+            _ => false,
+        };
+    }
+
+    pub(crate) fn on_vectors(
+        &self,
+        axis: &[f64],
+        mut read: impl FnMut(&str, bool) -> Result<Vec<f64>>,
+    ) -> Result<f64> {
+        let mut columns = [vec![], vec![]];
+        for (column, signal) in columns.iter_mut().zip(self.signals()) {
+            if let Some(signal) = signal {
+                let Probe::Voltage(key) = &signal.probe else {
+                    return Err("expected vector operand".into());
+                };
+                *column = read(key, signal.component == Component::Phase)?;
+                if column.len() != 1 && column.len() != axis.len() {
+                    return Err("measurement vector length differs from scale".into());
+                }
+            }
+        }
+        let mut acc = self.accumulator();
+        for (i, &t) in axis.iter().enumerate() {
+            acc.record(
+                t,
+                std::array::from_fn(|j| match columns[j].as_slice() {
+                    [] => 0.,
+                    [v] => *v,
+                    v => v[i],
+                }),
+            );
+        }
+        Ok(acc.finish()?.1)
+    }
+
+    pub(crate) fn is_derivative(&self) -> bool {
+        matches!(self.kind, Kind::Deriv(..) | Kind::DerivWhen(..))
+    }
+
+    pub(super) fn needs_projection(&self) -> bool {
+        self.analysis == "tran"
+            && matches!(self.kind, Kind::Find(..) | Kind::Window(..))
+            && !self.uses_scaled_window()
+    }
+
     fn uses_scaled_window(&self) -> bool {
-        matches!(&self.kind, Kind::Window(op, ..)
-            if matches!(op.as_str(), "integ" | "avg" | "rms"))
+        matches!(&self.kind, Kind::Window(op, ..) if op.uses_integral())
     }
 
     pub(super) fn default_tran_start(&mut self, start: f64) {
         if self.analysis != "tran" {
             return;
         }
-        let bound = |edge: &mut Edge| edge.delay = edge.delay.max(start);
-        match &mut self.kind {
-            Kind::Window(_, _, from, _) | Kind::Supply(Supply { from, .. })
-                if *from == f64::NEG_INFINITY =>
-            {
-                *from = start;
-            }
-            Kind::When(e) | Kind::FindWhen(_, e) | Kind::DerivWhen(_, e) => bound(e),
-            Kind::Delay(a, b) => {
-                for trigger in [a, b] {
-                    if let Trigger::Crossing(e) = trigger {
-                        bound(e);
-                    }
-                }
-            }
-            _ => {}
+        self.tran_start = start;
+        if let Kind::Window(_, _, from, _) | Kind::Supply(Supply { from, .. }) = &mut self.kind {
+            *from = from.max(start);
+        }
+        for edge in self.kind.edges_mut() {
+            edge.delay = edge.delay.max(start);
         }
     }
 
@@ -411,6 +411,55 @@ impl Measure {
     where
         F: Fn(&str, &str, &str) -> Result<f64>,
     {
+        Self::parse_operands(s, bind, |s, analysis| {
+            Signal::parse(s, analysis, &node, &branch)
+        })
+    }
+
+    /// The VM resolves operands against a completed plot, including vectors
+    /// that do not correspond to circuit unknowns. Keep the same grammar,
+    /// interpolation, windows and crossing counters as native measurements.
+    pub(crate) fn control(s: &str, value: impl Fn(&str) -> Result<f64>) -> Result<Self> {
+        Self::parse_operands(
+            s,
+            |_, _| move |_, _, s| value(s),
+            |operand, analysis| {
+                let name = operand.to_ascii_lowercase();
+                let phase = analysis == "ac"
+                    && ["vp(", "ip(", "ph(", "phase(", "arg(", "cph("]
+                        .iter()
+                        .any(|k| name.starts_with(k))
+                    && name.ends_with(')')
+                    && name[..name.len() - 1]
+                        .chars()
+                        .try_fold(0usize, |depth, c| match c {
+                            '(' => Some(depth + 1),
+                            ')' if depth <= 1 => None,
+                            ')' => Some(depth - 1),
+                            _ => Some(depth),
+                        })
+                        == Some(1);
+                Ok(Signal {
+                    probe: Probe::Voltage(name),
+                    negative: None,
+                    component: if phase {
+                        Component::Phase
+                    } else {
+                        Component::Real
+                    },
+                })
+            },
+        )
+    }
+
+    fn parse_operands<F>(
+        s: &str,
+        bind: impl FnOnce(&str, &str) -> F,
+        operand: impl Fn(&str, &str) -> Result<Signal>,
+    ) -> Result<Self>
+    where
+        F: Fn(&str, &str, &str) -> Result<f64>,
+    {
         // Fold keywords, leaving numeric suffixes and probe arguments for
         // the caller's language and name resolution rules.
         let words: Vec<_> = crate::front::tokens(s)?
@@ -430,7 +479,7 @@ impl Measure {
         };
         let name = name.to_ascii_lowercase();
         let value = bind(analysis, &name);
-        let probe = |s: &str| Signal::parse(s, analysis, &node, &branch);
+        let probe = |s: &str| operand(s, analysis);
         let coordinate = |clause: &str, key: &str, s: &str| -> Result<f64> {
             let t = value(clause, key, s)?;
             if !t.is_finite() {
@@ -446,8 +495,11 @@ impl Measure {
                 let expr = if let Ok(x) = value("", "param", source) {
                     Expr::Number(x)
                 } else {
-                    let mut expr =
-                        Expr::parse_with_numbers(source, None, crate::expr::measurement_scalar)?;
+                    let mut expr = crate::front::measurement_expr(
+                        source,
+                        None,
+                        crate::expr::measurement_scalar,
+                    )?;
                     if expr.uses_time() {
                         return Err("time in measurement PARAM".into());
                     }
@@ -477,49 +529,6 @@ impl Measure {
                 }
             }
             ("find", [p, "at", t]) => Kind::Find(probe(p)?, coordinate("", "at", t)?),
-            (
-                op @ ("min" | "max" | "pp" | "min_at" | "max_at" | "avg" | "rms" | "integ"),
-                [p, opts @ ..],
-            ) => {
-                let (mut from, mut to) = (None, None);
-                for pair in opts.chunks(2) {
-                    match pair {
-                        ["from", t] if from.is_none() => from = Some(coordinate("", "from", t)?),
-                        ["to", t] if to.is_none() => to = Some(coordinate("", "to", t)?),
-                        [key @ ("from" | "to"), _] => {
-                            return Err(format!("duplicate window option {key}").into())
-                        }
-                        _ => return Err("expected FROM/TO".into()),
-                    }
-                }
-                let from = from.unwrap_or(f64::NEG_INFINITY);
-                let to = to.unwrap_or(f64::INFINITY);
-                if from > to {
-                    return Err("invalid measurement interval".into());
-                }
-                if let Some(args) = p
-                    .strip_prefix(['p', 'P'])
-                    .and_then(|s| s.strip_prefix('('))
-                    .and_then(|s| s.strip_suffix(')'))
-                {
-                    if *analysis != "tran" || !matches!(op, "integ" | "avg") {
-                        return Err("p(...) requires .meas tran integ or avg".into());
-                    }
-                    let (volts, amps) = args
-                        .rsplit_once(',')
-                        .ok_or("expected p(node[,ref],branch)")?;
-                    Kind::Supply(Supply {
-                        aperture_rail: false,
-                        voltage: Some(probe(&format!("v({volts})"))?),
-                        current: probe(&format!("i({amps})"))?,
-                        average: op == "avg",
-                        from,
-                        to,
-                    })
-                } else {
-                    Kind::Window(op.into(), probe(p)?, from, to)
-                }
-            }
             ("trig", parts) => {
                 let i = parts
                     .iter()
@@ -542,7 +551,60 @@ impl Measure {
             ("when", [p, val, opts @ ..]) => {
                 let mut fields = vec![*p, "val", *val];
                 fields.extend_from_slice(opts);
-                Kind::When(Edge::parse(&fields, &probe, "when", &value)?)
+                let mut rhs = None;
+                let edge = Edge::parse(&fields, &probe, "when", |clause, key, text| {
+                    match value(clause, key, text) {
+                        Err(_) if *analysis == "tran" && key == "val" => {
+                            rhs = Some(Box::new(WhenRhs::parse(text, &probe(p)?, &probe, &|s| {
+                                value(clause, key, s)
+                            })?));
+                            Ok(0.)
+                        }
+                        result => result,
+                    }
+                })?;
+                Kind::When(edge, rhs)
+            }
+            (op, [p, opts @ ..]) => {
+                let op = Reduction::parse(op).ok_or_else(|| format!("unsupported .meas {s}"))?;
+                let (mut from, mut to) = (None, None);
+                for pair in opts.chunks(2) {
+                    match pair {
+                        ["from", t] if from.is_none() => from = Some(coordinate("", "from", t)?),
+                        ["to", t] if to.is_none() => to = Some(coordinate("", "to", t)?),
+                        [key @ ("from" | "to"), _] => {
+                            return Err(format!("duplicate window option {key}").into())
+                        }
+                        _ => return Err("expected FROM/TO".into()),
+                    }
+                }
+                let from = from.unwrap_or(f64::NEG_INFINITY);
+                let to = to.unwrap_or(f64::INFINITY);
+                if from > to {
+                    return Err("invalid measurement interval".into());
+                }
+                if let Some(args) = p
+                    .strip_prefix(['p', 'P'])
+                    .and_then(|s| s.strip_prefix('('))
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    if *analysis != "tran" || !matches!(op, Reduction::Integ | Reduction::Avg) {
+                        return Err("p(...) requires .meas tran integ or avg".into());
+                    }
+                    let (volts, amps) = args
+                        .rsplit_once(',')
+                        .ok_or("expected p(node[,ref],branch)")?;
+                    Kind::Supply(Supply {
+                        aperture_rail: false,
+                        voltage: Some(probe(&format!("v({volts})"))?),
+                        current: probe(&format!("i({amps})"))?,
+                        average: op == Reduction::Avg,
+                        from,
+                        to,
+                    })
+                } else {
+                    Kind::Window(op, probe(p)?, from, to)
+                }
             }
             _ => return Err(format!("unsupported .meas {s}").into()),
         };
@@ -550,32 +612,35 @@ impl Measure {
             name,
             analysis: analysis.to_string(),
             kind,
+            origin: None,
+            tran_start: f64::NEG_INFINITY,
+            radians: false,
         })
     }
     pub(super) fn bind_names(&mut self, deck: &crate::deck::LoadedDeck) -> Result<()> {
         match &mut self.kind {
-            Kind::Param(..) => Ok(()),
-            Kind::DerivWhen(p, e) | Kind::FindWhen(p, e) => {
-                p.bind_names(deck)?;
-                e.probe.bind_names(deck)
-            }
-            Kind::Find(p, _) | Kind::Deriv(p, _) | Kind::Window(_, p, _, _) => p.bind_names(deck),
-            Kind::Delay(a, b) => {
-                for trigger in [a, b] {
-                    if let Trigger::Crossing(edge) = trigger {
-                        edge.probe.bind_names(deck)?;
-                    }
-                }
-                Ok(())
-            }
-            Kind::When(e) => e.probe.bind_names(deck),
+            Kind::DerivWhen(p, _)
+            | Kind::FindWhen(p, _)
+            | Kind::Find(p, _)
+            | Kind::Deriv(p, _)
+            | Kind::Window(_, p, _, _) => p.bind_names(deck)?,
             Kind::Supply(s) => {
                 if let Some(v) = &mut s.voltage {
                     v.bind_names(deck)?;
                 }
-                s.current.bind_names(deck)
+                s.current.bind_names(deck)?;
             }
+            Kind::When(_, rhs) => {
+                if let Some(signal) = rhs.as_mut().and_then(|r| r.signal.as_mut()) {
+                    signal.bind_names(deck)?;
+                }
+            }
+            Kind::Param(..) | Kind::Delay(..) => {}
         }
+        for edge in self.kind.edges_mut() {
+            edge.probe.bind_names(deck)?;
+        }
+        Ok(())
     }
     pub(crate) fn signals(&self) -> [Option<&Signal>; 2] {
         let (p, q) = match &self.kind {
@@ -583,7 +648,7 @@ impl Measure {
             Kind::DerivWhen(p, e) | Kind::FindWhen(p, e) => (Some(p), Some(&e.probe)),
             Kind::Find(p, _) | Kind::Deriv(p, _) | Kind::Window(_, p, _, _) => (Some(p), None),
             Kind::Delay(a, b) => (a.probe(), b.probe()),
-            Kind::When(a) => (Some(&a.probe), None),
+            Kind::When(a, rhs) => (Some(&a.probe), rhs.as_ref().and_then(|r| r.signal.as_ref())),
             Kind::Supply(s) => (s.voltage.as_ref(), Some(&s.current)),
         };
         [p, q]
@@ -598,6 +663,9 @@ impl Measure {
         .map(|(label, energy, average)| Self {
             name: format!("rail_{name}_{label}"),
             analysis: "tran".into(),
+            origin: None,
+            tran_start: f64::NEG_INFINITY,
+            radians: false,
             kind: Kind::Supply(Supply {
                 aperture_rail: energy && !average,
                 voltage: energy.then(|| Signal {
@@ -639,8 +707,7 @@ impl Measure {
             edge_residuals: [0.; 2],
             counts: [0; 2],
             duration: 0.,
-            window: None,
-            extrema: None,
+            window: Window::default(),
             inputs: Vec::new(),
             output: None,
         }
@@ -663,6 +730,31 @@ pub(super) fn accepted_samples<'a>(
     [(step.start, &*step.first), (step.end, &*step.last)]
         .into_iter()
         .chain((!std::sync::Arc::ptr_eq(&step.last, &sim.x)).then_some((step.end, &*sim.x)))
+}
+
+fn derivative_tolerance(value: f64, slope: f64, td: f64) -> f64 {
+    let time_roundoff = 8. * f64::EPSILON * td.abs().max(1e-18);
+    8. * f64::EPSILON * value.abs().max(1.) + slope.abs() * time_roundoff
+}
+
+// The incoming modulation limit is evaluated at TD.next_down(). Estimate
+// the change over that time ulp using only the slope before the jump.
+pub(crate) fn snap_derivative_limit(
+    (start, first): Sample,
+    incoming: &mut [f64; 2],
+    (td, settled): Sample,
+) {
+    for ((left, right), x) in incoming.iter_mut().zip(settled).zip(first) {
+        let slope = if td > start {
+            (*left - x) / (td - start)
+        } else {
+            0.
+        };
+        let tolerance = derivative_tolerance(left.abs().max(right.abs()), slope, td);
+        if tolerance.is_finite() && (*left - right).abs() <= tolerance {
+            *left = right;
+        }
+    }
 }
 
 // Modulated sources are zero before TD, but the solver evaluates the
@@ -709,8 +801,9 @@ pub(super) fn transient_step(
     sim: &mut zams_solve::Simulator,
     stop: f64,
     jumps: &[f64],
+    grid: &Projection,
     readings: &mut [Reading],
-    mut observe_part: impl FnMut(&zams_solve::Simulator, &DenseStep, &[Reading]) -> Result<()>,
+    mut observe_part: impl FnMut(&zams_solve::Simulator, &DenseStep, &mut [Reading]) -> Result<()>,
 ) -> Result<(DenseStep, bool)> {
     // Save only near the next edge, allowing for the solver's endpoint snap.
     let before = jumps
@@ -740,18 +833,108 @@ pub(super) fn transient_step(
                     step = part;
                     break;
                 }
-                for reading in &mut *readings {
-                    reading.sample_step(&part, sim, &settled);
-                }
+                sample_readings(readings, &part, sim, &settled, false, grid, jumps)?;
                 observe_part(sim, &part, readings)?;
             }
             sim.restore(&after)?;
         }
     }
-    for reading in readings {
-        reading.sample_step(&step, sim, &settled);
-    }
+    sample_readings(readings, &step, sim, &settled, jump, grid, jumps)?;
     Ok((step, jump))
+}
+
+// Accepted recordings must be replayable without the original circuit.
+// Otherwise use the writer's projected states when available, or generate
+// just the print samples needed for measurements (e.g. in batch and MC).
+pub(super) enum Projection {
+    Accepted,
+    Writer,
+    Measurements(crate::probe_core::PrintGrid),
+}
+
+impl Reading<'_> {
+    fn needs_extrema(&self, step: &DenseStep) -> bool {
+        let spec = self.accumulator.spec;
+        matches!(spec.kind, Kind::Window(_, _, from, to)
+            if from <= to && from < step.end && to > step.start && !spec.uses_scaled_window())
+    }
+}
+
+// Both the print writer and measurement-only runs retain accepted endpoints
+// around the interior samples, including both sides of discontinuities.
+pub(super) struct Peaks<'a, 'm>(Vec<&'a mut Reading<'m>>);
+
+impl<'a, 'm> Peaks<'a, 'm> {
+    pub(super) fn start(readings: &'a mut [Reading<'m>], step: &DenseStep) -> Self {
+        let mut peaks = Self(
+            readings
+                .iter_mut()
+                .filter(|r| r.needs_extrema(step))
+                .collect(),
+        );
+        peaks.sample(step.start, &step.first);
+        peaks
+    }
+
+    pub(super) fn sample(&mut self, time: f64, state: &[f64]) {
+        for reading in &mut self.0 {
+            reading.sample(time, |n| zams_solve::voltage(state, n));
+        }
+    }
+
+    pub(super) fn finish(mut self, step: &DenseStep, sim: &zams_solve::Simulator) {
+        for (time, state) in accepted_samples(step, sim).skip(1) {
+            self.sample(time, state);
+        }
+    }
+}
+
+fn sample_readings(
+    readings: &mut [Reading],
+    step: &DenseStep,
+    sim: &zams_solve::Simulator,
+    settled: &[f64],
+    jump: bool,
+    grid: &Projection,
+    jumps: &[f64],
+) -> Result<()> {
+    let project = |time| {
+        sim.circuit.jump_with_charge(
+            time,
+            &step.first,
+            sim.accepted_charge(),
+            &sim.config.backend,
+        )
+    };
+    let mut peaks = false;
+    for reading in &mut *readings {
+        if !matches!(grid, Projection::Accepted) {
+            if reading.needs_extrema(step) {
+                peaks = true;
+                continue;
+            }
+            if let Kind::Find(_, at) = reading.accumulator.spec.kind {
+                if at >= reading.accumulator.spec.tran_start && step.start < at && at < step.end {
+                    let state = project(at)?;
+                    reading.sample(at, |n| zams_solve::voltage(&state, n));
+                    continue;
+                }
+            }
+        }
+        reading.sample_step(step, sim, settled, jump);
+    }
+    if let Projection::Measurements(grid) = grid {
+        if peaks {
+            let mut windows = Peaks::start(readings, step);
+            grid.interior(step, &sim.config, jumps, |time| {
+                let state = project(time)?;
+                windows.sample(time, &state);
+                Ok(())
+            })?;
+            windows.finish(step, sim);
+        }
+    }
+    Ok(())
 }
 
 // Scalar slots belong to one sweep/run. Only measurements consumed by
@@ -767,143 +950,32 @@ pub(crate) struct Accumulator<'a> {
     edge_residuals: [f64; 2],
     counts: [u64; 2],
     duration: f64,
-    window: Option<WindowIntegral>,
-    extrema: Option<Extrema>,
+    window: Window,
     inputs: Vec<ScalarSlot>,
     output: Option<ScalarSlot>,
 }
 
-#[derive(Clone, Copy)]
-struct Extrema {
-    min: (f64, f64), // (value, coordinate)
-    max: (f64, f64),
-}
-
-impl Extrema {
-    fn include(&mut self, value: f64, coordinate: f64) {
-        // ngspice-47 reports the last visit to a tied extremum in sweep order.
-        if value <= self.min.0 {
-            self.min = (value, coordinate);
-        }
-        if value >= self.max.0 {
-            self.max = (value, coordinate);
-        }
-    }
-
-    fn value(self, op: &str) -> f64 {
-        match op {
-            "min" => self.min.0,
-            "max" => self.max.0,
-            "min_at" => self.min.1,
-            "max_at" => self.max.1,
-            "pp" => self.max.0 - self.min.0,
-            _ => unreachable!(),
-        }
+pub(crate) fn sample_state(readings: &mut [Reading], at: f64, state: &[f64]) {
+    for m in readings {
+        m.sample(at, |n| zams_solve::voltage(state, n));
     }
 }
 
-#[derive(Default)]
-struct WindowIntegral {
-    length: Scaled,
-    area: Scaled,
+pub(crate) fn ac_readings(
+    point: &zams_solve::AcPoint,
+    readings: &[Reading],
+) -> Vec<[Option<f64>; 2]> {
+    readings.iter().map(|m| m.at_ac(point)).collect()
 }
 
-impl WindowIntegral {
-    fn add(&mut self, a: f64, b: f64, arc: SignalArc, component: Component, squared: bool) {
-        if a == b {
-            return;
-        }
-        let length = Scaled::new(b).add(Scaled::new(-a));
-        if let Some((zero, other, db)) = arc.zero_magnitude(component) {
-            // FIND interpolates magnitude on this chord. Its log singularity
-            // at zero is integrable, even when the window includes that end.
-            let near = (a - zero).abs().min((b - zero).abs());
-            let far = (a - zero).abs().max((b - zero).abs());
-            let gain = 20. / std::f64::consts::LN_10;
-            let peak = db + gain * (far / (other - zero).abs()).ln();
-            // Mean and variance of ln(s) for s uniform on [r, 1].
-            let r = near / far;
-            let (mean, variance) = if r == 0. {
-                (-1., 1.)
-            } else {
-                let h = (b - a) / far;
-                if h < 1e-4 {
-                    // Retain the variance of a narrow slice near unity.
-                    (-h * (0.5 + h * (1. / 6. + h / 12.)), h * h * (1. + h) / 12.)
-                } else {
-                    let ratio = if h <= 0.5 { (-h).ln_1p() } else { r.ln() } / h;
-                    (-1. - r * ratio, 1. - r * ratio * ratio)
-                }
-            };
-            let mean = peak + gain * mean;
-            self.accumulate(
-                length,
-                Scaled::new(if squared {
-                    mean * mean + gain * gain * variance
-                } else {
-                    mean
-                }),
-            );
-            return;
-        }
-        let (u, v) = (Scaled::new(arc.at(a)), Scaled::new(arc.at(b)));
-        // In clipped coordinates the curve is u*(1-s) + v*s + k*s*(s-1).
-        // Integrate it or its square before rounding back to f64. Squaring
-        // even a constant trace can exceed the range of an unscaled sum.
-        let k = if arc.curvature == 0. {
-            Scaled::default()
-        } else {
-            let width = length.div(Scaled::new(arc.t - arc.t0));
-            Scaled::new(arc.curvature).mul(width).mul(width)
-        };
-        let mean = if squared {
-            let chord = u.mul(u).add(u.mul(v)).add(v.mul(v)).div(Scaled::new(3.));
-            if arc.curvature == 0. {
-                chord
-            } else {
-                chord
-                    .add(k.mul(u.add(v)).div(Scaled::new(-6.)))
-                    .add(k.mul(k).div(Scaled::new(30.)))
-            }
-        } else {
-            let chord = u.add(v).mul(Scaled::new(0.5));
-            if arc.curvature == 0. {
-                chord
-            } else {
-                chord.add(k.div(Scaled::new(-6.)))
-            }
-        };
-        self.accumulate(length, mean);
-    }
-
-    fn accumulate(&mut self, length: Scaled, mean: Scaled) {
-        let area = length.mul(mean);
-        // Adding the initial +0 would erase a first contribution of -0.
-        self.area = if self.length.mantissa == 0. {
-            area
-        } else {
-            self.area.add(area)
-        };
-        self.length = self.length.add(length);
-    }
-
-    fn value(&self, op: &str) -> Option<f64> {
-        if op == "integ" {
-            return Some(self.area.value());
-        }
-        if self.length.mantissa == 0. {
-            return None;
-        }
-        let mean = self.area.div(self.length);
-        Some(if op == "rms" {
-            let exponent = mean.exponent.div_euclid(2);
-            crate::scaled::scale(mean.relative_to(2 * exponent).sqrt(), exponent)
-        } else {
-            mean.value()
+impl Reading<'_> {
+    pub(crate) fn at_ac(&self, point: &zams_solve::AcPoint) -> [Option<f64>; 2] {
+        self.ac_values(|n| {
+            let z = crate::probe_core::ac_value(point, n);
+            (z.re, z.im)
         })
     }
-}
-impl Reading<'_> {
+
     pub(crate) fn probe_pairs(&self) -> impl Iterator<Item = [Node; 2]> + '_ {
         self.nodes.iter().map(|&(p, n, _)| [p, n])
     }
@@ -949,7 +1021,7 @@ impl Reading<'_> {
     fn curves(&self, step: &DenseStep) -> [Quadratic; 2] {
         self.nodes.map(|(p, n, _)| {
             let [first, stage, last] =
-                [0., step.middle, 1.].map(|u| step.node_at(p, u) - step.node_at(n, u));
+                [0., step.middle, 1.].map(|u| dense_difference(step, (p, n), u));
             Quadratic::through(first, stage, last, step.middle)
         })
     }
@@ -986,7 +1058,7 @@ impl Reading<'_> {
             return;
         }
         let nodes = self.nodes;
-        let signals = |u| nodes.map(|(p, n, _)| step.node_at(p, u) - step.node_at(n, u));
+        let signals = |u| nodes.map(|(p, n, _)| dense_difference(step, (p, n), u));
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             if let Some((dt, bounds)) = s.clip(t0, t1) {
                 self.dense_supply(s, step, dt, bounds.map(|f| interpolate(u0, u1, f)));
@@ -1073,14 +1145,20 @@ impl Reading<'_> {
         Ok(())
     }
 
-    fn sample_step(&mut self, step: &DenseStep, sim: &zams_solve::Simulator, settled: &[f64]) {
+    fn sample_step(
+        &mut self,
+        step: &DenseStep,
+        sim: &zams_solve::Simulator,
+        settled: &[f64],
+        modulation_jump: bool,
+    ) {
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
             self.sample_dense(step, [0., 1.], [step.start, step.end]);
             return;
         }
         if sim.config.method == zams_solve::Method::SpiceTrap
-            && matches!(&self.accumulator.spec.kind, Kind::Window(op, signal, ..)
-                if matches!(op.as_str(), "integ" | "avg") && matches!(signal.probe, Probe::Current(_)))
+            && matches!(&self.accumulator.spec.kind, Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
+                if matches!(signal.probe, Probe::Current(_)))
         {
             // A switch spike is already present in the settled state before
             // stepping. Integrate that restart as h * I_end (backward Euler).
@@ -1100,7 +1178,17 @@ impl Reading<'_> {
             return;
         }
         for (time, state) in accepted_samples(step, sim) {
-            let values = self.values(|n| zams_solve::voltage(state, n));
+            let mut values = self.values(|n| zams_solve::voltage(state, n));
+            if modulation_jump
+                && time == step.end
+                && std::ptr::eq(state, &*step.last)
+                && self.accumulator.spec.is_derivative()
+            {
+                if let Some(start) = self.accumulator.prev {
+                    let settled = (time, self.values(|n| sim.voltage(n)));
+                    snap_derivative_limit(start, &mut values, settled);
+                }
+            }
             if self.accumulator.prev != Some((time, values)) {
                 self.record(time, values);
             }
@@ -1153,392 +1241,6 @@ impl Reading<'_> {
         self.accumulator.record(t, y);
     }
 }
-// The two endpoints can be finite even when their difference overflows.
-fn fraction(start: f64, end: f64, at: f64) -> f64 {
-    let span = end - start;
-    if span.is_finite() {
-        (at - start) / span
-    } else {
-        (0.5 * at - 0.5 * start) / (0.5 * end - 0.5 * start)
-    }
-}
-
-// Error-free subtraction (TwoDiff). Both parts matter when the threshold is
-// close to the signal at coordinate zero.
-pub(crate) fn difference(a: f64, b: f64) -> (f64, f64) {
-    let hi = a - b;
-    let b_virtual = a - hi;
-    (hi, (a - (hi + b_virtual)) + (b_virtual - b))
-}
-
-pub(crate) fn crossing_coordinate(t0: f64, t: f64, x: f64, y: f64, level: f64) -> f64 {
-    if t0 == t || y == level {
-        return t;
-    }
-    let straddles_zero = |a: f64, b: f64| (a < 0. && b > 0.) || (b < 0. && a > 0.);
-    let left = fraction(y, x, level);
-    let right = fraction(x, y, level);
-    if !straddles_zero(t0, t) {
-        // A weight can round to zero even when its product with the
-        // coordinate span is normal. Form the offset with its own exponent.
-        if !left.is_normal() || !right.is_normal() {
-            let (base, end, signal, other) = if right < left {
-                (t0, t, x, y)
-            } else {
-                (t, t0, y, x)
-            };
-            let mut denominator = Scaled::new(other - signal);
-            if !denominator.mantissa.is_finite() {
-                denominator = Scaled::new(0.5 * other - 0.5 * signal);
-                denominator.exponent += 1;
-            }
-            let offset = Scaled::new(end - base)
-                .mul(Scaled::new(level - signal))
-                .div(denominator);
-            return (base + offset.value()).clamp(t0.min(t), t0.max(t));
-        }
-        return weighted_interpolation(t0, t, left, right);
-    }
-    // Away from cancellation, the ordinary weights preserve the distance to
-    // either endpoint without scaling a small signal difference down further.
-    let (u, v) = (t0 * left, t * right);
-    if left.is_normal() && right.is_normal() && (u.abs() * 0.5 > v.abs() || v.abs() * 0.5 > u.abs())
-    {
-        return u + v;
-    }
-
-    // Solve t0*(y-level) - t*(x-level) over y-x. Scale the coordinates
-    // by a power of two to keep products finite. Compute both distances to
-    // the threshold before the determinant so a rounded intercept cannot
-    // turn a small, nonzero crossing into zero.
-    let exponent = t0.abs().max(t.abs()).to_bits() & f64::INFINITY.to_bits();
-    let scale = f64::from_bits(exponent).max(f64::MIN_POSITIVE);
-    let a = (t0 / scale) * 0.25;
-    let b = (t / scale) * 0.25;
-    if a.is_normal() && b.is_normal() {
-        let magnitude = x.abs().max(y.abs());
-        // Leave headroom for differences and lift small residuals before
-        // multiplying by the scaled coordinates. Even unit-sized signals
-        // can have a subnormal threshold at a resolvable crossing time.
-        let exponent = (magnitude.to_bits() >> 52) as i32 - 1023;
-        let factor = 2_f64.powi((1020 - exponent).min(1022));
-        let (x, y, level) = (x * factor, y * factor, level * factor);
-        let (dx, ex) = difference(x, level);
-        let (dy, ey) = difference(y, level);
-        let product = b * dx;
-        let numerator =
-            (a.mul_add(dy, -product) - b.mul_add(dx, -product)) + a.mul_add(ey, -b * ex);
-        let denominator = ((y - x) * 0.25) / scale;
-        let hit = if denominator.is_normal() {
-            numerator / denominator
-        } else {
-            (numerator / (y - x) * 4.) * scale
-        };
-        return hit.clamp(t0.min(t), t0.max(t));
-    }
-    if !straddles_zero(x, y) {
-        // A weight may underflow before multiplying its large coordinate.
-        // For like-signed signals all three differences are representable.
-        let span = Scaled::new(y - x);
-        let from_left = Scaled::new(t0).mul(Scaled::new(y - level)).div(span);
-        let from_right = Scaled::new(t).mul(Scaled::new(level - x)).div(span);
-        return from_left
-            .add(from_right)
-            .value()
-            .clamp(t0.min(t), t0.max(t));
-    }
-    // At extreme scale ratios one normalized coordinate can vanish.
-    // Anchor at the nearer endpoint to preserve its contribution.
-    let (near_t, near_y, far_t, far_y) = if t0.abs() < t.abs() {
-        (t0, x, t, y)
-    } else {
-        (t, y, t0, x)
-    };
-    let slope = far_y / far_t - near_y / far_t;
-    let intercept = if slope.is_finite() {
-        slope.mul_add(-near_t, near_y)
-    } else {
-        weighted_interpolation(x, y, fraction(t, t0, 0.), fraction(t0, t, 0.))
-    }
-    .clamp(x.min(y), x.max(y));
-    if level == intercept {
-        return 0.;
-    }
-    let (end, signal) = if (level > intercept) == (x > intercept) {
-        (t0, x)
-    } else {
-        (t, y)
-    };
-    let slope = end / (signal - intercept);
-    let offset = level - intercept;
-    if slope.is_normal() && offset.is_finite() {
-        (slope * offset).clamp(0_f64.min(end), 0_f64.max(end))
-    } else {
-        end * fraction(intercept, signal, level)
-    }
-}
-
-/// Linear interpolation with exact sampled endpoints, even at very different scales.
-pub(crate) fn interpolate(x: f64, y: f64, t: f64) -> f64 {
-    if t <= 0. {
-        x
-    } else if t >= 1. {
-        y
-    } else {
-        weighted_interpolation(x, y, 1. - t, t)
-    }
-}
-
-fn weighted_interpolation(x: f64, y: f64, left: f64, right: f64) -> f64 {
-    if x == y {
-        return x;
-    }
-    // Anchor at the smaller magnitude for like signs. The difference is
-    // finite and a single rounded multiply-add is monotone in the weight.
-    let value = if x.is_sign_positive() != y.is_sign_positive() {
-        x * left + y * right
-    } else if x.abs() <= y.abs() {
-        (y - x).mul_add(right, x)
-    } else {
-        (x - y).mul_add(left, y)
-    };
-    if value.is_nan() {
-        value
-    } else {
-        value.clamp(x.min(y), x.max(y))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ArcKind {
-    Ordinary,
-    Dc,
-    // The chord uses a local unwrapped angle. Keep the sampled end for FIND.
-    Phase { sampled_end: f64 },
-}
-
-// Allow a few rounding steps in a solved DC point. An absolute tolerance
-// would erase small signals and a relative tolerance can underflow near zero.
-fn dc_equal(value: f64, level: f64) -> bool {
-    value == level
-        || (value.is_finite()
-            && level.is_finite()
-            && value != 0.
-            && level != 0.
-            && value.to_bits().abs_diff(level.to_bits()) <= 4)
-}
-
-// Move by at most one turn, preserving the sign of a half-turn tie and -0.
-fn phase_near(angle: f64, reference: f64) -> f64 {
-    if angle - reference > 180. {
-        angle - 360.
-    } else if angle - reference < -180. {
-        angle + 360.
-    } else {
-        angle
-    }
-}
-
-/// A monotone sub-arc. In local coordinates s in [0,1], the quadratic
-/// differs from its endpoint chord by curvature * s * (s - 1).
-#[derive(Clone, Copy)]
-struct SignalArc {
-    kind: ArcKind,
-    t0: f64,
-    t: f64,
-    x: f64,
-    y: f64,
-    defined: [bool; 2],
-    curvature: f64,
-}
-
-impl SignalArc {
-    fn edge_level(self, level: f64) -> Option<f64> {
-        match self.kind {
-            ArcKind::Dc => {
-                // Count arrival at a plateau, never departure or chatter
-                // within it. Use the actual endpoint for both axes of FIND.
-                if !self.x.is_finite() || !self.y.is_finite() || dc_equal(self.x, level) {
-                    return None;
-                }
-                Some(if dc_equal(self.y, level) {
-                    self.y
-                } else {
-                    level
-                })
-            }
-            ArcKind::Phase { .. } => {
-                let principal = phase_near(level % 360., 0.);
-                Some(phase_near(principal, self.x.midpoint(self.y)))
-            }
-            ArcKind::Ordinary => Some(level),
-        }
-    }
-
-    fn defined(self) -> bool {
-        self.defined == [true; 2]
-    }
-
-    /// Coordinates of the zero and nonzero endpoints, and the latter's dB value.
-    fn zero_magnitude(self, component: Component) -> Option<(f64, f64, f64)> {
-        if !matches!(component, Component::Decibels) {
-            return None;
-        }
-        if self.x == f64::NEG_INFINITY && self.y.is_finite() {
-            Some((self.t0, self.t, self.y))
-        } else if self.y == f64::NEG_INFINITY && self.x.is_finite() {
-            Some((self.t, self.t0, self.x))
-        } else {
-            None
-        }
-    }
-
-    // At a transmission zero the dB chord is linear in magnitude relative
-    // to the finite endpoint. Use that coordinate for both event timing
-    // (including the sub-ulp offset) and sampling a second probe.
-    fn crossing_chord(mut self, level: f64, component: Component) -> (Self, f64) {
-        if let Some((_, _, db)) = self.zero_magnitude(component) {
-            self.x = f64::from(self.x.is_finite());
-            self.y = f64::from(self.y.is_finite());
-            (self, 10_f64.powf((level - db) / 20.))
-        } else {
-            (self, level)
-        }
-    }
-
-    fn find(self, time: f64, component: Component) -> Option<f64> {
-        if !self.defined() {
-            // From zero the complex chord is a positive multiple of the
-            // nonzero endpoint everywhere except at the zero itself.
-            return match self.defined {
-                [true, false] if time != self.t => Some(self.x),
-                [false, true] if time != self.t0 => Some(self.y),
-                _ => None,
-            };
-        }
-        if let Some((zero, other, db)) = self.zero_magnitude(component) {
-            return Some(db + 20. * fraction(zero, other, time).log10());
-        }
-        Some(self.endpoint(time))
-    }
-
-    // Interpolate on the short arc, then report the principal phase. At
-    // the recorded endpoint preserve the sample's sign at the branch cut.
-    fn endpoint(self, time: f64) -> f64 {
-        match self.kind {
-            ArcKind::Phase { sampled_end } if time == self.t => sampled_end,
-            ArcKind::Phase { .. } => phase_near(self.at(time), 0.),
-            _ => self.at(time),
-        }
-    }
-
-    fn window(self, a: f64, b: f64, component: Component) -> Option<Self> {
-        if self.defined() {
-            return Some(self);
-        }
-        // A zero phasor has no phase, but its one-sided limit contributes
-        // over the whole chord. A window touching only the zero has no value.
-        let phase = self
-            .find(a, component)
-            .or_else(|| self.find(b, component))?;
-        Some(Self {
-            x: phase,
-            y: phase,
-            defined: [true; 2],
-            ..self
-        })
-    }
-
-    fn contains(self, time: f64) -> bool {
-        self.t0.min(self.t) <= time && time <= self.t0.max(self.t)
-    }
-
-    fn at(self, time: f64) -> f64 {
-        let Self {
-            t0,
-            t,
-            x,
-            y,
-            curvature,
-            ..
-        } = self;
-        if time == t {
-            return y;
-        }
-        if time == t0 {
-            return x;
-        }
-        if curvature == 0. && x.is_finite() && y.is_finite() {
-            // FIND AT is the inverse of WHEN with the axes exchanged.
-            // Retain small residuals on large, reversing sweep chords.
-            return crossing_coordinate(x, y, t0, t, time);
-        }
-        let s = fraction(t0, t, time);
-        let chord = weighted_interpolation(x, y, fraction(t, t0, time), s);
-        chord + curvature * s * (s - 1.)
-    }
-
-    fn slope(self, time: f64, residual: f64, component: Component) -> f64 {
-        if let Some((zero, ..)) = self.zero_magnitude(component) {
-            return (20. / std::f64::consts::LN_10) / ((time - zero) + residual);
-        }
-        let mut delta = self.y - self.x;
-        if self.curvature != 0. {
-            delta += self.curvature * (2. * fraction(self.t0, self.t, time) - 1.);
-        }
-        let span = self.t - self.t0;
-        if self.curvature == 0. && (!delta.is_finite() || !span.is_finite()) {
-            return Scaled::new(self.y)
-                .add(Scaled::new(-self.x))
-                .div(Scaled::new(self.t).add(Scaled::new(-self.t0)))
-                .value();
-        }
-        delta / span
-    }
-
-    fn crossing(self, level: f64) -> (f64, f64) {
-        let Self {
-            t0,
-            t,
-            x,
-            y,
-            curvature,
-            ..
-        } = self;
-        if t0 == t || y == level {
-            return (t, 0.);
-        }
-        if curvature == 0. {
-            let hit = crossing_coordinate(t0, t, x, y, level);
-            // Recenter the chord at the rounded hit when both translations
-            // are exact. The remaining offset can be smaller than one clock
-            // ulp and still matter when subtracting two nearby events.
-            let (a, da) = difference(t0, hit);
-            let (b, db) = difference(t, hit);
-            if da == 0. && db == 0. && (a != t0 || b != t) {
-                let offset = crossing_coordinate(a, b, x, y, level);
-                return difference(hit, -offset);
-            }
-            return (hit, 0.);
-        }
-        // Start at the flatter endpoint. With this orientation the quadratic
-        // formula adds two nonnegative terms and needs no subtractive root.
-        let (start, end, d) = if curvature.is_sign_positive() == (y > x) {
-            (t0, t, (level - x).abs())
-        } else {
-            (t, t0, (level - y).abs())
-        };
-        let a = curvature.abs();
-        let b = ((y - x).abs() - a).max(0.);
-        let scale = a.max(b).max(d);
-        let (a, b, d) = (a / scale, b / scale, d / scale);
-        let weight = (2. * d / (b + b.mul_add(b, 4. * a * d).sqrt())).clamp(0., 1.);
-        let hit = interpolate(start, end, weight);
-        let residual = (end - start).mul_add(weight, start - hit);
-        (hit, residual)
-    }
-}
-
 impl Accumulator<'_> {
     // A computed pulse corner or AC grid point and the parsed AT coordinate
     // can round to adjacent floats. Keep reversing DC sweeps exact.
@@ -1569,7 +1271,8 @@ impl Accumulator<'_> {
                 let (lo, hi) = self.deriv_at_bounds(*t);
                 overlaps(0, lo, hi)
             }
-            Kind::When(e) => overlaps(1, e.level, e.level),
+            Kind::When(_, Some(_)) => Ok(true), // A moving threshold can cross a flat signal.
+            Kind::When(e, None) => overlaps(1, e.level, e.level),
             Kind::DerivWhen(_, e) => {
                 // A jump at the selected crossing can start the next block,
                 // even if its trigger is flat throughout that block.
@@ -1595,10 +1298,10 @@ impl Accumulator<'_> {
                 if end < *a || start > *b {
                     return Ok(false);
                 }
-                let Some(extrema) = self.extrema else {
+                let Some(extrema) = self.window.extrema else {
                     return Ok(true);
                 };
-                if !matches!(op.as_str(), "min" | "max") {
+                if !matches!(op, Reduction::Min | Reduction::Max) {
                     return Ok(true);
                 }
                 let Some((lo, hi)) = bounds(1)? else {
@@ -1608,7 +1311,7 @@ impl Accumulator<'_> {
                 // segments use recorded endpoints, so their bounds are exact.
                 Ok(start < *a
                     || end > *b
-                    || if op == "min" {
+                    || if *op == Reduction::Min {
                         lo <= extrema.min.0
                     } else {
                         hi >= extrema.max.0
@@ -1649,14 +1352,16 @@ impl Accumulator<'_> {
             if self.spec.analysis == "dc" {
                 arc.kind = ArcKind::Dc;
             } else if arc.defined() && signals[i].is_some_and(|s| s.component == Component::Phase) {
-                arc.kind = ArcKind::Phase { sampled_end: arc.y };
-                if self.spec.uses_scaled_window() {
+                if matches!(self.spec.kind, Kind::Window(..)) {
+                    // Window endpoints, including clipped extrema, use the
+                    // unwrapped values directly instead of principal angles.
                     // Carry the same phase branch across successive chords.
                     // A zero phasor breaks the chain and starts a fresh turn.
                     let turns = (arc.x / 360.).trunc();
                     arc.y = phase_near(arc.y + turns * 360., arc.x);
                     next[i] = arc.y;
                 } else {
+                    arc.kind = ArcKind::Phase { sampled_end: arc.y };
                     arc.y = phase_near(arc.y, arc.x);
                 }
             }
@@ -1705,8 +1410,11 @@ impl Accumulator<'_> {
                     );
                 }
             }
+            // Warm-up arcs are needed to interpolate the start boundary,
+            // but an AT before it must never resolve, even via ULP snapping.
+            Kind::Find(_, at) | Kind::Deriv(_, at) if *at < self.spec.tran_start => (),
             Kind::Deriv(signal, at) => {
-                if !arc.defined() {
+                if t <= self.spec.tran_start || !arc.defined() {
                     return;
                 }
                 // Snap to the incoming endpoint before testing containment.
@@ -1744,37 +1452,7 @@ impl Accumulator<'_> {
                 }
             }
             Kind::Window(op, signal, from, to) => {
-                let (a, b) = (from.max(t0.min(t)), to.min(t0.max(t)));
-                if a > b {
-                    return;
-                }
-                let Some(arc) = arc.window(a, b, signal.component) else {
-                    return;
-                };
-                // Accumulate the clipped length and area before rounding to
-                // f64, including the return legs of reversing DC sweeps.
-                if self.spec.uses_scaled_window() {
-                    self.window.get_or_insert_with(WindowIntegral::default).add(
-                        a,
-                        b,
-                        arc,
-                        signal.component,
-                        op == "rms",
-                    );
-                    return;
-                }
-                let bounds = if t < t0 { [b, a] } else { [a, b] };
-                for time in bounds {
-                    if let Some(value) = arc.find(time, signal.component) {
-                        let point = (value, time);
-                        self.extrema
-                            .get_or_insert(Extrema {
-                                min: point,
-                                max: point,
-                            })
-                            .include(value, time);
-                    }
-                }
+                self.window.record(arc, signal.component, (*from, *to), *op);
             }
             Kind::Delay(a, b) => {
                 for (i, edge) in [a, b].into_iter().enumerate() {
@@ -1788,8 +1466,18 @@ impl Accumulator<'_> {
                     .zip(self.edges[1])
                     .map(|(a, b)| (b - a) + (db - da));
             }
-            Kind::When(e) => {
-                if let Some((hit, _)) = e.hit(arc, &mut self.counts[0]) {
+            Kind::When(e, rhs) => {
+                let trigger = if let Some(rhs) = rhs {
+                    SignalArc {
+                        x: x - rhs.expr.value(&[x, arcs[1].x], t0),
+                        y: y - rhs.expr.value(&[y, arcs[1].y], t),
+                        curvature: 0.,
+                        ..arc
+                    }
+                } else {
+                    arc
+                };
+                if let Some((hit, _)) = e.hit(trigger, &mut self.counts[0]) {
                     self.result = Some(hit);
                 }
             }
@@ -1851,11 +1539,8 @@ impl Accumulator<'_> {
                 .collect::<Option<Vec<_>>>()?;
             return Some(expr.value(&inputs, 0.));
         }
-        if let (Some(window), Kind::Window(op, ..)) = (&self.window, &self.spec.kind) {
-            return window.value(op);
-        }
-        if let (Some(extrema), Kind::Window(op, ..)) = (self.extrema, &self.spec.kind) {
-            return Some(extrema.value(op));
+        if let Kind::Window(op, ..) = &self.spec.kind {
+            return self.window.value(*op);
         }
         let v = self.result?;
         // A point can supply an extremum or zero area, but has no mean.
@@ -1873,6 +1558,7 @@ impl Accumulator<'_> {
             .is_none()
             .then(|| self.raw_value())
             .flatten()
+            .map(|x| if self.spec.radians { x.to_radians() } else { x })
             .filter(|v| v.is_finite() || !self.spec.kind.is_derivative_or_integral());
         if let Some(slot) = &self.output {
             *slot.lock().ok()? = result.filter(|v| v.is_finite());
@@ -1890,8 +1576,13 @@ impl Accumulator<'_> {
                 };
                 (format!("FIND AT={at}"), reason)
             }
-            Kind::When(edge) => (
-                format!("WHEN {}={}", edge.probe.label(), edge.level),
+            Kind::When(edge, rhs) => (
+                format!(
+                    "WHEN {}={}",
+                    edge.probe.label(),
+                    rhs.as_ref()
+                        .map_or_else(|| edge.level.to_string(), |r| r.text.clone())
+                ),
                 "did not reach the requested crossing",
             ),
             Kind::FindWhen(_, edge) => {
@@ -1922,13 +1613,16 @@ impl Accumulator<'_> {
                 };
                 ("DERIV WHEN".into(), reason)
             }
-            Kind::Window(op, _, from, to) if op != "integ" => {
-                let reason = if self.window.is_some() {
+            Kind::Window(op, _, from, to) if *op != Reduction::Integ => {
+                let reason = if self.window.integral.is_some() {
                     "requires a nonzero window length"
                 } else {
                     "outside the sampled range or without defined samples"
                 };
-                (format!("{} FROM={from} TO={to}", op.to_uppercase()), reason)
+                (
+                    format!("{} FROM={from} TO={to}", op.name().to_uppercase()),
+                    reason,
+                )
             }
             kind => {
                 let (from, to) = kind.integral_bounds()?;
@@ -2015,6 +1709,10 @@ pub(crate) enum MeasOutcome {
 pub(crate) struct Measurements(Vec<(String, MeasOutcome)>);
 
 impl Measurements {
+    pub(crate) fn add(&mut self, name: String, x: f64) {
+        self.0.push((name, MeasOutcome::Resolved(x)));
+    }
+
     pub fn record(&mut self, readings: &[Reading]) {
         self.0.extend(readings.iter().map(|m| {
             let outcome = match m.finish() {
@@ -2023,6 +1721,17 @@ impl Measurements {
             };
             (m.name().to_owned(), outcome)
         }));
+    }
+
+    pub fn record_slice(&mut self, readings: &[Reading], coordinate: &str) {
+        let start = self.0.len();
+        self.record(readings);
+        for (name, value) in &mut self.0[start..] {
+            *name = format!("{name}@{coordinate}");
+            if let MeasOutcome::Unresolved(reason) = value {
+                *reason = format!("{coordinate}: {reason}");
+            }
+        }
     }
 
     pub fn diagnostics(&self) -> impl Iterator<Item = &str> {
@@ -2089,6 +1798,7 @@ pub(crate) fn status(unresolved: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe_core::{crossing_coordinate, dc_equal};
 
     #[test]
     fn measurement_probes_resolve_spice_node_names() -> Result<()> {
@@ -2804,11 +2514,13 @@ mod tests {
     #[test]
     fn ac_phase_uses_the_short_arc_for_find_slope_and_edges() -> Result<()> {
         for (op, expected) in [
-            ("min vp(a) from=1 to=4", Some(-170.)),
-            ("max vp(a) from=1 to=4", Some(175.)),
-            ("min vp(a) from=3 to=5", Some(-175.)),
-            ("max vp(a) from=5 to=7", Some(175.)),
-            ("min vp(a) from=5 to=7", Some(-175.)),
+            // The window follows 170 -> 190 -> 170 through the cut.
+            // FIND and crossings still use the principal sample angles.
+            ("min vp(a) from=1 to=4", Some(175.)),
+            ("max vp(a) from=1 to=4", Some(190.)),
+            ("min vp(a) from=3 to=5", Some(185.)),
+            ("max vp(a) from=5 to=7", Some(185.)),
+            ("min vp(a) from=5 to=7", Some(175.)),
             ("find vp(a) at=1", Some(175.)),
             ("find ip(v1) at=3", Some(-175.)),
             ("find vp(a) when ip(v1)=-175 rise=1", Some(-175.)),

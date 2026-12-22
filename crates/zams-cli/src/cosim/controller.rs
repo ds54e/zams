@@ -16,8 +16,9 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fs,
     io::{BufRead, Write},
     path::PathBuf,
     process::{ChildStdin, ChildStdout, Command},
@@ -26,6 +27,10 @@ use std::{
 use zams_vams::VerylProject;
 
 pub(super) struct Controller {
+    pub(super) companion: bool,
+    pub(super) wide_ports: bool,
+    single_celox_sv: bool,
+    check_processes: bool,
     program: PathBuf,
     source_args: Vec<OsString>,
     top: String,
@@ -217,7 +222,7 @@ pub(super) fn resolve<'a>(
             )
         }
     };
-    let source_args = source_args(flags, backend, includes, &projects)?;
+    let (source_args, check_processes) = source_args(flags, backend, includes, &projects)?;
     let protocol = flags.get("--digital-protocol").cloned();
     let (program, advertised) = match (automatic, default) {
         (true, Some(name)) => digital::program_override(flags, legacy_env).map_or_else(
@@ -233,6 +238,13 @@ pub(super) fn resolve<'a>(
         }
     };
     Ok(Some(Controller {
+        companion: matches!(backend, "celox" | "veryl"),
+        wide_ports: backend == "celox" && protocol.as_deref() != Some("v1"),
+        check_processes,
+        single_celox_sv: backend == "celox"
+            && flags.contains_key("--sv")
+            && !mixed(flags)
+            && !flags.contains_key("-f"),
         program,
         source_args,
         top: top.clone(),
@@ -252,7 +264,7 @@ fn source_args(
     backend: &str,
     includes: &[PathBuf],
     projects: &BTreeSet<&PathBuf>,
-) -> Result<Vec<OsString>> {
+) -> Result<(Vec<OsString>, bool)> {
     let canonical = |path: PathBuf| -> Result<OsString> {
         Ok(path
             .canonicalize()
@@ -261,6 +273,7 @@ fn source_args(
     };
     let mut args = Vec::new();
     digital::engine_args(flags, &mut args);
+    let (mut rising, mut falling) = (false, false);
     let mixed = mixed(flags);
     if mixed || ((backend == "celox" || flags.contains_key("--digital-protocol")) && sv(flags)) {
         args.extend(["--lang".into(), if mixed { "mixed" } else { "sv" }.into()]);
@@ -278,13 +291,21 @@ fn source_args(
             return Err("empty SV filelist".into());
         }
         for path in project.sources {
+            // Scan the same resolved sources for positional and -f projects.
+            // Only the runner can tell whether the edges share a driver.
+            if backend == "celox" && !(rising && falling) {
+                let source = fs::read(&path)?;
+                let text = String::from_utf8_lossy(&source);
+                rising |= text.contains("posedge");
+                falling |= text.contains("negedge");
+            }
             if mixed {
                 args.push("--sv-source".into());
             }
             args.push(canonical(path)?);
         }
         if !mixed {
-            return Ok(args);
+            return Ok((args, rising && falling));
         }
     } else if !includes.is_empty() || flags.contains_key("--define") {
         return Err("SV preprocessing options require SV sources".into());
@@ -306,10 +327,15 @@ fn source_args(
             .manifest_path
     };
     args.push(canonical(path)?);
-    Ok(args)
+    Ok((args, rising && falling))
 }
 
 impl Controller {
+    pub(super) fn celox_source(&self) -> Option<&std::path::Path> {
+        self.single_celox_sv
+            .then(|| std::path::Path::new(self.source_args.last().unwrap()))
+    }
+
     // Veryl inputs follow all SV arguments, including for mixed designs.
     // Use the resolved path so implicit project discovery is covered too.
     pub(super) fn veryl_manifest(&self) -> Option<PathBuf> {
@@ -324,6 +350,14 @@ impl Controller {
     // The runner emits an ANSI declaration for ACMI inference. Only the
     // declaration is tokenized here, the runner executes the original sources.
     pub(super) fn interface(&self) -> Result<String> {
+        // Before lowering, the runner cannot elaborate the SV nettype.
+        // Inspect the same literal header used by the scratch adapter.
+        if let Some(path) = self.celox_source() {
+            let source = fs::read_to_string(path)?;
+            if super::ports::tokens(&source).contains(&"norton_net") {
+                return Ok(source);
+            }
+        }
         // Request the default with the declaration to avoid a separate probe
         // on older ACMI wrappers that only accept --emit-ports and --event.
         let mut command = Command::new(&self.program);
@@ -337,21 +371,33 @@ impl Controller {
             .output()
             .map_err(|e| digital::start_error(&self.program, e))?;
         if !output.status.success() {
-            return Err(format!(
-                "controller interface: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            if diagnostic.contains("is a process, which Simulator does not run") {
+                return Err("Celox cannot run this SystemVerilog process. For dual-edge logic with posedge and negedge blocks driving the same variable, use --digital-backend icarus, xezim or verilator.".into());
+            }
+            return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
         if discover {
-            let version = declaration
+            // Legacy runners omit the banner. An explicit unknown version
+            // must fail just as it would on the standalone protocol probe.
+            let prefix = super::io::PROTOCOL_V2.trim_end_matches(char::is_numeric);
+            let banner = declaration
                 .lines()
                 .next()
-                .and_then(|line| line.strip_prefix("// "))
-                .and_then(|v| digital::RunnerProtocol::parse(v.as_bytes()));
-            self.default
-                .get_or_init(|| version.unwrap_or(digital::RunnerProtocol::V1));
+                .and_then(|line| line.trim_start().strip_prefix("//"))
+                .map(str::trim)
+                .filter(|line| line.starts_with(prefix));
+            let version = match banner {
+                Some(v) => digital::RunnerProtocol::parse(v.as_bytes()).ok_or_else(|| {
+                    format!(
+                        "runner protocol mismatch from {}: {v:?}",
+                        self.program.display()
+                    )
+                })?,
+                None => digital::RunnerProtocol::V1,
+            };
+            self.default.get_or_init(|| version);
         }
         Ok(declaration)
     }
@@ -361,11 +407,16 @@ impl Controller {
         if session.vpi {
             return Err("external controller conflicts with SV simulator options".into());
         }
+        // Let Celox elaborate potentially dual-edge designs before opening
+        // the event stream. Independent registers on opposite edges are valid.
+        if self.check_processes {
+            self.interface()?;
+        }
         let explicit = match super::backend::stream(
             &self.program,
             self.protocol.as_deref(),
             self.default.get().copied(),
-            !map.io.is_empty() || map.adc.is_some(),
+            map.adc.is_some() || (!map.io.is_empty() && !self.companion),
         )? {
             super::backend::Stream::V2 { alias } => return self.prepare_v2(session, alias),
             super::backend::Stream::V1 { explicit } => explicit,
@@ -520,6 +571,7 @@ fn bindings(
     option: &str,
     specs: Option<&str>,
     ports: &[super::Port],
+    aliases: &BTreeMap<String, String>,
     real: Vec<String>,
     real_words: usize,
 ) -> Result<Vec<Binding>> {
@@ -527,7 +579,13 @@ fn bindings(
         Some(text) => text.split_ascii_whitespace().map(String::from).collect(),
         None => ports
             .iter()
-            .map(|p| format!("{}:{}", p.name, p.nodes.len()))
+            .map(|p| {
+                format!(
+                    "{}:{}",
+                    aliases.get(&p.name).unwrap_or(&p.name),
+                    p.nodes.len()
+                )
+            })
             .chain(real)
             .collect(),
     };
@@ -583,19 +641,40 @@ fn bindings(
 impl Controller {
     fn prepare_v2(&self, session: &Session, alias: bool) -> Result<PreparedSv> {
         let map = &session.map;
-        if !map.io.is_empty() || map.adc.is_some() {
-            return Err("V2 does not provide split captures or ADC samples".into());
+        if map.adc.is_some() {
+            return Err("V2 does not provide ADC samples".into());
+        }
+        if map.io.iter().any(|model| model.raw) {
+            return Err("external controller requires split IO bindings".into());
         }
         let mut args = Vec::new();
         if alias {
             args.push("--v2".into());
         }
         args.push("--stdio".into());
+        let dir = Scratch::new()?;
+        let mut aliases = BTreeMap::new();
+        let mut sources = self.source_args.clone();
+        if let Some(path) = self.celox_source().filter(|_| {
+            map.udn != 0 || map.a2d.iter().chain(&map.d2a).any(|p| p.name.contains('.'))
+        }) {
+            if let Some(text) = super::ports::celox::lower_source(
+                &fs::read_to_string(path)?,
+                &self.top,
+                map,
+                &mut aliases,
+            )? {
+                let adapted = dir.0.join("boundary.sv");
+                fs::write(&adapted, text)?;
+                *sources.last_mut().unwrap() = adapted.into_os_string();
+            }
+        }
         let inputs = bindings(
             &mut args,
             "--a2d",
             self.inputs.as_deref(),
             &map.a2d,
+            &aliases,
             map.a2d_real
                 .iter()
                 .map(|p| format!("{}:real", p.port))
@@ -611,23 +690,35 @@ impl Controller {
                 source => real.extend(source.ports().map(|name| format!("{name}:real"))),
             }
         }
-        let outputs = bindings(
+        let mut outputs = bindings(
             &mut args,
             "--d2a",
             self.outputs.as_deref(),
             &map.d2a,
+            &aliases,
             real,
             map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
         )?;
+        if !map.io.is_empty() {
+            args.push("--split".into());
+            // The two extra snapshots contain logic only, in binding order.
+            let logic = outputs
+                .iter()
+                .copied()
+                .filter(|b| matches!(b, Binding::Logic(_)))
+                .collect::<Vec<_>>();
+            outputs.extend_from_slice(&logic);
+            outputs.extend(logic);
+        }
         if inputs.is_empty() {
             args.push("--no-a2d".into());
         }
         if outputs.is_empty() {
             args.push("--no-d2a".into());
         }
-        args.extend_from_slice(&self.source_args);
+        args.extend(sources);
         let peer = super::backend::peer(
-            Scratch::new()?,
+            dir,
             self.program.clone(),
             &self.top,
             args,
@@ -639,6 +730,7 @@ impl Controller {
             period: (session.mode == Mode::Sampled).then_some(session.period),
             stop: session.stop.0,
             udn: map.udn != 0,
+            logic_width: super::width(&map.d2a).max(1),
         }))
     }
 }

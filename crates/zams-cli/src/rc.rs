@@ -14,6 +14,34 @@ use std::{
 };
 use zams_solve::CircuitBuilder;
 
+// Keep escaped separators out of path splitting and node identity until
+// binding to SPICE. A slash can also be a legacy path separator when a
+// different divider is declared. Neither marker is legal in the input.
+const LITERAL_SLASH: char = '\0';
+const LITERAL_DIVIDER: char = '\x01';
+
+fn protected(c: char, divider: char) -> Option<char> {
+    match c {
+        '/' => Some(LITERAL_SLASH),
+        _ if c == divider => Some(LITERAL_DIVIDER),
+        _ => None,
+    }
+}
+
+fn literal(name: &str, divider: char) -> Cow<'_, str> {
+    if !name.contains([LITERAL_SLASH, LITERAL_DIVIDER]) {
+        return name.into();
+    }
+    name.chars()
+        .map(|c| match c {
+            LITERAL_SLASH => '/',
+            LITERAL_DIVIDER => divider,
+            _ => c,
+        })
+        .collect::<String>()
+        .into()
+}
+
 enum Import<'a> {
     Parasitics,
     Sensitivity,
@@ -75,16 +103,29 @@ pub struct Network {
     hierarchical_owners: BTreeSet<String>,
     formal_ports: Option<Vec<u32>>,
     dspf_ground: Option<String>,
+    detached: BTreeSet<String>,
     dspf: Option<reduction::Dspf>,
     divider: Option<char>,
     aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
+    // Decoded deck tokens for the few keys containing protected separators.
+    literal_names: HashMap<u32, String>,
     circuit_aliases: HashMap<u32, String>,
+    pub(crate) flat_ports: Vec<String>,
     boundary_shorts: Vec<(u32, u32)>,
     resistors: Vec<(u32, u32, f64)>,
     capacitors: Vec<(u32, u32, f64)>,
 }
+fn find(parent: &mut [u32], mut id: u32) -> u32 {
+    while parent[id as usize] != id {
+        let next = parent[id as usize];
+        parent[id as usize] = parent[next as usize];
+        id = parent[id as usize];
+    }
+    id
+}
+
 impl Network {
     fn id(&mut self, name: &str) -> Result<u32> {
         let name = if name.eq_ignore_ascii_case("gnd") {
@@ -128,7 +169,7 @@ impl Network {
     // the declaration without allocating a node for a metadata-only name.
     fn record_owner(&mut self, name: &str, divider: char) {
         if name.starts_with('x')
-            && name.contains(divider)
+            && name.contains([divider, '/'])
             && self.hierarchical_owners.insert(name.into())
         {
             self.name_bytes = self.name_bytes.saturating_add(name.len());
@@ -137,6 +178,9 @@ impl Network {
     fn ordered_names(&self) -> Vec<&str> {
         let mut names = vec![""; self.names.len()];
         for (name, &id) in &self.names {
+            names[id as usize] = name;
+        }
+        for (&id, name) in &self.literal_names {
             names[id as usize] = name;
         }
         names
@@ -309,6 +353,9 @@ impl Network {
         Self::read(path, Import::Sensitivity)
     }
     fn read(path: &Path, import: Import<'_>) -> Result<Self> {
+        Self::read_with_return(path, import, None)
+    }
+    fn read_with_return(path: &Path, import: Import<'_>, driven: Option<&str>) -> Result<Self> {
         let reduction = matches!(import, Import::Reduce(_));
         if reduction && path.metadata()?.len() > 1 << 30 {
             return Err(format!(
@@ -335,6 +382,8 @@ impl Network {
         let mut dspf_net = None;
         let mut instances = false;
         let mut formals = Vec::new();
+        let mut possible_title = None;
+        let mut saw_end = false;
         let mut subckt_seen = false;
         let mut port_continuation = false;
         loop {
@@ -379,6 +428,25 @@ impl Network {
                 .into());
             }
             let s = line.trim();
+            // A SPICE file may have a free-text title. Keep headerless
+            // cards, directives and DSPF annotations on the first line.
+            if count == 1
+                && matches!(import, Import::Inspect | Import::Reduce(_))
+                && path.extension().is_some_and(|ext| {
+                    ["sp", "spi", "spice", "cir", "ckt"]
+                        .iter()
+                        .any(|x| ext.eq_ignore_ascii_case(x))
+                })
+            {
+                match spice_first_line(s) {
+                    FirstLine::Title => continue,
+                    FirstLine::Ambiguous => {
+                        possible_title = Some(s.to_owned());
+                        continue;
+                    }
+                    FirstLine::Card => (),
+                }
+            }
             // Plain DSPF branches need only borrowed fields. Leave escaped
             // records, comments and Unicode whitespace to the general parser.
             if !spef && !instances && lexer.block.is_none() {
@@ -401,6 +469,14 @@ impl Network {
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .is_some_and(|word| word.eq_ignore_ascii_case("*SPEF"));
+            }
+            if s.contains([LITERAL_SLASH, LITERAL_DIVIDER]) {
+                let reason = if spef && s.contains(LITERAL_SLASH) {
+                    "invalid NUL in SPEF"
+                } else {
+                    "invalid control character in extraction"
+                };
+                return Err(format!("{}:{count}: {reason}", path.display()).into());
             }
             if spef {
                 while let Some((token, start)) = lexer.next(&mut rest, count, &spef_state) {
@@ -428,9 +504,11 @@ impl Network {
                 }
                 continue;
             }
-            let record = dspf_record(rest, &mut lexer.block, count);
+            let record = dspf_record(rest, &mut lexer.block, count, net.divider.unwrap_or('/'));
+            lexer.escaped |= record.contains([LITERAL_SLASH, LITERAL_DIVIDER]);
             let s = record.as_ref();
             let cmd = s.split_whitespace().next().unwrap_or("");
+            saw_end |= cmd.eq_ignore_ascii_case(".end");
             // The host deck already supplies the devices in the DSPF
             // instance section, including any R and C instances.
             if dspf_instance_header(s) {
@@ -479,6 +557,22 @@ impl Network {
             dspf(s, &mut dspf_net, &mut net, count)
                 .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
         }
+        // A bare parameter can resemble prose. If neither terminal occurs
+        // in the circuit, prefer a heading. For a valid numeric RC card
+        // ("RC ladder stage 3"), also require a complete deck.
+        if let Some(card) = possible_title.filter(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let connected = fields
+                .by_ref()
+                .take(2)
+                .any(|name| net.names.contains_key(&name.to_ascii_lowercase()));
+            net.names.is_empty()
+                || connected
+                || (!saw_end && fields.next().is_some_and(|value| scalar(value).is_ok()))
+        }) {
+            dspf(&card, &mut dspf_net, &mut net, 1)
+                .map_err(|e| format!("{}:1: {e}", path.display()))?;
+        }
         if let Some(start) = lexer.block {
             let format = if spef { "SPEF" } else { "DSPF" };
             return Err(format!(
@@ -519,7 +613,18 @@ impl Network {
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
+        net.defined = DefinedNets::default();
         if !spef {
+            if let Some(name) = driven {
+                if net.dspf_ground.as_deref() != Some(name) {
+                    return Err("DSPF ground changed during import".into());
+                }
+                net.dspf_ground = None;
+                if let Some(&id) = net.names.get(name) {
+                    net.circuit_aliases
+                        .insert(id, zams_solve::escape_spice_name(name).into_owned());
+                }
+            }
             net.resolve_ground(reduction)?;
             net.resolve_aliases(false);
             // Reduction still needs the original branch indices for net ownership.
@@ -527,30 +632,195 @@ impl Network {
                 net.boundary_shorts.retain(|(p, n)| p != n);
             }
         }
+        if spef {
+            net.divider = Some(spef_state.divider.unwrap_or('/'));
+        }
         // Explicit terminals participate in SPEF root selection just like
         // *PORTS and *P records, even for an unannotated short-only net.
         if let Import::Reduce(Some(ports)) = import {
             net.add_reduction_ports(ports)?;
         }
         if spef {
-            net.divider = Some(spef_state.divider.unwrap_or('/'));
             spef_state.match_couplings(&mut net);
             spef_state.merge_shorts(&mut net);
             net.resolve_aliases(true);
         }
-        // Both host bindings and reduced DSPF need the original terminals.
-        // Only the canonical nodes carry finite branches into TICER.
-        net.ports
-            .extend(net.boundary_shorts.iter().flat_map(|&(p, n)| [p, n]));
+        // Without a divider, only explicit ports and taps establish literal
+        // names. An unannotated DSPF short can still target a solver path.
+        if reduction || net.divider.is_some() {
+            net.ports
+                .extend(net.boundary_shorts.iter().flat_map(|&(p, n)| [p, n]));
+        }
         if !reduction
-            && (!net.pins.is_empty()
+            && (lexer.escaped
+                || !net.pins.is_empty()
                 || !net.hierarchical_owners.is_empty()
-                || (net.divider.is_some() && !net.ports.is_empty()))
+                || !net.ports.is_empty())
         {
             net.map_pin_names()?;
         }
-        net.defined = DefinedNets::default();
+        if !reduction && !net.pins.is_empty() {
+            net.index_detached_roots();
+        }
         Ok(net)
+    }
+
+    // Ground aliases have already been folded into the branch indices when
+    // the host (including its includes) becomes available. Only the exceptional
+    // case of a driven DSPF return needs to retain the original endpoints.
+    pub(crate) fn bind_ground(
+        &mut self,
+        path: &Path,
+        cards: &mut crate::cards::Cards,
+        source: Option<&str>,
+    ) -> Result<()> {
+        let Some(ground) = self.dspf_ground.as_deref() else {
+            return Ok(());
+        };
+        if !crate::front::is_spice_ground(ground) && self.driven_return(ground, cards, source)? {
+            let import = if cards.sens_rc.is_some() {
+                Import::Sensitivity
+            } else {
+                Import::Parasitics
+            };
+            *self = Self::read_with_return(path, import, Some(ground))?;
+            if cards.sens_rc.is_some() {
+                cards.sens_rc = crate::deck::SensRc::from_network(path, self).map(Into::into);
+            }
+        }
+        Ok(())
+    }
+
+    // Top-level actuals and explicitly global returns can reach the
+    // extracted node. An X pin has no direction in a SPICE header.
+    fn driven_return(
+        &self,
+        ground: &str,
+        cards: &crate::cards::Cards,
+        source: Option<&str>,
+    ) -> Result<bool> {
+        use crate::cards::{lowercase, positional_pair, split};
+        use crate::front::is_spice_ground;
+
+        let top = || {
+            let mut at_root = crate::cards::top_level();
+            cards
+                .lines
+                .iter()
+                .map(|line| split(&line.text))
+                .filter(move |(cmd, _)| at_root(cmd))
+        };
+        let children = crate::front::global_node_devices(&cards.lines, ground)?;
+        // A literal zero is a ground tie only if it stays zero. Do not
+        // collapse swept, behavioral or time-dependent sources at their bias.
+        let swept: BTreeSet<_> = top()
+            .filter(|(cmd, _)| {
+                [".dc", ".step", ".tf"]
+                    .iter()
+                    .any(|tag| cmd.eq_ignore_ascii_case(tag))
+            })
+            .flat_map(|(_, args)| args.split_whitespace())
+            .chain(source)
+            .filter_map(|name| {
+                if name.starts_with(['V', 'v']) {
+                    return Some((0, lowercase(name)));
+                }
+                let (path, leaf) = name.rsplit_once('.')?;
+                let scope = children.hierarchy.scope(&lowercase(path))?;
+                Some((scope, lowercase(leaf)))
+            })
+            .collect();
+        // A load terminal moved onto a DSPF tap no longer leads directly
+        // from the named return to the supply on the far side of the load.
+        let tapped: BTreeSet<_> = self
+            .pins
+            .iter()
+            .filter(|pin| pin.net == ground)
+            .map(|pin| pin.instance.as_str())
+            .collect();
+        let mut ids = HashMap::new();
+        let mut parent = Vec::new();
+        let mut id = |scope: usize, node: &str, parent: &mut Vec<u32>| -> Result<u32> {
+            let next = u32::try_from(parent.len())?;
+            let scope = if node.eq_ignore_ascii_case(ground) {
+                0
+            } else {
+                scope
+            };
+            Ok(*ids
+                .entry((scope, node.to_ascii_lowercase()))
+                .or_insert_with(|| {
+                    parent.push(next);
+                    next
+                }))
+        };
+        let root = id(0, ground, &mut parent)?;
+        let mut driven = Vec::new();
+        let children = children
+            .devices
+            .into_iter()
+            .map(|(scope, line)| (scope, split(&line.text)));
+        for (scope, (cmd, args)) in top().map(|card| (0, card)).chain(children) {
+            let Some(kind) = cmd.as_bytes().first().map(u8::to_ascii_lowercase) else {
+                continue;
+            };
+            if kind == b'x' {
+                let (mut pins, _) = crate::front::header(args)?;
+                pins.pop(); // cell name
+                if pins.iter().any(|pin| pin == ground) {
+                    driven.push(root);
+                }
+                continue;
+            }
+            if !matches!(kind, b'v' | b'e' | b'h' | b'b' | b'r' | b'l') {
+                continue;
+            }
+            let (p, n, tail) = if args.starts_with('(') {
+                let fields = crate::front::comma_fields(args)?;
+                let group = *fields.first().ok_or("missing source terminals")?;
+                let mut pins = crate::front::terminal_fields(group);
+                (
+                    pins.next().unwrap_or_default(),
+                    pins.next().unwrap_or_default(),
+                    args[group.len()..].trim_start(),
+                )
+            } else {
+                positional_pair(args)
+            };
+            if kind == b'b' && !tail.starts_with(['v', 'V']) {
+                continue; // current contribution
+            }
+            let zero = kind == b'v'
+                && !swept.contains(&(scope, lowercase(cmd)))
+                && fixed_zero_voltage(tail);
+            if matches!(kind, b'r' | b'l') || zero {
+                if zero
+                    && ((p.eq_ignore_ascii_case(ground) && is_spice_ground(n))
+                        || (n.eq_ignore_ascii_case(ground) && is_spice_ground(p)))
+                {
+                    return Ok(false);
+                }
+                // Never walk through node zero to an unrelated supply.
+                if is_spice_ground(p)
+                    || is_spice_ground(n)
+                    || (scope == 0 && tapped.contains(lowercase(cmd).as_ref()))
+                {
+                    continue;
+                }
+                let a = id(scope, p, &mut parent)?;
+                let b = id(scope, n, &mut parent)?;
+                let a = find(&mut parent, a);
+                parent[a as usize] = find(&mut parent, b);
+            } else {
+                for node in [p, n] {
+                    if !is_spice_ground(node) {
+                        driven.push(id(scope, node, &mut parent)?);
+                    }
+                }
+            }
+        }
+        let root = find(&mut parent, root);
+        Ok(driven.into_iter().any(|i| find(&mut parent, i) == root))
     }
 
     // Wait for the entire subcircuit header and all ground declarations.
@@ -578,6 +848,92 @@ impl Network {
         }
         self.dspf_ground = ground;
         Ok(())
+    }
+}
+
+// Only literal, constant voltage ties can stand in for node zero.
+// Extra waveform or expression fields keep the source in the circuit.
+fn fixed_zero_voltage(tail: &str) -> bool {
+    use crate::cards::positional;
+    let zero = |value: &str| scalar(value).is_ok_and(|v| v == 0.);
+    let (first, rest) = positional(tail);
+    let (bias, rest) = if first.eq_ignore_ascii_case("dc") {
+        positional(rest)
+    } else {
+        (first, rest)
+    };
+    if !zero(bias) {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let (ac, rest) = positional(rest);
+    let (magnitude, phase) = positional(rest);
+    ac.eq_ignore_ascii_case("ac") && zero(magnitude) && (phase.is_empty() || scalar(phase).is_ok())
+}
+
+enum FirstLine {
+    Card,
+    Title,
+    Ambiguous,
+}
+
+// Keep expressions and unsupported devices on the ordinary parser's
+// diagnostic path. The RC reader evaluates only literal scalar values.
+fn spice_first_line(line: &str) -> FirstLine {
+    if line.starts_with(['*', '.', '/', '+']) {
+        return FirstLine::Card;
+    }
+    let mut fields = line.split_whitespace();
+    let name = fields.next().unwrap_or_default();
+    let (Some(p), Some(n), Some(value)) = (fields.next(), fields.next(), fields.next()) else {
+        return if name.starts_with(['x', 'X'])
+            || name
+                .get(1..)
+                .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+        {
+            FirstLine::Card
+        } else {
+            FirstLine::Title
+        };
+    };
+    // A device initial alone is weak evidence. Plain words can also
+    // be node and parameter names, so check the apparent terminals against
+    // the rest of the deck. Numeric and expression values stay on line one.
+    let word = |s: &str| {
+        s.split('-')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphabetic()))
+    };
+    if word(name)
+        && word(p)
+        && word(n)
+        && word(value)
+        && value.parse::<f64>().is_err()
+        && !["dc", "ac", "pulse", "pwl", "sin"]
+            .iter()
+            .any(|key| value.eq_ignore_ascii_case(key))
+        && fields.clone().all(word)
+    {
+        return FirstLine::Ambiguous;
+    }
+    if name.eq_ignore_ascii_case("rc") && word(p) && word(n) && value.parse::<u32>().is_ok() {
+        return match fields.next() {
+            Some(extra) if word(extra) => FirstLine::Title,
+            None => FirstLine::Ambiguous,
+            _ => FirstLine::Card,
+        };
+    }
+    if name.starts_with([
+        'r', 'R', 'c', 'C', 'l', 'L', 'v', 'V', 'i', 'I', 'x', 'X', 'e', 'E', 'b', 'B',
+    ]) || name.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        || value.contains('=')
+        || value.starts_with(['{', '\'', '"', '(', '+', '-', '.'])
+        || value.starts_with(|c: char| c.is_ascii_digit())
+    {
+        FirstLine::Card
+    } else {
+        FirstLine::Title
     }
 }
 
@@ -622,7 +978,7 @@ fn dspf_name_field(prefix: &str, field: usize) -> bool {
 }
 
 // Decode names and strip comments in one pass for headers, annotations and RC cards.
-fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64) -> Cow<'a, str> {
+fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64, divider: char) -> Cow<'a, str> {
     let mut decoded = String::new();
     let mut start = 0;
     let mut end = s.len();
@@ -657,6 +1013,12 @@ fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64) -> Cow<'a, st
                 decoded.push_str(&s[start..i]);
                 start = i + 1;
                 chars.next();
+            }
+            '\\' if rest.starts_with(['/', divider]) => {
+                let separator = chars.next().unwrap();
+                decoded.push_str(&s[start..i]);
+                decoded.push(protected(separator, divider).unwrap());
+                start = i + 1 + separator.len_utf8();
             }
             // A dollar may be embedded in a name, but after an RC value
             // it begins a comment even without intervening whitespace.
@@ -790,7 +1152,7 @@ fn plain_dspf(s: &str) -> bool {
     !s.contains("/*")
         && !s.contains("//")
         && s.bytes()
-            .all(|b| b.is_ascii() && !matches!(b, b'\\' | b';' | b'$' | 0x0b))
+            .all(|b| b.is_ascii() && !matches!(b, b'\\' | b';' | b'$' | 0 | 1 | 0x0b))
 }
 
 // Reduced DSPF encodes ideal port ties separately from finite resistors.
@@ -807,12 +1169,24 @@ fn dspf_rc<'a>(
     let p = w.next().ok_or("missing terminal")?;
     let n = w.next().ok_or("missing terminal")?;
     let raw = w.next().ok_or("missing RC value")?;
+    let raw = match raw.split_once('=') {
+        Some((key, value)) if key.eq_ignore_ascii_case(if r { "r" } else { "c" }) => value,
+        _ => raw,
+    };
     let x = scalar(raw)?;
     if underflowed(raw, x) {
         return Err(format!("invalid parasitic RC value {raw:?}").into());
     }
-    if w.next().is_some() {
-        return Err("unexpected RC fields".into());
+    // Geometry is metadata on an already evaluated parasitic. Reject
+    // extra values and electrical overrides instead of silently ignoring them.
+    for field in w {
+        let Some((key, value)) = field.split_once('=') else {
+            return Err("unexpected RC fields".into());
+        };
+        if !key.eq_ignore_ascii_case("w") && !key.eq_ignore_ascii_case("l") {
+            return Err(format!("unexpected RC field {field}").into());
+        }
+        scalar(value)?;
     }
     let p = net.intern(p)?;
     let n = net.intern(n)?;
@@ -844,6 +1218,7 @@ fn dspf_rc<'a>(
 
 #[derive(Default)]
 struct SpefLexer {
+    escaped: bool,
     block: Option<u64>,
     quoted: Option<(u64, String)>,
 }
@@ -890,6 +1265,7 @@ impl SpefLexer {
         while let Some((i, c)) = chars.next() {
             match c {
                 '\\' => {
+                    self.escaped = true;
                     chars.next();
                 }
                 '"' => quoted = !quoted,
@@ -1292,7 +1668,7 @@ impl Spef {
     fn mapped_path(&self, tail: &str) -> bool {
         let suffix = tail[1..].trim_start_matches(|c: char| c.is_ascii_digit());
         let digits_end = tail.len() - suffix.len();
-        if digits_end == 1 || self.divider.unwrap_or('/') != '/' {
+        if digits_end == 1 {
             return false;
         }
         let marker = suffix
@@ -1357,17 +1733,26 @@ impl Spef {
                 start = n;
             } else if c == '\\' {
                 let (j, escaped) = chars.next().ok_or("dangling SPEF name escape")?;
-                if escaped == delimiter || self.bus.is_some_and(|pair| pair.contains(&escaped)) {
+                if let Some(marker) = protected(escaped, divider) {
+                    // Preserve the distinction through map expansion, pin
+                    // splitting, duplicate checks and node interning.
+                    expanded.push_str(&s[start..i]);
+                    expanded.push(marker);
+                    start = j + escaped.len_utf8();
+                } else if escaped == delimiter
+                    || matches!(escaped, '|' | '.' | '\\' | ':' | '[' | ']')
+                    || self.bus.is_some_and(|pair| pair.contains(&escaped))
+                {
                     expanded.push_str(&s[start..i]);
                     start = j;
                 }
             } else if c == delimiter {
                 pin = Some(expanded.len() + (i - start));
-            } else if c == divider {
+            } else if c == divider || c == '/' {
                 // The terminal separator belongs after the last path component.
                 pin = None;
             }
-            component = c == delimiter || c == divider;
+            component = c == delimiter || c == divider || c == '/';
         }
         let name = if start == 0 {
             s
@@ -1650,14 +2035,6 @@ impl Spef {
     fn merge_shorts(&mut self, net: &mut Network) {
         if self.shorts.is_empty() {
             return;
-        }
-        fn find(parent: &mut [u32], mut id: u32) -> u32 {
-            while parent[id as usize] != id {
-                let next = parent[id as usize];
-                parent[id as usize] = parent[next as usize];
-                id = parent[id as usize];
-            }
-            id
         }
         // Keep lumped owners and external port spellings ahead of internal
         // taps. Ground wins even if it was interned last.

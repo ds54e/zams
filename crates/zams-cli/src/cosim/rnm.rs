@@ -192,6 +192,12 @@ impl Rnm {
                 // At tick zero a saved stamp came from the map and is already
                 // active. Compare electrically, preserving the wire bits above.
                 if let Some(dc) = last.as_ref().filter(|_| first_frame && at == PhysTime(0)) {
+                    if dc_matches(dc, &value) {
+                        // Keep the exact DUT word for subsequent changes and
+                        // checkpoint validation. The DC stamp is already active.
+                        *last = Some(value);
+                        continue;
+                    }
                     let ports = source
                         .ports()
                         .map(String::as_str)
@@ -213,6 +219,14 @@ impl Rnm {
         }
         Ok(())
     }
+}
+
+fn dc_matches(declared: &AmsValue, actual: &AmsValue) -> bool {
+    let (AmsValue::Norton { g, j }, AmsValue::Norton { g: dg, j: dj }) = (declared, actual) else {
+        return false;
+    };
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-15 + 1e-12 * a.abs().max(b.abs());
+    near(*g, *dg) && near(*j, *dj)
 }
 
 fn norton(source: &Source, mut next: impl FnMut() -> Result<f64>) -> Result<AmsValue> {

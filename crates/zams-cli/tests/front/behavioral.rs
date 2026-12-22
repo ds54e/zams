@@ -207,15 +207,15 @@ B1 out 0 V=v(Xsub.hidden,ref)-1000*i(Xsub.Vs%2E1)
 .ends
 Vref ref 0 1
 X1 ref out cell
-Vliteral x1.xsub.hidden 0 9
+Vliteral flat.xsub.hidden 0 9
 Epins pins 0 x1.xsub.hidden 0 TABLE (0,0) (10,10)
 Eexpr expr 0 TABLE {v(x1.xsub.hidden)} (0,0) (10,10)
-Ecopy copy 0 VALUE={v(X1.Xsub.hidden)+v(x1%2exsub%2ehidden)}
+Ecopy copy 0 VALUE={v(X1.Xsub.hidden)+v(flat%2exsub%2ehidden)}
 Rlaw ref 0 R={1k*v(X1.Xsub.hidden)}",
     );
     check_dc(&deck, "v(out)", 6.);
     check_dc(&deck, "v(copy)", 13.);
-    check_dc(&deck, "v(pins)", 9.);
+    check_dc(&deck, "v(pins)", 4.);
     check_dc(&deck, "v(expr)", 4.);
     check_dc(&deck, "i(vref)", -0.00025);
 }

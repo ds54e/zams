@@ -41,7 +41,13 @@ const TRAN: Case = Case {
     card: ".tran 1n 4n",
     plot: "Transient Analysis",
     scale: "time\ttime",
-    rows: &[&[1e-9, 0.25], &[2e-9, 0.5], &[3e-9, 0.75], &[4e-9, 1.]],
+    rows: &[
+        &[0., 0.],
+        &[1e-9, 0.25],
+        &[2e-9, 0.5],
+        &[3e-9, 0.75],
+        &[4e-9, 1.],
+    ],
 };
 
 struct Fixture(PathBuf);

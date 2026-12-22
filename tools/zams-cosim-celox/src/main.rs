@@ -235,6 +235,8 @@ impl<B: SimBackend> Celox<B> {
 
     fn commit_edges(&mut self, edges: &Edges<'_>) -> Result<()> {
         self.moves.clear();
+        let events = self.sim.event_edges();
+        let mut masked_resets = Vec::new();
         for trigger in &self.triggers {
             let pin = trigger.pin;
             let edge = match edges.edge(pin) {
@@ -242,13 +244,51 @@ impl<B: SimBackend> Celox<B> {
                 Some(SignalEdge::Falling) => Edge::Falling,
                 None => continue,
             };
-            // The new levels are already exposed for --split. Re-arm Celox
-            // without evaluation so X -> 0/1 also generates a transition.
-            self.sim.set(self.signals[pin], edge.opposite().level());
+            let info = events[trigger.event.id()];
+            if matches!(
+                info.kind,
+                Some(DomainKind::ResetAsyncLow | DomainKind::ResetAsyncHigh)
+            ) && edges.unknown(pin)
+            {
+                if edge != info.active_edge() {
+                    continue;
+                }
+                masked_resets.push(info.signal);
+            } else {
+                // Re-arm binary edges. An X/Z level already differs from
+                // either binary target, so it needs no re-arming.
+                self.sim.set(info.signal, edge.opposite().level());
+            }
             self.moves.push((trigger.event, edge));
         }
         if !self.moves.is_empty() {
-            self.sim.edges(&self.moves)?;
+            if masked_resets.is_empty() {
+                self.sim.edges(&self.moves)?;
+            } else {
+                // The reset event contains exactly the sensitive blocks across
+                // all clocks. Use the same scheduler as edges(), but keep
+                // the settled X/Z so the reset test sees the actual input.
+                let plans = self.sim.derived_tick_plans();
+                let result = celox::run_edges(
+                    &mut self.sim,
+                    &plans,
+                    &events,
+                    &mut Default::default(),
+                    &self.moves,
+                    true,
+                    |backend: &mut B, signal, level: u8| {
+                        if !masked_resets.contains(&signal) {
+                            backend.set(signal, level);
+                        }
+                    },
+                );
+                match result {
+                    Ok(_) => {}
+                    Err(celox::Halt::Error(error)) => return Err(error.into()),
+                    Err(celox::Halt::Finish) => return Err("design executed $finish".into()),
+                    Err(celox::Halt::Stop) => return Err("design executed $stop".into()),
+                }
+            }
             check_runtime_events(self.sim.drain_runtime_events())?;
         }
         Ok(())

@@ -33,6 +33,11 @@ with open("commands", "a") as log:
     print(" ".join(args), file=log)
 v2 = "ZAMS_COSIM_RUNNER_V2"
 v1 = "ZAMS_COSIM_RUNNER_V1"
+if args[0] == "--emit-ports":
+    if "VERSION" in os.environ:
+        print("//", os.environ["VERSION"])
+    print("module Top(input sample, output pad); endmodule")
+    sys.exit()
 if args == ["--protocol-v2"]:
     if os.getenv("V1_ONLY") or os.getenv("DEFAULT_ONLY"):
         sys.exit(1)
@@ -357,6 +362,49 @@ for t in range(4):
 }
 
 #[test]
+fn port_discovery_rejects_an_unsupported_runner_banner() {
+    let b = Bench::new(
+        r#"{"schema_version":2,"auto_connect":true,"vdd":"vdd"}"#,
+        "",
+    );
+    for version in [
+        None,
+        Some("ZAMS_COSIM_RUNNER_V1"),
+        Some("ZAMS_COSIM_RUNNER_V2"),
+    ] {
+        let mut cmd = b.command();
+        cmd.env_remove("VERSION");
+        if let Some(version) = version {
+            cmd.env("VERSION", version);
+        }
+        success(cmd.arg("--ie-report").output().unwrap());
+    }
+    failure(
+        b.command()
+            .arg("--ie-report")
+            .env("VERSION", "ZAMS_COSIM_RUNNER_V3")
+            .output()
+            .unwrap(),
+        "protocol mismatch",
+    );
+}
+
+#[test]
+fn connect_map_rejects_unknown_schema_and_runner_version_fields() {
+    for (field, reason) in [
+        ("schema_version", "unsupported connect map schema_version"),
+        (
+            "protocol_version",
+            "unknown connect field \"protocol_version\"",
+        ),
+    ] {
+        let map = LOGIC.replacen('{', &format!(r#"{{"{field}":3,"#), 1);
+        let b = Bench::new(&map, "");
+        failure(b.run(&[]), reason);
+    }
+}
+
+#[test]
 fn fails_closed_on_version_capability_framing_and_child_errors() {
     let b = Bench::new(LOGIC, "sys.exit(9)");
     failure(
@@ -415,6 +463,7 @@ fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
     let host = RunnerV2 {
         inputs: ports.clone(),
         outputs: ports,
+        logic_width: 129,
         period: None,
         stop: u64::MAX,
         udn: false,

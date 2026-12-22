@@ -28,6 +28,9 @@ pub struct ScatterMap {
     node_to_external: Box<[u32]>,
     /// One class per active slot, indexed like `local_to_external`.
     pub slot_class: Vec<SlotClass>,
+    /// Wired thermal nets requesting ground. Only the assembled circuit
+    /// can distinguish an undriven pin from an external DC network.
+    pub thermal_ground_requests: Vec<u32>,
     pub local_is_flow: Vec<bool>,
     pub jacobian: Vec<(u32, u32)>,
     /// Electrical reactive entries in active port, internal potential and temperature
@@ -46,6 +49,22 @@ fn root(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
+impl Model {
+    // The IHP four-pin VBIC DSO exposes its temperature rise as the
+    // first internal unknown. Wire it directly only for this exact layout.
+    pub(crate) fn wiring_limit(&self) -> usize {
+        if self.name == "vbic13_4t"
+            && self.terminals == 4
+            && self.nodes.get(4).is_some_and(|n| n == "dt")
+            && self.node_class[4] == SlotClass::Thermal
+        {
+            5
+        } else {
+            self.terminals
+        }
+    }
+}
+
 impl ScatterMap {
     pub(crate) fn build(
         m: &Model,
@@ -54,10 +73,10 @@ impl ScatterMap {
         flags: &[u8],
     ) -> Result<Self> {
         let n = m.nodes.len();
-        if term.len() > m.terminals {
+        if term.len() > m.wiring_limit() {
             return Err(OsdiError::InvalidNodeIndex {
                 index: term.len(),
-                count: m.terminals,
+                count: m.wiring_limit(),
             });
         }
         if flags.len() != m.pairs.len() {
@@ -88,6 +107,7 @@ impl ScatterMap {
             }
         }
         let mut pairs = Vec::new();
+        let mut thermal_ground_requests = Vec::new();
         for (p, &flag) in m.pairs.iter().zip(flags) {
             let (left, right) = p.collapse_indices(n)?;
             if flag == 0 {
@@ -108,6 +128,15 @@ impl ScatterMap {
                     && (p.node_1 as usize) < term.len()
                     && m.node_class[p.node_1 as usize] == SlotClass::Thermal
                 {
+                    // A thermal pin tied to an electrical pin on this
+                    // same device already has another use.
+                    if !term
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &id)| id == left && i != p.node_1 as usize)
+                    {
+                        thermal_ground_requests.push(left);
+                    }
                     continue;
                 }
                 let node = |id: u32| {
@@ -219,10 +248,11 @@ impl ScatterMap {
             node_to_external,
             local_is_flow: slot_class.iter().map(|&c| c == SlotClass::Flow).collect(),
             slot_class,
+            thermal_ground_requests,
             charge_entries,
             jacobian,
             terminal_columns,
-            grounded_terminal: node_mapping[..m.terminals].contains(&GROUND),
+            grounded_terminal: node_mapping[..m.terminals.max(term.len())].contains(&GROUND),
             node_mapping,
             pairs,
         })

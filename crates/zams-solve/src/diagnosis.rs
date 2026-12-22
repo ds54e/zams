@@ -24,10 +24,12 @@ pub(super) struct Origins {
     pub initial: BTreeMap<Node, SourceLine>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Kvl {
     pub row: Node,
     pub voltage_term: usize,
+    // Includes controlled sources, excludes series resistor and inductor rows.
+    pub is_voltage_source: bool,
     pub control_term: Option<usize>,
     pub source: Option<usize>,
 }
@@ -189,6 +191,11 @@ impl Circuit {
             if conflict.contradiction != 0. {
                 message.push_str(&format!("; {conflict} at t={t}"));
             }
+        }
+        // The charge projection can omit branch currents recovered by
+        // differentiated KCL. Its pattern cannot diagnose the full jump.
+        if analysis == ConstraintAnalysis::Jump {
+            return error(message);
         }
         if let Some(detail) = self.structural_singularity(analysis) {
             if !message.contains(&detail.to_string()) {
@@ -408,17 +415,9 @@ impl Circuit {
         })
     }
 
-    /// An ideal source can transfer impulse charge between its terminals.
-    /// Only a path to ground can change the component's total charge.
-    pub(crate) fn uic_sources(&self) -> Result<UicSources> {
+    pub(super) fn uic_voltages(&self) -> impl Iterator<Item = Result<(Node, Node, f64)>> + '_ {
         let core = &self.core;
-        if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
-            return Ok(UicSources::default());
-        }
-        let ground = core.init.len();
-        let mut sets = circuit_components::Components::new(ground + 1);
-        let mut released = vec![false; ground];
-        for (k, index) in self.startup_voltage_sources() {
+        self.startup_voltage_sources().map(move |(k, index)| {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
             let mut value = core.sources[index].2.value(0.);
             if let Some(tr) = self.transitions.iter().find(|tr| tr.branch == k.row) {
@@ -430,6 +429,22 @@ impl Circuit {
                     self.constraint_node_name(if p == GROUND { n } else { p })
                 )));
             }
+            Ok((p, n, value))
+        })
+    }
+
+    /// An ideal source can transfer impulse charge between its terminals.
+    /// Only a path to ground can change the component's total charge.
+    pub(crate) fn uic_sources(&self) -> Result<UicSources> {
+        let core = &self.core;
+        if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
+            return Ok(UicSources::default());
+        }
+        let ground = core.init.len();
+        let mut sets = circuit_components::Components::new(ground + 1);
+        let mut released = vec![false; ground];
+        for source in self.uic_voltages() {
+            let (p, n, _) = source?;
             let [p, n] = [p, n].map(|node| core.representative(node).0.min(ground));
             sets.join(p, n);
             for i in [p, n] {

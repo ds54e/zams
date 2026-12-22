@@ -18,6 +18,7 @@ enum NonReal {
 
 #[derive(Default, PartialEq, Eq)]
 struct Class {
+    entity_seed: u32,
     library_sha256: String,
     // Share only the canonical inputs, never the native model. Equality
     // checks the whole card even if two map hashes collide.
@@ -36,6 +37,7 @@ struct Class {
 // to Eq. For default instances distribute the model cards instead.
 impl std::hash::Hash for Class {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.entity_seed.hash(state);
         self.temperature.hash(state);
         if self.real_instance_settings.is_empty() {
             self.card.hash(state);
@@ -110,8 +112,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-// Model setup and evaluation can branch on either absolute tolerance.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x06";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x07";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -150,8 +151,13 @@ impl Encoding {
         self.count(key.descriptor);
         self.0.extend(key.tnom.to_le_bytes());
         self.0.extend(key.gmin.to_le_bytes());
+        self.0.extend(key.tolerances.reltol.to_le_bytes());
         self.0.extend(key.tolerances.abstol.to_le_bytes());
         self.0.extend(key.tolerances.vntol.to_le_bytes());
+        self.0.extend(key.tolerances.epsmin.to_le_bytes());
+        self.0.extend(key.tolerances.ini_lim.to_le_bytes());
+        self.0.extend(crate::SIMULATOR_VERSION.to_le_bytes());
+        self.0.extend(1_f64.to_le_bytes()); // setup sourceScaleFactor
         self.count(key.settings.len());
         for (id, value) in &key.settings {
             self.0.extend(id.to_le_bytes());
@@ -160,6 +166,7 @@ impl Encoding {
     }
 
     fn instance(&mut self, class: &Class) {
+        self.0.extend(class.entity_seed.to_le_bytes());
         self.0.extend(class.temperature.to_le_bytes());
         self.count(class.num_connected_terminals);
         self.count(class.num_states);
@@ -350,6 +357,11 @@ impl Drop for TempPath {
 }
 
 impl QualificationCache {
+    /// Number of distinct in-memory qualification reports retained for reuse.
+    pub fn report_count(&self) -> usize {
+        self.entries.lock().unwrap().reports.len()
+    }
+
     /// Share successful qualifications in a trusted, writable directory.
     pub fn with_disk_cache(directory: impl Into<PathBuf>) -> Self {
         Self {
@@ -460,6 +472,7 @@ impl OsdiArena {
         if self.active_nodes() == 0 {
             return Ok(false);
         }
+        class.entity_seed = self.qualification_seed();
         class.library_sha256.clear();
         class.library_sha256.push_str(library_sha256);
         class.non_real_instance_params.clear();
@@ -470,10 +483,15 @@ impl OsdiArena {
             }
             let slot = self.access(p, ParamScope::Instance, false)?;
             let value = match p.flags & PARA_TY_MASK {
+                // SAFETY: access validated the scalar slot and the descriptor specifies an
+                // initialized integer.
                 PARA_TY_INT => NonReal::Int(unsafe { slot.cast::<i32>().read() }),
                 PARA_TY_STR => {
+                    // SAFETY: access checked alignment of this initialized scalar string slot.
                     let ptr = unsafe { slot.cast::<*const c_char>().read() };
                     NonReal::String(
+                        // SAFETY: A non-null string belongs to the live instance and is NUL
+                        // terminated under the DSO contract.
                         (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) }.to_owned()),
                     )
                 }
@@ -552,7 +570,8 @@ impl OsdiArena {
         }
         self.capture(entry);
         let result = (|| {
-            let out = self.eval_newton_with_gmin(bias, 1e-9, ANALYSIS_TRAN, self.gmin)?;
+            let time = 1e-9;
+            let out = self.eval_newton_with_gmin(bias, time, ANALYSIS_TRAN, self.gmin)?;
             let (ok, max_col_sum) = crate::purity::conservation(out.scatter, out.jq, 1e-9);
             if !ok {
                 return Err(OsdiError::ChargeNotConserved { max_col_sum });
@@ -574,7 +593,7 @@ impl OsdiArena {
             self.capture(evaluated);
             self.restore_image(entry);
             self.restore_image(evaluated);
-            self.load_stamp(ANALYSIS_TRAN, EvalMode::Newton);
+            self.load_dae_stamp(time, ANALYSIS_TRAN, EvalMode::Newton)?;
             let mut saved = stamp.as_slice();
             for values in self.witness_values() {
                 let (expected, rest) = saved.split_at(values.len());
@@ -656,6 +675,26 @@ mod tests {
         };
         assert_eq!(stamp(&mut cold), stamp(&mut warm));
         assert!(build(&lib, &cache, 1e-6_f64.next_up(), false).last_issued_epoch > 1);
+    }
+
+    #[test]
+    fn disk_qualification_distinguishes_reltol_by_one_ulp() {
+        let dir = fixture();
+        let lib = load_mos4(&dir);
+        let setup = |rel| {
+            let mut builder = lib.instance("mos4").unwrap();
+            builder.set_newton_tolerances(rel, 1e-12, 1e-6).unwrap();
+            let cache = QualificationCache::with_disk_cache(dir.join("cache"));
+            builder
+                .setup_cached(300., &[0, 1, GROUND, GROUND], 2, 300.15, 1e-12, &cache)
+                .unwrap()
+                .last_issued_epoch
+        };
+        let rel = 1e-4_f64;
+        assert!(setup(rel) > 1);
+        assert!(setup(rel.next_up()) > 1);
+        assert_eq!(setup(rel), 1);
+        assert_eq!(setup(rel.next_up()), 1);
     }
 
     #[test]
@@ -883,8 +922,8 @@ mod tests {
         {
             overwrite_preserving_stamp(&path, offset, b"B");
             assert!(OsdiLibrary::file_sha256(&path).is_err());
-            // SAFETY: the only changed byte is outside the fixture's loadable sections.
             assert!(matches!(
+                // SAFETY: Only a trailer byte outside the trusted fixture image changed.
                 unsafe { OsdiLibrary::load(&path) },
                 Err(OsdiError::LoadFailed(_))
             ));
@@ -920,7 +959,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x06");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x07");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(

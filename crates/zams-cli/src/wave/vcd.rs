@@ -57,6 +57,24 @@ pub(crate) fn pulse_limit(s: &str, quantum: Tick) -> Result<PhysTime> {
     ))
 }
 
+// Keep the integer tick exact even beyond binary64's integer precision.
+fn decimal_ticks(at: PhysTime) -> String {
+    let mut text = (at.0 >> 64).to_string();
+    let mut fraction = at.0 % ONE_TICK;
+    if fraction != 0 {
+        text.push('.');
+        for _ in 0..20 {
+            if fraction == 0 {
+                break;
+            }
+            fraction *= 10;
+            text.push(char::from(b'0' + (fraction >> 64) as u8));
+            fraction %= ONE_TICK;
+        }
+    }
+    text
+}
+
 fn femtoseconds(t: PhysTime, quantum: Tick) -> Result<u64> {
     let fraction = u128::from(t.0 as u64) * u128::from(quantum.fs());
     let lower = (t.0 >> 64) * u128::from(quantum.fs()) + (fraction >> 64);
@@ -228,8 +246,13 @@ impl Pin {
             if let (Some(start), Some(limit)) = (self.edge, limit) {
                 if e.at.0 - start.0 < limit.0 {
                     let polarity = if old == '1' { "high" } else { "low" };
-                    return Err(format!("{name} {polarity} pulse below --min-pulse-ps from {}.{:016x} to {}.{:016x} ({} fs ticks)",
-                        start.0 >> 64, start.0 as u64, e.at.0 >> 64, e.at.0 as u64, quantum.fs()).into());
+                    return Err(format!(
+                        "{name} {polarity} pulse below --min-pulse-ps from {} to {} ({} fs ticks)",
+                        decimal_ticks(start),
+                        decimal_ticks(e.at),
+                        quantum.fs()
+                    )
+                    .into());
                 }
             }
             self.edge = Some(e.at);
@@ -284,7 +307,7 @@ type Fst = Writer<BufWriter<File>>;
 struct Bus {
     id: usize,
     bits: Vec<u8>,
-    remaining: usize,
+    dirty: bool,
 }
 
 impl Bus {
@@ -313,6 +336,7 @@ struct Sinks<'a> {
     fst: Option<Fst>,
     targets: Vec<(usize, usize)>, // source column -> handle and MSB-first offset
     buses: Vec<Option<Bus>>,
+    pending: Vec<usize>,
 }
 
 impl<'a> Sinks<'a> {
@@ -326,7 +350,7 @@ impl<'a> Sinks<'a> {
             buses.push(matches!(var.kind, Kind::Vector(_)).then(|| Bus {
                 id: var.id,
                 bits: vec![b'x'; var.cols.len()],
-                remaining: var.cols.len(),
+                dirty: false,
             }));
         }
         let mut vcd = outputs.vcd;
@@ -359,6 +383,7 @@ impl<'a> Sinks<'a> {
             fst,
             targets,
             buses,
+            pending: Vec::new(),
         })
     }
 
@@ -372,25 +397,27 @@ impl<'a> Sinks<'a> {
         Ok(())
     }
 
-    fn change(&mut self, fs: u64, col: usize, value: Value, initial: bool) -> Result<()> {
+    // Group by physical timestamp before rounding to the file timescale.
+    // Distinct sub-femtosecond pulses must survive even if their stamps coincide.
+    fn flush_buses(&mut self, fs: u64) -> Result<()> {
+        for handle in self.pending.drain(..) {
+            let bus = self.buses[handle].as_mut().unwrap();
+            bus.emit(fs, handle, &mut self.vcd, &mut self.fst)?;
+            bus.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, fs: u64, col: usize, value: Value) -> Result<()> {
         let (handle, offset) = self.targets[col];
         if let Some(bus) = &mut self.buses[handle] {
-            // Seed the bus once when every bit is known. If a pin toggles
-            // sooner, preserve both edges with X for the uninitialized bits.
-            if bus.remaining != 0 {
-                if initial {
-                    bus.remaining -= 1;
-                } else {
-                    bus.emit(fs, handle, &mut self.vcd, &mut self.fst)?;
-                    bus.remaining = 0;
-                }
-            }
             let Value::Bit(bit) = value else {
                 return Err("real value on digital bus".into());
             };
             bus.bits[offset] = bit as u8;
-            if bus.remaining == 0 {
-                bus.emit(fs, handle, &mut self.vcd, &mut self.fst)?;
+            if !bus.dirty {
+                self.pending.push(handle);
+                bus.dirty = true;
             }
         } else {
             if let Some(vcd) = &mut self.vcd {
@@ -425,21 +452,26 @@ struct Trace<'a> {
     sinks: Sinks<'a>,
     start: PhysTime,
     end: PhysTime,
-    begun: bool,
+    stamp: Option<PhysTime>,
     values: Vec<Option<(Value, PhysTime)>>,
 }
 
 impl Trace<'_> {
-    fn begin(&mut self) -> Result<()> {
-        if !self.begun {
+    fn advance(&mut self, at: PhysTime) -> Result<()> {
+        let previous = self.stamp.replace(at);
+        if previous.is_none() {
             let fs = femtoseconds(self.start, self.quantum)?;
             self.sinks.time(fs)?;
             for (col, v) in self.values.iter().enumerate() {
                 if let Some((value, _)) = v {
-                    self.sinks.change(fs, col, *value, true)?;
+                    self.sinks.change(fs, col, *value)?;
                 }
             }
-            self.begun = true;
+        }
+        let previous = previous.unwrap_or(self.start);
+        if at != previous && !self.sinks.pending.is_empty() {
+            self.sinks
+                .flush_buses(femtoseconds(previous, self.quantum)?)?;
         }
         Ok(())
     }
@@ -447,7 +479,7 @@ impl Trace<'_> {
     fn anchor(&mut self, prev: PhysTime, col: usize, next: f64) -> Result<()> {
         if let Some((Value::Real(bits), changed)) = self.values[col] {
             if changed < prev && bits != next.to_bits() {
-                self.begin()?;
+                self.advance(prev)?;
                 if let Some(fst) = &mut self.sinks.fst {
                     fst.change_at(
                         femtoseconds(prev, self.quantum)?,
@@ -463,13 +495,8 @@ impl Trace<'_> {
     fn change(&mut self, at: PhysTime, col: usize, v: Value) -> Result<()> {
         if at <= self.end && self.values[col].map(|(old, _)| old) != Some(v) {
             if at >= self.start {
-                self.begin()?;
-                self.sinks.change(
-                    femtoseconds(at, self.quantum)?,
-                    col,
-                    v,
-                    self.values[col].is_none(),
-                )?;
+                self.advance(at)?;
+                self.sinks.change(femtoseconds(at, self.quantum)?, col, v)?;
             }
             self.values[col] = Some((v, at));
         }
@@ -668,7 +695,7 @@ pub(super) fn export_with_layout(
             sinks,
             start,
             end,
-            begun: false,
+            stamp: None,
             values: vec![None; labels.len()],
         })
     } else {
@@ -717,8 +744,10 @@ pub(super) fn export_with_layout(
     if let Some(mut t) = trace {
         let last = t.end.min(previous.unwrap());
         if t.start <= last {
-            t.begin()?;
-            t.sinks.time(femtoseconds(last, quantum)?)?;
+            t.advance(last)?;
+            let fs = femtoseconds(last, quantum)?;
+            t.sinks.flush_buses(fs)?;
+            t.sinks.time(fs)?;
         }
         t.sinks.finish()?;
     }

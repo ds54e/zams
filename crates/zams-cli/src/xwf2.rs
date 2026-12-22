@@ -1,5 +1,5 @@
 //! Lossless little-endian waveform blocks with a seekable min/max segment tree.
-//! See the binary layout in `examples/spice-front.md`.
+//! See the binary layout in `docs/netlists.md`.
 #![forbid(unsafe_code)]
 mod codec;
 mod crossings;

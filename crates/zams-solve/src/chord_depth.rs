@@ -333,7 +333,7 @@ fn entry_requires_live_matching_factor() -> Result<()> {
                     let slot = &mut w.native.as_mut().unwrap().jr[0];
                     *slot = slot.next_up();
                 }
-                "invalidate" => w.sparse[0]
+                "invalidate" => w.sparse.sparse[0]
                     .as_mut()
                     .unwrap()
                     .factorization

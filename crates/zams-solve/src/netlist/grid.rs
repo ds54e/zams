@@ -132,24 +132,6 @@ impl SweepGrid {
         Ok(true)
     }
 
-    // An option can supersede a scalar .temp, but does not itself enable
-    // the implicit parameter. A later .temp replaces this expression again.
-    pub(super) fn take_temperature_option(&mut self, args: &str) -> Result<bool> {
-        let Some(temperature) = &mut self.scalar_temperature else {
-            return Ok(false);
-        };
-        let words = fields(args)?;
-        let mut rest = words.as_slice();
-        let mut changed = false;
-        while let Some((key, value)) = super::hierarchy::next_option(&mut rest)? {
-            if let ("temp", Some(expr)) = (key.as_str(), value) {
-                *temperature = expr;
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
-
     /// Bind a scalar .temp in the same parameter scope as a single temperature
     /// taken from a list. Its expression may depend on the current .step point.
     pub fn bind_temperature(&self, defaults: &mut BTreeMap<String, String>) {

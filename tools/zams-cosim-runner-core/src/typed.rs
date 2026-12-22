@@ -201,11 +201,13 @@ pub(crate) fn run(
     backend: impl TypedBackend,
     inputs: Option<&[String]>,
     outputs: Option<&[String]>,
+    split: bool,
 ) -> Result<()> {
     run_stream(
         backend,
         inputs,
         outputs,
+        split,
         io::stdin().lock(),
         io::stdout().lock(),
     )
@@ -215,6 +217,7 @@ pub(crate) fn run_stream(
     mut backend: impl TypedBackend,
     inputs: Option<&[String]>,
     outputs: Option<&[String]>,
+    split: bool,
     reader: impl io::BufRead,
     writer: impl io::Write,
 ) -> Result<()> {
@@ -238,6 +241,12 @@ pub(crate) fn run_stream(
         }
     }
 
+    // A split Drive appends two copies of the logic bindings, in port
+    // order. RNM outputs are sampled only after the commit.
+    let captures: Vec<_> = outputs
+        .iter()
+        .filter(|b| split && matches!(b, Binding::Logic(_)))
+        .collect();
     let mut previous = initial_history(&ports, &inputs)?;
     let mut current = previous.clone();
     let mut old: Vec<_> = previous.iter().map(|bits| bits.planes().0[0]).collect();
@@ -252,7 +261,14 @@ pub(crate) fn run_stream(
             return Err(format!("non-advancing V2 tick {tick}").into());
         }
         sense(&ports, &inputs, values, &mut current)?;
+        let mut samples = Vec::with_capacity(2 * captures.len());
+        for binding in &captures {
+            samples.push(drive(&backend, binding)?);
+        }
         backend.settle_typed(&current, Some(&previous))?;
+        for binding in &captures {
+            samples.push(drive(&backend, binding)?);
+        }
         for (word, bits) in new.iter_mut().zip(&current) {
             *word = bits.planes().0[0];
         }
@@ -266,10 +282,11 @@ pub(crate) fn run_stream(
             return Err(error.into());
         }
         backend.settle_typed(&current, None)?;
-        let values = outputs
+        let mut values: Vec<_> = outputs
             .iter()
             .map(|binding| drive(&backend, binding))
             .collect::<Result<_>>()?;
+        values.append(&mut samples);
         bridge.send(&FrameV2::Drive { tick, values })?;
         last = Some(tick);
         std::mem::swap(&mut previous, &mut current);

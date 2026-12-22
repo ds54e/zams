@@ -1,0 +1,10 @@
+{
+  "sample_ps": 50, "rhi": 10, "rlo": 10, "tr_ps": 10,
+  "low_ratio": 0.28, "high_ratio": 0.32,
+  "a2d": [{"port":"comp_out","node":"cmp"}],
+  "d2a": [
+    {"port":"dac_code","nodes":["b0","b1","b2","b3","b4","b5","b6","b7"]},
+    {"port":"sample","node":"sample"}
+  ],
+  "probes":["in","hold","dac"]
+}

@@ -3,6 +3,9 @@
 use std::{path::PathBuf, sync::LazyLock, time::Duration};
 use zams_api::env::ZamsEnv;
 
+pub(crate) const PROBE_RADIUS: &str = "ZAMS_PROBE_RADIUS";
+pub(crate) const PROBE_THETA: &str = "ZAMS_PROBE_THETA";
+
 #[derive(Default)]
 pub(crate) struct SolveInputs {
     pub fast_solve: bool,
@@ -19,8 +22,8 @@ pub(crate) static INPUTS: LazyLock<SolveInputs> = LazyLock::new(|| {
     for (key, value) in std::env::vars_os() {
         match key.to_str() {
             Some("ZAMS_FAST_SOLVE") => inputs.fast_solve = value == "1",
-            Some("ZAMS_PROBE_RADIUS") => inputs.probe_radius = value.into_string().ok(),
-            Some("ZAMS_PROBE_THETA") => inputs.probe_theta = value.into_string().ok(),
+            Some(PROBE_RADIUS) => inputs.probe_radius = value.into_string().ok(),
+            Some(PROBE_THETA) => inputs.probe_theta = value.into_string().ok(),
             Some("ZAMS_HELPER_SPIN_US") => {
                 inputs.helper_spin = value
                     .to_str()

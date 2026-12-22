@@ -4,6 +4,178 @@ use crate::complex::ComplexSum;
 #[cfg(test)]
 use crate::PowerLaw;
 use crate::{Circuit, HbPhaseNoisePoint};
+use std::collections::BTreeMap;
+
+// At the strobe the direct term of (G + s C)^-1 is obtained by restricting
+// the state to ker C and projecting the equations onto ker C^T. Solve the
+// transpose once for the signed probe, then test each coherent injection.
+impl ShootingMesh {
+    pub(super) fn check_sampled_white(
+        &self,
+        probe: (Node, Node),
+        sources: &[NoiseSource],
+    ) -> Result<()> {
+        let n = self.initial.len();
+        let mut injections = Vec::new();
+        for source in sources {
+            if let Some(pair) = source.pair(n)? {
+                // In the high-frequency limit drain and induced gate are in
+                // quadrature, so neither real transfer can cancel the other.
+                let common = self.circuit.noise_tape_row(pair.source);
+                for (row, active) in [
+                    (pair.drain, pair.drain_amplitude > 0.),
+                    (pair.gate, pair.gate_amplitude > 0. && pair.tau > 0.),
+                ] {
+                    if active {
+                        injections
+                            .push(vec![(self.circuit.noise_tape_row(row), 1.), (common, -1.)]);
+                    }
+                }
+            } else if matches!(source.spectrum, NoiseSpectrum::White(p) if p > 0.) {
+                source.validate_rows(n)?;
+                injections.push(
+                    source
+                        .rows
+                        .iter()
+                        .map(|&(i, w)| (self.circuit.residual_row(i), w))
+                        .collect(),
+                );
+            }
+        }
+        if injections.is_empty() {
+            return Ok(());
+        }
+        let (g, c) = self
+            .circuit
+            .transient_jacobians(self.start, &self.initial)?;
+        let nodes = self.circuit.high_frequency_nodes();
+        let unbounded = |reason| {
+            error(format!("sampled PNoise cannot exclude unbounded direct white noise feedthrough ({reason}). Model a bandwidth limit before sampling or use --readout average"))
+        };
+        let direct = white_feedthrough(&g, &c, nodes, probe, &mut injections)
+            .map_err(|e| unbounded(e.to_string()))?;
+        if direct {
+            return Err(unbounded("nonzero high-frequency transfer".into()));
+        }
+        Ok(())
+    }
+}
+
+fn white_feedthrough(
+    g: &Matrix,
+    c: &Matrix,
+    nodes: Option<Vec<Node>>,
+    probe: (Node, Node),
+    injections: &mut [Vec<(Node, f64)>],
+) -> Result<bool> {
+    let n = g.dim();
+    let general = nodes.is_none();
+    let nodes = nodes.unwrap_or_else(|| (0..n).map(Node).collect());
+    // Number the required adjoint entries first. An ideal voltage source
+    // across a capacitor can leave an unused branch multiplier arbitrary.
+    let mut indices = vec![GROUND; n];
+    let mut index = |node: Node, count: &mut usize| {
+        let rep = nodes.get(node.0).copied().unwrap_or(GROUND);
+        if rep == GROUND {
+            return GROUND;
+        }
+        let slot = &mut indices[rep.0];
+        if *slot == GROUND {
+            *slot = Node(*count);
+            *count += 1;
+        }
+        *slot
+    };
+    let mut dim = 0;
+    for (node, _) in injections.iter_mut().flatten() {
+        *node = index(*node, &mut dim);
+    }
+    let required = dim;
+    let map: Vec<_> = (0..n).map(|i| index(Node(i), &mut dim)).collect();
+    let at = |pin: Node| map.get(pin.0).copied().unwrap_or(GROUND);
+    let probe = (at(probe.0), at(probe.1));
+    if probe.0 == probe.1 || required == 0 {
+        return Ok(false);
+    }
+    let count = if general { 2 * dim } else { dim };
+    let mut equations = vec![(BTreeMap::new(), 0., 0.); count];
+    for (pin, sign) in [(probe.0, 1.), (probe.1, -1.)] {
+        if pin != GROUND {
+            equations[pin.0].1 = sign;
+        }
+    }
+    for (i, &r) in map.iter().enumerate() {
+        if r == GROUND {
+            continue;
+        }
+        for &(j, a) in g.row(i) {
+            if map[j] != GROUND && a != 0. {
+                *equations[map[j].0].0.entry(r.0).or_default() += a;
+            }
+        }
+        if general {
+            // Device charge need not be a capacitor Laplacian. Impose
+            // C^T h = 0 and G^T h + C^T y = probe without assuming symmetry.
+            for &(j, a) in c.row(i) {
+                if a != 0. {
+                    equations[map[j].0].0.insert(dim + r.0, a);
+                    equations[dim + map[j].0].0.insert(r.0, a);
+                }
+            }
+        }
+    }
+
+    let h = scaled_adjoint(equations, required)?;
+    for injection in injections {
+        let mut gain = ComplexSum::default();
+        let mut magnitude = 0.;
+        for &(node, w) in injection.iter() {
+            if node != GROUND {
+                let v = h[node.0];
+                gain.add_product(Complex64::new(v, 0.), Complex64::new(w, 0.));
+                magnitude += (v * w).abs();
+            }
+        }
+        // Only allow roundoff relative to terms in this coherent projection.
+        // A lone nonzero transfer is significant at any impedance scale.
+        if !magnitude.is_finite() || gain.value().re.abs() > 64. * f64::EPSILON * magnitude {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scaled_adjoint(
+    mut equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    required: usize,
+) -> Result<Vec<f64>> {
+    use crate::linear::{constrained_solution, row_divisor};
+
+    let count = equations.len();
+    // Equilibrate both dimensions with exact powers of two before pivoting.
+    let mut scale = vec![0_f64; count];
+    for (row, rhs, _) in &mut equations {
+        let d = row_divisor(row.values().map(|v| v.abs()).fold(0., f64::max));
+        *rhs /= d;
+        for (&j, v) in row {
+            *v /= d;
+            scale[j] = scale[j].max(v.abs());
+        }
+    }
+    for d in &mut scale {
+        *d = row_divisor(*d);
+    }
+    for (row, _, _) in &mut equations {
+        for (&j, v) in row {
+            *v /= scale[j];
+        }
+    }
+    let mut h = constrained_solution(equations, count, 0..required, true)?;
+    for (v, d) in h.iter_mut().zip(scale) {
+        *v /= d;
+    }
+    Ok(h)
+}
 
 #[derive(Clone, Copy)]
 enum Drive<'a> {
@@ -453,6 +625,30 @@ fn shooting_phase_noise(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config};
+
+    #[test]
+    fn sampled_device_charge_uses_both_null_spaces_at_any_scale() -> Result<()> {
+        // C x = 0 imposes x0 = 2 x1. The sum of both flow equations
+        // survives, so an injection between the rows has zero transfer.
+        for scale in [1e-24, 1., 1e24] {
+            let mut g = Matrix::new(2);
+            let mut c = Matrix::new(2);
+            for (i, sign) in [(0, 1.), (1, -1.)] {
+                g.add(i, i, 1.);
+                c.add(i, 0, sign * scale);
+                c.add(i, 1, -2. * sign * scale);
+            }
+            let probe = (Node(0), GROUND);
+            for (weight, direct) in [(-1., false), (0., true), (1., true)] {
+                let mut injections = [vec![(Node(0), 1.), (Node(1), weight)]];
+                assert_eq!(
+                    white_feedthrough(&g, &c, None, probe, &mut injections)?,
+                    direct
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn phase_noise_retains_finite_power_at_extreme_offsets() -> Result<()> {

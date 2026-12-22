@@ -4,12 +4,15 @@ use crate::Result;
 use std::collections::BTreeMap;
 use zams_solve::SourceLine;
 
-pub(super) fn check_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
-    {
+}
+
+pub(super) fn check_name(name: &str) -> Result<()> {
+    if !valid_name(name) {
         return Err(format!("invalid parameter assignment at {name:?}").into());
     }
     Ok(())
@@ -120,10 +123,11 @@ pub(super) fn validate<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Result<
             let Some((_, tail)) = words.split_first() else {
                 return Err(format!("{}: missing subckt name", line.origin).into());
             };
-            let Some(i) = tail.windows(2).position(|w| w[1] == "=") else {
+            let (_, params) = crate::front::parameters::split_assignments(tail);
+            if params.is_empty() {
                 continue;
-            };
-            assignments(&tail[i..]).map_err(at)?
+            }
+            assignments(params).map_err(at)?
         } else if line.closes_cell() {
             current = scopes[current].0.unwrap_or(0);
             continue;
@@ -142,15 +146,12 @@ pub(super) fn validate<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Result<
     // Parents may declare defaults after their nested cells. Siblings never
     // inherit from each other, even when they use the same folded key.
     for (parent, locals) in &scopes {
-        let mut ancestor = *parent;
-        while let Some(id) = ancestor {
-            let (next, outer) = &scopes[id];
+        for (_, outer) in crate::front::lexical_scopes(&scopes, *parent, |s| s.0) {
             for (key, (local, origin)) in &locals.0 {
                 if let Some((name, first)) = outer.0.get(key).filter(|(name, _)| name != local) {
                     return Err(format!("{origin}: case-distinct Spectre parameters {name} and {local} (outer declaration at {first})").into());
                 }
             }
-            ancestor = *next;
         }
     }
     Ok(())

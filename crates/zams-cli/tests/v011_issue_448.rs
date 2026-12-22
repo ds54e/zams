@@ -97,14 +97,21 @@ fn check(deck: &str, cmd: &str, nominal: f64, signed: f64) {
 #[test]
 fn sine_divider_matches_dc_and_harmonic_zero() {
     check(&DIVIDER.replace(SINE, "dc=1.0+dv"), "dcmatch", 0.5, 0.005);
-    for cmd in ["dcmatch", "acmatch", "tranmatch", "hbmatch"] {
+    check(DIVIDER, "acmatch", 0.5, 0.);
+    for cmd in ["dcmatch", "tranmatch", "hbmatch"] {
         check(DIVIDER, cmd, 0.5, 0.005);
     }
 }
 
 #[test]
 fn acmatch_combines_the_offset_with_a_shared_phasor_draw_before_variance() {
-    check(&DIVIDER.replace("mag=1", "mag=1-dv"), "acmatch", 0.5, 0.);
+    // Only the AC magnitude contributes to the linear divider response.
+    check(
+        &DIVIDER.replace("mag=1", "mag=1-dv"),
+        "acmatch",
+        0.5,
+        -0.005,
+    );
 }
 
 #[test]
@@ -132,7 +139,7 @@ fn explicit_dc_and_sinedc_are_independent() {
 
     let deck = deck.replace("dc=2 sinedc=1.0+dv", "dc=2-2*dv sinedc=1.0");
     check(&deck, "dcmatch", 1., -0.01);
-    check(&deck, "acmatch", 0.5, -0.01);
+    check(&deck, "acmatch", 0.5, 0.);
     check(&deck, "tranmatch", 0.5, 0.);
     check(&deck, "hbmatch", 0.5, 0.);
 }
@@ -185,7 +192,7 @@ R1 out 0 500
 .tran 1p 1n
 .end";
     check(deck, "dcmatch", -0.55, -0.005);
-    check(deck, "acmatch", -0.5, -0.005);
+    check(deck, "acmatch", -0.5, 0.);
     check(deck, "tranmatch", -0.55, -0.005);
     let csv = report(
         deck,

@@ -3,13 +3,13 @@ use super::*;
 use crate::measure::Reading;
 use zams_solve::{AcSweep, Node};
 
-pub(super) struct ScalarRequest<'a> {
+pub(in crate::analysis) struct ScalarRequest<'a> {
     analysis: &'a str,
     flags: &'a Flags,
     probes: Vec<Probe>,
     stb_field: usize,
     hb: Option<hbmatch::Grid>,
-    pub(super) dc_row: Option<crate::front::DcRow<'a>>,
+    pub(in crate::analysis) dc_row: Option<crate::front::DcRow<'a>>,
 }
 
 impl<'a> ScalarRequest<'a> {
@@ -21,13 +21,21 @@ impl<'a> ScalarRequest<'a> {
         }
     }
 
+    pub(in crate::analysis) fn probe_count(&self) -> usize {
+        self.probes.len()
+    }
+
     pub(super) fn has_measures(&self, deck: &LoadedDeck) -> bool {
         deck.measures
             .iter()
             .any(|m| m.analysis == Self::measurement_analysis(self.analysis))
     }
 
-    pub(super) fn new(analysis: &'a str, deck: &LoadedDeck, flags: &'a Flags) -> Result<Self> {
+    pub(in crate::analysis) fn new(
+        analysis: &'a str,
+        deck: &LoadedDeck,
+        flags: &'a Flags,
+    ) -> Result<Self> {
         let selected = flags.get("--probe");
         let mut probes = Vec::new();
         let mut stb_field = 5;
@@ -69,9 +77,7 @@ impl<'a> ScalarRequest<'a> {
                     .ok_or("unknown STB scalar (see mc --help)")?;
             }
         } else if let Some(list) = selected {
-            probes = crate::deck::probe::list(list)
-                .map(Probe::parse)
-                .collect::<Result<_>>()?;
+            probes = Probe::parse_list(list)?;
         } else if !flags.contains_key("--spec")
             && !deck
                 .measures
@@ -91,7 +97,7 @@ impl<'a> ScalarRequest<'a> {
         })
     }
 
-    pub(super) fn labels(&self, deck: &LoadedDeck) -> Vec<String> {
+    pub(in crate::analysis) fn labels(&self, deck: &LoadedDeck) -> Vec<String> {
         if let Some(grid) = &self.hb {
             let mut labels = Vec::new();
             for &h in &grid.bins {
@@ -117,27 +123,23 @@ impl<'a> ScalarRequest<'a> {
             .collect()
     }
 
-    pub(super) fn bind<'d>(
+    pub(in crate::analysis) fn bind<'d>(
         &self,
         deck: &'d LoadedDeck,
         c: &Circuit,
     ) -> Result<(Vec<Node>, Vec<Reading<'d>>)> {
         if self.hb.is_some() {
-            let (p, n) = dcmatch::pair(deck, c, required(self.flags, "--probe")?)?;
+            let (p, n) = deck.resolve_pair(required(self.flags, "--probe")?, c)?;
             return Ok((vec![p, n], Vec::new()));
         }
-        let nodes = self
-            .probes
-            .iter()
-            .map(|p| deck.resolve(p, c))
-            .collect::<Result<_>>()?;
+        let nodes = deck.resolve_probes(&self.probes, c)?;
         Ok((
             nodes,
             crate::measure::start(&deck.measures, Self::measurement_analysis(self.analysis), c)?,
         ))
     }
 
-    pub(super) fn solve(
+    pub(in crate::analysis) fn solve(
         &self,
         deck: &LoadedDeck,
         mut c: Circuit,
@@ -151,13 +153,7 @@ impl<'a> ScalarRequest<'a> {
                 return Err("MC draw changes HB grid".into());
             }
             c.set_osdi_workers(1);
-            return grid.sample(
-                deck,
-                &mut c,
-                &nodes,
-                self.flags.contains_key("--source"),
-                counters,
-            );
+            return grid.sample(deck, &c, &nodes, counters.as_mut());
         }
         let resistances = deck.resistances(&c)?;
         let mut probes = vec![None; nodes.len()];
@@ -166,19 +162,19 @@ impl<'a> ScalarRequest<'a> {
                 let (_, stop) = deck.tran.ok_or("missing .tran")?;
                 let (mut config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)
                     .map_err(TrialInputError)?;
+                config.osdi_workers = 1;
                 config.white_noise_seed = config
                     .white_noise_seed
                     .map(|base| crate::sim::noise::trial_seed(base, run));
                 let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
-                for m in &mut measures {
-                    m.sample(sim.time, |n| sim.voltage(n));
-                }
+                crate::measure::sample_state(&mut measures, sim.time, &sim.x);
                 let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
                 let start = counters
                     .as_ref()
                     .map(|_| crate::sim::TransientStart::capture(&sim));
                 let result = crate::sim::advance(
                     &mut sim,
+                    deck,
                     stop,
                     &jumps,
                     &resistances,
@@ -219,9 +215,7 @@ impl<'a> ScalarRequest<'a> {
                     deck.check_swept_bias(&c, &x)?;
                     prev_bias = source.map(|(_, bias)| bias);
                     if let Some(value) = coordinate {
-                        for m in &mut measures {
-                            m.sample(value, |n| voltage(&x, n));
-                        }
+                        crate::measure::sample_state(&mut measures, value, &x);
                         for (v, &n) in probes.iter_mut().zip(&nodes) {
                             *v = Some(voltage(&x, n));
                         }
@@ -259,9 +253,9 @@ impl<'a> ScalarRequest<'a> {
                         c.map_ac_frequencies(hz, None, 1, &Backend::Auto, |p| {
                             let probes = nodes
                                 .iter()
-                                .map(|&n| Some(lti::ac_value(&p, n).abs()))
+                                .map(|&n| Some(crate::probe_core::ac_value(&p, n).abs()))
                                 .collect();
-                            (probes, lti::ac_readings(&p, &measures))
+                            (probes, crate::measure::ac_readings(&p, &measures))
                         })
                     })?;
                     for (&f, (values, samples)) in hz.iter().zip(points) {
@@ -315,7 +309,7 @@ fn frequency_batches(
 ) -> Result<()> {
     const BATCH: usize = 32;
     let mut chunk = Vec::with_capacity(BATCH);
-    grid::frequencies(sweep, deck.grids.get(analysis), |hz| {
+    grid::frequencies(analysis, sweep, deck.grids.get(analysis), |hz| {
         chunk.push(hz);
         if chunk.len() == BATCH {
             solve(&chunk)?;
@@ -470,7 +464,9 @@ R2 out 0 1k
             ("--probe".into(), "v(x)".into()),
             ("--source".into(), "Vin".into()),
         ]);
-        assert_eq!(iterations(&deck, "hb", &flags)?, 1);
+        // An unforced draw no longer substitutes a counted DC operating point.
+        let error = iterations(&deck, "hb", &flags).unwrap_err();
+        assert!(error.to_string().contains("EmptyExcitation"));
         Ok(())
     }
 }

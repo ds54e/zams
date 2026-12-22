@@ -40,20 +40,13 @@ pub(crate) fn passive_fields<'a>(
     if !cmd.starts_with(['c', 'C', 'l', 'L']) {
         return Ok((fields, None));
     }
-    let mut assignments = fields
-        .windows(2)
-        .enumerate()
-        .filter(|(_, pair)| pair[1] == "=");
-    let Some((i, _)) = assignments.find(|(_, pair)| pair[0].eq_ignore_ascii_case("ic")) else {
+    let Some(range) = parameters::unique_assignment(&fields, &["ic"], || {
+        format!("{cmd}: duplicate ic assignment")
+    })?
+    else {
         return Ok((fields, None));
     };
-    let mut end = fields.len();
-    for (j, pair) in assignments {
-        if pair[0].eq_ignore_ascii_case("ic") {
-            return Err(format!("{cmd}: duplicate ic assignment").into());
-        }
-        end = end.min(j);
-    }
+    let (i, end) = (range.start, range.end);
     if fields.get(i + 2) == Some(&"=") {
         return Err(format!("{cmd}: unexpected '=' in ic value").into());
     }
@@ -207,8 +200,9 @@ fn value_end(fields: &[&str]) -> usize {
         }
         if field.eq_ignore_ascii_case("v") {
             let operand = i == 0
-                || fields[i - 1]
-                    .ends_with(['+', '-', '*', '/', '^', '?', ':', '<', '>', '=', '&', '|']);
+                || fields[i - 1].ends_with([
+                    '+', '-', '*', '/', '%', '!', '^', '?', ':', '<', '>', '=', '&', '|',
+                ]);
             if !operand || fields.get(i + 1).is_some_and(|pin| pin.starts_with('(')) {
                 return i;
             }
@@ -225,6 +219,24 @@ pub(super) fn assignments(
     env: &ScopedEnv,
     key: DrawKey,
     mut visit: impl FnMut(&str, f64) -> Result<()>,
+) -> Result<()> {
+    targets(cmd, args, |node, rhs| {
+        let draw = key.named(&format!("v({node})"));
+        // Keep the existing per-group statistical draw keys for .ic.
+        let volts = if cmd == ".ic" && statistical_expression(&rhs) {
+            group_values(&rhs, env, draw).and_then(|s| value(&s, env, draw))
+        } else {
+            value(&rhs, env, draw)
+        }
+        .map_err(|e| format!("invalid {cmd} value for V({node}): {e}"))?;
+        visit(node, volts)
+    })
+}
+
+pub(super) fn targets(
+    cmd: &str,
+    args: &str,
+    mut visit: impl FnMut(&str, String) -> Result<()>,
 ) -> Result<()> {
     let expected = format!("expected {cmd} V(node)=value");
     // Split V(node) into V and (node) just as the solver reader does.
@@ -258,16 +270,7 @@ pub(super) fn assignments(
         if tail[..end].contains(&"=") {
             return Err(format!("{expected}, unexpected '=' in value for V({node})").into());
         }
-        let draw = key.named(&format!("v({node})"));
-        let rhs = tail[..end].join(" ");
-        // Keep the existing per-group statistical draw keys for .ic.
-        let volts = if cmd == ".ic" && statistical_expression(&rhs) {
-            group_values(&rhs, env, draw).and_then(|s| value(&s, env, draw))
-        } else {
-            value(&rhs, env, draw)
-        }
-        .map_err(|e| format!("invalid {cmd} value for V({node}): {e}"))?;
-        visit(&node, volts)?;
+        visit(&node, tail[..end].join(" "))?;
         rest = &tail[end..];
         if rest.is_empty() {
             return Ok(());

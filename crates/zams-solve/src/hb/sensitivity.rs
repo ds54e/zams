@@ -314,12 +314,12 @@ impl Circuit {
         for (_, device) in &self.core.sens_devices {
             sampled |= matches!(
                 device,
-                Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(_)
+                Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(..)
             );
             columns = columns.saturating_add(match device {
                 Device::Diode { .. } => 5,
                 Device::Source { .. } => 3,
-                Device::Osdi(_) | Device::Mos1(_) | Device::Switch(_) => 2,
+                Device::Osdi(_) | Device::Mos1(..) | Device::Switch(_) => 2,
                 _ => 1,
             });
         }
@@ -478,7 +478,7 @@ impl Circuit {
                         }
                     }
                 }
-                Device::Mos1(ref mos) if columns.axes.is_none() => {
+                Device::Mos1(ref mos, _) if columns.axes.is_none() => {
                     let rows = mos.terminals.map(|n| self.residual_row(n));
                     for (axis, nominal, partial) in mos.geometry_partials() {
                         let label = format!("{name}.{axis}");

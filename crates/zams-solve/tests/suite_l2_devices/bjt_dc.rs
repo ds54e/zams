@@ -183,12 +183,13 @@ fn q_cards_match_gummel_poon_terminal_currents() -> Result<()> {
 #[test]
 fn strict_q_model_cards_and_scoped_models() -> Result<()> {
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
-        for key in [
-            "KF", "AF", "XCJC", "ITF", "VTF", "XTF", "RCO", "VO", "PTF", "TYPO",
-        ] {
-            let e = build(&format!("* bad\n.model bad PNP({key}=0)\nQ1 c b e 0 bad"))
-                .err()
-                .unwrap();
+        build("* supported\n.model q PNP(KF=1p AF=1.2 XCJC=.5 ITF=1m VTF=3 XTF=2 PTF=0)\nQ1 c b e 0 q")?;
+        for (key, value) in [("RCO", 0), ("VO", 0), ("PTF", 1), ("TYPO", 0)] {
+            let e = build(&format!(
+                "* bad\n.model bad PNP({key}={value})\nQ1 c b e 0 bad"
+            ))
+            .err()
+            .unwrap();
             let msg = e.to_string().to_ascii_lowercase();
             assert!(
                 msg.contains("unsupported") && msg.contains(&key.to_ascii_lowercase()),
@@ -196,6 +197,7 @@ fn strict_q_model_cards_and_scoped_models() -> Result<()> {
             );
         }
         for params in [
+            "XCJC=1.1",
             "TNOM=-273.15",
             "LEVEL=2",
             "RC=-1",
@@ -302,7 +304,9 @@ fn q_area_scales_currents_and_charges_in_both_readers() -> Result<()> {
             "sub dut {scale}",
         ] {
             let (dc, ac) = measure(instance)?;
-            close(dc, 2.5 * unit_dc, 1e-12);
+            // The BC and collector-substrate shunts are independent of AREA.
+            let leakage = -1e-12 * (1. - 0.69 + 1.);
+            close(dc - leakage, 2.5 * (unit_dc - leakage), 1e-12);
             close(ac.im, 2.5 * unit_ac.im, 1e-14);
         }
         for area in ["0", "-1", "missing"] {
@@ -311,9 +315,10 @@ fn q_area_scales_currents_and_charges_in_both_readers() -> Result<()> {
     }
     let c = spice("* scoped area\nVC c 0 1\nVD d 0 1\nVB b 0 .65\n.subckt cell c b scale=1\nQ1 c b 0 local {scale}\n.model local NPN(IS=1f)\n.ends\nX1 c b cell\nX2 d b cell scale=3")?;
     let x = c.dc(0., &Backend::Auto)?;
+    let leakage = -1e-12 * (1. - 0.65 + 1.);
     close(
-        x[c.branch("vd").unwrap().0],
-        3. * x[c.branch("vc").unwrap().0],
+        x[c.branch("vd").unwrap().0] - leakage,
+        3. * (x[c.branch("vc").unwrap().0] - leakage),
         1e-12,
     );
     // An override can make a lexically valid model name numeric in one instance.
@@ -455,9 +460,12 @@ fn explicit_substrate_wins_when_model_is_also_an_area_parameter() -> Result<()> 
         assert!(x[c.branch("vc").unwrap().0] > 1e-7);
         let three = build(&deck.replace("(c b 0 sub) pm", "(c b 0) pm 2"))?;
         let y = three.dc(0., &Backend::Auto)?;
-        assert!(
-            (y[three.branch("vc").unwrap().0] / x[c.branch("vc").unwrap().0] - 2.).abs() < 1e-8
-        );
+        // The lateral PNP substrate connects to base. Only the BC shunt
+        // contributes to collector current, once for either area.
+        let leakage = 1e-12 * (1. - 0.6);
+        let unit = x[c.branch("vc").unwrap().0] - leakage;
+        let double = y[three.branch("vc").unwrap().0] - leakage;
+        assert!((double / unit - 2.).abs() < 1e-8);
     }
     Ok(())
 }
@@ -791,6 +799,25 @@ fn irb_scales_implicit_minimum_base_resistance_with_trm() -> Result<()> {
             let actual = run(1)?;
             close(actual, gx, gx * 2e-5);
             assert_eq!(actual.to_bits(), run(20)?.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bjt_junction_gmin_scales_only_with_parallel_copies() -> Result<()> {
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        for (area, copies) in [(1., 1.), (10., 1.), (1., 10.), (10., 10.), (0.5, 0.5)] {
+            let c = build(&format!(
+                "* reverse bias
+Vc c 0 1
+Q1 c 0 0 qm {area} m={copies}
+.model qm npn(is=1e-22)
+.options gmin=1u"
+            ))?;
+            let bias = c.dc(0., &Backend::Auto)?;
+            // ngspice-47 has two grounded collector junctions at 1 V.
+            close(bias[c.branch("vc").unwrap().0], -2e-6 * copies, 1e-15);
         }
     }
     Ok(())

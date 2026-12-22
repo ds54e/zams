@@ -122,7 +122,10 @@ Nload out 0 load"
                 }
                 Ok(trace)
             };
-            assert_eq!(run(1)?, run(4)?, "{corner} at {temp} C");
+            let expected = run(1)?;
+            for workers in [4, 8] {
+                assert_eq!(expected, run(workers)?, "{corner} at {temp} C, {workers}T");
+            }
         }
     }
     Ok(())
@@ -205,7 +208,10 @@ Iin 0 out PWL(0 0 1n 0.25 8n 0.25)
             trace.extend(tail);
             Ok(trace)
         };
-        same_trace(&run(1)?, &run(4)?, name);
+        let expected = run(1)?;
+        for workers in [4, 8] {
+            same_trace(&expected, &run(workers)?, name);
+        }
     }
     Ok(())
 }
@@ -275,7 +281,10 @@ fn failed_native_trial_and_accepted_state_replay_1t_4t_zero_ulp() -> Result<()> 
         same_trace(&clean, &advance(&mut sim)?, "failed trial replay");
         Ok(clean)
     };
-    same_trace(&run(1)?, &run(4)?, "accepted state");
+    let expected = run(1)?;
+    for workers in [4, 8] {
+        same_trace(&expected, &run(workers)?, "accepted state");
+    }
     Ok(())
 }
 
@@ -339,7 +348,7 @@ fn parallel_instances_and_folded_conductance_are_bit_exact() -> Result<()> {
     };
     let folded = run(1, 1)?;
     for copies in [2, 256, 1024] {
-        for workers in [1, 4] {
+        for workers in [1, 4, 8] {
             assert_eq!(
                 run(copies, workers)?,
                 folded,
@@ -518,8 +527,38 @@ Vg g 0 DC 1 AC 1
             Ok(trace)
         };
         let folded = run(1, 1)?;
-        for workers in [1, 4] {
+        for workers in [1, 4, 8] {
             assert_eq!(run(2, workers)?, folded, "{temp} C at {workers}T");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_path_seed_survives_shared_templates_and_worker_replay() -> Result<()> {
+    let lib = compat(&["-DSEED_PROBE"]);
+    let mut deck = parse_spice_str(
+        "seeds\n.model rm resistor\nV1 p 0 1\nN1 p 0 rm\nN2 p 0 rm\n.end",
+        None,
+    )?;
+    deck.libraries.push(lib);
+    let mut expected = Vec::new();
+    for workers in [1, 4, 8] {
+        let c = circuit(&deck, workers)?;
+        for instance in [c.worker_clone()?, c] {
+            let x = instance.dc(0., &Backend::Auto)?;
+            let mut observed = bits(&x);
+            for i in 0..2 {
+                let [seed] = instance.dc_opvars(i, &x, ["current"])?;
+                let seed = seed.unwrap();
+                assert_ne!(seed, 0.);
+                observed.push(seed.to_bits());
+            }
+            assert_ne!(observed[x.len()], observed[x.len() + 1]);
+            if expected.is_empty() {
+                expected.clone_from(&observed);
+            }
+            assert_eq!(observed, expected);
         }
     }
     Ok(())

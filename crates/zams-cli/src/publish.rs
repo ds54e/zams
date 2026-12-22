@@ -4,7 +4,7 @@
 use std::{
     fs::{self, File},
     io::{self, ErrorKind, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -34,7 +34,7 @@ fn copy_new(staged: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// Claim a fresh name without ever truncating an existing destination.
-pub(crate) fn create_no_clobber(staged: &Path, dest: &Path) -> io::Result<()> {
+pub fn create_no_clobber(staged: &Path, dest: &Path) -> io::Result<()> {
     match fs::hard_link(staged, dest) {
         Err(e) if cannot_link(&e) => copy_new(staged, dest),
         result => result,
@@ -47,9 +47,10 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(crate) fn check_pointer(current: &Path) -> io::Result<()> {
+/// Return whether a regular file exists, rejecting links and special files.
+pub(crate) fn check_pointer(current: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(current) {
-        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(meta) if meta.is_file() => Ok(true),
         Ok(_) => Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!(
@@ -57,15 +58,31 @@ pub(crate) fn check_pointer(current: &Path) -> io::Result<()> {
                 current.display()
             ),
         )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
+/// Use the on-disk spelling for existing files and resolve the parent for new ones.
+pub fn regular_output_path(path: &Path) -> io::Result<PathBuf> {
+    if check_pointer(path)? {
+        return path.canonicalize();
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing output filename"))?;
+    Ok(parent(path).canonicalize()?.join(name))
+}
+
+/// Recheck at publication, since a simulation may run long after preflight.
+pub fn replace_regular(staged: &Path, dest: &Path) -> io::Result<()> {
+    check_pointer(dest)?;
+    fs::rename(staged, dest)
+}
+
 /// The old pointer may be unreadable or name a retired generation.
 pub(crate) fn repair_pointer(next: &Path, current: &Path) -> io::Result<()> {
-    check_pointer(current)?;
-    fs::rename(next, current)?;
+    replace_regular(next, current)?;
     #[cfg(unix)]
     File::open(parent(current))?.sync_all()?;
     Ok(())
@@ -91,12 +108,33 @@ pub(crate) fn write_atomic_synced(dest: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/test_dir.rs"]
-mod test_dir;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir;
+
+    #[test]
+    fn regular_output_resolves_existing_and_new_names() {
+        let dir = test_dir::create("publish");
+        let dest = dir.join("report");
+        assert_eq!(
+            regular_output_path(&dest).unwrap(),
+            dir.canonicalize().unwrap().join("report")
+        );
+        fs::write(&dest, b"old").unwrap();
+        assert_eq!(
+            regular_output_path(&dest).unwrap(),
+            dest.canonicalize().unwrap()
+        );
+        let alias = dir.join("REPORT");
+        if alias.is_file() {
+            assert_eq!(
+                regular_output_path(&alias).unwrap(),
+                alias.canonicalize().unwrap()
+            );
+        }
+        assert!(regular_output_path(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn link_and_copy_never_clobber() {

@@ -81,9 +81,14 @@ pn (out 0) pnoise start=0.1 stop=0.2 lin=1 flicker=yes"""
     pnoise = spice.replace(".hbnoise v(out) lin 2 0.1 0.2 flicker=yes", "")
     assert run(pnoise, "pnoise", "--engine", "hb", "--typed-vams", "noise.va") == run(
         spice, "hb", "--typed-vams", "noise.va")
+    # An unfiltered resistor has unbounded sampled white noise. Keep its
+    # conductance without the thermal source to isolate the flicker aliases.
+    sampled = [*args, "--frequency", "0.1", "--readout", "sampled"]
+    run(spice, *sampled, error="direct white noise feedthrough")
+    noiseless = spice.replace("R1 out 0 1k", "G1 out 0 out 0 1m")
     # Strobing sees unit amplitude at each endpoint and folds all signed aliases.
-    row, = spectrum(spice, *args, "--frequency", "0.1", "--readout", "sampled")
-    expected = 256 * white + 1e-8 * sum(1/abs(0.1+k) for k in range(-128, 128))
+    row, = spectrum(noiseless, *sampled)
+    expected = 1e-8 * sum(1/abs(0.1+k) for k in range(-128, 128))
     assert math.isclose(row["output_psd"], expected, rel_tol=1e-10)
 
 

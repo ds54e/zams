@@ -19,21 +19,7 @@ pub(crate) use islands::address;
 mod map;
 mod ports;
 mod profile;
-// The library keeps publish crate-private. Share its implementation with
-// the binary, which only needs the create-only primitive.
-#[path = "publish.rs"]
-#[cfg_attr(
-    test,
-    allow(
-        clippy::duplicate_mod,
-        reason = "publish and binary integration tests share test_dir"
-    )
-)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "installer-only publication helpers")
-)]
-mod publish;
+use zams_cli::publish;
 mod recording;
 mod scalar;
 use scalar::ScalarSink;
@@ -399,6 +385,15 @@ fn harness(
         .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
         .replace("@READ_ARGS@", &read_args)
         .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
+        // Let $bitstoreal settle before a same-tick logic edge wakes the DUT.
+        .replace(
+            "@REAL_SETTLE@",
+            if !deliver.is_empty() && a != 0 {
+                "#0;"
+            } else {
+                ""
+            },
+        )
         .replace("@REAL_DELIVER@", &deliver)
         .replace("@TOP@", top)
         .replace("@CONNECTIONS@", &connections.named.join(", "))
@@ -1570,9 +1565,8 @@ pub(crate) fn read_project<T: ProjectInputs>(
     deck_flags: &Flags,
     mut load: impl FnMut(
         &str,
-        &Path,
+        crate::deck::Inputs,
         &Map,
-        bool,
         bool,
     ) -> Result<(T, Option<ViewConfig>, Option<NodeProbe>)>,
 ) -> Result<(Map, Vec<(String, T)>)> {
@@ -1581,8 +1575,18 @@ pub(crate) fn read_project<T: ProjectInputs>(
         let mut decks = BTreeMap::new();
         let paths = islands::paths(flags.get("--netlist"), dir, map, deck_flags)?;
         let needs_probe = needs_ie && paths.len() > 1;
+        let mut unmatched = deck_flags
+            .get("--set")
+            .filter(|_| !map.islands.is_empty())
+            .into_iter()
+            .flat_map(|s| s.split('\0'))
+            .filter_map(|s| s.split_once('='))
+            .filter(|(key, _)| !key.contains('.'))
+            .map(|(key, _)| key.trim().to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
         for (name, path) in paths {
-            let (input, config, has_node) = load(&name, &path, map, needs_ie, needs_probe)?;
+            let cards = islands::load_inputs(&name, &path, map, deck_flags, &mut unmatched)?;
+            let (input, config, has_node) = load(&name, cards, map, needs_probe)?;
             decks.insert(
                 name.clone(),
                 map::DeckBinding {
@@ -1598,6 +1602,9 @@ pub(crate) fn read_project<T: ProjectInputs>(
             );
             inputs.push((name, input));
         }
+        if let Some(name) = unmatched.first() {
+            return Err(format!("unknown --set parameter {name:?}").into());
+        }
         Ok(decks)
     })?;
     Ok((map, inputs))
@@ -1609,12 +1616,7 @@ fn standalone(flags: &Flags, include_dirs: &[PathBuf]) -> Result<(Map, Vec<(Stri
         flags,
         include_dirs,
         &deck_flags,
-        |island, path, map, needs_ie, needs_probe| {
-            if !needs_ie {
-                return Ok((crate::deck::load_cosim_deck(path, &deck_flags)?, None, None));
-            }
-            let (cards, rc) =
-                crate::deck::load_cosim_inputs(path, &deck_flags, false, Some("tran"))?;
+        |island, (cards, rc), map, needs_probe| {
             let plan = DeckPlan::new(&cards, &deck_flags, rc)?;
             if plan.template.point_count() != 1 {
                 return Err(
@@ -1947,16 +1949,17 @@ impl Session {
         };
         let Clock { quantum, mut vpi } = clock;
         if map.udn != 0 && map.controller.is_none() {
-            map.portable_udn |= matches!(
-                Backend::select(flags)?,
-                Backend::Sv(DigitalBackend::Icarus(_))
-            );
+            let backend = Backend::select(flags)?;
+            map.portable_udn |= matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
             // Native UDNs can still read as zero over VPI in Xezim 0.11.8.
             if !map.portable_udn
                 && flags.get("--sync").is_some_and(|s| s == "auto")
                 && quantum != Tick::Fs1
             {
                 vpi = false;
+            }
+            if vpi && matches!(backend, Backend::Sv(DigitalBackend::Xezim(_))) {
+                map.portable_udn = true;
             }
         }
         if map.adc.is_some() && mode == Mode::Sampled {
@@ -2522,8 +2525,26 @@ fn exchange(
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
     let mut answer = String::with_capacity(circuit.senses.len().max(21));
+    let mut xezim_revision = false;
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
+            // Compiled Xezim images print engine messages even in quiet
+            // mode. Only a git line immediately after the banner belongs
+            // to the engine. Pass arbitrary DUT bytes through unchanged.
+            if runner.xezim && whole_line {
+                let line = bytes.trim_ascii_end();
+                let revision = std::mem::take(&mut xezim_revision);
+                if line.starts_with(b"=== xezim ") && line.ends_with(b" ===") {
+                    xezim_revision = true;
+                    return Ok(());
+                }
+                if (revision && line.starts_with(b"git "))
+                    || (line.starts_with(b"Simulation finished at time ")
+                        && line.ends_with(b" ($finish called)"))
+                {
+                    return Ok(());
+                }
+            }
             if replay.is_some() {
                 // A single flipped bit in a replay tag can leave the peer
                 // waiting for stdin. Check the original bytes, never a tail.
@@ -2935,6 +2956,7 @@ fn exchange(
         .into());
     }
     profile.switch(Phase::GridSealRecord);
+    circuit.bridge.solver_mut().finish_transient()?;
     let scalars = TrialResult {
         counters: starts.map(|starts| {
             let mut counts = PhaseCounters::default();
@@ -2962,7 +2984,10 @@ fn exchange(
             recording.files.take().unwrap().publish()?;
         }
     }
-    profile.report(out)?;
+    let lte_rejections = (0..decks.len())
+        .map(|i| circuit.bridge.solver().group(i).unwrap().stats.lte_rejected)
+        .sum();
+    profile.report(out, lte_rejections)?;
     if map.udn != 0 {
         let mut audit = zams_solve::Conservation::default();
         for i in 0..decks.len() {

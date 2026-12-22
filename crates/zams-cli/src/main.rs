@@ -4,6 +4,7 @@ mod cards;
 mod check;
 mod check_bin;
 mod cli_support;
+mod compat;
 mod compile;
 mod cosim;
 mod deck;
@@ -26,8 +27,12 @@ mod limits;
 mod measure;
 mod mtline;
 mod native;
+#[cfg(test)]
+#[path = "../tests/support/parser_cases.rs"]
+mod parser_cases;
 mod pdk;
 mod periodic;
+mod probe_core;
 mod pvt;
 mod rc;
 mod result_envelope;
@@ -59,12 +64,29 @@ fn run() -> Result<ExitCode> {
     let mut args = env_compat::arguments().map_err(|message| {
         // Empty operands are rejected before the command parser sees them.
         let mut args = env::args_os().skip(1);
-        if args.next().is_some_and(|cmd| cmd == "mc") && args.any(|arg| arg == "--min-yield") {
-            usage_error(format!("mc --min-yield: {message}").into())
-        } else {
-            message.into()
+        match args.next().as_deref().and_then(|cmd| cmd.to_str()) {
+            Some("mc") if args.any(|arg| arg == "--min-yield") => {
+                usage_error(format!("mc --min-yield: {message}").into())
+            }
+            Some("pdk") if args.next().is_some_and(|sub| sub == "doctor") => {
+                // Path validation can fail before doctor gets to parse its flags.
+                if args.any(|arg| arg == "--format") && args.next().is_some_and(|v| v == "json") {
+                    pdk::doctor_error_json(
+                        &message,
+                        "Check arguments and absolute path overrides, then rerun zams pdk doctor.",
+                    );
+                }
+                message.into()
+            }
+            _ => message.into(),
         }
     })?;
+    if let [cmd, path, digest] = args.as_slice() {
+        if cmd == "__pdk-probe" {
+            pdk::probe(std::path::Path::new(path), digest)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     if matches!(args.as_slice(), [cmd, flag, topic]
         if cmd == "cosim" && help::is_help(flag) && topic == "map")
     {
@@ -75,6 +97,11 @@ fn run() -> Result<ExitCode> {
         return batch_plan::run(&args);
     }
     help::normalize(&mut args)?;
+    if let [cmd, rest @ ..] = args.as_slice() {
+        if cmd == "compat" {
+            return compat::run(rest);
+        }
+    }
     if let [cmd, sub, rest @ ..] = args.as_slice() {
         if cmd == "pdk" && sub == "install" {
             if rest.iter().any(|arg| help::is_help(arg)) {
@@ -149,7 +176,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         }
         Some("pdk") if args.as_slice() == ["--help"] => {
             println!(
-                "Usage: zams pdk install|compile|check-bin|rc|doctor|inspect [OPTIONS]\n{}",
+                "Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]\n{}",
                 help::INSTALL
             );
             Ok(())

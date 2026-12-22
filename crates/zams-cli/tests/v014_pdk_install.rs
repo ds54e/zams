@@ -9,6 +9,8 @@ use zams_cli::pdk_install::{
     sha256_bytes, sha256_file, OsdiBundleManifest,
 };
 
+#[path = "support/engine_bundle.rs"]
+mod engine_bundle;
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod native;
 #[path = "support/test_dir.rs"]
@@ -41,6 +43,13 @@ impl Fixture {
         fixture
     }
 
+    fn native() -> Self {
+        let f = Self::new();
+        engine_bundle::populate(&f.src.join("osdi"));
+        f.write_manifest();
+        f
+    }
+
     fn write_manifest(&self) {
         let entries = MODELS.map(|model| {
             let digest = sha256_file(&self.src.join("osdi").join(model)).unwrap();
@@ -49,7 +58,8 @@ impl Fixture {
         fs::write(
             self.src.join("manifest.json"),
             format!(
-                r#"{{"schema":"zams.osdi-bundle/1", "target":"linux-x86_64", "entries":[{}]}}"#,
+                r#"{{"schema":"zams.osdi-bundle/1", "target":"{}", "entries":[{}]}}"#,
+                engine_bundle::host(),
                 entries.join(",")
             ),
         )
@@ -128,7 +138,8 @@ fn strict_schema_models_digests_and_portable_paths() {
     let f = Fixture::new();
     let src = fs::read_to_string(f.src.join("manifest.json")).unwrap();
     for target in ["linux-x86_64", "linux-aarch64", "windows-x86_64"] {
-        let parsed = OsdiBundleManifest::parse(&src.replace("linux-x86_64", target)).unwrap();
+        let parsed =
+            OsdiBundleManifest::parse(&src.replace(&engine_bundle::host(), target)).unwrap();
         assert_eq!(parsed.target, target);
         assert_eq!(parsed.entries.len(), 3);
     }
@@ -149,7 +160,7 @@ fn strict_schema_models_digests_and_portable_paths() {
         src.replace("bsim3v3.osdi", "NOTICE"),
         src.replace("]}", &format!(",{license},{license}]}}")),
         src.replace("bundle/1", "bundle/2"),
-        src.replace("linux-x86_64", "linux-x86"),
+        src.replace(&engine_bundle::host(), "linux-x86"),
         src.replace("bsim3v3.osdi", "bsim4_ecl.osdi"),
         src.replacen("psp103.osdi", "other.osdi", 1),
         src.replace(&digest, &digest[..63]),
@@ -172,18 +183,11 @@ fn strict_schema_models_digests_and_portable_paths() {
 
 #[test]
 fn python_packager_round_trip_through_cli() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::native();
     for name in MODELS {
         fs::rename(f.src.join("osdi").join(name), f.src.join(name)).unwrap();
     }
-    let engine = native::build_dir().join("bsim4_ecl.osdi");
-    // The release packager checks the dynamic export table, even for fixtures.
-    native::compile(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk/router_model.c"),
-        &engine,
-        &["-DMOCK_BATCH", r#"-DMODEL_NAME="bsim4_ecl""#],
-    );
-    fs::copy(engine, f.src.join("bsim4_ecl.osdi")).unwrap();
+    let target = engine_bundle::host();
     fs::write(f.src.join("LICENSE"), "Fixture license").unwrap();
     fs::write(f.src.join("NOTICE"), "Fixture notice").unwrap();
     let dist = f.root.join("dist");
@@ -198,19 +202,18 @@ fn python_packager_round_trip_through_cli() {
             "--version",
             "v0.14.0",
             "--target",
-            "linux-x86_64",
+            &target,
             "--verify-reproducible",
         ])
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    f.archive = dist.join("zams-osdi-bundle-v0.14.0-linux-x86_64.tar.gz");
+    f.archive = dist.join(format!("zams-osdi-bundle-v0.14.0-{target}.tar.gz"));
     let receipt = fs::read_to_string(f.archive.with_extension("gz.sha256")).unwrap();
     let digest = receipt.split_whitespace().next().unwrap();
     assert_eq!(digest, sha256_file(&f.archive).unwrap());
     let install = || {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .args(["pdk", "install"])
+        f.cli(&["pdk", "install"])
             .args(f.install_args(digest))
             .output()
             .unwrap()
@@ -242,10 +245,16 @@ fn python_packager_round_trip_through_cli() {
     assert!(install().status.success());
     let alias = root.join("osdi/psp103.osdi");
     fs::remove_file(&alias).unwrap();
-    fs::write(&alias, b"\0fixture PSP103.osdi").unwrap();
+    let mut bytes = fs::read(f.src.join("psp103.osdi")).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&alias, bytes).unwrap();
     let result = install();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(current_bundle_dir(&f.dest).unwrap(), root);
+    assert_eq!(
+        sha256_file(&alias).unwrap(),
+        sha256_file(&f.src.join("psp103.osdi")).unwrap()
+    );
 
     // A fresh archive checksum must not mask bad member hashes or lengths.
     f.archive = f.root.join("bundle.tar.gz");
@@ -303,7 +312,8 @@ fn archive_round_trip_failed_updates_and_atomic_switch() {
     );
     assert_eq!(current_bundle_dir(&f.dest).unwrap(), first);
     assert_eq!(fs::read(first.join(psp)).unwrap(), b"\0fixture psp103.osdi");
-    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 2);
+    assert!(f.dest.join(".install.lock").is_file());
+    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 3);
 
     f.write_manifest();
     let second = install_bundle_from_archive(&f.archive, &f.pack(), &f.dest).unwrap();
@@ -435,7 +445,7 @@ fn refuses_archive_symlinks_and_linked_models() {
 
 #[test]
 fn install_options_require_one_source_and_a_digest() {
-    let f = Fixture::new();
+    let f = Fixture::native();
     let digest = f.pack();
     let args = f.install_args(&digest);
     for bad in [
@@ -457,7 +467,7 @@ fn install_options_require_one_source_and_a_digest() {
         );
     }
     assert!(!f.dest.exists());
-    assert_eq!(run_install(&args), ExitCode::SUCCESS);
+    success(f.cli(&["pdk", "install"]).args(args));
     assert_eq!(current_bundle_dir(&f.dest).unwrap(), f.dest.join(digest));
 }
 
@@ -567,7 +577,7 @@ fn success(command: &mut Command) -> String {
 
 #[test]
 fn cold_home_discovers_archive_and_ignores_relative_xdg_homes() {
-    let f = Fixture::new();
+    let f = Fixture::native();
     let digest = f.pack();
     let root = f.root.join(".local/share").join("zams/osdi");
     let bundle = root.join(&digest);
@@ -629,7 +639,7 @@ fn relative_zams_overrides_fail_before_publication() {
 
 #[test]
 fn reinstall_repairs_empty_malformed_and_dangling_pointers() {
-    let f = Fixture::new();
+    let f = Fixture::native();
     let digest = f.pack();
     let root = f.root.join(".local/share").join("zams/osdi");
     fs::create_dir_all(&root).unwrap();
@@ -648,7 +658,7 @@ mod executable;
 #[cfg(unix)]
 #[test]
 fn cold_archive_binds_native_engine_and_selects_generation_compiler() {
-    let f = Fixture::new();
+    let f = Fixture::native();
     let file = f.mock_bsim();
     let digest = f.pack();
     success(&mut f.archive_command(&digest));
@@ -691,8 +701,8 @@ fn cold_archive_binds_native_engine_and_selects_generation_compiler() {
 #[cfg(unix)]
 #[test]
 fn installing_cards_does_not_pin_an_obsolete_archive_engine() {
-    let f = Fixture::new();
-    let engine = f.mock_bsim();
+    let f = Fixture::native();
+    f.mock_bsim();
     let first = f.pack();
     success(&mut f.archive_command(&first));
     let cards = f.root.join("cards");
@@ -703,10 +713,10 @@ fn installing_cards_does_not_pin_an_obsolete_archive_engine() {
     )
     .unwrap();
     success(f.cli(&["pdk", "install", "gf180mcu", "--from"]).arg(cards));
-    // Distinct bytes in the second generation, with the same descriptor.
-    let mut bytes = fs::read(&engine).unwrap();
-    bytes.extend_from_slice(b"second");
-    fs::write(&engine, bytes).unwrap();
+    // Switch to the batch-enabled fixture with the same descriptor. Editing
+    // an already signed Mach-O image would invalidate its signature.
+    engine_bundle::populate(&f.src.join("osdi"));
+    let engine = f.src.join("osdi/bsim4_ecl.osdi");
     f.write_manifest();
     let second = f.pack();
     success(&mut f.archive_command(&second));

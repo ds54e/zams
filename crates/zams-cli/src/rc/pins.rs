@@ -1,6 +1,6 @@
 //! Bind extraction terminals while the deck still has per-instance connections.
 //! Rewriting a subcircuit call leaves other calls to the same cell independent.
-use super::Network;
+use super::{literal, Network};
 use crate::{
     cards::split,
     devices::{laplace, poly, table},
@@ -11,8 +11,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zams_solve::{escape_spice_name, SpiceLine};
 
-// Prefer the declared divider over literal dots or slashes within a
-// component. Also accept legacy slash paths and already qualified names.
+// Prefer the declared separator, then accept legacy slash paths.
 fn path_divider(name: &str, divider: char) -> Option<char> {
     if name.contains(divider) {
         Some(divider)
@@ -21,16 +20,23 @@ fn path_divider(name: &str, divider: char) -> Option<char> {
     }
 }
 
+fn component(name: &str, divider: char) -> Cow<'_, str> {
+    match literal(name, divider) {
+        Cow::Borrowed(name) => escape_spice_name(name),
+        Cow::Owned(name) => escape_spice_name(&name).into_owned().into(),
+    }
+}
+
 fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
     let Some(separator) = path_divider(name, divider) else {
-        return name.into();
+        return literal(name, divider);
     };
     let mut path = String::with_capacity(name.len());
     for (i, part) in name.split(separator).enumerate() {
         if i != 0 {
             path.push('.');
         }
-        path.push_str(&escape_spice_name(part));
+        path.push_str(&component(part, divider));
     }
     path.into()
 }
@@ -39,7 +45,7 @@ fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
 // as R.a or R%2ea is a single literal component, even at the root.
 fn instance_path<'a>(name: &'a str, divider: char, roots: &BTreeSet<String>) -> Cow<'a, str> {
     if !name.starts_with('x') {
-        return escape_spice_name(name);
+        return component(name, divider);
     }
     if name.contains(divider) {
         return hierarchy_path(name, divider);
@@ -49,7 +55,7 @@ fn instance_path<'a>(name: &'a str, divider: char, roots: &BTreeSet<String>) -> 
     if name.contains(['.', '/']) && !roots.contains(name) {
         return hierarchy_path(name, divider);
     }
-    escape_spice_name(name)
+    component(name, divider)
 }
 
 pub(super) struct Pin {
@@ -64,8 +70,8 @@ impl Pin {
     // In particular a lumped SPEF pin can alias that node directly.
     pub(super) fn internal_net(&self, divider: char) -> bool {
         fn root(name: &str, divider: char) -> Option<&str> {
-            let separator = path_divider(name, divider).unwrap_or('.');
-            name.split_once(separator).map(|(root, _)| root)
+            name.split_once(path_divider(name, divider).unwrap_or('.'))
+                .map(|(root, _)| root)
         }
         root(&self.net, divider)
             .is_some_and(|net| net.starts_with('x') && root(&self.instance, divider) == Some(net))
@@ -144,6 +150,12 @@ impl Network {
                         continue;
                     }
                 }
+            } else if let Some(&id) = self.names.get(&pin.net) {
+                // A branch may reach the original top-level net without an
+                // explicit *P. Use the same spelling as the deck terminals.
+                if mapping[id as usize] == Mapping::Raw {
+                    mapping[id as usize] = Mapping::Bound;
+                }
             }
             mapping[pin.node as usize] = Mapping::Bound;
         }
@@ -151,8 +163,11 @@ impl Network {
         // internal nodes without an *I card. Otherwise the entire port
         // spelling is one literal SPICE name, including dots and percent signs.
         let classify = |raw: &str, id: u32| match mapping[id as usize] {
-            Mapping::Raw if self.divider.is_some() && self.ports.contains(&id) => {
-                if raw.starts_with('x') && raw.contains(divider) {
+            Mapping::Raw if self.ports.contains(&id) => {
+                if raw.starts_with('x')
+                    && self.divider.is_some()
+                    && path_divider(raw, divider).is_some()
+                {
                     Mapping::Hierarchical
                 } else {
                     Mapping::Bound
@@ -161,10 +176,32 @@ impl Network {
             kind => kind,
         };
         for (raw, &id) in &self.names {
-            let name = match classify(raw, id) {
-                Mapping::Bound => escape_spice_name(raw),
-                Mapping::Hierarchical => hierarchy_path(raw, divider),
-                Mapping::Raw => continue,
+            let kind = classify(raw, id);
+            let flat = match literal(raw, divider) {
+                Cow::Borrowed(_) if kind == Mapping::Raw => continue,
+                Cow::Borrowed(name) => name,
+                Cow::Owned(mut name) => {
+                    // A child path already has its own dotted solver name.
+                    // If both spellings are flat, keep the unescaped deck
+                    // name and address the second node by its escaped key.
+                    if self
+                        .names
+                        .get(&name)
+                        .is_some_and(|&other| classify(&name, other) != Mapping::Hierarchical)
+                    {
+                        name = super::reduction::escape(raw, divider).into_owned();
+                    }
+                    self.literal_names.entry(id).or_insert(name).as_str()
+                }
+            };
+            let name = if kind == Mapping::Hierarchical {
+                hierarchy_path(raw, divider)
+            } else {
+                // Keep literal taps distinct from nested instance paths in both passes.
+                if kind == Mapping::Bound && zams_solve::spice_terminal_instance(flat).is_some() {
+                    self.flat_ports.push(flat.to_owned());
+                }
+                escape_spice_name(flat)
             };
             if let Cow::Owned(name) = name {
                 if self
@@ -180,8 +217,78 @@ impl Network {
         Ok(())
     }
 
-    pub(crate) fn has_pins(&self) -> bool {
-        !self.pins.is_empty()
+    // A root may be mentioned only as metadata or as a coupling endpoint.
+    // Only a conductive path keeps omitted deck pins on the extracted net.
+    pub(super) fn index_detached_roots(&mut self) {
+        let mut parent: Vec<u32> = (0..self.names.len() as u32).collect();
+        for (a, b) in self
+            .resistors
+            .iter()
+            .map(|&(a, b, _)| (a, b))
+            .chain(self.boundary_shorts.iter().copied())
+        {
+            let a = super::find(&mut parent, a);
+            let b = super::find(&mut parent, b);
+            parent[a as usize] = b;
+        }
+        let divider = self.divider.unwrap_or('/');
+        for pin in &self.pins {
+            if crate::front::is_spice_ground(&pin.net)
+                || self.dspf_ground.as_ref() == Some(&pin.net)
+            {
+                continue;
+            }
+            if self.names.get(&pin.net).is_some_and(|&root| {
+                super::find(&mut parent, root) == super::find(&mut parent, pin.node)
+            }) {
+                continue;
+            }
+            let root = if pin.internal_net(divider) {
+                hierarchy_path(&pin.net, divider)
+            } else {
+                component(&pin.net, divider)
+            };
+            self.detached.insert(root.into_owned());
+        }
+    }
+
+    // Check flattened terminals before TICER or device folding can hide a
+    // stranded pin. Bound child formals already point at their actual taps.
+    pub(crate) fn check_connections(&self, deck: &zams_solve::SpiceDeck) -> Result<()> {
+        if self.detached.is_empty() {
+            return Ok(());
+        }
+        for e in deck.elements() {
+            for (index, node) in e.nodes.iter().enumerate() {
+                if self.detached.contains(node) {
+                    return Err(format!(
+                        "unmapped deck pin {}:{} on extracted net {}: list all pins or connect the net root to the extracted resistance network",
+                        crate::spice_spelling(&e.name), index + 1, crate::spice_spelling(node)
+                    ).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The CLI stamps additional devices outside the solver's flat deck.
+    pub(crate) fn check_remaining_nodes(&self, builder: &zams_solve::CircuitBuilder) -> Result<()> {
+        if let Some(net) = self
+            .detached
+            .iter()
+            .find(|net| builder.existing_node(net).is_some())
+        {
+            return Err(format!(
+                "unmapped deck terminal on extracted net {}",
+                crate::spice_spelling(net)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_binding(&self) -> bool {
+        !self.pins.is_empty() || !self.flat_ports.is_empty()
     }
 
     pub(crate) fn pin_bindings(&self, lines: &[&SpiceLine]) -> PinBindings<'_> {
@@ -410,7 +517,8 @@ impl PinBindings<'_> {
         let divider = self.divider;
         let mut replacements = BTreeMap::new();
         for pin in bindings {
-            let term = pin.terminal.as_str();
+            let term = literal(&pin.terminal, divider);
+            let term = term.as_ref();
             let index = if let Some(formal) = formals {
                 let mut matches = formal.iter().enumerate().filter(|(_, n)| *n == term);
                 let first = matches.next().map(|(i, _)| i);
@@ -439,6 +547,7 @@ impl PinBindings<'_> {
             .ok_or_else(|| format!("unknown extraction pin {instance}:{term}"))?;
             let actual = terminals.get(index).ok_or("missing deck terminal")?;
             let new = self.names[pin.node as usize];
+            let net = literal(&pin.net, divider);
             let ground = |s: &str| {
                 s == "0"
                     || s.eq_ignore_ascii_case("gnd")
@@ -446,19 +555,19 @@ impl PinBindings<'_> {
             };
             let connected = resolve(actual);
             if !(connected == hierarchy_path(&pin.net, divider)
-                || connected == escape_spice_name(&pin.net)
+                || connected == escape_spice_name(&net)
                 || connected == escape_spice_name(new)
                 || (ground(&connected) && ground(&pin.net)))
             {
                 let error = format!(
                     "extraction pin {instance}:{term} belongs to {}, deck connects {connected}",
-                    pin.net
+                    net
                 );
                 // A selected .global can follow the call that uses it.
-                if path.is_empty() || !actual.eq_ignore_ascii_case(&pin.net) {
+                if path.is_empty() || !actual.eq_ignore_ascii_case(&net) {
                     return Err(error.into());
                 }
-                self.pending_globals.insert(pin.net.clone(), error);
+                self.pending_globals.insert(net.to_string(), error);
             }
             let start = (actual.as_ptr() as usize)
                 .checked_sub(line.text.as_ptr() as usize)
@@ -468,7 +577,7 @@ impl PinBindings<'_> {
                         .is_some_and(|s| !actual.is_empty() && s.starts_with(*actual))
                 })
                 .ok_or_else(|| format!("invalid deck terminal for {instance}:{term}"))?;
-            let replacement = if pin.internal_net(divider) && new == pin.net {
+            let replacement = if pin.internal_net(divider) && new == net {
                 actual.to_string()
             } else if path.is_empty() {
                 new.to_owned()

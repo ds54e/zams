@@ -464,6 +464,9 @@ impl Circuit {
     }
 
     fn hb_validate_devices(&self) -> Result<()> {
+        if self.core.osdi_absdelay {
+            return Err(error("OSDI absdelay is unsupported in harmonic balance"));
+        }
         if self.tral.is_some() {
             return Err(error("harmonic balance does not support TRAL"));
         }
@@ -495,11 +498,7 @@ impl Circuit {
         if !circuit.osdi_periodic_memoryless() {
             return Err(error("harmonic balance requires memoryless OSDI instances"));
         }
-        for ((_, _, s), dc) in Arc::make_mut(&mut circuit.core)
-            .sources
-            .iter_mut()
-            .zip(bias)
-        {
+        for ((_, _, s), dc) in circuit.edit_sources().iter_mut().zip(bias) {
             *s = Source::Dc(dc);
         }
         Ok(circuit)
@@ -526,7 +525,7 @@ impl Circuit {
                 }
             }
         }
-        for (_, _, source) in &mut Arc::make_mut(&mut self.core).sources {
+        for (_, _, source) in self.edit_sources() {
             *source = Source::Dc(0.);
         }
         dc_drive
@@ -785,8 +784,31 @@ impl DrivenSystem {
         rtol: f64,
     ) -> Result<bool> {
         let mut balanced = true;
-        for (bin, _) in self.system.drives(x.len()) {
-            balanced &= self.balance_bin(bin, &x[bin], amplitude, &mut residual[bin], rtol)?;
+        let mut drives = self.system.drives(x.len()).peekable();
+        for (bin, tone) in x.iter().enumerate().skip(1) {
+            if drives.next_if(|&(h, _)| h == bin).is_some() {
+                balanced &= self.balance_bin(bin, tone, amplitude, &mut residual[bin], rtol)?;
+                continue;
+            }
+            // Transforming a large bias plus a tiny tone can leave spurious
+            // voltage residuals in unforced bins. They dominate the line
+            // search after preconditioning, masking real KCL corrections.
+            // Evaluate linear rows directly here too, retaining the usual
+            // sampling floor for the unforced convergence test.
+            let block = &mut residual[bin];
+            for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
+                if linear {
+                    block[row] = linear_harmonic_balance(
+                        &self.jacobian, row, self.system.omega * bin as f64, tone,
+                        (Z::default(), 0.),
+                    ).0;
+                }
+            }
+            for &(row, col, gain) in &self.system.waves[bin] {
+                if self.devices.linear_rows.get(row) == Some(&true) {
+                    block[row] += gain * tone[col];
+                }
+            }
         }
         Ok(balanced)
     }

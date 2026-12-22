@@ -469,7 +469,7 @@ fn fit_core(
             }
             direct.push(x.iter().zip(&at_dc).fold(offset, |d, (r, b)| d - r * b[0]));
         }
-        PassiveModel::realize(delays.clone(), direct, modes, through)
+        PassiveModel::realize(delays.clone(), direct, modes, through, Some(&dc))
     };
     let model = solve(false);
     if through.is_some() && model.is_err() {

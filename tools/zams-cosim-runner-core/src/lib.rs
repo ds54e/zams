@@ -191,6 +191,12 @@ impl<'a> Edges<'a> {
         false
     }
 
+    /// The trigger can fire on an unknown level even though an HDL
+    /// conditional testing that level does not take its true branch.
+    pub fn unknown(&self, pin: usize) -> bool {
+        self.scalar_trigger(pin) && matches!(self.after.scalar(pin), LogicBit::X | LogicBit::Z)
+    }
+
     pub fn edge(&self, pin: usize) -> Option<SignalEdge> {
         if !self.scalar_trigger(pin) {
             return None;

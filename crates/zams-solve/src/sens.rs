@@ -70,7 +70,7 @@ pub struct SensitivityPoint {
 
 #[derive(Clone, Debug)]
 pub(super) enum Device {
-    Resistor(usize),
+    Resistor(usize, f64, f64),
     DiodeSeries(usize, f64),
     Capacitor(usize),
     Inductor(usize),
@@ -84,7 +84,10 @@ pub(super) enum Device {
         cap: DiodeCapacitance,
     },
     Switch(usize),
-    Mos1(std::sync::Arc<crate::Mos1>),
+    Mos1(
+        std::sync::Arc<crate::Mos1>,
+        Option<std::sync::Arc<crate::device::MeyerGate>>,
+    ),
     Osdi(usize),
     Gain {
         rows: Pair,
@@ -136,6 +139,31 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    /// Restore card values for resistors reduced to scalar stamps by a front end.
+    pub fn set_resistor_nominals(
+        &mut self,
+        values: &std::collections::BTreeMap<String, (f64, f64)>,
+    ) {
+        if values.is_empty() {
+            return;
+        }
+        for (name, device) in &mut self.sens_devices {
+            if let Device::Resistor(_, nominal, scale) = device {
+                if let Some(&(v, factor)) = values.get(name) {
+                    *nominal = v;
+                    *scale = factor;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_sens_resistor(&mut self, name: &str, nominal: f64, scale: f64) {
+        self.sens_devices.push((
+            name.into(),
+            Device::Resistor(self.resistors.len() - 1, nominal, scale),
+        ));
+    }
+
     pub(crate) fn record_sens_primitive(
         &mut self,
         name: &str,
@@ -143,7 +171,7 @@ impl CircuitBuilder {
         polar: Option<(f64, f64)>,
     ) {
         let device = match kind {
-            'r' => Device::Resistor(self.resistors.len() - 1),
+            'r' => return self.record_sens_resistor(name, self.resistors.last().unwrap().2, 1.),
             'c' => Device::Capacitor(self.capacitors.len() - 1),
             'l' => Device::Inductor(self.inductors.len() - 1),
             's' | 'w' => Device::Switch(self.switches.len() - 1),
@@ -353,6 +381,26 @@ impl Partials {
         });
     }
 
+    fn device_stamp(&mut self, param: usize, nodes: &[Node], stamp: &crate::LocalStamp, ac: bool) {
+        for (r, &row) in nodes.iter().enumerate() {
+            if row == GROUND {
+                continue;
+            }
+            if stamp.f[r] != 0. {
+                self.stamp(param, (row, GROUND), (GROUND, GROUND), -stamp.f[r], 0., 0.);
+            }
+            if ac {
+                for (k, &col) in nodes.iter().enumerate() {
+                    let i = r * nodes.len() + k;
+                    let (g, c) = (stamp.jf[i], stamp.jq[i]);
+                    if col != GROUND && (g != 0. || c != 0.) {
+                        self.stamp(param, (row, GROUND), (col, GROUND), 0., g, c);
+                    }
+                }
+            }
+        }
+    }
+
     fn resistance(
         &mut self,
         param: usize,
@@ -362,7 +410,7 @@ impl Partials {
         r: f64,
     ) -> Result<()> {
         let (name, nominal) = &self.labels[param];
-        if !(r > 0. && r.is_finite() && *nominal > 0. && nominal.is_finite()) {
+        if !(r != 0. && r.is_finite() && *nominal != 0. && nominal.is_finite()) {
             return Err(error(format!(
                 "invalid sensitivity resistance for {name} (nominal={nominal:e})"
             )));
@@ -880,7 +928,7 @@ impl Circuit {
         devices: impl Iterator<Item = &'a (String, Device)>,
     ) -> Result<Partials> {
         let devices = devices.filter(|(_, d)| match d {
-            Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(_) => false,
+            Device::Diode { .. } | Device::Osdi(_) | Device::Mos1(..) => false,
             // HB drives a SIN with its offset, independently of the OP bias.
             Device::Source { index, .. } => matches!(self.core.sources[*index].2, Source::Dc(_)),
             _ => true,
@@ -901,7 +949,7 @@ impl Circuit {
         let v = |p, n| voltage(bias, p) - voltage(bias, n);
         for (name, device) in devices {
             match *device {
-                Device::Mos1(ref mos) => {
+                Device::Mos1(ref mos, ref gate) => {
                     let mut local = Vec::new();
                     let mut stamp = crate::LocalStamp::default();
                     let mode = EvalMode {
@@ -911,39 +959,33 @@ impl Circuit {
                     for (axis, nominal, partial) in mos.geometry_partials() {
                         let j = parts.label(&format!("{name}.{axis}"), nominal);
                         super::evaluate(&partial, 0., bias, mode, &mut local, &mut stamp);
-                        for (r, row) in mos.terminals.into_iter().enumerate() {
-                            if row == GROUND {
-                                continue;
-                            }
-                            if stamp.f[r] != 0. {
-                                parts.stamp(j, (row, GROUND), ground, -stamp.f[r], 0., 0.);
-                            }
-                            if ac {
-                                for (k, col) in mos.terminals.into_iter().enumerate() {
-                                    let i = r * 4 + k;
-                                    let (g, c) = (stamp.jf[i], stamp.jq[i]);
-                                    if col != GROUND && (g != 0. || c != 0.) {
-                                        parts.stamp(j, (row, GROUND), (col, GROUND), 0., g, c);
-                                    }
-                                }
-                            }
+                        parts.device_stamp(j, &mos.terminals, &stamp, ac);
+                        if let Some(gate) = gate {
+                            gate.partial(axis, bias, &mut stamp);
+                            parts.device_stamp(j, &gate.nodes, &stamp, ac);
                         }
+                    }
+                    if let Some(gate) = gate {
+                        let j = parts.label(&format!("{name}.tox"), gate.oxide.tox);
+                        gate.partial("tox", bias, &mut stamp);
+                        parts.device_stamp(j, &gate.nodes, &stamp, ac);
                     }
                 }
                 Device::Osdi(i) => {
                     self.osdi_partials(i, self.geometry_stencils(i, name)?, bias, ac, &mut parts)?
                 }
-                Device::Resistor(i) | Device::DiodeSeries(i, _) => {
+                Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
                     let (p, n, r) = self.core.resistors[i];
-                    let area = match *device {
-                        Device::DiodeSeries(_, area) => area,
-                        _ => 1.,
+                    let (nominal, scale) = match *device {
+                        Device::DiodeSeries(_, area) => (r * area, 1. / area),
+                        Device::Resistor(_, value, scale) => (value, scale),
+                        _ => unreachable!(),
                     };
-                    let j = parts.label(name, r * area);
+                    let j = parts.label(name, nominal);
                     if let Some(&row) = self.core.resistor_branches.get(&i) {
-                        // Differentiate -I * RS / area in the KVL equation.
+                        // Differentiate -I * R_eff with respect to the card value.
                         let branch = (row, GROUND);
-                        parts.stamp(j, branch, branch, bias[row.0] / area, -1. / area, 0.);
+                        parts.stamp(j, branch, branch, bias[row.0] * scale, -scale, 0.);
                     } else {
                         parts.resistance(j, (p, n), (p, n), v(p, n), r)?;
                     }
@@ -971,7 +1013,7 @@ impl Circuit {
                         parts.stamp(j, (p, n), ground, 1., 0., 0.);
                     }
                     if let Some((mag, phase)) = polar.filter(|_| ac) {
-                        let (sin, cos) = (phase % 360.).to_radians().sin_cos();
+                        let Z { re: cos, im: sin } = Z::unit_degrees(phase);
                         for (suffix, val, drive) in [
                             ("acmag", mag, Z::new(cos, sin)),
                             ("acphase", phase, Z::new(-sin, cos) * mag.to_radians()),
@@ -1013,6 +1055,30 @@ impl Circuit {
                 }
                 Device::Switch(i) => {
                     let s = &self.switches[i];
+                    if s.hysteresis < 0. {
+                        let control = s.control.unwrap();
+                        let (f, df) = crate::device::SmoothSwitch::fraction(
+                            v(control.0, control.1), s.threshold, -s.hysteresis,
+                        );
+                        let pair = (s.p, s.n);
+                        let branch = self.core.switch_branches.get(&i);
+                        let rows = branch.map_or(pair, |&row| (row, GROUND));
+                        let dv = v(s.p, s.n);
+                        for (suffix, r, weight, slope) in [
+                            ("ron", s.ron, f, df),
+                            ("roff", s.roff, 1. - f, -df),
+                        ] {
+                            let j = parts.label(&format!("{name}.{suffix}"), r);
+                            if suffix == "ron" && branch.is_some() && r < s.branch_ron() {
+                                continue;
+                            }
+                            // The AC control gain is V * dG/dcontrol.
+                            let dg = -weight / r / r;
+                            parts.stamp(j, rows, pair, -dv * dg, dg, 0.);
+                            parts.stamp(j, rows, control, 0., -dv * slope / r / r, 0.);
+                        }
+                        continue;
+                    }
                     for (suffix, r, active) in [("ron", s.ron, s.on), ("roff", s.roff, !s.on)] {
                         let j = parts.label(&format!("{name}.{suffix}"), r);
                         if !active || (suffix == "roff" && r == f64::INFINITY) {
@@ -1185,8 +1251,17 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<SensitivityTable> {
         self.check_full_sensitivity()?;
-        self.ac_sensitivity_with(frequencies, output, backend, |c, bias| {
-            c.sens_partials(bias, true)
+        let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
+        let result = self.ac_experiments(
+            frequencies,
+            backend,
+            |c, bias| c.sens_partials(bias, true),
+            |_, point, _| Ok(point),
+            |solve| solve(&path),
+        )?;
+        Ok(SensitivityTable {
+            parameters: result.parameters,
+            points: result.points,
         })
     }
 
@@ -1213,22 +1288,6 @@ impl Circuit {
         (workers, init)
     }
 
-    fn ac_sensitivity_with(
-        &self,
-        frequencies: &[f64],
-        output: Pair,
-        backend: &Backend,
-        partials: impl FnOnce(&Self, &[f64]) -> Result<Partials>,
-    ) -> Result<SensitivityTable> {
-        let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
-        let result =
-            self.ac_experiments(frequencies, backend, partials, |_, solve| solve(&path))?;
-        Ok(SensitivityTable {
-            parameters: result.parameters,
-            points: result.points,
-        })
-    }
-
     fn ac_experiment(&self, output: Pair, rhs: Vec<Z>) -> Result<AcExperiment> {
         let selector = self
             .sens_selector(output)?
@@ -1243,13 +1302,13 @@ impl Circuit {
     }
 
     // Share the bias, local stamps, frequency LU and (for equal outputs) adjoint.
-    fn ac_experiments<T: Send>(
+    fn ac_experiments<T: Send, U>(
         &self,
         frequencies: &[f64],
         backend: &Backend,
         partials: impl FnOnce(&Self, &[f64]) -> Result<Partials>,
-        sample: impl Fn(f64, &mut dyn FnMut(&AcExperiment) -> Result<SensitivityPoint>) -> Result<T>
-            + Sync,
+        project: impl Fn(f64, SensitivityPoint, &[Z]) -> Result<U> + Sync,
+        sample: impl Fn(&mut dyn FnMut(&AcExperiment) -> Result<U>) -> Result<T> + Sync,
     ) -> Result<AcResults<T>> {
         if frequencies.is_empty() {
             return Err(error("empty sensitivity frequency grid"));
@@ -1269,7 +1328,7 @@ impl Circuit {
                 |worker, _, hz, lu, work, _| {
                     let mut last_output = None;
                     let mut h = Vec::new();
-                    sample(hz, &mut |path| {
+                    sample(&mut |path| {
                         let mut x = path.rhs.clone();
                         lu.solve(&mut x, work);
                         if last_output != Some(path.output) {
@@ -1299,7 +1358,8 @@ impl Circuit {
                                 derivatives[s.param] += s.ac_bias(dual);
                             }
                         }
-                        point(Some(hz), difference(&x, path.output), derivatives)
+                        let point = point(Some(hz), difference(&x, path.output), derivatives)?;
+                        project(hz, point, &h)
                     })
                 },
             )?;
@@ -1452,6 +1512,7 @@ impl Circuit {
                     let (gp, cp) = sample(step)?;
                     let (gm, cm) = sample(-step)?;
                     let mut estimate = vec![Z::default(); nodes.len()];
+                    let mut roundoff = vec![0.; nodes.len()];
                     let mut stalled = false;
                     for (k, &(row, col)) in entries.iter().enumerate() {
                         // Native ground indices are outside the local vector.
@@ -1473,16 +1534,28 @@ impl Circuit {
                         let dg = (gp[k] - gm[k]) / (2. * step);
                         let dc = (cp[k] - cm[k]) / (2. * step);
                         let dy = Z::new(dg, reactive(hz, dc));
+                        // Refining past the precision of the Jacobian can
+                        // produce several identical zero differences. Track
+                        // subtraction noise in the same units as the gradient.
+                        let noise = (f64::EPSILON / step)
+                            * Z::new(g0[k], reactive(hz, c0[k])).abs()
+                            * dual[row].abs();
                         if integrable {
                             estimate[col] -= dual[row] * dy;
+                            roundoff[col] += noise;
                         } else {
                             estimate[axis] -= dual[row] * dy * x[col];
+                            roundoff[axis] += noise * x[col].abs();
                         }
                     }
                     let close = |a: &[Z], b: &[Z]| {
-                        a.iter()
-                            .zip(b)
-                            .all(|(a, b)| (*a - *b).abs() <= 1e-6 * a.abs().max(b.abs()) + 1e-14)
+                        a.iter().zip(b).zip(&roundoff).all(|((a, b), &noise)| {
+                            let scale = a.abs().max(b.abs());
+                            // Never let an ill-conditioned stencil certify an
+                            // arbitrary change, even with a huge linear term.
+                            let tol = (2. * noise).min(1e-3 * scale).max(1e-6 * scale);
+                            (*a - *b).abs() <= tol + 1e-14
+                        })
                     };
                     if stalled {
                         verifying = false;
@@ -1530,6 +1603,22 @@ impl Circuit {
                 continue;
             }
             let nodes = dev.nodes();
+            if dev.behavioral_source().is_some() {
+                // Differencing a rounded Jacobian loses weak curvature
+                // completely when a large linear term shares the column.
+                let local: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
+                if let Some(hessian) = dev.behavioral_hessian(&local) {
+                    let dual = difference(h, (self.residual_row(nodes[0]), self.residual_row(nodes[1])));
+                    for (&node, row) in nodes.iter().zip(hessian.chunks_exact(nodes.len())) {
+                        if node != GROUND {
+                            for (&other, &d) in nodes.iter().zip(row) {
+                                gradient[node.0] -= dual * value(x, other) * d;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             if let &[p, n] = nodes {
                 if !dev.has_nonlinear_resist() {
                     let v = voltage(bias, p) - voltage(bias, n);
@@ -1546,7 +1635,10 @@ impl Circuit {
                 nodes,
                 &entries,
                 dev.ac_charge_integrable(),
-                f64::EPSILON.cbrt(),
+                // Richardson extrapolation removes the leading quadratic
+                // error. Start wide enough to resolve weak curvature on a
+                // large linear Jacobian before refining the stencil.
+                f64::EPSILON.powf(1. / 6.),
                 &mut |at| {
                     let mut stamp = crate::LocalStamp::default();
                     stamp.clear(n);
@@ -1883,13 +1975,14 @@ Q1 out_p b e 0 npn_mod
 
     #[test]
     fn dc_invalid_resistance_is_rejected_before_sensitivity() {
-        for r in ["0", "-0", "-10", "5e-324"] {
-            let e = parse_netlist(&format!("V1 a 0 0\nR1 a 0 {r}"))
-                .err()
-                .unwrap();
-            assert!(
-                matches!(e, AmsError::ProtocolViolation(s) if s.contains("resistance=") && s.contains("finite positive"))
-            );
+        for r in ["NaN", "inf", "-inf"] {
+            assert!(parse_netlist(&format!("I1 0 a 1\nR1 a 0 {r}")).is_err());
+        }
+        for r in [0., -0., -10., -1e-10, 5e-324, 1e-20, 1e-15, 1e-10, 1e-6] {
+            let c = parse_netlist(&format!("I1 0 a 1\nR1 a 0 {r:e}")).unwrap();
+            let t = c.dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Auto).unwrap();
+            assert_eq!(t.points[0].output.re, r);
+            assert_eq!(t.points[0].derivatives[1].re, 1.);
         }
     }
 

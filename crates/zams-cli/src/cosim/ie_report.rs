@@ -507,18 +507,18 @@ impl Boundary<'_> {
             row.word("connectmodule", module)?;
         }
         let [dd, ss] = port.electrical.rails_for(bit);
-        match port.electrical.supply {
-            Some(fixed @ Supply::Volts(_)) => {
-                row.supply(fixed)?;
-                row.node("vss", ss)?;
-            }
-            supply => {
-                row.node("vdd", dd)?;
-                row.node("vss", ss)?;
-                if let Some(auto) = supply {
-                    row.supply(auto)?;
-                }
-            }
+        if let Some(fixed @ Supply::Volts(_)) = port.electrical.supply {
+            row.supply(fixed)?;
+        } else {
+            row.node("vdd", dd)?;
+        }
+        if port.electrical.fixed_return != 0. {
+            row.field("vss", port.electrical.fixed_return)?;
+        } else {
+            row.node("vss", ss)?;
+        }
+        if let Some(auto @ Supply::Auto) = port.electrical.supply {
+            row.supply(auto)?;
         }
         if let Some((reference, low, high)) = &port.differential {
             row.node("ref_node", reference)?;

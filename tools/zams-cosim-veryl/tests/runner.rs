@@ -359,6 +359,64 @@ fn bench_event_loop() {
     }
 }
 
+fn assert_masked_reset_stops(args: &str, samples: &[(u64, u64, u64)], reason: &str) {
+    use zams_cosim_runner_core::{FrameV2, LogicVector, PortValue, ProtocolCapabilities};
+    let bit = |a, b| PortValue::Logic(LogicVector::new(1, vec![a], vec![b]).unwrap());
+    let mut input = Vec::new();
+    FrameV2::Require(ProtocolCapabilities {
+        four_state: true,
+        ..ProtocolCapabilities::TWO_STATE_ONLY
+    })
+    .write_line(&mut input)
+    .unwrap();
+    for (tick, &(clk, reset, mask)) in samples.iter().enumerate() {
+        FrameV2::Sense {
+            tick: tick as u64,
+            values: vec![bit(clk, 0), bit(reset, mask)],
+        }
+        .write_line(&mut input)
+        .unwrap();
+    }
+    let output = invoke(args, std::str::from_utf8(&input).unwrap());
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains(&format!(
+            "unsupported X/Z edge on asynchronous reset {reason}"
+        )),
+        "{error}"
+    );
+    // Capabilities and one Drive for every sample except the last.
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().lines().count(),
+        samples.len()
+    );
+}
+
+#[test]
+fn shared_clock_stops_before_drive_only_on_a_masked_assertion() {
+    // A falling edge into X on active-high rst does not wake the block.
+    // The rising edge into Z must stop before emitting a fourth Drive.
+    assert_masked_reset_stops(
+        "-s SharedClock edges.veryl",
+        &[(0, 1, 0), (0, 1, 1), (0, 0, 0), (0, 0, 1)],
+        "rst: clock clk",
+    );
+}
+
+#[test]
+fn aliased_clock_stops_before_drive_on_unknown_reset_assertion() {
+    // After a real clock edge q = 1 and p = 0. With clk held low, rst_n
+    // falling from 1 to X must never clock p through the alias g.
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        assert_masked_reset_stops(
+            &format!("--engine {engine} -s AliasedClock edges.veryl"),
+            &[(0, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1)],
+            "rst_n: clock g",
+        );
+    }
+}
+
 #[test]
 fn typed_stream_preserves_masks_and_binary64_carriers() {
     use zams_cosim_runner_core::{

@@ -34,7 +34,7 @@ pub(super) fn canonical_label(label: String) -> String {
 }
 
 pub(super) fn probe_label(label: &str) -> Option<String> {
-    crate::measure::Signal::parse(label, "tran", &terminal_name, &terminal_name)
+    crate::probe_core::Signal::parse(label, "tran", &terminal_name, &terminal_name)
         .ok()
         .map(|signal| signal.label())
 }
@@ -230,7 +230,7 @@ pub(super) fn run(
     }
     let mut r = open_probes(file, &wanted)?;
     let run = selected_run(r.run_count(), run)?;
-    let rows = window.rows(&mut r, run)?;
+    let rows = window.sampled_rows(&mut r, run)?;
     if rows.is_empty() {
         return Err("empty waveform window".into());
     }
@@ -245,15 +245,41 @@ pub(super) fn run(
     if let Some(m) = measure {
         let mut reading = m.accumulator();
         let mut segments = Segments::new(rows, inputs);
+        segments.keep_incoming_slope = m.is_derivative();
+        // Keep one incoming chord until we have seen the other side of a
+        // possible jump. The two limits can straddle a recording block.
+        let mut pending: Option<(Sample, Sample)> = None;
         while let Some(block) = segments.next_block(&mut r, |r, span| {
             if !prune {
                 return Ok(true);
             }
+            if let Some((_, (time, _))) = pending {
+                if inputs[0]
+                    .bounds(r, span, false)?
+                    .is_some_and(|(lo, hi)| lo <= time && time <= hi)
+                {
+                    return Ok(true);
+                }
+            }
             reading.may_contribute(|index| inputs[index].bounds(r, span, true))
         })? {
-            for (left, right) in block {
-                reading.record_segment(left, right);
+            for (mut left, right) in block {
+                if !m.is_derivative() {
+                    reading.record_segment(left, right);
+                    continue;
+                }
+                if let Some((start, mut end)) = pending {
+                    if end == left && left.0 == right.0 {
+                        crate::measure::snap_derivative_limit(start, &mut left.1, right);
+                        end = left;
+                    }
+                    reading.record_segment(start, end);
+                }
+                pending = Some((left, right));
             }
+        }
+        if let Some((left, right)) = pending {
+            reading.record_segment(left, right);
         }
         let (name, value) = reading.finish()?;
         println!(
@@ -300,11 +326,13 @@ struct Segments {
     block: Vec<(Input, Vec<f64>)>,
     previous: Option<Sample>,
     next: u64,
+    keep_incoming_slope: bool,
 }
 impl Segments {
     fn new(rows: Range<u64>, inputs: [Input; 3]) -> Self {
         Self {
             next: rows.start,
+            keep_incoming_slope: false,
             rows,
             inputs,
             block: Vec::with_capacity(3),
@@ -350,9 +378,14 @@ impl Segments {
         possible: impl FnMut(&mut Recording, TreeSpan) -> io::Result<bool>,
     ) -> io::Result<Option<impl Iterator<Item = (Sample, Sample)> + '_>> {
         self.block.clear();
-        let Some(block) = r.next_matching_block(&mut self.rows, possible)? else {
+        let Some(mut block) = r.next_matching_block(&mut self.rows, possible)? else {
             return Ok(None);
         };
+        // A settled sample can open this block while its incoming limit fell
+        // just short of the trigger in a skipped block. Recover its slope.
+        if self.keep_incoming_slope && block.start > self.next {
+            block.start -= 1;
+        }
         let gap = block.start != self.next;
         self.next = block.end;
         let rows = block.start - u64::from(gap)..block.end;

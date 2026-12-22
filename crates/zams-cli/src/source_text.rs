@@ -5,8 +5,8 @@ use std::{
     path::Path,
 };
 
-pub(crate) struct SourceText {
-    reader: BufReader<File>,
+pub(crate) struct SourceText<R = BufReader<File>> {
+    reader: R,
     first: bool,
 }
 
@@ -52,6 +52,15 @@ impl SourceText {
             .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
     }
 
+    pub fn from_bytes(bytes: &[u8]) -> SourceText<&[u8]> {
+        SourceText {
+            reader: bytes,
+            first: true,
+        }
+    }
+}
+
+impl<R: BufRead> SourceText<R> {
     pub fn read_line(&mut self, line: &mut String, limit: u64) -> io::Result<usize> {
         // Reuse the caller's allocation, including for multi-million-line PEX.
         let mut bytes = std::mem::take(line).into_bytes();
@@ -61,7 +70,7 @@ impl SourceText {
             .by_ref()
             .take(limit)
             .read_until(b'\n', &mut bytes)?;
-        *line = Self::decode_record(bytes, self.first);
+        *line = SourceText::decode_record(bytes, self.first);
         self.first = false;
         Ok(len)
     }

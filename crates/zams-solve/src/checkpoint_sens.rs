@@ -335,6 +335,7 @@ impl Column {
         c: &Circuit,
         name: &str,
         mos: &Arc<Mos1>,
+        gate: Option<&Arc<crate::device::MeyerGate>>,
         axis: &str,
         instance: Mos1Instance,
     ) -> Result<Self> {
@@ -344,7 +345,15 @@ impl Column {
             ))
         };
         crate::device::positive_parameter(name, "m", instance.copies)?;
-        let partial = MosPartial::new(mos, axis, instance.copies).ok_or_else(unknown)?;
+        let partial = MosPartial::new(mos, gate.map(Arc::as_ref), axis, instance.copies)
+            .ok_or_else(unknown)?;
+        let gate = gate.map(|gate| {
+            (
+                gate.clone(),
+                gate.nodes.map(|n| c.residual_row(n)),
+                axis.to_owned(),
+            )
+        });
         let rows = mos.terminals.map(|node| c.residual_row(node));
         let mut stamp = LocalStamp::default();
         let mut junctions = Vec::new();
@@ -382,6 +391,13 @@ impl Column {
             for (i, &row) in rows.iter().enumerate() {
                 let (wf, wq) = s.weight(row);
                 *sum += wf * stamp.f[i] + wq * stamp.q[i];
+            }
+            if let Some((gate, rows, axis)) = &gate {
+                gate.partial(axis, &s.x, &mut stamp);
+                for (i, &row) in rows.iter().enumerate() {
+                    let (wf, wq) = s.weight(row);
+                    *sum += wf * stamp.f[i] + wq * stamp.q[i];
+                }
             }
             for (law, p, n, rows) in &junctions {
                 law.evaluate(
@@ -476,16 +492,16 @@ impl Column {
         }
 
         let mut nonlinear = c.core.sens_devices.iter().filter(|(n, d)| {
-            n.eq_ignore_ascii_case(base) && matches!(d, Device::Mos1(_) | Device::Diode { .. })
+            n.eq_ignore_ascii_case(base) && matches!(d, Device::Mos1(..) | Device::Diode { .. })
         });
         if let Some((name, device)) = nonlinear.next().filter(|_| axis != "rs") {
             if nonlinear.next().is_some() {
                 return Err(ambiguous());
             }
             match device {
-                Device::Mos1(mos) => {
+                Device::Mos1(mos, gate) => {
                     let instance = mos1.get(name).copied().unwrap_or_default();
-                    return Self::mos1(c, name, mos, axis, instance);
+                    return Self::mos1(c, name, mos, gate.as_ref(), axis, instance);
                 }
                 &Device::Diode { index, cap } => {
                     let d = c.core.diodes[index].clone();
@@ -511,7 +527,7 @@ impl Column {
         // axes can contribute more than one stamp per sample.
         let devices = c.core.sens_devices.iter().filter(|(n, d)| match d {
             Device::Inductor(_) | Device::Mutual { .. } => true,
-            Device::Resistor(_)
+            Device::Resistor(..)
             | Device::Capacitor(_)
             | Device::DiodeSeries(..)
             | Device::Gain { .. } => n.eq_ignore_ascii_case(&key),
@@ -564,10 +580,18 @@ impl Circuit {
     /// MOS1 sensitivity names in assembly order, including positional names
     /// allocated by CircuitBuilder::mos1 for front ends with external labels.
     pub fn transient_mos1_names(&self) -> impl Iterator<Item = &str> {
-        self.core
-            .sens_devices
-            .iter()
-            .filter_map(|(name, d)| matches!(d, Device::Mos1(_)).then_some(name.as_str()))
+        self.transient_mos1_instances().map(|(name, _)| name)
+    }
+
+    /// Assembly-order labels and whether the device has a SPICE TOX axis.
+    pub fn transient_mos1_instances(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.core.sens_devices.iter().filter_map(|(name, d)| {
+            if let Device::Mos1(_, gate) = d {
+                Some((name.as_str(), gate.is_some()))
+            } else {
+                None
+            }
+        })
     }
 
     /// Continuous geometry and multiplicity coordinates in native units.
@@ -1173,7 +1197,12 @@ struct MosPartial {
 }
 
 impl MosPartial {
-    fn new(mos: &Mos1, axis: &str, copies: f64) -> Option<Self> {
+    fn new(
+        mos: &Mos1,
+        gate: Option<&crate::device::MeyerGate>,
+        axis: &str,
+        copies: f64,
+    ) -> Option<Self> {
         let mut model = mos.clone();
         let mut gate_scale = None;
         let sign = if mos.kind == MosType::Pmos { -1. } else { 1. };
@@ -1192,6 +1221,7 @@ impl MosPartial {
         let nominal = match axis {
             "m" => {
                 model = mos.clone();
+                model.gmin = 0.;
                 copies
             }
             "w" | "l" => {
@@ -1199,6 +1229,17 @@ impl MosPartial {
                     mos.geometry_partials().into_iter().find(|p| p.0 == axis)?;
                 model = partial;
                 value
+            }
+            "tox" | "cox" if gate.is_some() => {
+                // The differential gate stamp owns the oxide derivatives,
+                // including the process-derived channel terms for TOX.
+                model.kp = 0.;
+                model.cox = 0.;
+                if axis == "tox" {
+                    gate?.oxide.tox
+                } else {
+                    gate?.model.cox
+                }
             }
             "cox" | "cgdo" | "cgso" | "cgbo" => {
                 // Each capacitance coefficient scales only its own charge.

@@ -54,6 +54,8 @@ module zams_cosim_harness;
             #0;
             @PRE_CAPTURE@
             $zams_vpi_open;
+            @REAL_DELIVER@@REAL_SETTLE@
+            senses = reply;
             @POST_CAPTURE@
             if (tick == stop_tick) begin
                 #1; // Let the read-only callback complete the final ACK.
@@ -80,8 +82,8 @@ module zams_cosim_harness;
                 $fatal(1, "cosim sense pipe closed");
             strobed_drives = @WATCH@;
             @PRE_CAPTURE@
+            @REAL_DELIVER@@REAL_SETTLE@
             senses = reply;
-            @REAL_DELIVER@
             @POST_CAPTURE@
             $strobe("\nZAMS_COSIM %0d %b@CAPTURE_FORMAT@@REAL_FORMAT@@ADC_FORMAT@", tick, @DRIVES@@CAPTURE_ARGS@@REAL_ARGS@@ADC_ARGS@);
             #1;

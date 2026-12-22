@@ -17,7 +17,7 @@ mod panel;
 mod solve_plan;
 mod triplets;
 pub use helix::HelixLu;
-pub(crate) use helix::{JacobianChanges, Symbolic};
+pub(crate) use helix::{JacobianChanges, PackedPlan, Symbolic};
 pub(crate) use solve_plan::Reach;
 use std::fmt::Write;
 use std::ops::Range;
@@ -1079,6 +1079,39 @@ impl GpLu {
             }
             return self.factor_fresh_loaded();
         }
+        self.update_fixed(iter, value)
+    }
+
+    // Only the permutation survives a static DC recovery. Recreate the
+    // exact DFS order (including structural zeros) without choosing pivots.
+    // Every column must then pass the fresh stage-entry pivot checks.
+    fn resume_dc(&mut self, pivots: Vec<usize>, value: impl Fn(usize) -> f64) -> Result<()> {
+        debug_assert!(!self.valid && self.l.entries.is_empty() && self.u.entries.is_empty());
+        self.row_perm = pivots;
+        for k in 0..self.row_perm.len() {
+            self.dfs_reach(k);
+            let pivot = self.row_perm[k];
+            for &i in self.reach.iter().rev() {
+                let p = self.inv_row_perm[i];
+                if p != NONE {
+                    self.u.entries.push((p, 0.));
+                } else if i != pivot {
+                    self.l.entries.push((i, 0.));
+                }
+            }
+            self.inv_row_perm[pivot] = k;
+            self.l.finish(k);
+            self.u.finish(k);
+        }
+        self.check_pivot.fill(true);
+        self.update_fixed(0, value)?;
+        self.valid = true;
+        self.stats.nnz_l = self.l.entries.len() + self.row_perm.len();
+        self.stats.nnz_u = self.u.entries.len() + self.row_perm.len();
+        Ok(())
+    }
+
+    fn update_fixed(&mut self, iter: usize, value: impl Fn(usize) -> f64) -> Result<()> {
         let mut ratio = 1_f64;
         let mut updated = 0;
         let mut any_lower_changed = false;
@@ -1107,14 +1140,24 @@ impl GpLu {
                     for slot in self.symbolic.ordered.col_ptr[k + 1]..self.values.len() {
                         self.values[slot] = value(slot);
                     }
-                    if iter == 0 {
-                        // Stage entry certified the prefix. Inside Newton
-                        // a healthy locked pivot can differ from a fresh one.
-                        let _stage = crate::profiling::Stage::Factor.enter();
-                        self.factor_suffix::<false>(k, ratio)?;
-                    } else {
-                        self.factor_loaded()?;
+                    let _stage = crate::profiling::Stage::Factor.enter();
+                    // Stage entry already certified the prefix. Within Newton
+                    // only locked off-diagonals can disagree with a fresh
+                    // search. Replay those columns in order until the first
+                    // disagreement, keeping all certified L/U and DFS work.
+                    let mut start = k;
+                    if iter != 0 {
+                        self.x.fill(0.); // discard the failed column's scatter
+                        for p in 0..k {
+                            if self.check_pivot[p] && self.fixed_column::<false>(p, true).is_none()
+                            {
+                                start = p;
+                                ratio = self.pivot_ratio[..p].iter().copied().fold(1., f64::min);
+                                break;
+                            }
+                        }
                     }
+                    self.factor_suffix::<false>(start, ratio)?;
                     self.stats.repivots += 1;
                     self.stats.refactor_repivot += 1;
                     return Ok(());
@@ -1423,7 +1466,18 @@ impl NoiseAdjointScratch {
         rhs: &[Complex64],
         work: &mut [Complex64],
     ) -> Result<&[ComplexSum]> {
-        lu.fill_noise_tail(tails, &mut self.tail);
+        self.solve_with_refinement(lu, tails, rhs, work, false)
+    }
+
+    pub(crate) fn solve_with_refinement(
+        &mut self,
+        lu: &ComplexGpLu,
+        tails: impl ExactSizeIterator<Item = Complex64>,
+        rhs: &[Complex64],
+        work: &mut [Complex64],
+        force: bool,
+    ) -> Result<&[ComplexSum]> {
+        lu.fill_noise_tail(tails, &mut self.tail, force);
         lu.refined_adjoint_into(&self.tail, rhs, work, &mut self.correction, &mut self.h)?;
         Ok(&self.h)
     }
@@ -1527,7 +1581,7 @@ impl ComplexGpLu {
         tails: impl ExactSizeIterator<Item = Complex64>,
     ) -> NoiseFactor<'_> {
         let mut tail = Vec::new();
-        self.fill_noise_tail(tails, &mut tail);
+        self.fill_noise_tail(tails, &mut tail, false);
         NoiseFactor { lu: self, tail }
     }
 
@@ -1535,9 +1589,10 @@ impl ComplexGpLu {
         &self,
         tails: impl ExactSizeIterator<Item = Complex64>,
         low: &mut Vec<Complex64>,
+        force: bool,
     ) {
         assert_eq!(tails.len(), self.symbolic.scatter.len());
-        if !self.needs_noise_refinement() {
+        if !force && !self.needs_noise_refinement() {
             low.clear();
             return;
         }
@@ -2625,6 +2680,31 @@ mod tests {
         stage(&mut lu, 2, &v).unwrap();
         assert_eq!(lu.stats.repivots, 1);
         assert_fresh(&lu, &pattern, &v);
+    }
+
+    #[test]
+    fn newton_rejection_certifies_the_prefix_before_reusing_it() -> Result<()> {
+        let pattern = CscPattern {
+            n: 4,
+            col_ptr: vec![0, 2, 4, 6, 8],
+            row_idx: vec![0, 1, 0, 1, 2, 3, 2, 3],
+        };
+        for diag in [0.05, 0.1] {
+            let mut lu = GpLu::analyze(&pattern)?;
+            let mut v = [0., 1., 2., 4., 1., 1., 2., 4.];
+            stage(&mut lu, 0, &v)?;
+            // The first locked pivot stays healthy. A fresh search switches
+            // back to the diagonal exactly at the threshold.
+            v[0] = diag;
+            stage(&mut lu, 1, &v)?;
+            assert_eq!(lu.row_perm[0], 1);
+            lu.mark.fill(NONE);
+            v[4] = 0.;
+            stage(&mut lu, 2, &v)?;
+            assert_fresh(&lu, &pattern, &v);
+            assert_eq!(lu.mark[0] == NONE, diag < PIVOT_TOL);
+        }
+        Ok(())
     }
 
     #[test]

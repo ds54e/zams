@@ -97,8 +97,15 @@ static void setup_model05(void *h, void *m, OsdiSimParas *p, OsdiInitInfo *out) 
 static void setup_instance05(void *h, void *i, void *m, double temp, uint32_t nt,
                              OsdiSimParas *p, OsdiInitInfo *out) {
     InitInfo05 *res = (InitInfo05 *)out;
-    if (res->entity_seed != 0) res->base.flags = EVAL_RET_FLAG_FATAL;
-    else setup_instance(h, i, m, temp, nt, p, out);
+    setup_instance(h, i, m, temp, nt, p, out);
+#ifdef SIGMA_PROBE
+    Instance *inst = i;
+    inst->rd = inst->hidden * res->entity_seed;
+#elif defined(SEED_PROBE)
+    ((Instance *)i)->rd = res->entity_seed;
+#else
+    (void)res;
+#endif
 #ifdef TERMINAL_SHORT
     ((Instance *)i)->collapsed = ((Model *)m)->scale == 2;
 #endif
@@ -111,6 +118,9 @@ static uint32_t eval05(void *h, void *i, void *m, OsdiSimInfo *s) {
     SimInfo05 *info = (SimInfo05 *)s;
     if (!(s->flags & ANALYSIS_TRAN) && info->dt != 0.) return EVAL_RET_FLAG_FATAL;
     uint32_t result = eval(h, i, m, s);
+#ifdef SEED_PROBE
+    ((Instance *)i)->op = ((Instance *)i)->rd;
+#endif
 #ifdef OP_INFO
     ((Instance *)i)->mode = signbit(((Instance *)i)->op) ? -1 : 1;
 #endif
@@ -222,9 +232,25 @@ static uint32_t eval_late(void *h, void *i, void *m, OsdiSimInfo *s) {
 }
 #endif
 
+#ifdef THERMAL_REFS
+MOCK_EXPORT uint32_t OSDI_NATURES_LEN = 2, OSDI_DISCIPLINES_LEN = 1;
+MOCK_EXPORT OsdiNature OSDI_NATURES[] = {{.name="Voltage"}, {.name="Temperature"}};
+MOCK_EXPORT OsdiDiscipline OSDI_DISCIPLINES[] = {{.name="thermal"}};
+#ifdef DIRECT_NATURE
+static OsdiNatureRef refs[] = {{NATREF_NATURE,1}, {NATREF_NATURE,0}};
+#else
+static OsdiNatureRef refs[] = {{NATREF_DISCIPLINE_POTENTIAL,0}, {NATREF_NATURE,0}};
+#endif
+#endif
+#ifdef CONTRACT
+#include "contract.h"
+#endif
 MOCK_INIT(init_compat) {
     OsdiDescriptor d = make_descriptor();
 #if MINOR == 5
+#ifdef THERMAL_REFS
+    d.unknown_nature = refs;
+#endif
     d.setup_model = setup_model05;
     d.setup_instance = setup_instance05;
     d.eval = eval05;
@@ -251,6 +277,9 @@ MOCK_INIT(init_compat) {
             d.eval = eval_late;
 #elif MINOR == 5
             row->module_flags = FLAGS;
+#ifdef CONTRACT
+            contract_descriptor(row, &d);
+#endif
 #ifdef OP_INFO
             memcpy(outputs, params, PARAMS * sizeof(*params));
             outputs[PARAMS + 1].units = " \t";

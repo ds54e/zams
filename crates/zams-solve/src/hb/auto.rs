@@ -721,7 +721,7 @@ impl Circuit {
         cfg: crate::floquet::AutonomousShooting,
     ) -> Result<(Arc<[f64]>, f64)> {
         let mut c = self.clone();
-        for (_, _, source) in &mut Arc::make_mut(&mut c.core).sources {
+        for (_, _, source) in c.edit_sources() {
             *source = Source::Dc(source.value(time));
         }
         let hz = cfg.shooting.period.recip();

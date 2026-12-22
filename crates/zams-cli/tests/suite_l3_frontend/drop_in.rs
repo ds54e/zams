@@ -209,10 +209,9 @@ dc1 dc";
     assert!((doubled + 0.0113406).abs() < 1e-7, "{doubled}");
     assert!((doubled - 2. * unit).abs() < 1e-12, "{unit} {doubled}");
     assert_eq!(current("diode_area.scs", deck), doubled);
-    // Multiplicity repeats the unit diode's gmin shunt, area does not.
+    // Both multiplicity and area leave the single GMIN shunt unchanged.
     let m_cur = current("diode_m.scs", &deck.replace("area", "m"));
-    assert!((m_cur - 2. * unit).abs() < 1e-15, "{m_cur} {unit}");
-    assert!((m_cur - doubled).abs() < 1e-12, "{m_cur} {doubled}");
+    assert!((m_cur - doubled).abs() < 1e-15, "{m_cur} {doubled}");
 }
 
 #[test]
@@ -708,7 +707,11 @@ wrdata wave.dat v(out)
         );
         let table = fs::read_to_string(data).unwrap();
         assert!(table.lines().next().unwrap().contains("v(out)"), "{table}");
-        assert_eq!(table.lines().count(), 4, "{table}");
+        assert_eq!(
+            table.lines().count(),
+            if kind == "sim" { 5 } else { 4 },
+            "{table}"
+        );
     }
 }
 

@@ -54,6 +54,8 @@ and override `rz` on pins that must float. For a Norton driver, set the
 first argument of `norton_thv` to zero to release it. Remove `--no-wave`
 to record waveforms and the event log.
 
+When you specify a DC Norton drive, each initial coefficient must agree with the declared value within `1e-15 + 1e-12 * max(abs(declared), abs(actual))`. Larger differences fail with `COSIM-DC-MISMATCH`. Omitting the DC fields starts the port released.
+
 ## Pin map
 
 `zams cosim --connect pins.json` reads one JSON object. Run `zams cosim --help map` for port arrays and [check the parser](../crates/zams-cli/src/cosim/map.rs) for version rules. Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
@@ -128,6 +130,20 @@ with Verilator, Make and a C++ compiler. Use `--sv` or `-f` with the default
 `--sync sv`. The alias rejects `--veryl` and `--sync vpi`. To select a
 compiler, pair the new spelling with `--digital-bin PATH`.
 
+Verilator DPI uses two-state pins. A literal `1'bz` or `1'bx` can become
+zero before the analog bridge sees it. Use Xezim or Icarus for native
+four-state logic. With a schema v2 map, Zams rejects logic outputs with
+explicit `rz` or `r_off` and inputs with `x_policy: "x"` unless the top
+module provides the corresponding DPI adapter.
+
+For adapted designs, drive the ordinary pin with the value bit and use
+`assign zams_dpi::drive_bval = ...` for the output mask in map order, with
+the first mapped bit at bit zero. A set mask bit means Z for a zero value
+and X for a one value. For inputs, use
+`assign zams_dpi::sense_four_state = ...` to opt in and read
+`zams_dpi::sense_bval` alongside the pins. Zams checks for these continuous
+assignments in the preprocessed top. The design supplies the mask values.
+
 ## Runner protocol and backend parity
 
 `ZAMS_COSIM_RUNNER_V2` is the default protocol for Celox and
@@ -136,12 +152,32 @@ needed by the pin map. At each tick Zams sends a Sense frame and the runner
 returns a Drive frame for that tick. Xezim and Icarus use their own simulator
 interfaces to exchange the same boundary values.
 
-| Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton UDN (`norton_net`) |
+| Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton contributions |
 | --- | --- | --- | --- |
 | Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
 | Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
-| Celox | V2 logic vectors | SV real or packed binary64 | V2 conductance and current pair |
+| Celox | V2 logic vectors | SV real or packed binary64 | V2 conductance and current pair, or one direct scalar SV driver |
 | Veryl | V2 logic vectors up to 64 bits | Packed 64-bit carriers | V2 pair of packed 64-bit carriers |
+
+For Celox and Veryl, a scalar `io_udn` entry with `"port":"pad"` binds the
+voltage input `pad` and the conductance and current outputs `pad__g` and
+`pad__j`. Use a packed binary64 word for each Veryl port. To choose the output
+names explicitly, use the following map.
+
+```json
+{"io_udn":[{"node":"pad","port":"pad","g_port":"pad_g","j_port":"pad_j"}]}
+```
+
+For a driver with no voltage input, omit `port` or use the shorthand
+`{"node":"pad","port":"pad_g,pad_j"}`. The equivalent split-port mapping
+for a bidirectional pad is `io_real` with `v_in`, `g_out` and `j_out`.
+
+For a single SV source with a literal ANSI top, the Celox adapter also
+accepts `inout norton_net pad` with one direct `assign pad = norton_thv(...)`
+or `norton_isrc(...)` and voltage reads through `pad.V`. It also exposes
+direct empty ANSI analog stubs such as `u_rc.vin` through `acmi`. Use scalar
+logic ports and named connections to simple signals, and map every connected
+stub pin. For nested stubs or multiple drivers, use Xezim or Icarus.
 
 The [cross-backend parity matrix](../crates/zams-cli/tests/v013_cross_backend_parity.rs)
 drives one sampled circuit through each available backend and compares event
@@ -158,7 +194,10 @@ current in amperes. The host supplies the sensed voltage separately.
 Use `--digital-protocol auto` to try `--protocol-v2` first and then
 `--protocol`. A V1-only runner keeps its original event arguments.
 Use `--digital-protocol v2` to require V2 or `--digital-protocol v1` to
-force V1. Split captures and ADC samples use V1. A failed V2 handshake
+force V1. Celox and Veryl use V2 for split pads. With `--split`, the Drive
+frame appends two snapshots of the logic outputs in binding order, one before
+input delivery and one after combinational settling before the clock commit.
+ADC samples use V1. A failed V2 handshake
 stops the run. For custom `cmd` controllers, specify `--digital-protocol auto`
 to enable negotiation.
 
@@ -278,7 +317,18 @@ first drive to `1` is a rising edge. A transition from `Z` to a known
 level follows the same rule. A change from `0` to `X` or `Z` is rising,
 and from `1` to `X` or `Z` is falling. Moving between `X` and `Z` or holding
 a level produces neither edge. This applies to clocks and asynchronous
-resets on the first sample.
+resets on the first sample and subsequent deliveries.
+
+An active edge into X or Z wakes each block sensitive to that reset.
+The reset condition is unknown, so the block runs its data arm. Celox
+dispatches the reset event across all its clock domains and preserves
+the sampled X or Z. Veryl can only run the data arm through a clock
+event. It checks that every block on each associated clock uses that
+reset. If another register shares a clock without that reset, or the
+design has clocked child instances whose sensitivity the runner cannot
+verify, Veryl stops before the next DRIVE and names the reset. Use
+`--digital-backend celox` for those designs. Ordinary binary reset edges
+do not require this check.
 
 Celox delivers coincident top-level edges together. It can also run internal
 clocks that its event plans derive from these edges, such as a register
@@ -325,9 +375,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.15.2
+- uses: ds54e/zams/.github/actions/setup-zams@v0.16.0
   with:
-    version: v0.15.2
+    version: v0.16.0
     cosim-runners: 'true'
 ```
 
@@ -385,6 +435,11 @@ The comparator feeds each decision back to the controller. The final
 three-bit code must be `101`. In both event and sampled modes the test
 compares event logs, XWF2 waveforms and checkpoints byte for byte. Each
 controller also resumes the other controllers' checkpoints at 20 ps.
+
+## Verify three closed-loop AMS macros
+
+[Compare SAR ADC, PLL and LDO runs](../crates/zams-cli/tests/real_ams/README.md)
+across Icarus Verilog and Verilator.
 
 ## Recordings and restore
 

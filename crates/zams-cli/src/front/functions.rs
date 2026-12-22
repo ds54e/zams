@@ -17,10 +17,7 @@ pub(super) struct Functions {
 
 fn identifier(s: &str) -> Result<String> {
     let s = s.trim();
-    if s.is_empty()
-        || s.starts_with(|c: char| c.is_ascii_digit())
-        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !parameters::identifier(s) {
         return Err(format!("invalid .func identifier {s:?}").into());
     }
     Ok(s.to_ascii_lowercase())
@@ -28,7 +25,7 @@ fn identifier(s: &str) -> Result<String> {
 
 // Split only at the call's own commas. Keep empty fields visible so a
 // missing operand cannot shift all subsequent arguments by one position.
-fn arguments<'a>(name: &str, s: &'a str) -> Result<(Vec<&'a str>, &'a str)> {
+pub(crate) fn arguments<'a>(name: &str, s: &'a str) -> Result<(Vec<&'a str>, &'a str)> {
     let mut args = Vec::new();
     let mut depth = 0;
     let mut start = 0;
@@ -159,6 +156,32 @@ fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
         .checked_sub(bytes)
         .ok_or(".func expansion too large")?;
     Ok(())
+}
+
+// SPICE parameter evaluation takes the magnitude, whereas a live device
+// law restores the sign. The lazy zero branch also covers negative powers.
+pub(super) fn powers(text: &str) -> Result<Cow<'_, str>> {
+    expand_pwr(text, "pow(abs(x),y)")
+}
+
+pub(super) fn live_powers(text: &str) -> Result<Cow<'_, str>> {
+    expand_pwr(text, "if(x==0,0,if(x<0,-1,1)*pow(abs(x),y))")
+}
+
+fn expand_pwr<'a>(text: &'a str, body: &str) -> Result<Cow<'a, str>> {
+    if !function_calls(text).any(|name| name.eq_ignore_ascii_case("pwr")) {
+        return Ok(Cow::Borrowed(text));
+    }
+    let mut defs = Functions::default();
+    defs.local.insert(
+        "pwr".into(),
+        Function {
+            params: vec!["x".into(), "y".into()],
+            body: body.into(),
+            source: None,
+        },
+    );
+    defs.expression(text)
 }
 
 fn expand(
@@ -360,16 +383,11 @@ impl Functions {
     pub fn lines(&self, lines: &mut [SpiceLine]) -> Result<()> {
         // A deferred include may still contain entire subcircuit definitions.
         // Their header defaults and bodies belong to the child invocation.
-        let mut depth = 0usize;
+        let mut depth = crate::cards::SpiceDepth::default();
         for line in lines {
             let cmd = split(&line.text).0;
-            if cmd.eq_ignore_ascii_case(".subckt") {
-                depth += 1;
-            } else if cmd.eq_ignore_ascii_case(".ends") {
-                depth = depth.saturating_sub(1);
-            }
             // GridPlan expands step calls once earlier coordinates are bound.
-            if depth == 0 && !cmd.eq_ignore_ascii_case(".step") {
+            if depth.at_root(cmd) && !cmd.eq_ignore_ascii_case(".step") {
                 self.line(line)?;
             }
         }
@@ -378,7 +396,7 @@ impl Functions {
 
     fn line(&self, line: &mut SpiceLine) -> Result<()> {
         let (cmd, args) = split(&line.text);
-        if crate::cards::is_include(cmd) {
+        if crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi") {
             return Ok(());
         }
         // Parenthesized model parameters and subcircuit pins are not calls.
@@ -464,6 +482,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     {
         return Ok(None);
     }
+    let invocation = crate::cards::Invocation::default();
     let mut spice = false;
     let mut cards = Vec::<SpiceLine>::new();
     let file: Arc<Path> = path.into();
@@ -482,8 +501,12 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                 line: i + 1,
             };
             let mut next = i + 1;
-            let end =
-                crate::cards::ControlBlock::commands(&mut lines, opening, args, |source, text| {
+            let end = crate::cards::ControlBlock::commands(
+                invocation,
+                &mut lines,
+                opening,
+                args,
+                |source, text| {
                     let index = source.line - 1;
                     output[next..index].fill(Cow::Borrowed(""));
                     next = index + 1;
@@ -496,7 +519,8 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                         output[index] = Cow::Owned(text);
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             output[i] = Cow::Borrowed(".control");
             output[next..end].fill(Cow::Borrowed(""));
             output[end] = Cow::Borrowed(".endc");

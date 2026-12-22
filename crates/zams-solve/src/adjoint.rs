@@ -629,11 +629,21 @@ pub struct AdjointTape {
     injectable: Vec<bool>,
 }
 
+// Jump-local charge groups are absent from the static projection. Reject
+// the tape before factoring that projection or propagating its transpose.
+fn check_jump(circuit: &Circuit, since: f64) -> Result<()> {
+    if circuit.floating_jump.is_some_and(|t| t >= since) {
+        return Err(crate::api::AmsError::FloatingChargeGroupAdjoint);
+    }
+    Ok(())
+}
+
 impl AdjointTape {
     /// Advance from the simulator's current time to an exact strobe endpoint.
     /// Each accepted implicit stage is factored once at its converged state.
     /// A switch jump ends the smooth interval and yields an error.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
+        check_jump(&sim.circuit, sim.time)?;
         if !sim.circuit.supports_adjoint() {
             return Err(error("device does not support ADJOINT recording"));
         }
@@ -695,6 +705,7 @@ impl AdjointTape {
             let circuit = sim.circuit.clone();
             let previous_h = sim.previous_charge_sample().map(|s| sim.time - s.time);
             let (step, _) = sim.step(strobe)?;
+            check_jump(&sim.circuit, step.start)?;
             if !sim.circuit.same_devices(&circuit) {
                 return Err(error("switch jump inside adjoint interval"));
             }
@@ -979,6 +990,7 @@ impl AdjointTape {
     ) -> Result<StartupAdjoint> {
         let first = &self.biases[0];
         let n = initial.len();
+        check_jump(&self.circuit, first.t)?;
         let (p, differential) = self.circuit.jump_linearization(first.t, &first.x)?;
         let mut equations = vec![(std::collections::BTreeMap::new(), 0., 0.); 2 * n];
         for i in 0..n {

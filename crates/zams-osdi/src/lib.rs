@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Native compact models for the AMS solver. Open a trusted library, configure an
 //! instance, then use its local scatter map to assemble raw residuals and Jacobians.
 //! An arena owns its instance and shares an immutable configured model. Share it behind a mutex and give each
@@ -19,6 +21,8 @@ mod arena;
 pub mod binning;
 mod error;
 mod library;
+mod lifecycle;
+pub use lifecycle::Lifecycle;
 mod limiter;
 #[cfg(test)]
 #[path = "../tests/support/mock.rs"]
@@ -31,10 +35,45 @@ pub use noise::{
 mod purity;
 mod scatter;
 pub use arena::{
-    InstanceBuilder, InstanceEvalOutput, InstanceTemplate, MappedStamp, OsdiArena,
+    EvalBias, InstanceBuilder, InstanceEvalOutput, InstanceTemplate, MappedStamp, OsdiArena,
     OsdiBypassSnapshot, OsdiModel, OsdiStateSnapshot, ParamProbe, ParamScope, QualificationCache,
+    SIMULATOR_VERSION,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};
 pub use purity::{Purity, PurityReport};
 pub use scatter::{ScatterMap, SlotClass};
+
+/// Check source even for targets and optional fixtures excluded by this build.
+/// Clippy separately checks the compiled syntax including multiline blocks.
+#[test]
+fn all_native_blocks_document_their_invariants() {
+    fn check(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check(&path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let mut documented = false;
+                for (i, line) in source.lines().enumerate() {
+                    let line = line.trim();
+                    if line.starts_with("//") {
+                        documented |= line.starts_with("// SAFETY:");
+                        continue;
+                    }
+                    if line
+                        .split_whitespace()
+                        .collect::<String>()
+                        .contains(&["unsafe", "{"].concat())
+                        || line.starts_with("unsafe impl ")
+                    {
+                        assert!(documented, "{}:{} missing invariant", path.display(), i + 1);
+                    }
+                    documented = false;
+                }
+            }
+        }
+    }
+    check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+}

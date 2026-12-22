@@ -1,5 +1,9 @@
 //! Chain rule from zero-draw elaboration to shared physical parameter axes.
-use super::*;
+use super::{
+    screening::{campaign_rank::Ranking, DeviceRank},
+    *,
+};
+use crate::probe_core::voltage_difference;
 use crate::{
     deck::{osdi_instance, LoadedDeck},
     expr::scalar,
@@ -11,6 +15,8 @@ use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter};
 
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
   --probe EXPR          v(node), v(positive,negative), or i(branch). Overrides the deck output.
+  --probe rank(spec,corner,sigma_mc,n_runs,EXPR)  Rank devices by absolute signed variance share.
+Device sigma is the signed square root of its contribution. --top-k applies after grouping.
 Spectre accepts NAME (p n) dcmatch or NAME dcmatch oprobe=VSOURCE porti=1.
 A native DC sweep reports each source_value, or outer_value and inner_value for two axes.
 Gaussian sigma uses the declared width before truncation. Correlated contributions are
@@ -373,6 +379,8 @@ fn changes(
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }
+                // In AC the offset can change the bias Jacobian, but only
+                // the AC clause contributes a phasor to the excitation.
                 'v' | 'i' if args[0] == "sin" && i == 1 => {
                     if matches!(command, "tranmatch" | "hbmatch") {
                         format!("{}.offset", e.name)
@@ -426,6 +434,7 @@ pub(super) struct PairedValues {
 }
 
 pub(super) struct Projection {
+    pub rank: Option<DeviceRank>,
     // Whole-draw differences for devices without a solver parameter axis.
     pub paired: Vec<(usize, PairedValues)>,
     pub lower: Option<Vec<Vec<f64>>>,
@@ -452,14 +461,6 @@ where
         }
     }
     out
-}
-
-pub(super) fn pair(
-    deck: &LoadedDeck,
-    c: &Circuit,
-    probe: &str,
-) -> Result<(zams_solve::Node, zams_solve::Node)> {
-    deck.resolve_pair(probe, c)
 }
 
 fn combined_sine(args: &[String]) -> bool {
@@ -563,11 +564,42 @@ fn bind_sources(deck: &mut LoadedDeck, other: &LoadedDeck, transient: bool) -> R
 pub(super) fn run(
     deck: &mut LoadedDeck,
     ledger: DrawLedger,
-    readout: Readout<'_>,
+    mut readout: Readout<'_>,
     table: &mut Table,
     workers: usize,
     elaborate: impl Fn(&DrawLedger) -> Result<LoadedDeck> + Sync,
 ) -> Result<()> {
+    let ranking = match &table.campaign_rank {
+        Some((spec, _)) => Some((
+            DeviceRank {
+                spec: spec.clone(),
+                owners: Vec::new(),
+            },
+            readout.probe,
+        )),
+        None => DeviceRank::parse(readout.probe)?,
+    };
+    let mut rank = if let Some((request, probe)) = ranking {
+        let reason = if !matches!(readout.command, "dcmatch" | "acmatch") {
+            Some(format!(
+                "no matching device ranking adjoint for {}",
+                readout.command
+            ))
+        } else if ledger.is_empty() {
+            Some("no statistical draw sites".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            DeviceRank::columns(table, &[])?;
+            request.emit(table, Ranking::unranked(reason));
+            return Ok(());
+        }
+        readout.probe = probe;
+        Some(request)
+    } else {
+        None
+    };
     let flags = readout.flags;
     let h = scalar(flags.get("--h").map_or("0.001", String::as_str))?;
     if h <= 0. {
@@ -613,6 +645,22 @@ pub(super) fn run(
     if let Some(grid) = &dc {
         grid.set_start(deck)?;
     }
+    // Resolve the requested measurement before launching any perturbations.
+    // Reuse this nominal circuit for the projection at the starting bias.
+    let nominal = if let Some(request) = &rank {
+        let c = deck.circuit()?;
+        if let Err(e) = deck.resolve_pair(readout.probe, &c) {
+            DeviceRank::columns(table, &[])?;
+            request.emit(
+                table,
+                Ranking::unranked(format!("no matching adjoint for {}: {e}", readout.probe)),
+            );
+            return Ok(());
+        }
+        Some(c)
+    } else {
+        None
+    };
     let sweep = match command {
         "acmatch" => Some("ac"),
         "stbmatch" => Some("stb"),
@@ -630,17 +678,6 @@ pub(super) fn run(
         .as_ref()
         .filter(|_| command == "acmatch" && ratio.is_none())
         .map(|g| g[0]);
-    let offset_axes: BTreeSet<_> = deck
-        .elements()
-        .iter()
-        .filter(|e| drive_hz.is_some() && matches!(e.kind, 'v' | 'i'))
-        .filter(|e| {
-            e.args[0] == "sin"
-                || combined_sine(&e.args)
-                || hidden.get(&e.name).is_some_and(|wave| wave[0] == "sin")
-        })
-        .map(|e| Axis::Primitive(format!("{}.dc", e.name)))
-        .collect();
     let sites = ledger.sites();
     if sites.labels.is_empty() {
         return Err("mismatch analysis found no statistical draw sites".into());
@@ -648,6 +685,12 @@ pub(super) fn run(
     let mut ordered: Vec<_> = sites.labels.iter().collect();
     ordered.sort_by_key(|(_, label)| *label);
     let keys: Vec<_> = ordered.iter().map(|(id, _)| **id).collect();
+    if let Some(request) = &mut rank {
+        request.owners = keys
+            .iter()
+            .map(|key| sites.device_owner.get(key).cloned())
+            .collect();
+    }
     let correlation = sites.correlation(&keys);
     let mut parameters = Vec::new();
     let mut indices = BTreeMap::new();
@@ -718,7 +761,7 @@ pub(super) fn run(
                 return Err("draw changes transient mesh or initial conditions".into());
             }
             let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
-            delta.paired |= startup || delta.axes.keys().any(|axis| offset_axes.contains(axis));
+            delta.paired |= startup;
             if let Some(grid) = &dc {
                 // A sweep replaces the card bias but retains M. A zero
                 // start hides multiplier changes in the clamped source.
@@ -745,14 +788,14 @@ pub(super) fn run(
         let solve = |mut shifted: LoadedDeck| -> Result<PairedValues> {
             if let Some(grid) = &frequencies {
                 let c = shifted.circuit()?;
-                let output = pair(&shifted, &c, readout.probe)?;
+                let output = shifted.resolve_pair(readout.probe, &c)?;
                 return acmatch::outputs(&c, output, grid, ratio.as_ref());
             }
             // Reuse the compiled side, with independent continuation for each perturbation.
             if let Some(SourceSweep::Single { source, values, .. }) = &dc {
                 if values.len() > 1 && shifted.typed.is_empty() && native.is_empty() {
                     let template = shifted.circuit()?;
-                    let (p, n) = pair(&shifted, &template, readout.probe)?;
+                    let (p, n) = shifted.resolve_pair(readout.probe, &template)?;
                     let mut previous = DcSeed::default();
                     let output = values
                         .iter()
@@ -763,7 +806,7 @@ pub(super) fn run(
                             };
                             let bias = shifted.source_bias(source, value);
                             let x = point.settle(Some(bias))?;
-                            Ok(Complex64::new(voltage(x, p) - voltage(x, n), 0.))
+                            Ok(Complex64::new(voltage_difference(x, (p, n)), 0.))
                         })
                         .collect::<Result<_>>()?;
                     return Ok(PairedValues {
@@ -792,38 +835,10 @@ pub(super) fn run(
                 .map(|(a, b)| (a - b) * (0.5 / h))
                 .collect()
         };
-        let mut diff = PairedValues {
+        let diff = PairedValues {
             output: difference(hi.output, lo.output),
             numerator: difference(hi.numerator, lo.numerator),
         };
-        // A paired AC solve accounts for re-biasing and any shared
-        // phasor changes. Add the constant SIN shift via the DC transfer
-        // before computing Cartesian covariance or polar sigmas.
-        let mut offsets = BTreeMap::new();
-        for (side, sign) in [(minus, -1.), (plus, 1.)] {
-            for (axis, (center, value)) in side.axes {
-                if offset_axes.contains(&axis) {
-                    if let Axis::Primitive(name) = axis {
-                        *offsets.entry(name).or_insert(0.) += sign * (value - center) / (2. * h);
-                    }
-                }
-            }
-        }
-        if !offsets.is_empty() {
-            let c = deck.circuit().map_err(context)?;
-            let output = pair(deck, &c, readout.probe).map_err(context)?;
-            let column: Vec<_> = offsets.values().copied().enumerate().collect();
-            let params: Vec<_> = offsets
-                .into_keys()
-                .map(DcMismatchParameter::Primitive)
-                .collect();
-            let dc = c
-                .dc_mismatch_projected(output, &params, &[column], None, &Backend::Auto)
-                .map_err(|e| context(e.into()))?;
-            for z in &mut diff.output {
-                z.re += dc.factors[0].sensitivity;
-            }
-        }
         Ok((
             (Changes::default(), Changes::default()),
             Some((i as usize, diff)),
@@ -834,7 +849,7 @@ pub(super) fn run(
             .map(sides)
             .collect::<std::result::Result<Vec<_>, String>>()
     })?;
-    let c = deck.circuit()?;
+    let c = nominal.map_or_else(|| deck.circuit(), Ok)?;
     let (mut sides, paired): (Vec<_>, Vec<_>) = batches.into_iter().flatten().unzip();
     if let Some(hz) = drive_hz {
         acmatch::resolve_drives(&c, hz, &mut sides)?;
@@ -885,6 +900,7 @@ pub(super) fn run(
         _ => None,
     };
     let draws = Projection {
+        rank,
         paired,
         lower,
         parameters,
@@ -901,7 +917,7 @@ pub(super) fn run(
         if command == "stbmatch" {
             return acmatch::stability(&c, readout.probe, &grid, draws, workers, table);
         }
-        let output = pair(deck, &c, readout.probe)?;
+        let output = deck.resolve_pair(readout.probe, &c)?;
         return acmatch::report(&c, output, &grid, draws, ratio, workers, table);
     }
     let axes: &[&str] = match &dc {
@@ -909,19 +925,23 @@ pub(super) fn run(
         Some(SourceSweep::Single { label, .. }) => &[label],
         None => &[],
     };
-    table.columns(
-        axes.iter()
-            .copied()
-            .chain([
-                "draw",
-                "nominal",
-                "variance",
-                "sigma",
-                "sensitivity",
-                "contribution",
-            ])
-            .map(String::from),
-    )?;
+    if draws.rank.is_some() {
+        DeviceRank::columns(table, axes)?;
+    } else {
+        table.columns(
+            axes.iter()
+                .copied()
+                .chain([
+                    "draw",
+                    "nominal",
+                    "variance",
+                    "sigma",
+                    "sensitivity",
+                    "contribution",
+                ])
+                .map(String::from),
+        )?;
+    }
     let prefix = table.prefix.len();
     let mut point = 0;
     scalar_points(deck, dc.as_ref(), Some(c), |d, mut bias, y, x| {
@@ -973,9 +993,9 @@ impl ScalarPoint<'_> {
     }
 
     fn operating_value(&mut self, deck: &LoadedDeck, probe: &str) -> Result<f64> {
-        let (p, n) = pair(deck, &self.circuit, probe)?;
+        let (p, n) = deck.resolve_pair(probe, &self.circuit)?;
         let x = self.settle(None)?;
-        Ok(voltage(x, p) - voltage(x, n))
+        Ok(voltage_difference(x, (p, n)))
     }
 }
 
@@ -1026,7 +1046,7 @@ fn transient_measure(
     draws: Option<&Projection>,
     workers: usize,
 ) -> Result<(f64, Option<zams_solve::DcMismatchProjection>)> {
-    use zams_solve::adjoint::{AdjointTape, CrossingDirection, CrossingSpec};
+    use zams_solve::adjoint::AdjointTape;
     let flags = readout.flags;
     let draws = draws.filter(|d| !d.parameters.is_empty());
     let startup = deck.elements().iter().any(|e| combined_sine(&e.args));
@@ -1048,72 +1068,28 @@ fn transient_measure(
     {
         return Err("crossing options require --threshold".into());
     }
-    let probe = |expr: &str| {
-        if !expr.to_ascii_lowercase().starts_with("v(") {
-            return Err("tranmatch requires a voltage probe".into());
-        }
-        pair(deck, &c, expr)
-    };
+    let probe = |expr: &str| tranmatch::voltage_probe(deck, &c, expr);
     let target = probe(readout.probe)?;
     let trigger = flags.get("--trigger").map(|e| probe(e)).transpose()?;
-    let (_, stop) = deck.tran.ok_or("missing .tran")?;
-    let mut config = deck.transient_config()?;
-    config.method = zams_solve::Method::TrBdf2;
-    config.adaptive = false;
-    config.initial_step = config.max_step;
-    config.osdi_workers = workers;
-    let resistances = deck.resistances(&c)?;
-    let mut sim = if startup {
-        c.start_sine_mismatch(config)?
-    } else {
-        let mut sim = resistances.start(c, config, vec![])?;
-        if deck.elements().iter().any(|e| e.kind == 'l') {
-            let bias = sim.x.clone();
-            sim.jump()?;
-            sim.config.adaptive = sim
-                .x
-                .iter()
-                .zip(bias.iter())
-                .any(|(right, dc)| (right - dc).abs() > sim.config.atol);
-        }
-        sim
-    };
+    let (mut sim, resistances, stop) = tranmatch::start(deck, c, startup, workers)?;
     if !timing && draws.is_none() {
         resistances.advance(&mut sim, stop)?;
-        return Ok((sim.voltage(target.0) - sim.voltage(target.1), None));
+        return Ok((voltage_difference(&sim.x, target), None));
     }
     let tape = AdjointTape::record(&mut sim, stop)?;
     if timing {
         // Startup jumps are differentiated by the paired solves above.
-        let crossing = |(p, n), prefix: &str| -> Result<CrossingSpec> {
-            let direction = match flags.get(&format!("{prefix}direction")).map(String::as_str) {
-                Some("rising") => CrossingDirection::Rising,
-                Some("falling") => CrossingDirection::Falling,
-                None | Some("either") => CrossingDirection::Either,
-                _ => {
-                    return Err(
-                        format!("{prefix}direction requires rising, falling or either").into(),
-                    )
-                }
-            };
-            let occurrence = format!("{prefix}occurrence");
-            let threshold = format!("{prefix}threshold");
-            Ok(CrossingSpec {
-                terms: vec![(p, 1.), (n, -1.)],
-                direction,
-                threshold: super::scalar(
+        let crossing = |nodes, prefix: &str| {
+            tranmatch::crossing(flags, nodes, prefix, || {
+                let key = format!("{prefix}threshold");
+                super::scalar(
                     flags,
-                    if flags.contains_key(&threshold) {
-                        &threshold
+                    if flags.contains_key(&key) {
+                        &key
                     } else {
                         "--threshold"
                     },
-                )?,
-                occurrence: if flags.contains_key(&occurrence) {
-                    count(flags, &occurrence)?.try_into()?
-                } else {
-                    1
-                },
+                )
             })
         };
         let target = crossing(target, "--")?;
@@ -1129,7 +1105,7 @@ fn transient_measure(
         return Ok((t.time, None));
     }
     let (p, n) = target;
-    let value = voltage(&sim.x, p) - voltage(&sim.x, n);
+    let value = voltage_difference(&sim.x, (p, n));
     let result = draws
         .map(|d| {
             let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
@@ -1168,7 +1144,7 @@ fn scalar_report(
     } else {
         let c = bias.circuit;
         let result = c.dc_mismatch_projected(
-            pair(deck, &c, readout.probe)?,
+            deck.resolve_pair(readout.probe, &c)?,
             &draws.parameters,
             &draws.columns,
             correlation,
@@ -1180,7 +1156,7 @@ fn scalar_report(
         if let Some(r) = result {
             return scalar_rows(
                 table,
-                &draws.labels,
+                draws,
                 output,
                 r.variance,
                 r.factors
@@ -1188,13 +1164,7 @@ fn scalar_report(
                     .map(|f| (f.sensitivity, f.contribution)),
             );
         }
-        return scalar_rows(
-            table,
-            &draws.labels,
-            output,
-            0.,
-            std::iter::repeat((0., 0.)),
-        );
+        return scalar_rows(table, draws, output, 0., std::iter::repeat((0., 0.)));
     }
     let mut sensitivities = vec![0.; draws.labels.len()];
     if let Some(r) = result {
@@ -1216,18 +1186,22 @@ fn scalar_report(
     if !variance.is_finite() {
         return Err("non-finite mismatch variance".into());
     }
-    scalar_rows(table, &draws.labels, output, variance, factors)
+    scalar_rows(table, draws, output, variance, factors)
 }
 
 fn scalar_rows(
     table: &mut Table,
-    labels: &[String],
+    draws: &Projection,
     nominal: f64,
     variance: f64,
     factors: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
+    if let Some(rank) = &draws.rank {
+        rank.emit(table, rank.rank(variance, factors.map(|(_, term)| term)));
+        return Ok(());
+    }
     let sigma = variance.sqrt();
-    let rows = labels.iter().zip(factors);
+    let rows = draws.labels.iter().zip(factors);
     for (label, (s, contribution)) in table.contributors(rows, |(_, (_, share))| *share) {
         table.screening_row(
             format_args!("{label}"),

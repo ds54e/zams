@@ -1,7 +1,7 @@
-# Zams v0.15.2 Verbatim CLI Help (Generated from release binary)
+# Zams v0.16.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.15.2
+zams 0.16.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -35,11 +35,12 @@ Variation:
 
 Diagnostics:
   check      Check golden waveforms and determinism
-  why        Explain singularities and conflicting drivers
+  compat     Check SPICE and Spectre dialect compatibility
+  why        Explain circuit faults or run live diagnostics with --live --json
 
 Waveforms and models:
-  wave       Query, compare or export .zwf waveforms, or run four, fft or zoom
-  pdk        Install or inspect models, compile, check-bin or analyze rc
+  wave       Run wave summary, query, diff, export, four, fft or zoom on .zwf files
+  pdk        Install, roll back or inspect models, run doctor, compile, check-bin or rc
 
 Run zams COMMAND --help for arguments.
 Decks print summaries and measurements. Use -o/--out for raw, fst, zwf, vcd, csv or json.
@@ -49,74 +50,6 @@ Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc 
 === zams demo --help (exit=0) ===
 Usage: zams demo [--json]
 Simulate a 2 V divider and a 1 μs RC transient in memory.
-
-=== zams op --help (exit=0) ===
-Usage: zams op --netlist FILE [OPTIONS]
-Solve the DC bias. Accepts zams op FILE or --netlist FILE.
-Show named node voltages and signed branch currents for ordinary circuits.
-Native OSDI decks default to device variables. .option savecurrents adds branch currents to saved signals.
-  --probe EXPR          Select signals for --raw-out.
-  --devices             Select the native OSDI operating-point table.
-  --instance NAME       Select one flattened native instance.
-  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
-  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
-  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
-  --param-seed N       Seed for Gaussian deck parameters (default 0)
-  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
-  --osdi FILE           Load model libraries in order (repeat or comma-separate)
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
-                       Selects the device table even with .option savecurrents.
-                       Use zams pdk inspect --osdi FILE to list declared outputs.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
-  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
-  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
-
-=== zams dc --help (exit=0) ===
-Usage: zams dc --netlist FILE [OPTIONS]
-Solve the deck's .dc sweep, or a single operating point if absent.
-  --threads auto|N      Worker budget, 1 through 256 (default 20).
-  --parallel-dc [on|off] Use workers for independent deck points or within one solve
-                       (default on). Off limits the entire analysis to one worker.
-                       Source biases stay in order to preserve continuation and hysteresis.
-  --source NAME --start X --stop Y --step D   Override the deck sweep.
-  --probe EXPR          Select v(node) or i(branch).
-  --instance NAME       Select one flattened device for the operating-point table.
-Choose either --probe or --instance. Without --probe or --raw-out, .op and .dc
-decks default to the device table unless .option savecurrents adds branch currents to saved signals.
-Sweep values are volts or amperes. Stepped sweeps stop on the step grid.
-For .dc SRC LIST VALUE ..., points run in the order given, including repeats.
-DC AVG, RMS and INTEG weight each segment by the absolute change in source value.
-For .dc SRC1 START STOP STEP SRC2 START STOP STEP, SRC1 varies fastest.
-Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs the full grid.
-  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
-  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
-  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
-  --param-seed N       Seed for Gaussian deck parameters (default 0)
-  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
-  --osdi FILE           Load model libraries in order (repeat or comma-separate)
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
-                       Selects the device table even with .option savecurrents.
-                       Use zams pdk inspect --osdi FILE to list declared outputs.
-  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
-                       Counts DC iterations, HB corrections, transient OSDI Newton iterations and
-                       cached sparse LU factors/refactors. LTE rejections and peak fill are transient only.
-                       Nested DC exposes only the final bias iteration count for non-OSDI decks.
-  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
-  --top MODULE          Select the top module in the typed VAMS source
-
-SPICE3 raw output
-  --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
-  --raw-ascii           Write an ASCII Values section. Requires --raw-out.
-By default, record named node voltages and branch currents, or just branch
-currents with .option savecurrents. Select signals with a comma-separated
-list such as --probe 'v(out),i(Vin)'.
-With no explicit probe or waveform destination, .control write FILE.raw uses
-binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
-writes a whitespace-separated table. Deck commands write only within the working
-directory and cannot replace input files.
---raw-out cannot be combined with --instance or --op-info.
 
 === zams sim --help (exit=0) ===
 Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
@@ -136,6 +69,8 @@ With .option savecurrents, named branch currents supplement default or requested
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
   --wave-grid print|accepted   Record print samples (default) or initial bias and accepted endpoints
+                       Recordings include the initial state when TSTART is zero.
+                       Accepted-grid FIND and extrema use the recorded endpoints.
                        Both grids retain the two limits of delayed AM and SFFM jumps
   --wave-format FORMAT Select zwf (default) or its alias xwf2
   --save-state FILE    Save an analog checkpoint (single transient, defaults to tstop)
@@ -217,6 +152,74 @@ binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
 writes a whitespace-separated table. Deck commands write only within the working
 directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
+
+=== zams op --help (exit=0) ===
+Usage: zams op --netlist FILE [OPTIONS]
+Solve the DC bias. Accepts zams op FILE or --netlist FILE.
+Show named node voltages and signed branch currents for ordinary circuits.
+Native OSDI decks default to device variables. .option savecurrents adds branch currents to saved signals.
+  --probe EXPR          Select signals for --raw-out.
+  --devices             Select the native OSDI operating-point table.
+  --instance NAME       Select one flattened native instance.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
+                       Selects the device table even with .option savecurrents.
+                       Use zams pdk inspect --osdi FILE to list declared outputs.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
+  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
+
+=== zams dc --help (exit=0) ===
+Usage: zams dc --netlist FILE [OPTIONS]
+Solve the deck's .dc sweep, or a single operating point if absent.
+  --threads auto|N      Worker budget, 1 through 256 (default 20).
+  --parallel-dc [on|off] Use workers for independent deck points or within one solve
+                       (default on). Off limits the entire analysis to one worker.
+                       Source biases stay in order to preserve continuation and hysteresis.
+  --source NAME --start X --stop Y --step D   Override the deck sweep.
+  --probe EXPR          Select v(node) or i(branch).
+  --instance NAME       Select one flattened device for the operating-point table.
+Choose either --probe or --instance. Without --probe or --raw-out, .op and .dc
+decks default to the device table unless .option savecurrents adds branch currents to saved signals.
+Sweep values are volts or amperes. Stepped sweeps stop on the step grid.
+For .dc SRC LIST VALUE ..., points run in the order given, including repeats.
+DC AVG, RMS and INTEG weight each segment by the absolute change in source value.
+For .dc SRC1 START STOP STEP SRC2 START STOP STEP, SRC1 varies fastest.
+Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs the full grid.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
+                       Selects the device table even with .option savecurrents.
+                       Use zams pdk inspect --osdi FILE to list declared outputs.
+  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
+                       Counts DC iterations, HB corrections, transient OSDI Newton iterations and
+                       cached sparse LU factors/refactors. LTE rejections and peak fill are transient only.
+                       Nested DC exposes only the final bias iteration count for non-OSDI decks.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+
+SPICE3 raw output
+  --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
+  --raw-ascii           Write an ASCII Values section. Requires --raw-out.
+By default, record named node voltages and branch currents, or just branch
+currents with .option savecurrents. Select signals with a comma-separated
+list such as --probe 'v(out),i(Vin)'.
+With no explicit probe or waveform destination, .control write FILE.raw uses
+binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
+writes a whitespace-separated table. Deck commands write only within the working
+directory and cannot replace input files.
+--raw-out cannot be combined with --instance or --op-info.
 
 === zams ac --help (exit=0) ===
 Usage: zams ac --netlist FILE [OPTIONS]
@@ -305,6 +308,30 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
   --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
+
+=== zams sens --help (exit=0) ===
+Usage: zams sens --netlist FILE [OPTIONS]
+Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
+  Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
+  --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
+  Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
+  OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
+  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
+  --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
+  Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
+  OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --top-k N             Show the N largest contributors per point in descending order.
+                       Rank by absolute variance share for scalar mismatch, sensitivity
+                       magnitude for complex mismatch, and derivative magnitude for sens.
+                       Ties keep the original order. Totals include all draws.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
 
 === zams rf --help (exit=0) ===
 Usage: zams rf --netlist FILE [OPTIONS]
@@ -400,29 +427,57 @@ for harmonics 1..K in volts or amps. time_s is slow time in seconds.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
-=== zams sens --help (exit=0) ===
-Usage: zams sens --netlist FILE [OPTIONS]
-Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
-  Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
-  --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
-  Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
-  OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
-  With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
-  --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
-  Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
-  OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.
-  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
-  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
-  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
-  --param-seed N       Seed for Gaussian deck parameters (default 0)
-  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
-  --osdi FILE           Load model libraries in order (repeat or comma-separate)
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --top-k N             Show the N largest contributors per point in descending order.
-                       Rank by absolute variance share for scalar mismatch, sensitivity
-                       magnitude for complex mismatch, and derivative magnitude for sens.
-                       Ties keep the original order. Totals include all draws.
-  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+=== zams cosim --help (exit=0) ===
+Usage: zams cosim deck.sp dut.sv --top MODULE --connect MAP.json [OPTIONS]
+       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table|json]
+       zams cosim --help map    Show the connection-map schema and examples
+
+Inputs (mix positional files and flags, one per role)
+  --netlist FILE              .sp, .cir, .scs or .spice, optional for mapped islands
+  --sv FILE, -f PROJECT.f     .sv or .v source after any .f filelist
+  --veryl FILE                .veryl or Veryl.toml, or specify a directory by flag
+  -I DIR, --sv-include DIR    SV include directory (repeatable, also --include-dir)
+  -D NAME[=VALUE], --define NAME[=VALUE]    Define a macro (repeatable)
+  --config CONFIG             JSON, amsd or IEEE view and interface-element settings
+
+Digital simulation
+  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
+                              Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
+  --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
+  --digital-protocol auto|v2|v1     Runner protocol (Celox and Veryl default to V2)
+  --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
+  --mode event|sampled        Event-driven (default) or fixed-period exchanges
+  --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
+  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs requires VPI)
+
+Recordings and results
+  --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
+  --event-log FILE                Transitions (default cosim.events)
+  --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
+  --vcd-out FILE, --vcd FILE      Merged voltages and transitions in VCD
+  --fst-out FILE, --fst FILE      Same trace in binary FST
+  --no-clobber                    Refuse existing files. By default, a successful
+                                  run atomically replaces each matching recording
+  --no-wave                       Keep stdout, probes and hashes. Conflicts with
+                                  recording options, --min-pulse-ps and --save-at
+  --probe LIST                    Final v(node[,ref]), d(port), r(port) and .meas tran
+  --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
+  --save-at T_PS FILE             Save a new checkpoint at or after T_PS
+  --restore FILE                  Resume from a saved checkpoint
+  --incremental                   Reuse a verified coupled prefix (single run)
+  --incremental-dir DIR           Cache directory (default .zams/cosim)
+  --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
+  --verify-cold                   Compare trajectory, recordings and scalars at 0 ULP
+
+Analog simulation and reporting
+  --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
+                 Use ISLAND.NAME for one island, NAME for all matching islands.
+  --temp C[,C...]               Override SPICE temperature in degrees Celsius
+  --sweep [--format csv|json]   Scalar results at each deck corner
+  --islands [report]  --profile  --threads N (1..20)
+  --max-step SEC  --errpreset liberal|moderate|conservative
+  --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
+  --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
 
 === zams mc --help (exit=0) ===
 Usage: zams mc --netlist FILE [OPTIONS]
@@ -436,6 +491,8 @@ phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
 HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or an HB card).
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
+                       HD is unresolved when the carrier is below numerical resolution.
+                       Sampling a SIN source changes its offset and preserves its tone.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
 Cosim requires --top MODULE --connect MAP and a design from --sv FILE, -f PROJECT.f or --veryl FILE.
@@ -484,12 +541,14 @@ Usage: zams mismatch dc|ac|tran|stb|hb --netlist FILE [OPTIONS]
 
 === zams pvt --help (exit=0) ===
 Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
+       zams pvt mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
        zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
 {corner} in flag values and deck paths expands to the corner name.
---threads (1..20) controls solver workers per job.
+For sim and pss, --threads (1..20) controls solver workers per job.
+For mc, --threads controls independent trials. See zams pvt mc --help.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
@@ -505,140 +564,6 @@ outputs and inputs, including those of other corners.
 With sim --json-out -, the corners array contains a name and a runs array
 for each corner in order. A failed corner has no runs. Single-corner --profile
 keeps the native sim report for timing comparisons.
-
-=== zams cosim --help (exit=0) ===
-Usage: zams cosim deck.sp dut.sv --top MODULE --connect MAP.json [OPTIONS]
-       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table|json]
-       zams cosim --help map    Show the connection-map schema and examples
-
-Inputs (mix positional files and flags, one per role)
-  --netlist FILE              .sp, .cir, .scs or .spice, optional for mapped islands
-  --sv FILE, -f PROJECT.f     .sv or .v source after any .f filelist
-  --veryl FILE                .veryl or Veryl.toml, or specify a directory by flag
-  -I DIR, --sv-include DIR    SV include directory (repeatable, also --include-dir)
-  -D NAME[=VALUE], --define NAME[=VALUE]    Define a macro (repeatable)
-  --config CONFIG             JSON, amsd or IEEE view and interface-element settings
-
-Digital simulation
-  --digital-backend icarus|xezim|verilator|veryl|celox|cmd
-                              Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
-  --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
-  --digital-protocol auto|v2|v1     Runner protocol (Celox and Veryl default to V2)
-  --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
-  --mode event|sampled        Event-driven (default) or fixed-period exchanges
-  --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
-  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs requires VPI)
-
-Recordings and results
-  --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
-  --event-log FILE                Transitions (default cosim.events)
-  --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
-  --vcd-out FILE, --vcd FILE      Merged voltages and transitions in VCD
-  --fst-out FILE, --fst FILE      Same trace in binary FST
-  --no-clobber                    Refuse existing files. By default, a successful
-                                  run atomically replaces each matching recording
-  --no-wave                       Keep stdout, probes and hashes. Conflicts with
-                                  recording options, --min-pulse-ps and --save-at
-  --probe LIST                    Final v(node[,ref]), d(port), r(port) and .meas tran
-  --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
-  --save-at T_PS FILE             Save a new checkpoint at or after T_PS
-  --restore FILE                  Resume from a saved checkpoint
-  --incremental                   Reuse a verified coupled prefix (single run)
-  --incremental-dir DIR           Cache directory (default .zams/cosim)
-  --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
-  --verify-cold                   Compare trajectory, recordings and scalars at 0 ULP
-
-Analog simulation and reporting
-  --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
-  --temp C[,C...]               Override SPICE temperature in degrees Celsius
-  --sweep [--format csv|json]   Scalar results at each deck corner
-  --islands [report]  --profile  --threads N (1..20)
-  --max-step SEC  --errpreset liberal|moderate|conservative
-  --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
-  --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
-
-=== zams cosim --help map (exit=0) ===
-Connection-map schema for zams cosim --connect MAP.json
-
-Use a JSON object with optional schema_version 1. A minimal logic map is
-  {"schema_version":1,"vdd":"dd","sample_ps":1,
-   "d2a":[{"port":"dac","nodes":["b0","b1"]}],
-   "a2d":[{"port":"cmp","node":"out"}],"probes":["out","V(b0,b1)"]}
-
-Decks, timing and scope
-  islands        Object mapping island names to deck paths relative to MAP.json.
-                 Decks share a transient stop. Qualify nodes as island.node or set
-                 island on a binding. Keep differential probes within one island.
-  vams           Array of {island, typed, top} or {island, driver, module} entries.
-  sample_ps      Positive integer sample period in ps (default 1). Also sets the
-                 uniform waveform grid. Uniform recordings allow 10,000,000 rows.
-  probes         Array of nodes or V(node,ref) differences for the waveform.
-  instance       Override the --top scope for the map or a logic binding.
-
-Port arrays
-  d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
-                 Use port and either node or nodes (LSB first). Port paths are
-                 relative to --top, including real and inferred bindings.
-  acmi           Infer logic, real or norton_net crossings from --sv/-f and --top.
-                 Real outputs use the IE high resistance unless r_ohm is set.
-                 An empty ANSI leaf such as module rc(input vin, output vout);
-                 endmodule can stand in for analog hardware. For instance u_rc,
-                 stub inputs drive analog nodes and outputs receive their values.
-                 {"acmi":[{"port":"u_rc.vin","node":"in"},
-                          {"port":"u_rc.vout","node":"out"}]}
-  io, inout      Use port and node for a scalar ANSI inout wire driven with
-                 assign pad = en ? data : 1'bz. Reads see the analog receiver.
-                 Use out, oe, in and node for a split pad in io or acmi.
-                 drive = push_pull|open_drain, oe_polarity = high|low,
-                 x_enable = uncertain|drive|release|fatal.
-
-Interface elements (IE)
-  domains        Object mapping names to {vdd, vss} rails (also vdd_node, vss_node).
-                 With vsup=auto, explicit rails win, then the nearest enclosing
-                 instance domain, short instance name, island or unique compatible
-                 domain. Set domain or both rails to disambiguate. Defaults are
-                 vdd and 0 without domains.
-  rules          Object mapping names to IE settings. Select with rule on a pin.
-                 IE settings cascade from * through ancestors to the instance,
-                 then module, map defaults, rule and pin.
-  Settings       vdd, vss, domain, rhi, rlo, rz (ohms), low_ratio, high_ratio,
-                 min_span_v, tr_ps, trise_ps, tfall_ps, tx_ps, tx_x_ps, x_policy
-                 (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
-  Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
-  connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
-                 by name. Nominal vss and vsup (or vdd) default to 0 and 1.
-                 rout, rhi, rlo and rz use ohms. Transition times use seconds.
-                 analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
-                 analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
-
-Real and resolved nets
-  d2a_real       Use node with port and r_ohm, port and r_port, or g_port and
-                 j_port. Optional return (default ground), tr_ps, dc_v with
-                 dc_r_ohm or fixed resistance, or dc_g and dc_j.
-  a2d_real       Use port and node. Observation fields include ref_node, delta_abs,
-                 delta_rel, levels, direction (rise|fall|both) and slope.
-  io_real        Split real or packed [63:0] IEEE-754 ports. Use v_in (sense_port)
-                 with v_out and r_ohm or r_out, or with g_out and j_out.
-                 Also accepts the drive and observation fields above.
-  io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
-  portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
-                 .V, .G, .J reads. Xezim uses native nettypes unless set to true.
-
-Measurements
-  jitter         Object with node and period_ps for period, c2c and TIE RMS and
-                 matched floors. Optional ref_node, threshold_v, edge (rising or
-                 falling), start_ps and stop_ps.
-  adc_spectrum   Event-mode object with code, strobe, samples and coherent odd bin.
-                 Optional signed, harmonics, osr and window (rectangular or hann).
-  power_rails    Array of {name, node, branch} with optional ref_node and island.
-                 Measures delivered charge, energy and average power. Combine with
-                 adc_spectrum for aperture-matched Walden and Schreier FoM.
-  timing_checks  Array of {name, data, clock} with setup_ps, hold_ps, clock_edge
-                 and data_edge (rising|falling|both). Reports physical and
-                 wire-visible slack on mapped bits.
-
-Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --top MODULE.
-See examples/cosim.md for electrical parameters and worked examples.
 
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
@@ -697,15 +622,24 @@ COMPLETED (exit 0) means a clean smoke run without assertions. PASS (exit 0)
 requires a successful golden, meas bound, determinism or cold check.
 Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
 
+=== zams compat --help (exit=0) ===
+Usage: zams compat DECK [--json]
+Detect the dialect and check every sweep point without solving.
+Use trusted decks only. Native model libraries may be loaded.
+Exit 0 for supported decks, 1 for unsupported input.
+
 === zams why --help (exit=0) ===
-Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live]
+Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
 Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
-  --analysis  Defaults to DC, or initial DC for a .tran deck (tran with --live or positive --time).
+  --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
+              With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
+              analyses, defaulting to DC if none are present.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
-              Jump projects the deck's initial state at the observation time.
+              Jump advances to --time and projects the state across the jump.
+  --json      Emit zams.why/1 for a live solve (alias --format json).
   --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
                                      Static inspection uses its initial targets. Live tran executes its events.
   --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.
@@ -715,12 +649,18 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
 Static inspection exits successfully after reporting its findings. A failed live solve exits nonzero.
 
 === zams wave --help (exit=0) ===
-Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
+Usage: zams wave COMMAND FILE.zwf [OPTIONS]
+Indexed recordings may use .zwf or .xwf2.
+  summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]
+                                                   Compact JSON statistics for one run (default 8 signals)
+  zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
+                                                   Inspect a time interval
   slice  FILE [--probe A,B] [--out FILE]           Write the selected rows as CSV
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
                                                    Compare corresponding samples
+  zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
          [--cdr pll [--cdr-bw HZ] [--cdr-damping ZETA] [--cdr-lock-ui N]] [--target-ber BER]
@@ -737,6 +677,7 @@ Usage: zams wave COMMAND FILE.xwf2 [OPTIONS]
   export FILE --format vcd|fst --events FILE.events [--min-pulse-ps WIDTH] [--out FILE]
                                                    Merge cosim voltages and four-state transitions at 1 fs
 
+Summary accepts inclusive --from and --to bounds. Use --json to include JSON errors.
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
 Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
@@ -744,7 +685,8 @@ FST requires --run for multi-run recordings and a file destination.
 VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.digital,
 with contiguous digital bits packed MSB first). Flat keeps the original scalar labels.
 Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
-Eye defaults to a fixed clock (ideal edge at --phase, default 0). Each run starts a fresh clock.
+Eye defaults to a fixed clock centered on the circular mean of threshold crossings.
+--phase sets the time reference (default 0). The JSON phase field echoes this reference.
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
 Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
@@ -759,15 +701,110 @@ blank in CSV and null in JSON. Query JSON contains columns and rows, with null f
 nonfinite samples.
 
 === zams pdk --help (exit=0) ===
-Usage: zams pdk install|compile|check-bin|rc|doctor|inspect [OPTIONS]
-Usage: zams pdk install (--from-archive FILE | --url URL) --sha256 HEX [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
-Verify and install a prebuilt OSDI bundle or install a supported offline kit.
+Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
+Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+       zams pdk rollback [--dest DIR]
+       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
+Use --offline with a digest to reuse the archive cache without downloading.
+
+=== zams cosim --help map (exit=0) ===
+Connection-map schema for zams cosim --connect MAP.json
+
+Use a JSON object with optional schema_version 1. A minimal logic map is
+  {"schema_version":1,"vdd":"dd","sample_ps":1,
+   "d2a":[{"port":"dac","nodes":["b0","b1"]}],
+   "a2d":[{"port":"cmp","node":"out"}],"probes":["out","V(b0,b1)"]}
+
+Decks, timing and scope
+  islands        Object mapping island names to deck paths relative to MAP.json.
+                 Decks share a transient stop. Qualify nodes as island.node or set
+                 island on a binding. Keep differential probes within one island.
+  vams           Array of {island, typed, top} or {island, driver, module} entries.
+  sample_ps      Positive integer sample period in ps (default 1). Also sets the
+                 uniform waveform grid. Uniform recordings allow 10,000,000 rows.
+  probes         Array of nodes or V(node,ref) differences for the waveform.
+  instance       Override the --top scope for the map or a logic binding.
+
+Port arrays
+  d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
+                 Use port and either node or nodes (LSB first). Port paths are
+                 relative to --top, including real and inferred bindings.
+  acmi           Infer logic, real or norton_net crossings from --sv/-f and --top.
+                 Real outputs use the IE high resistance unless r_ohm is set.
+                 An empty ANSI leaf such as module rc(input vin, output vout);
+                 endmodule can stand in for analog hardware. For instance u_rc,
+                 stub inputs drive analog nodes and outputs receive their values.
+                 Celox supports direct scalar stubs with named connections
+                 in a single SV source. Veryl requires top-level ports.
+                 {"acmi":[{"port":"u_rc.vin","node":"in"},
+                          {"port":"u_rc.vout","node":"out"}]}
+  io, inout      Use port and node for a scalar ANSI inout wire driven with
+                 assign pad = en ? data : 1'bz. Reads see the analog receiver.
+                 Use out, oe, in and node for a split pad in io or acmi.
+                 drive = push_pull|open_drain, oe_polarity = high|low,
+                 x_enable = uncertain|drive|release|fatal.
+
+Interface elements (IE)
+  domains        Object mapping names to {vdd, vss} rails (also vdd_node, vss_node).
+                 With vsup=auto, explicit rails win, then the nearest enclosing
+                 instance domain, short instance name, island or unique compatible
+                 domain. Set domain or both rails to disambiguate. Defaults are
+                 vdd and 0 without domains.
+  rules          Object mapping names to IE settings. Select with rule on a pin.
+                 IE settings cascade from * through ancestors to the instance,
+                 then module, map defaults, rule and pin.
+  Settings       vdd, vss, domain, rhi, rlo, rz (ohms), low_ratio, high_ratio,
+                 min_span_v, tr_ps, trise_ps, tfall_ps, tx_ps, tx_x_ps, x_policy
+                 (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
+  Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
+  connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
+                 by name. L2E vsup (or vdd) and vss set drive rails unless
+                 overridden by the map. Unspecified rails use live vdd and 0.
+                 rout, rhi, rlo and rz use ohms. Transition times use seconds.
+                 analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
+                 analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
+
+Real and resolved nets
+  d2a_real       Use node with port and r_ohm, port and r_port, or g_port and
+                 j_port. Optional return (default ground), tr_ps, dc_v with
+                 dc_r_ohm or fixed resistance, or dc_g and dc_j.
+  a2d_real       Use port and node. Observation fields include ref_node, delta_abs,
+                 delta_rel, levels, direction (rise|fall|both) and slope.
+  io_real        Split real or packed [63:0] IEEE-754 ports. Use v_in (sense_port)
+                 with v_out and r_ohm or r_out, or with g_out and j_out.
+                 Also accepts the drive and observation fields above.
+  io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
+                 Celox accepts one direct scalar driver per pad in one SV file.
+                 Celox/Veryl V2 carriers use g_port and j_port, with optional
+                 port for sensed voltage. Use packed 64-bit ports in Veryl.
+  portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
+                 .V, .G, .J reads. Xezim also lowers for VPI or when set to true.
+
+Measurements
+  jitter         Object with node and period_ps for period, c2c and TIE RMS and
+                 matched floors. Optional ref_node, threshold_v, edge (rising or
+                 falling), start_ps and stop_ps.
+  adc_spectrum   Event-mode object with code, strobe, samples and coherent odd bin.
+                 Optional signed, harmonics, osr and window (rectangular or hann).
+  power_rails    Array of {name, node, branch} with optional ref_node and island.
+                 Measures delivered charge, energy and average power. Combine with
+                 adc_spectrum for aperture-matched Walden and Schreier FoM.
+  timing_checks  Array of {name, data, clock} with setup_ps, hold_ps, clock_edge
+                 and data_edge (rising|falling|both). Reports physical and
+                 wire-visible slack on mapped bits.
+
+Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --top MODULE.
+See docs/cosim.md for electrical parameters and worked examples.
 
 === zams pdk install --help (exit=0) ===
-Usage: zams pdk install (--from-archive FILE | --url URL) --sha256 HEX [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
-Verify and install a prebuilt OSDI bundle or install a supported offline kit.
+Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+       zams pdk rollback [--dest DIR]
+       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
+Use --offline with a digest to reuse the archive cache without downloading.
 
 === zams pdk compile --help (exit=0) ===
 Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODULE]
@@ -775,12 +812,13 @@ Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODULE]
   --cache-dir DIR      Overrides ZAMS_CACHE_DIR (default: zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache)
   --openvaf-bin FILE   Select the compiler (overrides ZAMS_OPENVAF_BIN)
   --osdi-dir DIR       Select the bundle (overrides ZAMS_OSDI_DIR)
-Print the OSDI path. Its directory also contains model.va, ams.toml and model.osdi.sha256.
+Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.sha256 and model.osdi.lifecycle.
 
 === zams pdk doctor --help (exit=0) ===
-Usage: zams pdk doctor [--format json]
+Usage: zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk rollback [--dest DIR]
        zams pdk inspect --osdi FILE [--format csv|json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.

@@ -218,8 +218,23 @@ pub(crate) struct Device {
 // Validate source types even for totals-only runs, without opening native
 // libraries or setting up private attribution arenas.
 pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
-    if deck.extra.iter().any(|(e, _)| matches!(e, Extra::Mos1(..))) {
-        return Err("MOS1 has no registered noise model".into());
+    let builtin = deck
+        .elements()
+        .iter()
+        .find(|e| e.kind == 'm' && !crate::deck::osdi_instance(deck, e))
+        .map(|e| &e.name)
+        .or_else(|| {
+            deck.extra.iter().find_map(|(e, _)| match e {
+                Extra::Mos1(_, _, name, _) => Some(name),
+                _ => None,
+            })
+        });
+    if let Some(name) = builtin {
+        return Err(format!(
+            "{}: built-in level-1 MOS (MOS1) does not support periodic or transient noise",
+            deck.display_name(name)
+        )
+        .into());
     }
     Ok(())
 }

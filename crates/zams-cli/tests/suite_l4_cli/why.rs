@@ -415,6 +415,7 @@ fn spectre_combined_source_follows_the_active_analysis() {
     let f = Fixture::new("spectre-combined");
     for source in [
         "simulator lang=spice\nV1 in 0 DC 2 AC 3 SIN(0 1 1k)\nsimulator lang=spectre",
+        "V1 (in 0) vsource dc=2 type=sine sinedc=0 ampl=1 freq=1k",
         "V1 (in 0) vsource dc=2 type=sine ampl=1 freq=1k",
         "V1 (in 0) vsource dc=pow(2,1) mag=3 type=sine ampl=1 freq=1k",
     ] {
@@ -427,7 +428,12 @@ fn spectre_combined_source_follows_the_active_analysis() {
         f.write("test.sp", &format!("{deck}run tran stop=1m step=1u\n"));
         let initial = f.run(&["why"], true);
         assert_eq!(initial, f.run(&["why", "--analysis", "initial-dc"], true));
-        assert!(!initial.contains("ideal constraint conflict"), "{initial}");
+        let inherits_dc = source.starts_with("V1 (") && !source.contains("sinedc=");
+        assert_eq!(
+            initial.contains("ideal constraint conflict"),
+            inherits_dc,
+            "{initial}"
+        );
     }
 }
 

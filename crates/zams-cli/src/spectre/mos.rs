@@ -98,7 +98,6 @@ pub(super) fn device(
     m.cgdo *= multiplier;
     m.cgbo *= multiplier;
     m.cj *= multiplier;
-    m.gmin *= multiplier;
     if multiplier <= 0.
         || !m.w.is_finite()
         || !m.l.is_finite()
@@ -117,7 +116,7 @@ pub(super) fn device(
     }
     Ok(Extra::Mos1(
         pins.clone(),
-        m,
+        Box::new(m),
         e.name.clone(),
         e.args[0].clone(),
     ))

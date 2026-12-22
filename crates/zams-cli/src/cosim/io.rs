@@ -182,6 +182,7 @@ pub(super) struct RunnerV2 {
     pub period: Option<u64>,
     pub stop: u64,
     pub udn: bool,
+    pub logic_width: usize,
 }
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
@@ -419,7 +420,15 @@ impl RunnerV2 {
         if logic.is_empty() {
             logic.push(b'0');
         }
-        logic.reverse();
+        // Each split capture has the same packed width as the settled
+        // logic. Reverse within each vector, preserving capture order.
+        for vector in logic.chunks_mut(self.logic_width) {
+            vector.reverse();
+        }
+        if logic.len() > self.logic_width {
+            logic.insert(2 * self.logic_width, b' ');
+            logic.insert(self.logic_width, b' ');
+        }
         Ok(format!(
             "ZAMS_COSIM {tick} {}{words}\n",
             std::str::from_utf8(&logic)?

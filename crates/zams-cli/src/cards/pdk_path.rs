@@ -32,7 +32,34 @@ pub(super) fn has_variable(text: &str) -> bool {
         .any(|(i, _)| starts_variable(&text[i..]))
 }
 
-fn substitute(name: &str, root: &Path, kit: &Path) -> PathBuf {
+pub(super) fn uses_root(text: &str) -> bool {
+    text.match_indices('$')
+        .any(|(i, _)| matches!(variable(&text[i..]), Some(("PDK_ROOT", _))))
+}
+
+pub(super) fn uses_kit(text: &str) -> bool {
+    text.match_indices('$')
+        .any(|(i, _)| matches!(variable(&text[i..]), Some(("PDK", _))))
+}
+
+pub(super) fn search(dir: &Path, file: &str, paths: &[PathBuf]) -> Result<(PathBuf, bool)> {
+    if let Some(path) = expand(dir, file)? {
+        return Ok((path, false));
+    }
+    let name = super::deck_name(dir, file);
+    let local = dir.join(name.as_ref());
+    if !paths.is_empty() && !local.try_exists()? && Path::new(name.as_ref()).is_relative() {
+        for base in paths {
+            let path = base.join(super::deck_name(base, file).as_ref());
+            if path.is_file() {
+                return Ok((path, true));
+            }
+        }
+    }
+    Ok((local, false))
+}
+
+pub(super) fn substitute(name: &str, root: &Path, kit: &Path) -> PathBuf {
     let mut out = std::ffi::OsString::new();
     let mut rest = name;
     while let Some((prefix, suffix)) = rest.split_once('$') {
@@ -132,15 +159,8 @@ pub(super) fn expand(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     if !name.contains('$') {
         return Ok(None);
     }
-    let mut uses_root = false;
-    let mut uses_kit = false;
-    for (i, _) in name.match_indices('$') {
-        match variable(&name[i..]) {
-            Some(("PDK_ROOT", _)) => uses_root = true,
-            Some(("PDK", _)) => uses_kit = true,
-            _ => (),
-        }
-    }
+    let uses_root = uses_root(name);
+    let uses_kit = uses_kit(name);
     if !uses_root && !uses_kit {
         return Ok(None);
     }

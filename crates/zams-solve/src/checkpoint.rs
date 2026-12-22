@@ -20,6 +20,9 @@ pub struct PortableCheckpoint {
     q: Arc<[f64]>,
     qdot: Arc<[f64]>,
     initial_dc: bool,
+    // A cold start without DC need not be an explicit UIC start.
+    uic_start: bool,
+    floating_jump: Option<f64>,
     dense_promoted: [bool; 2],
     // Only disk images replay limiter state. Portable branches exclude it.
     limiter_states: Option<Arc<[f64]>>,
@@ -112,7 +115,7 @@ impl PortableCheckpoint {
         if layout != self.layout_hash {
             return Err(error("portable checkpoint layout mismatch"));
         }
-        if params != self.static_params_hash {
+        if params != self.static_params_hash || self.uic_start != (self.time == 0. && config.uic) {
             return Err(error("portable checkpoint static parameter mismatch"));
         }
         self.tral
@@ -129,9 +132,11 @@ impl PortableCheckpoint {
         lineage: Arc<()>,
         tral: Option<crate::TralImage>,
     ) -> Simulator {
+        circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.transitions = self.transitions.clone();
         // The portable image stores driver values. Rebuild their derived index on attach.
+        circuit.finish_input_edit();
         circuit.drivers = crate::driver_breaks::Drivers::new(self.drivers.clone());
         circuit.switches = self.switches.clone();
         circuit.norton_drives = self.norton_drives.clone();
@@ -152,6 +157,7 @@ impl PortableCheckpoint {
             guard.restore(memory);
         }
         Simulator {
+            uic_warnings: Vec::new(),
             tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),
             lineage,
@@ -373,6 +379,8 @@ impl Simulator {
             path_word: path_word.into(),
             trajectory_hash: self.trajectory_hash,
             initial_dc: a.initial_dc,
+            uic_start: self.time == 0. && self.config.uic,
+            floating_jump: self.circuit.floating_jump,
             dense_promoted: self.circuit.dense_promoted(),
             // Keep the accepted limiter bits paired with a.tral. A dormant
             // device's last native bias can differ from the circuit endpoint.
@@ -453,6 +461,42 @@ impl Simulator {
             tral,
         ))
     }
+}
+
+#[test]
+fn checkpoint_binds_explicit_uic_only_until_the_first_step() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1k\nC1 x 0 1u")?,
+        Config::default(),
+        vec![],
+        false,
+    )?;
+    for uic in [false, true] {
+        sim.config.uic = uic;
+        let start = sim.checkpoint(&[])?;
+        let mut disk = Vec::new();
+        sim.save_analog(&mut disk)?;
+        // The last section before the empty context length and checksum
+        // must distinguish an explicit non-UIC start from a legacy image.
+        let (&flag, body) = disk[..disk.len() - 16].split_last().unwrap();
+        assert!(body.ends_with(b"UICSTART"));
+        assert_eq!(flag, u8::from(uic));
+        sim.config.uic = !uic;
+        assert!(sim.resume(&start).is_err());
+        let err = sim.restart_analog(&disk[..]).unwrap_err();
+        assert!(err.to_string().contains("startup mismatch (UIC)"), "{err}");
+        sim.config.uic = uic;
+        sim.resume(&start)?;
+        sim.restart_analog(&disk[..])?;
+    }
+    sim.step(1e-6)?;
+    let running = sim.checkpoint(&[])?;
+    let mut disk = Vec::new();
+    sim.save_analog(&mut disk)?;
+    sim.config.uic = false;
+    sim.resume(&running)?;
+    sim.restart_analog(&disk[..])?;
+    Ok(())
 }
 
 #[test]

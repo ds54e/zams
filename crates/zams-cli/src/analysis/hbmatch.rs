@@ -1,8 +1,5 @@
 //! Driven single-tone HB readouts shared by mismatch and sampled trials.
-use super::{
-    dcmatch::{pair, Projection},
-    *,
-};
+use super::{dcmatch::Projection, *};
 use zams_solve::{AcMismatchPolar, Complex64, HarmonicBalance, HbMismatchPoint, Node};
 
 pub(super) const HELP: &str = "Estimate driven single-tone HB mismatch at zero statistical draw.
@@ -65,45 +62,24 @@ impl Grid {
     pub fn sample(
         &self,
         deck: &LoadedDeck,
-        c: &mut Circuit,
+        c: &Circuit,
         nodes: &[Node],
-        sampled_source: bool,
-        counters: &mut Option<PhaseCounters>,
+        counters: Option<&mut PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
-        let orbit = match self.orbit(deck, c, counters.as_mut()) {
-            Ok(orbit) => orbit,
-            // Replacing the sole tone leaves a constant solution. Let HB
-            // validate the devices and other sources before taking this limit.
-            Err(err)
-                if sampled_source
-                    && err
-                        .to_string()
-                        .contains("harmonic balance requires nonzero forcing") =>
-            {
-                let resistances = deck.resistances(c)?;
-                let dc = counted_dc(c, counters, |c| {
-                    resistances.operating_point(c, 0., None, None)
-                })?;
-                let value = voltage(&dc, nodes[0]) - voltage(&dc, nodes[1]);
-                return Ok(
-                    self.sample_bins(|h| Complex64::new(if h == 0 { value } else { 0. }, 0.))
-                );
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(self.sample_bins(|h| hb::differential(&orbit.harmonics[h], nodes[0], nodes[1])))
-    }
-
-    fn sample_bins(&self, y: impl Fn(usize) -> Complex64) -> Vec<Option<f64>> {
+        // Sampling a SIN offset preserves its tone. A genuinely unforced
+        // draw must fail the same excitation check as standalone driven HB.
+        let orbit = self.orbit(deck, c, counters)?;
+        let y = |h: usize| hb::differential(&orbit.harmonics[h], nodes[0], nodes[1]);
+        let carrier = orbit.resolved_carrier((nodes[0], nodes[1]));
         let mut row = Vec::new();
         for &h in &self.bins {
             let z = y(h);
             row.extend([z.re, z.im, z.abs()].map(Some));
             if h >= 2 {
-                row.push(distortion(z, y(1)));
+                row.push(carrier.and_then(|fund| distortion(z, fund)));
             }
         }
-        row
+        Ok(row)
     }
 }
 
@@ -119,8 +95,12 @@ pub(super) fn report(
     draws: Projection,
     table: &mut Table,
 ) -> Result<()> {
-    let output = pair(deck, c, probe)?;
+    let output = deck.resolve_pair(probe, c)?;
     let orbit = grid.orbit(deck, c, None)?;
+    let carrier = orbit.resolved_carrier(output);
+    if carrier.is_none() && grid.bins.iter().any(|&h| h >= 2) {
+        eprintln!("warning: unresolved HB carrier for {probe}, hd_dbc and sigma_dbc unavailable");
+    }
     table.columns(
         [
             "probe",
@@ -155,7 +135,9 @@ pub(super) fn report(
             .iter()
             .map(|&h| {
                 let output = y(h);
-                let hd_dbc = (h >= 2).then(|| distortion(output, y(1))).flatten();
+                let hd_dbc = carrier
+                    .filter(|_| h >= 2)
+                    .and_then(|fund| distortion(output, fund));
                 HbMismatchPoint {
                     harmonic: h,
                     frequency_hz: h as f64 * grid.fund,

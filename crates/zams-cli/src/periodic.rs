@@ -2,6 +2,7 @@
 pub(super) mod autonomous;
 pub(crate) mod noise;
 mod phase_noise;
+use crate::probe_core::voltage_difference;
 use crate::{
     deck::{load_deck, load_forced_deck, load_transient_deck, LoadedDeck},
     devices::Extra,
@@ -11,7 +12,7 @@ use crate::{
 use std::{collections::BTreeMap, path::Path};
 use zams_solve::{
     floquet::{ForcedOrbit, NoiseReadout, Shooting},
-    voltage, Circuit, Complex64, Config, Method, Node, Simulator, GROUND,
+    Circuit, Complex64, Config, Method, Node, Simulator, GROUND,
 };
 
 const HELP: &str = "zams pss --netlist FILE --period T --probe 'v(out)'
@@ -20,6 +21,8 @@ zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --har
 HB returns one period starting at the positive cosine phase of the probe fundamental.
 zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
 zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+  Sampled readout requires bandwidth limiting before sampling. Direct white noise
+  feedthrough gives an unbounded alias sum. Use average for the unfolded spectrum.
   --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
   and pinned PSP103 (swgeo=1). Avoid frequencies that translate to DC.
   SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
@@ -432,7 +435,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             probe.trim().to_ascii_lowercase().replace(' ', ""),
             orbit
                 .samples()
-                .map(|(t, x)| (t, voltage(x, p) - voltage(x, n) + offset)),
+                .map(|(t, x)| (t, voltage_difference(x, (p, n)) + offset)),
         );
     }
     let mut table = crate::analysis::Table::for_flags(&flags)?;
@@ -575,8 +578,10 @@ pub(super) fn shoot(
             max_newton: flags
                 .get("--max-newton")
                 .map_or(Ok(10), |s| crate::integer(s))?,
-            atol: 1e-9,
-            rtol: 1e-7,
+            // Pass tighter deck tolerances through to shooting. The solver
+            // applies roundoff floors to closure without changing the replay.
+            atol: sim.config.atol.min(1e-9),
+            rtol: sim.config.rtol.min(1e-7),
         },
     )?;
     resistances.check_orbit(orbit.samples())?;

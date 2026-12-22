@@ -54,6 +54,7 @@ pub(crate) struct Symbolic {
     leaf: usize,
     // Only build the fallback ordering if a numeric pivot requires it.
     gp: OnceLock<Arc<super::GpSymbolic>>,
+    packed: OnceLock<Arc<PackedPlan>>,
 }
 
 // Owned by one SparseFactor, never by a symbolic plan or by a trial bank.
@@ -128,6 +129,10 @@ pub struct HelixLu {
     bad_input: std::sync::atomic::AtomicBool,
     ratios: Vec<f64>,
     pivoted: Option<(GpLu, Vec<usize>)>,
+    dc_pivots: Option<Vec<usize>>,
+    // The static storage is released during GP solves. Remember which
+    // representation to rebuild, including exceptional combined scales.
+    static_compact: bool,
     scaled_input_changed: Vec<bool>,
     queued: Vec<bool>,
     workers: usize,
@@ -135,6 +140,9 @@ pub struct HelixLu {
     fallback: bool,
     // Pivot order, not the original CSC column or the count of dirty columns.
     last_failed_col: Option<usize>,
+    // Keep a small, private history across successful static DC retries.
+    // These are candidates for a proof on the new stamp, never a blacklist.
+    dc_rejections: [usize; 8],
     stats: LuStats,
 }
 
@@ -474,7 +482,175 @@ impl Symbolic {
             compact,
             leaf,
             gp: OnceLock::new(),
+            packed: OnceLock::new(),
         }
+    }
+}
+
+// Read-only triangular solve layout. Keep it separate from Symbolic so a
+// changed matching doesn't pin the entire old analysis through the LRU.
+pub(crate) struct PackedPlan {
+    columns: Box<[PackedColumn]>,
+    rows: Box<[usize]>,
+    ends: Box<[usize]>,
+    // Destination pivot, source pivot, scaled CSC slot, in incoming order.
+    incoming: Box<[(usize, usize, usize)]>,
+    gp: bool,
+}
+
+struct PackedColumn {
+    rhs: usize,
+    out: usize,
+    start: usize,
+    diag: usize,
+}
+
+impl PackedPlan {
+    fn new(lu: &HelixLu) -> Self {
+        let n = lu.symbolic.perm.len();
+        let mut columns = Vec::with_capacity(n);
+        let mut rows = Vec::new();
+        let mut incoming = Vec::new();
+        let ends = if let Some((gp, _)) = &lu.pivoted {
+            for k in 0..n {
+                let start = rows.len();
+                rows.extend(gp.u.column(k).iter().map(|e| e.0));
+                columns.push(PackedColumn {
+                    rhs: gp.symbolic.original_row[gp.row_perm[k]],
+                    out: gp.symbolic.col_perm[k],
+                    start,
+                    diag: rows.len(),
+                });
+                rows.push(k);
+                rows.extend(gp.l.column(k).iter().map(|e| gp.inv_row_perm[e.0]));
+            }
+            vec![n]
+        } else {
+            let plan = &lu.symbolic;
+            for k in 0..n {
+                let col = lu.column(k);
+                columns.push(PackedColumn {
+                    rhs: plan.row_perm[k],
+                    out: plan.perm[k],
+                    start: rows.len(),
+                    diag: rows.len() + col.diagonal,
+                });
+                rows.extend_from_slice(col.rows);
+            }
+            for k in (0..n).rev() {
+                incoming.extend(plan.off_block[k].iter().map(|&(i, s)| (i, k, s)));
+            }
+            incoming.sort_by_key(|e| e.0);
+            plan.block_ends.clone()
+        };
+        Self {
+            columns: columns.into_boxed_slice(),
+            rows: rows.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            incoming: incoming.into_boxed_slice(),
+            gp: lu.fallback,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        size_of_val(self)
+            + 2 * size_of::<usize>()
+            + size_of_val(&*self.columns)
+            + size_of_val(&*self.rows)
+            + size_of_val(&*self.ends)
+            + size_of_val(&*self.incoming)
+    }
+
+    pub(crate) fn solve(&self, data: &[f64], b: &[f64], x: &mut [f64], work: &mut [f64]) {
+        let n = b.len();
+        let (values, rest) = data.split_at(self.rows.len());
+        let (scales, off) = rest.split_at(if self.gp { 0 } else { 2 * n });
+        for (c, v) in self.columns.iter().zip(work.iter_mut()) {
+            *v = if self.gp {
+                b[c.rhs]
+            } else {
+                b[c.rhs] * scales[c.rhs]
+            };
+        }
+
+        // Match HELIX serial's descending BTF order. Large fan-in rows
+        // use the same fixed segments as SolvePlan::dense, including zeros.
+        let mut limit = self.incoming.len();
+        for (id, &end) in self.ends.iter().enumerate().rev() {
+            let first = if id == 0 { 0 } else { self.ends[id - 1] };
+            let start = self.incoming[..limit].partition_point(|e| e.0 < first);
+            let mut slot = start;
+            for row in self.incoming[start..limit].chunk_by(|a, b| a.0 == b.0) {
+                let i = row[0].0;
+                if row.len() >= 2048 {
+                    for part in row.chunks(256) {
+                        let mut sum = 0.;
+                        for &(_, j, _) in part {
+                            sum += work[j] * off[slot];
+                            slot += 1;
+                        }
+                        work[i] -= sum;
+                    }
+                } else {
+                    for &(_, j, _) in row {
+                        if work[j] != 0. {
+                            work[i] -= off[slot] * work[j];
+                        }
+                        slot += 1;
+                    }
+                }
+            }
+            limit = start;
+            for k in first..end - 1 {
+                let v = work[k];
+                if self.gp || v != 0. {
+                    for s in self.columns[k].diag + 1..self.columns[k + 1].start {
+                        work[self.rows[s]] -= values[s] * v;
+                    }
+                }
+            }
+            for k in (first..end).rev() {
+                let c = &self.columns[k];
+                let v = work[k] / values[c.diag];
+                work[k] = v;
+                if self.gp || v != 0. {
+                    for s in c.start..c.diag {
+                        work[self.rows[s]] -= values[s] * v;
+                    }
+                }
+                x[c.out] = if self.gp { v } else { v * scales[n + c.out] };
+            }
+        }
+    }
+}
+
+impl HelixLu {
+    pub(crate) fn pack(&self, data: &mut Vec<f64>) -> Arc<PackedPlan> {
+        assert!(self.valid);
+        let n = self.symbolic.perm.len();
+        if let Some((gp, _)) = &self.pivoted {
+            let plan = Arc::new(PackedPlan::new(self));
+            data.reserve(plan.rows.len());
+            for k in 0..n {
+                data.extend(gp.u.column(k).iter().map(|e| e.1));
+                data.push(gp.u_diag[k]);
+                data.extend(gp.l.column(k).iter().map(|e| e.1));
+            }
+            return plan;
+        }
+        let plan = self
+            .symbolic
+            .packed
+            .get_or_init(|| Arc::new(PackedPlan::new(self)));
+        data.reserve(plan.rows.len() + 2 * n + plan.incoming.len());
+        for k in 0..n {
+            data.extend_from_slice(self.column(k).values);
+        }
+        data.extend_from_slice(&self.row_scale);
+        data.extend_from_slice(&self.col_scale);
+        data.extend(plan.incoming.iter().map(|&(_, _, s)| self.input[s]));
+        plan.clone()
     }
 }
 
@@ -488,6 +664,15 @@ impl HelixLu {
         a: &CscPattern,
         values: Option<&[f64]>,
         workers: usize,
+    ) -> Result<Self> {
+        Self::analyze_with(a, values, workers, None)
+    }
+
+    pub(crate) fn analyze_with(
+        a: &CscPattern,
+        values: Option<&[f64]>,
+        workers: usize,
+        slot: Option<&mut Option<Arc<Symbolic>>>,
     ) -> Result<Self> {
         check_offsets(a.n, &a.col_ptr, a.row_idx.len())?;
         let n = a.n;
@@ -516,7 +701,17 @@ impl HelixLu {
                 col_scale: vec![1.; n],
             }
         };
-        let symbolic = Symbolic::cached(a, &assignment.rows);
+        let symbolic = if let Some(slot) = slot {
+            if !slot
+                .as_ref()
+                .is_some_and(|plan| plan.matches_pattern(a) && plan.matches_rows(&assignment.rows))
+            {
+                *slot = Some(Arc::new(Symbolic::build(a, &assignment.rows)));
+            }
+            slot.as_ref().unwrap().clone()
+        } else {
+            Symbolic::cached(a, &assignment.rows)
+        };
         Ok(Self::from_plan(
             symbolic,
             assignment.row_scale,
@@ -585,6 +780,7 @@ impl HelixLu {
             symbolic.new_panels()
         };
         Self {
+            static_compact: compact.is_some(),
             compact,
             segment_sums: std::sync::Mutex::new(vec![0.; symbolic.solve_plan.segment_count()]),
             scale,
@@ -607,10 +803,12 @@ impl HelixLu {
             dirty: BinaryHeap::with_capacity(n),
             input: vec![0.; nnz + 1],
             pivoted: None,
+            dc_pivots: None,
             workers: workers.max(1),
             valid: false,
             fallback: false,
             last_failed_col: None,
+            dc_rejections: [NONE; 8],
             stats: LuStats::default(),
         }
     }
@@ -659,7 +857,8 @@ impl HelixLu {
     }
 
     pub(crate) fn is_compact(&self) -> bool {
-        self.compact.is_some()
+        // GP releases the numeric storage but keeps the static schedule for replay.
+        self.static_compact
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -685,7 +884,10 @@ impl HelixLu {
         self.retire_generation();
         self.valid = false;
         self.fallback = false;
+        self.pivoted = None;
+        self.dc_pivots = None;
         self.last_failed_col = None;
+        self.dc_rejections.fill(NONE);
         self.column_maxima = false;
     }
 
@@ -721,7 +923,7 @@ impl HelixLu {
                 self.scale[s] = self.row_scale[self.symbolic.pattern.row_idx[s]] * col;
             }
         }
-        self.compact.is_none() || self.scale.iter().all(|v| v.is_normal())
+        !self.static_compact || self.scale.iter().all(|v| v.is_normal())
     }
 
     pub(crate) fn update_linear(
@@ -741,7 +943,7 @@ impl HelixLu {
             return Ok(false);
         }
         let full = !self.valid;
-        self.numeric(|s| values[s], !full, full, columns, true)?;
+        self.numeric::<false>(|s| values[s], !full, full, columns, true)?;
         Ok(true)
     }
 
@@ -865,7 +1067,10 @@ impl HelixLu {
     // earlier pivot already failed). Bound the probe independently of nnz.
     fn pivot_still_fails(&self, k: usize, value: &impl Fn(usize) -> f64) -> bool {
         let sources = self.column_sources(k);
-        let d = self.column(k).diagonal;
+        let (level, p) = self.symbolic.position[k];
+        let d = self.symbolic.levels[level][p / WIDTH]
+            .column(p % WIDTH)
+            .diagonal;
         let fill = self.symbolic.pattern.row_idx.len();
         let pivot = value(sources[d]).abs();
         if d > WIDTH || sources[..d].iter().any(|&s| s != fill && value(s) != 0.) {
@@ -955,7 +1160,7 @@ impl HelixLu {
         Ok(true)
     }
 
-    fn numeric(
+    fn numeric<const DC: bool>(
         &mut self,
         value: impl Fn(usize) -> f64 + Sync,
         partial: bool,
@@ -965,13 +1170,23 @@ impl HelixLu {
     ) -> Result<()> {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
         let had_factor = self.valid;
-        let previous_repivots = self.stats.repivots;
+        let previous_factors = self.stats.factor_calls;
         let partial = partial && self.valid && !self.fallback;
         // Lock GP only within Newton. Even a small stamp change can restore
         // the static order that a replay with empty numeric caches will use.
-        let probe_static = !self.valid
-            || !self.fallback
-            || ((stage_entry || factor) && !self.static_still_fails(&value));
+        let remembered = DC
+            && self.valid
+            && !factor
+            && (!self.fallback || stage_entry)
+            && self
+                .dc_rejections
+                .iter()
+                .take_while(|&&k| k != NONE)
+                .any(|&k| self.pivot_still_fails(k, &value));
+        let probe_static = !remembered
+            && (!self.valid
+                || !self.fallback
+                || ((stage_entry || factor) && !self.static_still_fails(&value)));
         // Retire the old generation before any fallible work. A fixed
         // scaling also permits retaining the inverse norm when only the
         // scaled input is available, but cannot certify raw CSC warnings.
@@ -983,6 +1198,9 @@ impl HelixLu {
             && (self.try_static(&value, partial, factor, columns)?
                 || (self.retry_reduced && self.retry_weighted()?))
         {
+            if let Some((lu, _)) = self.pivoted.take() {
+                self.dc_pivots = (DC && lu.valid).then_some(lu.row_perm);
+            }
             self.fallback = false;
             if self.same_static_input {
                 self.factor_gen = previous_gen;
@@ -994,6 +1212,21 @@ impl HelixLu {
             #[cfg(any(test, feature = "profiling-counters"))]
             if probe_static {
                 crate::profiling::count(|c| &mut c.helix_gp_fallbacks);
+            }
+            if DC && probe_static {
+                if let Some(k) = self.last_failed_col {
+                    let pos = self
+                        .dc_rejections
+                        .iter()
+                        .position(|&old| old == k)
+                        .unwrap_or(self.dc_rejections.len() - 1);
+                    self.dc_rejections[..=pos].rotate_right(1);
+                    self.dc_rejections[0] = k;
+                }
+            }
+            if self.compact.is_some() || !self.levels.is_empty() {
+                self.static_compact = self.compact.take().is_some();
+                self.levels = Vec::new();
             }
             if self.pivoted.is_none() {
                 let lu = if let Some(gp) = self.symbolic.gp.get() {
@@ -1010,15 +1243,23 @@ impl HelixLu {
             let before = lu.stats;
             // At stage entry GP rechecks locked pivots against the fresh
             // choice and repivots only if the cached order no longer agrees.
-            let gp_iter = if factor || !self.fallback {
+            // After a static success, the old GP permutation is a hint only.
+            // DC supplies every CSC slot. Certify the prior GP order exactly
+            // as at stage entry, even for a rejection inside Newton.
+            let gp_iter = if factor || (!DC && !self.fallback) {
                 super::REPIVOT_ITER
-            } else if stage_entry {
+            } else if stage_entry || !self.fallback {
                 0
             } else {
                 1
             };
-            lu.update_stage(gp_iter, |s| value(src[s]))?;
-            if probe_static {
+            let saved = self.dc_pivots.take().filter(|_| DC && gp_iter == 0);
+            if let Some(pivots) = saved {
+                lu.resume_dc(pivots, |s| value(src[s]))?;
+            } else {
+                lu.update_stage(gp_iter, |s| value(src[s]))?;
+            }
+            if probe_static || !self.fallback {
                 // GP has refreshed even slots omitted by Newton activity.
                 // A later static retry always reloads all scaled entries.
                 for (&s, &v) in src.iter().zip(&lu.values) {
@@ -1039,7 +1280,9 @@ impl HelixLu {
             self.stats.nnz_u = lu.stats.nnz_u;
             self.stats.min_pivot_ratio = lu.stats.min_pivot_ratio;
         }
-        if had_factor && (factor || self.stats.repivots != previous_repivots) {
+        // Switching back to a certified GP permutation can be a fixed
+        // update. Count only actual searches outside refactor_calls.
+        if had_factor && self.stats.factor_calls != previous_factors {
             self.stats.refactor_repivot += 1;
         }
         self.valid = true;
@@ -1053,6 +1296,16 @@ impl HelixLu {
         factor: bool,
         columns: Option<&[usize]>,
     ) -> Result<bool> {
+        if self.compact.is_none() && self.levels.is_empty() {
+            debug_assert!(!partial || self.symbolic.perm.is_empty());
+            if self.static_compact {
+                self.compact = Some(Box::new(Compact::new(
+                    self.symbolic.compact.as_ref().unwrap(),
+                )));
+            } else {
+                self.levels = self.symbolic.new_panels();
+            }
+        }
         self.dirty.clear();
         self.last_failed_col = None;
         let n = self.symbolic.perm.len();
@@ -1397,7 +1650,7 @@ impl HelixLu {
     pub fn factor(&mut self, values: &[f64]) -> Result<()> {
         self.check_len(values)?;
         self.column_maxima = false;
-        self.numeric(|s| values[s], false, true, None, true)
+        self.numeric::<false>(|s| values[s], false, true, None, true)
     }
     fn check_len(&self, values: &[f64]) -> Result<()> {
         if self.symbolic.pattern.row_idx.len() != values.len() {
@@ -1415,7 +1668,7 @@ impl HelixLu {
         // Compare every CSC slot with the previous numeric input. The
         // compact masks and panel DAG propagate only changed L bits.
         // numeric forces a complete reload after a pivoted fallback.
-        self.numeric(|s| values[s], true, false, None, false)?;
+        self.numeric::<false>(|s| values[s], true, false, None, false)?;
         Ok(if self.fallback || self.stats.repivots != repivots {
             RefactorStatus::Repivoted
         } else {
@@ -1529,13 +1782,22 @@ impl HelixLu {
             self.stats.record_refactor(0, self.symbolic.pattern.n);
             return Ok(());
         }
-        self.numeric(
+        self.numeric::<false>(
             |s| values[s],
             true,
             false,
             Some(&changes.columns),
             iter == 0,
         )
+    }
+
+    pub(crate) fn update_dc(
+        &mut self,
+        stage_entry: bool,
+        value: impl Fn(usize) -> f64 + Sync,
+    ) -> Result<()> {
+        self.column_maxima = false;
+        self.numeric::<true>(value, self.valid, !self.valid, None, stage_entry)
     }
 
     pub(crate) fn update(
@@ -1549,7 +1811,7 @@ impl HelixLu {
         // A Newton activity list says nothing about the previous trial's
         // integration coefficient or switch state.
         let columns = columns.filter(|cols| iter != 0 && cols.len() < self.symbolic.partial_limit);
-        self.numeric(value, !full, full, columns, iter == 0)
+        self.numeric::<false>(value, !full, full, columns, iter == 0)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -1806,6 +2068,21 @@ mod tests {
             .collect()
     }
 
+    fn check_packed(lu: &HelixLu, b: &[f64]) {
+        let n = b.len();
+        let mut work = vec![0.; n];
+        let mut expected = b.to_vec();
+        lu.solve(&mut expected, &mut work);
+        let mut data = Vec::new();
+        let plan = lu.pack(&mut data);
+        let mut x = vec![f64::NAN; n];
+        plan.solve(&data, b, &mut x, &mut work);
+        assert!(x
+            .iter()
+            .zip(expected)
+            .all(|(v, w)| v.to_bits() == w.to_bits()));
+    }
+
     fn dense_blocks(widths: impl Iterator<Item = usize>) -> CscPattern {
         let mut a = CscPattern {
             n: 0,
@@ -1986,6 +2263,7 @@ mod tests {
                     check_panel_warning(&lu, n, lower == 1.);
                     bits.extend(factors(&lu));
                     let mut rhs = [1., -0., 3.].repeat(width);
+                    check_packed(&lu, &rhs);
                     lu.solve(&mut rhs, &mut vec![0.; n]);
                     bits.extend(rhs.into_iter().map(f64::to_bits));
                 }
@@ -2858,6 +3136,7 @@ mod tests {
             values[pivot] = -0.;
             assert_eq!(lu.refactor(&values)?, RefactorStatus::Repivoted);
             assert!(lu.fallback);
+            assert!(lu.compact.is_none() && lu.is_compact());
             gp.factor(&values)?;
             for transpose in [false, true] {
                 let mut rhs = [0.7, -0., 0.125, -1.].repeat(a.n / 4);
@@ -3625,6 +3904,45 @@ mod tests {
     }
 
     #[test]
+    fn dc_rechecks_previous_rejections_after_static_recovery() -> Result<()> {
+        let pattern = dense_blocks(std::iter::repeat_n(2, 4));
+        let plan = HelixLu::newton_plan(&pattern)?;
+        let mut warm = HelixLu::from_newton_plan(plan.clone(), 1);
+        let solve = |lu: &HelixLu| {
+            let mut rhs = [0.7, -0.3].repeat(4);
+            lu.solve(&mut rhs, &mut [0.; 8]);
+            rhs.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        let limit = super::super::PIVOT_TOL;
+        let mut timings = crate::profiling::StageTimings::default();
+        for k in [2, 6, 2, 6, 6] {
+            let mut stamp = [4., 1., 1., 4.].repeat(4);
+            let slot = warm.column_sources(k)[0];
+            for diag in [limit.next_down(), limit] {
+                stamp[slot] = diag;
+                timings.measure(|| warm.update_dc(diag == limit, |s| stamp[s]))?;
+                let mut fresh = HelixLu::from_newton_plan(plan.clone(), 1);
+                fresh.factor(&stamp)?;
+                assert_eq!(warm.fallback, diag < limit);
+                assert_eq!(warm.pivoted.is_some(), warm.fallback);
+                assert_eq!(
+                    warm.compact.is_none() && warm.levels.is_empty(),
+                    warm.fallback
+                );
+                assert_eq!(solve(&warm), solve(&fresh));
+            }
+        }
+        // Only the first encounter with each bad pivot tries static LU.
+        assert_eq!(timings.counters.helix_gp_fallbacks, 2);
+        assert_eq!(warm.stats.factor_calls, 4);
+        assert_eq!(warm.stats.refactor_calls, 6);
+        assert_eq!(warm.stats.refactor_repivot, 3);
+        warm.invalidate_numeric();
+        assert_eq!(warm.dc_rejections, [NONE; 8]);
+        Ok(())
+    }
+
+    #[test]
     fn cached_zero_diagonal_recovers_when_a_predecessor_fills_it() -> Result<()> {
         let pattern = dense_blocks(std::iter::once(3));
         let mut warm = HelixLu::analyze_pattern(&pattern, None, 1)?;
@@ -3666,6 +3984,8 @@ mod tests {
             let expected = solve(&lu);
             for iter in [0, 4] {
                 lu.factor(&[0., 2., 3., 1.])?;
+                check_packed(&lu, &[-0., 0.3]);
+                check_packed(&lu, &[0.2, 0.7]);
                 assert!(lu.fallback);
                 lu.update(1, None, |s| stamp[s])?;
                 assert!(lu.fallback);

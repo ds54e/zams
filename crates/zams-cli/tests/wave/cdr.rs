@@ -432,7 +432,7 @@ fn asymmetric_deterministic_jitter_and_full_bathtub_opening() {
         &f,
         (0..100).map(|i| 2. * f64::from(i) + if i % 10 == 0 { 0.125 } else { -0.125 }),
     );
-    for (target, tj, width) in [("1e-12", 0.25, 0.75), ("0.3", 0., 1.)] {
+    for (target, tj, width) in [("1e-12", 0.25, 0.75), ("0.3", 0.25, 0.75)] {
         let r = f.post(&[&RECOVER[..6], &["--target-ber", target]].concat());
         assert_eq!(r["dj_pp"].number(), 0.25);
         assert_eq!(r["rj_rms"].number(), 0.);
@@ -454,7 +454,8 @@ fn fixed_ber_uses_one_transition_per_bit_despite_recrossings() {
     assert_eq!(r["locked_transitions"].number(), 80.);
     assert_eq!(r["repeat_crossings"].number(), 2.);
     assert_eq!(r["rho_t"].number(), 0.5);
-    assert_eq!(r["eye_width_at_ber"].number(), 1.);
+    assert_eq!(r["tj_at_ber"].number(), 0.25);
+    assert_eq!(r["eye_width_at_ber"].number(), 0.75);
 }
 
 #[test]

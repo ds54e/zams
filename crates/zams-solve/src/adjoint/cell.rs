@@ -133,6 +133,7 @@ impl Segment {
         }
     }
     fn after_jump(&self, sim: &Simulator, origin: Option<usize>) -> Result<Self> {
+        super::check_jump(&sim.circuit, sim.time)?;
         let mut next = Self::new(sim);
         for (i, (old, new)) in self
             .circuit
@@ -240,6 +241,7 @@ impl CellTape {
         {
             return Err(error("invalid cell tape clock mesh").into());
         }
+        super::check_jump(&sim.circuit, sim.time)?;
         if !sim.circuit.supports_adjoint() {
             return Err(error("device does not support ADJOINT recording").into());
         }
@@ -292,6 +294,7 @@ impl CellTape {
             x: p.x.clone(),
         });
         let (s, edges) = sim.step(end)?;
+        super::check_jump(&sim.circuit, s.start)?;
         let index = self.path.events.len();
         let source_corner = ledger && c.capacitive_source_corner(s.start);
         let projected = !Arc::ptr_eq(&s.first, &segment.last().x);
@@ -402,7 +405,7 @@ impl CellTape {
             let seed = sim.jump_seed()?;
             let old = sim.circuit.clone();
             for &(i, on) in &switches {
-                sim.circuit.switch_mut(i).on = on;
+                sim.circuit.runtime_switch_mut(i).on = on;
             }
             let edges = match sim.jump_from(&seed) {
                 Ok(e) => e,
@@ -702,7 +705,9 @@ fn landing(
     }
 
     for (i, sw) in c.switches.iter().enumerate() {
-        let Some((p, n)) = sw.control else { continue };
+        let Some((p, n)) = sw.discrete_control() else {
+            continue;
+        };
         let level = sw.threshold + if sw.on { -sw.hysteresis } else { sw.hysteresis };
         let poly = crate::Quadratic::through(
             s.node_at(p, 0.) - s.node_at(n, 0.) - level,
@@ -782,6 +787,7 @@ fn reverse_jump(
     let left = pre.last();
     let right = &post.start;
     let n = rhs.len();
+    super::check_jump(&post.circuit, right.t)?;
     let (projection, differential) = post.circuit.jump_linearization(right.t, &right.x)?;
     let lu = pool
         .factor_matrix(&projection)

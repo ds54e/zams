@@ -7,7 +7,11 @@ fn candidate(args: &str) -> bool {
         && (has_model_level(params)
             || params
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|word| word.eq_ignore_ascii_case("jtun")))
+                .any(|word| {
+                    word.eq_ignore_ascii_case("jtun")
+                        || word.eq_ignore_ascii_case("jtunsw")
+                        || word.eq_ignore_ascii_case("ln")
+                }))
 }
 
 pub(super) struct Model {
@@ -16,10 +20,22 @@ pub(super) struct Model {
     has_perim: bool,
     level3: bool,
     xw: f64,
-    unsupported_jtun: Option<String>,
+    pub(super) invalid: Option<String>,
 }
 
 impl Model {
+    fn invalid(line: &SpiceLine, message: &str) -> Self {
+        let model = split(split(&line.text).1).0;
+        Self {
+            text: format!(".model {model} __cli_invalid_d"),
+            invalid: Some(located(line, format!("{model}: {message}"))),
+            level3: false,
+            has_tnom: false,
+            has_perim: false,
+            xw: 0.,
+        }
+    }
+
     pub fn read(
         line: &SpiceLine,
         env: &ScopedEnv,
@@ -28,6 +44,30 @@ impl Model {
     ) -> Result<Option<Self>> {
         if !candidate(split(&line.text).1) {
             return Ok(None);
+        }
+        // A foundry subcircuit can declare both sides of a piecewise law.
+        // Check before native_model folds unquoted expressions. Defer a
+        // domain error until an instance actually selects that declaration.
+        let args = split(&line.text).1;
+        if function_calls(args).any(|f| f.eq_ignore_ascii_case("ln")) {
+            let mut invalid = None;
+            visit_model_params(model_parts(args).1, |name, fields| {
+                let expr = fields.join(" ");
+                if function_calls(&expr).any(|f| f.eq_ignore_ascii_case("ln")) {
+                    if let Err(e) = value(&expr, env, seed.named(&name.to_ascii_lowercase())) {
+                        if !e.to_string().contains("non-finite") {
+                            return Err(e);
+                        }
+                        invalid = Some(format!(
+                            "invalid {name}={expr}, ln requires a positive argument"
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+            if let Some(message) = invalid {
+                return Ok(Some(Self::invalid(line, &message)));
+            }
         }
         // Use the same expression and draw keys as ordinary native cards.
         let rendered = native_model(line, env, seed, None)?;
@@ -45,8 +85,10 @@ impl Model {
                 .transpose()
         };
         let level3 = numeric("level")? == Some(3.);
-        let jtun = if ngspice { None } else { numeric("jtun")? };
-        if !level3 && jtun.is_none() {
+        let model = split(args).0;
+        let jtun = numeric("jtun")?.unwrap_or_default();
+        let jtunsw = numeric("jtunsw")?.unwrap_or_default();
+        if !level3 && jtun == 0. && jtunsw == 0. {
             return Ok(None);
         }
 
@@ -68,34 +110,52 @@ impl Model {
                 }
             }
         }
-        let model = split(args).0;
-        let unsupported_jtun = jtun.filter(|&x| x != 0.).map(|x| {
-            let kind = if level3 { "Level-3 diode" } else { "diode" };
-            located(
-                line,
-                format!("unsupported {kind} jtun={x} on {model} (only 0 is supported)"),
-            )
-        });
-        // Bare D cards bypass geometry(). Keep the declaration in its lexical
-        // scope, but never give the native D stamp a usable model for JTUN.
-        // The solver checks the model type when it stamps the instance.
-        let mut text = if unsupported_jtun.is_some() {
-            format!(".model {model} __cli_unsupported_d_jtun")
-        } else {
-            format!(".model {model} d")
-        };
+        if level3 && !ngspice {
+            if let Some(x) = numeric("ikr")?.filter(|&x| x < 0.) {
+                return Ok(Some(Self::invalid(
+                    line,
+                    &format!("unsupported Level-3 diode ikr={x}"),
+                )));
+            }
+        }
+        let mut text = format!(".model {model} d");
         let tnom = fields.iter().any(|(k, _)| k == "tnom");
         let has_tnom = tnom || fields.iter().any(|(k, _)| k == "tref");
         let has_perim = fields.iter().any(|(k, _)| k == "perim");
         let mut xw = 0.;
         for (name, expr) in fields {
             let key = match name.as_str() {
-                "jtun" if !ngspice && unsupported_jtun.is_none() => continue,
+                "jtun" | "jtunsw" | "ntun" | "xtitun" | "keg"
+                    if !ngspice && jtun == 0. && jtunsw == 0. =>
+                {
+                    continue
+                }
+                "bv" | "vb"
+                    if level3 && !ngspice && value(&expr, env, seed.named(&name))? == 0. =>
+                {
+                    continue
+                }
                 key if !level3 => key,
                 // IS and CJO are densities here. The native D stamp sums
                 // JS*AREA + JSW*PJ and CJ*AREA + CJSW*PJ, applying M once
                 // and retaining independent temperature and depletion laws.
                 "js" => "is",
+                "minr" if !ngspice => {
+                    eprintln!(
+                        "warning: {}",
+                        located(line, "ignoring unrecognized diode minr as in ngspice")
+                    );
+                    continue;
+                }
+                "ikr" if !ngspice && value(&expr, env, seed.named(&name))? <= 1e-30 => {
+                    if value(&expr, env, seed.named(&name))? != 0. {
+                        eprintln!(
+                            "warning: {}",
+                            located(line, "diode IKR too small, reverse knee disabled")
+                        );
+                    }
+                    continue;
+                }
                 "vb" => "bv",
                 "pj" if has_perim => continue,
                 "perim" => "pj",
@@ -105,8 +165,8 @@ impl Model {
                     xw = value(&expr, env, seed.named(&name))?;
                     continue;
                 }
-                "shrink" | "gap1" | "gap2" | "jt" | "jtsw" | "jtunsw" | "ikr" | "trise"
-                | "ttt1" | "ttt2" | "tm1" | "tm2"
+                "shrink" | "gap1" | "gap2" | "jt" | "jtsw" | "trise" | "ttt1" | "ttt2" | "tm1"
+                | "tm2"
                     if !ngspice =>
                 {
                     let x = value(&expr, env, seed.named(&name))?;
@@ -128,9 +188,8 @@ impl Model {
                     continue;
                 }
                 "lm" | "lp" | "wm" | "wp" | "xm" | "xp" if !ngspice => continue,
-                // Oxide and tunneling coefficients have no effect without
-                // overlap area or tunneling current, respectively.
-                "xoi" | "xom" | "scalm" | "ntun" | "xtitun" | "keg" if !ngspice => {
+                // Oxide coefficients have no effect without overlap area.
+                "xoi" | "xom" | "scalm" if !ngspice => {
                     value(&expr, env, seed.named(&name))?;
                     continue;
                 }
@@ -146,7 +205,7 @@ impl Model {
             has_perim,
             level3,
             xw,
-            unsupported_jtun,
+            invalid: None,
         }))
     }
 }
@@ -164,7 +223,7 @@ impl Model {
         env: &ScopedEnv,
         seed: DrawKey,
     ) -> Result<Option<Rectangle>> {
-        if let Some(error) = &self.unsupported_jtun {
+        if let Some(error) = &self.invalid {
             return Err(error.clone().into());
         }
         if !self.level3 {
@@ -334,7 +393,7 @@ mod tests {
         std::fs::write(
             dir.0.join("process.lib"),
             ".lib tt
-.param tunnel=1p
+.param tunnel=-1p
 .model well D(level=3 JS=1p JTUN={tunnel})
 .model ordinary D(level=3 JS=1p JTUN={tunnel-tunnel})
 .model other D(IS=1p JTUN=-1p)
@@ -356,22 +415,16 @@ D2 p 0 well
 .ends
 X1 a cell",
         )?;
-        for instance in ["D1 a 0 WELL area=1", "D1 a 0 well w=2 l=3"] {
-            let err = build(instance).unwrap_err().to_string();
-            assert!(
-                err.contains("process.lib:3:") && err.contains("jtun="),
-                "{err}"
-            );
-        }
         for instance in [
+            "D1 a 0 WELL area=1",
+            "D1 a 0 well w=2 l=3",
             "D1 a 0 well",
             "D1 a 0 well 2",
             "D1 a 0 other",
             ".subckt cell p\nD1 p 0 well\n.ends\nX1 a cell",
         ] {
-            // Plain D cards resolve their model in the native stamp.
-            let err = build(instance).unwrap_err();
-            assert!(err.to_string().contains("expected diode model"), "{err}");
+            let err = build(instance).unwrap_err().to_string();
+            assert!(err.contains("test.sp:") && err.contains("jtun"), "{err}");
         }
         Ok(())
     }

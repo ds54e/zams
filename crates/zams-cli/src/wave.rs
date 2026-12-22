@@ -22,13 +22,14 @@ fn trace_name(label: &str) -> String {
     name
 }
 
-pub(super) fn zoom(args: Vec<String>) -> crate::Result<()> {
+pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
+    if args.first().is_some_and(|arg| !arg.starts_with('-')) {
+        args.insert(0, "--wave-in".into());
+    }
     let Some(flags) =
         crate::parse_flags(args, &["--wave-in", "--probe", "--start", "--end", "--run"])?
     else {
-        println!(
-            "Usage: zams zoom --wave-in FILE.zwf --probe LABEL --start SEC --end SEC [--run N]"
-        );
+        println!("Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]");
         return Ok(());
     };
     let get = |name| flags.get(name).ok_or_else(|| format!("missing {name}"));

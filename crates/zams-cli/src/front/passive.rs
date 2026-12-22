@@ -13,8 +13,15 @@ pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 pub(super) struct Models {
+    pub(super) flicker: resistor::Flicker,
+    pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
     pub(super) resistor_offsets_per_side: bool,
+}
+
+pub(super) enum Binding {
+    Geometry(String),
+    Resistance { law: String, factor: f64 },
 }
 
 enum Geometry {
@@ -33,39 +40,47 @@ impl Models {
 
     pub fn bind(
         &mut self,
-        cmd: &str,
+        device: &SpiceLine,
         fields: &[&str],
         frames: &[Frame<'_, '_>],
         seed: DrawKey,
         instance_key: DrawKey,
         ic: Option<f64>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Binding>> {
+        let name = lowercase(split(&device.text).0);
+        let cmd = name.as_ref();
         let (pos, mut params) = instance::device_fields(fields)?;
         let resistor = cmd.starts_with('r');
-        let (p, n, name) = match pos.as_slice() {
-            [p, n, name] => (p, n, name),
-            // SPICE also permits the nominal resistance before the model.
-            [p, n, nominal, name] if resistor => {
+        let expected = if resistor { "R" } else { "C" };
+        let lookup_model = |name: &str| {
+            let (frame, line) = frames
+                .iter()
+                .rev()
+                .find_map(|f| f.declarations.get(name).map(|l| (f, l)))?;
+            let (kind, fields) = model_parts(split(&line.text).1);
+            (model_kind(kind) == Some(expected)).then_some((frame, line, fields))
+        };
+        let (p, n, name, declaration) = match pos.as_slice() {
+            [p, n, name] => (p, n, name, lookup_model(name)),
+            // Resolve the model before evaluating the other field in the
+            // instance scope. Both R ... value model and R ... model value
+            // are legal, including when the value is a braced expression.
+            [p, n, a, b] if resistor => {
+                let (name, nominal, declaration) = match lookup_model(b) {
+                    Some(model) => (b, a, Some(model)),
+                    None => (a, b, lookup_model(a)),
+                };
                 if params.iter().any(|(k, _)| k == "r") {
                     return Err(format!("expected one r value on {cmd}").into());
                 }
                 params.push(("r".into(), nominal.clone()));
-                (p, n, name)
+                (p, n, name, declaration)
             }
             _ => return Ok(None),
         };
-        let Some((frame, line)) = frames
-            .iter()
-            .rev()
-            .find_map(|f| f.declarations.get(name).map(|l| (f, l)))
-        else {
+        let Some((frame, line, fields)) = declaration else {
             return Ok(None);
         };
-        let (kind, fields) = model_parts(split(&line.text).1);
-        let expected = if resistor { "R" } else { "C" };
-        if model_kind(kind) != Some(expected) {
-            return Ok(None);
-        }
         // Model expressions and statistical draws belong to the declaration.
         let mut model = Env::new();
         let key = seed.named(&frame.scope.path).named(name);
@@ -84,6 +99,7 @@ impl Models {
 
         let scope = frames.last().unwrap().scope;
         let mut instance = Env::new();
+        let mut law = None;
         for (field, expr) in params {
             let field = match field.as_str() {
                 "tc1r" if resistor => "tc1",
@@ -92,6 +108,10 @@ impl Models {
                 k @ ("l" | "w" | "scale" | "m" | "tc1" | "tc2") => k,
                 _ => return Err(format!("unsupported {cmd} parameter {field}").into()),
             };
+            if field == "r" && behavioral_resistance(&expr) {
+                law = Some(expr);
+                continue;
+            }
             let x = scope.value(&expr, instance_key.named(field))?;
             instance.insert(field.into(), x);
         }
@@ -116,12 +136,22 @@ impl Models {
             if m <= 0. {
                 return Err(format!("{cmd}: m must be positive").into());
             }
-            Geometry::R(resistor::Geometry::bind(
-                cmd,
-                &model,
-                &instance,
-                factor * scale / m,
-            )?)
+            self.flicker.record(&model, device);
+            if let Some(law) = law {
+                return Ok(Some(Binding::Resistance {
+                    law,
+                    factor: factor * scale / m,
+                }));
+            }
+            let multiplier = factor * scale / m;
+            let geometry = resistor::Geometry::bind(cmd, &model, &instance, multiplier)?;
+            if let resistor::Geometry::Fixed { nominal, .. } = geometry {
+                if multiplier != 1. || scope.multiplier != 1. {
+                    self.resistor_nominals
+                        .insert(scope.name(cmd), (nominal, multiplier / scope.multiplier));
+                }
+            }
+            Geometry::R(geometry)
         } else {
             if m < 0. {
                 return Err(format!("{cmd}: m must be nonnegative").into());
@@ -139,11 +169,12 @@ impl Models {
             .entry(scope.definition.clone())
             .or_default()
             .insert(cmd.into(), geometry);
-        Ok(Some(format!("{cmd} {p} {n}")))
+        Ok(Some(Binding::Geometry(format!("{cmd} {p} {n}"))))
     }
 
-    pub fn finish(&self, lines: &mut [SpiceLine], scale: f64, reference: bool) -> Result<()> {
-        if self.devices.is_empty() {
+    pub fn finish(&mut self, lines: &mut [SpiceLine], scale: f64, reference: bool) -> Result<()> {
+        let devices = std::mem::take(&mut self.devices);
+        if devices.is_empty() {
             return Ok(());
         }
         let mut scopes = vec![String::new()];
@@ -155,8 +186,7 @@ impl Models {
                     scopes.pop();
                 }
                 _ if cmd.starts_with(['c', 'd', 'r']) => {
-                    let Some(geometry) = self
-                        .devices
+                    let Some(geometry) = devices
                         .get(scopes.last().unwrap())
                         .and_then(|map| map.get(cmd))
                     else {

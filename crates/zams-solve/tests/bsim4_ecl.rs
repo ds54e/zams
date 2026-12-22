@@ -1281,8 +1281,11 @@ fn tr1um_temperature_sweep_rejects_partial_noise_after_dc() -> Result<()> {
                 )
                 .unwrap_err()
                 .to_string();
+            // Vd clamps the drain, so Vin has zero gain to the load.
+            // Even with channel noise available, input referral is undefined.
             assert!(
-                err.contains("unsupported noise model") && err.contains("Mos1"),
+                err.contains("undefined noise input referral")
+                    && err.contains("zero or non-finite gain from vin"),
                 "{err}"
             );
             Ok((x.into_iter().map(f64::to_bits).collect::<Vec<_>>(), err))

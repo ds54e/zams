@@ -1,7 +1,8 @@
 //! Passive threshold crossings on the committed analog trajectory.
 use super::{checkpoint, islands, AnalogSolverBridge, Node, PhysTime, Result, SvTick, Tick};
+use crate::probe_core::voltage_difference;
 use std::io::Read;
-use zams_solve::{voltage, CommittedSegment, Quadratic, GROUND};
+use zams_solve::{CommittedSegment, Quadratic, GROUND};
 
 // Independent binary64 interpolations can place the same physical root
 // a few ULPs apart in 64.64 time. Compare in fixed point so large epochs
@@ -192,7 +193,7 @@ impl Meter {
         let [p, n] = self.nodes;
         self.crossings.segment(
             s,
-            |x| voltage(x, p) - voltage(x, n) - self.threshold,
+            |x| voltage_difference(x, (p, n)) - self.threshold,
             &mut |at, high| {
                 if high == self.rising && in_window(at, self.window) {
                     self.stats.edge(at, self.quantum);

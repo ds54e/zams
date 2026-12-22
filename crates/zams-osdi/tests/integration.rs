@@ -1547,13 +1547,44 @@ fn unsupported_descriptor_features_fail_closed() {
             "hidden_state",
         ),
         ("v5_hidden", ["-DSTRIDE=400", "-DFLAGS=2"], "hidden_state"),
-        ("v5_initial", ["-DSTRIDE=368", "-DFLAGS=4"], "initial_step"),
-        ("v5_final", ["-DSTRIDE=360", "-DFLAGS=8"], "final_step"),
     ] {
         assert_eq!(
             open_compat(name, &flags).err(),
             Some(OsdiError::UnsupportedFeature(feature.into())),
             "{name}"
+        );
+    }
+    for (name, stride, bit, expected) in [
+        (
+            "v5_initial",
+            "-DSTRIDE=368",
+            "-DFLAGS=4",
+            MODULEFLAG_INITIAL_STEP,
+        ),
+        (
+            "v5_final",
+            "-DSTRIDE=360",
+            "-DFLAGS=8",
+            MODULEFLAG_FINAL_STEP,
+        ),
+    ] {
+        let lib = open_compat(name, &[stride, bit]).unwrap();
+        let model = lib.model_names().last().unwrap();
+        let arena = lib
+            .instance(model)
+            .unwrap()
+            .setup(300., &[0, 1], 2)
+            .unwrap();
+        assert_eq!(arena.module_flags(), expected);
+        assert!(arena.has_events());
+    }
+    for (name, bit, feature) in [
+        ("v4_initial", "-DFLAGS=4", "initial_step"),
+        ("v4_final", "-DFLAGS=8", "final_step"),
+    ] {
+        assert_eq!(
+            open_compat(name, &["-DMINOR=4", "-DSTRIDE=352", bit]).err(),
+            Some(OsdiError::UnsupportedFeature(feature.into()))
         );
     }
     for (name, minor, stride) in [
@@ -3680,4 +3711,20 @@ mod batch_allocations {
             }
         }
     }
+}
+
+#[test]
+fn v5_nature_and_discipline_override_electrical_units() -> zams_osdi::Result<()> {
+    for (name, flags) in [
+        ("v5_domains", &["-DTHERMAL_REFS"][..]),
+        ("v5_natures", &["-DTHERMAL_REFS", "-DDIRECT_NATURE"][..]),
+    ] {
+        let lib = open_compat(name, flags)?;
+        let arena = lib.instance("resistor")?.setup(300., &[0, 1], 2)?;
+        assert_eq!(
+            arena.scatter().slot_class,
+            [SlotClass::Thermal, SlotClass::Terminal]
+        );
+    }
+    Ok(())
 }

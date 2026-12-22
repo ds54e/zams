@@ -18,13 +18,22 @@ jobs:
         platform:
           - os: linux
             arch: x86_64
+            manylinux_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
             runner: ubuntu-24.04
           - os: linux
             arch: aarch64
+            manylinux_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
             runner: ubuntu-24.04-arm
           - os: windows
             arch: x86_64
             runner: windows-latest
+        # Only the CLI has a native macOS release lane.
+        include:
+          - package: cli
+            platform:
+              os: macos
+              arch: aarch64
+              runner: macos-14
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     env:
@@ -43,28 +52,53 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.15.2 or v0.15.2-rc.1" >&2
+            echo "Expected a release tag such as v0.16.0 or v0.16.0-rc.1" >&2
             exit 1
           fi
-          rustup toolchain install 1.100.0 --profile minimal
           if [[ "$TARGET_OS" == "linux" ]]; then
             test "$(uname -m)" = "$ARCH"
+          elif [[ "$TARGET_OS" == "macos" ]]; then
+            rustup toolchain install 1.100.0 --profile minimal
+            test "$(uname -m)" = arm64
+            rustc +1.100.0 -vV | grep -Fx 'host: aarch64-apple-darwin'
           else
+            rustup toolchain install 1.100.0 --profile minimal
             msvc_link=$(ls "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe 2>/dev/null | sort -V | tail -n 1 || true)
             if [[ -n "$msvc_link" ]]; then
               echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$msvc_link")" >> "$GITHUB_ENV"
             fi
             echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
           fi
-      - name: Build native release binaries
-        if: matrix.package == 'cli'
+      - name: Build and verify dynamic Linux binaries on AlmaLinux 8 (glibc 2.28)
+        if: matrix.platform.os == 'linux'
+        env:
+          PACKAGE: ${{ matrix.package }}
+          MANYLINUX_IMAGE: ${{ matrix.platform.manylinux_image }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src -e ARCH -e CARGO_INCREMENTAL \
+            "$MANYLINUX_IMAGE" scripts/build_linux_release.sh "$PACKAGE"
+      - name: Verify Linux CLI and ELF checker
+        if: matrix.platform.os == 'linux' && matrix.package == 'cli'
+        run: |
+          python3 -m unittest scripts/tests/test_check_glibc_max.py
+          ./target/release/zams-bench --verify
+          ./scripts/check_docs.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: matrix.platform.os == 'linux' && matrix.package == 'cli'
+        with:
+          name: smoke-osdi-${{ matrix.platform.arch }}
+          path: target/release/resistor.osdi
+          if-no-files-found: error
+      - name: Build native macOS and Windows release binaries
+        if: matrix.platform.os != 'linux' && matrix.package == 'cli'
         shell: bash
         run: |
           set -euo pipefail
           cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
-          if [[ "$TARGET_OS" == "linux" ]]; then
+          if [[ "$TARGET_OS" == "macos" ]]; then
             ./target/release/zams-bench --verify
-            ./scripts/check_docs.sh
+            cargo +1.100.0 test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor --test v014_pdk_install
           else
             ./target/release/zams-bench.exe --verify
           fi
@@ -75,8 +109,11 @@ jobs:
           set -euo pipefail
           tag=$GITHUB_REF_NAME
           mkdir -p dist
-          if [[ "$TARGET_OS" == "linux" ]]; then
+          if [[ "$TARGET_OS" != "windows" ]]; then
             asset="zams-$tag-linux-$ARCH.tar.gz"
+            if [[ "$TARGET_OS" == "macos" ]]; then
+              asset="zams-$tag-macos-$ARCH.tar.gz"
+            fi
             tar -czf "dist/$asset" LICENSE LICENSES THIRD_PARTY_NOTICES.md \
               crates/zams-detmath/LICENSE-libm.txt -C target/release zams
             tar -xzf "dist/$asset" -C "$RUNNER_TEMP" zams
@@ -100,20 +137,21 @@ jobs:
             bin="$RUNNER_TEMP/zams.exe"
           fi
           test "$("$bin" --version | tr -d '\r')" = "zams ${tag#v}"
+          if [[ "$TARGET_OS" == "macos" ]]; then
+            "$bin" demo
+            HOME="$(mktemp -d)" "$bin" pdk doctor --format json |
+              jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
+          fi
           "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"
-      - name: Build companion runners
-        if: matrix.package == 'cosim-runners'
+      - name: Build Windows companion runners
+        if: matrix.platform.os == 'windows' && matrix.package == 'cosim-runners'
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
           cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
-      - name: Build pinned Xezim companion
-        if: matrix.package == 'cosim-runners' && matrix.platform.os == 'linux'
-        shell: bash
-        run: tools/zams-cosim-xezim/build.sh
       - name: Package and test the archived companion runners
         if: matrix.package == 'cosim-runners'
         shell: bash
@@ -128,14 +166,14 @@ jobs:
           cp "tools/zams-cosim-veryl/target/release/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
           cp "tools/zams-cosim-celox/target/release/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
           if [[ "$TARGET_OS" == "linux" ]]; then
-            cp "$RUNNER_TEMP/zams-xezim" bundle/
+            cp target/release/zams-xezim bundle/
             tools/zams-cosim-xezim/cache.sh --key > bundle/xezim-cache-key
             mkdir -p bundle/LICENSES/xezim
-            cp "$RUNNER_TEMP/xezim-src/LICENSE" bundle/LICENSES/xezim/
+            cp target/release/xezim-LICENSE bundle/LICENSES/xezim/LICENSE
             asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
-            (cd bundle && tar -czf "../dist/$asset" *)
+            (cd bundle && tar -czf "../dist/$asset" -- *)
             tar -xzf "dist/$asset" -C unpacked
-            cmp "$RUNNER_TEMP/xezim-src/LICENSE" unpacked/LICENSES/xezim/LICENSE
+            cmp target/release/xezim-LICENSE unpacked/LICENSES/xezim/LICENSE
             banner=$(unpacked/zams-xezim -V)
             test "${banner%%$'\n'*}" = "xezim version 0.11.8"
           else
@@ -166,6 +204,11 @@ jobs:
           set -euo pipefail
           cd dist
           for asset in *; do
+            if [[ "$TARGET_OS" == "macos" ]]; then
+              shasum -a 256 "$asset" > "$asset.sha256"
+              shasum -a 256 -c "$asset.sha256"
+              continue
+            fi
             digest=$(sha256sum "$asset" | awk '{print $1}')
             printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
           done
@@ -175,8 +218,44 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
+  linux-smoke:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+        image: ['ubuntu:22.04', 'debian:12', 'almalinux:9']
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-cli-linux-${{ matrix.platform.arch }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: smoke-osdi-${{ matrix.platform.arch }}
+      - name: Test the archived CLI and dlopen an OSDI resistor
+        env:
+          IMAGE: ${{ matrix.image }}
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          set -euo pipefail
+          asset="zams-$GITHUB_REF_NAME-linux-$ARCH.tar.gz"
+          sha256sum --check --strict "$asset.sha256"
+          tar -xzf "$asset" zams
+          docker run --rm --network none -v "$PWD:/smoke:ro" -w /smoke \
+            -e GITHUB_REF_NAME "$IMAGE" sh -ec '
+              version=$(./zams --version)
+              test "$version" = "zams ${GITHUB_REF_NAME#v}"
+              ./zams demo
+              info=$(./zams pdk inspect --osdi ./resistor.osdi --format csv)
+              echo "$info" | grep resistor_2
+            '
+
+  publish:
+    needs: [build, linux-smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -197,6 +276,7 @@ jobs:
           assets=(
             "zams-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
             "zams-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
+            "zams-$GITHUB_REF_NAME-macos-aarch64.tar.gz"
             "zams-$GITHUB_REF_NAME-windows-x86_64.zip"
           )
           if [[ "$COSIM_RUNNERS" == "true" ]]; then

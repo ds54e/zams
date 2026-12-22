@@ -11,16 +11,79 @@ pub(crate) struct Literals {
     fields: Vec<(u32, u32, f64)>,
 }
 
+pub(super) fn identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+pub(crate) fn ordinary_parameter(name: &str) -> bool {
+    identifier(name) && !name.eq_ignore_ascii_case("temp") && !name.eq_ignore_ascii_case("temper")
+}
+
+// Both readers group expressions before looking for top-level name=value
+// pairs. Keep the original indices and spelling for ordered overrides.
+pub(crate) fn assignment_keys<'a, 's>(
+    fields: &'a [&'s str],
+) -> impl Iterator<Item = (usize, &'s str)> + 'a {
+    fields
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1] == "=")
+        .map(|(i, w)| (i, w[0]))
+}
+
+pub(crate) fn split_assignments<'a, 's>(fields: &'a [&'s str]) -> (&'a [&'s str], &'a [&'s str]) {
+    let end = assignment_keys(fields)
+        .next()
+        .map_or(fields.len(), |(i, _)| i);
+    fields.split_at(end)
+}
+
+pub(crate) fn visit_assignments<'s>(
+    mut rest: &[&'s str],
+    mut visit: impl FnMut(&'s str, &[&'s str]) -> Result<()>,
+) -> Result<()> {
+    while let [name, "=", tail @ ..] = rest {
+        let (expr, next) = split_assignments(tail);
+        if expr.is_empty() {
+            return Err(format!("missing parameter value for {name}").into());
+        }
+        visit(name, expr)?;
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err("invalid parameter assignments".into());
+    }
+    Ok(())
+}
+
+// Only the key and the next assignment boundary are shared. Some cards
+// take one scalar, others consume the entire expression between keys.
+pub(crate) fn unique_assignment(
+    fields: &[&str],
+    names: &[&str],
+    duplicate: impl FnOnce() -> String,
+) -> Result<Option<std::ops::Range<usize>>> {
+    let mut keys = assignment_keys(fields);
+    let matches =
+        |(_, key): &(usize, &str)| names.iter().any(|name| key.eq_ignore_ascii_case(name));
+    let Some((start, _)) = keys.find(matches) else {
+        return Ok(None);
+    };
+    let mut rest = keys.peekable();
+    let end = rest.peek().map_or(fields.len(), |&(i, _)| i);
+    if rest.any(|key| matches(&key)) {
+        return Err(duplicate().into());
+    }
+    Ok(Some(start..end))
+}
+
 fn visit_literals(args: &str, mut visit: impl FnMut(&str, f64)) -> Option<()> {
     let mut rest = args;
     while !rest.is_empty() {
         let (name, tail) = rest.split_once('=')?;
         let name = name.trim_end();
-        if !parameter_name_start(name)
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || name.eq_ignore_ascii_case("temp")
-            || name.eq_ignore_ascii_case("temper")
-        {
+        if !ordinary_parameter(name) {
             return None;
         }
         let (rhs, tail) = split(tail);

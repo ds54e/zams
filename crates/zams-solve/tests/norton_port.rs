@@ -727,11 +727,28 @@ fn instantaneous_norton_checkpoint_retains_legacy_bytes() -> Result<()> {
     b.open(SvTick(64))?;
     b.seal(SvTick(64), cut)?;
     let image = b.checkpoint()?;
-    let bytes = image.as_bytes();
+    // This interior cut still has a time-zero anchor. Undo only the explicit
+    // non-UIC field and its framing changes to check the original golden bytes.
+    let mut bytes = image.as_bytes().to_vec();
+    let disk = bytes.windows(8).position(|w| w == b"ZAMSCKP\0").unwrap();
+    let tag = bytes.windows(9).position(|w| w == b"UICSTART\0").unwrap();
+    bytes.drain(tag..tag + 9);
+    let size = &mut bytes[disk - 8..disk];
+    let len = u64::from_le_bytes(size.try_into().unwrap()) - 9;
+    size.copy_from_slice(&len.to_le_bytes());
+    for range in [disk..disk + len as usize, 0..bytes.len()] {
+        let (body, checksum) = bytes[range].split_last_chunk_mut::<8>().unwrap();
+        *checksum = fnv1a(FNV_OFFSET, body).to_le_bytes();
+    }
     assert_eq!(
-        (bytes.len(), fnv1a(FNV_OFFSET, bytes)),
+        (bytes.len(), fnv1a(FNV_OFFSET, &bytes)),
         (762, 16_205_380_517_295_319_897)
     );
+    // Both restores replay the dense successor and count that replay.
+    b.restore_checkpoint(&image)?;
+    let restored = b.checkpoint()?;
+    b.restore_checkpoint(&BridgeCheckpoint::read_from(bytes.as_slice())?)?;
+    assert_eq!(b.checkpoint()?.as_bytes(), restored.as_bytes());
     Ok(())
 }
 

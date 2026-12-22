@@ -577,7 +577,7 @@ pub(super) fn check(
 
 struct DrivenSlots {
     rows: Vec<usize>,
-    // Column -> dependent equations inside the same structural diagonal block.
+    // Matched equation of an unknown -> dependent equations in the same block.
     dependents: Vec<Vec<usize>>,
 }
 
@@ -689,23 +689,27 @@ fn orbit_driven_blocks(
         rows: Vec::new(),
         dependents: vec![Vec::new(); g.dim()],
     };
-    let mut member = vec![false; g.dim()];
-    for block in CscPattern::from_matrix(&graph)?.pattern.diagonal_blocks() {
-        for &i in &block {
-            member[i] = true;
+    // Match the G+sC pencil before decomposing it. In MNA a branch
+    // current can be determined by a node KCL, and the branch KVL can
+    // determine the node voltage. Pairing by index would invent a feedback
+    // path through an unloaded voltage source's identically zero current.
+    let mut owner = vec![None; g.dim()];
+    for block in crate::sparse_lu::dc_blocks(&graph)? {
+        for &(row, col) in &block {
+            owner[col] = Some(row);
         }
-        for &i in &block {
-            if slots.row(i).iter().any(|&(j, _)| member[j]) {
+        for &(i, _) in &block {
+            if slots.row(i).iter().any(|&(j, _)| owner[j].is_some()) {
                 driven.rows.push(i);
             }
             for &(j, _) in graph.row(i) {
-                if member[j] {
-                    driven.dependents[j].push(i);
+                if let Some(row) = owner[j] {
+                    driven.dependents[row].push(i);
                 }
             }
         }
-        for i in block {
-            member[i] = false;
+        for (_, col) in block {
+            owner[col] = None;
         }
     }
     Ok(Some(driven))

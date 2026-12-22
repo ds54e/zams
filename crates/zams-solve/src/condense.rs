@@ -840,7 +840,7 @@ impl Plan {
     }
 
     fn build(circuit: &Circuit, a: &Matrix, minimum: usize) -> Option<Arc<Self>> {
-        let full = circuit.core.newton_plan.get()?.as_ref().ok()?;
+        let full = circuit.core.plans.newton_plan.get()?.as_ref().ok()?;
         let blocks = Self::blocks(circuit, a, full);
         let mut plan = Self::from_blocks(a, full, blocks, minimum)?;
         plan.second = second::Plan::build(circuit, &plan);
@@ -2824,9 +2824,9 @@ impl Workspace {
         }
         // Worker clones share a core even across simulations with different TRAL settings.
         let cache = if circuit.tral.is_some() {
-            &circuit.core.tral_condense_plan
+            &circuit.core.plans.tral_condense_plan
         } else {
-            &circuit.core.condense_plan
+            &circuit.core.plans.condense_plan
         };
         let plan = cache.get_or_init(|| Plan::build(circuit, &self.matrix, MIN_ELIMINATED));
         if self
@@ -2916,18 +2916,15 @@ impl Workspace {
         if !self.condense_active() && !self.direct_csc {
             return false;
         }
-        let values = self.native.as_ref().map_or_else(
-            || self.fused.as_ref().unwrap().values.as_slice(),
-            |native| native.jr.as_slice(),
-        );
+        let values = Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref());
         if let Some(state) = self.condense.as_mut().filter(|s| s.active()) {
             return state.valid && state.same_full_stamp(values) && state.matches_chord(k);
         }
-        self.sparse[0]
+        self.sparse.sparse[0]
             .as_mut()
             .and_then(|lu| lu.factorization.sparse_numeric())
             .is_some_and(|factor| {
-                if self.full_direct_solved {
+                if self.sparse.full_direct_solved {
                     factor.matches_chord(k, values)
                 } else {
                     factor.reuse_stage(k, values, 0)
@@ -2947,10 +2944,7 @@ impl Workspace {
         if !self.direct_csc || !self.direct_factor_current(k) {
             return None;
         }
-        let values = self.native.as_ref().map_or_else(
-            || self.fused.as_ref().unwrap().values.as_slice(),
-            |native| native.jr.as_slice(),
-        );
+        let values = Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref());
         if let Some(state) = self.condense.as_mut().filter(|s| s.active()) {
             let system = System {
                 matrix: &self.matrix,
@@ -2978,7 +2972,7 @@ impl Workspace {
         }
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        let result = self.sparse[0].as_mut()?.solve_csc(
+        let result = self.sparse.sparse[0].as_mut()?.solve_csc(
             &self.matrix,
             values,
             &self.rhs,
@@ -3791,7 +3785,10 @@ pub(super) mod tests {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let a = &w.matrix;
-        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        c.core
+            .plans
+            .newton_plan
+            .get_or_init(|| NewtonPlan::analyze(a));
         let plan = Plan::build(&c, a, MIN_ELIMINATED).unwrap();
         assert_eq!(plan.blocks.len(), count);
         let slots = plan.full.slots().1;
@@ -3838,7 +3835,10 @@ pub(super) mod tests {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let a = &w.matrix;
-        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        c.core
+            .plans
+            .newton_plan
+            .get_or_init(|| NewtonPlan::analyze(a));
         let plan = Plan::build(&c, a, 1).unwrap();
         let slots = plan.full.slots().1;
         let mut values = vec![0.; a.nnz()];
@@ -5420,7 +5420,7 @@ pub(super) mod tests {
                 let eliminated = if uic { 599 } else { 600 };
                 assert_eq!(timing.condensed_rows, eliminated);
                 assert_eq!(timing.condense_fallbacks, 0);
-                let plan = c.core.condense_plan.get().unwrap().as_ref().unwrap();
+                let plan = c.core.plans.condense_plan.get().unwrap().as_ref().unwrap();
                 assert_eq!(plan.matrix.dim(), sim.x.len() - eliminated);
                 assert_eq!(plan.kept.contains(&probe.0), uic);
                 if osdi {
@@ -5457,12 +5457,15 @@ pub(super) mod tests {
             let backend = Backend::Sparse;
             let dc = c.dc(1e-10, &backend)?;
             let reference = c.stage(2e-10, &dc, 1e10, &[], &backend)?.0;
-            assert!(c.core.condense_plan.get().is_none());
+            assert!(c.core.plans.condense_plan.get().is_none());
             c.condense = true;
             assert_eq!(bits(&dc), bits(&c.dc(1e-10, &backend)?));
-            assert!(c.core.condense_plan.get().is_none());
+            assert!(c.core.plans.condense_plan.get().is_none());
             let x = c.stage(2e-10, &dc, 1e10, &[], &backend)?.0;
-            assert_eq!(c.core.condense_plan.get().unwrap().is_some(), count == 512);
+            assert_eq!(
+                c.core.plans.condense_plan.get().unwrap().is_some(),
+                count == 512
+            );
             if count == 511 {
                 assert_eq!(bits(&reference), bits(&x));
             } else {
@@ -5821,7 +5824,10 @@ pub(super) mod tests {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let a = &w.matrix;
-        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        c.core
+            .plans
+            .newton_plan
+            .get_or_init(|| NewtonPlan::analyze(a));
         let plan = Plan::build(&c, a, 1).unwrap();
         assert_eq!(plan.kept, ports.map(|p| p.0));
         assert_eq!(plan.blocks.len(), 1);
@@ -5882,7 +5888,10 @@ pub(super) mod tests {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let a = &w.matrix;
-        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        c.core
+            .plans
+            .newton_plan
+            .get_or_init(|| NewtonPlan::analyze(a));
         let plan = Plan::build(&c, a, MIN_ELIMINATED).unwrap();
         assert!(plan.kept.contains(&junction.0));
         assert!(plan.blocks.iter().all(|block| {
@@ -6042,7 +6051,7 @@ pub(super) mod tests {
             Ok((trace, chords))
         };
         let (reference, _) = run(false, 1)?;
-        assert!(c.core.condense_plan.get().is_none());
+        assert!(c.core.plans.condense_plan.get().is_none());
         let (serial, chords) = run(true, 1)?;
         for (&v, &target) in serial.iter().zip(&reference) {
             assert!((v - target).abs() < 1e-12, "{v} vs {target}");
@@ -6077,7 +6086,10 @@ pub(super) mod tests {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let a = &w.matrix;
-        c.core.newton_plan.get_or_init(|| NewtonPlan::analyze(a));
+        c.core
+            .plans
+            .newton_plan
+            .get_or_init(|| NewtonPlan::analyze(a));
         let plan = Plan::build(&c, a, 1).unwrap();
         assert_eq!(plan.kept, [l.0, r.0]);
         for b in &plan.blocks {
@@ -6256,6 +6268,7 @@ mod scale {
         let start = Instant::now();
         let full = circuit
             .core
+            .plans
             .newton_plan
             .get_or_init(|| NewtonPlan::analyze(a))
             .as_ref()

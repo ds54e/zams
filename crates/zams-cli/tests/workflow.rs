@@ -447,6 +447,86 @@ fn check_legacy_restart(f: &Fixture, args: &[&str], hex: &str) -> String {
 }
 
 #[test]
+fn restart_accepts_v0152_time_zero_uic_checkpoint_and_checks_cli_mode() {
+    let f = Fixture::new();
+    let deck = "RC startup\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 4n uic\n.end\n";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let args = ["sim", "--netlist", "bench.sp", "--probe", "v(out)"];
+    let restart = [&args[..], &["--restart", "state"]].concat();
+    // v0.15.2 (36573f10) with --save-state state --save-at 0 stored
+    // the mode only in ZAMSSTART1, immediately after the context length.
+    let image = checkpoint_image(include_str!("data/36573f10-uic-start.hex"));
+    fs::write(f.0.join("state"), image).unwrap();
+    assert_eq!(f.success(&restart), f.success(&args));
+
+    fs::write(f.0.join("bench.sp"), deck.replace(" uic", "")).unwrap();
+    let failed = f.run(&restart);
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        err.contains("startup mismatch (UIC or capacitor ic= binding)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn restart_accepts_v0152_running_psp103_and_vbic_checkpoints() {
+    let f = Fixture::new();
+    // Saved by 36573f10 with --save-state state --save-at 40p. The circuit
+    // fingerprints bind these images to the exact OSDI libraries used.
+    for (library, model, fingerprint, hex) in [
+        (
+            "psp103",
+            "psp103va",
+            0x5b00_515a_9aa0_55ba,
+            include_str!("data/36573f10-psp103.hex"),
+        ),
+        (
+            "vbic_1p3",
+            "vbic13_4t",
+            0x44b2_7c45_b482_8547,
+            include_str!("data/36573f10-vbic_1p3.hex"),
+        ),
+    ] {
+        let path = osdi_dir::osdi_dir().join(format!("osdi/{library}.osdi"));
+        if !path.is_file() || fnv1a(FNV_OFFSET, &fs::read(&path).unwrap()) != fingerprint {
+            eprintln!(
+                "skipping {model}, need the matching build of {}",
+                path.display()
+            );
+            continue;
+        }
+        let deck = format!(
+            "Running checkpoint
+.model dut {model}
+N1 out b 0 0 dut
+Vcc vcc 0 1.5
+Rload vcc out 1k
+Cload out 0 1p
+Vbase b 0 SIN(0.743 0.055 5G)
+.tran 10p 100p
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let args = [
+            "sim",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--osdi",
+            path.to_str().unwrap(),
+        ];
+        fs::write(f.0.join("state"), checkpoint_image(hex)).unwrap();
+        let full = f.success(&args);
+        let resumed = f.success(&[&args[..], &["--restart", "state"]].concat());
+        // The first four samples through 40 ps precede both checkpoints.
+        assert_eq!(resumed.lines().count(), 7, "{model}");
+        assert!(resumed.lines().skip(1).eq(full.lines().skip(5)), "{model}");
+    }
+}
+
+#[test]
 fn restart_opens_legacy_segmented_and_pure_delay_lines_before_fresh_initialization() {
     let f = Fixture::new();
     // Saved with --save-at 1e-12, both transmitted waves still in flight.
@@ -556,6 +636,33 @@ fn typed_sim_gates_tral_and_disk_checkpoint() {
         }
     }
     assert!(!f.0.join("state").exists());
+}
+
+#[test]
+fn sg13g2_models_require_osdi_only_when_instantiated() {
+    let f = Fixture::new();
+    let deck = "SG13G2 optional models
+Vbias rail 0 0.75
+Rload rail 0 1k
+.model unused_rf pspnqs103va
+.model thermal psp103tva
+.model resistor r3_cmc
+.model varactor mosvar
+.tran 1n 4n
+.end
+";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    f.success(SIM);
+
+    fs::write(
+        f.0.join("bench.sp"),
+        deck.replace(".end", "Nrf rail rail 0 0 unused_rf\n.end"),
+    )
+    .unwrap();
+    let run = f.run(SIM);
+    assert!(!run.status.success());
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(error.contains("unknown OSDI model pspnqs103va"), "{error}");
 }
 
 #[test]
@@ -2056,6 +2163,312 @@ fn tral_certification_rejects_delay_history_before_samples() {
     );
 }
 
+#[test]
+fn uic_implicit_supply_matches_declared_across_methods_and_presets() {
+    let root = osdi_dir::osdi_dir();
+    let f = Fixture::new();
+    'deck: for (cards, probe, supply) in [
+        (
+            include_str!("../../zams-solve/tests/support/v0161/ihp_cap_uic.sp"),
+            "v(n1)",
+            " v(dd)=1.2",
+        ),
+        (
+            include_str!("../../zams-solve/tests/support/v0161/sky_cap_uic.sp"),
+            "v(n1)",
+            " v(dd)=1.8",
+        ),
+        (
+            include_str!("../../zams-solve/tests/support/v0161/sky_sram.sp"),
+            "v(q)",
+            " v(dd)=1.8",
+        ),
+    ] {
+        let mut source = cards.to_owned();
+        for line in cards.lines() {
+            if let Some((kind @ ("pre_osdi" | ".include"), file)) = line.split_once(' ') {
+                let path = root.join(file);
+                if !path.is_file() {
+                    eprintln!("skipping optional model, missing {}", path.display());
+                    continue 'deck;
+                }
+                source = source.replace(
+                    line,
+                    &format!("{kind} \"{}\"", path.canonicalize().unwrap().display()),
+                );
+            }
+        }
+        let implicit = source.replace(supply, "");
+        assert_ne!(source, implicit);
+        fs::write(f.0.join("declared.sp"), source).unwrap();
+        fs::write(f.0.join("implicit.sp"), implicit).unwrap();
+        for [option, mode] in [
+            ["--preset", "cx"],
+            ["--preset", "ax"],
+            ["--preset", "mx"],
+            ["--method", "gear"],
+            ["--method", "be"],
+        ] {
+            let run = |file| f.success(&["sim", file, "--probe", probe, option, mode]);
+            let reference = run("declared.sp");
+            assert!(reference.lines().count() > 1);
+            assert_eq!(
+                run("implicit.sp"),
+                reference,
+                "{} {mode}",
+                cards.lines().next().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn time_zero_restart_preserves_sky130_uic_discharge_trajectory() {
+    // Match c2_discharge_uic through the CLI, which extracts UIC and ic=
+    // before passing the remaining cards to the solver.
+    let root = osdi_dir::osdi_dir();
+    let models = root.join("pdk_models/sky130-models");
+    let library = root.join("osdi/bsim4_ecl.osdi");
+    let lod = models.join("models/parameters/lod.spice");
+    let tt = models.join("cells/nfet_01v8/sky130_fd_pr__nfet_01v8__tt.corner.spice");
+    let mismatch = models.join("cells/nfet_01v8/sky130_fd_pr__nfet_01v8__mismatch.corner.spice");
+    if let Some(path) = [&library, &lod, &tt, &mismatch]
+        .iter()
+        .find(|p| !p.is_file())
+    {
+        eprintln!(
+            "skipping optional SKY130 discharge, missing {}",
+            path.display()
+        );
+        return;
+    }
+    let f = Fixture::new();
+    let deck = format!(
+        "SKY130 discharge
+.include \"{}\"
+.include \"{}\"
+.include \"{}\"
+.option reltol=1e-4
+Vdd dd 0 1.8
+XA out g 0 0 sky130_fd_pr__nfet_01v8 w=1u l=0.15u
+Vg g 0 1.8
+Cl out 0 100f ic=1.8
+.tran 10p 2n uic
+.end",
+        lod.display(),
+        tt.display(),
+        mismatch.display()
+    );
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let run = |threads: &str, extra: &[&str]| {
+        let args = [
+            "sim",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--profile",
+            "--osdi",
+            library.to_str().unwrap(),
+            "--threads",
+            threads,
+        ];
+        let output = f.run(&[&args[..], extra].concat());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        // The digest covers every accepted time and state, including hidden nodes.
+        let digest = u64::from_str_radix(log_field(&log, "trajectory_hash="), 16).unwrap();
+        (digest, output.stdout)
+    };
+    let fresh = run("1", &[]);
+    assert_eq!(
+        run("1", &["--save-state", "state", "--save-at", "0"]),
+        fresh
+    );
+    for workers in ["1", "4", "8"] {
+        assert_eq!(run(workers, &["--restart", "state"]), fresh, "{workers}T");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_node_ic_with_uic_warns_only_on_fresh_start() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    fs::write(f.0.join("bench.sp"),
+        "OSDI startup\n.model dut resistor\nN1 out 0 dut\nC1 out 0 1p\n.ic v(out)=0.1\n.tran 1p 4p\n.end\n",
+    ).unwrap();
+    let args = [
+        "sim",
+        "--netlist",
+        "bench.sp",
+        "--probe",
+        "v(out)",
+        "--osdi",
+        "resistor.osdi",
+        "--uic",
+    ];
+    for extra in [
+        &["--save-state", "state", "--save-at", "0"][..],
+        &["--restart", "state"][..],
+        &["--restore", "state"][..],
+    ] {
+        let run = f.run(&[&args[..], extra].concat());
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{log}");
+        assert!(!log.contains("node .ic with uic"), "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_transient_limits_warn_once_only_for_affected_setups() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    let check = |load: &str, ic: &str, uic: &str, options: &str| {
+        let deck = format!(
+            "OSDI limits\n.model dut resistor\n{load}\nC1 out 0 1p\n{ic}\n.temp 25 30\n.tran 1p 4p {uic}\n.end\n"
+        );
+        fs::write(f.0.join("bench.sp"), &deck).unwrap();
+        let mut args = vec![
+            "sim",
+            "--netlist",
+            "bench.sp",
+            "--probe",
+            "v(out)",
+            "--osdi",
+            "resistor.osdi",
+        ];
+        args.extend(options.split_whitespace());
+        let run = f.run(&args);
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{deck} {options} {log}");
+        for text in [
+            "known v0.16.0 limit",
+            "corner-jump charge targets",
+            "node .ic with uic",
+        ] {
+            assert!(!log.contains(text), "{text}: {deck} {options} {log}");
+        }
+        assert!(!String::from_utf8(run.stdout).unwrap().contains("warning:"));
+    };
+    let native = "N1 out 0 dut";
+    let ic = ".ic v(out)=0.1";
+    check(native, "", "", "");
+    check(native, "", "", "--method be --tral on");
+    check(native, "", "", "--method trbdf2");
+    check(native, "", "", "--method be --tral off");
+    check(native, ic, "", "");
+    check(native, "", "uic", "");
+    check(native, ic, "uic", "");
+    check(native, ic, "", "--uic --method be");
+    // Delay history disables TRAL even when requested.
+    let delay = "N1 out 0 dut\nT1 out 0 far 0 z0=50 td=1n\nR1 far 0 50";
+    check(delay, "", "", "--method be --tral on");
+    // Loading a library alone does not put an OSDI instance in the circuit.
+    check("R1 out 0 1k", ic, "uic", "--method trbdf2");
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_osdi_node_ic_with_uic_warns_once_on_stderr() {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    let deck = "OSDI startup\npre_osdi ./resistor.osdi\n.model dut resistor\nN1 out 0 dut\nC1 out 0 1p\n.ic v(out)=0.1\n.temp 25 30\n.tran 1p 4p uic\n.end\n";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let warning = |args: &[&str]| {
+        let run = f.run(args);
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{args:?} {log}");
+        assert!(!String::from_utf8(run.stdout).unwrap().contains("warning:"));
+        assert!(!log.contains("node .ic with uic"), "{args:?} {log}");
+    };
+    warning(&["sim", "bench.sp", "--probe", "v(out)"]);
+    for args in [
+        &["-b", "bench.sp"][..],
+        &["bench.sp"],
+        &["-b", "--json", "bench.sp"],
+    ] {
+        warning(args);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uic_bias_failure_warns_for_the_affected_instance_once() {
+    let f = Fixture::new();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(Command::new("cc")
+        .args(["-std=c11", "-fPIC", "-shared", "-DSINGULAR", "-I"])
+        .arg(root.join("../zams-osdi/tests/osdi_mock"))
+        .arg(root.join("../zams-solve/tests/support/mock_uic.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(f.0.join("bias.osdi"))
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        f.0.join("bench.sp"),
+        "OSDI bias
+pre_osdi ./bias.osdi
+.model m bias
+Nidle idle 0 m
+R1 idle 0 1k
+Nbiased p 0 m
+V1 p 0 1
+.ic v(p)=1
+.temp 25 30
+.tran 1p 5p uic
+.end
+",
+    )
+    .unwrap();
+    for args in [
+        &["sim", "bench.sp", "--probe", "v(p)"][..],
+        &["-b", "--json", "bench.sp"],
+    ] {
+        let run = f.run(args);
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{log}");
+        assert_eq!(
+            log.matches("OSDI nbiased (instance 1) uic internal bias did not converge")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(!log.contains("OSDI nidle"));
+        assert!(!String::from_utf8(run.stdout).unwrap().contains("warning:"));
+    }
+}
+
+#[test]
+fn uic_vbic_retry_names_the_device() {
+    let lib = osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let f = Fixture::new();
+    let deck = include_str!("../../zams-solve/tests/support/v0161/vbic4.sp")
+        .replace("pre_osdi osdi/vbic_1p3.osdi\n", "");
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let run = f.run(&[
+        "sim",
+        "bench.sp",
+        "--probe",
+        "v(c)",
+        "--osdi",
+        lib.to_str().unwrap(),
+    ]);
+    let log = String::from_utf8(run.stderr).unwrap();
+    assert!(run.status.success(), "{log}");
+    assert_eq!(
+        log.matches("OSDI n1 (instance 0) uic jump failed").count(),
+        1,
+        "{log}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn tral_modes_report_solver_work_and_exact_endpoint() {
@@ -2944,9 +3357,18 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         ("linux", "aarch64", "ubuntu-24.04-arm"),
         ("windows", "x86_64", "windows-latest"),
     ] {
-        assert!(build.contains(&format!(
-            "os: {os}\n            arch: {arch}\n            runner: {runner}\n"
-        )));
+        let platform = build
+            .split_once(&format!("os: {os}\n            arch: {arch}\n"))
+            .unwrap()
+            .1;
+        let mut lines = platform.lines().map(str::trim);
+        if os == "linux" {
+            let pin = format!("manylinux_image: quay.io/pypa/manylinux_2_28_{arch}@sha256:");
+            let digest = lines.next().unwrap().strip_prefix(&pin).unwrap();
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert_eq!(lines.next().unwrap(), format!("runner: {runner}"));
         assert!(publish.contains(&format!("{os}-{arch}")));
     }
     let mut actions = Vec::new();
@@ -2968,6 +3390,9 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         [
             "actions/checkout",
             "actions/upload-artifact",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+            "actions/download-artifact",
             "actions/download-artifact"
         ]
     );
@@ -2980,7 +3405,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
     assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
-    assert!(publish.contains("needs: build") && publish.contains("contents: write"));
+    let (_, smoke) = build.split_once("\n  linux-smoke:\n").unwrap();
+    assert!(smoke.contains("needs: build"));
+    for image in ["ubuntu:22.04", "debian:12", "almalinux:9"] {
+        assert!(smoke.contains(image));
+    }
+    assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
+    assert!(publish.contains("needs: [build, linux-smoke]") && publish.contains("contents: write"));
     let (verify, upload) = publish.split_once("gh release create").unwrap();
     assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
     assert!(verify.contains("windows-x86_64.zip"));

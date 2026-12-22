@@ -24,11 +24,35 @@ pub(super) struct Conditions {
     // The evaluated predicates identify a selected path through the source,
     // including conditional includes. Skipped predicates stay unevaluated.
     pub path: Vec<bool>,
+    // Only the first compat read needs the statements before branch selection.
+    pub inventory: Option<Vec<crate::compat::Card>>,
+}
+
+impl Conditions {
+    pub(super) fn record(&mut self, text: &str, at: &SourceLine, spice: bool) {
+        let Some(cards) = &mut self.inventory else {
+            return;
+        };
+        if let Some(rest) = text.strip_prefix('+') {
+            if let Some(card) = cards.last_mut() {
+                crate::cards::append_continuation(&mut card.line.text, rest);
+            }
+        } else {
+            cards.push(crate::compat::Card {
+                spice,
+                line: zams_solve::SpiceLine {
+                    text: text.into(),
+                    source: Some(at.clone()),
+                },
+            });
+        }
+    }
 }
 
 // A sweep selects a nominal path per point. A trial can select another
 // path, including a different set of declarations and file-relative includes.
 pub(super) struct Replay {
+    campaign: Option<Arc<crate::cards::CampaignSources>>,
     src: Arc<str>,
     file: PathBuf,
     wanted: Option<String>,
@@ -70,7 +94,15 @@ impl Replay {
             let values = crate::front::sampled_overrides(defaults, &parameters, key, trial)?;
             let mut bindings = BTreeMap::new();
             bind_coordinates(&mut bindings, values.iter().map(|(k, &v)| (k, v)));
-            let mut flat = input::read_bound(&self.src, &self.file, dir, inputs, bindings)?;
+            let mut flat = input::read_bound(
+                &self.src,
+                &self.file,
+                dir,
+                inputs,
+                bindings,
+                self.campaign.as_deref(),
+                false,
+            )?;
             let runs = flat.control_runs(self.wanted.as_deref());
             // A statistical draw must fit the already scheduled sweep point.
             if runs.len().max(1) != self.plot_count {
@@ -94,6 +126,7 @@ impl Replay {
             check_ie_invariance: self.check_ie_invariance,
             ..Default::default()
         };
+        branch.preloaded.campaign = self.campaign.clone();
         if self.check_ie_invariance {
             check_branch_ie(self.nominal_config.as_deref(), branch.cosim_config.as_ref())?;
         }
@@ -241,8 +274,17 @@ impl Source<'_> {
     ) -> Result<()> {
         let (dir, wanted) = (self.dir, self.wanted);
         let defaults = sweep::top_defaults(overrides)?;
+        let campaign = cards.preloaded.campaign.clone();
         let select = |bindings, inputs: &mut _| -> Result<_> {
-            let mut flat = input::read_bound(self.src, self.path, dir, inputs, bindings)?;
+            let mut flat = input::read_bound(
+                self.src,
+                self.path,
+                dir,
+                inputs,
+                bindings,
+                campaign.as_deref(),
+                false,
+            )?;
             let runs = flat.control_runs(wanted);
             if runs.len() <= 1 {
                 flat.select_control(&runs, 0)?;
@@ -293,6 +335,7 @@ impl Source<'_> {
                 let defaults = layout.top_defaults()?;
                 if stats.names().any(|k| defaults.contains_key(k)) {
                     layout.replay = Some(Box::new(Replay {
+                        campaign: campaign.clone(),
                         src: src.get_or_insert_with(|| Arc::from(self.src)).clone(),
                         file: self.path.into(),
                         wanted: wanted.map(str::to_owned),
@@ -387,6 +430,7 @@ impl Source<'_> {
                             check_ie_invariance: cards.check_ie_invariance,
                             ..Default::default()
                         };
+                        branch.preloaded.campaign = campaign.clone();
                         if cards.check_ie_invariance {
                             check_branch_ie(
                                 cards.cosim_config.as_ref(),
@@ -558,7 +602,7 @@ impl Branches {
                 if self.blocks.last().unwrap().local {
                     // The caller can override any local default. Keep the
                     // entire chain until the hierarchy binds this instance.
-                    let expr = front::condition(expr)?;
+                    let expr = front::expression(expr)?;
                     out.push(Line::directive(format!("{directive} {expr}"), at.clone()));
                 } else {
                     self.choices.select(directive, || -> Result<_> {
@@ -568,7 +612,7 @@ impl Branches {
                             conditions.defaults = Some(defs);
                         }
                         let value = crate::front::sweep_value(
-                            &front::condition(expr)?,
+                            &front::expression(expr)?,
                             conditions.defaults.as_ref().unwrap(),
                         )
                         .map_err(|e| format!("Spectre if requires a constant condition: {e}"))?;
@@ -583,6 +627,7 @@ impl Branches {
                 if selected.is_some() {
                     return Err("unexpected text after Spectre if".into());
                 }
+                conditions.record(text, at, false);
                 return Ok(Some(text));
             };
             let mut quote = None;
@@ -608,6 +653,9 @@ impl Branches {
                 }
             }
             let card = text[..end].trim_end();
+            if !card.is_empty() {
+                conditions.record(card, at, false);
+            }
             if !card.is_empty() && self.choices.select("", || -> Result<_> { Ok(0.) })? {
                 if let Some(rest) = card.strip_prefix('+').filter(|_| block.local) {
                     // Local guards emit their cards directly into the hierarchy,

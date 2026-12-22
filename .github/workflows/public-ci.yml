@@ -76,6 +76,8 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: ./scripts/check_docs.sh
+      - name: Test Linux ELF verification and OSDI release signing
+        run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_sign_osdi_manifest.py
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
   test:
@@ -153,7 +155,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.15.2"
+          test "$(./target/debug/zams --version)" = "zams 0.16.0"
           cargo test --offline --locked -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked -p zams-cli --test v013_cross_backend_parity
       - name: Smoke test the Xezim companion
@@ -172,6 +174,34 @@ jobs:
             --wave "$RUNNER_TEMP/sar.xwf2" --event-log "$RUNNER_TEMP/sar.events" 2>&1 | tee "$RUNNER_TEMP/sar.log"
           grep -Fx 'zams: auto-selected xezim 0.11.8' "$RUNNER_TEMP/sar.log"
           grep -Fx 'SAR code 101' "$RUNNER_TEMP/sar.log"
+
+  test-macos:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Build and test the native ARM64 CLI
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          cargo fetch --locked
+          cargo build --offline --locked -p zams-cli --bin zams
+          cargo test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor --test v014_pdk_install
+      - name: Verify the native binary and empty-home doctor report
+        run: |
+          set -euo pipefail
+          cd target/debug
+          shasum -a 256 zams > zams.sha256
+          shasum -a 256 -c zams.sha256
+          ./zams --version | grep -E '^zams [0-9]+\.[0-9]+\.[0-9]+'
+          ./zams demo
+          HOME="$(mktemp -d)" ./zams pdk doctor --format json |
+            jq -e '.schema_version == 1 and .ok == false and .error == "no OSDI engines installed"'
 
   test-windows:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -245,7 +275,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.15.2"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.16.0"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
@@ -276,7 +306,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.15.2"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.16.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -299,7 +329,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.15.2"
+        run: test "$(./target/release/zams --version)" = "zams 0.16.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench
@@ -325,7 +355,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, test, test-windows, cosim-runners, release]
+    needs: [docs, lint, test, test-windows, test-macos, cosim-runners, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -335,6 +365,7 @@ jobs:
           RUN_CODE: ${{ needs.docs.outputs.run_code }}
           LINT_RES: ${{ needs.lint.result }}
           TEST_RES: ${{ needs.test.result }}
+          MAC_RES: ${{ needs.test-macos.result }}
           WIN_RES: ${{ needs.test-windows.result }}
           COSIM_RES: ${{ needs.cosim-runners.result }}
           REL_RES: ${{ needs.release.result }}
@@ -345,12 +376,14 @@ jobs:
             test "$LINT_RES" = "skipped"
             test "$TEST_RES" = "skipped"
             test "$WIN_RES" = "skipped"
+            test "$MAC_RES" = "skipped"
             test "$COSIM_RES" = "skipped"
             test "$REL_RES" = "skipped"
           else
             test "$LINT_RES" = "success"
             test "$TEST_RES" = "success"
             test "$WIN_RES" = "success"
+            test "$MAC_RES" = "success"
             test "$COSIM_RES" = "success"
             test "$REL_RES" = "success"
           fi

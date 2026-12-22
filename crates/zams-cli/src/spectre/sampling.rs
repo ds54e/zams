@@ -80,12 +80,9 @@ fn nominal_temperature(line: &Line) -> Result<Option<String>> {
         if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
             return Ok(front::take_options(args, &["tnom"])?.0.remove("tnom"));
         }
-    } else if let ("options", params) = split(args) {
-        if let Some(tnom) = Params::read(&fields(params)?)?.0.remove("tnom") {
-            return Ok(Some(super::front::expression(&tnom)?));
-        }
+        return Ok(None);
     }
-    Ok(None)
+    super::temperature_option(args, "tnom")
 }
 
 pub(crate) struct Layout {
@@ -98,6 +95,7 @@ pub(crate) struct Layout {
 }
 
 pub(crate) struct Hierarchy {
+    pub(super) campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
     pub(crate) swaps: Option<front::views::Swaps>,
     pub(crate) deferred_views: Option<Box<front::views::Config>>,
     pub(crate) lines: Vec<SpiceLine>,
@@ -118,6 +116,7 @@ impl Hierarchy {
                 declarations.cell(index, master)
             })?;
         Ok(Self {
+            campaign: None,
             swaps: None,
             deferred_views: None,
             lines: hierarchy,
@@ -205,14 +204,11 @@ impl Hierarchy {
                     ["parameters", params @ ..] => parameters(params)?,
                     ["ends", ..] => format!(".ends {args}"),
                     ["subckt", name, tail @ ..] => {
-                        let i = tail
-                            .windows(2)
-                            .position(|w| w[1] == "=")
-                            .unwrap_or(tail.len());
+                        let (pins, params) = front::parameters::split_assignments(tail);
                         format!(
                             ".subckt {name} {} {}",
-                            tail[..i].join(" "),
-                            Params::read(&tail[i..])?.render(false)?
+                            pins.join(" "),
+                            Params::read(params)?.render(false)?
                         )
                     }
                     [name, tail @ ..] if !matches!(*name, "global" | "model") => {
@@ -297,7 +293,8 @@ impl<'a> Replay<'a> {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Vec<SpiceLine>> {
         let directive = self.card(index)?;
-        let mut lines = super::input::selected_include(directive, inputs)?;
+        let mut lines =
+            super::input::selected_include(directive, inputs, self.layout.campaign.as_deref())?;
         for line in &mut lines {
             let replacement = if line.spice {
                 self.layout.sources.lower(&line.text, false)
@@ -498,6 +495,7 @@ impl Layout {
         Template::compile_lines(
             &lines,
             inputs,
+            self.hierarchy.campaign.clone(),
             &self.directory,
             None,
             false,

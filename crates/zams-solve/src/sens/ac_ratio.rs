@@ -72,12 +72,8 @@ impl Circuit {
                 }
                 Ok(parts)
             },
-            |hz, solve| {
-                let project = |point| AcMismatchPoint::project(hz, point, &draws, factor.as_ref());
-                let numerator = project(solve(&num)?)?;
-                let denominator = project(solve(&den)?)?;
-                AcRatioMismatchPoint::new(numerator, denominator, factor.as_ref())
-            },
+            |hz, point, _| AcMismatchPoint::project(hz, point, &draws, factor.as_ref()),
+            |solve| AcRatioMismatchPoint::new(solve(&num)?, solve(&den)?, factor.as_ref()),
         )?;
         Ok(AcRatioMismatch {
             parameters: result.parameters,

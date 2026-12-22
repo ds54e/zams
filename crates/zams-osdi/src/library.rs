@@ -296,6 +296,8 @@ impl SealedImage {
 
     fn copy(path: &Path) -> io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: These declarations use the Linux libc signatures for descriptor creation and
+        // sealing.
         unsafe extern "C" {
             fn memfd_create(name: *const c_char, flags: u32) -> i32;
             fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -312,6 +314,7 @@ impl SealedImage {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: A successful memfd_create transfers sole ownership of a fresh descriptor.
             Ok(unsafe { File::from_raw_fd(fd) })
         })?;
         let fd = file.as_raw_fd();
@@ -338,6 +341,8 @@ fn preload_libm() -> Result<()> {
     use libloading::os::unix::RTLD_GLOBAL;
     static LIBM: OnceLock<std::result::Result<UnixLibrary, String>> = OnceLock::new();
     LIBM.get_or_init(|| {
+        // SAFETY: The platform libm and its constructors are trusted system dependencies. The
+        // static handle keeps its symbols live.
         unsafe { UnixLibrary::open(Some("libm.so.6"), RTLD_NOW | RTLD_GLOBAL) }
             .map_err(|e| format!("preloading libm.so.6: {e}"))
     })
@@ -444,6 +449,7 @@ pub(crate) struct Model {
     pub residual: [Load; 2],
     pub limit: [Option<Load>; 2],
     pub jacobian: JacobianSource,
+    pub events: EventSlots,
     pub module_flags: u32,
     pub accept: Option<Accept>,
 }
@@ -452,6 +458,7 @@ pub(crate) struct Model {
 // Independent deck builders now acquire references to the same library.
 #[repr(align(64))]
 pub struct OsdiLibrary {
+    lifecycle: &'static str,
     pub(crate) eval_batch: Option<EvalBatch>,
     pub(crate) set_bypass: Option<crate::arena::SetBypass>,
     pub(crate) bsim4_overwrite: bool,
@@ -480,6 +487,8 @@ pub(crate) fn invalid(s: impl Into<String>) -> OsdiError {
 }
 
 unsafe fn symbol<T>(lib: &Library, name: &'static str) -> Result<*mut T> {
+    // SAFETY: The caller supplies the ABI data-symbol type. No pointee is accessed before the
+    // null and alignment checks.
     let p = unsafe { lib.get::<*mut T>(name.as_bytes()) }
         .map_err(|_| OsdiError::MissingSymbol(name))?;
     if p.is_null() || !p.is_aligned() {
@@ -508,6 +517,7 @@ fn image_base(address: *const c_void) -> Option<*mut c_void> {
         dli_sname: *const c_char,
         dli_saddr: *mut c_void,
     }
+    // SAFETY: Dl_info and dladdr use the platform C ABI.
     unsafe extern "C" {
         fn dladdr(address: *const c_void, info: *mut DlInfo) -> std::ffi::c_int;
     }
@@ -540,6 +550,7 @@ fn image_base(address: *const c_void) -> Option<*mut c_void> {
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
     #[link(name = "kernel32")]
+    // SAFETY: The declaration uses the Win32 calling convention and pointer-width module handle.
     unsafe extern "system" {
         fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
     }
@@ -561,6 +572,8 @@ pub(crate) unsafe fn array<'a, T>(ptr: *const T, n: u32, label: &str) -> Result<
     if ptr.is_null() || !ptr.is_aligned() || n as usize > isize::MAX as usize / size_of::<T>() {
         return Err(invalid(label));
     }
+    // SAFETY: The caller guarantees initialized, contiguous DSO storage for the returned
+    // lifetime. Null, alignment and slice extent were checked above.
     Ok(unsafe { std::slice::from_raw_parts(ptr, n as usize) })
 }
 
@@ -568,6 +581,8 @@ pub(crate) unsafe fn name(ptr: *const c_char) -> Result<String> {
     if ptr.is_null() {
         return Err(invalid("null name"));
     }
+    // SAFETY: The caller guarantees a live NUL-terminated native name and null was rejected
+    // above.
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map(String::from)
@@ -588,7 +603,10 @@ unsafe fn descriptor_stride(lib: &Library, version: AbiVersion) -> Result<usize>
             size_of::<OsdiDescriptor05Ext>(),
         ],
     };
+    // SAFETY: The optional ABI symbol denotes a u32 data object. Its address is validated before
+    // reading.
     let stride = match unsafe { lib.get::<*const u32>(b"OSDI_DESCRIPTOR_SIZE") } {
+        // SAFETY: The guard checked the live u32 symbol for null and alignment.
         Ok(p) if !p.is_null() && p.is_aligned() => unsafe { **p as usize },
         Ok(_) => {
             return Err(OsdiError::LayoutMismatch(
@@ -606,17 +624,31 @@ unsafe fn descriptor_stride(lib: &Library, version: AbiVersion) -> Result<usize>
     Ok(stride)
 }
 
-fn check_module_flags(flags: u32) -> Result<()> {
+#[derive(Default)]
+pub(crate) struct EventSlots {
+    pub discontinuity: Option<u32>,
+    pub transitions: Vec<OsdiTransition>,
+    pub delays: Vec<OsdiAbsDelay>,
+}
+
+fn check_module_flags(flags: u32, version: AbiVersion, accept: bool) -> Result<()> {
     for (bit, feature) in [
         (MODULEFLAG_HIDDEN_STATE, "hidden_state"),
         (MODULEFLAG_INITIAL_STEP, "initial_step"),
         (MODULEFLAG_FINAL_STEP, "final_step"),
     ] {
-        if flags & bit != 0 {
+        if flags & bit != 0
+            && (version != AbiVersion::V0_5 || (bit == MODULEFLAG_HIDDEN_STATE && !accept))
+        {
             return Err(OsdiError::UnsupportedFeature(feature.into()));
         }
     }
-    let unknown = flags & !(MODULEFLAG_ABSTIME | MODULEFLAG_COMPACT);
+    let unknown = flags
+        & !(MODULEFLAG_ABSTIME
+            | MODULEFLAG_COMPACT
+            | MODULEFLAG_HIDDEN_STATE
+            | MODULEFLAG_INITIAL_STEP
+            | MODULEFLAG_FINAL_STEP);
     if unknown != 0 {
         return Err(OsdiError::UnsupportedFeature(format!(
             "module flags {unknown:#x}"
@@ -625,15 +657,47 @@ fn check_module_flags(flags: u32) -> Result<()> {
     Ok(())
 }
 
+// Only these known V/A-typed nodes represent a temperature rise. In
+// particular, four-terminal VBIC keeps dt internal, after the substrate.
+fn thermal_override(model: &str, terminals: u32, i: usize, node: &str) -> bool {
+    match (model, terminals, node) {
+        ("hicumL2va", 5, "tnode") | ("vbic13_5t", 5, "dt") => i == 4,
+        ("vbic13_4t", 4, "dt") => i >= 4,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Domains {
+    thermal_natures: Vec<bool>,
+    thermal_disciplines: Vec<bool>,
+}
+impl Domains {
+    fn thermal(&self, reference: &OsdiNatureRef) -> Result<bool> {
+        let table = match reference.ref_type {
+            0 => return Ok(false),
+            1 => &self.thermal_natures,
+            2 | 3 => &self.thermal_disciplines,
+            _ => return Err(invalid("invalid nature reference type")),
+        };
+        table
+            .get(reference.index as usize)
+            .copied()
+            .ok_or_else(|| invalid("invalid nature or discipline index"))
+    }
+}
+
 unsafe fn read_models(
     base_ptr: *const u8,
     stride: usize,
     version: AbiVersion,
     count: usize,
     shared_size: usize,
+    domains: &Domains,
 ) -> Result<Vec<Model>> {
     // symbol rejects null. All allowed strides preserve 8-byte alignment.
-    if !base_ptr.addr().is_multiple_of(8)
+    if base_ptr.is_null()
+        || !base_ptr.addr().is_multiple_of(8)
         || count
             .checked_mul(stride)
             .is_none_or(|n| n > isize::MAX as usize)
@@ -645,12 +709,15 @@ unsafe fn read_models(
     for i in 0..count {
         // The DSO guarantees the array extent. Only borrow fields covered by
         // this version and stride. The accept signatures differ by stride.
+        // SAFETY: The trusted DSO supplies count records. Checked strides bound and align every
+        // offset and select the fields and callback signatures present.
         unsafe {
             let ptr = base_ptr.add(i * stride);
             let (prefix, flags, absdelay_count) = match version {
                 AbiVersion::V0_3 => {
                     let d = &*ptr.cast::<OsdiDescriptor>();
-                    let mut model = Model::read(d, std::ptr::null(), 0)?;
+                    let mut model =
+                        Model::read(d, std::ptr::null(), 0, &[], EventSlots::default())?;
                     model.load_noise03 = d.load_noise;
                     models.push(model);
                     continue;
@@ -669,13 +736,18 @@ unsafe fn read_models(
                     (&d.prefix, d.module_flags, d.absdelay_count)
                 }
             };
-            check_module_flags(flags)?;
-            if absdelay_count != 0 {
+            let mut events = EventSlots::default();
+            if absdelay_count != 0 && version != AbiVersion::V0_5 {
                 return Err(OsdiError::UnsupportedFeature("absdelay".into()));
             }
             let mut values = std::ptr::null();
             let mut accept = None;
             if version == AbiVersion::V0_5 {
+                let d = &*ptr.cast::<OsdiDescriptor05>();
+                if absdelay_count != 0 && d.absdelays.is_null() {
+                    return Err(OsdiError::UnsupportedFeature("absdelay".into()));
+                }
+                events.delays = array(d.absdelays, absdelay_count, "absdelays")?.to_vec();
                 if stride >= size_of::<OsdiDescriptor05Values>() {
                     values = (*ptr.cast::<OsdiDescriptor05Values>()).jacobian_values;
                 }
@@ -685,16 +757,40 @@ unsafe fn read_models(
                         .map(Accept::Basic);
                 } else if stride == size_of::<OsdiDescriptor05Ext>() {
                     let ext = &*ptr.cast::<OsdiDescriptor05Ext>();
-                    if ext.transition_count != 0 {
+                    if ext.transition_count != 0
+                        && (ext.transitions.is_null() || ext.accept.is_none())
+                    {
                         return Err(OsdiError::UnsupportedFeature("transition".into()));
                     }
-                    if ext.discontinuity_offset != u32::MAX {
+                    events.transitions =
+                        array(ext.transitions.cast(), ext.transition_count, "transitions")?
+                            .to_vec();
+                    if ext.discontinuity_offset == prefix.base.node_mapping_offset {
                         return Err(OsdiError::UnsupportedFeature("discontinuity".into()));
                     }
+                    events.discontinuity =
+                        (ext.discontinuity_offset != u32::MAX).then_some(ext.discontinuity_offset);
                     accept = ext.accept.map(Accept::WithInfo);
                 }
             }
-            let mut model = Model::read(&prefix.base, values, shared_size)?;
+            check_module_flags(flags, version, accept.is_some())?;
+            let mut thermal = Vec::new();
+            if version == AbiVersion::V0_5 {
+                for refs in [prefix.unknown_nature, prefix.residual_nature] {
+                    if !refs.is_null() {
+                        let refs = array(
+                            refs.cast::<OsdiNatureRef>(),
+                            prefix.base.num_nodes,
+                            "nature references",
+                        )?;
+                        thermal.resize(refs.len(), false);
+                        for (slot, reference) in thermal.iter_mut().zip(refs) {
+                            *slot |= domains.thermal(reference)?;
+                        }
+                    }
+                }
+            }
+            let mut model = Model::read(&prefix.base, values, shared_size, &thermal, events)?;
             if !values.is_null() && matches!(model.jacobian, JacobianSource::Loaders(..)) {
                 model.unsupported_extensions.push("jacobian_values");
             }
@@ -720,6 +816,11 @@ impl OsdiLibrary {
     /// SHA-256 of the same file bytes used for [Self::file_hash].
     pub fn sha256(&self) -> Option<&str> {
         self.digest.as_ref().map(|d| d.sha256.as_str())
+    }
+
+    /// Zero module flags alone supply no evidence of lifecycle freedom.
+    pub fn lifecycle(&self) -> &'static str {
+        self.lifecycle
     }
 
     /// Hash an artifact without running native code. This does not pin a
@@ -753,8 +854,11 @@ impl OsdiLibrary {
     /// history and the supplied next state. Independent instances must be thread-safe
     /// and movable between threads. After `setup_model`, instance setup, reads and
     /// evaluation must support concurrent access to the same immutable model.
-    /// Instance setters must only change instance data. Instance padding may be
-    /// uninitialized. The instance may contain only value data except for declared Jacobian slots,
+    /// Instance setters must only change instance data. For OSDI 0.5 the setup callbacks must
+    /// preserve initialization of the entire zero-filled instance, including
+    /// padding, for the bytewise seed probe. Later evaluation may leave
+    /// padding uninitialized. Scalar access returns initialized, aligned
+    /// slots within the requested blob. The instance may contain only value data except for declared Jacobian slots,
     /// immutable scalar string slots and self-relative scratch in an opted-in
     /// stateless instance. A nonzero ZAMS_OSDI_STATELESS_INSTANCE guarantees
     /// that only OSDI states carry history and private pointers are rebound
@@ -810,10 +914,8 @@ impl OsdiLibrary {
         path: impl AsRef<Path>,
         expected: Option<&str>,
     ) -> Result<Arc<Self>> {
-        match expected {
-            Some(sha) => unsafe { Self::load_with_sha256(path, sha) },
-            None => unsafe { Self::load(path) },
-        }
+        // SAFETY: The caller guarantees the same native contract for both receipt modes.
+        unsafe { Self::load_inner(path.as_ref(), expected) }
     }
 
     unsafe fn load_inner(supplied: &Path, expected: Option<&str>) -> Result<Arc<Self>> {
@@ -854,12 +956,19 @@ impl OsdiLibrary {
         } else {
             None
         };
+        let mut lifecycle = "lifecycle unknown";
         let (stamp, digest) = if let Some(entry) = &entry {
             let (stamp, digest) = entry.verify(path, image, false).map_err(load_error)?;
             if expected.is_some_and(|sha| sha != digest.sha256) {
                 return Err(OsdiError::LoadFailed("OSDI SHA-256 mismatch".into()));
             }
+            lifecycle = crate::Lifecycle::admit(path, &digest.sha256)?;
             if let Some(library) = live {
+                if library.lifecycle != lifecycle {
+                    return Err(load_error(io::Error::other(
+                        "OSDI lifecycle receipt changed while loaded",
+                    )));
+                }
                 return Ok(library);
             }
             (Some(stamp), Some(digest))
@@ -870,6 +979,8 @@ impl OsdiLibrary {
         preload_libm()?;
         #[cfg(unix)]
         let lib =
+            // SAFETY: The caller trusts this image, its dependencies and their constructors. The
+            // returned library owns the handle.
             unsafe { UnixLibrary::open(Some(image), RTLD_NOW | RTLD_LOCAL) }.map(Library::from);
         #[cfg(windows)]
         let lib = {
@@ -889,6 +1000,9 @@ impl OsdiLibrary {
             unsafe { WindowsLibrary::load_with_flags(path, flags) }.map(Library::from)
         };
         let lib = lib.map_err(|e| OsdiError::LoadFailed(e.to_string()))?;
+        // SAFETY: The load contract supplies live ABI exports, callback signatures and array
+        // extents. Validate symbol addresses, counts and descriptor strides before use and
+        // retain the handle with the models.
         unsafe {
             let major = *symbol::<u32>(&lib, "OSDI_VERSION_MAJOR")?;
             let minor_ptr = symbol::<u32>(&lib, "OSDI_VERSION_MINOR")?;
@@ -932,13 +1046,53 @@ impl OsdiLibrary {
             } else {
                 0
             };
+            let mut domains = Domains::default();
+            if version == AbiVersion::V0_5 {
+                if let Some(len) = marker(b"OSDI_NATURES_LEN").filter(|&n| n != 0) {
+                    let ptr = symbol::<OsdiNature>(&lib, "OSDI_NATURES")?;
+                    if !local(ptr.cast()) {
+                        return Err(invalid("foreign nature table"));
+                    }
+                    for nature in array(ptr, len, "natures")? {
+                        let name = name(nature.name)?;
+                        domains.thermal_natures.push(
+                            ["temperature", "power", "heatflow"]
+                                .iter()
+                                .any(|n| name.eq_ignore_ascii_case(n)),
+                        );
+                    }
+                }
+                if let Some(len) = marker(b"OSDI_DISCIPLINES_LEN").filter(|&n| n != 0) {
+                    let ptr = symbol::<OsdiDiscipline>(&lib, "OSDI_DISCIPLINES")?;
+                    if !local(ptr.cast()) {
+                        return Err(invalid("foreign discipline table"));
+                    }
+                    for discipline in array(ptr, len, "disciplines")? {
+                        let thermal = name(discipline.name)?.eq_ignore_ascii_case("thermal")
+                            || [discipline.potential, discipline.flow]
+                                .iter()
+                                .any(|&i| domains.thermal_natures.get(i as usize) == Some(&true));
+                        domains.thermal_disciplines.push(thermal);
+                    }
+                }
+            }
             let models = read_models(
                 descriptors,
                 descriptor_stride,
                 version,
                 count as usize,
                 shared_size,
+                &domains,
             )?;
+            let required = match lifecycle {
+                "hidden_state" => MODULEFLAG_HIDDEN_STATE,
+                "initial_step" => MODULEFLAG_INITIAL_STEP,
+                "final_step" => MODULEFLAG_FINAL_STEP,
+                _ => 0,
+            };
+            if required != 0 && !models.iter().any(|m| m.module_flags & required != 0) {
+                return Err(OsdiError::UnsupportedFeature(lifecycle.into()));
+            }
             static REGISTER: Mutex<()> = Mutex::new(());
             {
                 let _lock = REGISTER.lock().unwrap_or_else(|p| p.into_inner());
@@ -1000,6 +1154,7 @@ impl OsdiLibrary {
                 && matches!(models.as_slice(), [m] if m.states == 12 && m.nodes.len() == 11
                     && m.jac.len() == 62 && m.jac.iter().all(|j| j.react_ptr_off != u32::MAX));
             let library = Arc::new(Self {
+                lifecycle,
                 version,
                 mx_hot: bsim4_overwrite
                     && marker(b"ZAMS_OSDI_MX_HOT_V1") == Some(size_of::<MxHot>() as u32),
@@ -1149,6 +1304,8 @@ impl Model {
         d: &DescriptorFields<N>,
         values: *const OsdiJacobianValue,
         shared_size: usize,
+        thermal: &[bool],
+        events: EventSlots,
     ) -> Result<Self> {
         macro_rules! required {
             ($f:ident) => {
@@ -1183,10 +1340,43 @@ impl Model {
             }
             slots.push(region::<Data>((size - size_of::<Data>()) as u32, 1, size)?);
         }
+        // The host writes transition outputs. Keep these slots disjoint
+        // from all callback pointer, mapping and residual fields.
+        if let Some(off) = events.discontinuity {
+            slots.push(region::<i32>(off, 1, size)?);
+        }
+        for tr in &events.transitions {
+            for off in [
+                tr.tbegin_offset,
+                tr.tr_offset,
+                tr.tf_offset,
+                tr.time_tol_offset,
+                tr.input_pending_offset,
+                tr.input_accepted_offset,
+                tr.output_offset,
+            ] {
+                slots.push(region::<f64>(off, 1, size)?);
+            }
+        }
         let mut value_slots = Vec::new();
+        for delay in &events.delays {
+            for node in [delay.y_node, delay.z_node] {
+                node_index(node, count)?;
+                if node < d.num_terminals {
+                    return Err(invalid("absdelay requires internal nodes"));
+                }
+            }
+            value_slots.push(region::<f64>(delay.td_offset, 1, size)?);
+            if delay.maxdelay_offset != u32::MAX {
+                value_slots.push(region::<f64>(delay.maxdelay_offset, 1, size)?);
+            }
+        }
         if d.bound_step_offset != u32::MAX {
             value_slots.push(region::<f64>(d.bound_step_offset, 1, size)?)
         }
+        // SAFETY: Descriptor arrays and NUL-terminated strings live with the trusted library.
+        // array validates slice bounds and alignment. region checks each offset before use by an
+        // arena.
         unsafe {
             let model_name = name(d.name)?;
             let mut nodes = Vec::new();
@@ -1200,14 +1390,10 @@ impl Model {
                     |ptr: *const c_char| (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_bytes());
                 let potential_units = units(n.units);
                 let residual_units = units(n.residual_units);
-                // HICUM L2 declares its fifth port (local temperature rise)
-                // electrical. Other V/A terminals follow their declared units.
-                let thermal_port = model_name == "hicumL2va"
-                    && d.num_terminals == 5
-                    && i == 4
-                    && node_name == "tnode"
-                    && potential_units == Some(b"V")
-                    && residual_units == Some(b"A");
+                let thermal_port = thermal.get(i) == Some(&true)
+                    || (potential_units == Some(b"V")
+                        && residual_units == Some(b"A")
+                        && thermal_override(&model_name, d.num_terminals, i, &node_name));
                 if n.is_flow > 1 {
                     return Err(invalid(format!(
                         "invalid is_flow {} for {node_name}",
@@ -1247,6 +1433,8 @@ impl Model {
                         (model_name.as_str(), node_name.as_str()),
                         ("mosvar", "n")
                             | ("bsimbulk", "N1")
+                            | ("vbic13_4t", "xf1" | "xf2")
+                            | ("hicumL2va", "xf1" | "xf2" | "xf" | "n1" | "n2")
                             | ("PSP103VA" | "PSP103TVA" | "PSPNQS103VA", "NOI")
                     );
                 nodes.push(node_name);
@@ -1276,7 +1464,7 @@ impl Model {
                     }
                 }
             }
-            let jac = array(
+            let mut jac = array(
                 d.jacobian_entries,
                 d.num_jacobian_entries,
                 "Jacobian entries",
@@ -1322,6 +1510,20 @@ impl Model {
                 (None, _) => return Err(invalid("null load_jacobian_resist")),
                 _ => return Err(invalid("null load_jacobian_react")),
             };
+            // The simulator supplies z - delayed(y) = 0. Append host
+            // entries after the native prefix, never bind pointers for them.
+            for delay in &events.delays {
+                for col in [delay.z_node, delay.y_node] {
+                    jac.push(OsdiJacobianEntry {
+                        nodes: OsdiNodePair {
+                            node_1: delay.z_node,
+                            node_2: col,
+                        },
+                        react_ptr_off: u32::MAX,
+                        flags: JACOBIAN_ENTRY_RESIST,
+                    });
+                }
+            }
             slots.retain(|r| !r.is_empty());
             slots.sort_by_key(|r| r.start);
             if slots.windows(2).any(|p| p[0].end > p[1].start)
@@ -1445,6 +1647,15 @@ impl Model {
                     }
                 }
             }
+            if crate::arena::opvars::vbic_layout(&model_name, &nodes) {
+                for &name in crate::arena::opvars::VBIC {
+                    opvars.push(OpvarInfo {
+                        name: name.into(),
+                        units: None,
+                        description: Some("VBIC operating point from OSDI stamps".into()),
+                    });
+                }
+            }
             Ok(Self {
                 layout: crate::arena::Layout::new(size, count, d.num_states as usize, jac.len())?,
                 name: model_name,
@@ -1490,6 +1701,7 @@ impl Model {
                 ],
                 limit: [d.load_limit_rhs_resist, d.load_limit_rhs_react],
                 jacobian,
+                events,
                 module_flags: 0,
                 accept: None,
             })
@@ -1656,6 +1868,7 @@ fn batch_symbol_from_a_dependency_is_ignored() {
     let lib = unsafe { OsdiLibrary::load(dir.join("consumer.osdi")) }.unwrap();
     assert_eq!(lib.models[0].name, "resistor");
     // Verify the dynamic linker really found the dependency's export.
+    // SAFETY: The live provider fixture exports this exact batch function signature.
     let symbol = unsafe {
         lib._library
             .get::<Option<EvalBatch>>(b"ZAMS_OSDI_EVAL_BATCH_V1")
@@ -1668,6 +1881,7 @@ fn batch_symbol_from_a_dependency_is_ignored() {
     assert!(!lib.stateless_instance);
 
     // The same markers opt in only the image that defines them.
+    // SAFETY: This is the same trusted provider fixture linked into the consumer above.
     let owner = unsafe { OsdiLibrary::load(provider) }.unwrap();
     assert!(owner.explicit_residuals);
     assert!(owner.time_independent_charge);
@@ -1706,4 +1920,14 @@ fn mapping_verifies_device_aliases_against_the_backing_file() -> io::Result<()> 
         stamp.verify_mapping(alias, 0x1000, &sha, |_| Err::<File, _>(kind.into()))?;
     }
     Ok(())
+}
+
+#[test]
+fn electrical_thermal_overrides_require_the_descriptor_and_port() {
+    assert!(thermal_override("hicumL2va", 5, 4, "tnode"));
+    assert!(thermal_override("vbic13_4t", 4, 7, "dt"));
+    assert!(thermal_override("vbic13_5t", 5, 4, "dt"));
+    assert!(!thermal_override("vbic13_4t", 4, 3, "dt"));
+    assert!(!thermal_override("hicumL2va", 4, 3, "tnode"));
+    assert!(!thermal_override("mos", 5, 4, "dt"));
 }

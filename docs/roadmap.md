@@ -2,26 +2,66 @@
 
 <a id="v0150-b01-profiler-decision"></a>
 
-## v0.16.0 RF and BiCMOS qualification
+## v0.16.1 First-week stabilization
 
-Compare LNA, VCO and PLL circuits against `ngspice-47` and Xyce harmonic
-balance (HB). Qualify IHP SG13G2 SiGe HBTs with VBIC level 9. Exercise
-generic HiCUM/L2 models separately from SG13G2 qualification.
+Validate TRAL charge targets at source jumps and OSDI internal-node
+initialization with node `.ic` and `uic`. Investigate [inverter startup](limits.md#transient-startup-and-thermal-limits)
+after a tiny first step. Require numerical regressions
+against independent references and no open critical defects. Reserve about
+30% of capacity for user feedback. Keep a reproducer for each confirmed
+user defect under `tests/user_issues/` and expedite critical fixes.
 
-## v0.17.0 Post-layout scale
+## v0.17.0 Drop-in workflows and three-PDK corpus
 
-Measure accuracy, runtime and memory use on real post-layout netlists
-with 50k–250k nodes after parasitic extraction (PEX).
+From a clean install, demonstrate Xschem operating-point back-annotation,
+CACE pass/fail checks and waveform viewing with `.raw`, `.zwf` and existing
+viewers such as Surfer. There are no plans for a standalone GUI.
+Require real circuits with live SKY130, GF180MCU and SG13G2 models to
+match references with zero skips.
 
-## v0.18.0 Digital and mixed-signal scale
+**v0.17.1 Reset I** preserves public contracts and requires 0 ULP
+regression parity. All three structural resets are feature-free.
 
-Use a clean-room implementation of the `c6288` 16×16 multiplier as a
-reproducible scaling benchmark. Check products against integer arithmetic
-before comparing runtime and memory use.
+## v0.18.0 Real-silicon parasitic extraction
+
+Validate real parasitic extracts with 50,000–250,000 nodes. Limit memory
+spent on rejected pivots and reduce full DC factorizations on `c6288`
+from 98 to at most 20. Publish errors, runtime and peak RSS. Restore
+OSDI 0.5 DC operating-point reuse and other fast paths only for models
+proven pure.
+
+Give `assemble_five` and compiled `PassiveSchur` independent one-day
+trials. Set a 1.15–1.20× speedup threshold per target deck before each
+trial and drop changes that miss it. Dormant-device folding remains
+permanently retired.
+
+## v0.19.0 Autonomous RF qualification
+
+Require agreement between harmonic balance and shooting, independent
+checks of real VCO frequency and phase noise, and LNA IIP3 results within
+predefined tolerances.
+
+**v0.19.1 Reset II** preserves public contracts and deterministic results
+across the PEX and RF corpus.
+
+## v0.20.0 PVT and Monte Carlo at scale
+
+Require 0 ULP agreement between resumed and uninterrupted runs and
+between cross-sweep reuse and cold solves. Verify identical seeded yield
+and publish end-to-end measurements against the 20× speedup target.
+
+## v0.21.0 Full-macro mixed-signal co-simulation and OSDI 0.5
+
+Demonstrate cold and replay equivalence on a real mixed-signal macro.
+Compare actual OpenVAF-generated OSDI 0.5 models with independent
+references, including lifecycle behavior.
+
+**v0.21.1 Reset III** audits compatibility and the full regression corpus.
 
 ## v1.0.0 Graduation criteria
 
-All four conditions must hold before graduation.
+January 2027 is the earliest possible release. All four conditions must
+hold before graduation.
 
 1. Three consecutive minor releases preserve compatibility across the CLI,
    exit codes, `zams.result/1`, `.zwf` and `RUNNER_V2`.

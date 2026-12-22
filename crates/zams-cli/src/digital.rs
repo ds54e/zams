@@ -690,7 +690,7 @@ pub(super) struct PreparedSv {
     _dir: std::sync::Arc<Scratch>,
     program: Program,
     args: Vec<OsString>,
-    xezim: bool,
+    pub(super) xezim: bool,
     vpi: Option<VpiSchema>,
     harness_stop_fs: Option<u64>,
 }

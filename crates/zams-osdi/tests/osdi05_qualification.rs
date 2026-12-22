@@ -15,6 +15,77 @@ fn fixture(flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
 }
 
 #[test]
+fn qualification_shares_only_seed_independent_setup() -> Result<()> {
+    for dependent in [false, true] {
+        let lib = fixture(if dependent { &["-DSEED_PROBE"] } else { &[] })?;
+        let dir = mock::build_dir().join("certificates");
+        let cache = zams_osdi::QualificationCache::with_disk_cache(&dir);
+        let setup = |seed| -> Result<_> {
+            let mut builder = lib.instance("resistor")?;
+            builder.set_entity_seed(seed);
+            builder.setup_cached(300., &[0, 1], 2, 300.15, 1e-12, &cache)
+        };
+        let first = setup(17)?;
+        let second = setup(42)?;
+        assert_eq!((first.entity_seed(), second.entity_seed()), (17, 42));
+        assert_eq!(first.same_pure_setup(&second), !dependent);
+        assert_eq!(
+            std::ptr::eq(first.purity_report(), second.purity_report()),
+            !dependent
+        );
+        assert_eq!(
+            std::fs::read_dir(dir).unwrap().count(),
+            if dependent { 2 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn seed_probe_is_specific_to_instance_settings_temperature_and_wiring() -> Result<()> {
+    let lib = fixture(&["-DSIGMA_PROBE"])?;
+    let cache = zams_osdi::QualificationCache::default();
+    let setup = |seed, sigma, temperature, terminals: &[u32]| -> Result<_> {
+        let mut builder = lib.instance("resistor")?;
+        builder.set_entity_seed(seed);
+        if let Some(value) = sigma {
+            builder.set_real_param(zams_osdi::ParamScope::Instance, "sigma", value)?;
+        }
+        builder.setup_cached(temperature, terminals, 4, 300.15, 1e-12, &cache)
+    };
+    // Omitted sigma defaults to zero. Only this first setup was probed.
+    let first = setup(17, None, 300., &[0, 1])?;
+    let mut second = setup(42, Some(0.2), 300., &[0, 1])?;
+    let mut third = setup(73, Some(0.2), 300., &[0, 1])?;
+    assert!(!std::ptr::eq(first.purity_report(), second.purity_report()));
+    assert!(!std::ptr::eq(second.purity_report(), third.purity_report()));
+    assert!(!second.same_pure_setup(&third));
+    assert_ne!(
+        second.eval(&[1., 0.], 0., ANALYSIS_DC)?.f[0],
+        third.eval(&[1., 0.], 0., ANALYSIS_DC)?.f[0]
+    );
+    for (temperature, pins) in [(301., [0, 1]), (300., [2, 3])] {
+        let a = setup(17, None, temperature, &pins)?;
+        let b = setup(42, None, temperature, &pins)?;
+        assert!(!std::ptr::eq(a.purity_report(), b.purity_report()));
+    }
+    let repeat = setup(42, None, 300., &[0, 1])?;
+    assert!(std::ptr::eq(first.purity_report(), repeat.purity_report()));
+    Ok(())
+}
+
+#[test]
+fn vbic_internal_thermal_wire_does_not_increase_native_terminal_count() -> Result<()> {
+    let lib = fixture(&["-DVBIC_TERMINAL_PROBE"])?;
+    // The mock fails setup if it sees more than four descriptor terminals.
+    let arena = lib
+        .instance("vbic13_4t")?
+        .setup(300., &[0, 1, 2, 3, 7], 8)?;
+    assert_eq!(arena.scatter().local_to_external, [0, 1, 2, 3, 7]);
+    Ok(())
+}
+
+#[test]
 fn descriptor_stride_dispatches_the_correct_jacobian_and_accept_abi() -> Result<()> {
     assert_eq!(offset_of!(OsdiInitInfo05, entity_seed), 16);
     assert_eq!(offset_of!(OsdiSimInfo05, dt), 72);

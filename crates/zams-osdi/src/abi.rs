@@ -2,7 +2,7 @@
 use std::ffi::{c_char, c_void};
 pub type Data = *mut c_void;
 pub const OSDI_VERSION_MAJOR_CURR: u32 = 0;
-pub const OSDI_VERSION_MINOR_CURR: u32 = 3;
+pub const OSDI_VERSION_MINOR_CURR: u32 = 5;
 pub const PARA_TY_MASK: u32 = 3;
 pub const PARA_TY_REAL: u32 = 0;
 pub const PARA_TY_INT: u32 = 1;
@@ -129,6 +129,8 @@ pub const EVAL_RET_FLAG_LIM: u32 = 1;
 pub const EVAL_RET_FLAG_FATAL: u32 = 2;
 pub const EVAL_RET_FLAG_FINISH: u32 = 4;
 pub const EVAL_RET_FLAG_STOP: u32 = 8;
+/// Optional step-boundary hint, distinct from the standard terminating $stop.
+pub const RET_FLAG_STOP_STEP: u32 = 1 << 4;
 pub const LOG_LVL_MASK: u32 = 7;
 pub const LOG_LVL_DEBUG: u32 = 0;
 pub const LOG_LVL_DISPLAY: u32 = 1;
@@ -274,6 +276,19 @@ pub struct OsdiAbsDelay {
     pub maxdelay_offset: u32,
 }
 
+/// Byte offsets in the 400-byte descriptor's transition table.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsdiTransition {
+    pub tbegin_offset: u32,
+    pub tr_offset: u32,
+    pub tf_offset: u32,
+    pub time_tol_offset: u32,
+    pub input_pending_offset: u32,
+    pub input_accepted_offset: u32,
+    pub output_offset: u32,
+}
+
 pub type Access = unsafe extern "C" fn(Data, Data, u32, u32) -> Data;
 pub type SetupModel = unsafe extern "C" fn(Data, Data, *mut OsdiSimParas, *mut OsdiInitInfo);
 pub type SetupInstance =
@@ -366,6 +381,35 @@ macro_rules! descriptors_04 {
             pub absdelay_info: *const OsdiAbsDelayInfo,
         }
     };
+}
+
+// OpenVAF-Reloaded osdi_0_5.h. Each non-null descriptor array has
+// num_nodes entries indexing the corresponding exported library table.
+#[repr(C)]
+pub struct OsdiNatureRef {
+    pub ref_type: u32,
+    pub index: u32,
+}
+#[repr(C)]
+pub struct OsdiNature {
+    pub name: *const c_char,
+    pub parent_type: u32,
+    pub parent: u32,
+    pub ddt: u32,
+    pub idt: u32,
+    pub attr_start: u32,
+    pub num_attr: u32,
+}
+#[repr(C)]
+pub struct OsdiDiscipline {
+    pub name: *const c_char,
+    pub flow: u32,
+    pub potential: u32,
+    pub domain: u32,
+    pub attr_start: u32,
+    pub num_flow_attr: u32,
+    pub num_potential_attr: u32,
+    pub num_user_attr: u32,
 }
 
 descriptors_04! {

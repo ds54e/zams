@@ -106,14 +106,14 @@ static void start(void) {
     if (!code || (code_width = vpi_get(vpiSize, code)) < 1 || code_width > 53)
         fail("invalid ADC code");
 #endif
-    if (SENSES) reply = signal_handle(EVENT ? "senses" : "reply", -1, SENSES);
+    if (SENSES) reply = signal_handle("reply", -1, SENSES);
     if (DRIVES) drives = signal_handle("drives", -1, DRIVES);
     if (SPLIT) {
         before = signal_handle("before_reply", -1, DRIVES);
         after = signal_handle("after_reply", -1, DRIVES);
     }
     for (int i=0; i<REAL_IN; i++)
-        inputs[i] = signal_handle(EVENT ? "real_sense" : "real_reply", i, 64);
+        inputs[i] = signal_handle("real_reply", i, 64);
     for (int i=0; i<REAL_OUT; i++) outputs[i] = signal_handle("real_drive", i, 64);
 }
 

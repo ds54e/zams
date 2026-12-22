@@ -106,7 +106,7 @@ pub(crate) fn parse(mut config: Config, src: &str, tokens: &[Token]) -> Result<C
     for line in rest.chunk_by(|a, b| a.span.line == b.span.line) {
         for statement in line.split(|t| t.kind == TokenKind::Semi) {
             if let Some(first) = statement.first() {
-                parse_statement(src, statement, &mut config)
+                parse_statement(src, statement, &mut config, None)
                     .map_err(|e| format!("amsd {}: {e}", first.span))?;
             }
         }
@@ -114,22 +114,37 @@ pub(crate) fn parse(mut config: Config, src: &str, tokens: &[Token]) -> Result<C
     views::resolve(config)
 }
 
-fn parse_statement(src: &str, statement: &[Token], config: &mut Config) -> Result<()> {
+// Project and library statements are collected first by the view resolver.
+// Keep their validation and diagnostics while sharing the field grammar.
+pub(crate) fn parse_statement(
+    src: &str,
+    statement: &[Token],
+    config: &mut Config,
+    project_dir: Option<&std::path::Path>,
+) -> Result<()> {
     let raw = |t: &Token| &src[t.span.start..t.span.end];
     let kind = raw(&statement[0]);
-    if !matches!(kind, "config" | "ie") {
+    if project_dir.is_none() && !matches!(kind, "config" | "ie") {
         return Err(format!("unsupported amsd statement {kind}, expected config or ie").into());
     }
     let mut rest = &statement[1..];
     let mut fields = BTreeMap::new();
     while !rest.is_empty() {
         let [key, eq, value, tail @ ..] = rest else {
+            if project_dir.is_some() {
+                return Err(format!("expected key=value in {kind}").into());
+            }
             return Err(format!("expected key=value for {} in {kind}", raw(&rest[0])).into());
         };
-        if eq.kind != TokenKind::Eq {
+        if project_dir.is_some() {
+            if eq.kind != TokenKind::Eq || value.kind == TokenKind::Eq {
+                return Err(format!("expected key=value for {}", raw(key)).into());
+            }
+        } else if eq.kind != TokenKind::Eq {
             return Err(format!("expected '=' after {}", raw(key)).into());
-        }
-        if value.kind == TokenKind::Eq || tail.first().is_some_and(|t| t.kind == TokenKind::Eq) {
+        } else if value.kind == TokenKind::Eq
+            || tail.first().is_some_and(|t| t.kind == TokenKind::Eq)
+        {
             return Err(format!("expected value for {} in {kind}", raw(key)).into());
         }
         let key = match raw(key) {
@@ -144,6 +159,9 @@ fn parse_statement(src: &str, statement: &[Token], config: &mut Config) -> Resul
         while let [part, tail @ ..] = rest {
             if part.span.start != end {
                 break;
+            }
+            if project_dir.is_some() && part.kind == TokenKind::Eq {
+                return Err(format!("expected value for {key}").into());
             }
             end = part.span.end;
             rest = tail;
@@ -160,11 +178,20 @@ fn parse_statement(src: &str, statement: &[Token], config: &mut Config) -> Resul
     match kind {
         "config" => {
             let path = scope.ok_or("config requires inst")?;
+            let project = project_dir.and_then(|_| fields.remove("project"));
+            let top = project_dir.and_then(|_| fields.remove("top"));
             let view = fields
                 .remove("view")
+                .or(project.map(|_| "veryl"))
                 .ok_or_else(|| format!("config requires view for {path}"))?;
             if let Some(fallback) = fields.remove("fallback") {
                 config.set_fallback(path, fallback)?;
+            }
+            if let Some(dir) = project_dir {
+                if let Some(key) = fields.keys().next() {
+                    return Err(format!("unknown config field {key} for {path}").into());
+                }
+                return views::bind_project(config, path, view, project, top, dir);
             }
             if let Some(key) = fields.keys().next() {
                 return Err(format!(
@@ -179,20 +206,25 @@ fn parse_statement(src: &str, statement: &[Token], config: &mut Config) -> Resul
             if path != "*" {
                 views::instance_path(path)?;
             }
-            if fields.is_empty() {
+            if project_dir.is_none() && fields.is_empty() {
                 return Err("expected IE parameters".into());
             }
             let mut card = Overrides {
                 span: Some(statement[0].span),
                 ..Overrides::default()
             };
-            for (key, value) in fields {
-                card.field(key, value)
-                    .map_err(|e| format!("IE card {path} {key}: {e}"))?;
+            if let Some(dir) = project_dir {
+                card.library_fields(fields, dir)
+                    .map_err(|e| format!("IE card {path}: {e}"))?;
+            } else {
+                for (key, value) in fields {
+                    card.field(key, value)
+                        .map_err(|e| format!("IE card {path} {key}: {e}"))?;
+                }
             }
             config.insert_ie(path, card)
         }
-        _ => unreachable!(),
+        _ => Err(format!("unsupported amsd statement {kind}").into()),
     }
 }
 

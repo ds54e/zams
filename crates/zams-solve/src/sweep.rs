@@ -231,22 +231,36 @@ impl DcSweep {
 }
 
 fn grid(n: usize, ascending: bool, sample: impl Fn(usize) -> f64) -> Result<Vec<f64>> {
+    collect_grid(checked_grid(n, ascending, sample))
+}
+
+fn collect_grid(samples: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Vec<f64>> {
     let mut values = Vec::new();
     values
-        .try_reserve_exact(n)
+        .try_reserve_exact(samples.len())
         .map_err(|_| error("sweep exceeds available storage"))?;
-    for k in 0..n {
+    for value in samples {
+        values.push(value?);
+    }
+    Ok(values)
+}
+
+fn checked_grid(
+    n: usize,
+    ascending: bool,
+    sample: impl Fn(usize) -> f64,
+) -> impl ExactSizeIterator<Item = Result<f64>> {
+    let mut previous = None;
+    (0..n).map(move |k| {
         let v = sample(k);
         if !v.is_finite()
-            || values
-                .last()
-                .is_some_and(|&prev| if ascending { v <= prev } else { v >= prev })
+            || previous.is_some_and(|prev| if ascending { v <= prev } else { v >= prev })
         {
             return Err(error("unrepresentable sweep increment"));
         }
-        values.push(v);
-    }
-    Ok(values)
+        previous = Some(v);
+        Ok(v)
+    })
 }
 
 impl AcSweep {
@@ -307,41 +321,58 @@ impl AcSweep {
     /// Equal bounds and LIN with one point sample the start exactly once,
     /// after validating both bounds.
     pub fn frequencies(&self) -> Result<Vec<f64>> {
+        collect_grid(self.frequency_iter()?)
+    }
+
+    /// Stream the same AC grid as [`Self::frequencies`] without allocating it.
+    pub fn frequency_iter(&self) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
         self.validate()?;
-        self.samples()
+        // ngspice-47 acan.c only redistributes DEC intervals for bands
+        // spanning at least one decade. Narrower bands may have just one point.
+        self.samples(self.scale == AcScale::Dec && self.stop / 10. >= self.start)
     }
 
-    // Logarithmic .step axes share the grid arithmetic, but parameter
-    // values can be subnormal.
-    pub(crate) fn parameter_values(&self) -> Result<Vec<f64>> {
+    /// Noise and S-parameter sweeps keep the nominal logarithmic density.
+    pub fn fixed_frequencies(&self) -> Result<Vec<f64>> {
+        self.validate()?;
+        collect_grid(self.samples(false)?)
+    }
+
+    /// Parameter sweeps retain fixed logarithmic density even across partial
+    /// decades. Unlike frequencies, parameter values can be subnormal.
+    pub fn parameter_values(&self) -> Result<Vec<f64>> {
         self.validate_range()?;
-        self.samples()
+        collect_grid(self.samples(false)?)
     }
 
-    fn samples(&self) -> Result<Vec<f64>> {
-        if self.start == self.stop || (self.points == 1 && self.scale == AcScale::Lin) {
-            return Ok(vec![self.start]);
-        }
-        if self.scale == AcScale::Lin {
-            return grid(self.points, true, |k| self.linear_sample(k));
-        }
+    fn samples(&self, include_stop: bool) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
         let log_base = match self.scale {
             AcScale::Dec => std::f64::consts::LN_10,
             AcScale::Oct => std::f64::consts::LN_2,
-            AcScale::Lin => unreachable!(),
+            AcScale::Lin => 0.,
         };
-        let relative = (self.stop - self.start) / self.start;
-        let log_range = if relative.is_finite() {
-            relative.ln_1p()
+        let (n, aligned, log_range) = if self.start == self.stop {
+            (0, true, 0.)
+        } else if self.scale == AcScale::Lin {
+            (self.points - 1, true, 0.)
         } else {
-            self.stop.ln() - self.start.ln()
+            let relative = (self.stop - self.start) / self.start;
+            let range = if relative.is_finite() {
+                relative.ln_1p()
+            } else {
+                self.stop.ln() - self.start.ln()
+            };
+            let (n, aligned) = log_intervals(range / log_base * self.points as f64)?;
+            (n, aligned, range)
         };
-        let (n, aligned) = log_intervals(log_range / log_base * self.points as f64)?;
-        grid(n + 1, true, |k| {
+        Ok(checked_grid(n + 1, true, move |k| {
             if k == 0 {
                 return self.start;
             }
-            if k == n && aligned {
+            if self.scale == AcScale::Lin {
+                return self.linear_sample(k);
+            }
+            if k == n && (aligned || include_stop) {
                 return self.stop;
             }
             // Whole octaves are exact binary scalings. Keep the multiplier
@@ -355,14 +386,18 @@ impl AcSweep {
                 }
                 return value * octaves.exp2();
             }
-            let exponent = log_base * (k as f64 / self.points as f64);
+            let exponent = if include_stop && !aligned {
+                log_range * (k as f64 / n as f64)
+            } else {
+                log_base * (k as f64 / self.points as f64)
+            };
             let ratio = exponent.exp();
             if ratio.is_finite() {
                 self.start * ratio
             } else {
                 (self.start.ln() + exponent).exp()
             }
-        })
+        }))
     }
 }
 
@@ -492,6 +527,7 @@ impl Circuit {
             )));
         }
         if !state.is_empty() {
+            self.finish_input_edit();
             for (switch, &on) in Arc::make_mut(&mut self.switches).iter_mut().zip(state) {
                 switch.on = on;
             }
@@ -505,6 +541,9 @@ impl Circuit {
         &self,
         run: impl FnOnce(&mut Circuit) -> Result<T>,
     ) -> Result<T> {
+        if self.run_inputs.is_some() {
+            return run(&mut self.analysis_start()?);
+        }
         let transaction = self.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         let image = self.native_snapshot();
@@ -824,6 +863,11 @@ impl Circuit {
         };
         self.with_sweep_state(|c| {
             let bias = c.operating_point(None, None, backend)?;
+            let mut work = vec![0.; bias.len()];
+            let mut response = vec![0.; bias.len()];
+            inject(&mut response, c.residual_row(drive_p), 1.);
+            inject(&mut response, c.residual_row(drive_n), -1.);
+            let mut adjoint = vec![0.; bias.len()];
             let lu = {
                 let mut w = c.workspace.lock().unwrap();
                 w.mode = EvalMode {
@@ -834,16 +878,27 @@ impl Circuit {
                 if let Some(e) = w.native_error.take() {
                     return Err(e);
                 }
-                crate::adjoint::factor(&w.matrix)?
+                let lu = crate::adjoint::factor(&w.matrix)?;
+                if c.core.resistor_branches.is_empty() {
+                    lu.solve(&mut response, &mut work);
+                } else {
+                    // A tiny series drop can be smaller than one ulp of the
+                    // common voltage. Refine once against the original KCL
+                    // and KVL rows before reading either port. Reuse the
+                    // adjoint buffer for the unit drive and correction.
+                    adjoint.copy_from_slice(&response);
+                    lu.solve(&mut response, &mut work);
+                    w.matrix.compensated_residual(&response, &adjoint, &mut work);
+                    lu.solve(&mut work, &mut adjoint);
+                    for (x, &dx) in response.iter_mut().zip(&work) {
+                        *x += dx;
+                    }
+                    adjoint.fill(0.);
+                }
+                lu
             };
-            let mut work = vec![0.; bias.len()];
-            let mut response = vec![0.; bias.len()];
-            inject(&mut response, c.residual_row(drive_p), 1.);
-            inject(&mut response, c.residual_row(drive_n), -1.);
-            lu.solve(&mut response, &mut work);
             let gain = voltage(&response, out_p) - voltage(&response, out_n);
             let input_response = voltage(&response, drive_p) - voltage(&response, drive_n);
-            let mut adjoint = vec![0.; bias.len()];
             inject(&mut adjoint, out_p, 1.);
             inject(&mut adjoint, out_n, -1.);
             lu.solve_transpose(&mut adjoint, &mut work);
@@ -2180,7 +2235,7 @@ point dc
         let d = grid(AcScale::Dec, 2, 1., 101.).unwrap();
         assert_eq!(d.len(), 5);
         for (i, f) in d.iter().enumerate() {
-            assert!((f / 10f64.powf(i as f64 / 2.) - 1.).abs() < 1e-14);
+            assert!((f / 101f64.powf(i as f64 / 4.) - 1.).abs() < 1e-14);
         }
         let oct = grid(AcScale::Oct, 1, 2., 16.).unwrap();
         assert_eq!(oct, [2., 4., 8., 16.]);

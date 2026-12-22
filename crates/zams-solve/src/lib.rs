@@ -30,6 +30,7 @@ pub use waveform::AnalyticWaveform;
 pub mod device;
 mod disk_io;
 mod driver_breaks;
+pub mod expr;
 mod fingerprint;
 pub mod floquet;
 mod guard;
@@ -75,9 +76,10 @@ pub use guard::*;
 pub use integrate::*;
 pub use interface::*;
 pub use netlist::{
-    escape_spice_name, parse_netlist, parse_spice_file, parse_spice_lines, parse_spice_str,
-    scale_decimal, DcSweep, ModelCard, NoiseSweep, SensAnalysis, SensOutput, SpiceConditions,
-    SpiceDeck, SpiceElement, SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
+    escape_spice_name, parse_netlist, parse_spice_file, parse_spice_lines,
+    parse_spice_lines_with_ports, parse_spice_str, scale_decimal, spice_terminal_instance, DcSweep,
+    ModelCard, NoiseSweep, SensAnalysis, SensOutput, SpiceConditions, SpiceDeck, SpiceElement,
+    SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
 };
 pub use sparse_lu::{SparseLuMode, StructuralSingularity};
 pub use zams_api as api;

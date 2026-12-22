@@ -4,9 +4,27 @@ use std::sync::Arc;
 use zams_osdi::{abi, InstanceBuilder, ModelInfo, OsdiArena, OsdiError, OsdiLibrary, ParamScope};
 use zams_solve::{SpiceDeck, SpiceElement};
 
+#[derive(Debug)]
+pub(super) struct LoadError {
+    pub message: String,
+    diagnostic: Option<String>,
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(diagnostic) = &self.diagnostic {
+            write!(f, "\n{diagnostic}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for LoadError {}
+
 // A rejected descriptor has no library handle. In particular, absdelay and
 // module flags can also come from 0.4, so don't infer an ABI from the error.
-pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
+pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> LoadError {
     if let OsdiError::UnsupportedFeature(feature) = &error {
         if matches!(
             feature.as_str(),
@@ -24,7 +42,10 @@ pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
                 crate::JSON_V1_PREFIX,
                 crate::quoted(feature)
             );
-            return format!("{library}: unsupported OSDI extension {feature}\n{warning}");
+            return LoadError {
+                message: format!("{library}: unsupported OSDI extension {feature}"),
+                diagnostic: Some(warning),
+            };
         }
     }
     let (code, reason) = match error {
@@ -51,7 +72,12 @@ pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
             "osdi_invalid_descriptor",
             format!("invalid OSDI descriptor: {detail}"),
         ),
-        _ => return format!("{}: {error}", path.display()),
+        _ => {
+            return LoadError {
+                message: format!("{}: {error}", path.display()),
+                diagnostic: None,
+            }
+        }
     };
     let library = crate::quoted(&path.to_string_lossy());
     let diagnostic = format!(
@@ -59,7 +85,10 @@ pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> String {
         crate::JSON_V1_PREFIX,
         crate::quoted(&reason)
     );
-    format!("{library}: {reason}\n{diagnostic}")
+    LoadError {
+        message: format!("{library}: {reason}"),
+        diagnostic: Some(diagnostic),
+    }
 }
 
 pub(super) fn extension_warnings(

@@ -157,7 +157,7 @@ impl PrefixCacheKey {
             return Err(error("invalid prefix cache inputs"));
         }
         let mut w = Encoder(Vec::new());
-        w.blob(b"zams/prefix/v2");
+        w.blob(b"zams/prefix/v3");
         w.blob(env!("CARGO_PKG_VERSION").as_bytes());
         w.blob(inputs.solver_version.as_bytes());
         w.blob(inputs.build_fingerprint.as_bytes());
@@ -519,7 +519,9 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
             w.word(slot as u64);
         }
         w.floats(&[recipe.temp_c, recipe.gmin]);
+        w.word(recipe.entity_seed.into());
         w.floats(&recipe.sim_tolerances);
+        w.floats(&[zams_osdi::SIMULATOR_VERSION, 1.]);
         w.optional_float(recipe.tnom_c);
         w.word(recipe.inputs.numeric.len() as u64);
         for (name, bits) in &recipe.inputs.numeric {

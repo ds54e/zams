@@ -35,9 +35,14 @@ impl Profile {
         }
     }
 
-    pub fn report(mut self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    pub fn report(
+        mut self,
+        out: &mut dyn std::io::Write,
+        lte_rejections: u64,
+    ) -> std::io::Result<()> {
         if self.since.is_some() {
             self.switch(Phase::GridSealRecord);
+            writeln!(out, "lte_rejections={lte_rejections}")?;
             for (name, duration) in [
                 "compile_prep_ms",
                 "sv_wait_io_ms",

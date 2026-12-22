@@ -6,7 +6,7 @@ use zams_solve::{
     checkpoint_sens::{
         checkpointed_transient_sensitivity_with_mos1, CheckpointSchedule, Mos1Instance,
     },
-    Circuit, ReducedPreset, SensOutput, GROUND,
+    Circuit, Node, ReducedPreset, SensOutput, GROUND,
 };
 
 // A .tran card alone must not change the default DC/AC selection.
@@ -82,6 +82,17 @@ pub(crate) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
     label.to_owned()
 }
 
+pub(crate) fn resolve_output(deck: &LoadedDeck, c: &Circuit) -> Result<(Node, Node)> {
+    let card = deck
+        .sens
+        .as_ref()
+        .ok_or("sens requires a .sens card or --probe")?;
+    match &card.output {
+        SensOutput::Current(b) => Ok((deck.resolve(&Probe::Current(b.clone()), c)?, GROUND)),
+        v => Ok(v.resolve(c)?),
+    }
+}
+
 pub(crate) fn solve(
     deck: &LoadedDeck,
     c: &Circuit,
@@ -94,14 +105,10 @@ pub(crate) fn solve(
         .transpose()?;
     c.set_osdi_workers(workers);
     deck.resistances(c)?.check_implicit_dc(c)?;
-    let card = deck.sens.as_ref();
     let output = if let Some(expr) = flags.get("--probe") {
         deck.resolve_pair(expr, c)?
     } else {
-        match &card.ok_or("sens requires a .sens card or --probe")?.output {
-            SensOutput::Current(b) => (deck.resolve(&Probe::Current(b.clone()), c)?, GROUND),
-            v => v.resolve(c)?,
-        }
+        resolve_output(deck, c)?
     };
     let result = if let Some(grid) = grid {
         c.ac_sensitivity(&grid, output, &Backend::Auto)?
@@ -237,7 +244,7 @@ fn spectre_mos1(deck: &LoadedDeck, mos: &zams_solve::Mos1, model: &str) -> Resul
 // Keep the same axes and flattened element order for both adjoint paths.
 fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes> {
     let mut mos1 = BTreeMap::new();
-    let mut names = c.transient_mos1_names();
+    let mut names = c.transient_mos1_instances();
     let mut params = Vec::new();
     let mut instance = 0;
     let primitive = |name: String| {
@@ -247,17 +254,21 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
         )
     };
     let mut mos = |name: &str, metadata: Mos1Instance| -> Result<_> {
-        let key = names.next().ok_or("missing MOS1 sensitivity stamp")?;
+        let (key, has_tox) = names.next().ok_or("missing MOS1 sensitivity stamp")?;
         mos1.insert(key.to_owned(), metadata);
-        Ok([
+        let axes = [
             "w", "l", "m", "vto", "kp", "lambda", "cox", "cgso", "cgdo", "cgbo",
-        ]
-        .map(|axis| {
-            (
-                format!("{}.{axis}", deck.display_name(name)),
-                TransientParameter::Primitive(format!("{key}.{axis}")),
-            )
-        }))
+        ];
+        Ok(axes
+            .into_iter()
+            .chain(has_tox.then_some("tox"))
+            .map(|axis| {
+                (
+                    format!("{}.{axis}", deck.display_name(name)),
+                    TransientParameter::Primitive(format!("{key}.{axis}")),
+                )
+            })
+            .collect::<Vec<_>>())
     };
     for e in deck.elements() {
         let name = &e.name;

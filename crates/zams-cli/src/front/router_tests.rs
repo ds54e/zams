@@ -645,6 +645,7 @@ fn foundry_levels_preserve_polarity_and_native_models() {
         ("72", "bsimcmg_va", ["NMOS", "PMOS"]),
         ("77", "bsimbulk", ["NMOS", "PMOS"]),
         ("70", "bsimsoi_va", ["NMOS", "PMOS"]),
+        ("8", "hicuml2va", ["NPN", "PNP"]),
         ("9", "vbic13_4t", ["NPN", "PNP"]),
     ] {
         for (kind, polarity) in kinds.into_iter().zip([1., -1.]) {
@@ -823,19 +824,22 @@ Qp (c b 0 0) qmod 2";
         .replace("s t qmod", "s theta qmod");
     assert_eq!(elaborate(&renamed).unwrap().elements()[0].name, "x1.nqh");
     assert!(elaborate(&format!("{renamed}\n.global theta")).is_err());
-    for bad in [
+    for wired in [
         src.replace("1e9", "1e6"),
         src.replace("Rsub", "Cthermal t 0 1p\nRsub"),
         src.replace("Rsub", "Bmonitor watch 0 V=I(rt)\nRsub"),
         src.replace("s t qmod", "t t qmod"),
-        format!("{src}\n.global t"),
     ] {
-        assert!(elaborate(&bad)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("thermal"));
+        let deck = elaborate(&wired).unwrap();
+        let q = deck.elements().iter().find(|e| e.name == "x1.nqh").unwrap();
+        assert_eq!(q.nodes[4], "x1.t");
+        assert!(deck.elements().iter().any(|e| e.name == "x1.rt"));
     }
+    assert!(elaborate(&format!("{src}\n.global t"))
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("thermal"));
     for name in ["npn13G2", "npn13G2l", "npn13G2v", "custom_hbt"] {
         let wrapper = src.replace("npn13G2", name);
         assert_eq!(elaborate(&wrapper).unwrap().elements()[0].name, "x1.nqh");
@@ -843,11 +847,9 @@ Qp (c b 0 0) qmod 2";
             .replace(name, &format!("{name}_5t"))
             .replace("c b e bn\n", "c b e bn t\n")
             .replace("X1 c b 0 0 ", "X1 c b 0 0 heat ");
-        let error = elaborate(&external).err().unwrap().to_string();
-        assert!(
-            error.contains(&format!("{name}_5t external thermal")),
-            "{error}"
-        );
+        let deck = elaborate(&external).unwrap();
+        let q = deck.elements().iter().find(|e| e.name == "x1.nqh").unwrap();
+        assert_eq!(q.nodes, ["c", "b", "0", "x1.s", "heat"]);
     }
     assert!(
         elaborate(".subckt npn13G2_5t a b c d t\nR1 a t 1k\n.ends\nX1 a b c d t npn13G2_5t")
@@ -1249,37 +1251,39 @@ fn maxord_selects_the_transient_method_in_both_spice_readers() -> Result<()> {
 
 #[test]
 fn maxord_diagnostics_report_the_final_value_in_option_order() {
-    let err = elaborate(".option Zed maxord=1\n.options MaXoRd=1.5 alpha")
+    let err = elaborate(".option klu maxord=1\n.options MaXoRd=1.5 warn")
         .unwrap_err()
         .to_string();
     assert_eq!(
         err,
-        "invalid SPICE options\nwarning: unknown .options name alpha\ninvalid .options maxord=1.5: expected an integer (1 or 2)\nwarning: unknown .options name zed"
+        "invalid SPICE options\ninvalid .options maxord=1.5: expected an integer (1 or 2)"
     );
 }
 
 #[test]
 fn option_warnings_list_each_active_unknown_name_once_in_name_order() {
-    let options = ".OpTiOn Zed aLPha=1 reLToL=1m
-.OPTIONS ALPHA, zEd=2, ReLtOl=2m";
+    let options = ".OpTiOn Klu wARn=1 reLToL=1m
+.OPTIONS WARN, kLU=2, ReLtOl=2m";
     for src in [
         options.to_owned(),
         format!(".if 0\n.option Hidden\n.endif\n{options}"),
     ] {
-        let err = elaborate(&src).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "invalid SPICE options\nwarning: unknown .options name alpha\nwarning: unknown .options name zed"
-        );
+        let deck = elaborate(&src).unwrap();
+        assert_eq!(deck.options.len(), 1);
+        assert_eq!(crate::expr::scalar(&deck.options["reltol"]).unwrap(), 0.002);
     }
 }
 
 #[test]
 fn option_warnings_keep_specific_diagnostics_for_unsupported_settings() {
-    let err = elaborate(".OPTION Bogus RsErIeS=2 TrAnNoIsE_FmX=3\n.options RSERIES=1")
+    let err = elaborate(".OPTION KLU RsErIeS=2 TrAnNoIsE_FmX=3\n.options RSERIES=1")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("warning: unknown .options name bogus"));
+    assert!(!err.contains("unknown .options name klu"));
+    assert!(elaborate(".option Bogus")
+        .unwrap_err()
+        .to_string()
+        .contains("unknown .options name bogus"));
     assert_eq!(err.matches("unknown .options name rseries").count(), 1);
     assert!(err.contains("resistor in series"));
     assert!(err.contains("unsupported transient noise option trannoise_fmx"));
@@ -1421,14 +1425,14 @@ C1 b 0 2 tc2=.01
 .else
 .temp 25
 .endif
-.if temper == 40
+.if temper == 30
 .param guard=1
 .else
 .param guard=0
 .endif",
     );
     let template = Template::new(&input, 1)?;
-    for (point, (temp, tnom, guard)) in [(25., 20., 0.), (40., 30., 1.)].into_iter().enumerate() {
+    for (point, (temp, tnom, guard)) in [(25., 20., 0.), (30., 30., 1.)].into_iter().enumerate() {
         let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
         assert_eq!(deck.options["temp"].parse::<f64>()?, temp);
         assert_eq!(deck.options["tnom"].parse::<f64>()?, tnom);
@@ -1679,13 +1683,7 @@ fn invalid_waveform_timing_identifies_the_card_and_parameter() -> Result<()> {
         ("PULSE(0 1 0 1 -1 2 4)", "fall time"),
         ("PULSE(0 1 0 1 1 2 0)", "period (PER) must be positive"),
         ("PULSE(0 1 0 1 1 2 -4)", "period (PER) must be positive"),
-        ("PULSE(0 1 0 1 1 5 4)", "pulse width (PW)"),
         ("PULSE(0 1 0 1 1 -1 4)", "pulse width (PW)"),
-        (
-            "PULSE(0 1 0 0 0 3 4)",
-            "rise time + pulse width + fall time",
-        ),
-        ("PULSE(0 1 -1 1 1 2 4)", "delay"),
         ("EXP(0 1 1 -1)", "rise time constant"),
         ("EXP(0 1 1 1 2 {-dt})", "fall time constant"),
         ("EXP(0 1 2 1 1)", "delay"),
@@ -1805,7 +1803,7 @@ Rf f 0 1
 #[test]
 fn pulse_checks_use_each_selected_sweep_point_and_allow_roundoff() -> Result<()> {
     let input = cards(
-        ".step param pw list .1 .4
+        ".step param pw list .1 .4 -.1
 .if 0
 Vbad x 0 PULSE(0 1 0 -1 0 1 0)
 .endif
@@ -1819,7 +1817,9 @@ V1 x 0 PULSE(0 1 0 .1 .1 {pw} .3)
     for (t, expected) in [(0., 0.), (0.05, 0.5), (0.1, 1.), (0.2, 1.), (0.3, 0.)] {
         assert_eq!(circuit.dc(t, &Default::default())?[x], expected);
     }
-    let err = template.elaborate(1, &mut BTreeSet::new()).err().unwrap();
+    let clipped = template.elaborate(1, &mut BTreeSet::new())?.0;
+    assert_eq!(clipped.elements()[0].args[6].parse::<f64>()?, 0.4);
+    let err = template.elaborate(2, &mut BTreeSet::new()).err().unwrap();
     assert!(err.to_string().contains("pulse width"), "{err}");
     Ok(())
 }
@@ -2517,8 +2517,8 @@ fn pwl_invalid_definitions_identify_source_and_field() {
         ("PWL(0 1 Inf 3)", "time at pair 2"),
         ("PWL(0 1 1e999 3)", "time at pair 2"),
         ("PWL(0 1 2 -Inf)", "value at pair 2"),
-        ("PWL(0 1 1 2 1 3)", "strictly increasing at pair 3"),
-        ("PWL(0 1 2 3 1 4)", "strictly increasing at pair 3"),
+        ("PWL(0 1 1 2 1 3 0 4)", "nondecreasing at pair 4"),
+        ("PWL(0 1 2 3 1 4)", "nondecreasing at pair 3"),
         ("PWL(0 1 2 3) td=-1", "td must be finite and nonnegative"),
         ("PWL(0 1 2 3 TD=NaN)", "td must be finite and nonnegative"),
         ("PWL(0 1 2 3) TD=inf", "td must be finite and nonnegative"),
@@ -2670,6 +2670,44 @@ V1 out 0 {ratio+z}",
         let src = format!(".param x=0 z={{x==0 ? ({bad}>0 ? 1 : 2) : 3}}\nV1 out 0 {{z}}");
         let err = elaborate(&src).unwrap_err().to_string();
         assert!(err.contains("non-finite value"), "{src}: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ngspice_receives_original_power_chain() -> Result<()> {
+    let source = "B1 x 0 V=2**3**v(in)";
+    let input = cards(source);
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    assert!(lines.iter().any(|line| line.text == source), "{lines:?}");
+    Ok(())
+}
+
+#[test]
+fn expanded_ngspice_reference_preserves_native_power_chains() -> Result<()> {
+    let input = cards(
+        ".param a=2
+.subckt stage in out
+B1 out 0 V=2**3**v(in)
+.ends
+X1 in x stage
+B2 y 0 V={a}**3**v(in)
+E1 z 0 value={2^3^v(in)}
+B3 w 0 V=2**3**v(in)
+C1 w 0 c=1p",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    for source in input
+        .lines
+        .iter()
+        .filter(|l| l.text.starts_with(['B', 'E']))
+    {
+        assert!(
+            lines.iter().any(|line| line.text == source.text),
+            "{lines:?}"
+        );
     }
     Ok(())
 }

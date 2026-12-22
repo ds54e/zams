@@ -354,7 +354,9 @@ fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
             .unwrap()
             + marker.len();
         let header = std::str::from_utf8(&input[..end]).unwrap();
-        assert!(header.contains(&format!("Plotname: Monte Carlo Trial {i} (op)\n")));
+        assert!(header.contains(&format!(
+            "Plotname: Monte Carlo Operating Point Trial {i}\n"
+        )));
         assert!(header.contains("Flags: real\nNo. Variables: 2\n"));
         let names = header.split_once("\nVariables:\n").unwrap().1;
         let mut values = [0.; 2];
@@ -362,8 +364,8 @@ fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
             let start = end + index * 8;
             *value = f64::from_le_bytes(input[start..start + 8].try_into().unwrap());
         }
-        let pos = names.find("\tv(positive)\t").unwrap();
-        let neg = names.find("\tv(nonpositive)\t").unwrap();
+        let pos = names.find("\tpositive\tnotype\n").unwrap();
+        let neg = names.find("\tnonpositive\tnotype\n").unwrap();
         let [p, n] = if pos < neg {
             values
         } else {

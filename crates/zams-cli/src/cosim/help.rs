@@ -42,6 +42,7 @@ Recordings and results
 
 Analog simulation and reporting
   --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
+                 Use ISLAND.NAME for one island, NAME for all matching islands.
   --temp C[,C...]               Override SPICE temperature in degrees Celsius
   --sweep [--format csv|json]   Scalar results at each deck corner
   --islands [report]  --profile  --threads N (1..20)
@@ -75,6 +76,8 @@ Port arrays
                  An empty ANSI leaf such as module rc(input vin, output vout);
                  endmodule can stand in for analog hardware. For instance u_rc,
                  stub inputs drive analog nodes and outputs receive their values.
+                 Celox supports direct scalar stubs with named connections
+                 in a single SV source. Veryl requires top-level ports.
                  {"acmi":[{"port":"u_rc.vin","node":"in"},
                           {"port":"u_rc.vout","node":"out"}]}
   io, inout      Use port and node for a scalar ANSI inout wire driven with
@@ -97,7 +100,8 @@ Interface elements (IE)
                  (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
   Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
   connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
-                 by name. Nominal vss and vsup (or vdd) default to 0 and 1.
+                 by name. L2E vsup (or vdd) and vss set drive rails unless
+                 overridden by the map. Unspecified rails use live vdd and 0.
                  rout, rhi, rlo and rz use ohms. Transition times use seconds.
                  analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
                  analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
@@ -112,8 +116,11 @@ Real and resolved nets
                  with v_out and r_ohm or r_out, or with g_out and j_out.
                  Also accepts the drive and observation fields above.
   io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
+                 Celox accepts one direct scalar driver per pad in one SV file.
+                 Celox/Veryl V2 carriers use g_port and j_port, with optional
+                 port for sensed voltage. Use packed 64-bit ports in Veryl.
   portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
-                 .V, .G, .J reads. Xezim uses native nettypes unless set to true.
+                 .V, .G, .J reads. Xezim also lowers for VPI or when set to true.
 
 Measurements
   jitter         Object with node and period_ps for period, c2c and TIE RMS and
@@ -129,4 +136,4 @@ Measurements
                  wire-visible slack on mapped bits.
 
 Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --top MODULE.
-See examples/cosim.md for electrical parameters and worked examples."#;
+See docs/cosim.md for electrical parameters and worked examples."#;

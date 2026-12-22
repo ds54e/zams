@@ -1,18 +1,24 @@
 mod diff_stb;
 use super::*;
+use crate::probe_core::ac_value;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
 use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
-fn write_noise(output: RawOutput<'_>, points: &[[f64; 3]]) -> Result<()> {
+fn write_noise(
+    output: RawOutput<'_>,
+    analysis: raw::RawAnalysis,
+    points: &[[f64; 3]],
+) -> Result<()> {
     // The console reports power per Hz. SPICE3 noise vectors are amplitudes.
     let samples: Vec<_> = points
         .iter()
         .map(|&[hz, output, input]| [Real(hz), Real(output.sqrt()), Real(input.sqrt())])
         .collect();
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
-    let plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
+    let mut plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
+    plot.analysis = analysis;
     Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
 }
 
@@ -80,10 +86,13 @@ fn frequency_grid(
         }
         if spectre.is_none() {
             crate::limits::frequency(card)?;
-            return Ok(card.frequencies()?);
+            return Ok(match command {
+                "noise" | "sp" => card.fixed_frequencies()?,
+                _ => card.frequencies()?,
+            });
         }
         let mut points = Vec::new();
-        super::grid::frequencies(card, spectre, |hz| {
+        super::grid::frequencies(command, card, spectre, |hz| {
             points.try_reserve(1)?;
             points.push(hz);
             Ok(())
@@ -285,6 +294,19 @@ fn rank_noise(
     }
 }
 
+pub(crate) fn noise_nodes(
+    c: &Circuit,
+    output: &(String, String),
+    origin: Option<&zams_solve::SourceLine>,
+) -> Result<(Node, Node)> {
+    let node = |name: &str| {
+        c.probe_node(name).ok_or_else(|| {
+            crate::front::located_at(origin, format!("unknown noise output node {name}"))
+        })
+    };
+    Ok((node(&output.0)?, node(&output.1)?))
+}
+
 pub(super) fn run(
     command: &str,
     deck: &LoadedDeck,
@@ -330,7 +352,7 @@ pub(super) fn run(
                             .iter()
                             .map(|signal| signal.phasor(|n| ac_value(&point, n)))
                             .collect::<Vec<_>>(),
-                        ac_readings(&point, &measures),
+                        crate::measure::ac_readings(&point, &measures),
                     )
                 },
             )?;
@@ -411,17 +433,12 @@ pub(super) fn run(
                 .transpose()?
                 .or_else(|| card.map(|s| s.input.as_str()))
                 .ok_or("missing noise input source")?;
-            let node = |name: &str| {
-                c.probe_node(name).ok_or_else(|| {
-                    let origin = deck
-                        .rf
-                        .noise_origin
-                        .as_ref()
-                        .filter(|_| !flags.contains_key("--probe"));
-                    crate::front::located_at(origin, format!("unknown noise output node {name}"))
-                })
-            };
-            let output = (node(&p)?, node(&n)?);
+            let origin = deck
+                .rf
+                .noise_origin
+                .as_ref()
+                .filter(|_| !flags.contains_key("--probe"));
+            let output = noise_nodes(&c, &(p, n), origin)?;
             if flags.contains_key("--top-k") {
                 let k = usize::try_from(count(flags, "--top-k")?)?;
                 // A group can win even if none of its sources is in the top K.
@@ -474,7 +491,7 @@ pub(super) fn run(
                     }
                 }
                 if let Some(file) = output_file {
-                    write_noise(file, &samples)?;
+                    write_noise(file, raw::RawAnalysis::noise(deck, source), &samples)?;
                 }
                 return Ok(());
             }
@@ -488,35 +505,12 @@ pub(super) fn run(
                 &rows,
             )?;
             if let Some(file) = output_file {
-                write_noise(file, &rows)?;
+                write_noise(file, raw::RawAnalysis::noise(deck, source), &rows)?;
             }
             Ok(())
         }
         _ => unreachable!(),
     }
-}
-
-pub(super) fn ac_value(point: &zams_solve::AcPoint, node: Node) -> Complex64 {
-    if node == GROUND {
-        Complex64::default()
-    } else {
-        point.x[node.0]
-    }
-}
-
-pub(super) fn ac_readings(
-    point: &zams_solve::AcPoint,
-    measures: &[crate::measure::Reading],
-) -> Vec<[Option<f64>; 2]> {
-    measures
-        .iter()
-        .map(|m| {
-            m.ac_values(|n| {
-                let z = ac_value(point, n);
-                (z.re, z.im)
-            })
-        })
-        .collect()
 }
 
 pub(super) fn xf(deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
@@ -711,6 +705,9 @@ pub(super) struct StabilityTrace {
     // Frequency, linear magnitude and unwrapped phase on the requested grid.
     previous: Option<(f64, f64, f64)>,
     phase: Option<f64>,
+    // Include hidden warm-up samples when locating the first unity crossing.
+    last_magnitude: f64,
+    phase_origin: Option<f64>,
     last_point: Option<PhasePoint<1, ()>>,
 }
 
@@ -983,6 +980,7 @@ impl StabilityTrace {
         let mut phase = gain.im.atan2(gain.re).to_degrees();
         if gain.re == 0. && gain.im == 0. {
             self.phase = None;
+            self.phase_origin = None;
             return phase;
         }
         if let Some(last) = self.phase {
@@ -990,8 +988,42 @@ impl StabilityTrace {
         } else if phase == 180. {
             phase = -180.;
         }
+        // An AC-coupled loop has no phase at DC. Its initial low-gain
+        // phase can wind onto another turn before entering the passband.
+        // Anchor once at entry, then keep every subsequent turn, including
+        // lag beyond 360 degrees. Leave the continuous trace intact for GM.
+        let mag = gain.abs();
+        if self.phase_origin.is_none() && mag >= 1. {
+            let entry = match self.phase {
+                Some(last) if self.last_magnitude > 0. => {
+                    let left = self.last_magnitude.ln();
+                    let u = -left / (mag.ln() - left);
+                    last + u * (phase - last)
+                }
+                _ => phase,
+            };
+            self.phase_origin = Some(360. * ((entry + 180.) / 360.).floor());
+        }
+        self.last_magnitude = mag;
         self.phase = Some(phase);
         phase
+    }
+
+    fn margin(raw: f64, origin: Option<f64>) -> f64 {
+        // raw = 180 + unwrapped phase. A refined unity point can land
+        // just below 1 on entry, in which case it supplies its own origin.
+        let margin = raw - origin.unwrap_or_else(|| 360. * (raw / 360.).floor());
+        // Measure phase lead from +180 on the same turn as phase lag.
+        if margin > 180. {
+            margin - 360.
+        } else {
+            margin
+        }
+    }
+
+    pub(super) fn margin_at_unity(&self) -> Result<f64> {
+        let phase = self.phase.ok_or("undefined phase at unity gain")?;
+        Ok(Self::margin(180. + phase, self.phase_origin))
     }
 
     pub(super) fn sample(&mut self, hz: f64, gain: Complex64) -> Result<[Option<f64>; 8]> {
@@ -999,6 +1031,7 @@ impl StabilityTrace {
         if !mag.is_finite() {
             return Err(format!("non-finite STB magnitude at {hz} Hz").into());
         }
+        let previous_origin = self.phase_origin;
         let phase = self.unwrap_phase(gain);
         let mut margins = [None; 4];
         let (last_hz, last_mag, last_phase) = self.previous.unwrap_or((hz, mag, phase));
@@ -1007,7 +1040,7 @@ impl StabilityTrace {
         let fraction = |left: f64, right: f64, target: f64| {
             if right == target && (self.previous.is_none() || left != target) {
                 Some(1.)
-            } else if left.min(right) < target && target < left.max(right) {
+            } else if crate::probe_core::arrival(left, right, target).is_some() {
                 Some((target - left) / (right - left))
             } else {
                 None
@@ -1063,7 +1096,7 @@ impl StabilityTrace {
             Some(mag),
             Some(phase),
             unity,
-            pm,
+            pm.map(|raw| Self::margin(raw, self.phase_origin.or(previous_origin))),
             crossing,
             gm,
         ])
@@ -1198,7 +1231,7 @@ fn unity_crossings_on_both_sides_of_an_exact_notch() -> Result<()> {
     trace.sample(1., Complex64::new(0., -2.))?;
     let falling = trace.sample(4., Complex64::default())?;
     let rising = trace.sample(16., Complex64::new(0., 2.))?;
-    for (row, hz, pm) in [(falling, 2., 90.), (rising, 8., 270.)] {
+    for (row, hz, pm) in [(falling, 2., 90.), (rising, 8., -90.)] {
         assert!((row[4].unwrap() - hz).abs() < 1e-14);
         assert_eq!(row[5..], [Some(pm), None, None]);
     }

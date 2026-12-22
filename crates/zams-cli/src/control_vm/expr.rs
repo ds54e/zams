@@ -1,0 +1,566 @@
+//! Element-wise control expressions. Scalars broadcast, unrelated grids do not.
+use super::{Rc, Result, Scale, State};
+use zams_solve::{expr as core, Complex64 as Z};
+
+#[derive(Clone)]
+pub(super) struct Vector {
+    pub data: Vec<Z>,
+    pub complex: bool,
+    pub scale: Option<Rc<Scale>>,
+}
+
+fn real(x: f64) -> Z {
+    Z::new(x, 0.)
+}
+
+impl Vector {
+    pub fn scalar(x: f64) -> Self {
+        Self::real(vec![x])
+    }
+    pub fn real(values: Vec<f64>) -> Self {
+        Self {
+            data: values.into_iter().map(real).collect(),
+            complex: false,
+            scale: None,
+        }
+    }
+    pub fn number(&self) -> Result<f64> {
+        match self.data.as_slice() {
+            [z] if z.im == 0. && z.re.is_finite() => Ok(z.re),
+            _ => Err("expected a finite real scalar".into()),
+        }
+    }
+    pub fn at(&self, i: usize) -> Z {
+        self.data[if self.data.len() == 1 { 0 } else { i }]
+    }
+    pub fn check_scale(&self, scale: &Rc<Scale>) -> Result<()> {
+        if self
+            .scale
+            .as_ref()
+            .is_some_and(|own| !Rc::ptr_eq(own, scale) && own != scale)
+        {
+            return Err("incompatible vector scales".into());
+        }
+        Ok(())
+    }
+    fn binary(self, op: &str, rhs: Self) -> Result<Self> {
+        // Single operating points carry their own export scale, but act
+        // as scalars in arithmetic (e.g. op2.i(v1) / op1.i(v1)).
+        let scale = match (&self.scale, &rhs.scale) {
+            (Some(a), Some(b)) if a.bias && b.bias && a != b => None,
+            (Some(a), Some(b)) if a.bias => Some(b.clone()),
+            (Some(a), Some(b)) if b.bias => Some(a.clone()),
+            (Some(a), _) => {
+                rhs.check_scale(a)?;
+                Some(a.clone())
+            }
+            (None, b) => b.clone(),
+        };
+        let len = self.data.len().max(rhs.data.len());
+        if [&self, &rhs]
+            .iter()
+            .any(|v| v.data.len() != len && v.data.len() != 1)
+        {
+            return Err("incompatible vector lengths".into());
+        }
+        let scalar = core::binary(op).ok_or_else(|| format!("unknown operator {op}"))?;
+        let complex = (self.complex || rhs.complex)
+            && matches!(op, "+" | "-" | "*" | "/" | "^" | "**" | "pow");
+        let mut data = Vec::with_capacity(len);
+        for i in 0..len {
+            let (a, b) = (self.at(i), rhs.at(i));
+            data.push(match op {
+                "==" if self.complex || rhs.complex => real(f64::from(a == b)),
+                "!=" if self.complex || rhs.complex => real(f64::from(a != b)),
+                _ if !complex => real(scalar(a.re, b.re)),
+                "+" => a + b,
+                "-" => a - b,
+                "*" => a * b,
+                "/" => a / b,
+                _ => exp(log(a) * b),
+            });
+        }
+        Ok(Self {
+            data,
+            complex,
+            scale,
+        })
+    }
+    fn unary(mut self, name: &str, radians: bool) -> Result<Self> {
+        // In .control, log is an alias for log10 on both real and complex vectors.
+        let name = if name == "log" { "log10" } else { name };
+        let to_angle = |x: f64| if radians { x } else { x.to_degrees() };
+        let from_angle = |x: f64| if radians { x } else { x.to_radians() };
+        match name {
+            "+" => return Ok(self),
+            "length" => return Ok(Self::scalar(self.data.len() as f64)),
+            "deriv" => {
+                let x = &self.scale.as_ref().ok_or("deriv requires a scale")?.axis;
+                if x.len() != self.data.len() || x.len() < 2 {
+                    return Err("deriv requires at least two samples".into());
+                }
+                // Differentiate the local quadratic on nonuniform grids.
+                // Two samples determine only a secant.
+                let mut slope = Vec::with_capacity(x.len());
+                for i in 0..x.len() {
+                    let a = i.saturating_sub(1).min(x.len().saturating_sub(3));
+                    let secant = |j: usize| -> Result<Z> {
+                        let dx = x[j + 1] - x[j];
+                        if dx == 0. {
+                            return Err("duplicate deriv scale value".into());
+                        }
+                        Ok((self.data[j + 1] - self.data[j]) * dx.recip())
+                    };
+                    let mut d = secant(a)?;
+                    if x.len() > 2 {
+                        let span = x[a + 2] - x[a];
+                        if span == 0. {
+                            return Err("duplicate deriv scale value".into());
+                        }
+                        d += (secant(a + 1)? - d) * (((x[i] - x[a]) + (x[i] - x[a + 1])) / span);
+                    }
+                    slope.push(d);
+                }
+                self.data = slope;
+                return Ok(self);
+            }
+            "unitvec" | "vector" => {
+                let n = self.number()?;
+                if n < 1. || n.fract() != 0. {
+                    return Err(format!("{name} requires a positive integer").into());
+                }
+                let n = n as usize;
+                crate::limits::points(name, n)?;
+                let mut v = Self::real(if name == "vector" {
+                    (0..n).map(|i| i as f64).collect()
+                } else {
+                    vec![1.; n]
+                });
+                v.scale = Some(Rc::new(Scale {
+                    name: "index".into(),
+                    axis: (0..n).map(|i| i as f64).collect(),
+                    ..Default::default()
+                }));
+                return Ok(v);
+            }
+            "avg" => {
+                let mut sum = Z::default();
+                for (i, z) in self.data.iter_mut().enumerate() {
+                    sum += *z;
+                    *z = sum * (1. / (i + 1) as f64);
+                }
+                return Ok(self);
+            }
+            "mean" | "sum" => {
+                let mut z = self.data.iter().copied().fold(Z::default(), |a, b| a + b);
+                if name != "sum" {
+                    z = z * (1. / self.data.len() as f64);
+                }
+                self.data = vec![z];
+                self.scale = None;
+                return Ok(self);
+            }
+            "minimum" | "maximum" | "min" | "max" => {
+                let it = self.data.iter().map(|z| z.re);
+                return Ok(Self::scalar(match name {
+                    "minimum" | "min" => crate::probe_core::minimum(it),
+                    _ => crate::probe_core::maximum(it),
+                }));
+            }
+            _ => {}
+        }
+        if name == "sqrt" && self.data.iter().any(|z| z.re < 0.) {
+            self.complex = true;
+        }
+        let scalar = core::unary(name);
+        let mut previous = None::<f64>;
+        let mut offset = 0.;
+        for z in &mut self.data {
+            let x = z.re;
+            *z = match name {
+                "-" if self.complex => *z * -1.,
+                "conj" => z.conj(),
+                "exp" if self.complex => exp(*z),
+                "ln" if self.complex => log(*z),
+                "log10" if self.complex => log(*z) * std::f64::consts::LOG10_E,
+                "sin" | "cos" | "tan" if self.complex => {
+                    let (x, y) = (from_angle(x), from_angle(z.im));
+                    let sin = Z::new(x.sin() * y.cosh(), x.cos() * y.sinh());
+                    let cos = Z::new(x.cos() * y.cosh(), -x.sin() * y.sinh());
+                    match name {
+                        "sin" => sin,
+                        "cos" => cos,
+                        _ => sin / cos,
+                    }
+                }
+                "sqrt" if self.complex => Z::new(
+                    ((z.abs() + x) * 0.5).sqrt(),
+                    ((z.abs() - x) * 0.5).sqrt().copysign(z.im),
+                ),
+                _ => real(match name {
+                    "real" | "re" => x,
+                    "imag" | "im" => z.im,
+                    "mag" | "magnitude" => z.abs(),
+                    "abs" if self.complex => z.abs(),
+                    "db" | "db20" => 20. * z.abs().log10(),
+                    "cph" => {
+                        let angle = z.im.atan2(x);
+                        if let Some(last) = previous {
+                            if angle - last > std::f64::consts::PI {
+                                offset -= std::f64::consts::TAU;
+                            }
+                            if last - angle > std::f64::consts::PI {
+                                offset += std::f64::consts::TAU;
+                            }
+                        }
+                        previous = Some(angle);
+                        to_angle(angle + offset)
+                    }
+                    "ph" | "phase" | "arg" => to_angle(z.im.atan2(x)),
+                    _ => {
+                        let f = scalar.ok_or_else(|| format!("unknown function {name}"))?;
+                        match name {
+                            "sin" | "cos" | "tan" => f(from_angle(x)),
+                            "asin" | "acos" | "atan" => to_angle(f(x)),
+                            _ => f(x),
+                        }
+                    }
+                }),
+            }
+        }
+        self.complex &= matches!(
+            name,
+            "-" | "conj" | "exp" | "ln" | "sqrt" | "log10" | "sin" | "cos" | "tan"
+        );
+        Ok(self)
+    }
+}
+
+fn exp(z: Z) -> Z {
+    Z::new(z.im.cos(), z.im.sin()) * z.re.exp()
+}
+fn log(z: Z) -> Z {
+    Z::new(z.abs().ln(), z.im.atan2(z.re))
+}
+
+#[derive(Debug)]
+struct UnknownVector(String);
+impl std::fmt::Display for UnknownVector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UnknownVector {}
+
+impl State {
+    pub(super) fn lookup(&self, name: &str) -> Result<Vector> {
+        let (plot, key) = name
+            .split_once('.')
+            .filter(|(p, _)| self.plots.contains_key(*p))
+            .unwrap_or((&self.current, name));
+        let p = &self.plots[plot];
+        if let Some(v) = p
+            .vars
+            .get(key)
+            .or_else(|| p.vars.get(&format!("v({key})")))
+            .or_else(|| {
+                p.vars.get(&format!(
+                    "i({})",
+                    key.strip_suffix("#branch").unwrap_or(key)
+                ))
+            })
+            .or_else(|| self.plots["const"].vars.get(key))
+        {
+            return Ok(v.clone());
+        }
+        match key {
+            "pi" => Ok(Vector::scalar(std::f64::consts::PI)),
+            "j" => Ok(Vector {
+                data: vec![Z::new(0., 1.)],
+                complex: true,
+                scale: None,
+            }),
+            "v(0)" | "v(gnd)" => Ok(Vector::scalar(0.)),
+            _ if p.params.contains_key(key) => Ok(Vector::scalar(p.params[key])),
+            // An explicit save list is a binding restriction, including
+            // for console print. Only unrestricted plots allow missing probes.
+            _ if p.restricted_saves => {
+                Err(format!("unknown vector {name} in {plot} (restricted save list)").into())
+            }
+            _ => Err(UnknownVector(format!("unknown vector {name} in {plot}")).into()),
+        }
+    }
+    pub(super) fn eval(&self, s: &str) -> Result<Vector> {
+        let s = s
+            .trim()
+            .trim_matches(['\'', '"', '{', '}'])
+            .to_ascii_lowercase();
+        let (v, tail) = self.parse(&s)?;
+        if !tail.trim().is_empty() {
+            return Err(format!("unexpected expression suffix {tail}").into());
+        }
+        Ok(v)
+    }
+    fn parse<'a>(&'a self, s: &'a str) -> Result<(Vector, &'a str)> {
+        let mut parser = Parser {
+            state: self,
+            s,
+            depth: 0,
+            before_colon: false,
+        };
+        Ok((parser.expr(0, true)?, parser.s))
+    }
+    pub(super) fn scalar(&self, s: &str) -> Result<f64> {
+        self.eval(s)?.number()
+    }
+    pub(super) fn list(&self, s: &str) -> Result<Vec<(String, Vector)>> {
+        self.vector_list(s, false)
+    }
+    pub(super) fn vector_list(&self, s: &str, console: bool) -> Result<Vec<(String, Vector)>> {
+        let mut items = vec![];
+        let mut rest = s.trim();
+        if rest.is_empty() {
+            return Err("expected vector list".into());
+        }
+        while !rest.is_empty() {
+            let lower = rest.to_ascii_lowercase();
+            let mut parser = Parser {
+                state: self,
+                s: &lower,
+                depth: 0,
+                before_colon: false,
+            };
+            let result = parser.expr(0, true);
+            let n = rest.len() - parser.s.len();
+            match result {
+                Err(e) if console && e.is::<UnknownVector>() => {
+                    eprintln!("warning: {e}");
+                    // Only resume at a new operand, never inside a failed expression.
+                    if parser.depth != 1
+                        || parser
+                            .s
+                            .trim_start()
+                            .starts_with(['+', '-', '*', '/', '%', '^', '['])
+                    {
+                        break;
+                    }
+                }
+                other => items.push((rest[..n].trim().to_owned(), other?)),
+            }
+            rest = rest[n..].trim_start().trim_start_matches(',').trim_start();
+        }
+        Ok(items)
+    }
+}
+
+struct Parser<'a> {
+    state: &'a State,
+    s: &'a str,
+    depth: u32,
+    before_colon: bool,
+}
+impl Parser<'_> {
+    fn expect(&mut self, t: &str) -> Result<()> {
+        if core::take(&mut self.s, t) {
+            Ok(())
+        } else {
+            Err(format!("expected {t} near {}", self.s).into())
+        }
+    }
+    fn expr(&mut self, min: u8, active: bool) -> Result<Vector> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err("control expression too deep".into());
+        }
+        let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
+            self.expr(prec, active)?.unary(op, self.state.radians)?
+        } else {
+            self.atom(active)?
+        };
+        loop {
+            if core::take(&mut self.s, "[") {
+                let index = self.expr(0, active)?;
+                self.expect("]")?;
+                if !active {
+                    continue;
+                }
+                let i = index.number()?;
+                if i < 0. || i.fract() != 0. || i >= a.data.len() as f64 {
+                    return Err(format!("invalid vector index {i}").into());
+                }
+                a.data = vec![a.data[i as usize]];
+                a.scale = None;
+                continue;
+            }
+            let Some((op, rhs_min)) = core::infix(&mut self.s, min, true) else {
+                break;
+            };
+            let b = self.expr(rhs_min, active)?;
+            a = a.binary(op, b)?;
+        }
+        if min == 0 && core::take(&mut self.s, "?") {
+            a = self.branches(a, ":", active)?;
+        }
+        self.depth -= 1;
+        Ok(a)
+    }
+    fn branches(&mut self, test: Vector, separator: &str, active: bool) -> Result<Vector> {
+        let selected = active && test.number()? != 0.;
+        let outer = self.before_colon;
+        self.before_colon |= separator == ":";
+        let yes = self.expr(0, selected)?;
+        self.before_colon = outer;
+        self.expect(separator)?;
+        let no = self.expr(0, active && !selected)?;
+        Ok(if selected { yes } else { no })
+    }
+    fn atom(&mut self, active: bool) -> Result<Vector> {
+        if core::take(&mut self.s, "(") {
+            let v = self.expr(0, active)?;
+            self.expect(")")?;
+            return Ok(v);
+        }
+        let lookup = |name: &str| {
+            if active {
+                self.state.lookup(name)
+            } else {
+                Ok(Vector::scalar(0.))
+            }
+        };
+        for axis in ["v-sweep", "i-sweep", "temp-sweep"] {
+            if core::take(&mut self.s, axis) {
+                return lookup(axis);
+            }
+        }
+        let s = self.s;
+        let n = core::numeric_token_len(s);
+        if n > 0 {
+            let (literal, tail) = s.split_at(n);
+            self.s = tail;
+            return Ok(Vector::scalar(crate::expr::scalar(literal)?));
+        }
+        let mut end = s
+            .bytes()
+            .take_while(|c| {
+                c.is_ascii_alphanumeric()
+                    || b"_.#@".contains(c)
+                    || (*c == b':' && !self.before_colon)
+            })
+            .count();
+        if end == 0 {
+            return Err(format!("expected expression near {s:?}").into());
+        }
+        self.s = &s[end..];
+        if s[..end].contains('@') && self.s.starts_with('[') {
+            end += self.s.find(']').ok_or("missing device parameter")? + 1;
+            self.s = &s[end..];
+        }
+        let name = &s[..end];
+        if !core::take(&mut self.s, "(") {
+            return lookup(name);
+        }
+        let (prefix, func) = name
+            .rsplit_once('.')
+            .map_or(("", name), |(p, f)| (&name[..p.len() + 1], f));
+        if matches!(
+            func,
+            "v" | "i" | "vm" | "im" | "vp" | "ip" | "vi" | "ii" | "vr" | "ir" | "vdb" | "idb"
+        ) {
+            let (args, tail) = self
+                .s
+                .split_once(')')
+                .ok_or("missing closing parenthesis")?;
+            self.s = tail;
+            let probe = |node: &str| {
+                let v = lookup(&format!("{prefix}{}({})", &func[..1], node.trim()));
+                if func == "vdb" {
+                    v.or_else(|_| lookup(&format!("{prefix}{}", node.trim())))
+                } else {
+                    v
+                }
+            };
+            let v = if let Some((a, b)) = args.split_once(',') {
+                probe(a)?.binary("-", probe(b)?)?
+            } else {
+                probe(args)?
+            };
+            if func.len() == 1 {
+                return Ok(v);
+            }
+            return v.unary(
+                match &func[1..] {
+                    "m" => "mag",
+                    "p" => "ph",
+                    "i" => "imag",
+                    "r" => "real",
+                    _ => "db",
+                },
+                self.state.radians,
+            );
+        }
+        let first = self.expr(0, active)?;
+        let result = if !active {
+            while core::take(&mut self.s, ",") {
+                self.expr(0, active)?;
+            }
+            Vector::scalar(0.)
+        } else if !core::take(&mut self.s, ",") {
+            first.unary(name, self.state.radians)?
+        } else if name == "if" {
+            self.branches(first, ",", active)?
+        } else if name == "limit" {
+            let lo = self.expr(0, active)?.number()?;
+            self.expect(",")?;
+            let hi = self.expr(0, active)?.number()?;
+            Vector::scalar(core::limit(first.number()?, lo, hi).ok_or("invalid limit bounds")?)
+        } else {
+            let mut v = first.binary(name, self.expr(0, active)?)?;
+            while matches!(name, "min" | "max") && core::take(&mut self.s, ",") {
+                v = v.binary(name, self.expr(0, active)?)?;
+            }
+            v
+        };
+        self.expect(")")?;
+        Ok(result)
+    }
+}
+
+#[test]
+fn shared_scalar_expression_parity() -> Result<()> {
+    use crate::expr::Expr;
+    let control = State::new(true, &[]);
+    assert_eq!(control.scalar("log(10)")?, 1.);
+    assert_eq!(control.scalar("log(10+0*j)")?, 1.);
+    let ln_e = format!("ln({})", std::f64::consts::E);
+    assert_eq!(control.scalar(&ln_e)?, 1.);
+    let cases = "
+        nint(2.5) nint(-2.5) nint(3.5) nint(-0.5) round(2.5) round(-2.5)
+        abs(-0) sgn(-0) sign(-2) int(-1.9) floor(-1.2) ceil(-1.2) sqrt(2)
+        exp(.75) ln(2) log10(25) sin(.7) cos(.7) tan(.7) asin(.7)
+        acos(.7) atan(.7) sinh(.7) cosh(.7) tanh(.7) atan2(0,0) atan2(-3,4)
+        hypot(3,4) pow(-2,3) pwr(-2,3) pwrs(-4,.5) limit(4,-2,3)
+        min(4,-1,0) max(-1,4,0) min(-0,0) max(0,-0) not(0) !1 !0
+        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^-3^2 2^(3^2) +1+3*4-5/2
+        -7%3 8%3*2 1<2 2<=2 1>2 2>=2 1==2 2!=2 1==2<3 1||0&&0
+        0?1:1?2:3 if(0,1/0,3) 1?2:limit(0,2,1) 0&&1/0 1||1/0
+        1e-325T 1g 1MeGOhm 1k 1M 3mil 1e-319mil 1.5uF 3n 3000pS 1F
+        1ampere+2e-3k-1V -0mil .25E+2mV";
+    for text in cases.split_whitespace().chain([ln_e.as_str()]) {
+        // Strip CLI units and convert mils, keeping native solver scales intact.
+        let literal = crate::expr::normalize_literals(text, true)?;
+        let deck = zams_solve::parse_spice_str(&format!("parity\n.param x={{{literal}}}"), None)?;
+        let bits = deck.parameters["x"].to_bits();
+        let cli = Expr::parse(text)?.constant_value()?;
+        assert_eq!(cli.to_bits(), bits, "CLI {text}");
+        assert_eq!(control.scalar(text)?.to_bits(), bits, "control {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nint_and_round_differ_on_halfway_values() -> Result<()> {
+    let state = State::new(false, &[]);
+    assert_eq!(state.scalar("nint(2.5)")?, 2.);
+    assert_eq!(state.scalar("round(2.5)")?, 3.);
+    Ok(())
+}

@@ -24,6 +24,7 @@ const MAX_EXPANSION_DEPTH: usize = 256;
 
 #[derive(Default)]
 struct Block {
+    instances: BTreeSet<String>,
     formal_m: bool,
     local_tnom: Option<(String, Option<SourceLine>)>,
     geometry_scale: Option<(String, Option<SourceLine>)>,
@@ -346,7 +347,7 @@ fn block(
     depth: usize,
 ) -> Result<Block> {
     let mut body = Block::default();
-    let mut instances = BTreeSet::new();
+
     while let Some(card) = cards.next() {
         let Card { cmd, args, .. } = &card;
         match cmd.as_str() {
@@ -387,7 +388,7 @@ fn block(
                     }
                 }
                 inner.formal_m = params.contains_key("m");
-                params.append(&mut inner.params);
+                params.append_locals(&mut inner.params);
                 inner.params = params;
                 inner.ports = names;
                 body.children.insert(child, inner);
@@ -436,7 +437,8 @@ fn block(
                 body.cards.push(card);
             }
             _ => {
-                if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' && !instances.insert(cmd.clone())
+                if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x'
+                    && !body.instances.insert(cmd.clone())
                 {
                     return Err(super::located(
                         card.source.as_ref(),
@@ -460,7 +462,6 @@ struct Declarations<'a> {
     prefix: u32,
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
-    values: ScopedValues,
     models: BTreeMap<String, ModelBinding>,
 }
 
@@ -525,24 +526,40 @@ impl Scope<'_> {
     }
     // A formal shadows a declared global only in this scope. Its actual may
     // refer to a local node several levels up, so retain the defining path.
-    fn terminal<'a>(&'a self, name: &'a str, globals: &BTreeSet<String>) -> (u32, &'a str) {
+    fn terminal<'a>(
+        &'a self,
+        name: &'a str,
+        globals: &BTreeSet<String>,
+    ) -> (u32, std::borrow::Cow<'a, str>) {
         if name == "0" {
-            (0, "0")
+            (0, "0".into())
         } else if let Some((path, label)) = self.ports.get(name) {
-            (*path, label)
+            (*path, label.as_str().into())
         } else if globals.contains(name) {
-            (0, name)
+            (0, super::escape_spice_name(name))
         } else {
-            (self.prefix, name)
+            (self.prefix, self.local_terminal(name))
+        }
+    }
+    // Ports already carry their caller's encoding.
+    fn local_terminal<'b>(&self, name: &'b str) -> std::borrow::Cow<'b, str> {
+        if super::spice_terminal_instance(name).is_some_and(|head| {
+            self.lexical
+                .last()
+                .is_some_and(|frame| frame.block.instances.contains(head))
+        }) {
+            name.into()
+        } else {
+            super::escape_spice_name(name)
         }
     }
     fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
-        if self.prefix == 0 && self.ports.is_empty() {
+        if self.prefix == 0 && self.ports.is_empty() && !name.contains('.') {
             return self.qualify(name, paths);
         }
         let lower = name.to_ascii_lowercase();
         let (path, label) = self.terminal(&lower, globals);
-        paths.qualify(path, label)
+        paths.terminal(path, &label)
     }
 
     // Analysis cards can probe a qualified path relative to the current scope.
@@ -613,18 +630,27 @@ pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
     if let Some(template) = SpiceTemplate::spectre(src, path, dir, &mut BTreeSet::new())? {
         return template.point(0);
     }
-    parse_lines(logical_lines(src, path, true)?, dir)
+    parse_lines(logical_lines(src, path, true)?, dir, &[])
 }
 
 pub(super) fn parse_untitled(src: &str) -> Result<SpiceDeck> {
     parse_lines(
         logical_lines(src, Path::new("<input>"), false)?,
         Path::new("."),
+        &[],
     )
 }
 
-pub(super) fn parse_lines(lines: Vec<SpiceLine>, dir: &Path) -> Result<SpiceDeck> {
-    let template = SpiceTemplate::read(lines, dir)?;
+pub(super) fn parse_lines(
+    lines: Vec<SpiceLine>,
+    dir: &Path,
+    ports: &[String],
+) -> Result<SpiceDeck> {
+    let mut template = SpiceTemplate::read(lines, dir)?;
+    template
+        .root
+        .ports
+        .extend(ports.iter().map(|name| name.to_ascii_lowercase()));
     if template.grid.point_count() != 1 {
         return Err(error(
             "multiple deck points; use SpiceTemplate to elaborate each sweep point",
@@ -660,15 +686,40 @@ impl SpiceTemplate {
     fn read(lines: Vec<SpiceLine>, dir: &Path) -> Result<Self> {
         let mut cards = Vec::new();
         read(lines, dir, &mut vec![], &mut cards)?;
-        Self::from_cards(cards)
+        Self::from_cards(cards, false)
     }
 
-    pub(super) fn from_cards(cards: Vec<Card>) -> Result<Self> {
+    pub(super) fn from_cards(cards: Vec<Card>, spectre: bool) -> Result<Self> {
         let mut globals = BTreeSet::new();
         let mut root = block(&mut cards.into_iter(), None, &mut globals, 0)?;
+        // Spectre temperatures are also expression operands. Install
+        // expressions before resolving the dependency graph so that options
+        // may follow devices and sweep overrides still take precedence.
+        if spectre {
+            let mut temperatures = BTreeMap::from([
+                ("temp".to_string(), "27".to_string()),
+                ("tnom".to_string(), "27".to_string()),
+            ]);
+            for card in &root.cards {
+                if matches!(card.cmd.as_str(), ".option" | ".options") {
+                    let words = fields(&card.args)?;
+                    let mut rest = words.as_slice();
+                    while let Some((key, value)) = next_option(&mut rest)? {
+                        if let (Some(slot), Some(expr)) = (temperatures.get_mut(&key), value) {
+                            *slot = expr;
+                        }
+                    }
+                } else if card.cmd == ".temp" && fields(&card.args)?.len() == 1 {
+                    temperatures.insert("temp".into(), card.args.clone());
+                }
+            }
+            for (key, expr) in temperatures {
+                root.params.entry(key).or_insert(expr);
+            }
+        }
         let mut grid = super::SweepGrid::default();
         let mut ordinary = Vec::with_capacity(root.cards.len());
-        let mut temp_source = None;
+        let mut temperatures = Vec::new();
         for card in root.cards {
             let at = |e| super::located(card.source.as_ref(), e);
             if grid
@@ -679,17 +730,15 @@ impl SpiceTemplate {
             {
                 continue;
             }
-            if card.cmd == ".temp"
-                || (matches!(card.cmd.as_str(), ".option" | ".options")
-                    && grid.take_temperature_option(&card.args).map_err(at)?)
-            {
-                temp_source = card.source.clone();
+            if card.cmd == ".temp" {
+                temperatures.push(card);
+            } else {
+                ordinary.push(card);
             }
-            ordinary.push(card);
         }
         if !root.params.contains_key("temp") {
             grid.bind_temperature(&mut root.params);
-            if let Some(source) = temp_source {
+            if let Some(source) = temperatures.last().and_then(|card| card.source.clone()) {
                 root.origins.insert("temp".into(), source);
             }
         }
@@ -700,6 +749,8 @@ impl SpiceTemplate {
                 .iter()
                 .any(|card| card.cmd == *name && matches!(card.kind, None | Some(b'v' | b'i')))
         });
+        // Evaluate every option, then apply scalar .temp cards in source order.
+        ordinary.extend(temperatures);
         root.cards = ordinary;
         Ok(Self {
             root,
@@ -714,23 +765,53 @@ impl SpiceTemplate {
 
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, true)
+        self.elaborate(index, true, &[])
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, false)
+        self.elaborate(index, false, &[])
     }
 
-    fn elaborate(&self, index: usize, compact: bool) -> Result<SpiceDeck> {
-        let coordinates = self.grid.coordinates(index)?;
+    /// Override root parameters or temperature (degrees Celsius) before
+    /// resolving dependent expressions, local models and device geometry.
+    /// Each point starts at the template defaults and grid coordinates.
+    pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
+        self.elaborate(index, true, values)
+    }
+
+    fn elaborate(&self, index: usize, compact: bool, values: &[(&str, f64)]) -> Result<SpiceDeck> {
+        let mut coordinates = self.grid.coordinates(index)?;
+        for &(name, value) in values {
+            let name = name.to_ascii_lowercase();
+            if !value.is_finite() || (name == "temp" && value <= -273.15) {
+                return Err(error(format!("invalid value for {name}")));
+            }
+            if name != "temp"
+                && !self.root.params.contains_key(&name)
+                && !coordinates.contains_key(&name)
+            {
+                return Err(error(format!("unknown sweep parameter {name}")));
+            }
+            coordinates.insert(name, value);
+        }
         let (source_steps, overrides) =
             super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
         let scope = Scope {
             source_steps,
+            ports: self
+                .root
+                .ports
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        (0, super::escape_spice_name(name).into_owned()),
+                    )
+                })
+                .collect(),
             multiplier: 1.,
             values: resolve(
-                &ScopedValues::default(),
                 &ScopedValues::default(),
                 &self.root.params,
                 &overrides,
@@ -875,6 +956,11 @@ impl<'a> Elaborator<'a> {
                         card.numeric.push(("tnom".into(), tnom));
                     }
                 }
+                // Validate the declaration itself, even without an instance.
+                if card.is_mos1() {
+                    card.mos1_model([crate::GROUND; 4], crate::CircuitBuilder::DEFAULT_GMIN)
+                        .map_err(|e| super::located(source.as_ref(), e))?;
+                }
                 if super::BjtType::from_model(&card.model_type).is_some() {
                     card.bjt_model()
                         .map_err(|e| super::located(source.as_ref(), e))?;
@@ -885,6 +971,9 @@ impl<'a> Elaborator<'a> {
                 };
                 let bin = bounds.map(|bounds| Bin::new(&binding, bounds, &card));
                 declarations.insert(key, (binding, bin));
+                if let Some(origin) = source {
+                    deck.model_origins.insert(qualified.clone(), origin.clone());
+                }
                 deck.models.insert(qualified, card);
             }
         }
@@ -915,7 +1004,6 @@ impl<'a> Elaborator<'a> {
             prefix: scope.prefix,
             families,
             block: body,
-            values: scope.values.clone(),
             models,
         }));
         Ok(Call {
@@ -1032,14 +1120,8 @@ impl<'a> Elaborator<'a> {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
                 }
-                let values = resolve(
-                    &scope.lexical[frame].values,
-                    &scope.values,
-                    &inner.params,
-                    &params,
-                    &inner.origins,
-                )
-                .map_err(at)?;
+                let values =
+                    resolve(&scope.values, &inner.params, &params, &inner.origins).map_err(at)?;
                 if let Some(expr) = implicit_m {
                     let local = params
                         .multiplier(&expr, &scope.values, &values)
@@ -1168,9 +1250,9 @@ pub(super) fn next_expression(fields: &mut &[&str]) -> Result<String> {
     };
     let mut len = 1;
     while let Some(next) = fields.get(len) {
-        if fields[len - 1].ends_with(['+', '-', '/', '*', '^'])
-            || matches!(*next, "+" | "-" | "*" | "/" | "^" | "**")
-            || next.starts_with(['*', '/', '^'])
+        if fields[len - 1].ends_with(['+', '-', '/', '*', '%', '^', '!'])
+            || matches!(*next, "+" | "-" | "*" | "/" | "%" | "^" | "**")
+            || next.starts_with(['*', '/', '%', '^'])
         {
             len += 1;
         } else {
@@ -1241,7 +1323,20 @@ pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<Stri
     *w = if assigned { &rest[1..] } else { rest };
     let required = matches!(
         key.as_str(),
-        "switch" | "temp" | "tnom" | "scale" | "gmin" | "abstol" | "reltol" | "vntol"
+        "switch"
+            | "temp"
+            | "tnom"
+            | "scale"
+            | "gmin"
+            | "rshunt"
+            | "cshunt"
+            | "defw"
+            | "itl1"
+            | "abstol"
+            | "reltol"
+            | "vntol"
+            | "epsmin"
+            | "inilim"
     );
     let value = (assigned || required)
         .then(|| next_expression(w))
@@ -1344,7 +1439,13 @@ fn card(
                             | "abstol"
                             | "vntol"
                             | "gmin"
+                            | "rshunt"
+                            | "cshunt"
+                            | "defw"
+                            | "itl1"
                             | "reltol"
+                            | "epsmin"
+                            | "inilim"
                             | "trtol"
                             | "chgtol"
                     );
@@ -1360,6 +1461,9 @@ fn card(
                 } else {
                     "true".into()
                 };
+                if let Some(origin) = source {
+                    deck.option_origins.insert(key.clone(), origin.clone());
+                }
                 deck.options.insert(key, v);
             }
         }
@@ -2079,6 +2183,11 @@ fn primitive(
                 numeric_text(area, scope)
                     .map_err(|e| super::parameter_error("BJT area", area, e))?,
             );
+        }
+        (b's', [model, state])
+            if state.eq_ignore_ascii_case("on") || state.eq_ignore_ascii_case("off") =>
+        {
+            e.extend([scope.model(model)?.into(), state.to_ascii_lowercase()]);
         }
         (b's' | b'd' | b'q' | b'o', [model]) => {
             e.push(scope.model(model)?.into());

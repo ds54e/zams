@@ -105,6 +105,7 @@ fn profile_mx(
     sim.with_mx_defect_governor(|sim| {
         sim::advance(
             sim,
+            deck,
             stop,
             &jumps,
             &resistances,

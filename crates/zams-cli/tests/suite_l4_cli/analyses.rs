@@ -557,7 +557,7 @@ quit
             let data = std::fs::read_to_string(&file).unwrap();
             std::fs::remove_file(&file).unwrap();
             assert_eq!(reference.get_or_insert_with(|| data.clone()), &data);
-            assert_eq!(data.lines().count(), if cmd == "sim" { 4 } else { 5 });
+            assert_eq!(data.lines().count(), 5);
             for line in data.lines() {
                 let row: Vec<f64> = line
                     .split_whitespace()

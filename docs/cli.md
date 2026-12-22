@@ -2,7 +2,7 @@
 
 ## Install
 
-Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) — download, verify SHA-256 in a temp directory, and install (`ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`):
+Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL 8+, or AlmaLinux 8+). The commands below download the archive, verify its SHA-256 checksum in a temporary directory, and install Zams. `ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`.
 
 ```bash
 (
@@ -10,7 +10,7 @@ Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) — download, verify S
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.15.2
+  tag=v0.16.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -24,9 +24,11 @@ Linux (`x86_64` / `aarch64`, Ubuntu 24.04+ `glibc 2.39+`) — download, verify S
 )
 ```
 
-If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.15.2-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.15.2), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
+If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.16.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.16.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
 
-Source build: `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.15.2`.
+On Apple silicon, look for `zams-<tag>-macos-aarch64.tar.gz` in the release assets. Compare the output of `shasum -a 256` for the archive with its entry in `SHA256SUMS` before extracting `zams`. The native macOS release includes the CLI only.
+
+To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.16.0`.
 
 ## Do this first
 
@@ -38,9 +40,9 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.15.2` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+Expect `zams 0.16.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
 
-## 17 primary commands
+## 18 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -49,11 +51,13 @@ Expect `zams 0.15.2` and a 1 V divider from `demo`. Pass `--json` to `zams my_ci
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf` | [Analyses](analyses.md) |
 | Characterize | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `pvt` | [Variation and yield](analyses.md#variation-and-yield) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
-| Diagnose and compare | `why`, `check` | Static inspection, live solve, reference comparison |
+| Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
-| Manage models and RC | `pdk install/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
+| Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
+
+See the [v1.0 compatibility contract](contract-v1.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 ## Presets and accuracy
 
@@ -124,6 +128,16 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` | NRZ eye and jitter JSON. Clock recovery needs at least 64 qualifying transitions |
 
 Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
+
+`wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
+
+`--phase` sets the time origin for folding crossing phases and defaults to zero seconds. For a pair of columns, the reader subtracts the negative terminal at each recorded timestamp before interpolating. The default threshold is zero volts for a pair and the midpoint of the observed finite extrema for a single column.
+
+The JSON report gives `eye_width` in seconds for the threshold-free interval containing the UI center. A dwell at threshold occupies its entire interval. At the UI center, `eye_height` is the lowest upper-rail voltage minus the highest lower-rail voltage, in volts. Both measurements use linear interpolation between adjacent finite samples. In fixed-clock mode, the circular mean of the crossing phases sets the edge position within the supplied UI. The decision center lies half a UI later. `jitter_pp` is the range of the unwrapped crossing offsets and `jitter_rms` is their population standard deviation, both in seconds.
+
+Between transitions the clock advances by an integer number of recovered UIs. An ambiguous count under ±1000 ppm holdover uncertainty or a phase wrap relative to the midpoint of the locked phase errors starts a new acquisition. Runs and nonfinite samples also start a fresh track. Only confirmed locked intervals contribute to recovered eye measurements. The report includes the mean recovered period `ui_hat` in seconds, `locked_transitions`, `lock_segments`, and `lock_losses`. Each locked transition contributes its TIE **before** phase and frequency correction.
+
+Both clocks use the first crossing at each bit edge for the fit. The PLL ignores repeat crossings when updating its phase and frequency. The `repeat_crossings` field counts later crossings at the same edge, which still contribute to the raw eye measurements. The report estimates transition density `rho_t` from the number of complete inter-edge intervals divided by their total bit count. With F the fitted CDF, the solver finds the two crossings of `rho_t * (1 − F(x) + F(x − ui_hat)) = target_ber`. Their separation is `eye_width_at_ber`, and `tj_at_ber` is the remaining part of one UI, both in seconds. Zero random jitter uses the limiting step boundaries. Recovery and BER analysis require at least 64 qualifying transitions. A target below the modeled BER floor produces a closed-eye diagnostic. The reported opening is bounded by the measured eye width and total jitter is at least the observed peak-to-peak jitter, even when the model predicts a full UI of opening.
 
 ## Legacy alias migration
 

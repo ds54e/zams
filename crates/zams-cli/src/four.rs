@@ -1,5 +1,6 @@
 //! Fourier projections of the accepted trajectory over its last complete period.
-use crate::{measure::Signal, Result};
+use crate::probe_core::{dense_difference, voltage_difference, Signal};
+use crate::Result;
 use std::f64::consts::TAU;
 use zams_solve::{
     Circuit, Complex64 as Z, Config, DenseStep, Node, Quadratic, SimSnapshot, Simulator,
@@ -50,6 +51,7 @@ pub(super) struct Request {
     hz: f64,
     period: f64,
     signal: Signal,
+    pub origin: Option<zams_solve::SourceLine>,
 }
 impl Request {
     pub fn new(
@@ -61,8 +63,20 @@ impl Request {
         Ok(Self {
             hz,
             period: fundamental_period(hz, ".four fundamental")?,
+            origin: None,
             signal: Signal::parse(&probe.to_ascii_lowercase(), "tran", &node, &branch)?,
         })
+    }
+
+    pub fn resolve(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        circuit: &Circuit,
+    ) -> Result<(Signal, (Node, Node))> {
+        let mut signal = self.signal.clone();
+        signal.bind_names(deck)?;
+        let nodes = signal.nodes(circuit)?;
+        Ok((signal, nodes))
     }
 
     fn window_start(&self, available: f64, stop: f64) -> Result<f64> {
@@ -77,6 +91,18 @@ impl Request {
             .into());
         }
         Ok((stop - self.period).max(available))
+    }
+
+    pub(super) fn bind(
+        &self,
+        deck: &crate::deck::LoadedDeck,
+        circuit: &Circuit,
+        stop: f64,
+    ) -> Result<(f64, String, (Node, Node))> {
+        let start = self.window_start(deck.tran_start, stop)?;
+        let mut signal = self.signal.clone();
+        signal.bind_names(deck)?;
+        Ok((start, signal.display_label(deck), signal.nodes(circuit)?))
     }
 }
 
@@ -129,7 +155,7 @@ impl Reading {
         if !(1..=1024).contains(&harmonics) {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
-        let start = request.window_start(deck.tran_start, stop)?;
+        let (start, label, nodes) = request.bind(deck, circuit, stop)?;
         let period = request.period;
         // Some integration methods supply linear dense interpolation. At 256
         // intervals per cycle even its sinc-squared amplitude droop is < 0.01%.
@@ -161,16 +187,14 @@ impl Reading {
         } else {
             Projection::Hermite(vec![Z::default(); harmonics + 1])
         };
-        let mut signal = request.signal.clone();
-        signal.bind_names(deck)?;
         Ok(Self {
-            label: signal.display_label(deck),
+            label,
             hz: request.hz,
             start,
             period,
             span: stop - start,
             harmonics,
-            nodes: signal.nodes(circuit)?,
+            nodes,
             offset: None,
             minimum: 0.,
             maximum: 0.,
@@ -198,8 +222,7 @@ impl Reading {
         }
         let h = step.end - step.start;
         let u = (left - step.start) / h;
-        let (p, n) = self.nodes;
-        let signal = |x| step.node_at(p, x) - step.node_at(n, x);
+        let signal = |x| dense_difference(step, self.nodes, x);
         // A constant has zero projection at every nonzero integral harmonic.
         // Center first so a large DC bias cannot leak through the quadrature.
         let offset = *self.offset.get_or_insert_with(|| signal(u));
@@ -330,7 +353,7 @@ impl Reading {
                 excursion = self.maximum * 0.5 - self.minimum * 0.5;
             }
         }
-        Spectrum::from_bins(self.label, self.hz, bins, excursion)
+        Spectrum::projected(self.label, self.hz, bins, excursion)
     }
 }
 
@@ -394,12 +417,12 @@ fn sampled_fundamental(
     count: usize,
 ) -> Result<Z> {
     sim.advance(start)?;
-    let offset = sim.voltage(p) - sim.voltage(n);
+    let offset = voltage_difference(&sim.x, (p, n));
     let mut bin = Compensated::default();
     for i in 1..count {
         let phase = i as f64 / count as f64;
         sim.advance(span.mul_add(phase, start))?;
-        let term = unit(-TAU * phase) * (sim.voltage(p) - sim.voltage(n) - offset);
+        let term = unit(-TAU * phase) * (voltage_difference(&sim.x, (p, n)) - offset);
         bin.add(term);
     }
     Ok(bin.sum * (2. / count as f64))
@@ -412,20 +435,46 @@ pub(super) struct Spectrum {
     bins: Vec<Z>,
 }
 impl Spectrum {
+    // Roundoff in the centered projection scales with AC excursion, not DC.
+    // Finite fundamentals above that floor can legitimately give very large THD.
+    pub(crate) fn resolved_carrier(fundamental: f64, excursion: f64) -> bool {
+        fundamental > 64. * f64::EPSILON * excursion
+    }
+
     pub(crate) fn from_bins(label: String, hz: f64, bins: Vec<Z>, excursion: f64) -> Result<Self> {
+        let spectrum = Self::projected(label, hz, bins, excursion)?;
+        spectrum.require_thd()?;
+        Ok(spectrum)
+    }
+    pub fn require_thd(&self) -> Result<()> {
+        if self.thd.is_nan() {
+            return Err(format!(
+                "undefined THD for {} at {} Hz: zero fundamental or below numerical resolution",
+                self.label, self.hz
+            )
+            .into());
+        }
+        Ok(())
+    }
+    fn projected(label: String, hz: f64, bins: Vec<Z>, excursion: f64) -> Result<Self> {
         let fundamental = bins[1].abs();
         let distortion = bins[2..].iter().fold(0_f64, |norm, z| norm.hypot(z.abs()));
-        // Roundoff in the centered projection scales with AC excursion, not DC.
-        // Finite fundamentals above that floor can legitimately give very large THD.
-        if fundamental <= 64. * f64::EPSILON * excursion {
+        // A flat trace has no AC spectrum. Otherwise retain all harmonics
+        // even when H1 is too small to define a distortion ratio.
+        let undefined = !Self::resolved_carrier(fundamental, excursion);
+        if undefined && excursion == 0. {
             return Err(format!(
                 "undefined THD for {} at {} Hz: zero fundamental or below numerical resolution",
                 label, hz
             )
             .into());
         }
-        let thd = (distortion / fundamental) * 100.;
-        if !thd.is_finite() || bins.iter().any(|z| !z.abs().is_finite()) {
+        let thd = if undefined {
+            f64::NAN
+        } else {
+            (distortion / fundamental) * 100.
+        };
+        if (!undefined && !thd.is_finite()) || bins.iter().any(|z| !z.abs().is_finite()) {
             return Err("non-finite Fourier result".into());
         }
         Ok(Spectrum {

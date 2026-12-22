@@ -55,6 +55,8 @@ fn simparam_defaults_and_missing_keys_are_bit_identical_across_workers() -> Resu
         // host Newton defaults and full source scale.
         ("reltol", 1e-4),
         ("epsmin", 1e-28),
+        ("iniLim", 0.),
+        ("minr", -42.),
         ("sourceScaleFactor", 1.),
         ("simulatorVersion", 47.),
         ("gmin", 1e-12),
@@ -96,7 +98,9 @@ fn simparam_defaults_and_missing_keys_are_bit_identical_across_workers() -> Resu
         }
         Ok(bits)
     };
-    assert_eq!(run(1)?, run(4)?);
+    let one = run(1)?;
+    assert_eq!(one, run(4)?);
+    assert_eq!(one, run(8)?);
     Ok(())
 }
 

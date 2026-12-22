@@ -1,7 +1,7 @@
 //! Independent Pelgrom draws for scalar real OSDI instance parameters.
 use super::{native_error, Backend, Circuit, ParamScope};
 use crate::{error, noise, Result};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 use zams_osdi::OsdiError;
 
 /// A mismatch coordinate in OSDI assembly order. With W and L in metres,
@@ -162,37 +162,12 @@ impl<'a> PelgromMismatch<'a> {
         let boundary = |lane: usize| lane * (trials / count) + lane.min(trials % count);
         let solve = |lane| -> Result<Vec<Vec<f64>>> {
             let first = boundary(lane);
-            let mut worker = self
-                .worker(seed, first as u64)
-                .map_err(|e| error(format!("mismatch trial {first}: {e}")))?;
-            worker.set_osdi_workers(inner);
-            // worker_clone_with_recipe appended the unique coordinates in
-            // card order. Resolve their slots once, retaining alias precedence
-            // and the complete edited cards for any DC recovery clones.
-            let slots: Vec<_> = self
-                .coordinates
-                .iter()
-                .map(|c| {
-                    worker.core.recipes[c.spec.instance]
-                        .0
-                        .instance
-                        .iter()
-                        .rposition(|(name, _)| name == c.spec.parameter)
-                        .expect("appended mismatch coordinate")
-                })
-                .collect();
-            let mut solve_trial = |trial| {
-                if trial != first {
-                    if !slots.is_empty() {
-                        let core = Arc::make_mut(&mut worker.core);
-                        let recipes = Arc::make_mut(&mut core.recipes);
-                        for (draw, &slot) in self.draws(seed, trial as u64).zip(&slots) {
-                            let (index, _, value) = draw?;
-                            recipes[index].0.instance[slot].1 = value;
-                        }
-                    }
-                    worker.reset_dc_trial(self.template, !slots.is_empty())?;
-                }
+            // A draw can change purity, heat capacities and the pivot path.
+            // Use the same cold boundary as a single trial. Keep only the
+            // immutable template and configured model between draws.
+            let solve_trial = |trial| {
+                let mut worker = self.worker(seed, trial as u64)?;
+                worker.set_osdi_workers(inner);
                 worker.operating_point(None, None, &plan)
             };
             (first..boundary(lane + 1))

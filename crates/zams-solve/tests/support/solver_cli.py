@@ -149,12 +149,12 @@ D1 out 0 dx
         rows = run(deck, "dc", "--probe", f"v({node})").stdout.splitlines()[1:]
         return [float(row.split(",")[-1]) for row in rows]
 
-    reference = {t: dc(f".temp {t}", "", "out")[0] for t in (40, 60)}
+    reference = {t: dc(f".temp {t}", "", "out")[0] for t in (20, 30, 40, 60)}
     for options, expected in [
-        (".temp 40\n.options temp=60", [60]),
+        (".temp 40\n.options temp=60", [40]),
         (".options temp=60\n.temp 40", [40]),
-        (".temp 10\n.option temp=20\n.temp 30\n.options temp=40 tnom=27 TEMP = 50 + 10", [60]),
-        (".step param x list 3 5\n.temp 20\n.option temp={10*x+10}", [40, 60]),
+        (".temp 10\n.option temp=20\n.temp 30\n.options temp=40 tnom=27 TEMP = 50 + 10", [30]),
+        (".step param x list 3 5\n.temp 20\n.option temp={10*x+10}", [20, 20]),
         (".temp 30\n.temp 60 40\n.option temp=20", [60, 40]),
     ]:
         for follower in ("", "E1 other 0 monitor 0 1"):

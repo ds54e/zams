@@ -1,0 +1,210 @@
+//! Operating point outputs reconstructed from OSDI residuals and Jacobians.
+use super::*;
+
+pub(crate) const VBIC: &[&str] = &[
+    "gm", "go", "gmu", "gpi", "gx", "vbe", "vbc", "ib", "ic", "cbe", "cbc", "cbep", "cbcp", "ie",
+    "is", "vce", "beta", "cje", "cjc", "ft",
+];
+
+pub(crate) fn vbic_layout(name: &str, nodes: &[String]) -> bool {
+    name.eq_ignore_ascii_case("vbic13_4t")
+        && nodes
+            == [
+                "c", "b", "e", "s", "dt", "cx", "ci", "bx", "bi", "ei", "bp", "si", "xf1", "xf2",
+            ]
+}
+
+impl OsdiArena {
+    // Undo external ties and ground on a frozen copy of the bias. Otherwise
+    // KCL has already added e.g. emitter and substrate into the same row.
+    fn separate_pins<T>(
+        &mut self,
+        bias: &[f64],
+        probe: impl FnOnce(&mut Self, &[f64]) -> Result<T>,
+    ) -> Result<T> {
+        if bias.len() != self.active_nodes() {
+            return Err(invalid("invalid operating point dimension"));
+        }
+        let pins = ScatterMap::build(self.model(), &[0, 1, 2, 3], 4, &self.scatter.collapse_bits)?;
+        let mut v = vec![0.; pins.local_to_external.len()];
+        for (&src, &dst) in self.scatter.node_mapping.iter().zip(&pins.node_mapping) {
+            if dst != GROUND {
+                v[dst as usize] = bias.get(src as usize).copied().unwrap_or(0.);
+            }
+        }
+        let image = self.snapshot();
+        let original = self.replace_scatter(Arc::new(pins));
+        self.bind_nodes();
+        let result = probe(self, &v);
+        self.replace_scatter(original);
+        // Stateless snapshots omit the native mapping. Restore it explicitly
+        // before any further evaluation, including reads of ng_* opvars.
+        self.bind_nodes();
+        self.restore(&image)?;
+        result
+    }
+
+    pub(super) fn mos_currents(&mut self, bias: &[f64]) -> Result<[f64; 4]> {
+        let order = self.lib.mos_terminal_order(&self.model().name)?;
+        self.separate_pins(bias, |a, v| {
+            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let mut currents = [0.; 4];
+            for (row, pin) in order.into_iter().enumerate() {
+                currents[pin] = dc.f[row];
+            }
+            Ok(currents)
+        })
+    }
+
+    // Level 9 and VBIC 1.3 smooth the weak avalanche multiplier A at
+    // different voltages. Convert only this term, including its derivative.
+    // The circuit itself always uses the unmodified DSO.
+    fn avalanche_difference(
+        &mut self,
+        vbc: f64,
+        rise: f64,
+        ic: f64,
+        go: f64,
+    ) -> Result<(f64, f64)> {
+        let t = self.temperature + rise + self.get_real_param(ParamScope::Instance, "trise")?;
+        let mut model = |k| self.get_real_param(ParamScope::Model, k);
+        let tn = model("tnom")? + 273.15;
+        let av1 = model("avc1")?;
+        let av2 = model("avc2")? * (1. + (t - tn) * model("tavc")?);
+        let m = model("mc")?;
+        let pc = model("pc")?;
+        let ratio = t / tn;
+        let vt = 8.617333262e-5 * t;
+        let p0 = 2. * vt * ((pc * ratio / (2. * vt)).sinh() * 2.).ln();
+        let p = p0 - 3. * vt * ratio.ln() - model("eaic")? * (ratio - 1.);
+        let potential = p + 2. * vt * (0.5 * (1. + (1. + 4. * (-p / vt).exp()).sqrt())).ln();
+        let multiplier = |floor: f64| {
+            let x = potential - vbc - floor;
+            let norm = x.hypot(0.1);
+            let u = floor + 0.5 * (norm + x);
+            let exponent = -av2 * u.powf(m - 1.);
+            let a = av1 * exponent.exp();
+            (
+                a * u,
+                -0.5 * a * (1. + x / norm) * (1. + (m - 1.) * exponent),
+            )
+        };
+        let (old, slope) = multiplier(0.);
+        let (new, tangent) = multiplier((0.02 * (av2 + 1.)).powf(1. / (1.01 - m)));
+        let transport = ic / (1. + new);
+        Ok((
+            (old - new) * transport,
+            (old - new) * go + (slope - tangent) * transport,
+        ))
+    }
+
+    pub(super) fn vbic_opvars<const N: usize>(
+        &mut self,
+        bias: &[f64],
+        names: [&str; N],
+    ) -> Result<[Option<f64>; N]> {
+        self.separate_pins(bias, |a, v| {
+            let [_, _, _, _, dt, _, ci, bx, bi, ei, bp, si, xf1, xf2] =
+                std::array::from_fn(|i| a.scatter.node_mapping[i] as usize);
+            if [ci, bx, bi, ei, bp, si, xf1, xf2]
+                .iter()
+                .any(|&i| i >= v.len())
+            {
+                return Err(invalid("unexpected grounded VBIC internal node"));
+            }
+            // Level 9 reports junction voltages in the model's orientation.
+            let sign = f64::from(a.get_int_param(ParamScope::Model, "type")?);
+            let vbe = sign * (v[bi] - v[ei]);
+            let vbc = sign * (v[bi] - v[ci]);
+            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let [ic, ib, ie, is] = std::array::from_fn(|i| dc.f[i]);
+            let ac = a.eval(v, 0., ANALYSIS_AC)?;
+            let entry = |row, col| {
+                let mut y = [0., 0.];
+                for (i, &(r, c)) in ac.scatter.jacobian.iter().enumerate() {
+                    if (r as usize, c as usize) == (row, col) {
+                        y[0] += ac.jr[i];
+                        y[1] += ac.jq[i];
+                    }
+                }
+                y
+            };
+            // VBIC 1.3 separates forward transport via xf1 = xf2 = Itzf
+            // at DC. Eliminate that delay before differentiating Itzf-Itzr
+            // with respect to the independent intrinsic Vbei and Vbci.
+            let g = |r, c| entry(r, c)[0];
+            let forward = |col| g(xf1, col) / g(xf1, xf2);
+            let gm_f = -g(ei, xf2) * forward(ei);
+            let go_f = -g(ei, xf2) * forward(ci);
+            let reverse_bc = -g(ei, ci);
+            let reverse_be_plus_base = -g(ei, bi) + reverse_bc;
+            let gx = -g(bi, bx);
+            let avalanche = g(bi, xf2) * forward(ci);
+            let cap = |r, c| -entry(r, c)[1];
+            let cbe = cap(bi, ei);
+            let cbc = cap(ci, bi);
+            let cbep = cap(bx, bp);
+            let cbcp = cap(si, bp);
+            // Irbi = (Vbx - Vbi)*qb*Gbi. Null its drop to remove dqb
+            // from the base row without disturbing either junction bias.
+            let mut base = v.to_vec();
+            base[bx] = v[bi];
+            let stamp = a.eval(&base, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let base_g = |col| {
+                stamp
+                    .scatter
+                    .jacobian
+                    .iter()
+                    .zip(stamp.jr)
+                    .filter_map(|(&(r, c), &x)| {
+                        ((r as usize, c as usize) == (bi, col)).then_some(-x)
+                    })
+                    .sum::<f64>()
+            };
+            let gpi = base_g(ei);
+            let gmu = base_g(ci) + avalanche;
+            let gm = gm_f + reverse_be_plus_base - gpi;
+            let go = go_f - reverse_bc;
+            let (ic, ib, gmu) = if avalanche != 0. {
+                let rise = v.get(dt).copied().unwrap_or_default();
+                let (delta_i, delta_g) = a.avalanche_difference(vbc, rise, sign * ic, go)?;
+                (ic + sign * delta_i, ib - sign * delta_i, gmu - delta_g)
+            } else {
+                (ic, ib, gmu)
+            };
+            let ratio = |n, d| if d == 0. { 0. } else { n / d };
+            let ft = ratio(gm, std::f64::consts::TAU * (cbe + cbc + cbep + cbcp));
+            let values = [
+                gm,
+                go,
+                gmu,
+                gpi,
+                gx,
+                vbe,
+                vbc,
+                ib,
+                ic,
+                cbe,
+                cbc,
+                cbep,
+                cbcp,
+                ie,
+                is,
+                vbe - vbc,
+                ratio(ic, ib),
+                cbe,
+                cbc,
+                ft,
+            ];
+            let outputs = names.map(|name| {
+                VBIC.iter()
+                    .position(|v| v.eq_ignore_ascii_case(name))
+                    .map(|i| values[i])
+            });
+            if outputs.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(invalid("non-finite VBIC operating point"));
+            }
+            Ok(outputs)
+        })
+    }
+}

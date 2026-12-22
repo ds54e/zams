@@ -6,6 +6,7 @@ use crate::{error, Result};
 use std::collections::BTreeMap;
 
 mod check;
+use check::star::{Diagonals, Limit, Star};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Branch {
@@ -121,11 +122,24 @@ pub struct KronStats {
     /// L and U include both diagonals and couplings to signal ports.
     /// Ground and the uneliminated port Schur complement are excluded.
     pub nnz_lu: usize,
+    /// Maximum pivot degree in the factored graph. Above 512 signal
+    /// ports this counts only neighbors in the internal block.
     pub max_degree: usize,
+}
+
+/// Method selected for the global port comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verification {
+    Exact,
+    Sampled16,
 }
 
 #[derive(Debug)]
 pub struct Reduction {
+    pub verification: Verification,
+    /// Worst row-relative error among accepted local Schur checks at fmax.
+    /// Zero when no approximate pivots were checked.
+    pub max_pivot_error: f64,
     pub original: KronStats,
     pub reduced: KronStats,
     /// Successful pivots in the block phase, included in `eliminated`.
@@ -133,6 +147,7 @@ pub struct Reduction {
     pub edges: Vec<Edge>,
     pub eliminated: usize,
     /// (Hz, max-entry |Delta Y| in siemens, worst row-relative max-entry error).
+    /// Above 512 signal ports these are estimates from 16 fixed probes.
     pub delta_y: [(f64, f64, f64); 4],
 }
 
@@ -349,8 +364,10 @@ fn eliminate(
     graph: &mut Graph,
     k: u32,
     rule: PivotRule,
+    ground: Option<u32>,
     spare_edges: &mut usize,
     star: &[(u32, Branch)],
+    guard: Option<&mut Star<'_>>,
 ) -> Option<f64> {
     let star_len = star.len();
     let (g, c) = star_totals(star);
@@ -374,6 +391,16 @@ fn eliminate(
         }
         _ => {}
     }
+
+    // A through wire can split its shunt C between its two ends.
+    // Only the mutual term may be clamped. A coupling capacitor to
+    // another fixed node is not a shunt, even when that node is a port.
+    let through = matches!(rule, PivotRule::MaxTau(_))
+        && star_len == 3
+        && star
+            .iter()
+            .any(|&(i, b)| Some(i) == ground && b.g == 0. && b.c > 0.)
+        && star.iter().filter(|(_, b)| b.g > 0. && b.c == 0.).count() == 2;
 
     const PAIRS: usize = MAX_STAR * (MAX_STAR - 1) / 2;
     let mut updates = [(NONE, (0, 0, Branch::default())); PAIRS];
@@ -402,7 +429,7 @@ fn eliminate(
             let (wi, wj) = (weights[index], weights[right]);
             let series_g = a.g.min(b.g) * if a.g >= b.g { wi } else { wj };
             let next_g = old.g + series_g;
-            let next_c = match rule {
+            let mut next_c = match rule {
                 PivotRule::Exact => {
                     // The common (1+s C/G) factor cancels. Scale the smaller
                     // arm by the larger weight, just as for conductance.
@@ -415,6 +442,9 @@ fn eliminate(
                 // First-order coefficient of (gi+s ci)(gj+s cj)/(G+s C).
                 PivotRule::MaxTau(_) => old.c + wi * b.c + wj * a.c - (wi * wj) * c,
             };
+            if through && next_c < 0. && next_c.is_finite() {
+                next_c = 0.;
+            }
             if !next_g.is_finite()
                 || !next_c.is_finite()
                 || next_c < 0.
@@ -449,6 +479,12 @@ fn eliminate(
     if 2 * added + diagonals > 8 + 2 * removed || fill > *spare_edges + star_len {
         return None;
     }
+    if let Some(check) = guard {
+        if !check.accept(graph, ground, star, &updates[..used]) {
+            check.rejected = true;
+            return None;
+        }
+    }
     *spare_edges = *spare_edges + star_len - fill;
     let row = (k - graph.base) as usize;
     for _ in star {
@@ -470,11 +506,30 @@ fn eliminate(
 
 #[derive(Default)]
 struct Sweep {
+    rejected_star: bool,
+    max_pivot_error: f64,
     count: usize,
     max_tau: f64,
 }
 
-fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule, external: usize) -> Sweep {
+impl Sweep {
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.rejected_star |= other.rejected_star;
+        self.max_tau = self.max_tau.max(other.max_tau);
+        self.max_pivot_error = self.max_pivot_error.max(other.max_pivot_error);
+    }
+}
+
+fn sweep(
+    graph: &mut Graph,
+    protected: &[bool],
+    rule: PivotRule,
+    ground: Option<u32>,
+    external: usize,
+    diagonals: Option<&Diagonals>,
+) -> Sweep {
+    let mut guard = diagonals.map(Star::new);
     // FIFO within each degree, including stale entries. Each local node
     // queues once at startup and can cause at most MAX_STAR further pushes
     // when eliminated. All buckets share one append-only queue arena.
@@ -512,7 +567,15 @@ fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule, external: usize
         }
         let len = graph.star(k, &mut spokes);
         let star = &spokes[..len];
-        if let Some(tau) = eliminate(graph, k, rule, &mut spare_edges, star) {
+        if let Some(tau) = eliminate(
+            graph,
+            k,
+            rule,
+            ground,
+            &mut spare_edges,
+            star,
+            guard.as_mut(),
+        ) {
             result.count += 1;
             result.max_tau = result.max_tau.max(tau);
             for &(i, _) in star {
@@ -527,6 +590,10 @@ fn sweep(graph: &mut Graph, protected: &[bool], rule: PivotRule, external: usize
             }
         }
     }
+    if let Some(check) = guard {
+        result.rejected_star = check.rejected;
+        result.max_pivot_error = check.max_relative_error;
+    }
     result
 }
 
@@ -539,6 +606,11 @@ pub const MAX_RECORDS: usize = 6 * 1024 * 1024;
 /// Reduce internal nodes with omega_max * C/G <= 0.1 and check Y at fmax
 /// times [0.001, 0.01, 0.1, 1]. All declared ports (and ground) are fixed.
 /// Without ground the admittance is that of a floating multiport.
+/// Through 512 signal ports the check compares every Schur entry. Above
+/// that threshold each approximate pivot must pass an exact local Schur
+/// comparison at fmax. Global errors are estimated with 16 fixed probes,
+/// including a 1% margin on the relative estimate. This sampled check
+/// cannot certify the worst entry of an arbitrary multiport.
 /// With zero rtol, make one pass over resistive and exact common-C/G stars
 /// regardless of frequency, allowing 1e-9 relative roundoff in the Y check.
 pub fn reduce(
@@ -576,6 +648,9 @@ pub fn reduce(
     if !ports.iter().any(|&p| Some(p) != ground) {
         return Err(error("TICER requires a signal port"));
     }
+    let verification = Verification::select(&fixed, ground);
+    let limit =
+        (verification == Verification::Sampled16 && rtol > 0.).then_some(Limit { omega, rtol });
     let (mut rule, mut attempts, check_rtol) = if rtol == 0. {
         (PivotRule::Exact, 1, 1e-9)
     } else {
@@ -590,11 +665,10 @@ pub fn reduce(
     'retry: while attempts > 0 {
         attempts -= 1;
         let (edges, block_eliminated, total) =
-            candidate(&blocks, &boundary, &fixed, rule, threads)?;
+            candidate(&blocks, &boundary, &fixed, rule, ground, threads, limit)?;
         let eliminated = total.count;
-        // Keep the input verbatim. Even the first Schur complement can
-        // exceed the fill budget when many ports share an unchanged hub.
-        if eliminated == 0 && matches!(rule, PivotRule::MaxTau(_)) {
+        // Keep the input verbatim and skip verification of an unchanged network.
+        if eliminated == 0 && !total.rejected_star && matches!(rule, PivotRule::MaxTau(_)) {
             break;
         }
         let mut reduced_order = check::Order::default();
@@ -602,7 +676,8 @@ pub fn reduce(
         for (index, factor) in factors.into_iter().enumerate() {
             let freq = fmax * factor;
             if index == originals.len() {
-                originals.push(check::Original::new(
+                originals.push(check::Reference::new(
+                    verification,
                     input,
                     &fixed,
                     ground,
@@ -611,19 +686,13 @@ pub fn reduce(
                     &mut original_order,
                 )?);
             }
-            // With no exact pivots, keep the input and its first-frequency
-            // statistics without evaluating redundant higher frequencies.
-            if matches!(rule, PivotRule::Exact) && eliminated == 0 {
+            // Preserve first-frequency statistics for exact mode and for
+            // candidates rejected locally before the global comparison.
+            if eliminated == 0 {
                 break 'retry;
             }
-            let (delta, rel) = check::compare(
-                &originals[index],
-                &edges,
-                &fixed,
-                ground,
-                freq,
-                &mut reduced_order,
-            )?;
+            let (delta, rel) =
+                originals[index].compare(&edges, &fixed, ground, freq, &mut reduced_order)?;
             delta_y[index] = (freq, delta, rel);
             if rel > check_rtol {
                 if let PivotRule::MaxTau(tau) = &mut rule {
@@ -646,6 +715,8 @@ pub fn reduce(
             }
         }
         return Ok(Reduction {
+            verification,
+            max_pivot_error: total.max_pivot_error,
             original: original_order.stats,
             reduced: reduced_order.stats,
             block_eliminated,
@@ -655,6 +726,8 @@ pub fn reduce(
         });
     }
     Ok(Reduction {
+        verification,
+        max_pivot_error: 0.,
         original: original_order.stats,
         reduced: original_order.stats,
         block_eliminated: 0,
@@ -723,7 +796,9 @@ fn candidate(
     boundary: &[bool],
     fixed: &[bool],
     rule: PivotRule,
+    ground: Option<u32>,
     threads: usize,
+    limit: Option<Limit>,
 ) -> Result<(Vec<Edge>, usize, Sweep)> {
     let mut graphs: Vec<_> = blocks
         .iter()
@@ -737,30 +812,42 @@ fn candidate(
             )
         })
         .collect();
+    let initial = limit.map(|l| {
+        l.diagonals(
+            fixed.len(),
+            blocks.iter().flat_map(|b| b.input.iter().copied()),
+        )
+    });
     let jobs = graphs.iter_mut().zip(blocks);
     crate::linear::parallel_jobs(jobs, threads, |((graph, result), block)| {
         for &edge in &block.input {
             graph.accumulate(edge)?;
         }
-        *result = sweep(graph, boundary, rule, block.external);
+        *result = sweep(
+            graph,
+            boundary,
+            rule,
+            ground,
+            block.external,
+            initial.as_ref(),
+        );
         Ok(())
     })?;
+    drop(initial);
     let live = graphs.iter().map(|(g, _)| g.live).sum();
     let mut graph = Graph::new(0, fixed.len(), live, 0);
-    let mut local = 0;
-    let mut max_tau = 0f64;
+    let mut total = Sweep::default();
     for (block, result) in graphs {
-        local += result.count;
-        max_tau = max_tau.max(result.max_tau);
+        total.merge(result);
         // Each pair occurs once per block. Only block order matters for
         // parallel-edge sums, so sort just the final export.
         for edge in block.edges() {
             graph.accumulate(edge)?;
         }
     }
-    let mut total = sweep(&mut graph, fixed, rule, 0);
-    total.count += local;
-    total.max_tau = total.max_tau.max(max_tau);
+    let merged = limit.map(|l| l.diagonals(fixed.len(), graph.edges()));
+    let local = total.count;
+    total.merge(sweep(&mut graph, fixed, rule, ground, 0, merged.as_ref()));
     Ok((edges(graph), local, total))
 }
 
@@ -931,6 +1018,8 @@ mod differential {
             (hz, delta, rel)
         });
         Reduction {
+            verification: Verification::Exact,
+            max_pivot_error: 0.,
             original,
             reduced,
             block_eliminated: local,
@@ -999,8 +1088,10 @@ mod differential {
                 &mut graph,
                 7,
                 PivotRule::MaxTau(1.),
+                None,
                 &mut actual,
                 &spokes[..len],
+                None,
             )
             .is_some();
             assert_eq!(

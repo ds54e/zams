@@ -15,8 +15,12 @@ impl Circuit {
         if let Some(e) = w.native_error.take() {
             return Err(e);
         }
+        w.floating_groups.clear();
         let mut trial =
             self.differentiated_trial(t, x, JumpCharge::fixed(&charge), &mut w, true)?;
+        if !w.floating_groups.is_empty() {
+            return Err(crate::api::AmsError::FloatingChargeGroupAdjoint);
+        }
         Ok(trial.split_off(x.len()))
     }
 

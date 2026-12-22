@@ -36,9 +36,13 @@ fn three_port_star_matches_analytic_dc_and_complex_admittances() {
 #[test]
 fn negative_mutual_capacitance_keeps_the_original_star() {
     let graph = [edge(1, 3, 1., 0.), edge(3, 2, 1., 0.), edge(3, 0, 0., 1e-9)];
-    let r = reduce(4, &graph, &[1, 2], Some(0), 1e6, 0.01, 1).unwrap();
-    assert_eq!(r.eliminated, 0);
-    assert!(r.delta_y.iter().all(|&(_, delta, _)| delta == 0.));
+    // A coupling to a third signal port must never get the shunt clamp.
+    // With node 0 grounded, a tight tolerance still rejects the clamp.
+    for (ground, rtol) in [(None, 0.01), (Some(0), 0.001), (Some(0), 0.)] {
+        let r = reduce(4, &graph, &[0, 1, 2], ground, 1e6, rtol, 1).unwrap();
+        assert_eq!(r.eliminated, 0);
+        assert!(r.delta_y.iter().all(|&(_, delta, _)| delta == 0.));
+    }
 }
 
 #[test]
@@ -174,11 +178,32 @@ fn twenty_workers_and_one_worker_agree_across_block_cuts() {
 #[test]
 fn large_rc_ladders_match_uncached_reductions() {
     // Baseline output bits. The series RC at port 1 forces four retries.
-    for (nodes, eliminated, expected) in [
-        (50_000, 43_747, 0x7144_7fac_fbfc_de2a),
-        (100_000, 87_499, 0xbe1c_f9fc_433b_1146),
-        (200_000, 174_999, 0xa349_7d6b_9725_0af1),
+    // glibc 2.34 rounds this 1 kHz row norm one ULP lower. That
+    // changes the relative error bits, but never the exported network.
+    // Probe the host libm at runtime and pin both baselines from 36573f10.
+    let norm = std::hint::black_box(0.0028029660925818277_f64).hypot(3.31841452023137e-7);
+    let legacy = usize::from(norm == 0.0028029661122250813);
+    for (nodes, eliminated, edge_hash, hashes) in [
+        (
+            50_000,
+            43_747,
+            0x3894_fa2d_2bf9_9395_u64,
+            [0x7144_7fac_fbfc_de2a_u64, 0xa707_6813_2fed_e8f8],
+        ),
+        (
+            100_000,
+            87_499,
+            0x2f36_3c11_3727_1b3b,
+            [0xbe1c_f9fc_433b_1146, 0xd3a2_e3e6_bebb_6494],
+        ),
+        (
+            200_000,
+            174_999,
+            0x2efe_6e6a_4a78_7509,
+            [0xa349_7d6b_9725_0af1, 0x2f24_0bbe_202f_0c2b],
+        ),
     ] {
+        let expected = hashes[legacy];
         let mut input = vec![edge(1, 2, 1., 2e-9), edge(2, 0, 1., 0.)];
         let mut ports = vec![1, 3, nodes - 1];
         for i in 3..nodes - 1 {
@@ -191,7 +216,7 @@ fn large_rc_ladders_match_uncached_reductions() {
         }
         input.push(edge(3, 0, 1., 1e-11));
         let mut first_hash = None;
-        for threads in [1, 20] {
+        for threads in [1, 4, 8, 20] {
             let r = reduce(nodes as usize, &input, &ports, Some(0), 1e6, 1e-6, threads).unwrap();
             let mut hash = zams_solve::FNV_OFFSET;
             for (i, j, b) in r.edges {
@@ -199,6 +224,8 @@ fn large_rc_ladders_match_uncached_reductions() {
                     hash = zams_solve::fnv1a(hash, &bits.to_le_bytes());
                 }
             }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            assert_eq!(hash, edge_hash, "{nodes} nodes, {threads} workers");
             for (hz, delta, rel) in r.delta_y {
                 for v in [hz, delta, rel] {
                     hash = zams_solve::fnv1a(hash, &v.to_le_bytes());
@@ -206,7 +233,7 @@ fn large_rc_ladders_match_uncached_reductions() {
             }
             assert_eq!(r.eliminated, eliminated, "{nodes} nodes, {threads} workers");
             if let Some(prev) = first_hash {
-                assert_eq!(hash, prev, "{nodes} nodes, 1T vs 20T hash mismatch");
+                assert_eq!(hash, prev, "{nodes} nodes, 1T vs {threads}T hash mismatch");
             } else {
                 first_hash = Some(hash);
             }
@@ -217,7 +244,7 @@ fn large_rc_ladders_match_uncached_reductions() {
                 "{nodes} nodes, {threads} workers"
             );
             #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-            let _: u64 = expected;
+            let _ = (expected, edge_hash);
         }
     }
 }

@@ -186,10 +186,42 @@ fn clocked_mask_capture_and_held_clock_use_real_hdl_state() {
                 (0, vec![first.clone(), logic(1, 1, 0)], vec![first.clone()]),
                 (1, vec![next.clone(), logic(1, 1, 0)], vec![first.clone()]),
                 (2, vec![next.clone(), logic(1, 0, 0)], vec![first]),
-                (3, vec![next.clone(), logic(1, 1, 0)], vec![next]),
+                // 0 -> X and Z -> 1 rise. Neither X -> Z nor Z -> Z fires.
+                (3, vec![next.clone(), logic(1, 1, 1)], vec![next.clone()]),
+                (4, vec![logic(8, 3, 0), logic(1, 0, 1)], vec![next.clone()]),
+                (5, vec![logic(8, 4, 0), logic(1, 0, 1)], vec![next]),
+                (
+                    6,
+                    vec![logic(8, 5, 0), logic(1, 1, 0)],
+                    vec![logic(8, 5, 0)],
+                ),
             ],
         );
     }
+}
+
+#[test]
+fn masked_clear_samples_both_domains_once_even_with_a_coincident_clock() {
+    let step = |tick, fast, clear, count, sampled| {
+        (
+            tick,
+            vec![logic(1, fast, 0), logic(1, 0, 0), clear],
+            vec![logic(4, count, 0), logic(4, sampled, 0)],
+        )
+    };
+    exchange(
+        "-s Clocks clocks.sv",
+        FOUR,
+        vec![
+            step(0, 0, logic(1, 1, 0), 0, 15),
+            step(1, 0, logic(1, 0, 0), 0, 15),
+            // The slow clock stays stopped. Its block samples the old count.
+            step(2, 0, logic(1, 1, 1), 1, 0),
+            step(3, 0, logic(1, 0, 1), 1, 0),
+            step(4, 0, logic(1, 0, 0), 1, 0),
+            step(5, 1, logic(1, 0, 1), 2, 1),
+        ],
+    );
 }
 
 #[test]
@@ -251,8 +283,8 @@ fn invalid_sessions_stop_before_a_drive() {
         ),
         (
             "-s Register boundary.sv",
-            require + &sense(vec![logic(1, 1, 1), logic(8, 0, 0)]),
-            "trigger input clk",
+            require + &sense(vec![logic(2, 1, 1), logic(8, 0, 0)]),
+            "width mismatch",
         ),
     ] {
         let output = invoke(&format!("--v2 {args}"), &input);
@@ -350,4 +382,35 @@ fn input_only_bindings_emit_empty_v2_drive() {
     );
     assert!(!input_conflict.status.success());
     assert!(String::from_utf8_lossy(&input_conflict.stderr).contains("conflicting --no-a2d"));
+}
+
+#[test]
+fn discovery_preserves_wide_and_real_port_types() {
+    assert_eq!(
+        run("--emit-ports --lang sv -s TooWide ports.sv", ""),
+        "module TooWide(input [64:0] a, output [64:0] y); endmodule\n"
+    );
+    assert_eq!(
+        run("--emit-ports --lang sv -s Boundary boundary.sv", ""),
+        "module Boundary(input [7:0] data, output [7:0] mirror, input real sample, output real copy_sample, input real g_in, input real i_in, output real g_out, output real i_out); endmodule\n"
+    );
+}
+
+#[test]
+fn split_captures_preserve_four_state_logic_across_input_delivery() {
+    let x = logic(8, 0xb5, 0x10);
+    let z = logic(8, 0xa5, 0x10);
+    // Initial X select merges the X and Z branches into X.
+    exchange(
+        "-s Masked --split masked.sv",
+        FOUR,
+        vec![
+            (
+                0,
+                vec![logic(1, 0, 0)],
+                vec![x.clone(), x.clone(), x.clone()],
+            ),
+            (1, vec![logic(1, 1, 0)], vec![z.clone(), x, z]),
+        ],
+    );
 }

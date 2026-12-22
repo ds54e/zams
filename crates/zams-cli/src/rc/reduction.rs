@@ -1,4 +1,4 @@
-use super::{underflowed, BranchId, Import, Network};
+use super::{underflowed, BranchId, Import, Network, LITERAL_DIVIDER, LITERAL_SLASH};
 use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
@@ -7,7 +7,9 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
 };
-use zams_solve::ticer::{reduce, Branch};
+use zams_solve::ticer::{reduce, Branch, Edge, Verification};
+
+const INLINE_REDUCTION_RTOL: f64 = 1e-4;
 
 const HELP: &str = "Usage: zams rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
 Without --reduce, report node, resistor and capacitor counts.
@@ -22,19 +24,25 @@ Use --rtol 0 for exact structural reduction (mode=exact_structural).
 This mode merges parallel branches and eliminates internal nodes only when
 the measured relative error is zero at 0.001, 0.01, 0.1 and 1 times fmax.
 Positive tolerances (mode=ticer) allow up to --rtol error at each check.
+Above 512 signal ports, TICER checks each approximate pivot at fmax and
+estimates global errors with 16 fixed voltage probes (verification=sampled16).
 If no candidate passes, TICER keeps the original network with parallel
 branches merged. The summary includes the worst checked error (max_relative_error).";
 
-fn escape(name: &str) -> Cow<'_, str> {
-    if !name.contains(['\\', '$', ';']) {
+pub(super) fn escape(name: &str, divider: char) -> Cow<'_, str> {
+    if !name.contains(['\\', '$', ';', LITERAL_DIVIDER, LITERAL_SLASH]) {
         return Cow::Borrowed(name);
     }
     let mut escaped = String::with_capacity(name.len());
     for c in name.chars() {
-        if matches!(c, '\\' | '$' | ';') {
+        if matches!(c, '\\' | '$' | ';' | LITERAL_DIVIDER | LITERAL_SLASH) {
             escaped.push('\\');
         }
-        escaped.push(c);
+        escaped.push(match c {
+            LITERAL_SLASH => '/',
+            LITERAL_DIVIDER => divider,
+            _ => c,
+        });
     }
     Cow::Owned(escaped)
 }
@@ -107,13 +115,14 @@ impl Dspf {
     }
 
     fn write(&self, n: &Network, mut out: impl Write, names: &[Cow<'_, str>]) -> Result<()> {
+        let divider = n.divider.unwrap_or('/');
         for group in &self.groups {
             if !group.name.is_empty() {
                 writeln!(
                     out,
                     "*|NET {} {}",
-                    escape(&group.name),
-                    escape(&group.capacitance)
+                    escape(&group.name, divider),
+                    escape(&group.capacitance, divider)
                 )?;
             }
             for record in &group.annotations {
@@ -128,14 +137,14 @@ impl Dspf {
                             out,
                             "*|I ({} {} {}",
                             names[pin.node as usize],
-                            escape(&pin.instance),
-                            escape(&pin.terminal)
+                            escape(&pin.instance, divider),
+                            escape(&pin.terminal, divider)
                         )?;
                         fields
                     }
                 };
                 if !fields.is_empty() {
-                    write!(out, " {}", escape(fields))?;
+                    write!(out, " {}", escape(fields, divider))?;
                 }
                 writeln!(out, ")")?;
             }
@@ -230,9 +239,23 @@ impl Network {
             } else {
                 name
             };
+            // Accept the escaped extraction key or a flat SPICE spelling
+            // when the corresponding hierarchy does not exist.
+            let key = name.to_ascii_lowercase();
             let id = self
                 .names
-                .get(&name.to_ascii_lowercase())
+                .get(&key)
+                .or_else(|| {
+                    let divider = self.divider.unwrap_or('/');
+                    let literal = if key.contains('\\') {
+                        super::dspf_record(&key, &mut None, 0, divider).into_owned()
+                    } else {
+                        key.chars()
+                            .map(|c| super::protected(c, divider).unwrap_or(c))
+                            .collect()
+                    };
+                    self.names.get(&literal)
+                })
                 .ok_or_else(|| format!("--ports: unknown reduction port {name}"))?;
             let id = self.aliases.get(id).unwrap_or(id);
             self.ports.insert(*id);
@@ -347,7 +370,7 @@ impl Network {
             &ports,
             ground,
             fmax,
-            1e-4,
+            INLINE_REDUCTION_RTOL,
             workers,
         )?;
         if result.eliminated == 0 {
@@ -371,17 +394,34 @@ impl Network {
         {
             return Ok(None);
         }
+        self.install_reduction(result.edges, &[])?;
+        Ok(Some((self, result.eliminated)))
+    }
+
+    // Install in reducer order. Only exact DSPF export supplies a sorted
+    // table of resistances that would change on a double reciprocal.
+    fn install_reduction(
+        &mut self,
+        edges: Vec<Edge>,
+        original_r: &[((u32, u32), f64)],
+    ) -> Result<()> {
         self.resistors.clear();
         self.capacitors.clear();
-        for (a, b, branch) in result.edges {
-            if branch.g > 0. {
-                self.add(true, a, b, branch.g.recip())?;
+        for (i, j, b) in edges {
+            if b.g > 0. {
+                let r = original_r
+                    .binary_search_by_key(&(i, j), |&(pair, _)| pair)
+                    .ok()
+                    .map(|index| original_r[index].1)
+                    .filter(|r| r.recip() == b.g)
+                    .unwrap_or_else(|| b.g.recip());
+                self.add(true, i, j, r)?;
             }
-            if branch.c > 0. {
-                self.add(false, a, b, branch.c)?;
+            if b.c > 0. {
+                self.add(false, i, j, b.c)?;
             }
         }
-        Ok(Some((self, result.eliminated)))
+        Ok(())
     }
 }
 
@@ -554,24 +594,21 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         rtol,
         threads,
     )?;
-    for (i, j, b) in reduced.edges {
-        if b.g > 0. {
-            let r = original_r
-                .binary_search_by_key(&(i, j), |&(pair, _)| pair)
-                .ok()
-                .map(|index| original_r[index].1)
-                .filter(|r| r.recip() == b.g)
-                .unwrap_or_else(|| b.g.recip());
-            n.add(true, i, j, r)?;
-        }
-        if b.c > 0. {
-            n.add(false, i, j, b.c)?;
-        }
-    }
+    n.install_reduction(reduced.edges, &original_r)?;
     let scratch = Scratch::in_dir(dest.parent().ok_or("missing output parent")?)?;
     let stage = scratch.0.join("reduced.dspf");
     let mut out = BufWriter::new(File::create(&stage)?);
-    let names: Vec<_> = n.ordered_names().into_iter().map(escape).collect();
+    let names: Vec<_> = n
+        .ordered_names()
+        .into_iter()
+        .map(|name| escape(name, divider))
+        .collect();
+    // A protected non-slash divider in a formal needs its declaration
+    // before the subcircuit header is decoded.
+    let early_divider = n.names.keys().any(|name| name.contains(LITERAL_DIVIDER));
+    if early_divider {
+        writeln!(out, "*|DIVIDER {}", escape(&divider.to_string(), divider))?;
+    }
     write!(out, ".subckt extracted")?;
     for row in n.formal_ports.as_deref().unwrap_or(&ports).chunks(16) {
         writeln!(out)?;
@@ -582,12 +619,12 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     }
     writeln!(out)?;
     // Keep extracted port spellings intact, including hierarchical pin names.
-    if let Some(divider) = n.divider {
-        writeln!(out, "*|DIVIDER {}", escape(&divider.to_string()))?;
+    if let Some(divider) = n.divider.filter(|_| !early_divider) {
+        writeln!(out, "*|DIVIDER {}", escape(&divider.to_string(), divider))?;
     }
     // Pin owners retain the declared name even when RC endpoints map to 0.
     if let Some(ground) = &n.dspf_ground {
-        writeln!(out, "*|GROUND_NET {}", escape(ground))?;
+        writeln!(out, "*|GROUND_NET {}", escape(ground, divider))?;
     }
     if let Some(owners) = owners {
         owners.assign(&mut layout, &n);
@@ -600,7 +637,10 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     out.flush()?;
     drop(out);
     fs::rename(stage, dest)?;
-    let mut max_relative_error = 0.0_f64;
+    if reduced.eliminated == 0 {
+        eprintln!("warning: TICER eliminated 0 nodes at fmax={fmax:e} Hz, rtol={rtol}");
+    }
+    let mut max_relative_error = reduced.max_pivot_error;
     for (hz, delta, relative) in reduced.delta_y {
         max_relative_error = max_relative_error.max(relative);
         writeln!(
@@ -613,9 +653,13 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     } else {
         "ticer"
     };
+    let verification = match reduced.verification {
+        Verification::Exact => "",
+        Verification::Sampled16 => " verification=sampled16",
+    };
     writeln!(
         report,
-        "eliminated={} resistors={} capacitors={} mode={mode} rtol={rtol} fmax_hz={fmax:e} max_relative_error={max_relative_error:e}",
+        "eliminated={} resistors={} capacitors={} mode={mode} rtol={rtol} fmax_hz={fmax:e}{verification} max_relative_error={max_relative_error:e}",
         reduced.eliminated,
         n.resistors.len(),
         n.capacitors.len()
@@ -659,8 +703,8 @@ fn explicit_ports_of_an_unannotated_short_survive_reduction() -> Result<()> {
 fn dspf_names_round_trip_before_comments() {
     for name in [r"a$b", r"$top$1", r"x\$pin", r"n;1", r"n\\2"] {
         for comment in [" $ trailing", "; trailing"] {
-            let line = format!("{}{comment}", escape(name));
-            assert_eq!(super::dspf_record(&line, &mut None, 1).trim(), name);
+            let line = format!("{}{comment}", escape(name, '/'));
+            assert_eq!(super::dspf_record(&line, &mut None, 1, '/').trim(), name);
         }
     }
 }
@@ -965,6 +1009,81 @@ C1 b 0 1p
             values.sort_unstable();
             assert_eq!(values, [(1.0_f64 / 10240.).to_bits(), 49_f64.to_bits()]);
             assert_eq!(net.capacitors[0].2.to_bits(), 1e-12_f64.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blind_star_matches_exact_decisions_across_probe_threshold() -> Result<()> {
+        use std::fmt::Write as _;
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("blind.sp");
+        let dest = scratch.0.join("out.dspf");
+        // Every probe satisfies s0 + s16 = s266 + s286. The four-arm
+        // star's error vanishes on those drives despite a ~5% entry error.
+        let c = 0.0999 / (std::f64::consts::TAU * 1e9);
+        for ports in [300, 512, 513, 600, 1600] {
+            let mut deck = String::from(".subckt net");
+            for i in 0..ports {
+                if i % 16 == 0 {
+                    deck.push_str("\n+");
+                }
+                write!(deck, " p{i:04}")?;
+            }
+            deck.push('\n');
+            for i in 0..ports {
+                if matches!(i, 0 | 16 | 266 | 286) {
+                    writeln!(deck, "Cg{i} p{i:04} 0 1e-30")?;
+                } else {
+                    writeln!(deck, "Rg{i} p{i:04} 0 1")?;
+                }
+            }
+            writeln!(deck, "Ca p0000 zm {0:e}\nCb p0016 zm {0:e}", c / 2.)?;
+            writeln!(deck, "Rc p0266 zm 2\nRd p0286 zm 2")?;
+            writeln!(deck, "Ccd p0266 p0286 {:e}\n.ends", c / 4. * 1.0000001)?;
+            fs::write(&src, deck)?;
+            for (tol, expected) in [("0.01", 0), ("0.5", 1)] {
+                let run = |threads| -> Result<_> {
+                    let mut report = Vec::new();
+                    run_to(
+                        args(
+                            &src,
+                            &dest,
+                            &["--rtol", tol, "--fmax", "1G", "--threads", threads],
+                        ),
+                        &mut report,
+                    )?;
+                    Ok((String::from_utf8(report)?, fs::read_to_string(&dest)?))
+                };
+                let result = run("1")?;
+                if ports == 600 {
+                    for threads in ["4", "8"] {
+                        assert_eq!(result, run(threads)?);
+                    }
+                }
+                let (report, output) = result;
+                let summary = report.lines().last().unwrap();
+                assert!(
+                    summary.starts_with(&format!("eliminated={expected} ")),
+                    "{ports}: {summary}"
+                );
+                assert_eq!(
+                    summary.contains("verification=sampled16"),
+                    ports > 512,
+                    "{summary}"
+                );
+                assert_eq!(output.contains(" zm "), expected == 0);
+                if expected == 1 {
+                    let rel: f64 = summary
+                        .split_once("max_relative_error=")
+                        .unwrap()
+                        .1
+                        .parse()?;
+                    assert!((0.049..0.051).contains(&rel), "{ports}: {summary}");
+                } else {
+                    assert!(summary.ends_with("max_relative_error=0e0"), "{summary}");
+                }
+            }
         }
         Ok(())
     }

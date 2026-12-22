@@ -605,8 +605,8 @@ fn trbdf2_uniform_noise_keeps_interval_averaging() -> Result<()> {
         orbit.pnoise_devices(hz, out, NoiseReadout::TimeAverage)
     };
 
-    // Preserve the established finite-step spectra for both exact and
-    // rounded time grids, including mixed shot and flicker noise.
+    // A memoryless transfer preserves the physical PSD on both exact
+    // and rounded time grids, including mixed shot and flicker noise.
     let divider = "* driven divider
 Vin in 0 SIN(0 1 1)
 Rtop in out 1k
@@ -625,15 +625,14 @@ D1 out 0 junction
         // Without room for upward rounding the uniform mesh needs one more interval.
         run(diode, 1e-3, 1e-3, 0.1, 1001)?,
     ];
-    assert_eq!(
-        actual,
-        [
-            8.288834744525538e-18,
-            2.812688938716819e-19,
-            2.478192381141991e-19,
-            2.812688938294403e-19,
-        ]
-    );
+    let kt = 1.380649e-23 * 300.15;
+    let q = 1.602176634e-19;
+    let rd = (kt / q) / (1e-3 + 1e-12);
+    let junction = |hz: f64| (2. * q * 1e-3 + 1e-23 / hz) * rd * rd;
+    let expected = [4. * kt * 500., junction(0.1), junction(0.2), junction(0.1)];
+    for (value, want) in actual.into_iter().zip(expected) {
+        close(value, want, 1e-11 * want);
+    }
     Ok(())
 }
 

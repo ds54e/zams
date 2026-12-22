@@ -3,6 +3,8 @@ use std::{cmp::Ordering, fmt};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum AmsError {
+    /// The forward jump needed a local charge group with no transpose yet.
+    FloatingChargeGroupAdjoint,
     InvalidTime(&'static str),
     Manifest {
         line: usize,
@@ -21,6 +23,10 @@ pub enum AmsError {
 impl fmt::Display for AmsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FloatingChargeGroupAdjoint => write!(
+                f,
+                "adjoint through a floating charge-group jump is not supported"
+            ),
             Self::InvalidTime(msg) => write!(f, "invalid AMS time: {msg}"),
             Self::Manifest { line, message } => write!(f, "ams.toml line {line}: {message}"),
             Self::LookaheadFailed { before, cause } => write!(

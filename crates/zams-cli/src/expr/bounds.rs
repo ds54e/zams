@@ -1,6 +1,6 @@
 //! Value enclosures for bound behavioral laws. An unknown range forces the
 //! caller to subdivide or report an unresolved interval.
-use super::Expr;
+use super::{core, Expr};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds {
@@ -38,6 +38,17 @@ impl Bounds {
 
     pub fn mul(self, b: Self) -> Self {
         Self::hull(self.lo * b.lo, self.lo * b.hi).union(Self::hull(self.hi * b.lo, self.hi * b.hi))
+    }
+
+    fn abs(self) -> Self {
+        Self::new(
+            if self.zero() {
+                0.
+            } else {
+                self.lo.abs().min(self.hi.abs())
+            },
+            self.lo.abs().max(self.hi.abs()),
+        )
     }
 
     fn zero(self) -> bool {
@@ -110,6 +121,9 @@ impl Expr {
                 }
                 let b = eval(y)?;
                 match op.as_str() {
+                    "%" if a.lo == a.hi && b.lo == b.hi => {
+                        Bounds::point(core::binary(op)?(a.lo, b.lo))
+                    }
                     "+" => a.add(b),
                     "-" => Bounds::new(a.lo - b.hi, a.hi - b.lo),
                     "*" => a.mul(b),
@@ -167,31 +181,78 @@ impl Expr {
                 let a = eval(&args[0])?;
                 match name.as_str() {
                     "min" | "max" => {
-                        let b = eval(&args[1])?;
-                        let f = if name == "min" { f64::min } else { f64::max };
-                        Bounds::new(f(a.lo, b.lo), f(a.hi, b.hi))
+                        let f = core::binary(name)?;
+                        args[1..].iter().try_fold(a, |a, arg| {
+                            let b = eval(arg)?;
+                            Some(Bounds::new(f(a.lo, b.lo), f(a.hi, b.hi)))
+                        })?
                     }
-                    "abs" => Bounds::new(
-                        if a.zero() {
-                            0.
+                    "limit" => {
+                        let (lo, hi) = (eval(&args[1])?, eval(&args[2])?);
+                        if lo.hi > hi.lo {
+                            return None;
+                        }
+                        Bounds::new(
+                            core::limit(a.lo, lo.lo, hi.lo)?,
+                            core::limit(a.hi, lo.hi, hi.hi)?,
+                        )
+                    }
+                    "!" | "not" => Bounds::bool(a.lo == 0. && a.hi == 0., a.zero()),
+                    "abs" => a.abs(),
+                    "hypot" => {
+                        let a = a.abs();
+                        let b = eval(&args[1])?.abs();
+                        Bounds::new(a.lo.hypot(b.lo), a.hi.hypot(b.hi))
+                    }
+                    "atan2" => {
+                        let b = eval(&args[1])?;
+                        if a.zero() && b.lo <= 0. && (a.lo != a.hi || b.lo != b.hi) {
+                            Bounds::new(-std::f64::consts::PI, std::f64::consts::PI)
                         } else {
-                            a.lo.abs().min(a.hi.abs())
-                        },
-                        a.lo.abs().max(a.hi.abs()),
-                    ),
-                    "sin" | "cos" => a.trig(name == "cos"),
-                    name => {
-                        let f = match name {
-                            "floor" => f64::floor,
-                            "int" => f64::trunc,
-                            "ceil" => f64::ceil,
-                            "sqrt" if a.lo >= 0. => f64::sqrt,
-                            "exp" => f64::exp,
-                            "ln" | "log" if a.lo > 0. => f64::ln,
-                            "tanh" => f64::tanh,
-                            _ => return None,
+                            Bounds::hull(a.lo.atan2(b.lo), a.lo.atan2(b.hi))
+                                .union(Bounds::hull(a.hi.atan2(b.lo), a.hi.atan2(b.hi)))
+                        }
+                    }
+                    "pwrs" => {
+                        let b = eval(&args[1])?;
+                        if a.zero() && b.lo <= 0. {
+                            return None;
+                        }
+                        let powers = |x: f64| {
+                            Bounds::hull(
+                                x.abs().powf(b.lo).copysign(x),
+                                x.abs().powf(b.hi).copysign(x),
+                            )
                         };
-                        Bounds::new(f(a.lo), f(a.hi))
+                        powers(a.lo).union(powers(a.hi))
+                    }
+                    "acos" if a.lo >= -1. && a.hi <= 1. => Bounds::new(a.hi.acos(), a.lo.acos()),
+                    "cosh" => {
+                        let b = Bounds::hull(a.lo.cosh(), a.hi.cosh());
+                        if a.zero() {
+                            b.union(Bounds::point(1.))
+                        } else {
+                            b
+                        }
+                    }
+                    "tan" if !a.trig(true).zero() => Bounds::new(a.lo.tan(), a.hi.tan()),
+                    "sin" | "cos" => a.trig(name == "cos"),
+                    "tan" if a.lo != a.hi => return None,
+                    "ln" | "log" | "log10" if a.lo <= 0. => return None,
+                    _ if args.len() == 1 => {
+                        let f = core::unary(name)?;
+                        let (lo, hi) = (f(a.lo), f(a.hi));
+                        if lo.is_nan() || hi.is_nan() {
+                            return None;
+                        }
+                        Bounds::hull(lo, hi)
+                    }
+                    _ => {
+                        let b = eval(&args[1])?;
+                        if a.lo != a.hi || b.lo != b.hi {
+                            return None;
+                        }
+                        Bounds::point(core::binary(name)?(a.lo, b.lo))
                     }
                 }
             }

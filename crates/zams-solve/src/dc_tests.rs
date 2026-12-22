@@ -541,7 +541,7 @@ fn dc_refactor_preserves_threshold_and_recovers_after_a_singular_stamp() -> Resu
         matrix,
         &Backend::Sparse,
         1,
-        &c.core.newton_plan,
+        &c.core.plans.newton_plan,
     )?;
     let solve = |w: &mut Workspace, diag, iter| {
         w.stamp(&c, 0., &[diag, 0.], eq);
@@ -3257,7 +3257,8 @@ fn bjt_multiplier_with_extracted_base_resistance() -> Result<()> {
         "{reference}"
     );
     let current = solve("m=2", 1)?;
-    assert!((current - reference).abs() < 1e-14);
+    // In ngspice-47, m=2 doubles junction GMIN and draws 3.326 pA more than area=2.
+    assert!((current - reference + 3.326e-12).abs() < 1e-14);
     assert_eq!(current.to_bits(), solve("m=2", 20)?.to_bits());
     Ok(())
 }

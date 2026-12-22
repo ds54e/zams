@@ -31,10 +31,23 @@ pub struct HbMismatchPoint {
     pub rms: f64,
     /// Magnitude, dB and phase standard deviations. Absent at DC and at a null.
     pub polar: Option<AcMismatchPolar>,
-    /// `20 log10 |X[h]/X[1]|` for h >= 2, absent if either coefficient vanishes.
+    /// `20 log10 |X[h]/X[1]|` for h >= 2, absent at zero output or an unresolved carrier.
     pub hd_dbc: Option<f64>,
     /// Standard deviation of hd_dbc, including shared carrier variation.
     pub sigma_dbc: Option<f64>,
+}
+
+impl HarmonicBalance {
+    /// Fundamental coefficient for distortion ratios, if distinguishable
+    /// from roundoff in the full AC spectrum of this differential output.
+    pub fn resolved_carrier(&self, output: (Node, Node)) -> Option<Z> {
+        let carrier = difference(self.harmonics.get(1)?, output);
+        let peak = self.harmonics[1..]
+            .iter()
+            .map(|band| difference(band, output).abs())
+            .fold(0., f64::max);
+        (carrier.abs() > 64. * f64::EPSILON * peak).then_some(carrier)
+    }
 }
 
 const DIODE_AXES: [&str; 5] = ["is", "vt", "cjo", "vj", "m"];
@@ -178,6 +191,7 @@ impl Circuit {
         {
             return Err(error("non-finite HB mismatch result"));
         }
+        let resolved = distortion && orbit.resolved_carrier(output).is_some();
         let carrier = if distortion {
             project_draws(&rows[indices[1]], draws)?
         } else {
@@ -202,7 +216,7 @@ impl Circuit {
                 statistics(output, &sensitivities, factor.as_ref())?;
             let mut hd_dbc = None;
             let mut sigma_dbc = None;
-            if h >= 2 && output != Z::default() && y(1) != Z::default() {
+            if h >= 2 && output != Z::default() && resolved {
                 let log = |z: Z| {
                     let scale = z.re.abs().max(z.im.abs());
                     scale.log10() + (z.re / scale).hypot(z.im / scale).log10()

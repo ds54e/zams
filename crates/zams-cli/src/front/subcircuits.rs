@@ -41,13 +41,25 @@ struct Cell<'a> {
     depth: usize,
 }
 
+// Follow declaration parents, innermost first, independent of call order.
+pub(crate) fn lexical_scopes<'a, T>(
+    scopes: &'a [T],
+    start: Option<usize>,
+    parent: impl Fn(&T) -> Option<usize> + 'a,
+) -> impl Iterator<Item = &'a T> {
+    std::iter::successors(start, move |&i| parent(&scopes[i])).map(|i| &scopes[i])
+}
+
 fn resolve_master(cells: &[Cell<'_>], scope: usize, name: &str) -> Option<usize> {
-    std::iter::successors(Some(scope), |&i| cells[i].parent)
-        .find_map(|i| cells[i].children.get(name).copied())
+    lexical_scopes(cells, Some(scope), |cell| cell.parent)
+        .find_map(|cell| cell.children.get(name).copied())
 }
 
 // Collect definitions before looking up calls, including forward references.
-fn index_calls(lines: &[SpiceLine]) -> Result<Option<Vec<Cell<'_>>>> {
+fn index_calls<'a>(
+    lines: &'a [SpiceLine],
+    mut devices: Option<&mut Vec<(usize, &'a SpiceLine)>>,
+) -> Result<Option<Vec<Cell<'a>>>> {
     if !lines
         .iter()
         .any(|l| split(&l.text).0.starts_with(['x', 'X']))
@@ -82,7 +94,7 @@ fn index_calls(lines: &[SpiceLine]) -> Result<Option<Vec<Cell<'_>>>> {
             scope = child;
         } else if cmd.eq_ignore_ascii_case(".ends") {
             scope = cells[scope].parent.unwrap_or(0);
-        } else if cmd.starts_with(['.', 'x', 'X']) {
+        } else if (devices.is_some() && scope != 0) || cmd.starts_with(['.', 'x', 'X']) {
             let selected = select_condition(&mut conditions, &lowercase(cmd), || {
                 // A .func declaration can shadow even a built-in function.
                 if scope != 0 || function_calls(args).any(|name| !name.is_empty()) {
@@ -93,13 +105,92 @@ fn index_calls(lines: &[SpiceLine]) -> Result<Option<Vec<Cell<'_>>>> {
                     .ok())
             })
             .map_err(|e| located(line, e))?;
-            if selected == Some(true) && cmd.starts_with(['x', 'X']) {
-                cells[scope].calls.push(line);
+            if selected == Some(true) {
+                if cmd.starts_with(['x', 'X']) {
+                    cells[scope].calls.push(line);
+                } else if let Some(output) = &mut devices {
+                    if !cmd.starts_with('.') || cmd.eq_ignore_ascii_case(".global") {
+                        output.push((scope, line));
+                    }
+                }
             }
         }
     }
 
     Ok(Some(cells))
+}
+
+#[derive(Default)]
+pub(crate) struct GlobalDevices<'a> {
+    pub devices: Vec<(usize, &'a SpiceLine)>,
+    pub hierarchy: ReferenceHierarchy,
+}
+
+// A global is visible in reachable definitions unless shadowed by a
+// formal. Visit each master once and keep its private nodes in its own
+// scope, even when it is instantiated many times.
+pub(crate) fn global_node_devices<'a>(
+    lines: &'a [SpiceLine],
+    node: &str,
+) -> Result<GlobalDevices<'a>> {
+    let declares = |line: &SpiceLine| {
+        let (cmd, args) = split(&line.text);
+        cmd.eq_ignore_ascii_case(".global")
+            && args
+                .split_whitespace()
+                .any(|name| name.eq_ignore_ascii_case(node))
+    };
+    if !lines.iter().any(declares) {
+        return Ok(GlobalDevices::default());
+    }
+    let mut devices = Vec::new();
+    let Some(cells) = index_calls(lines, Some(&mut devices))? else {
+        return Ok(GlobalDevices::default());
+    };
+    let mut hierarchy = ReferenceHierarchy {
+        calls: vec![HashMap::new(); cells.len()],
+    };
+    let mut pending = vec![0];
+    let mut visited = vec![false; cells.len()];
+    let mut visible = vec![false; cells.len()];
+    while let Some(scope) = pending.pop() {
+        if std::mem::replace(&mut visited[scope], true) {
+            continue;
+        }
+        if let Some(header) = cells[scope].opening {
+            let (_, ports, _) = subckt_header(split(&header.text).1)?;
+            if !ports.iter().any(|port| port == node) {
+                visible[scope] = true;
+            }
+        }
+        let calls = resolved_calls(&cells, scope)?;
+        pending.extend(calls.values().map(|&(target, _)| target));
+        hierarchy.calls[scope] = calls;
+    }
+    if !devices
+        .iter()
+        .any(|(scope, line)| visited[*scope] && declares(line))
+    {
+        return Ok(GlobalDevices::default());
+    }
+    devices.retain(|(scope, _)| visible[*scope]);
+    Ok(GlobalDevices { devices, hierarchy })
+}
+
+fn resolved_calls(cells: &[Cell<'_>], scope: usize) -> Result<HashMap<String, (usize, usize)>> {
+    let mut instances = HashMap::new();
+    for line in &cells[scope].calls {
+        let (cmd, args) = split(&line.text);
+        let (mut pos, _) = parse_header(args, lowercase, false)?;
+        if let Some(target) = pos
+            .pop()
+            .and_then(|name| resolve_master(cells, scope, &name))
+        {
+            let name = zams_solve::escape_spice_name(&lowercase(cmd)).into_owned();
+            instances.insert(name, (target, cells[target].parent.unwrap()));
+        }
+    }
+    Ok(instances)
 }
 
 // Each resolved call records both its target and the scope that owns the
@@ -112,26 +203,20 @@ pub(crate) struct ReferenceHierarchy {
 
 impl ReferenceHierarchy {
     pub(crate) fn new(lines: &[SpiceLine]) -> Result<Self> {
-        let Some(cells) = index_calls(lines)? else {
+        let Some(cells) = index_calls(lines, None)? else {
             return Ok(Self::default());
         };
-        let mut calls = Vec::with_capacity(cells.len());
-        for (scope, cell) in cells.iter().enumerate() {
-            let mut instances = HashMap::new();
-            for line in &cell.calls {
-                let (cmd, args) = split(&line.text);
-                let (mut pos, _) = parse_header(args, lowercase, false)?;
-                if let Some(target) = pos
-                    .pop()
-                    .and_then(|name| resolve_master(&cells, scope, &name))
-                {
-                    let name = zams_solve::escape_spice_name(&lowercase(cmd)).into_owned();
-                    instances.insert(name, (target, cells[target].parent.unwrap()));
-                }
-            }
-            calls.push(instances);
-        }
+        let calls = (0..cells.len())
+            .map(|scope| resolved_calls(&cells, scope))
+            .collect::<Result<_>>()?;
         Ok(Self { calls })
+    }
+
+    // Identify a qualified source without expanding every instance.
+    pub(crate) fn scope(&self, path: &str) -> Option<usize> {
+        path.split('.').try_fold(0, |scope, instance| {
+            Some(self.calls.get(scope)?.get(instance)?.0)
+        })
     }
 
     pub(crate) fn current(&self, name: &str) -> String {
@@ -179,7 +264,7 @@ impl ReferenceHierarchy {
 // Check reachable calls before either recursive elaborator starts expanding
 // instances. Leave instance-dependent guards and late binding to Expansion::render.
 pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
-    let Some(mut cells) = index_calls(lines)? else {
+    let Some(mut cells) = index_calls(lines, None)? else {
         return Ok(());
     };
     // Finish a definition once, even if many siblings share it. Only an
@@ -236,10 +321,8 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
     Ok(())
 }
 
-// A frame owns exactly one set of lexical parameters, functions and child
-// definitions. Its canonical master name therefore identifies the definition
-// even when a sibling caller shadows that name. Keep call-specific options
-// and the active include chain (cycle diagnostics) in the key.
+// Reuse a wrapper only within one calling scope. Calls through a sibling
+// share a declaring frame but can inherit different parameter values.
 #[derive(Hash, PartialEq, Eq)]
 struct WrapperKey {
     master: String,
@@ -293,6 +376,8 @@ impl Expansion<'_> {
         definition: &mut Vec<SpiceLine>,
     ) -> Result<Option<f64>> {
         if self.model_cache.is_none()
+            || scope.path.rsplit_once('.').map_or("", |(parent, _)| parent)
+                != outer.last().unwrap().scope.path
             || !scope.view_path.is_empty()
             || self.pins.is_some()
             || !scope.alter_targets.is_empty()
@@ -452,7 +537,7 @@ mod tests {
             check_error(
                 &format!(".subckt cell p width=1\nIp p 0 PuLsE(0 1 0 1 1 {{width}} 4)\n.ends\n{prefix}Xok n cell\nXbad n cell width=-1{end}"),
                 3,
-                "invalid independent source xbad.ip (PULSE): pulse width (PW) must be nonnegative and must not exceed the period (PER)",
+                "invalid independent source xbad.ip (PULSE): pulse width (PW) must be nonnegative",
             )?;
         }
         Ok(())

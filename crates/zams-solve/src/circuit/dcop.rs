@@ -9,6 +9,7 @@ struct Key {
     parameters: u64,
     temperature: u64,
     gmin: u64,
+    source_scale: u64,
     tolerances: [u64; 3],
     time: u64,
     native_sweep: bool,
@@ -61,6 +62,7 @@ impl Key {
             parameters: params.0,
             temperature: c.core.temperature.to_bits(),
             gmin: c.core.gmin.to_bits(),
+            source_scale: terms.alpha.to_bits(),
             tolerances: c.core.tolerances.map(f64::to_bits),
             time: t.to_bits(),
             context: context.clone(),
@@ -212,7 +214,11 @@ impl DcopCache {
         terms.cold_init = true;
         // Use the same lookup as implicit solves, even if the caller
         // already attached a cache. The shallow copy shares the workspace.
-        let mut copy = c.clone();
+        let mut copy = if c.run_inputs.is_some() {
+            c.analysis_start()?
+        } else {
+            c.clone()
+        };
         self.attach(&mut copy);
         copy.dc_op_with_terms(t, &c.core.init, backend, terms)
     }

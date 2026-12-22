@@ -109,16 +109,11 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
         if device_header(&words, cells).is_some() {
             return None;
         }
-        match words.as_slice() {
-            ["parameters" | "model" | "subckt" | "ends" | "global", ..] => return None,
-            [_, pins, "tf", ..] if pins.starts_with('(') => "tf",
-            [_, "tf", rest @ ..] if Params::read(rest).is_ok() => "tf",
-            words if let Some(i) = super::front::frequency_analysis(words) => words[i],
-            w if let Some(i) = super::dcmatch::keyword(w) => w[i],
-            [_, "envlp", ..] => return Some("envlp"),
-            [_, kind @ ("dc" | "op" | "tran" | "hb" | "pac" | "sens"), ..] => kind,
-            _ => return None,
+        let kind = native_analysis(&words)?;
+        if kind == "envlp" {
+            return Some("envlp");
         }
+        kind
     };
     if kind.eq_ignore_ascii_case("op") {
         return Some("dc");
@@ -134,6 +129,19 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
         } else {
             kind == *k
         }
+    })
+}
+
+pub(super) fn native_analysis<'a>(words: &[&'a str]) -> Option<&'a str> {
+    Some(match words {
+        ["parameters" | "model" | "subckt" | "ends" | "global", ..] => return None,
+        [_, pins, "tf", ..] if pins.starts_with('(') => "tf",
+        [_, "tf", rest @ ..] if Params::read(rest).is_ok() => "tf",
+        words if let Some(i) = super::front::frequency_analysis(words) => words[i],
+        w if let Some(i) = super::dcmatch::keyword(w) => w[i],
+        [_, "envlp", ..] => "envlp",
+        [_, kind @ ("dc" | "op" | "tran" | "hb" | "pac" | "sens"), ..] => kind,
+        _ => return None,
     })
 }
 
@@ -170,6 +178,64 @@ impl EpochScope {
         }
         Ok(top && (is_four(line) || analysis(line, &self.cells).is_some()))
     }
+}
+
+// Select exactly one declaration and its enclosing sweep. Keep declarations
+// and device cards in lexical order, including ones from selected sections.
+pub(super) fn batch_analyses(
+    lines: &[Line],
+    mut emit: impl FnMut(crate::cards::Analysis, &'static str, Vec<Line>) -> Result<()>,
+) -> Result<()> {
+    use crate::cards::Directive;
+    let mut scope = EpochScope {
+        cells: top_masters(lines)?,
+        ..Default::default()
+    };
+    let mut common = Vec::new();
+    let mut selected = Vec::new();
+    let mut opening = None;
+    for (i, line) in lines.iter().enumerate() {
+        let inside = scope.sweep.is_some();
+        let card = scope.take_analysis(line)?;
+        common.push(!card);
+        if !card {
+            continue;
+        }
+        if !inside && scope.sweep.is_some() {
+            opening = Some(i);
+        } else if inside && scope.sweep.is_none() {
+            opening = None;
+        } else if let Some(kind) = analysis(line, &scope.cells) {
+            // Match analyses have their own CLI commands. Keep them out
+            // of the ordinary AC/DC batch, including its shared cards.
+            if matches!(kind, "acmatch" | "dcmatch" | "hbmatch") {
+                continue;
+            }
+            let Directive::Execute(run) = Directive::parse(kind) else {
+                return Err(format!(
+                    "{}: unsupported batch analysis {kind}, run separately",
+                    line.origin
+                )
+                .into());
+            };
+            selected.push((i, opening, kind, run));
+        }
+    }
+    if let Some((open, _)) = scope.sweep {
+        return Err(format!("{open}: missing closing brace for sweep").into());
+    }
+    for (i, opening, kind, run) in selected {
+        let closing = opening
+            .and_then(|_| (i + 1..lines.len()).find(|&j| !lines[j].spice && lines[j].text == "}"));
+        let selected = lines
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| common[*j] || *j == i || Some(*j) == opening || Some(*j) == closing)
+            .map(|(_, l)| l.clone())
+            .collect();
+        emit(run, kind, selected)?;
+    }
+    Ok(())
 }
 
 pub(super) fn epochs(
@@ -411,11 +477,8 @@ fn model_type(kind: &str, params: &[&str]) -> Result<String> {
     if kind != "osdi" {
         return Ok(kind.to_ascii_lowercase());
     }
-    let params = Params::read(params)?;
-    let descriptor = params
-        .0
-        .get("model")
-        .or_else(|| params.0.get("module"))
+    let descriptor = Params::read(params)?
+        .osdi_descriptor()
         .ok_or("missing OSDI descriptor")?;
     Ok(format!(
         "osdi {}",

@@ -25,7 +25,17 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 17);
+    assert_eq!(seen.len(), 18);
+    assert!(seen.contains("compat"));
+    assert!(seen.contains("why") && seen.contains("wave"));
+    assert!(help.contains("wave summary") && help.contains("--live --json"));
+    let snapshot = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli-help.txt");
+    let transcript = std::fs::read_to_string(snapshot).unwrap();
+    let (_, topic) = transcript
+        .split_once("=== zams --help (exit=0) ===\n")
+        .unwrap();
+    let (saved, _) = topic.split_once("\n=== ").unwrap();
+    assert_eq!(help, saved);
     assert!(seen.contains("mismatch") && seen.contains("demo"));
     for internal in ["hb", "compile", "tran"] {
         assert!(!seen.contains(internal));
@@ -33,6 +43,18 @@ fn help_groups_the_commands_in_six_domains() {
     }
     assert_eq!(success(&["tran", "--help"]), success(&["sim", "--help"]));
     assert_eq!(help, success(&["-h"]));
+}
+
+#[test]
+fn help_describes_compat_summary_and_live_json() {
+    assert!(success(&["compat", "--help"]).contains("compat DECK [--json]"));
+    let wave = success(&["wave", "--help"]);
+    assert_eq!(wave, success(&["wave", "summary", "--help"]));
+    assert!(wave.contains(
+        "summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]"
+    ));
+    let why = success(&["why", "--live", "--json", "--help"]);
+    assert!(why.contains("zams.why/1") && why.contains("--format json"));
 }
 
 #[test]
@@ -65,7 +87,7 @@ fn removed_commands_and_aliases_are_unknown() {
         assert!(failure(&[cmd, "--help"]).contains(&format!("unknown subcommand {cmd:?}")));
     }
     assert!(!success(&["pvt", "--help"]).contains("upset"));
-    assert!(failure(&["pvt", "upset", "--help"]).contains("pvt requires sim or pss"));
+    assert!(failure(&["pvt", "upset", "--help"]).contains("pvt requires sim, mc or pss"));
 }
 
 #[test]

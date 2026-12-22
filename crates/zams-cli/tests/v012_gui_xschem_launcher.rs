@@ -150,8 +150,8 @@ fn run_transient(mut command: Command) {
     let (values, tail) = raw[offset + marker.len()..].as_chunks::<8>();
     let (samples, extra) = values.as_chunks::<3>();
     assert!(tail.is_empty() && extra.is_empty());
-    assert_eq!(samples.len(), 500);
-    let [_, _, out] = samples[49];
+    assert_eq!(samples.len(), 501);
+    let [_, _, out] = samples[50];
     let at_tau = f64::from_le_bytes(out);
     assert!((0.62..0.64).contains(&at_tau), "{at_tau}");
 }

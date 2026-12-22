@@ -120,7 +120,13 @@ impl Circuit {
             sort_roots(&mut result.zeros);
             let log_gain = numerator.log_abs - denominator.log_abs;
             let sign = numerator.sign * denominator.sign;
-            let gain = sign * log_gain.exp();
+            // For a constant transfer the determinant ratio is the result.
+            // Avoid a lossy log/exp round trip when both products fit.
+            let constant = result.poles.is_empty() && result.zeros.is_empty();
+            let gain = match (numerator.product, denominator.product) {
+                (Some(n), Some(d)) if constant => sign * (n / d),
+                _ => sign * log_gain.exp(),
+            };
             result.gain = (gain.is_finite() && gain != 0.).then_some(gain);
 
             let grid = result.check_grid();
@@ -129,7 +135,11 @@ impl Circuit {
             let mut worst = 0_f64;
             for point in xf.points {
                 let s = Z::new(0., TAU * point.frequency_hz);
-                let actual = result.evaluate(s, sign, log_gain);
+                let actual = if constant {
+                    Z::new(gain, 0.)
+                } else {
+                    result.evaluate(s, sign, log_gain)
+                };
                 let reference = point.gains[index];
                 if reference == Z::default() {
                     return Err(error(format!(
@@ -294,12 +304,14 @@ fn pencil(matrix: FrozenMatrix) -> Result<Vec<Row>> {
 struct Leading {
     sign: f64,
     log_abs: f64,
+    product: Option<f64>,
 }
 
 impl Leading {
     fn multiply(&mut self, value: f64) {
         self.sign *= value.signum();
         self.log_abs += value.abs().ln();
+        self.product = self.product.map(|p| p * value.abs()).filter(|p| p.is_normal());
     }
 }
 
@@ -362,6 +374,7 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Resul
     let mut lead = Leading {
         sign: 1.,
         log_abs: 0.,
+        product: Some(1.),
     };
     loop {
         while let Some(i) = rows.iter().position(|r| r.c.is_empty()) {

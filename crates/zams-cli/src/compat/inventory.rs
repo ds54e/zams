@@ -1,0 +1,364 @@
+//! Static checks for cards that may never reach instance elaboration.
+use super::{front, split, Card};
+use crate::{deck::Probe, expr::Expr, probe_core::Signal, Result};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+struct Scope {
+    parent: usize,
+    models: BTreeSet<String>,
+    parameters: BTreeSet<String>,
+    cells: BTreeSet<String>,
+    terminals: BTreeSet<String>,
+    devices: BTreeSet<String>,
+}
+
+impl Scope {
+    fn collect_parameters(&mut self, args: &str) {
+        if let Ok(fields) = front::comma_fields(args) {
+            self.parameters.extend(
+                front::parameters::assignment_keys(&fields)
+                    .map(|(_, key)| key.to_ascii_lowercase()),
+            );
+        }
+    }
+}
+
+pub(super) struct Declarations {
+    scopes: Vec<Scope>,
+    pub scope_at: Vec<usize>,
+    guarded: Vec<bool>,
+}
+
+impl Declarations {
+    // Collect forward references without exposing declarations in sibling cells.
+    pub fn new(cards: &[Card]) -> Self {
+        let mut scopes = vec![Scope::default()];
+        let mut scope_at = Vec::with_capacity(cards.len());
+        let mut scope = 0;
+        let mut depth = 0usize;
+        let mut guarded = Vec::with_capacity(cards.len());
+        for card in cards {
+            scope_at.push(scope);
+            guarded.push(depth > 0);
+            let (mut cmd, mut args) = split(&card.line.text);
+            if !card.spice && cmd == "inline" {
+                (cmd, args) = split(args);
+            }
+            let name = split(args).0.to_ascii_lowercase();
+            match (card.spice, cmd.to_ascii_lowercase().as_str()) {
+                (true, ".if") => depth += 1,
+                (true, ".endif") => depth = depth.saturating_sub(1),
+                (true, ".param" | ".params") => scopes[scope].collect_parameters(args),
+                (true, ".step") => {
+                    if let Some(name) = front::step_name(args) {
+                        scopes[scope].parameters.insert(name.to_ascii_lowercase());
+                    }
+                }
+                (true, ".global") | (false, "global") => scopes[0]
+                    .terminals
+                    .extend(args.split_whitespace().map(str::to_ascii_lowercase)),
+                (true, ".subckt") | (false, "subckt") => {
+                    scopes[scope].cells.insert(name);
+                    scopes.push(Scope {
+                        parent: scope,
+                        ..Default::default()
+                    });
+                    scope = scopes.len() - 1;
+                    scopes[scope].collect_parameters(args);
+                    scopes[scope].terminals.extend(
+                        split(args)
+                            .1
+                            .split_whitespace()
+                            .flat_map(front::terminal_fields)
+                            .map(str::to_ascii_lowercase),
+                    );
+                }
+                (true, ".ends") | (false, "ends") => scope = scopes[scope].parent,
+                (true, ".model") | (false, "model") => {
+                    if let Some(base) = front::mos_family(&name) {
+                        scopes[scope].models.insert(base.into());
+                    }
+                    scopes[scope].models.insert(name);
+                }
+                (true, cmd) if !cmd.starts_with('.') => {
+                    scopes[scope].devices.insert(cmd.into());
+                    // Before specialization, a positional field may denote a
+                    // terminal or a model. Only reject provably absent names.
+                    let fields = front::tokens(args).unwrap_or_default();
+                    let (pos, _) = front::parameters::split_assignments(&fields);
+                    scopes[scope].terminals.extend(
+                        pos.iter()
+                            .flat_map(|s| front::terminal_fields(s))
+                            .map(str::to_ascii_lowercase),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Self {
+            scopes,
+            scope_at,
+            guarded,
+        }
+    }
+
+    // Dormant scopes have no bound circuit. Check direct local names here
+    // and leave hierarchical paths to the normal per-instance resolver.
+    pub fn check_references(&self, index: usize, cmd: &str, args: &str) -> Result<()> {
+        let scope = self.scope_at[index];
+        if scope == 0 && !self.guarded[index] {
+            return Ok(());
+        }
+        let local = &self.scopes[scope];
+        let node = |name: &str| -> Result<()> {
+            if !matches!(name, "0" | "gnd")
+                && !name.contains('.')
+                && !local.terminals.contains(name)
+                && !self.scopes[0].terminals.contains(name)
+            {
+                return Err(format!("unknown {cmd} node {name}").into());
+            }
+            Ok(())
+        };
+        let analysis = split(args).0.to_ascii_lowercase();
+        for label in front::tokens(args)? {
+            if !Signal::supports(label, &analysis) {
+                continue;
+            }
+            let signal = Signal::parse(
+                label,
+                &analysis,
+                &str::to_ascii_lowercase,
+                &str::to_ascii_lowercase,
+            )?;
+            match &signal.probe {
+                Probe::Voltage(name) => node(name)?,
+                Probe::Current(name) if !name.contains('.') && !local.devices.contains(name) => {
+                    return Err(format!("unknown {cmd} branch {name}").into())
+                }
+                _ => (),
+            }
+            if let Some(name) = signal.negative {
+                node(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn known(&self, scope: usize, name: &str, cell: bool) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.visible(scope, |s| {
+            s.models.contains(&name) || (cell && s.cells.contains(&name))
+        })
+    }
+
+    fn visible(&self, mut scope: usize, matches: impl Fn(&Scope) -> bool) -> bool {
+        loop {
+            let here = &self.scopes[scope];
+            if matches(here) {
+                return true;
+            }
+            if scope == 0 {
+                return false;
+            }
+            scope = here.parent;
+        }
+    }
+
+    fn passive_model<'a>(
+        &self,
+        scope: usize,
+        kind: u8,
+        values: &[&'a str],
+        assignments: &[&str],
+    ) -> Option<&'a str> {
+        // With a single positional value, geometry or a named nominal
+        // selects the model form even if a parameter shares its name.
+        let model_only = front::parameters::assignment_keys(assignments).any(|(_, key)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "l" | "w" | "scale" | "r" | "c" | "cap"
+            )
+        });
+        let candidate = |value: &str| {
+            let name = value.to_ascii_lowercase();
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+                && !matches!(name.as_str(), "pi" | "temper" | "time" | "table")
+                && !self.visible(scope, |s| s.parameters.contains(&name))
+        };
+        match values {
+            [name] if model_only || candidate(name) => Some(name),
+            // Both allow a nominal before the model. C also accepts it after.
+            [first, second]
+                if kind == b'c'
+                    && (self.known(scope, first, false)
+                        || (!self.known(scope, second, false) && candidate(first))) =>
+            {
+                Some(first)
+            }
+            [_, name] if candidate(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn check(&self, index: usize, card: &Card, ltspice: bool) -> Result<()> {
+        let (cmd, args) = split(&card.line.text);
+        let scope = self.scope_at[index];
+        if !card.spice {
+            return crate::spectre::check_master(&card.line.text, |name| {
+                self.known(scope, name, true)
+            });
+        }
+        let cmd = cmd.to_ascii_lowercase();
+        let Some(&kind) = cmd.as_bytes().first() else {
+            return Ok(());
+        };
+        let scoped = scope != 0 || self.guarded[index];
+        match kind {
+            b'r' | b'c' if ltspice || scoped => {}
+            b'l' if ltspice => {}
+            b'd' | b'm' | b'n' | b'q' | b's' | b'w' | b'o' | b'x' => {}
+            b'b' | b'c' | b'e' | b'f' | b'g' | b'h' | b'i' | b'k' | b'l' | b'p' | b'r' | b't'
+            | b'v' | b'y' => return Ok(()),
+            _ if !kind.is_ascii_alphabetic() => return Ok(()),
+            _ => return Err(format!("unsupported element {cmd}").into()),
+        }
+        let fields = front::tokens(args)?;
+        let (pos, assignments) = front::parameters::split_assignments(&fields);
+        let pos = match pos {
+            [rest @ .., last] if last.eq_ignore_ascii_case("params:") => rest,
+            _ => pos,
+        };
+        let pins = if pos.first().is_some_and(|s| s.starts_with('(')) {
+            1
+        } else {
+            2
+        };
+        if ltspice && matches!(kind, b'r' | b'c' | b'l') {
+            let key = match kind {
+                b'r' => "R",
+                b'c' => "Q",
+                _ => "flux",
+            };
+            front::visit_assignments(assignments, |name, rhs| {
+                if name.eq_ignore_ascii_case(key) {
+                    ltspice_law(key, &rhs.join(" "))?;
+                }
+                Ok(())
+            })?;
+        }
+        let model = match kind {
+            b'r' | b'c' if scoped => pos
+                .get(pins..)
+                .and_then(|values| self.passive_model(scope, kind, values, assignments)),
+            b'r' | b'c' | b'l' => None,
+            b'd' => pos.get(pins).copied(),
+            b's' => pos.get(if pins == 1 { 1 } else { 4 }).copied(),
+            b'w' => fields
+                .windows(3)
+                .find_map(|w| {
+                    (w[0].eq_ignore_ascii_case("rlgcmodel") && w[1] == "=")
+                        .then_some(w[2].trim_matches(['\'', '"']))
+                })
+                .or_else(|| pos.get(pins + 1).copied()),
+            b'q' => {
+                let first = if pins == 1 { 1 } else { 3 };
+                pos.get(first)
+                    .filter(|name| self.known(scope, name, false))
+                    .or_else(|| pos.get(first + 1))
+                    .or_else(|| pos.get(first))
+                    .copied()
+            }
+            _ => pos.last().copied(),
+        };
+        if let Some(name) = model {
+            if !self.known(scope, name, kind == b'x') {
+                let what = if kind == b'x' {
+                    "subcircuit or model"
+                } else {
+                    "model"
+                };
+                return Err(format!("unknown {what} {name} in {cmd}").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn ltspice_expressions(cmd: &str, mut args: &str) -> Result<()> {
+    match cmd {
+        ".func" => {
+            let (_, body) = args.split_once(')').ok_or("missing ')' in .func")?;
+            return ltspice_law(cmd, body);
+        }
+        ".param" | ".params" => return ltspice_law(cmd, args),
+        _ if cmd.starts_with('b') => {
+            return ltspice_law("B-source", crate::cards::positional_pair(args).2)
+        }
+        _ if cmd.starts_with(['e', 'g']) => {
+            if let Some(rhs) = crate::devices::eg_value(crate::cards::positional_pair(args).2) {
+                return ltspice_law(cmd, rhs);
+            }
+        }
+        _ => {}
+    }
+    // Check each braced value independently, leaving names and filenames alone.
+    while let Some(start) = args.find(['{', '"']) {
+        args = &args[start..];
+        let Some(end) = front::group_end(args) else {
+            break;
+        };
+        if args.starts_with('{') {
+            ltspice_law(cmd, &args[..end])?;
+        }
+        args = &args[end..];
+    }
+    Ok(())
+}
+
+fn ltspice_law(context: &str, law: &str) -> Result<()> {
+    if law.contains('^') {
+        return Err(
+            format!("LTspice {context} ^ means Boolean XOR, Zams interprets it as power").into(),
+        );
+    }
+    // Inspect each predicate before expansion. The branches may themselves
+    // call user-defined functions that the scalar parser cannot bind yet.
+    for (name, rest) in front::function_sites(law) {
+        if !name.eq_ignore_ascii_case("if") {
+            continue;
+        }
+        let (args, _) = front::function_arguments(name, rest)?;
+        let [condition, _, _] = args.as_slice() else {
+            return Err("expected if(condition,yes,no)".into());
+        };
+        if !unambiguous_condition(condition)? {
+            return Err(format!("LTspice {context} if(x,a,b) tests x > 0.5, Zams tests x != 0. Use an explicit comparison").into());
+        }
+    }
+    Ok(())
+}
+
+// A call is an opaque operand until .func expansion. Keep its name and
+// skip its arguments so the parser can still recognize e.g. f(x) > 0.5.
+// The outer scan checks nested if calls independently.
+fn unambiguous_condition(mut condition: &str) -> Result<bool> {
+    let mut expression = String::new();
+    while let Some((name, args)) =
+        front::function_sites(condition).find(|(name, _)| !name.is_empty())
+    {
+        let open = condition.len() - args.len() - 1;
+        expression.push_str(&condition[..open]);
+        condition = front::function_arguments(name, args)?.1;
+    }
+    expression.push_str(condition);
+    Ok(match Expr::parse(&expression)? {
+        Expr::Op(op, ..) => crate::expr::is_comparison(&op),
+        Expr::Number(x) => x == 0. || x > 0.5,
+        _ => false,
+    })
+}

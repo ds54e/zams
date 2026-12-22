@@ -343,7 +343,7 @@ pub(crate) fn bind(config: &mut Config, path: String, name: &str) -> Result<()> 
     config.insert_view(path, view)
 }
 
-fn bind_project(
+pub(crate) fn bind_project(
     config: &mut Config,
     path: &str,
     name: &str,
@@ -469,7 +469,7 @@ fn amsd(mut config: Config, src: &str, tokens: &[zams_vams::Token], dir: &Path) 
                 statement
             };
             if body.windows(2).any(extended) {
-                extended_statement(&mut config, src, body, dir)
+                crate::spectre::amsd::parse_statement(src, body, &mut config, Some(dir))
                     .map_err(|e| format!("amsd {}: {e}", body[0].span))?;
             } else {
                 ordinary.extend_from_slice(statement);
@@ -478,83 +478,6 @@ fn amsd(mut config: Config, src: &str, tokens: &[zams_vams::Token], dir: &Path) 
     }
     ordinary.extend_from_slice(&tokens[end..]);
     parse(config, src, &ordinary)
-}
-
-fn extended_statement(
-    config: &mut Config,
-    src: &str,
-    statement: &[zams_vams::Token],
-    dir: &Path,
-) -> Result<()> {
-    let raw = |t: &zams_vams::Token| &src[t.span.start..t.span.end];
-    let kind = raw(&statement[0]);
-    let mut rest = &statement[1..];
-    let mut fields = BTreeMap::new();
-    while !rest.is_empty() {
-        let [key, eq, value, tail @ ..] = rest else {
-            return Err(format!("expected key=value in {kind}").into());
-        };
-        if eq.kind != TokenKind::Eq || value.kind == TokenKind::Eq {
-            return Err(format!("expected key=value for {}", raw(key)).into());
-        }
-        let key = match raw(key) {
-            "scope" | "instance" => "inst",
-            "use" if kind == "config" => "view",
-            k => k,
-        };
-        rest = tail;
-        let mut end = value.span.end;
-        while let [part, tail @ ..] = rest {
-            if part.span.start != end {
-                break;
-            }
-            if part.kind == TokenKind::Eq {
-                return Err(format!("expected value for {key}").into());
-            }
-            end = part.span.end;
-            rest = tail;
-        }
-        let text = match &value.kind {
-            TokenKind::StringLit(s) if end == value.span.end => s.as_str(),
-            _ => &src[value.span.start..end],
-        };
-        if fields.insert(key, text).is_some() {
-            return Err(format!("duplicate {key}").into());
-        }
-    }
-    let scope = fields.remove("inst");
-    match kind {
-        "config" => {
-            let path = scope.ok_or("config requires inst")?;
-            let project = fields.remove("project");
-            let top = fields.remove("top");
-            let view = fields
-                .remove("view")
-                .or(project.map(|_| "veryl"))
-                .ok_or_else(|| format!("config requires view for {path}"))?;
-            if let Some(fallback) = fields.remove("fallback") {
-                config.set_fallback(path, fallback)?;
-            }
-            if let Some(key) = fields.keys().next() {
-                return Err(format!("unknown config field {key} for {path}").into());
-            }
-            bind_project(config, path, view, project, top, dir)
-        }
-        "ie" => {
-            let path = scope.unwrap_or("*");
-            if path != "*" {
-                instance_path(path)?;
-            }
-            let mut card = Overrides {
-                span: Some(statement[0].span),
-                ..Default::default()
-            };
-            card.library_fields(fields, dir)
-                .map_err(|e| format!("IE card {path}: {e}"))?;
-            config.insert_ie(path, card)
-        }
-        _ => Err(format!("unsupported amsd statement {kind}").into()),
-    }
 }
 
 fn amsd_scalar(key: &str, value: &str) -> Result<f64> {
@@ -584,7 +507,11 @@ fn has_cross_guard(stmt: &AnalogStmt) -> bool {
 }
 
 impl Overrides {
-    fn library_fields(&mut self, mut fields: BTreeMap<&str, &str>, dir: &Path) -> Result<()> {
+    pub(crate) fn library_fields(
+        &mut self,
+        mut fields: BTreeMap<&str, &str>,
+        dir: &Path,
+    ) -> Result<()> {
         match (fields.remove("source"), fields.remove("connectmodule")) {
             (None, None) => {}
             (Some(file), Some(name)) if !file.trim().is_empty() && !name.is_empty() => {

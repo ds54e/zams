@@ -144,14 +144,14 @@ impl EqualPoint {
         let fund_delta = fund - last.powers[side]?;
         let im3 = self.powers[side + 2]?;
         let last_im3 = last.powers[side + 2]?;
-        let intercept = self.pin + (fund - im3) / 2.;
-        let previous = last.pin + (last.powers[side]? - last_im3) / 2.;
+        // Intersect the cubic IM3 line with the small-signal gain line.
+        // Even a pure cubic compresses the measured two-tone fundamental.
+        let intercept = self.pin + (self.pin + gain - im3) / 2.;
         ((fund - self.pin - gain).abs() <= 0.05
             && (last.powers[side]? - last.pin - gain).abs() <= 0.05
             && cubic_slope(self.pin, last.pin, im3, last_im3)
-            && (fund_delta / step - 1.).abs() <= 0.1
-            && (intercept - previous).abs() <= 0.05)
-            .then_some((intercept, intercept + fund - self.pin))
+            && (fund_delta / step - 1.).abs() <= 0.1)
+            .then_some((intercept, intercept + gain))
     }
 }
 

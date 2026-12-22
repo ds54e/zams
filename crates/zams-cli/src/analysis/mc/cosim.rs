@@ -252,9 +252,7 @@ fn grid(
             flags,
             include_dirs,
             &deck_flags,
-            |island, path, map, _, needs_probe| {
-                let (cards, rc) =
-                    crate::deck::load_cosim_inputs(path, &deck_flags, false, Some("tran"))?;
+            |island, (cards, rc), map, needs_probe| {
                 let config = cards.cosim_config.clone();
                 let probe = if needs_probe {
                     DeckPlan::new(&cards, &deck_flags, rc.clone())

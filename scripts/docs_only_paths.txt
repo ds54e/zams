@@ -7,10 +7,13 @@ crates/zams-cli/examples/README.md
 docs/analyses.md
 docs/benchmarks.md
 docs/cli.md
+docs/contract-v1.md
 docs/cosim.md
 docs/integrations.md
 docs/limits.md
+docs/linux-release.md
 docs/netlists.md
 docs/pdk.md
 docs/provenance.md
 docs/roadmap.md
+docs/schemas.md

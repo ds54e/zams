@@ -2626,11 +2626,24 @@ i1 (in) stage";
     );
     for deck in [
         format!("{stage}\n{body}\n{card}"),
-        format!("{stage}\n{body}\nload (i1.mid 0) resistor r=1k\n{card}"),
+        format!("{stage}\n{body}\nload (literal.mid 0) resistor r=1k\n{card}"),
         format!("{stage}\nsubckt wrap (in)\n{body}\n{card}\nends\nx (a) wrap"),
     ] {
         assert_eq!(deterministic("pz", &deck, &[]), reference);
     }
+    // A physical load on i1.mid doubles the pole frequency.
+    let loaded = format!("{stage}\n{body}\nload (i1.mid 0) resistor r=1k\n{card}");
+    let pole = deterministic("pz", &loaded, &[]);
+    let real: f64 = pole
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((real + 2000.).abs() < 1e-8, "{pole}");
 }
 
 #[test]
@@ -3824,17 +3837,24 @@ ends divider
 drive (in 0) vsource dc=1
 stage (in) divider";
     let card = "gain (stage.mid 0) xf freq=1k";
-    for extra in ["", "load (stage.mid 0) resistor r=1k"] {
+    for extra in [
+        "",
+        "load (stage.mid 0) resistor r=1k\nother (literal.mid 0) resistor r=1k",
+    ] {
+        let gain = if extra.is_empty() { 0.5 } else { 1. / 3. };
         let deck = format!("{circuit}\n{extra}\n{card}\ng (stage.mid 0) tf iprobe=drive");
         let tf = success(run("tf", &deck, &[]));
-        assert!(tf.contains("\n0.5,"), "{tf}");
+        assert!(tf.contains(&format!("\n{gain},")), "{tf}");
         let expected = success(run("xf", &deck, &["--probe", "v(stage.mid)"]));
-        assert!(expected.contains("\"V/V\",0.5,0,"), "{expected}");
+        assert!(
+            expected.contains(&format!("\"V/V\",{gain},0,")),
+            "{expected}"
+        );
         assert_eq!(success(run("xf", &deck, &[])), expected);
         let named = deck.replace(card, "gain xf output=v(stage.mid) freq=1k");
         assert_eq!(success(run("xf", &named, &[])), expected);
         if !extra.is_empty() {
-            let literal = deck.replace(card, "gain (stage%2emid 0) xf freq=1k");
+            let literal = deck.replace(card, "gain (literal%2emid 0) xf freq=1k");
             let xf = success(run("xf", &literal, &[]));
             assert!(xf.contains("\"V/V\",0,0,"), "{xf}");
         }

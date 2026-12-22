@@ -323,7 +323,9 @@ fn chain_rollback(depth: usize, sparse_lu_mode: SparseLuMode) -> Result<((u64, u
     adapter.step_to(end)?;
     adapter.seal_at(SvTick(1000), end)?;
     let b = adapter.bridge();
-    let (factor, refactor) = c.sparse_calls();
+    // Fresh runs own their factorization history, including rollback work.
+    assert_eq!(c.sparse_calls(), (0, 0));
+    let (factor, refactor) = b.simulator().circuit.sparse_calls();
     let (trajectory, events) = (b.committed_trajectory_hash(), b.event_hash());
     println!("nonlinear rollback {sparse_lu_mode:?} depth={depth} factor_calls={factor} refactor_calls={refactor} trajectory={trajectory:016x} events={events:016x}");
     assert!(

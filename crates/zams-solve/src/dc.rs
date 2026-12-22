@@ -191,7 +191,8 @@ impl Leaf {
         }
         // Reuse the DC graph before peeling changes the degrees. Capacitive
         // taps are open, and source, control and device pins are protected.
-        core.series_gmin
+        core.plans
+            .series_gmin
             .get_or_init(|| series_shunts(core, &protected, &degree, &edge_xor));
         let mut ready: BinaryHeap<_> = (0..pattern.dim())
             .filter(|&i| !protected[i] && degree[i] == 1)
@@ -885,7 +886,14 @@ impl Circuit {
         let mut sample = |v: &[f64], flow: &mut FlowScratch| -> Result<()> {
             if let (Some(n), Some(p)) = (&mut w.native, arenas.as_deref_mut()) {
                 p.restore(sample_history)?;
-                n.eval_locked(time, v, DC_MODE, self.core.gmin, false, p)?;
+                n.eval_locked(
+                    time,
+                    v,
+                    DC_MODE.with_sources(terms),
+                    self.core.gmin,
+                    false,
+                    p,
+                )?;
             }
             self.physical_flow_into(time, v, terms, false, w.native.as_ref(), None, flow);
             Ok(())
@@ -969,7 +977,11 @@ impl Circuit {
     }
 
     fn use_series_gmin(&self) -> bool {
-        self.core.series_gmin.get().is_some_and(Option::is_some)
+        self.core
+            .plans
+            .series_gmin
+            .get()
+            .is_some_and(Option::is_some)
             && self.core.shorts.is_empty()
             && self.switches.is_empty()
             && self.drivers.is_empty()
@@ -980,6 +992,7 @@ impl Circuit {
 
     fn dc_blocks(&self) -> Result<&Blocks> {
         self.core
+            .plans
             .dc_blocks
             .get()
             .ok_or_else(|| error("no nonlinear DC blocks"))?
@@ -1117,6 +1130,33 @@ impl Circuit {
         Ok(None)
     }
 
+    /// Name floating DC components without factoring the matrix. During
+    /// startup the independent IC clamps also establish DC references.
+    pub fn dc_path_witness(&self, initial: bool) -> Option<String> {
+        let mut sets = circuit_components::Components::new(0);
+        if initial {
+            let active = self.initial_dc_clamps().ok().flatten();
+            self.initial_dc_components(active.as_deref().unwrap_or(&self.core.ic_nodes), &mut sets);
+        } else {
+            self.dc_voltage_components(false, None, &mut sets);
+        }
+        self.unreferenced_names(&mut sets)
+    }
+
+    /// Name components whose common voltage is unconstrained even when
+    /// stored charge participates in a transient or jump projection.
+    pub fn transient_path_witness(&self) -> Option<String> {
+        let mut sets = circuit_components::Components::new(0);
+        self.dc_voltage_components(false, None, &mut sets);
+        let ground = self.core.init.len();
+        for &(p, n, c) in &self.core.capacitors {
+            if c != 0. {
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+        }
+        self.unreferenced_names(&mut sets)
+    }
+
     // The assembled diagonal can round a sum of branch conductances
     // by an ulp. That fictitious shunt can even yield an exact Ax=b.
     // A common shift of an unreferenced component leaves every DC law
@@ -1155,11 +1195,10 @@ impl Circuit {
         }
     }
 
-    pub(super) fn initial_dc_floating_nodes(&self, clamps: &[Node]) -> Vec<Node> {
+    fn initial_dc_components(&self, clamps: &[Node], sets: &mut circuit_components::Components) {
         let core = &self.core;
         let ground = core.init.len();
-        let mut sets = circuit_components::Components::new(0);
-        self.dc_components(None, clamps, &mut sets);
+        self.dc_components(None, clamps, sets);
         for (i, port) in core.norton_ports.iter().enumerate() {
             if self.initial_norton_connected(i) {
                 sets.join(port.node.0, port.return_node.0.min(ground));
@@ -1172,7 +1211,13 @@ impl Circuit {
                 }
             }
         }
-        let reference = sets.root(ground);
+    }
+
+    pub(super) fn initial_dc_floating_nodes(&self, clamps: &[Node]) -> Vec<Node> {
+        let core = &self.core;
+        let mut sets = circuit_components::Components::new(0);
+        self.initial_dc_components(clamps, &mut sets);
+        let reference = sets.root(core.init.len());
         let mut nodes: Vec<_> = core
             .names
             .values()
@@ -1487,7 +1532,28 @@ impl Circuit {
                 return direct;
             }
         }
-        let cold = self.cold_dc_seed(t, guess, terms)?;
+        let mut cold = self.cold_dc_seed(t, guess, terms)?;
+        // Let internal nodes settle with the hinted voltages held. Only
+        // the released solve below may supply the operating point. A hint
+        // conflicting with an ideal source can make this trial singular.
+        if terms.cold_init && !self.core.nodeset.is_empty() && self.traits().nonlinear() {
+            let trial = self.dc_newton(
+                t,
+                cold.as_deref().unwrap_or(guess),
+                backend,
+                DcTerms {
+                    clamp_nodeset: true,
+                    ..terms
+                },
+                stop,
+            );
+            self.native_restore(history)?;
+            match trial {
+                Ok(x) => cold = Some(x),
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(_) => (),
+            }
+        }
         let guess = cold.as_deref().unwrap_or(guess);
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         // A failed local tangent can still be recovered by the full-system paths.

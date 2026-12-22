@@ -41,8 +41,8 @@ pub struct AcMismatchPoint {
     pub covariance: [[f64; 2]; 2],
     /// RMS complex output error, sqrt(sᴴ R s).
     pub rms: f64,
-    /// First-order polar standard deviations, absent at a null or if a
-    /// relative spread exceeds the finite range of f64.
+    /// First-order polar standard deviations, absent at a null, within
+    /// the cancellation floor of the AC drives, or on relative overflow.
     pub polar: Option<AcMismatchPolar>,
 }
 
@@ -107,18 +107,38 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<AcMismatch> {
         let factor = ac_projection(parameters, draws, correlation)?;
-        let table = self.ac_sensitivity_with(frequencies, output, backend, |c, bias| {
-            c.ac_mismatch_partials(parameters, bias)
-        })?;
-        let points = table
-            .points
-            .into_iter()
-            .zip(frequencies)
-            .map(|(point, &hz)| AcMismatchPoint::project(hz, point, draws, factor.as_ref()))
-            .collect::<Result<_>>()?;
+        let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
+        let drives: Vec<_> = self
+            .core
+            .named_sources
+            .values()
+            .filter(|s| s.ac != Z::default())
+            .map(|s| (self.source_rows(s.index), s.ac.abs()))
+            .collect();
+        let draws: Vec<_> = draws.iter().map(AsRef::as_ref).collect();
+        let result = self.ac_experiments(
+            frequencies,
+            backend,
+            |c, bias| c.ac_mismatch_partials(parameters, bias),
+            |hz, point, adjoint| {
+                let mut p = AcMismatchPoint::project(hz, point, &draws, factor.as_ref())?;
+                // Refer each drive to the probe before comparing magnitudes.
+                // This preserves real attenuation and ignores unrelated sources.
+                let output = p.output.abs();
+                if drives.len() > 1
+                    && drives.iter().any(|&(rows, magnitude)| {
+                        output <= 1e-12 * super::difference(adjoint, rows).abs() * magnitude
+                    })
+                {
+                    p.polar = None;
+                }
+                Ok(p)
+            },
+            |solve| solve(&path),
+        )?;
         Ok(AcMismatch {
-            parameters: table.parameters,
-            points,
+            parameters: result.parameters,
+            points: result.points,
         })
     }
 
@@ -151,14 +171,14 @@ impl Circuit {
                         recorded.insert(*i);
                         source_requested(&name)
                     }
-                    Device::Resistor(_)
+                    Device::Resistor(..)
                     | Device::DiodeSeries(..)
                     | Device::Mutual { .. }
                     | Device::Capacitor(_)
                     | Device::Inductor(_)
                     | Device::Gain { .. } => names.contains(&name),
                     Device::Diode { .. } | Device::Switch(_) => owners.contains(name.as_str()),
-                    Device::Mos1(_) | Device::Osdi(_) => false,
+                    Device::Mos1(..) | Device::Osdi(_) => false,
                 }
             })
             .collect::<Vec<_>>();

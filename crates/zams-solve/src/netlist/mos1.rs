@@ -3,17 +3,8 @@ use super::{error, instance_values, ModelCard, Result};
 use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
 impl ModelCard {
-    pub(super) fn stamp_mos1(
-        &self,
-        builder: &mut crate::CircuitBuilder,
-        name: &str,
-        terminals: &[Node],
-        args: &[&str],
-        scale: f64,
-    ) -> Result<()> {
-        let &[d, g, s, b] = terminals else {
-            return Err(error("MOS1 requires four terminals (D G S B)"));
-        };
+    pub(super) fn mos1_model(&self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
+        let [d, g, s, b] = pins;
         let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
         let kind = if matches!(self.model_type.as_str(), "__cli_pmos1" | "pmos") {
             MosType::Pmos
@@ -21,7 +12,7 @@ impl ModelCard {
             MosType::Nmos
         };
         let mut m = Mos1::new(kind, d, g, s, b);
-        m.gmin = builder.gmin.unwrap_or(crate::CircuitBuilder::DEFAULT_GMIN);
+        m.gmin = gmin;
         if spice {
             // SPICE level 1 defaults differ from the built-in Mos1 constructor.
             m.w = 100e-6;
@@ -54,6 +45,11 @@ impl ModelCard {
                     };
                 }
                 "kp" => m.kp = v,
+                "kf" => m.kf = v,
+                "af" if spice && v < 0. => return Err(error("invalid MOS1 af")),
+                "af" => m.af = v,
+                "nlev" if matches!(v, 0. | 1. | 2.) => m.nlev = v as u8,
+                "nlev" => return Err(error("expected MOS1 NLEV 0, 1 or 2")),
                 "tnom" => m.tnom = Some(v),
                 "phi" => m.phi = v,
                 "gamma" => m.gamma = v,
@@ -72,7 +68,14 @@ impl ModelCard {
                 "cgbo" => m.cgbo = v,
                 "level" if spice && v == 1. => (),
                 "fc" if spice && (0. ..1.).contains(&v) => (),
-                "cj" | "cjsw" | "cbd" | "cbs" | "mjsw" | "ld" | "uo" | "u0" if spice => {
+                "tpg" if spice && matches!(v, -1. | 0. | 1.) => (),
+                // ngspice level 1 ignores WD, including its sign.
+                "wd" if spice => (),
+                // XJ is accepted for compatibility. Level 1 has no depth correction.
+                "cj" | "cjsw" | "cbd" | "cbs" | "mjsw" | "ld" | "xj" | "uo" | "u0" | "rd"
+                | "rs" | "rsh" | "nsub" | "nss"
+                    if spice =>
+                {
                     if !v.is_finite() || v < 0. {
                         return Err(error(format!("invalid MOS1 {key}")));
                     }
@@ -84,10 +87,34 @@ impl ModelCard {
                 _ => return Err(error(format!("unsupported MOS1 model parameter {key}"))),
             }
         }
+        Ok(m)
+    }
+
+    pub(super) fn stamp_mos1(
+        &self,
+        builder: &mut crate::CircuitBuilder,
+        name: &str,
+        terminals: &[Node],
+        args: &[&str],
+        scale: f64,
+        meyer: bool,
+    ) -> Result<()> {
+        let &[d, g, s, b] = terminals else {
+            return Err(error("MOS1 requires four terminals (D G S B)"));
+        };
+        let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
+        let mut m = self.mos1_model(
+            [d, g, s, b],
+            builder.gmin.unwrap_or(crate::CircuitBuilder::DEFAULT_GMIN),
+        )?;
+        let kind = m.kind;
+        if spice {
+            m.w = builder.defw.unwrap_or(m.w);
+        }
         let params = instance_values(
             args,
             &[
-                "w", "l", "ad", "as", "pd", "ps", "m", "$mfactor", "temp", "dtemp",
+                "w", "l", "ad", "as", "pd", "ps", "m", "$mfactor", "temp", "dtemp", "nrd", "nrs",
             ],
         )?;
         let temp = super::instance_temperature(&params, builder.temp_c.unwrap_or(27.))?;
@@ -108,11 +135,44 @@ impl ModelCard {
         if let Some(l) = params.get("l") {
             m.l = l * scale;
         }
+        let mut oxide = crate::device::Oxide::default();
         if spice {
             // Selection uses drawn L. The channel and gate use effective L.
             m.l -= 2. * self.get("ld", 0.);
+            if let Some(nsub) = self.value("nsub").filter(|_| m.cox > 0.) {
+                const Q: f64 = 1.6021766208e-19;
+                let t = m.tnom.unwrap_or(27.) + 273.15;
+                if nsub <= 1.45e10 {
+                    return Err(error("MOS1 nsub must exceed intrinsic carrier density"));
+                }
+                if self.value("phi").is_none() {
+                    m.phi = (2. * 1.38064852e-23 / Q * t * (nsub / 1.45e10).ln()).max(0.1);
+                }
+                if self.value("gamma").is_none() {
+                    oxide.derived_gamma = true;
+                    m.gamma = (2. * 1.035943139907e-10 * Q * nsub * 1e6).sqrt() / m.cox;
+                }
+                if ["vto", "vt0", "vth"]
+                    .iter()
+                    .all(|key| self.value(key).is_none())
+                {
+                    let sign = if kind == MosType::Nmos { 1. } else { -1. };
+                    let eg = 1.16 - 7.02e-4 * t * t / (t + 1108.);
+                    let gate = match self.get("tpg", 1.) {
+                        0. => -0.05 - 0.5 * eg,
+                        tpg => -sign * tpg * 0.5 * eg,
+                    };
+                    let offset = self.get("nss", 0.) * 1e4 * Q / m.cox;
+                    oxide.threshold_slope = -sign * offset;
+                    if oxide.derived_gamma {
+                        oxide.threshold_slope += m.gamma * m.phi.sqrt();
+                    }
+                    m.vth = sign * (gate - offset) + 0.5 * m.phi + m.gamma * m.phi.sqrt();
+                }
+            }
             if self.value("kp").is_none() && m.cox != 0. {
                 let mobility = self.get("uo", self.get("u0", 600.));
+                oxide.derived_kp = true;
                 m.kp = mobility * 1e-4 * m.cox;
             }
         }
@@ -131,7 +191,31 @@ impl ModelCard {
         {
             return Err(error("invalid MOS1 parameters"));
         }
+        let mut gate = None;
         if spice {
+            for (i, key, squares) in [(0, "rd", "nrd"), (2, "rs", "nrs")] {
+                let count = params.get(squares).copied().unwrap_or(1.);
+                if count < 0. || !count.is_finite() {
+                    return Err(error(format!("invalid MOS1 {squares}")));
+                }
+                let resistance = self.get(key, self.get("rsh", 0.) * count) / copies;
+                if resistance > 0. {
+                    let internal = builder.private_node();
+                    builder.series_resistor(m.terminals[i], internal, resistance, temp + 273.15);
+                    m.terminals[i] = internal;
+                }
+            }
+            let [d, _, s, _] = m.terminals;
+            // Explicit COX is the Ward–Dutton extension used by charge sensitivities.
+            if let Some(tox) = self.value("tox").filter(|_| meyer) {
+                // Meyer cards default to gate-referred flicker (AF on
+                // frequency). An explicit NLEV always selects the noise law.
+                if self.value("nlev").is_none() {
+                    m.nlev = 2;
+                }
+                oxide.tox = tox;
+                gate = Some(m.stamp_meyer(builder, temp, oxide)?);
+            }
             // SPICE CJ and CJSW are densities. Stamp separate physical
             // junctions so asymmetric geometry survives channel reversal.
             let temperatures = (temp + 273.15, m.tnom.unwrap_or(27.) + 273.15);
@@ -154,7 +238,7 @@ impl ModelCard {
                     } else {
                         [pin, b]
                     };
-                    builder.device(Box::new(crate::device::DiodeCharge::mos_junction(
+                    builder.register_diode_charge(crate::device::DiodeCharge::mos_junction(
                         nodes,
                         copies,
                         cap,
@@ -162,13 +246,13 @@ impl ModelCard {
                         grading,
                         fc,
                         temperatures,
-                    )?));
+                    )?);
                 }
             }
         } else if params.contains_key("pd") || params.contains_key("ps") {
             return Err(error("unsupported MOS1 perimeter parameter"));
         }
-        builder.named_mos1_at(name, m, temp);
+        builder.named_mos1_at(name, m, temp, gate);
         Ok(())
     }
 }

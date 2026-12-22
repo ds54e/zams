@@ -42,8 +42,8 @@ pub(super) fn model_field(field: &str) -> Result<&str> {
         "tc1r" => "tc1",
         "tc2r" => "tc2",
         "tref" => "tnom",
-        "narrow" => "dw",
-        "short" | "dlr" => "dl",
+        "narrow" | "short" => field,
+        "dlr" => "dl",
         "w" => "defw",
         "r" => "res",
         "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
@@ -52,61 +52,81 @@ pub(super) fn model_field(field: &str) -> Result<&str> {
     })
 }
 
-pub(super) struct Geometry {
-    nominal: Nominal,
-    noise: [f64; NOISE_FIELDS.len()],
+// Keep the first affected instance until the selected analysis and its
+// options are known. AF and the model noise flag alone add no flicker.
+#[derive(Default)]
+pub(super) struct Flicker(Option<(f64, Option<SourceLine>)>);
+
+impl Flicker {
+    pub fn record(&mut self, model: &Env, device: &SpiceLine) {
+        if self.0.is_none() {
+            if let Some(&kf) = model.get("kf").filter(|&&x| x != 0.) {
+                self.0 = Some((kf, device.source.clone()));
+            }
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if let Some((kf, origin)) = &self.0 {
+            return Err(located_at(
+                origin.as_ref(),
+                format!("unsupported resistor model kf={kf:e} for noise analysis"),
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
-enum Nominal {
-    Fixed(f64),
+// SPICE narrow/short apply at each edge. Only the deck's dw/dl
+// convention depends on the final res2dw option.
+pub(super) enum Offset {
+    PerSide(f64),
+    Deck(f64),
+}
+
+impl Offset {
+    fn bind(model: &Env, edge: &str, deck: &str) -> Self {
+        match model.get(edge) {
+            Some(&x) => Self::PerSide(x),
+            None => Self::Deck(*model.get(deck).unwrap_or(&0.)),
+        }
+    }
+
+    fn total(&self, per_side: bool) -> f64 {
+        match *self {
+            Self::Deck(x) if !per_side => x,
+            Self::Deck(x) | Self::PerSide(x) => 2. * x,
+        }
+    }
+}
+
+pub(super) enum Geometry {
+    Fixed {
+        nominal: f64,
+        multiplier: f64,
+    },
     Sheet {
         ohms_per_square: f64,
         length: f64,
         width: Option<f64>,
         default_width: f64,
-        dl: f64,
-        dw: f64,
+        dl: Offset,
+        dw: Offset,
     },
 }
 
 impl Geometry {
     pub fn bind(cmd: &str, model: &Env, instance: &Env, multiplier: f64) -> Result<Self> {
-        Ok(Self {
-            nominal: Nominal::bind(cmd, model, instance, multiplier)?,
-            noise: NOISE_FIELDS.map(|key| model.get(key).copied().unwrap_or_default()),
-        })
-    }
-
-    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
-        // The CLI runs one command per process. The passive lowering API
-        // supplies no analysis context, so commands that might select noise
-        // (including HB with an implicit readout) must fail closed.
-        static COMMAND: std::sync::LazyLock<Option<String>> =
-            std::sync::LazyLock::new(|| std::env::args_os().nth(1)?.into_string().ok());
-        self.resistance_for(scale, per_side, COMMAND.as_deref())
-    }
-
-    fn resistance_for(&self, scale: f64, per_side: bool, analysis: Option<&str>) -> Result<f64> {
-        if !matches!(
-            analysis,
-            Some("op" | "dc" | "ac" | "tf" | "xf" | "pz" | "stb" | "gm-id" | "pss" | "pac")
-        ) {
-            for (key, x) in NOISE_FIELDS.into_iter().zip(self.noise) {
-                if x != 0. {
-                    return Err(format!(
-                        "unsupported resistor model {key}={x:e} for noise analysis (.noise or pnoise)"
-                    ).into());
-                }
-            }
-        }
-        self.nominal.resistance(scale, per_side)
-    }
-}
-
-impl Nominal {
-    fn bind(cmd: &str, model: &Env, instance: &Env, multiplier: f64) -> Result<Self> {
-        if let Some(r) = instance.get("r").or_else(|| model.get("res")) {
-            return Ok(Self::Fixed(r * multiplier));
+        if let Some(r) = instance.get("r").or_else(|| {
+            model.get("res").filter(|_| {
+                model.get("rsh").copied().unwrap_or(0.) == 0. || !instance.contains_key("l")
+            })
+        }) {
+            return Ok(Self::Fixed {
+                nominal: *r,
+                multiplier,
+            });
         }
         let rsh = model
             .get("rsh")
@@ -124,27 +144,29 @@ impl Nominal {
             length,
             width,
             default_width,
-            dl: *model.get("dl").unwrap_or(&0.),
-            dw: *model.get("dw").unwrap_or(&0.),
+            dl: Offset::bind(model, "short", "dl"),
+            dw: Offset::bind(model, "narrow", "dw"),
         })
     }
 
-    fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
+    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
         let r = match *self {
-            Self::Fixed(r) => r,
+            Self::Fixed {
+                nominal,
+                multiplier,
+            } => nominal * multiplier,
             Self::Sheet {
                 ohms_per_square,
                 length,
                 width,
                 default_width,
-                dl,
-                dw,
+                ref dl,
+                ref dw,
             } => {
                 // Only drawn dimensions are in deck units. Model offsets and
                 // the model's default width are already in metres.
-                let sides = if per_side { 2. } else { 1. };
-                let l = length * scale - sides * dl;
-                let w = width.map_or(default_width, |drawn| drawn * scale) - sides * dw;
+                let l = length * scale - dl.total(per_side);
+                let w = width.map_or(default_width, |drawn| drawn * scale) - dw.total(per_side);
                 for (field, x) in [("effective length", l), ("effective width", w)] {
                     if !x.is_finite() || x <= 0. {
                         return Err(format!("{field} must be finite and positive").into());
@@ -166,19 +188,21 @@ mod tests {
 
     #[test]
     fn noise_metadata_survives_fixed_and_sheet_binding() -> Result<()> {
-        for (field, value) in [("res", 200.), ("rsh", 100.)] {
-            let model = Env::from([
-                (field.into(), value),
-                ("af".into(), 1.),
-                ("kf".into(), 1e-25),
-                ("noise".into(), -1.),
-            ]);
-            let instance = Env::from([("l".into(), 4.), ("w".into(), 2.)]);
-            let g = Geometry::bind("r1", &model, &instance, 0.5)?;
-            assert_eq!(g.noise, [1., 1e-25, -1.]);
-            assert_eq!(g.resistance_for(1., false, Some("dc"))?, 100.);
-            for analysis in [Some("noise"), Some("pnoise"), Some("hb"), None] {
-                assert!(g.resistance_for(1., false, analysis).is_err());
+        for (model, fields) in [("RES=200", ""), ("RSH=100", "l=4 w=2")] {
+            let dir = crate::Scratch::new()?;
+            let path = dir.0.join("resistor.sp");
+            std::fs::write(&path, format!(
+                "noise test\n.model film R({model} af=1 kf=1e-25 noise=-1)\nV1 a 0 AC 1\nR1 a 0 film {fields} m=2\n.end"
+            ))?;
+            for analysis in ["dc", "tran", "noise", "pnoise"] {
+                let cards = Cards::load_for_analysis(&path, false, Some(analysis), false, None)?;
+                let result = Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new());
+                if matches!(analysis, "dc" | "tran") {
+                    let deck = result?.0;
+                    assert_eq!(crate::expr::scalar(&deck.elements()[1].args[0])?, 100.);
+                } else {
+                    assert!(result.err().unwrap().to_string().contains("kf="));
+                }
             }
         }
         Ok(())
@@ -196,26 +220,27 @@ mod tests {
                 std::fs::write(&path, format!(
                     "noise test\n.param z=0\n.model film R({model} {params})\nV1 a 0 AC 1\nR1 a 0 film {instance}\n{analysis}\n.end"
                 ))?;
-                let cards = Cards::load(&path)?;
+                let cards = Cards::load_for_analysis(
+                    &path,
+                    false,
+                    Some(split(analysis).0.trim_start_matches('.')),
+                    false,
+                    None,
+                )?;
                 Ok(Template::new(&cards, 0)?
                     .elaborate(0, &mut BTreeSet::new())?
                     .0)
             };
             let deck = load("AF={z} Kf=0 NOISE=-0")?;
             assert_eq!(crate::expr::scalar(&deck.elements()[1].args[0])?, 200.);
-            for (field, params) in [
-                ("af", "AF={1+z}"),
-                ("kf", "KF=1e-25"),
-                ("noise", "Noise=-1"),
-            ] {
-                let err = load(params).unwrap_err().to_string();
-                assert!(
-                    err.contains("resistor.sp:5:")
-                        && err.contains(&format!("{field}="))
-                        && err.contains("noise"),
-                    "{err}"
-                );
+            for params in ["AF={1+z}", "Noise=-1", "AF=1.79 noise=1 kf=0"] {
+                load(params)?;
             }
+            let err = load("KF=1e-25").unwrap_err().to_string();
+            assert!(
+                err.contains("resistor.sp:5:") && err.contains("kf=") && err.contains("noise"),
+                "{err}"
+            );
         }
         Ok(())
     }

@@ -28,9 +28,72 @@ Load only trusted native libraries. Follow [SECURITY.md](../SECURITY.md) and ret
 | Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Python staging. Accepts `sg13g2`, `sky130`, `gf180mcu` or `bsim4-ecl` |
 | Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
-Choose exactly one archive source. The active generation comes from `current` under `$XDG_DATA_HOME/zams/osdi` (default `~/.local/share/zams/osdi`). Reinstall to repair an invalid pointer. Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. Leave `ZAMS_OSDI_BATCH` unset for default BSIM4 batching.
+With a trusted archive and its published SHA-256 digest, run
+`zams pdk install --from-archive "$archive" --sha256 "$digest"`, then
+`zams pdk doctor`. The installer, doctor and simulation use `ZamsPaths`
+and `ModelStore` to select the same engines. With default path settings,
+each run reads the `current` pointer under `$XDG_DATA_HOME/zams/osdi` (default
+`$HOME/.local/share/zams/osdi`) and keeps that generation for the run.
+Repeating the install repairs an empty or invalid regular pointer file.
+The `current` and `previous` pointers are regular files containing a SHA-256
+digest. Switching generations requires no symlink or junction privileges.
+Pass `--dest DIR` to install, doctor and rollback to select a different root.
 
-Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_party/osdi` beside the executable or at the checkout root for a local Cargo build. Supply a full bundle for cards. Named objects live under `$ZAMS_CACHE_DIR/pdk` or `$XDG_CACHE_HOME/zams/osdi/pdk`, normally `~/.cache/zams/osdi/pdk`. Use absolute paths for `ZAMS_OSDI_DIR`, `ZAMS_CACHE_DIR` and `ZAMS_OPENVAF_BIN`. Remove a stale override when selecting an installed archive.
+The native archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
+`aarch64-apple-darwin`. The macOS archive job requires a separate opt-in
+and prebuilt ARM64 models. All platforms use the `.osdi` extension.
+
+Use only trusted native code and obtain the expected digest independently.
+The CLI checks the archive SHA-256, member paths, file hashes and host target
+before loading each engine in a child process. Install, doctor and rollback
+allow five seconds per engine to check the OSDI ABI and expected descriptor.
+A child process isolates loader failures but
+does not sandbox native code.
+
+Local and URL installs try to cache the verified archive under
+`$XDG_CACHE_HOME/zams/osdi/archives/<sha256>`. With `--cache-dir DIR` the
+archive goes under `DIR/archives`. If the cache is unavailable, the install
+can still succeed. Keep the original archive and digest for offline reinstalls.
+The following commands reuse the cached archive, check the installed
+generation and restore the preceding generation.
+
+```sh
+zams pdk install --offline --sha256 "$digest"
+zams pdk doctor --format json
+zams pdk rollback
+```
+
+Offline mode never runs curl, even with `--url`. Every cache hit goes through
+the same checks as a fresh archive. Changing generations saves the old
+verified digest in `previous` and atomically replaces `current`. Installing
+the active digest again preserves the rollback point. Rollback rechecks the
+previous generation without downloading or extracting an archive. If the
+current generation fails verification, rollback consumes the previous
+generation without saving the damaged one as a new rollback point.
+
+If doctor reports a corrupted generation, repeat the install with the same
+trusted archive and digest or roll back to a healthy generation. After checking
+the replacement, the CLI moves the damaged directory under
+`.zams-quarantine-*/<sha256>` in the install root. It removes the temporary
+directory after publishing the repair. If publication fails, it attempts to
+restore the original directory and reports the recovery path if that fails.
+
+Doctor accepts `--format text` (default) or `--format json`. For an installed
+archive, a failed pointer, integrity or native load check returns a nonzero
+exit status and a diagnostic with recovery instructions. JSON consumers
+can read `ok`, `models` (including each engine's SHA-256 and ABI), and the
+separate `tools` and `pdks` readiness reports. Optional tools and missing
+foundry cards do not invalidate a model archive. An explicit `--dest` requires
+an active archive in that root. For legacy kit discovery without an archive,
+check `ok` in the JSON report even when the inventory command exits successfully.
+In the default location, legacy `current` files without an installer lock file
+can contain trailing whitespace. Doctor reports a broken legacy pointer in
+`current.error` and skips engine loading. Installer-managed pointers must
+contain exactly 64 hexadecimal digits.
+
+Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. Leave `ZAMS_OSDI_BATCH` unset for default BSIM4 batching.
+
+Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_party/osdi` beside the executable or at the checkout root for a local Cargo build. Supply a full bundle for cards. Named objects live under `$ZAMS_CACHE_DIR/pdk` or `$XDG_CACHE_HOME/zams/osdi/pdk`, normally `~/.cache/zams/osdi/pdk`. Use absolute paths for `ZAMS_OSDI_DIR`, `ZAMS_CACHE_DIR`, `ZAMS_SKY130_MODELS` and `ZAMS_OPENVAF_BIN`. Remove a stale override when selecting an installed archive.
 
 ### Offline checksum sidecars
 

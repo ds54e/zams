@@ -20,8 +20,10 @@ pub struct Shooting {
     pub period: f64,
     /// Maximum corrections per continuation stage or shooting mesh.
     pub max_newton: usize,
-    /// Absolute and relative componentwise endpoint closure tolerances.
+    /// Absolute componentwise endpoint tolerance. Forced shooting accounts
+    /// for roundoff and caps this at 1% of the first peak when rtol is positive.
     pub atol: f64,
+    /// Relative endpoint tolerance. Forced shooting floors positive values at 1e-10.
     pub rtol: f64,
 }
 
@@ -513,7 +515,19 @@ impl ShootingMesh {
 
     fn shoot_period(sim: &Simulator, config: Shooting, end: f64, seed: Arc<[f64]>) -> Result<Self> {
         let mark = sim.snapshot()?;
-        let record = |initial: Arc<[f64]>, iterations| -> Result<Self> {
+        // A period replay and its matrix-free Newton correction accumulate
+        // roundoff. Bound relative closure at the correction solve's precision,
+        // preserving an explicitly absolute-only test.
+        const NEWTON_RTOL: f64 = 1e-10;
+        let rtol = if config.rtol > 0. {
+            config.rtol.max(NEWTON_RTOL)
+        } else {
+            0.
+        };
+        // Use the first replay to bound the absolute tolerance on each
+        // component. Its full excursion sets a scale even at a zero crossing.
+        // Freeze these floors across Newton corrections and backtracking.
+        let record = |initial: Arc<[f64]>, iterations, floors: &mut Vec<f64>| -> Result<Self> {
             let mut trial = sim.replay(&mark)?;
             trial.prepare_forced_shooting(end);
             trial.x = initial.clone();
@@ -533,9 +547,35 @@ impl ShootingMesh {
                     }
                 })?);
             }
+            if floors.is_empty() {
+                floors.extend(initial.iter().map(|x| x.abs()));
+                for step in &steps {
+                    for (peak, x) in floors.iter_mut().zip(step.state.iter()) {
+                        *peak = peak.max(x.abs());
+                    }
+                }
+                // At a zero crossing allow the same per-step roundoff as
+                // the monodromy product, scaled by the component's peak.
+                // Idle branches also inherit cancellation noise from the
+                // largest state. Estimate its RMS growth over the replay,
+                // retaining a 64-epsilon minimum for short meshes.
+                let n = steps.len() as f64;
+                let accumulated = 8. * f64::EPSILON * n;
+                let largest = floors.iter().copied().fold(0., f64::max);
+                let cancellation = (8. * n.sqrt()).max(64.) * f64::EPSILON * largest;
+                for peak in floors.iter_mut() {
+                    let roundoff = (accumulated * *peak).max(cancellation);
+                    let cap = 0.01 * *peak;
+                    *peak = if rtol > 0. && (cap > 0. || roundoff > 0.) {
+                        config.atol.min(cap).max(roundoff)
+                    } else {
+                        config.atol
+                    };
+                }
+            }
             let mut closure_error = 0_f64;
-            for (&b, &a) in trial.x.iter().zip(initial.iter()) {
-                let scale = config.atol + config.rtol * a.abs().max(b.abs());
+            for ((&b, &a), &floor) in trial.x.iter().zip(initial.iter()).zip(floors.iter()) {
+                let scale = floor + rtol * a.abs().max(b.abs());
                 let mismatch = (b - a).abs() / scale;
                 if !scale.is_finite() || !mismatch.is_finite() {
                     return Err(error("non-finite forced shooting endpoint mismatch"));
@@ -558,7 +598,8 @@ impl ShootingMesh {
                 closure_error,
             })
         };
-        let mut orbit = record(seed, 0)?;
+        let mut floors = Vec::new();
+        let mut orbit = record(seed, 0, &mut floors)?;
         let mut krylov = GmresWorkspace::default();
         let mut sweep = StepWorkspace::default();
         loop {
@@ -566,7 +607,8 @@ impl ShootingMesh {
             let scale: Vec<_> = endpoint
                 .iter()
                 .zip(orbit.initial.iter())
-                .map(|(&b, &a)| config.atol + config.rtol * a.abs().max(b.abs()))
+                .zip(&floors)
+                .map(|((&b, &a), &floor)| floor + rtol * a.abs().max(b.abs()))
                 .collect();
             let mut rhs: Vec<_> = endpoint
                 .iter()
@@ -582,7 +624,7 @@ impl ShootingMesh {
             let dx = krylov.solve(
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
-                1e-10,
+                NEWTON_RTOL,
                 32,
                 |v, out| {
                     for ((x, v), s) in out.iter_mut().zip(v).zip(&scale) {
@@ -607,7 +649,8 @@ impl ShootingMesh {
                     delta
                         .iter()
                         .zip(step.state.iter())
-                        .all(|(d, x)| d.abs() <= config.atol + config.rtol * x.abs())
+                        .zip(&floors)
+                        .all(|((d, x), floor)| d.abs() <= floor + rtol * x.abs())
                 }) {
                     return Ok(orbit);
                 }
@@ -648,7 +691,7 @@ impl ShootingMesh {
                 if damping == 1. {
                     junction_limit = sim.circuit.junction_damping(&orbit.initial, &initial);
                 }
-                let candidate = match record(initial, orbit.newton_iterations + 1) {
+                let candidate = match record(initial, orbit.newton_iterations + 1, &mut floors) {
                     Ok(next)
                         if damping == junction_limit
                             && sim.circuit.has_pn_junctions()
@@ -659,7 +702,7 @@ impl ShootingMesh {
                         // Replay from the original mark with the same weights.
                         let seed = next.steps.last().unwrap().state.clone();
                         drop(next);
-                        record(seed, orbit.newton_iterations + 1)
+                        record(seed, orbit.newton_iterations + 1, &mut floors)
                     }
                     other => other,
                 };
@@ -1906,7 +1949,7 @@ impl ForcedOrbit {
     /// On a shooting mesh the callback supplies independent source
     /// densities at the intermediate time and orbit bias. White noise uses
     /// an interval-average drive with two-sided variance S/(2h). For TR-BDF2
-    /// time averages on nonuniform meshes it is instead sampled at the
+    /// time averages it is instead sampled at the
     /// intermediate and shared endpoint nodes with their quadrature widths.
     /// For a constant reactive pencil, time averages use the harmonic
     /// transfer at the readout frequency and integrate the modulated sources
@@ -2081,25 +2124,16 @@ impl ShootingMesh {
         // Sampled readout instead observes the initial state.
         let mut rhs = vec![0.; 2 * n];
         if readout == NoiseReadout::Sampled {
+            self.check_sampled_white(probe, &sources(self.start, &self.initial)?)?;
             seed_readout(&mut rhs, probe, 1.);
         } else {
             rhs = self.reverse_readout(hz, probe, readout, &rhs, |_, _, _| Ok(()))?;
         }
         let terminal = self.boundary(hz, &rhs, true)?;
-        // Equal steps use the original interval-average drive. On an
-        // irregular mesh a shared endpoint can carry a large fraction of
-        // the following interval's readout, even when its own h is tiny.
-        // Allow for accumulated rounding when the last step is clipped.
-        let count = self.steps.len() as f64;
-        let h = self.period / count;
-        let rounding = (count * f64::EPSILON * (self.start.abs() + self.period)).min(0.5 * h);
-        if readout == NoiseReadout::TimeAverage
-            && self.steps[0].middle.is_some()
-            && self
-                .steps
-                .iter()
-                .any(|s| ((s.end - s.start) - h).abs() > rounding)
-        {
+        // A time average observes each TR stage with its own demodulation
+        // phase. Combining the three gains before squaring would correlate
+        // independent white samples, even on an exactly uniform mesh.
+        if readout == NoiseReadout::TimeAverage && self.steps[0].middle.is_some() {
             projection.share_endpoints(hz);
         }
         self.reverse_readout(hz, probe, readout, &terminal, |s, first, weights| {

@@ -1,6 +1,6 @@
 //! File-backed waveforms. One numeric buffer per selected file and dialect
 //! lives for the entire plan. The solver owns its copy at circuit build time.
-use crate::{cards::split, expr::scalar, front::comma_fields, Result};
+use crate::{cards::split, expr::scalar, front::comma_fields, source_text::SourceText, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -23,8 +23,16 @@ pub(crate) fn scaled(mut points: Points, m: f64) -> Result<Points> {
     Ok(points)
 }
 
+fn file_path(origin: &SourceLine, file: &str) -> PathBuf {
+    crate::cards::deck_path(
+        origin.file.parent().unwrap(),
+        file.trim_matches(['"', '\'']),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Files {
+    pub(crate) campaign: Option<Arc<crate::cards::CampaignSources>>,
     data: RwLock<BTreeMap<(PathBuf, bool), Points>>,
     // Prebound cards can read immutable waveform data directly on every die.
     sources: BTreeMap<(Arc<Path>, usize), Points>,
@@ -37,10 +45,7 @@ impl Files {
         inputs: &mut BTreeSet<PathBuf>,
         spectre: bool,
     ) -> Result<Points> {
-        let path = crate::cards::deck_path(
-            origin.file.parent().unwrap(),
-            file.trim_matches(['"', '\'']),
-        );
+        let path = file_path(origin, file);
         let path = path
             .canonicalize()
             .map_err(|e| format!("{origin}: {}: {e}", path.display()))?;
@@ -58,7 +63,24 @@ impl Files {
         if let Some(points) = data.get(&key) {
             return Ok(points.clone());
         }
-        let mut reader = crate::source_text::SourceText::load(path)?;
+        let reader = SourceText::load(path)?;
+        let points = if let Some(campaign) = &self.campaign {
+            // Hash exactly what we parse, before BOM removal and line decoding.
+            let bytes = reader.bytes()?;
+            campaign.record(path, &bytes)?;
+            Self::parse(path, spectre, SourceText::from_bytes(&bytes))?
+        } else {
+            Self::parse(path, spectre, reader)?
+        };
+        data.insert(key, points.clone());
+        Ok(points)
+    }
+
+    fn parse(
+        path: &Path,
+        spectre: bool,
+        mut reader: SourceText<impl std::io::BufRead>,
+    ) -> Result<Points> {
         let mut points = Vec::new();
         let mut row = String::new();
         let mut line = 0;
@@ -110,9 +132,7 @@ impl Files {
         if points.is_empty() {
             return Err(format!("{}: empty PWL file", path.display()).into());
         }
-        let points: Points = points.into();
-        data.insert(key, points.clone());
-        Ok(points)
+        Ok(points.into())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -206,19 +226,13 @@ impl Files {
         }
         let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
         let (file, remaining) = tail.split_first().ok_or("missing PWL FILE path")?;
-        let suffix = if grouped.is_some() {
-            if !remaining.is_empty() {
-                return Err("unexpected fields in PWL FILE group".into());
-            }
-            &fields[i + 1 + usize::from(attached.is_none())..]
-        } else {
-            remaining
-        };
+        let mut suffix = remaining.to_vec();
+        if grouped.is_some() {
+            suffix.extend_from_slice(&fields[i + 1 + usize::from(attached.is_none())..]);
+        }
         let loc = line.source.as_ref().ok_or("missing PWL origin")?;
-        let path =
-            crate::cards::deck_path(loc.file.parent().unwrap(), file.trim_matches(['"', '\'']));
         Ok(Some((
-            path,
+            file_path(loc, file),
             format!("{name} {} {}", fields[..i].join(" "), suffix.join(" ")),
         )))
     }

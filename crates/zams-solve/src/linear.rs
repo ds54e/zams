@@ -69,6 +69,28 @@ impl Matrix {
     fn rows(&self) -> impl Iterator<Item = &[(usize, f64)]> {
         (0..self.dim()).map(|i| self.row(i))
     }
+    pub(crate) fn same_pattern(&self, other: &Self) -> bool {
+        self.dim() == other.dim()
+            && self
+                .rows()
+                .zip(other.rows())
+                .all(|(a, b)| a.iter().map(|e| e.0).eq(b.iter().map(|e| e.0)))
+    }
+
+    pub(crate) fn copy_values(&mut self, other: &Self) {
+        debug_assert!(self.same_pattern(other));
+        if let Some(flat) = &mut self.flat {
+            flat.rank_stamp.take();
+            for (dst, src) in flat.entries.iter_mut().zip(other.rows().flatten()) {
+                dst.1 = src.1;
+            }
+        } else {
+            for (dst, src) in self.rows.iter_mut().zip(other.rows()) {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+
     // Each column of the transpose is already one sorted Matrix row.
     pub(crate) fn from_transposed_csc(pattern: CscPattern, values: Vec<f64>, packed: bool) -> Self {
         let mut entries = pattern.row_idx.into_iter().zip(values);
@@ -274,6 +296,16 @@ impl Matrix {
         self.residual_check(x, b, None, |_, v| v, 1).eta
     }
 
+    pub(crate) fn backward_error_values(&self, values: &[f64], x: &[f64], b: &[f64]) -> f64 {
+        self.residual_check(x, b, None, |s, _| values[s], 1).eta
+    }
+
+    pub(crate) fn frozen_bytes(&self) -> usize {
+        let flat = self.flat.as_ref().unwrap();
+        (flat.offsets.len() + 2) * size_of::<usize>()
+            + flat.entries.capacity() * size_of::<(usize, f64)>()
+    }
+
     #[cfg(test)]
     fn dense_residual_passes(&self, x: &[f64], b: &[f64]) -> bool {
         self.residual_passes(x, b, 1)
@@ -300,6 +332,11 @@ impl Matrix {
             return b.iter().all(|&rhs| rhs == 0.);
         }
         scaled_residual.next_up() <= (RELATIVE_LIMIT * scaled_rhs.next_down()).next_down()
+    }
+
+    /// Compute b - A x, retaining both product and summation roundoff.
+    pub(crate) fn compensated_residual(&self, x: &[f64], b: &[f64], residual: &mut [f64]) {
+        self.residual_check(x, b, Some(residual), |_, v| v, 1);
     }
 
     fn residual_check(
@@ -1691,6 +1728,26 @@ struct SparseSlots {
 }
 
 impl SparseSlots {
+    fn gather(&self, a: &Matrix, values: &mut [f64]) -> bool {
+        let pattern = &self.pattern;
+        if a.dim() != pattern.n || a.nnz() != self.csr_to_csc.len() {
+            return false;
+        }
+        let mut slots = self.csr_to_csc.iter();
+        for (i, row) in a.rows().enumerate() {
+            for &(j, v) in row {
+                let dst = *slots.next().unwrap();
+                if j >= pattern.n
+                    || pattern.row_idx[dst] != i
+                    || !(pattern.col_ptr[j]..pattern.col_ptr[j + 1]).contains(&dst)
+                {
+                    return false;
+                }
+                values[dst] = v;
+            }
+        }
+        true
+    }
     // The CSC walk starts roots in index order. A positive diagonal
     // reached by a strong edge from any earlier positive column cannot
     // start a component, even for directed device stamps. For each
@@ -1840,6 +1897,23 @@ impl ReducedPlan {
     }
 }
 
+/// A caller-owned structural cache for a sequence of numeric analyses.
+/// Each returned factor remains independent when the slot is rebound.
+#[derive(Default)]
+pub struct PlanSlot {
+    slots: Option<Arc<SparseSlots>>,
+    symbolic: Option<Arc<crate::sparse_lu::Symbolic>>,
+}
+
+impl PlanSlot {
+    pub(crate) fn bind(a: &Matrix) -> Result<Self> {
+        Ok(Self {
+            slots: Some(SparseSlots::analyze(a, false)?),
+            symbolic: None,
+        })
+    }
+}
+
 /// Reusable sparse factorization for row-assembled Newton matrices. Analyze
 /// once per structure, factor on the first iteration of each stage, and
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
@@ -1912,6 +1986,30 @@ impl SparseFactor {
             values[dst] = *v;
         }
         let backend = HelixLu::analyze(&slots.pattern, &values, 1)?;
+        Ok(Self::new(a, slots, backend, values, true))
+    }
+
+    /// Recompute weighted matching and scaling, reusing only an identical
+    /// ordered pattern and matching from this slot.
+    pub fn analyze_with(a: &Matrix, slot: &mut PlanSlot) -> Result<Self> {
+        let mut values = vec![0.; a.nnz()];
+        if !slot
+            .slots
+            .as_ref()
+            .is_some_and(|map| map.gather(a, &mut values))
+        {
+            *slot = PlanSlot::bind(a)?;
+            for ((_, v), &dst) in a
+                .rows()
+                .flatten()
+                .zip(&slot.slots.as_ref().unwrap().csr_to_csc)
+            {
+                values[dst] = *v;
+            }
+        }
+        let slots = slot.slots.as_ref().unwrap().clone();
+        let backend =
+            HelixLu::analyze_with(&slots.pattern, Some(&values), 1, Some(&mut slot.symbolic))?;
         Ok(Self::new(a, slots, backend, values, true))
     }
 
@@ -2139,22 +2237,8 @@ impl SparseFactor {
 
     fn load(&mut self, a: &Matrix) -> Result<()> {
         self.invalidate_warnings();
-        let pattern = &self.map.plan.pattern;
-        if a.dim() != pattern.n || a.nnz() != self.values.len() {
+        if !self.map.plan.gather(a, &mut self.values) {
             return Err(error("sparse matrix structure changed"));
-        }
-        let mut slots = self.map.plan.csr_to_csc.iter();
-        for (i, row) in a.rows().enumerate() {
-            for &(j, v) in row {
-                let dst = *slots.next().unwrap();
-                if j >= pattern.n
-                    || pattern.row_idx[dst] != i
-                    || !(pattern.col_ptr[j]..pattern.col_ptr[j + 1]).contains(&dst)
-                {
-                    return Err(error("sparse matrix structure changed"));
-                }
-                self.values[dst] = v;
-            }
         }
         Ok(())
     }
@@ -2206,6 +2290,13 @@ impl SparseFactor {
     pub fn factor(&mut self, a: &Matrix) -> Result<()> {
         self.load(a)?;
         self.backend.factor(&self.values)
+    }
+
+    pub(crate) fn update_dc(&mut self, a: &Matrix, stage_entry: bool) -> Result<()> {
+        self.invalidate_warnings();
+        let entries = &a.flat.as_ref().unwrap().entries;
+        self.backend
+            .update_dc(stage_entry, |s| entries[self.map.plan.csc_to_csr[s]].1)
     }
 
     // The workspace keeps a separate cache for each frozen matrix pattern.
@@ -2516,6 +2607,10 @@ impl SparseFactor {
     pub fn refactor(&mut self, a: &Matrix) -> Result<RefactorStatus> {
         self.load(a)?;
         self.backend.refactor(&self.values)
+    }
+
+    pub(crate) fn pack(&self, values: &mut Vec<f64>) -> Arc<crate::sparse_lu::PackedPlan> {
+        self.backend.pack(values)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -4127,15 +4222,48 @@ pub fn solve(a: &Matrix, b: &[f64], backend: &Backend) -> Result<(Vec<f64>, Metr
     Factorization::new(a, backend)?.solve(a, b)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JumpSolve {
+    Strict,
+    Refined,
+}
+
 /// Rectangular sparse elimination for differentiated constraints at a jump.
 /// State columns precede derivative columns. Derivative gauges can be free;
 /// a free state or an incompatible constraint is an initialization error.
+pub(crate) fn jump_state_and_rates(
+    equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
+    n: usize,
+    verify: bool,
+    kcl_rows: &[usize],
+    abstol: f64,
+    vntol: f64,
+    mode: JumpSolve,
+) -> Result<Vec<f64>> {
+    let kcl = JumpKcl {
+        rows: kcl_rows,
+        abstol,
+        vntol,
+        mode,
+    };
+    full_constrained_solution(equations, 2 * n, 0..n, verify, Some(kcl))
+}
+
+struct JumpKcl<'a> {
+    mode: JumpSolve,
+    rows: &'a [usize],
+    abstol: f64,
+    vntol: f64,
+}
+
+// The inductive startup adjoint also needs both halves of the solution,
+// but its transposed columns and rows do not have the forward jump units.
 pub(crate) fn constrained_state_and_rates(
     equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
     n: usize,
     verify: bool,
 ) -> Result<Vec<f64>> {
-    full_constrained_solution(equations, 2 * n, 0..n, verify)
+    full_constrained_solution(equations, 2 * n, 0..n, verify, None)
 }
 
 type ConstraintRow = (Vec<(usize, f64)>, f64, f64);
@@ -4145,6 +4273,7 @@ type ConstraintPivot = (usize, usize, f64); // stable row ID, column, divisor
 // coefficients near 2^50, even when a slope is free.
 const ROUND_OFF: f64 = f64::EPSILON;
 const MARKOWITZ_ROW_TOL: f64 = 16. * ROUND_OFF;
+const ORDERED_CONSTRAINT_LIMIT: usize = 64;
 
 fn compact_constraints(
     equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,
@@ -4177,7 +4306,7 @@ pub(crate) fn constrained_solution(
     required: std::ops::Range<usize>,
     verify: bool,
 ) -> Result<Vec<f64>> {
-    let mut x = full_constrained_solution(equations, columns, required.clone(), verify)?;
+    let mut x = full_constrained_solution(equations, columns, required.clone(), verify, None)?;
     x.copy_within(required.clone(), 0);
     x.truncate(required.len());
     Ok(x)
@@ -4188,13 +4317,14 @@ fn full_constrained_solution(
     columns: usize,
     required: std::ops::Range<usize>,
     verify: bool,
+    jump_kcl: Option<JumpKcl<'_>>,
 ) -> Result<Vec<f64>> {
-    let eliminate = if columns > 64 {
+    let eliminate = if columns > ORDERED_CONSTRAINT_LIMIT {
         eliminate_markowitz
     } else {
         eliminate_ordered
     };
-    solve_constraints(equations, columns, required, verify, eliminate)
+    solve_constraints(equations, columns, required, verify, jump_kcl, eliminate)
 }
 
 fn solve_constraints(
@@ -4202,6 +4332,7 @@ fn solve_constraints(
     columns: usize,
     required: std::ops::Range<usize>,
     verify: bool,
+    jump_kcl: Option<JumpKcl<'_>>,
     eliminate: impl Fn(
         Vec<ConstraintRow>,
         Vec<Vec<usize>>,
@@ -4209,7 +4340,7 @@ fn solve_constraints(
         bool,
     ) -> Result<Vec<f64>>,
 ) -> Result<Vec<f64>> {
-    let (original, col_rows) = compact_constraints(equations, columns);
+    let (mut original, col_rows) = compact_constraints(equations, columns);
     if original
         .iter()
         .any(|(row, _, _)| row.last().is_some_and(|&(k, _)| k >= columns))
@@ -4217,30 +4348,145 @@ fn solve_constraints(
         return Err(error("constraint column out of bounds"));
     }
 
-    // Check all columns in the original units, including unrequested slopes.
-    // Keep the original pivot order and its exact bits whenever it succeeds.
-    let mut x = eliminate(original.clone(), col_rows, required.clone(), false)?;
-    let first = constraint_error(&original, &x);
-    if first > 0. {
-        // Rebuild incidence only on failure. Elimination consumes the lists
-        // and may have inserted fill or left stale entries in them.
+    let incidence = || {
+        // Elimination consumes the index and may insert fill or leave stale entries.
         let mut col_rows = vec![Vec::new(); columns];
         for (id, (row, _, _)) in original.iter().enumerate() {
             for &(j, _) in row {
                 col_rows[j].push(id);
             }
         }
-        let retry = eliminate(original.clone(), col_rows, required.clone(), true);
-        // Redundant nonlinear constraints need only agree at the root.
-        // Intermediate Newton tangents may have conflicting right-hand sides.
-        if let Some(y) = retry.ok().filter(|y| {
+        col_rows
+    };
+    let (x, retry) = if jump_kcl
+        .as_ref()
+        .is_some_and(|k| k.mode == JumpSolve::Refined)
+    {
+        // A successful unscaled elimination may still have discarded a
+        // femtofarad row. Use equilibrated pivots for all three solves.
+        let mut x = equilibrated_jump(original.clone(), col_rows, required.end, false)?;
+        for _ in 0..2 {
+            let mut residual = original.clone();
+            for (row, rhs, _) in &mut residual {
+                // Accumulate both the product error and the addition error
+                // before solving for the correction in physical units.
+                let (mut hi, mut lo) = (*rhs, 0.);
+                for &(j, a) in row.iter() {
+                    let product = -a * x[j];
+                    let (sum, tail) = two_sum(hi, product);
+                    hi = sum;
+                    lo += tail + (-a).mul_add(x[j], -product);
+                }
+                *rhs = hi + lo;
+            }
+            let correction = equilibrated_jump(residual, incidence(), required.end, false)?;
+            for (v, d) in x.iter_mut().zip(correction) {
+                *v += d;
+            }
+        }
+        if !verify || constraint_error(&original, &x) == 0. {
+            return Ok(x);
+        }
+        (x, None)
+    } else {
+        // Keep the original pivot order and its exact bits whenever it succeeds.
+        let first_solve = eliminate(original.clone(), col_rows, required.clone(), false);
+        let scaled =
+            first_solve.is_err() && jump_kcl.is_some() && columns > ORDERED_CONSTRAINT_LIMIT;
+        let x = if scaled {
+            let recovered = equilibrated_jump(original.clone(), incidence(), required.end, false)?;
+            // Intermediate tangents can have conflicting right-hand sides. Keep
+            // the recovered pivot order until Newton requests verification.
+            if !verify {
+                return Ok(recovered);
+            }
+            recovered
+        } else {
+            first_solve?
+        };
+        // Check all columns in the original units, including unrequested slopes.
+        let first = constraint_error(&original, &x);
+        if first == 0. {
+            return Ok(x);
+        }
+        let retry = if scaled {
+            equilibrated_jump(original.clone(), incidence(), required.end, true)
+        } else {
+            eliminate(original.clone(), incidence(), required.clone(), true)
+        };
+        if retry.as_ref().is_ok_and(|y| {
             let second = constraint_error(&original, y);
             second == 0. || (!verify && second < first)
         }) {
-            x = y;
-        } else if verify {
-            return Err(error("incompatible charge and algebraic constraints"));
+            return retry;
         }
+        if !verify {
+            return Ok(x);
+        }
+        (x, retry.ok())
+    };
+    // Verification in original units failed. Only native electrical KCL rows have an
+    // absolute tolerance in amperes. Check all other rows as before.
+    if let Some(kcl) = jump_kcl.filter(|kcl| !kcl.rows.is_empty()) {
+        for &id in kcl.rows {
+            let (row, _, floor) = &mut original[id];
+            // On a high-impedance node, even a sub-pA residual can hide
+            // a large voltage conflict. Rate columns have different units.
+            let max_state_coeff = row
+                .iter()
+                .take_while(|&&(j, _)| j < required.end)
+                .map(|&(_, value)| value.abs())
+                .fold(0_f64, f64::max);
+            let current_floor = if max_state_coeff > 0. {
+                kcl.abstol.min(kcl.vntol * max_state_coeff)
+            } else {
+                kcl.abstol
+            };
+            *floor = floor.max(current_floor);
+        }
+        if constraint_error(&original, &x) == 0. {
+            return Ok(x);
+        }
+        if let Some(y) = retry.filter(|y| constraint_error(&original, y) == 0.) {
+            return Ok(y);
+        }
+    }
+    Err(error("incompatible charge and algebraic constraints"))
+}
+
+// A conductance can cancel and leave a capacitance below the Markowitz
+// row cutoff. Change rate units and equilibrate with exact powers of two
+// only after rank recovery failed. Verification still uses the original rows.
+fn equilibrated_jump(
+    mut rows: Vec<ConstraintRow>,
+    col_rows: Vec<Vec<usize>>,
+    n: usize,
+    retry: bool,
+) -> Result<Vec<f64>> {
+    const RATE_SCALE: f64 = (1_u64 << 40) as f64;
+    for (row, rhs, _) in &mut rows {
+        let mut peak = 0_f64;
+        for (j, value) in row.iter_mut() {
+            if *j >= n {
+                *value *= RATE_SCALE;
+            }
+            peak = peak.max(value.abs());
+        }
+        if !peak.is_finite() {
+            return Err(error("non-finite constraint coefficient"));
+        }
+        let divisor = row_divisor(peak);
+        for (_, value) in row {
+            *value /= divisor;
+        }
+        *rhs /= divisor;
+    }
+    let mut x = eliminate_markowitz(rows, col_rows, 0..n, retry)?;
+    for rate in &mut x[n..] {
+        *rate *= RATE_SCALE;
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(error("non-finite jump state or rate"));
     }
     Ok(x)
 }
@@ -4793,6 +5039,7 @@ mod worker_tests {
             columns,
             required.clone(),
             verify,
+            None,
             eliminate_markowitz,
         )?;
         Ok(x[required].to_vec())
@@ -4919,6 +5166,159 @@ mod worker_tests {
         let actual = constrained_solution(equations, columns, required, verify);
         assert_eq!(actual.clone().map(bits), expected.map(bits));
         actual
+    }
+
+    #[test]
+    fn jump_rechecks_only_designated_kcl_rows_after_strict_verification() -> Result<()> {
+        // The zero row has a tiny residual, independent of the pivot order.
+        let equations = vec![
+            (BTreeMap::from([(0, 1.)]), 1., 1e-26),
+            (BTreeMap::new(), 1.6e-20, 1e-26),
+        ];
+        for (rows, abstol) in [(&[][..], 1e-12), (&[0], 1e-12), (&[1], 1e-21)] {
+            assert!(jump_state_and_rates(
+                equations.clone(),
+                1,
+                true,
+                rows,
+                abstol,
+                1e-6,
+                JumpSolve::Strict
+            )
+            .is_err());
+        }
+        let x = jump_state_and_rates(
+            equations.clone(),
+            1,
+            true,
+            &[1],
+            1e-12,
+            1e-6,
+            JumpSolve::Strict,
+        )?;
+        assert_eq!(x, [1., 0.]);
+        assert!(constrained_state_and_rates(equations, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jump_rejects_high_impedance_kcl_conflicts() {
+        // The first row fixes x = 0, but the weak shunt requires x = sep.
+        // Both conflicts produce only 1 pA of residual current.
+        for (g, sep) in [(1e-12, 1.), (1e-9, 1e-3)] {
+            let equations = vec![
+                (BTreeMap::from([(0, 1.)]), 0., 1e-26),
+                (BTreeMap::from([(0, g)]), g * sep, 1e-26),
+            ];
+            assert!(
+                jump_state_and_rates(equations, 1, true, &[1], 1e-12, 1e-6, JumpSolve::Strict)
+                    .is_err(),
+                "g={g}, sep={sep}"
+            );
+        }
+    }
+
+    #[test]
+    fn jump_kcl_cap_uses_voltage_tolerance_and_only_state_columns() {
+        let solve = |g: f64, residual, vntol, mode| {
+            let equations = vec![
+                (BTreeMap::from([(0, 1.)]), 0., 1e-26),
+                (BTreeMap::from([(1, 1.)]), 0., 1e-26),
+                (BTreeMap::from([(0, -g), (1, 1e-3)]), residual, 1e-26),
+            ];
+            jump_state_and_rates(equations, 1, true, &[2], 1e-12, vntol, mode)
+        };
+        for mode in [JumpSolve::Strict, JumpSolve::Refined] {
+            assert!(solve(1e-12, 1.6e-20, 1e-6, mode).is_ok());
+            assert!(solve(1e-12, 2e-18, 1e-6, mode).is_err());
+            assert!(solve(1e-12, 2e-18, 3e-6, mode).is_ok());
+        }
+        // With two conflicting singleton rate equations, the ordered
+        // pivot fixes the rate at zero and leaves the residual on KCL.
+        assert!(solve(0., 1e-13, 1e-6, JumpSolve::Strict).is_ok());
+    }
+
+    #[test]
+    fn jump_current_floor_never_displaces_a_strict_retry() -> Result<()> {
+        // The first pass finds y = 1. Its residual would fit the KCL floor,
+        // but the alternate pivot order finds y = 2 within strict tolerances.
+        let equations = vec![
+            (BTreeMap::from([(0, 1.)]), 1., 0.),
+            (BTreeMap::from([(0, 1.), (1, 1.)]), 2., 1.),
+            (BTreeMap::from([(1, 2.), (2, 1.)]), 4., 0.),
+            (BTreeMap::from([(1, 4.), (2, 1.)]), 8., 0.),
+        ];
+        for verify in [false, true] {
+            let strict = constrained_state_and_rates(equations.clone(), 3, verify)?;
+            assert_eq!(strict[1], 2.);
+            let jump = jump_state_and_rates(
+                equations.clone(),
+                3,
+                verify,
+                &[2, 3],
+                10.,
+                10.,
+                JumpSolve::Strict,
+            )?;
+            assert_eq!(jump, strict);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refined_jump_recovers_a_dropped_rate_after_strict_success() -> Result<()> {
+        // x0 = 0 leaves a 1 fF coefficient next to a 1 S conductance.
+        // Another rate can absorb the error, so the state remains unique.
+        let n = 33;
+        let mut equations: Vec<_> = (0..n)
+            .map(|i| (BTreeMap::from([(i, 1.)]), 0., 0.))
+            .collect();
+        equations.push((BTreeMap::from([(0, 1.), (n, 1e-15)]), 2e-15, 0.));
+        equations.push((BTreeMap::from([(n, 1.), (n + 1, 1.)]), 3., 0.));
+        let strict = jump_state_and_rates(
+            equations.clone(),
+            n,
+            false,
+            &[],
+            1e-12,
+            1e-6,
+            JumpSolve::Strict,
+        )?;
+        assert_ne!(strict[n], 2.);
+        let refined =
+            jump_state_and_rates(equations, n, true, &[], 1e-12, 1e-6, JumpSolve::Refined)?;
+        assert_eq!((refined[n], refined[n + 1]), (2., 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn jump_recovers_small_capacitance_and_restores_rate_units() -> Result<()> {
+        // Fix x0, leaving only 1e-16 * x0' in the second row. The third
+        // row prevents ordinary column scaling from protecting that pivot.
+        let n = 33;
+        let mut equations = vec![
+            (BTreeMap::from([(0, 1.)]), 0., 0.),
+            (BTreeMap::from([(0, 1e3), (n, 1e-16)]), 2e-16, 0.),
+            (BTreeMap::from([(1, 1.), (n, 1.)]), 3., 0.),
+        ];
+        equations.extend((2..n).map(|i| (BTreeMap::from([(i, 1.)]), 0., 0.)));
+        assert_eq!(
+            constrained_state_and_rates(equations.clone(), n, true).unwrap_err(),
+            error("underdetermined jump state")
+        );
+        for verify in [false, true] {
+            let x = jump_state_and_rates(
+                equations.clone(),
+                n,
+                verify,
+                &[],
+                1e-12,
+                1e-6,
+                JumpSolve::Strict,
+            )?;
+            assert_eq!((x[1], x[n]), (1., 2.));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5719,6 +6119,37 @@ mod worker_tests {
         assert_eq!(expected, run(20, false)?);
         assert_eq!(expected, run(1, true)?);
         assert_eq!(expected, run(20, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn block_slot_checks_structure_and_matching_but_refreshes_scales() -> Result<()> {
+        let mut slot = PlanSlot::default();
+        for (columns, values, hit) in [
+            ([0, 1, 0, 1], [4., 1., 1., 5.], false),
+            ([0, 1, 0, 1], [9., 2., 1., 3.], true),
+            ([0, 1, 0, 1], [1., 9., 4., 1.], false),
+            ([0, 1, 0, 0], [1., 9., 4., 0.], false),
+            ([1, 1, 0, 1], [0., 9., 4., 1.], false),
+        ] {
+            let mut a = Matrix::new(2);
+            for (s, (j, v)) in columns.into_iter().zip(values).enumerate() {
+                a.add(s / 2, j, v);
+            }
+            let previous = slot.symbolic.clone();
+            let mut cached = SparseFactor::analyze_with(&a, &mut slot)?;
+            assert_eq!(
+                hit,
+                previous.is_some_and(|p| Arc::ptr_eq(&p, slot.symbolic.as_ref().unwrap()))
+            );
+            let solve = |lu: &mut SparseFactor| -> Result<_> {
+                lu.factor(&a)?;
+                let mut x = [0.7, -0.3];
+                lu.solve(&mut x, &mut [0.; 2]);
+                Ok(x.map(f64::to_bits))
+            };
+            assert_eq!(solve(&mut cached)?, solve(&mut SparseFactor::analyze(&a)?)?);
+        }
         Ok(())
     }
 

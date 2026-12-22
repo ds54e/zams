@@ -141,6 +141,29 @@ pub(super) fn filename(token: &str, origin: &SourceLine) -> Result<PathBuf> {
     Ok(origin.file.parent().unwrap_or(Path::new(".")).join(name))
 }
 
+const PASSIVITY_TOL: f64 = 5e-4;
+
+#[derive(Debug)]
+pub(super) struct NonPassive {
+    pub origin: SourceLine,
+    pub path: PathBuf,
+    pub frequency_hz: f64,
+    pub sigma_max: f64,
+}
+impl std::fmt::Display for NonPassive {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            r#"{}: {}: NPORT_NON_PASSIVE: nport passivity violation: {{"code":"nport_passivity","frequency_hz":{},"sigma_max":{},"limit":1,"tolerance":{PASSIVITY_TOL}}}"#,
+            self.origin,
+            self.path.display(),
+            self.frequency_hz,
+            self.sigma_max
+        )
+    }
+}
+impl std::error::Error for NonPassive {}
+
 #[derive(Clone)]
 struct Network {
     references: Vec<f64>,
@@ -150,7 +173,7 @@ struct Network {
 // The extension supplies the port count in v1. Hash the decoded source within
 // that namespace, so aliases share a fit and same-path edits invalidate it.
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<(usize, String), Network>>);
+pub(super) struct Cache(Mutex<HashMap<(usize, Arc<String>), Network>>);
 
 pub(super) struct Bound {
     name: String,
@@ -160,7 +183,12 @@ pub(super) struct Bound {
 }
 
 impl Cache {
-    pub fn bind(&self, instance: Instance, inputs: &mut BTreeSet<PathBuf>) -> Result<Bound> {
+    pub fn bind(
+        &self,
+        instance: Instance,
+        inputs: &mut BTreeSet<PathBuf>,
+        sources: Option<&crate::cards::CampaignSources>,
+    ) -> Result<Bound> {
         if !instance.multiplier.is_finite() || instance.multiplier <= 0. {
             return Err(format!(
                 "{}: {}: nport multiplier m must be finite and positive",
@@ -172,9 +200,13 @@ impl Cache {
         let canonical = path
             .canonicalize()
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
-        let mut network = self
-            .load(path, &canonical, instance.pins.len())
-            .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
+        let mut network = self.load(&instance, &canonical, sources).map_err(|e| {
+            if e.is::<NonPassive>() {
+                e
+            } else {
+                format!("{}: {}: {e}", instance.origin, path.display()).into()
+            }
+        })?;
         // Parallel copies multiply the entire admittance matrix. Dividing
         // all reference impedances by M achieves this with the same S matrix.
         // Only this instance's references change, leaving the fit shared.
@@ -200,7 +232,14 @@ impl Cache {
         })
     }
 
-    fn load(&self, path: &Path, canonical: &Path, terminals: usize) -> Result<Network> {
+    fn load(
+        &self,
+        instance: &Instance,
+        canonical: &Path,
+        sources: Option<&crate::cards::CampaignSources>,
+    ) -> Result<Network> {
+        let path = &instance.file;
+        let terminals = instance.pins.len();
         let ext = path
             .extension()
             .unwrap_or_default()
@@ -212,14 +251,17 @@ impl Cache {
         if terminals != 2 * n {
             return Err(format!("expected {n} terminal pairs, got {} terminals", terminals).into());
         }
-        let text = crate::source_text::SourceText::load(canonical)?.text()?;
+        let text = match sources {
+            Some(sources) => sources.load(canonical)?.0,
+            None => Arc::new(crate::source_text::SourceText::load(canonical)?.text()?),
+        };
         let mut entries = self.0.lock().unwrap();
         let network = match entries.entry((n, text)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let data = parse::read(&entry.key().1, n)?;
+                let mut data = parse::read(&entry.key().1, n)?;
                 let network = Network {
-                    model: Arc::new(data.fit()?),
+                    model: Arc::new(data.fit(instance)?),
                     references: data.references,
                 };
                 entry.insert(network)
@@ -341,8 +383,46 @@ impl std::fmt::Display for Samples<'_> {
 }
 
 impl Samples<'_> {
-    fn fit(&self) -> Result<PassiveModel> {
+    // Validate the decoded power waves before DC extrapolation, rational
+    // fitting or enforcement can hide the offending measurement. Decimal
+    // rounding can push lossless samples above unity. PassiveModel enforces
+    // passivity on the resulting fit, including single-sample models.
+    fn check_samples(&self, instance: &Instance) -> Result<()> {
+        const DC_TOL: f64 = 0.02; // Match the passive fitter's absolute DC tolerance.
         let n = self.references.len();
+        for (&hz, matrix) in self.hz.iter().zip(self.scattering.chunks_exact(n * n)) {
+            let sigma = zams_solve::passive::scattering_sigma_max(n, matrix)?;
+            if sigma > 1. + PASSIVITY_TOL {
+                return Err(NonPassive {
+                    origin: instance.origin.clone(),
+                    path: instance.file.clone(),
+                    frequency_hz: hz,
+                    sigma_max: sigma,
+                }
+                .into());
+            }
+            // A real impulse response has conjugate symmetry, hence real DC.
+            if hz == 0. {
+                if let Some((i, z)) = matrix.iter().enumerate().find(|(_, z)| z.im.abs() > DC_TOL) {
+                    return Err(format!(
+                        r#"nport causal fit requires real DC: {{"code":"nport_complex_dc","frequency_hz":0,"output_port":{},"input_port":{},"imag":{}}}"#,
+                        i / n + 1, i % n + 1, z.im
+                    ).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fit(&mut self, instance: &Instance) -> Result<PassiveModel> {
+        self.check_samples(instance)?;
+        let n = self.references.len();
+        // Remove tolerated DC roundoff before it can bias the delay estimate.
+        if self.hz[0] == 0. {
+            for z in &mut self.scattering[..n * n] {
+                z.im = 0.;
+            }
+        }
         let zero = vec![0.; n];
         let peak = self.scattering.iter().map(|s| s.abs()).fold(0., f64::max);
         if peak == 0. {
@@ -354,15 +434,11 @@ impl Samples<'_> {
                     "a complex response needs multiple frequencies for a causal fit".into(),
                 );
             }
-            let model = PassiveModel::from_modes(
+            return Ok(PassiveModel::from_modes(
                 zero,
                 self.scattering.iter().map(|s| s.re).collect(),
                 vec![],
-            )?;
-            if 1. - model.passivity_scale() > 1e-3 {
-                return Err("sample exceeds passive gain at the requested fit tolerance".into());
-            }
-            return Ok(model);
+            )?);
         }
 
         // Start with a pure delay and increase the common-pole order only
@@ -400,11 +476,12 @@ impl Samples<'_> {
             }
         }
         if least.is_finite() {
+            // A finite band alone cannot establish noncausality. Report the
+            // residual of the best causal passive realization we could fit.
+            let db = 10. * least.log10();
             return Err(format!(
-                "passive fit relative RMS {:.2} dB exceeds -60 dB",
-                10. * least.log10()
-            )
-            .into());
+                r#"causal passive fit relative RMS {db:.2} dB exceeds -60 dB: {{"code":"nport_fit_residual","relative_rms_db":{db},"limit_db":-60}}"#
+            ).into());
         }
         Err(last_error.map_or_else(|| "no finite passive fit".into(), |e| e.to_string().into()))
     }

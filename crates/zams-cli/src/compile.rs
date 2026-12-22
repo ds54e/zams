@@ -18,7 +18,7 @@ const HELP: &str = "Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODUL
   --cache-dir DIR      Overrides ZAMS_CACHE_DIR (default: zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache)
   --openvaf-bin FILE   Select the compiler (overrides ZAMS_OPENVAF_BIN)
   --osdi-dir DIR       Select the bundle (overrides ZAMS_OSDI_DIR)
-Print the OSDI path. Its directory also contains model.va, ams.toml and model.osdi.sha256.";
+Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.sha256 and model.osdi.lifecycle.";
 
 // Keep canonical paths for filesystem operations. External programs may
 // reject Windows verbatim paths, including those naming network shares.
@@ -76,6 +76,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
         eprintln!("{src}: {diagnostic}");
     }
     let va = out.analog_ir.emit_openvaf_va();
+    let lifecycle = zams_osdi::Lifecycle::checked_ir(&va);
     let bin = compiler(flags)?;
     let metadata = bin.metadata()?;
     let compiler_id = format!(
@@ -85,6 +86,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
         metadata.modified()?
     );
     let hash = [
+        b"zams-va-v1".as_slice(),
         compiler_id.as_bytes(),
         va.as_bytes(),
         out.ams_toml.as_bytes(),
@@ -109,7 +111,13 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
         if !dir.symlink_metadata()?.is_dir() {
             return Err(format!("invalid compile cache directory {}", dir.display()).into());
         }
-        for name in ["model.osdi", "model.osdi.sha256", "model.va", "ams.toml"] {
+        for name in [
+            "model.osdi",
+            "model.osdi.sha256",
+            "model.va",
+            "ams.toml",
+            "model.osdi.lifecycle",
+        ] {
             let path = dir.join(name);
             if !path
                 .symlink_metadata()
@@ -120,7 +128,9 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
             }
         }
         verify_osdi_digest(&dir.join("model.osdi"), true)?;
-        if fs::read_to_string(dir.join("model.va"))? != va
+        let digest = fs::read_to_string(dir.join("model.osdi.sha256"))?;
+        if fs::read_to_string(dir.join("model.osdi.lifecycle"))? != lifecycle.receipt(digest.trim())
+            || fs::read_to_string(dir.join("model.va"))? != va
             || fs::read_to_string(dir.join("ams.toml"))? != out.ams_toml
         {
             return Err(format!("inconsistent compile cache entry {}", dir.display()).into());
@@ -168,6 +178,10 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
         .into());
     }
     let digest = osdi_sha256(&stage.0.join("model.osdi"))?;
+    fs::write(
+        stage.0.join("model.osdi.lifecycle"),
+        lifecycle.receipt(&digest),
+    )?;
     fs::write(stage.0.join("model.osdi.sha256"), digest)?;
     // A successful compiler exit alone does not guarantee an intact
     // generation. Check the staged sources and output before retiring anything.

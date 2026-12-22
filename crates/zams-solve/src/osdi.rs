@@ -57,7 +57,7 @@ fn stamp_flags(mode: EvalMode, preset: u32, exact: bool, retry: bool) -> u32 {
         Analysis::Ac => abi::ANALYSIS_AC,
         Analysis::Tran if !exact && !retry && !mode.init => abi::ANALYSIS_TRAN | preset,
         Analysis::Tran => abi::ANALYSIS_TRAN,
-        Analysis::Dc => abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
+        Analysis::Dc | Analysis::SourceStep(_) => abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
     };
     analysis
         | if mode.limit { abi::ENABLE_LIM } else { 0 }
@@ -186,7 +186,7 @@ struct ModelCard {
     inputs: Arc<ModelInputs>,
     tnom_c: Option<u64>,
     gmin: u64,
-    sim_tolerances: [u64; 3],
+    sim_tolerances: [u64; 5],
 }
 
 const MAX_LIBRARY_PATHS: usize = 64;
@@ -208,13 +208,14 @@ pub(super) struct ArenaRecipe {
     pub(super) library: Arc<OsdiLibrary>,
     pub(super) model: Arc<str>,
     pub(super) inputs: Arc<ModelInputs>,
+    pub(super) entity_seed: u32,
     pub(super) instance: Vec<(String, f64)>,
     pub(super) terminals: Arc<[u32]>,
     pub(super) first: u32,
     pub(super) temp_c: f64,
     pub(super) tnom_c: Option<f64>,
     pub(super) gmin: f64,
-    pub(super) sim_tolerances: [f64; 3],
+    pub(super) sim_tolerances: [f64; 5],
 }
 impl std::fmt::Debug for ArenaRecipe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -223,6 +224,128 @@ impl std::fmt::Debug for ArenaRecipe {
             .finish_non_exhaustive()
     }
 }
+// Fixed-width FNV-1a over the qualified, case-folded SPICE path.
+fn instance_seed(path: &str) -> u32 {
+    path.bytes().fold(0x811c9dc5, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x01000193)
+    })
+}
+
+// Keep the assembled rows first, then each device's local storage rows in
+// scatter order. Shared thermal pins accumulate in registration order.
+pub(super) fn heat_capacities(arenas: &mut [OsdiArena], initial: &[f64]) -> Result<Vec<f64>> {
+    let mut capacity = Vec::new();
+    let mut start = initial.len();
+    for arena in arenas {
+        let end = start + arena.active_nodes();
+        if arena.scatter().slot_class.contains(&SlotClass::Thermal) {
+            capacity.resize(end, 0.);
+            thermal_capacities(arena, initial, &mut capacity[start..])?;
+            for (slot, &row) in arena.scatter().local_to_external.iter().enumerate() {
+                if arena.scatter().slot_class[slot] == SlotClass::Thermal {
+                    capacity[row as usize] += capacity[start + slot];
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(capacity)
+}
+
+// Sum duplicate descriptor entries after node collapse. The transient
+// diagonal already includes the native geometry and multiplicity scaling.
+fn thermal_capacities(
+    arena: &mut OsdiArena,
+    initial: &[f64],
+    capacity: &mut [f64],
+) -> Result<()> {
+    use ParamScope::{Instance, Model};
+    let bias: Vec<_> = arena
+        .scatter()
+        .local_to_external
+        .iter()
+        .map(|&row| initial[row as usize])
+        .collect();
+    let saved = arena.snapshot();
+    let probe = arena.eval(&bias, 0., abi::ANALYSIS_TRAN).map(|stamp| {
+        for (&(row, col), &value) in stamp.scatter.jacobian.iter().zip(stamp.jq) {
+            if row == col
+                && row != abi::GROUND
+                && stamp.scatter.slot_class[row as usize] == SlotClass::Thermal
+            {
+                capacity[row as usize] += value;
+            }
+        }
+    });
+    arena.restore(&saved).map_err(native_error)?;
+    probe.map_err(native_error)?;
+
+    let mut fallback = None;
+    for (slot, cth) in capacity.iter_mut().enumerate() {
+        if arena.scatter().slot_class[slot] != SlotClass::Thermal {
+            continue;
+        }
+        if *cth == 0. {
+            *cth = *fallback.get_or_insert_with(|| {
+                let base = ["cth", "cth0", "ctho"]
+                    .into_iter()
+                    .find_map(|name| {
+                        arena
+                            .get_real_param(Instance, name)
+                            .or_else(|_| arena.get_real_param(Model, name))
+                            .ok()
+                    })
+                    .unwrap_or(0.);
+                let multiplier = arena
+                    .get_real_param(Instance, "m")
+                    .or_else(|_| arena.get_real_param(Instance, "$mfactor"))
+                    .unwrap_or(1.);
+                base * multiplier
+            });
+        }
+        if !cth.is_finite() || *cth < 0. {
+            *cth = 0.;
+        }
+    }
+    Ok(())
+}
+
+fn bipolar_descriptor(model: &str) -> bool {
+    ["vbic", "hicum", "mextram"].iter().any(|prefix| {
+        model
+            .get(..prefix.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn nominal_warning(
+    model: &str,
+    deck: Option<f64>,
+    params: &[(String, f64)],
+    parameter_id: impl Fn(&str) -> Option<u32>,
+) -> Option<String> {
+    let tnom = deck?;
+    if tnom == 27. || !bipolar_descriptor(model) {
+        return None;
+    }
+    let nominal = if model
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("mextram"))
+    {
+        parameter_id("tref").or_else(|| parameter_id("tnom"))
+    } else {
+        parameter_id("tnom")
+    };
+    let explicit =
+        nominal.is_some_and(|id| params.iter().any(|(key, _)| parameter_id(key) == Some(id)));
+    (!explicit).then(|| {
+        format!(
+            "warning: {model} omits nominal temperature, retaining its Verilog-A default \
+             (typically 27 °C). .options tnom={tnom} only supplies the host simparam"
+        )
+    })
+}
+
 impl ArenaRecipe {
     // Replay all inputs (including aliases) so the last assignment wins in
     // card units. For an omitted axis the post-setup default is only a
@@ -238,7 +361,8 @@ impl ArenaRecipe {
 
     pub(super) fn configure_model(&self) -> Result<zams_osdi::InstanceBuilder> {
         let mut b = self.library.instance(&self.model).map_err(native_error)?;
-        let [reltol, abstol, vntol] = self.sim_tolerances;
+        let [reltol, abstol, vntol, epsmin, ini_lim] = self.sim_tolerances;
+        b.set_sim_limits(epsmin, ini_lim).map_err(native_error)?;
         let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
         b.set_bypass_options(policy.radius_uv, policy.history_free)
             .map_err(native_error)?;
@@ -251,14 +375,9 @@ impl ArenaRecipe {
     fn apply_model_inputs(&self, b: &mut zams_osdi::InstanceBuilder) -> Result<()> {
         if let Some(tnom) = self.tnom_c {
             // Bipolar VA models own their nominal temperature. Leave it
-            // unset unless the card supplies it (including native aliases
-            // such as tref or tr). The host TNOM simparam is independent.
-            let bipolar = ["vbic", "hicum", "mextram"].iter().any(|prefix| {
-                self.model
-                    .get(..prefix.len())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
-            });
-            if !bipolar
+            // unset unless the card supplies it via a descriptor name or
+            // alias. The host TNOM simparam is independent.
+            if !bipolar_descriptor(&self.model)
                 && !self
                     .inputs
                     .numeric
@@ -289,6 +408,7 @@ impl ArenaRecipe {
         self.setup(b)
     }
     pub(super) fn setup(&self, mut b: zams_osdi::InstanceBuilder) -> Result<OsdiArena> {
+        b.set_entity_seed(self.entity_seed);
         for (name, value) in &self.instance {
             b.set_param_numeric(ParamScope::Instance, name, *value)
                 .map_err(native_error)?;
@@ -350,21 +470,6 @@ impl std::ops::Deref for Circuit {
 }
 
 impl Circuit {
-    pub(super) fn shared_bsim4_bypass(&self) -> bool {
-        let w = self.workspace.lock().unwrap();
-        let Some(native) = &w.native else {
-            return false;
-        };
-        let pool = &native.inner.pool;
-        (Arc::strong_count(&self.workspace) > 1 || Arc::strong_count(pool) > 1)
-            && pool.lock().unwrap().bsim4_preset != 0
-            && self
-                .core
-                .recipes
-                .iter()
-                .any(|(r, _)| r.model.eq_ignore_ascii_case("bsim4_ecl"))
-    }
-
     // A trial may use multiple workspaces for the same arena pool. Invalidate
     // all cached samples when the time origin changes, even at identical bias.
     pub(crate) fn native_step_origin(&mut self, origin: Option<f64>) -> Result<()> {
@@ -384,8 +489,46 @@ impl Circuit {
         Ok(())
     }
 
+    pub(crate) fn native_final_step(&self) -> bool {
+        self.core.osdi_final_step
+    }
+
+    pub(crate) fn native_accepts_steps(&self) -> bool {
+        self.core.osdi_accept || self.core.osdi_events
+    }
+
+    pub(crate) fn native_events(&self) -> bool {
+        self.core.osdi_events
+    }
+
+    pub(crate) fn native_boundary(&self, x: &[f64], finish: Option<f64>) -> Result<()> {
+        if !self.core.osdi_events {
+            return Ok(());
+        }
+        let w = self.workspace.lock().unwrap();
+        let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
+        pool.invalidate()?;
+        let mut bias = Vec::new();
+        for arena in pool.devices.iter_mut().filter(|a| a.has_events()) {
+            bias.clear();
+            bias.extend(
+                arena
+                    .scatter()
+                    .local_to_external
+                    .iter()
+                    .map(|&row| x[row as usize]),
+            );
+            match finish {
+                None => arena.initialize_transient(&bias),
+                Some(time) => arena.finish_transient(&bias, time),
+            }
+            .map_err(native_error)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn native_accept(&self, time: f64, image: &mut Option<NativeImage>) -> Result<()> {
-        if self.core.osdi_accept {
+        if self.native_accepts_steps() {
             let w = self.workspace.lock().unwrap();
             let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
             pool.workers = w.workers;
@@ -544,7 +687,7 @@ impl Libraries {
             }
         }
         let fixed = |&pin: &u32| pin == abi::GROUND || driven.contains(&Node(pin as usize));
-        self.recipes.iter().zip(arenas).all(|((r, report), arena)| {
+        self.recipes.iter().zip(arenas).all(|((r, _), arena)| {
             if r.terminals.len() != 4 || !r.terminals[1..].iter().all(fixed) {
                 return false;
             }
@@ -554,11 +697,15 @@ impl Libraries {
                     .node_names()
                     .get(..4)
                     .is_some_and(|pins| pins == ["d", "g", "s", "b"]);
-            (r.library.is_pinned_psp103(&r.model) || bsim4)
-                && report.periodic_memoryless()
-                && report.limiter_replays
+            r.library.is_pinned_psp103(&r.model) || bsim4
         })
     }
+}
+
+pub(super) fn predictable_models(recipes: &[(ArenaRecipe, zams_osdi::PurityReport)]) -> bool {
+    recipes.iter().all(|(recipe, report)| {
+        recipe.terminals.len() <= 2 || (report.periodic_memoryless() && report.limiter_replays)
+    })
 }
 
 /// Sweep-local ownership of libraries, immutable configured models and qualification certificates.
@@ -580,6 +727,14 @@ fn check_library(path: &Path, library: &OsdiLibrary, expected: Option<&str>) -> 
 }
 
 impl DeckModelCache {
+    /// Retained configured model cards and in-memory qualification reports.
+    pub fn entry_counts(&self) -> (usize, usize) {
+        (
+            self.models.lock().unwrap().len(),
+            self.certificates.report_count(),
+        )
+    }
+
     /// Pin an explicitly loaded library for subsequent builders using this path.
     /// Unlike automatic retention, the caller controls the set of pinned paths.
     pub fn register_library(&mut self, path: &Path, library: &Arc<OsdiLibrary>) {
@@ -621,6 +776,18 @@ impl DeckModelCache {
         Ok(())
     }
 
+    pub(crate) fn attach_registered(
+        &self,
+        builder: &mut CircuitBuilder,
+        path: &Path,
+    ) -> Result<()> {
+        let library = self
+            .library(path)
+            .ok_or_else(|| error(format!("unregistered OSDI library {}", path.display())))?;
+        self.bind_library(builder, library.clone());
+        Ok(())
+    }
+
     pub(crate) unsafe fn attach(
         &mut self,
         builder: &mut CircuitBuilder,
@@ -637,10 +804,14 @@ impl DeckModelCache {
             }
             library
         };
+        self.bind_library(builder, library);
+        Ok(())
+    }
+
+    fn bind_library(&self, builder: &mut CircuitBuilder, library: Arc<OsdiLibrary>) {
         builder.libraries.certificates = self.certificates.clone();
         builder.libraries.models = self.models.clone();
         builder.libraries.attach(library);
-        Ok(())
     }
 }
 
@@ -698,12 +869,18 @@ impl crate::SpiceDeck {
 }
 
 impl CircuitBuilder {
+    fn osdi_tolerances(&self) -> [f64; 5] {
+        let [rel, abs, volt] = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        let [epsmin, ini_lim] = self.sim_limits.unwrap_or(Self::DEFAULT_SIM_LIMITS);
+        [rel, abs, volt, epsmin, ini_lim]
+    }
+
     // Native setup can read $simparam and cache it in the model. Replay
     // changed recipes before constructing layouts or cloning workers.
     pub(super) fn sync_osdi_tolerances(&mut self) -> Result<()> {
-        let sim_tolerances = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        let sim_tolerances = self.osdi_tolerances();
         for ((recipe, report), arena) in self.libraries.recipes.iter_mut().zip(&mut self.arenas) {
-            if recipe.sim_tolerances == sim_tolerances {
+            if recipe.sim_tolerances.map(f64::to_bits) == sim_tolerances.map(f64::to_bits) {
                 continue;
             }
             recipe.sim_tolerances = sim_tolerances;
@@ -847,7 +1024,7 @@ impl CircuitBuilder {
         temp_c: f64,
     ) -> Result<()> {
         let card = self.prepare_osdi_model(model, params, strings, self.tnom, terminals)?;
-        self.add_osdi_instance_at(&card, instance.to_vec(), terminals, temp_c)
+        self.add_osdi_instance_at(&card, instance.to_vec(), terminals, temp_c, None)
     }
 
     pub(crate) fn prepare_osdi_model(
@@ -869,6 +1046,12 @@ impl CircuitBuilder {
             .find_model(model)
             .ok_or_else(|| error(format!("unknown OSDI model {model}")))?;
         let lib = &loaded.library;
+        // Report once per prepared card, outside worker and stencil replay.
+        if let Some(warning) =
+            nominal_warning(model, tnom_c, params, |key| lib.parameter_id(model, key))
+        {
+            eprintln!("{warning}");
+        }
         let mut numeric: Vec<_> = params
             .iter()
             .map(|(k, v)| (k.clone(), v.to_bits()))
@@ -921,12 +1104,31 @@ impl CircuitBuilder {
         })
     }
 
+    pub(crate) fn bind_osdi_ics(&mut self, path: &str, locals: &[&str]) {
+        let arena = self.arenas.last().unwrap();
+        let first = self.libraries.recipes.last().unwrap().0.first;
+        for local in locals {
+            if let Some(id) = arena
+                .node_names()
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(local))
+            {
+                let row = arena.scatter().external_node(id).unwrap();
+                if row >= first && row != abi::GROUND {
+                    self.osdi_ic_nodes
+                        .insert(format!("{path}.{local}"), Node(row as usize));
+                }
+            }
+        }
+    }
+
     pub(crate) fn add_osdi_instance_at(
         &mut self,
         card: &PreparedModel,
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
         temp_c: f64,
+        path: Option<&str>,
     ) -> Result<()> {
         let lib = &card.library;
         let model = card.model.as_ref();
@@ -993,7 +1195,7 @@ impl CircuitBuilder {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let sim_tolerances = self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES);
+        let sim_tolerances = self.osdi_tolerances();
         let key = ModelCard {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
@@ -1020,7 +1222,18 @@ impl CircuitBuilder {
             .libraries
             .tral_local_wake
             .unwrap_or(policy.tral_local_wake);
+        let entity_seed = if lib.version() == zams_osdi::AbiVersion::V0_5 {
+            // The public builder also supports unnamed devices. Give those
+            // deterministic ordinals before any parallel worker is created.
+            path.map_or_else(
+                || instance_seed(&format!("#{}", self.arenas.len())),
+                instance_seed,
+            )
+        } else {
+            0
+        };
         let mut recipe = ArenaRecipe {
+            entity_seed,
             bypass,
             experimental_anchor,
             verified_bsim4: card.verified_bsim4,
@@ -5928,6 +6141,8 @@ impl NewtonTiming {
             .unwrap_or(100)
     }
     pub(super) fn stage(&mut self, n: usize) {
+        // Include extended jump recovery in the final (100+) bucket.
+        let n = n.min(self.histogram.len() - 1);
         self.histogram[n] += 1;
     }
 }
@@ -6806,7 +7021,7 @@ impl<'a, 'd> TrialBatch<'a, 'd> {
                 &binding,
                 request.t,
                 flags,
-                request.gmin,
+                request.bias(),
                 stamp,
                 |j, out, bits| {
                     pending &= !(1 << j);
@@ -6845,6 +7060,16 @@ struct DeviceEvaluation<'a> {
     combined: Option<f64>,
 }
 impl DeviceEvaluation<'_> {
+    fn bias(&self) -> zams_osdi::EvalBias {
+        zams_osdi::EvalBias {
+            gmin: self.gmin,
+            source_scale: match self.mode.analysis {
+                Analysis::SourceStep(bits) => f64::from_bits(bits),
+                _ => 1.,
+            },
+        }
+    }
+
     fn use_affine(&self, d: &Instance) -> bool {
         self.latent && d.latency != Latency::Active
     }
@@ -6948,7 +7173,7 @@ impl DeviceEvaluation<'_> {
                 &d.slots.rows,
                 self.t,
                 flags,
-                self.gmin,
+                self.bias(),
                 self.need_jacobian || capture.is_some(),
             )
         }
@@ -7065,6 +7290,8 @@ impl DeviceEvaluation<'_> {
 pub(super) enum StampForm {
     Standalone,
     Absolute,
+    /// Differentiated constraints read separate native C and Q.
+    Split,
     EndpointReplay,
     Delta,
     TransientDelta(f64),
@@ -7604,31 +7831,6 @@ impl Native {
             limited: false,
         }
     }
-    // Only used by private DC workers after validating all layouts. Snapshots
-    // belong to the old arenas, even when the new cards have identical values.
-    pub(super) fn replace_dc_arenas(&mut self, core: &Core, mut arenas: ArenaDevices) {
-        let arenas = std::mem::take(&mut *arenas);
-        self.discard_trial();
-        self.residual_history.clear();
-        self.stationary.history.clear();
-        self.chord_history.clear();
-        for (i, (device, layout)) in self.devices.iter_mut().zip(&*core.layouts).enumerate() {
-            let mut local = std::mem::take(&mut device.local);
-            local.fill(0.);
-            *device = Instance::new(
-                layout,
-                &device.slots,
-                &arenas,
-                i,
-                local,
-                core.recipes[i].0.tral_local_wake,
-            );
-        }
-        self.bypass = core.osdi_bypass().then(|| BypassCache::new(core, &arenas));
-        self.strict_revoked = None;
-        *self.pool.lock().unwrap() = Arenas::new(arenas);
-    }
-
     pub(super) fn reset_tral_stats(&mut self, totals: TralStats) {
         self.tral_stats = totals;
         self.non_trial_passes = 0;
@@ -7773,6 +7975,134 @@ impl Native {
 
     fn certify(&self) -> bool {
         self.trial.as_ref().is_some_and(|s| s.config.certify)
+    }
+
+    /// Solve each device in isolation. Only copy a converged bias back to
+    /// the seed, so a failed solve cannot change a different device's start.
+    pub(super) fn follow_terminals(
+        &mut self,
+        layouts: &[BoundLayout],
+        x: &mut [f64],
+        fixed: &[bool],
+        gmin: f64,
+    ) -> Result<Vec<usize>> {
+        let mut pool = self.pool.lock().unwrap();
+        let mut skipped = Vec::new();
+        let mut sampled = false;
+        for (i, bound) in layouts.iter().enumerate() {
+            let rows = bound.rows();
+            if rows.iter().all(|&row| x[row] == 0.) {
+                continue;
+            }
+            let arena = &mut pool.devices[i];
+            let mut free: Vec<_> = rows
+                .iter()
+                .zip(&arena.scatter().slot_class)
+                .map(|(&row, class)| {
+                    !fixed[row] && matches!(class, SlotClass::Internal | SlotClass::Flow)
+                })
+                .collect();
+            if !free.contains(&true) {
+                continue;
+            }
+            sampled = true;
+            let snapshot = needs_snapshot(arena).then(|| arena.snapshot_states());
+            let mut bias: Vec<_> = rows.iter().map(|&row| x[row]).collect();
+            let result = Self::solve_bias(arena, &mut bias, &mut free, gmin);
+            if let Some(snapshot) = snapshot {
+                arena.restore(&snapshot).map_err(native_error)?;
+            }
+            match result {
+                Ok(()) => {
+                    for (k, &row) in rows.iter().enumerate() {
+                        if free[k] {
+                            x[row] = bias[k];
+                        }
+                    }
+                }
+                // Even a model abort can be specific to a speculative
+                // Newton iterate. The real startup still checks the model.
+                Err(_) => skipped.push(i),
+            }
+        }
+        if sampled {
+            pool.invalidate()?;
+            self.generation = None;
+            self.endpoint_generation = None;
+        }
+        Ok(skipped)
+    }
+
+    fn solve_bias(
+        arena: &mut OsdiArena,
+        bias: &mut [f64],
+        free: &mut [bool],
+        gmin: f64,
+    ) -> Result<()> {
+        let n = bias.len();
+        for iter in 0..50 {
+            let out = arena
+                .eval_dae_with_gmin(bias, 0., abi::ANALYSIS_TRAN, gmin, true)
+                .map_err(native_error)?;
+            let mut g = Matrix::new(n);
+            for k in out.scatter.active_jacobian_indices() {
+                let (r, c) = out.scatter.jacobian[k];
+                g.add(r as usize, c as usize, out.jr[k]);
+            }
+            if iter == 0 {
+                // Reachability through the static Jacobian, after summing
+                // collapsed entries. A floating island has no bias to follow.
+                let mut held: Vec<_> = free.iter().map(|f| !f).collect();
+                loop {
+                    let mut changed = false;
+                    for k in 0..n {
+                        if !held[k] && g.row(k).iter().any(|&(j, v)| held[j] && v != 0.) {
+                            held[k] = true;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                for (f, reachable) in free.iter_mut().zip(held) {
+                    *f &= reachable;
+                }
+                if !free.contains(&true) {
+                    return Ok(());
+                }
+            }
+
+            // Held slots have zero correction. Solve the small free block
+            // with the same pivot checks as the circuit's dense solve.
+            let slots: Vec<_> = (0..n).filter(|&k| free[k]).collect();
+            let mut a = Matrix::new(slots.len());
+            let mut rhs = Vec::with_capacity(slots.len());
+            for (i, &r) in slots.iter().enumerate() {
+                rhs.push(-out.f[r]);
+                for (j, &c) in slots.iter().enumerate() {
+                    a.add(i, j, g.get(r, c));
+                }
+            }
+            let (step, _) = crate::linear::solve(&a, &rhs, &Backend::Auto)?;
+            let dv = slots
+                .iter()
+                .zip(&step)
+                .filter(|&(&k, _)| !out.scatter.local_is_flow[k])
+                .map(|(_, d)| d.abs())
+                .fold(0., f64::max);
+            let scale = if iter == 0 { 1. } else { (0.3 / dv).min(1.) };
+            for (&k, d) in slots.iter().zip(step) {
+                bias[k] += scale * d;
+            }
+            if !all_finite(bias) {
+                break;
+            }
+            if dv < 1e-9 {
+                return Ok(());
+            }
+        }
+        Err(error("OSDI internal bias did not converge"))
     }
 
     pub(super) fn has_latent(&self) -> bool {
@@ -8306,6 +8636,7 @@ impl Native {
         Ok((current, stateful.then(|| arenas.native_snapshot())))
     }
     pub(super) fn capacitance(&self) -> Matrix {
+        debug_assert!(!self.affine_stamp);
         let mut matrix = self.jq.clone();
         for (e, v) in matrix.entries_mut().iter_mut().zip(&self.linear_charge) {
             e.1 += v;
@@ -8822,7 +9153,7 @@ impl Native {
         // Re-entering Newton in the same stage after an absolute Taylor
         // SAMPLE means reduced_balance declined it. Its retry must use
         // native F,Q on every lane, including stationary and latent ones.
-        let retry = matches!(form, StampForm::Absolute)
+        let retry = matches!(form, StampForm::Absolute | StampForm::Split)
             && arenas.taylor_sample_stage == Some(arenas.stage.get());
         let exact = (self.certify() || reduced_replay || retry) && !need_jacobian;
         let bypass =
@@ -8896,7 +9227,11 @@ impl Native {
                 .trial
                 .as_ref()
                 .is_some_and(|s| s.config.enable_incremental_scatter);
-        let affine_stamp = incremental && mode.limit && need_jacobian && !delta;
+        let affine_stamp = incremental
+            && mode.limit
+            && need_jacobian
+            && !delta
+            && !matches!(form, StampForm::Split);
         self.displaced.clear();
         self.refreshed_displaced = false;
         let refresh = self.tral_reduced_newton
@@ -9168,7 +9503,7 @@ impl Native {
                                     &d.slots.rows,
                                     t,
                                     flags,
-                                    gmin,
+                                    request.bias(),
                                     request.need_jacobian,
                                 )
                                 .map_err(native_error)?;
@@ -9560,6 +9895,33 @@ mod tests {
     use super::mock_fixture::mock_mos;
     use super::*;
     use crate::{api::*, AnalogSolverBridge, Config, Simulator};
+
+    #[test]
+    fn nominal_warning_only_for_omitted_bipolar_card_temperature() {
+        for name in ["VBIC13_4t", "hicumL2va", "mextram504"] {
+            let nominal = if name == "mextram504" { "tref" } else { "tnom" };
+            let warn = |deck, params: &[(String, f64)]| {
+                nominal_warning(name, deck, params, |key| {
+                    if key.eq_ignore_ascii_case(nominal) || key == "nominal_alias" {
+                        Some(12)
+                    } else if key == "tr" {
+                        Some(13)
+                    } else {
+                        None
+                    }
+                })
+            };
+            let warning = warn(Some(50.), &[]).unwrap();
+            assert!(warning.contains("27 °C") && warning.contains("tnom=50"));
+            assert!(warn(None, &[]).is_none());
+            assert!(warn(Some(27.), &[]).is_none());
+            assert!(warn(Some(50.), &[("tr".into(), 1e-12)]).is_some());
+            for alias in [nominal.to_ascii_uppercase(), "nominal_alias".into()] {
+                assert!(warn(Some(50.), &[(alias, 50.)]).is_none());
+            }
+        }
+        assert!(nominal_warning("bsim4va", Some(50.), &[], |_| None).is_none());
+    }
 
     #[test]
     fn bsim4_batch_requires_explicit_transient_preset() {
@@ -10168,6 +10530,80 @@ mod tests {
             Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
         };
         assert_eq!(run(c.worker_clone()?, 1)?, run(c, 20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn source_scale_tracks_dc_trials_at_identical_bias() -> Result<()> {
+        for count in [1, 256] {
+            let mut b = CircuitBuilder::with_mock_model("simparam")?;
+            let p = b.node("p");
+            for _ in 0..count {
+                b.add_osdi_instance(
+                    "simparam",
+                    &[],
+                    &[("key".into(), "sourceScaleFactor".into())],
+                    &[],
+                    &[p, GROUND],
+                    27.,
+                )?;
+            }
+            let c = b.build()?;
+            for workers in [1, 4, 8] {
+                c.set_osdi_workers(workers);
+                for alpha in [1., 0., 0.25, 0.875, 1.] {
+                    let terms = DcTerms {
+                        alpha,
+                        ..DcTerms::CLEAN
+                    };
+                    let (flow, _, _) = c.terminal_balance(0., &[1.], terms, false)?;
+                    assert_eq!(flow[p.0], count as f64 * alpha);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simparams_invalidate_setup_checkpoint_and_prefix() -> Result<()> {
+        use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+        let lib = mock_fixture::compile_mock("simparam");
+        let mut cache = DeckModelCache::default();
+        let mut checkpoints = std::collections::BTreeSet::new();
+        let mut prefixes = std::collections::HashSet::new();
+        for (option, reference) in [
+            ("", [1e-4, 1e-28, 0.]),
+            ("reltol=2e-4", [2e-4, 1e-28, 0.]),
+            ("epsmin=3e-28", [1e-4, 3e-28, 0.]),
+            ("iniLim=1", [1e-4, 1e-28, 1.]),
+        ] {
+            let mut deck = crate::parse_spice_str(
+                &format!("simparams\n.options temp=27 {option}\nI1 0 p 3\n.end"),
+                None,
+            )?;
+            deck.libraries.push(lib.clone());
+            // SAFETY: the local fixture is the only library.
+            let mut b = unsafe { deck.circuit_builder_cached(&mut cache)? };
+            let p = b.node("p");
+            for key in ["reltol", "epsmin", "iniLim"] {
+                b.add_osdi_instance(
+                    "simparam",
+                    &[],
+                    &[("key".into(), key.into())],
+                    &[],
+                    &[p, GROUND],
+                    27.,
+                )?;
+            }
+            let c = b.build()?;
+            let bias = c.dc(0., &Backend::Auto)?;
+            for (i, expected) in reference.into_iter().enumerate() {
+                assert_eq!(c.dc_opvars(i, &bias, ["value"])?, [Some(expected)]);
+            }
+            assert!(checkpoints.insert(c.checkpoint_key(true)?.1 .0));
+            let sim = Simulator::new(c, Config::default(), vec![], true)?;
+            assert!(prefixes.insert(PrefixCacheKey::compute(&sim, 0., &PrefixInputs::default())?));
+        }
         Ok(())
     }
 
@@ -11472,6 +11908,43 @@ mod tests {
         assert_eq!(encode(&expired), encode(&image));
         n.begin_trial(cfg, Some(&image), 10., false);
         assert!(n.devices[0].latency == Latency::StepLatent);
+        Ok(())
+    }
+
+    #[test]
+    fn d1_split_stamp_keeps_latent_charge() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let p = b.node("p");
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[p, GROUND], 27.)?;
+        let mut c = b.build()?;
+        c.configure_tral(Some(TralConfig::default()));
+        let bias = 0.0625;
+        let dv = 1. / 4096.;
+        c.begin_tral(None, 0., false);
+        c.charges_at(0., &[bias])?;
+        let image = c.finish_tral().unwrap();
+        c.begin_tral(Some(&image), 1., false);
+        let mut w = c.workspace.lock().unwrap();
+        let pool = w.native.as_ref().unwrap().pool.clone();
+        w.mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        w.stamp_locked(
+            &c,
+            1.,
+            &[bias + dv],
+            Equation::Differentiated(&[]),
+            Some(&mut pool.lock().unwrap()),
+        );
+        assert!(w.native_error.is_none());
+        let n = w.native.as_ref().unwrap();
+        assert!(n.has_latent());
+        // Q(v) = 2^-20 v². Both the slope and the tangent's value must
+        // be available separately to the differentiated projection.
+        let slope = 2f64.powi(-19) * bias;
+        assert_eq!(n.capacitance().get(0, 0), slope);
+        assert_eq!(n.q[0], slope * (bias / 2. + dv));
         Ok(())
     }
 
@@ -13455,6 +13928,75 @@ mod tests {
     }
 
     #[test]
+    fn canonical_instance_seed_is_stable_across_case_and_hierarchy() {
+        assert_eq!(instance_seed("XTOP.N1"), 0x904b0929);
+        assert_eq!(instance_seed("xtop.n1"), instance_seed("XTOP.N1"));
+        assert_ne!(instance_seed("xa.n1"), instance_seed("xb.n1"));
+    }
+
+    #[test]
+    fn thermal_energy_scales_with_heat_capacity_and_has_a_finite_floor() {
+        let cth = 4.29e-13;
+        assert_eq!(thermal_energy_tolerance(cth), cth * 1e-4);
+        for value in [0., -1., f64::NAN, f64::INFINITY] {
+            assert_eq!(thermal_energy_tolerance(value), THERMAL_Q_FLOOR);
+        }
+        assert!(thermal_energy_tolerance(0.) > 0.);
+    }
+
+    #[test]
+    fn thermal_energy_uses_effective_reactive_capacity_at_initial_bias() -> Result<()> {
+        // A zero diagonal falls back to CTH0. For a nonzero diagonal the
+        // derivative at the specified bias takes precedence over the card.
+        for (theta, capacity) in [(0., 1e-9), (2., 2e-9), (-1., 0.)] {
+            let mut builder = CircuitBuilder::with_mock_model("domains")?;
+            let pins = [builder.node("p"), GROUND, builder.node("theta")];
+            builder.ic(pins[2], theta);
+            builder.add_osdi_instance(
+                "domains",
+                &[("cth0".into(), 1e-9)],
+                &[],
+                &[("fault".into(), 8.)],
+                &pins,
+                27.,
+            )?;
+            let local = builder.arenas[0].scatter().node_mapping[2] as usize;
+            let c = builder.build()?;
+            for row in [pins[2].0, c.initial().len() + local] {
+                assert_eq!(
+                    c.thermal_charge_atol(row),
+                    thermal_energy_tolerance(capacity)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_override_recomputes_local_and_assembled_heat_capacity() -> Result<()> {
+        let build = |fault| -> Result<_> {
+            let mut builder = CircuitBuilder::with_mock_model("domains")?;
+            let pins = [builder.node("p"), GROUND, builder.node("theta")];
+            builder.ic(pins[2], 2.);
+            builder.add_osdi_instance(
+                "domains",
+                &[("cth0".into(), 1e-9)],
+                &[],
+                &[("fault".into(), fault)],
+                &pins,
+                27.,
+            )?;
+            builder.build()
+        };
+        let original = build(8.)?;
+        let edited = original.worker_clone_with_recipe(&[(0, "fault", 0.)])?;
+        let fresh = build(0.)?;
+        assert_ne!(original.core.heat_capacity, fresh.core.heat_capacity);
+        assert_eq!(edited.core.heat_capacity, fresh.core.heat_capacity);
+        Ok(())
+    }
+
+    #[test]
     fn thermal_rows_use_energy_tolerances_and_skip_electrical_gmin() -> Result<()> {
         let mut builder = CircuitBuilder::new();
         unsafe { builder.load_osdi_library(mock_fixture::compile_mock("domains"))? };
@@ -13470,7 +14012,7 @@ mod tests {
         for row in [theta, dim + local] {
             assert!(c.has_charge_storage(row));
             assert_eq!(c.flow_atol(row), 1e-9);
-            assert_eq!(c.thermal_charge_atol(row), 1e-12);
+            assert_eq!(c.thermal_charge_atol(row), 1e-13 * THERMAL_X_ATOL);
             assert_eq!(c.relative_storage_tolerance(row, 0., 1e-4), 0.);
         }
         assert_eq!(c.state_atol(theta, 1e-6), 1e-4);
@@ -13508,8 +14050,8 @@ mod tests {
         // Check the unlimited jump residual at zero bias against distinct
         // electrical charge and thermal energy conservation floors.
         for (row, mismatch, balanced) in [
-            (theta, 0.5e-12, true),
-            (theta, 2e-12, false),
+            (theta, 0.5e-17, true),
+            (theta, 2e-17, false),
             (p, 0.5e-12, false),
         ] {
             let mut target = zero.clone();
@@ -13518,7 +14060,14 @@ mod tests {
             w.stamp(&c, 0., &zero, eq);
             assert!(w.projection.differential.contains(&row));
             assert_eq!(
-                c.native_balanced(0., &zero, eq, &mut w, &mut None)?,
+                c.native_balanced(
+                    0.,
+                    &zero,
+                    eq,
+                    &mut w,
+                    &mut None,
+                    crate::linear::JumpSolve::Strict
+                )?,
                 balanced
             );
         }
@@ -13541,8 +14090,8 @@ mod tests {
         let c = b.build()?;
         let zero = c.initial().to_vec();
         for (row, mismatch, accepted) in [
-            (theta, 0.5e-12, true),
-            (theta, 2e-12, false),
+            (theta, 0.5e-17, true),
+            (theta, 2e-17, false),
             (p, 0.5e-12, false),
         ] {
             let mut target = zero.clone();
@@ -16344,7 +16893,7 @@ mod tests {
         for workers in [4, 20] {
             assert_eq!(run(workers)?, expected);
         }
-        assert!(c.core.flow_branches.get().is_some());
+        assert!(c.core.plans.flow_branches.get().is_some());
         Ok(())
     }
 
@@ -16542,8 +17091,9 @@ mod tests {
             max_step: 1e-3,
             ..Default::default()
         };
+        let parent = hidden(&c);
         let sim = Simulator::new(c.clone(), cfg, vec![], true)?;
-        let initial = hidden(&c);
+        let initial = hidden(&sim.circuit);
         let mut bridge = AnalogSolverBridge::new(sim, 1e-3, 128)?;
         bridge.set_speculation_depth(64);
         assert_eq!(bridge.speculation_depth(), 1);
@@ -16554,12 +17104,14 @@ mod tests {
         for generation in 0..3 {
             bridge.certify(PhysTime(0), end, generation, &[1])?;
             assert!(bridge.simulator().time > 0.);
-            let advanced = hidden(&c);
+            let advanced = hidden(&bridge.simulator().circuit);
+            assert_eq!(hidden(&c), parent);
             assert_ne!(advanced, initial);
             assert_eq!(*speculative.get_or_insert(advanced), advanced);
             bridge.invalidate(generation + 1, &[0])?;
             assert_eq!(bridge.simulator().time, 0.);
-            assert_eq!(hidden(&c), initial);
+            assert_eq!(hidden(&bridge.simulator().circuit), initial);
+            assert_eq!(hidden(&c), parent);
         }
         println!("mock_mos4 Pure/Stateful hidden {initial:016x} -> {:016x} -> {initial:016x}, {} invalidations, effective depth {}",speculative.unwrap(),bridge.metrics().rollback_count,bridge.speculation_depth());
         Ok(())

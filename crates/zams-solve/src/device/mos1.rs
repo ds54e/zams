@@ -36,6 +36,10 @@ pub struct Mos1 {
     pub l: f64,
     pub lambda: f64,
     pub cox: f64,
+    /// Flicker coefficient, exponent and MOS1 noise model selector.
+    pub kf: f64,
+    pub af: f64,
+    pub nlev: u8,
     /// Set to 0.4 for Ward–Dutton or a value in (0.5, 1] for legacy Meyer
     /// AC. Transient and PAC always use Ward–Dutton.
     pub xqc: f64,
@@ -48,6 +52,8 @@ pub struct Mos1 {
     pub gmin: f64,
     /// Number of parallel unit devices.
     pub multiplier: f64,
+    /// Oxide capacitance density retained for noise when a Meyer gate owns the charge.
+    pub meyer_cox: f64,
 }
 impl Mos1 {
     pub fn new(kind: MosType, d: Node, g: Node, s: Node, b: Node) -> Self {
@@ -67,6 +73,9 @@ impl Mos1 {
             l: 1e-6,
             lambda: 0.02,
             cox: 3e-3,
+            kf: 0.,
+            af: 1.,
+            nlev: 0,
             xqc: 0.4,
             cgso: 1e-10,
             cgdo: 1e-10,
@@ -76,6 +85,7 @@ impl Mos1 {
             pb: 0.8,
             gmin: crate::CircuitBuilder::DEFAULT_GMIN,
             multiplier: 1.,
+            meyer_cox: 0.,
         }
     }
 
@@ -155,6 +165,27 @@ impl Mos1 {
         Ok(())
     }
 
+    // Current and transconductance of a single channel, excluding junctions.
+    fn channel(&self, u: f64, vds: f64) -> (f64, f64, f64) {
+        if u <= 0. {
+            return (0., 0., 0.);
+        }
+        let beta = self.kp * self.w / self.l;
+        let modulation = 1. + self.lambda * vds;
+        let drop = vds.min(u);
+        let channel = beta * drop * (u - 0.5 * drop);
+        let gm = beta * modulation * drop;
+        let gds = beta * modulation * (u - drop) + self.lambda * channel;
+        (channel * modulation, gm, gds)
+    }
+    fn noise_bias(&self, x: &[f64]) -> (f64, f64, f64) {
+        let sign = self.sign();
+        let vds = sign * (x[0] - x[2]);
+        let source = if vds < 0. { x[0] } else { x[2] };
+        let (von, _) = self.threshold(sign * (x[3] - source));
+        self.channel(sign * (x[1] - source) - von, vds.abs())
+    }
+
     fn saturation_currents(&self) -> [f64; 2] {
         if self.js == 0. || self.ad == 0. || self.asrc == 0. {
             [self.isat; 2]
@@ -180,22 +211,77 @@ impl Mos1 {
         (self.vth + self.gamma * (body - root), self.gamma * slope)
     }
 
-    /// Full small-signal Meyer capacitances in active drain, source, bulk order.
+    pub(crate) fn stamp_meyer(
+        &mut self,
+        builder: &mut crate::CircuitBuilder,
+        temp: f64,
+        mut oxide: Oxide,
+    ) -> crate::Result<std::sync::Arc<MeyerGate>> {
+        let [d, g, s, b] = self.terminals;
+        let mut model = self.clone();
+        model.apply_temperature(temp)?;
+        if oxide.derived_gamma {
+            oxide.threshold_slope += model.gamma * (model.phi.sqrt() - self.phi.sqrt());
+        }
+        let nodes = [
+            d,
+            g,
+            s,
+            b,
+            builder.aux_unknown(),
+            builder.aux_unknown(),
+            builder.aux_unknown(),
+        ];
+        let gate = builder.register_meyer(MeyerGate {
+            nodes,
+            model,
+            oxide,
+            index: 0,
+            initial: None,
+        });
+        // The gate owns intrinsic storage. Keep overlaps on the channel
+        // and register both stamps under the same sensitivity axes.
+        self.meyer_cox = self.cox;
+        self.cox = 0.;
+        Ok(gate)
+    }
+
+    /// Gate fractions and partials with respect to overdrive and active Vds,
+    /// in active drain, source, bulk order. The saturation floor is capacitive only.
+    fn meyer_partition(&self, u: f64, vds: f64) -> [(f64, f64, f64); 3] {
+        let gb = (-u / self.phi).clamp(0., 1.);
+        let dgb = if gb > 0. && gb < 1. {
+            -1. / self.phi
+        } else {
+            0.
+        };
+        let channel = (2. / 3.) * (1. - 2. * gb).max(0.);
+        let slope = if channel > 0. { -4. / 3. * dgb } else { 0. };
+        let sat = u.max(MEYER_MIN_VDSAT);
+        if vds >= sat {
+            return [(0., 0., 0.), (channel, slope, 0.), (gb, dgb, 0.)];
+        }
+        let denom = 2. * sat - vds;
+        let dr = if u > MEYER_MIN_VDSAT {
+            -vds / denom.powi(2)
+        } else {
+            0.
+        };
+        let split = |r: f64, sign: f64| {
+            let f = 1. - r * r;
+            let df = -2. * channel * r * sign;
+            (channel * f, slope * f + df * dr, df * sat / denom.powi(2))
+        };
+        [
+            split(sat / denom, 1.),
+            split((sat - vds) / denom, -1.),
+            (gb, dgb, 0.),
+        ]
+    }
+
     fn meyer(&self, overdrive: f64, vds: f64) -> [f64; 3] {
         let c = self.cox * self.w * self.l;
-        let depletion = (-overdrive / self.phi).clamp(0., 1.);
-        let gb = c * depletion;
-        let channel = (2. / 3.) * c * (1. - 2. * depletion).max(0.);
-        // DEVqmeyer's 25 mV floor applies only to capacitive partitioning.
-        let sat = overdrive.max(MEYER_MIN_VDSAT);
-        if vds >= sat {
-            [0., channel, gb]
-        } else {
-            let denom = 2. * sat - vds;
-            let gd = channel * (1. - (sat / denom).powi(2));
-            let gs = channel * (1. - ((sat - vds) / denom).powi(2));
-            [gd, gs, gb]
-        }
+        self.meyer_partition(overdrive, vds).map(|(f, _, _)| f * c)
     }
 
     // Integrate the depletion and inversion ramps and differentiate the same
@@ -321,6 +407,237 @@ impl Mos1 {
     }
 }
 
+// TOX can also enter the conductive law through process defaults.
+// Slopes here are with respect to ln(TOX), before body bias.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Oxide {
+    pub tox: f64,
+    pub derived_gamma: bool,
+    pub derived_kp: bool,
+    pub threshold_slope: f64,
+}
+
+// Meyer specifies differential capacitances. Multiplying a voltage by
+// the instantaneous capacitance and differentiating would add V*dC/dt.
+// Instead, integrate three linear charge rows and route their rates through
+// the bias-dependent partition. The ordinary DAE history then handles
+// rejected steps, multiple stages, and restarts without mutable device state.
+#[derive(Clone, Debug)]
+pub(crate) struct MeyerGate {
+    pub oxide: Oxide,
+    pub index: usize,
+    initial: Option<[f64; 3]>,
+    pub nodes: [Node; 7],
+    pub model: Mos1,
+}
+
+impl MeyerGate {
+    fn rate_row(pin: usize) -> usize {
+        match pin {
+            0 => 4,
+            2 => 5,
+            3 => 6,
+            _ => unreachable!(),
+        }
+    }
+
+    // Use capacitances at both ends of the initial voltage jump. Store
+    // them by physical terminal so a reversal cannot exchange the history.
+    pub fn at_start(&self, bias: &[f64]) -> Self {
+        let mut start = self.clone();
+        let m = &self.model;
+        let x = m.terminals.map(|node| crate::voltage(bias, node));
+        let sign = m.sign();
+        let vds = sign * (x[0] - x[2]);
+        let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
+        let u = sign * (x[1] - x[s]) - m.threshold(sign * (x[3] - x[s])).0;
+        let mut initial = [0.; 3];
+        for (pin, (fraction, ..)) in [d, s, 3].into_iter().zip(m.meyer_partition(u, vds.abs())) {
+            initial[Self::rate_row(pin) - 4] = fraction;
+        }
+        start.initial = Some(initial);
+        start
+    }
+
+    // Differentiate the actual rate equations at fixed terminal voltages
+    // and currents. The adjoint propagates the bias/history dependence.
+    // For AC the operating-point rates are zero, but d(fraction)/dp
+    // still multiplies the AC rate in the conductance Jacobian.
+    pub fn partial(&self, axis: &str, bias: &[f64], out: &mut LocalStamp) {
+        out.clear(7);
+        let m = &self.model;
+        let x = self.nodes.map(|node| crate::voltage(bias, node));
+        let c = m.cox * m.w * m.l * m.multiplier;
+        let dc = match axis {
+            "w" => c / m.w,
+            "l" => c / m.l,
+            "m" => c / m.multiplier,
+            "cox" => c / m.cox,
+            "tox" => -c / self.oxide.tox,
+            _ => 0.,
+        };
+        for i in [0, 2, 3] {
+            let k = Self::rate_row(i);
+            out.q[k] = -dc * (x[1] - x[i]);
+            out.jq[7 * k + 1] = -dc;
+            out.jq[7 * k + i] = dc;
+        }
+        if !matches!(axis, "tox" | "vth" | "vto" | "vt0") {
+            return;
+        }
+        let sign = m.sign();
+        let vds = sign * (x[0] - x[2]);
+        let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
+        let vds = vds.abs();
+        let (von, body) = m.threshold(sign * (x[3] - x[s]));
+        let u = sign * (x[1] - x[s]) - von;
+        let du = match axis {
+            "vth" => -1.,
+            "tox" => {
+                let body_shift = if self.oxide.derived_gamma {
+                    von - m.vth
+                } else {
+                    0.
+                };
+                -(self.oxide.threshold_slope + body_shift) / self.oxide.tox
+            }
+            _ => -sign,
+        };
+        if axis == "tox" && u > 0. {
+            // The channel is proportional to KP. GAMMA also changes gmb
+            // independently of its shift of the overdrive.
+            let beta = m.multiplier * m.kp * m.w / m.l;
+            let gain = if self.oxide.derived_kp {
+                -1. / self.oxide.tox
+            } else {
+                0.
+            };
+            let drop = vds.min(u);
+            let ddrop = if u < vds { du } else { 0. };
+            let modulation = 1. + m.lambda * vds;
+            let di = beta * drop * (du + gain * (u - 0.5 * drop));
+            let gm = beta * modulation * (ddrop + gain * drop);
+            let gds = beta * modulation * (du - ddrop + gain * (u - drop)) + m.lambda * di;
+            let mut gmb = gm * body;
+            if self.oxide.derived_gamma {
+                gmb += beta * modulation * drop * body / self.oxide.tox;
+            }
+            out.f[d] = sign * di * modulation;
+            out.f[s] = -out.f[d];
+            for (j, df) in [(d, gds), (1, gm), (s, -gds - gm - gmb), (3, gmb)] {
+                out.jf[7 * d + j] = df;
+                out.jf[7 * s + j] = -df;
+            }
+        }
+        for (i, (_, slope, _)) in [d, s, 3].into_iter().zip(m.meyer_partition(u, vds)) {
+            let k = Self::rate_row(i);
+            let df = slope * du;
+            out.f[1] += df * x[k];
+            out.f[i] -= df * x[k];
+            out.jf[7 + k] = df;
+            out.jf[7 * i + k] = -df;
+        }
+    }
+}
+
+impl DeviceEval for MeyerGate {
+    fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
+        // Only the UIC startup circuit registers this limiter. A floating
+        // source can otherwise alternate between cutoff and inversion.
+        // Limit the Newton correction to one depletion ramp per iteration.
+        let step = [0, 2]
+            .map(|i| ((old[1] - old[i]) - (new[1] - new[i])).abs())
+            .into_iter()
+            .fold(0., f64::max);
+        (0.5 * self.model.phi / step).min(1.)
+    }
+
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn charge_conserving_terminals(&self) -> bool {
+        false
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        row >= 4 && (col == 1 || col == [0, 2, 3][row - 4])
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let mut h = crate::fingerprint::Digest::new();
+        h.bytes(b"MOS1 Meyer gate v2");
+        h.word(self.model.checkpoint_fingerprint()?);
+        Some(h.0)
+    }
+
+    fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        out.clear(7);
+        let m = &self.model;
+        let x = p.x;
+        let sign = m.sign();
+        let vds = sign * (x[0] - x[2]);
+        let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
+        let (von, body) = m.threshold(sign * (x[3] - x[s]));
+        let u = sign * (x[1] - x[s]) - von;
+        let c = m.cox * m.w * m.l * m.multiplier;
+        for (i, (fraction, du, dv)) in [d, s, 3].into_iter().zip(m.meyer_partition(u, vds.abs())) {
+            // The rate rows stay attached to physical terminals in reverse mode.
+            let k = Self::rate_row(i);
+            let (fraction, du, dv) = if let Some(initial) = self.initial {
+                (0.5 * (fraction + initial[k - 4]), 0.5 * du, 0.5 * dv)
+            } else {
+                (fraction, du, dv)
+            };
+            out.q[k] = -c * (x[1] - x[i]);
+            out.jq[7 * k + 1] = -c;
+            out.jq[7 * k + i] = c;
+            out.f[k] = x[k];
+            out.jf[7 * k + k] = 1.;
+            out.f[1] += fraction * x[k];
+            out.f[i] -= fraction * x[k];
+            out.jf[7 + k] = fraction;
+            out.jf[7 * i + k] = -fraction;
+            for (j, slope) in [
+                (d, dv),
+                (1, du),
+                (s, -dv - (1. + body) * du),
+                (3, body * du),
+            ] {
+                let tangent = sign * x[k] * slope;
+                out.jf[7 + j] += tangent;
+                out.jf[7 * i + j] -= tangent;
+            }
+        }
+        // When both overlaps vanish, pinch-off can remove the entire
+        // dynamic load of a floating drain. Regularize only the transient
+        // D-S mode with one ppm of the oxide capacitance. The difference
+        // of the two rates is C_ox W L dVds/dt, with no gate feedthrough.
+        if p.tran && m.cgdo == 0. && m.cgso == 0. {
+            const FRACTION: f64 = 1e-6;
+            let current = FRACTION * (x[5] - x[4]);
+            for (i, sign) in [(0, 1.), (2, -1.)] {
+                out.f[i] += sign * current;
+                out.jf[7 * i + 5] += sign * FRACTION;
+                out.jf[7 * i + 4] -= sign * FRACTION;
+            }
+        }
+        EvalFlags::default()
+    }
+}
+
 fn pair(matrix: &mut [f64], i: usize, j: usize, value: f64) {
     matrix[4 * i + i] += value;
     matrix[4 * j + j] += value;
@@ -335,22 +652,78 @@ impl DeviceEval for Mos1 {
                 "MOS1 xqc must be 0.4 or in (0.5, 1] for Meyer AC",
             ));
         }
+        if self.nlev > 2 {
+            return Err(crate::error("expected MOS1 NLEV 0, 1 or 2"));
+        }
+        if !self.kf.is_finite() || self.kf < 0. || !self.af.is_finite() {
+            return Err(crate::error("invalid MOS1 flicker parameters"));
+        }
         super::positive_parameter("MOS1", "m", self.multiplier)?;
         super::positive_parameter("MOS1", "w", self.w)?;
         super::positive_parameter("MOS1", "l", self.l)
     }
     fn noise_capability(&self) -> crate::NoiseCapability {
-        crate::NoiseCapability::Unknown
+        if self.kf == 0. {
+            crate::NoiseCapability::WhiteOnly
+        } else {
+            crate::NoiseCapability::Colored
+        }
+    }
+    fn white_noise_sources(&self, bias: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        let [d, _, s, _] = self.terminals;
+        let (_, gm, _) = self.noise_bias(bias);
+        Ok(vec![(
+            d,
+            s,
+            self.multiplier * (8. / 3.) * super::BOLTZMANN * self.kelvin() * gm.abs(),
+        )])
+    }
+    fn model_flicker(&self) -> bool {
+        true
+    }
+    fn flicker_noise_sources(
+        &self,
+        bias: &[f64],
+    ) -> crate::Result<Vec<(Node, Node, super::PowerLaw)>> {
+        if self.kf == 0. {
+            return Ok(Vec::new());
+        }
+        let [d, _, s, _] = self.terminals;
+        let (id, gm, _) = self.noise_bias(bias);
+        // Use the MOS1 noise fallback oxide thickness (100 nm) without
+        // enabling intrinsic gate charge on cards that omit TOX.
+        let cox = if self.meyer_cox > 0. {
+            self.meyer_cox
+        } else if self.cox > 0. {
+            self.cox
+        } else {
+            3.9 * 8.854214871e-12 / 1e-7
+        };
+        // NLEV=0 uses Leff². NLEV=1 uses channel area. NLEV=2
+        // refers gate noise through gm and applies AF to frequency.
+        let (strength, width, exp) = match self.nlev {
+            0 => (id.abs().powf(self.af), self.l, 1.),
+            1 => (id.abs().powf(self.af), self.w, 1.),
+            _ => (gm * gm, self.w, self.af),
+        };
+        let pwr = self.multiplier * self.kf * strength / (cox * width * self.l);
+        Ok(vec![(d, s, super::PowerLaw { pwr, exp })])
     }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"Mos1");
+        if self.kf != 0. {
+            h.numbers(&[self.kf, self.af, f64::from(self.nlev)]);
+        }
         if self.multiplier != 1. {
             h.numbers(&[self.multiplier]);
         }
         if self.cox != 0. {
             h.bytes(b"Ward-Dutton 40/60");
             h.word(self.xqc.to_bits());
+        }
+        if self.meyer_cox != 0. {
+            h.numbers(&[self.meyer_cox]);
         }
         h.word(self.kind as u64);
         h.numbers(&[
@@ -440,14 +813,9 @@ impl DeviceEval for Mos1 {
         let (von, body) = self.threshold(sign * (x[3] - x[s]));
         let u = sign * (x[1] - x[s]) - von;
         if u > 0. {
-            let beta = self.kp * self.w / self.l;
-            let modulation = 1. + self.lambda * vds;
-            let drop = vds.min(u);
-            let channel = beta * drop * (u - 0.5 * drop);
-            let gm = beta * modulation * drop;
-            let gds = beta * modulation * (u - drop) + self.lambda * channel;
+            let (channel, gm, gds) = self.channel(u, vds);
             let gmb = gm * body;
-            out.f[d] = sign * channel * modulation;
+            out.f[d] = sign * channel;
             out.f[s] = -out.f[d];
             for (j, df) in [(d, gds), (1, gm), (s, -(gds + gm + gmb)), (3, gmb)] {
                 out.jf[4 * d + j] = df;
@@ -477,6 +845,8 @@ impl DeviceEval for Mos1 {
 
         // Junctions stay on their physical terminals even in inverse mode.
         let vt = K_OVER_Q * self.kelvin();
+        // The entire stamp is multiplied below. GMIN is a single shunt per junction.
+        let gmin = self.gmin / self.multiplier;
         for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
             let v = sign * (x[3] - x[i]);
             let (current, conductance) = if v <= -3. * vt {
@@ -485,8 +855,8 @@ impl DeviceEval for Mos1 {
                 let (_, current, g) = diode_tangent(v, isat, vt);
                 (current, g)
             };
-            out.f[i] -= sign * (current + self.gmin * v);
-            pair(&mut out.jf, i, 3, conductance + self.gmin);
+            out.f[i] -= sign * (current + gmin * v);
+            pair(&mut out.jf, i, 3, conductance + gmin);
             let (q, cap) = depletion(v, self.cj, self.mj, self.pb, 0.5);
             out.q[i] -= sign * q;
             pair(&mut out.jq, i, 3, cap);

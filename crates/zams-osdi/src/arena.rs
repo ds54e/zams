@@ -1,5 +1,7 @@
 #[path = "bsim4.rs"]
 mod bsim4;
+mod events;
+pub(crate) mod opvars;
 
 #[path = "certification.rs"]
 mod certification;
@@ -15,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamScope {
@@ -43,6 +45,7 @@ pub struct OsdiBypassSnapshot {
 
 #[derive(Default, Debug)]
 struct StateImage {
+    events: Option<Arc<events::History>>,
     pending: Option<Box<(StepInfo, Vec<f64>)>>,
     epoch: u64,
     state_epoch: u64,
@@ -328,6 +331,7 @@ enum BatchPolicy {
 #[derive(Clone, Copy, PartialEq)]
 enum EvalMode {
     Full,
+    NoiseSources,
     Newton,
     Combined(f64),
     StaticNewton,
@@ -343,7 +347,7 @@ impl EvalMode {
         // select their own calculations and preserve the caller's analysis flags.
         let solver_flags = flags & !(JACOBIANS | LIM_RHS | CALC_OP | CALC_NOISE);
         let mut flags = match self {
-            Self::Full => flags | JACOBIANS | CALC_OP,
+            Self::Full | Self::NoiseSources => flags | JACOBIANS | CALC_OP,
             Self::Newton | Self::Combined(_) | Self::DynamicResiduals => solver_flags | JACOBIANS,
             Self::StaticNewton => solver_flags | CALC_RESIST_JACOBIAN,
             Self::Residuals => solver_flags,
@@ -411,12 +415,17 @@ struct Allocation {
 }
 impl Drop for Allocation {
     fn drop(&mut self) {
+        // SAFETY: Allocation::new transferred this exact boxed slice, including its length. Only
+        // the last Arc drops it.
         unsafe { drop(Box::from_raw(self.words.as_ptr())) }
     }
 }
 // Instance layouts are disjoint. Model storage is writable during private setup
 // and read-only after publication. The final owner performs deallocation.
+// SAFETY: Moving the owner preserves the fixed allocation and ownership of each disjoint region.
 unsafe impl Send for Allocation {}
+// SAFETY: Only private builders write models. Published models are immutable and each mutable
+// instance region has one owner.
 unsafe impl Sync for Allocation {}
 
 // A batch has one fixed allocation. Keep the stamps contiguous in evaluation
@@ -490,7 +499,9 @@ impl Storage {
         unsafe { std::slice::from_raw_parts_mut(self.buffer_ptr(b), b.len) }
     }
     fn copy(&mut self, a: Buffer, b: Buffer) {
-        debug_assert_eq!(a.len, b.len);
+        assert_eq!(a.len, b.len);
+        // SAFETY: The two state buffers are distinct, equally sized ranges reserved by
+        // Layout::new in this exclusive arena.
         unsafe { ptr::copy_nonoverlapping(self.buffer_ptr(a), self.buffer_ptr(b), a.len) }
     }
 }
@@ -562,6 +573,8 @@ enum Value {
 // instances of a configured card. Keep them off the per-instance hot path.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct SimTolerances {
+    epsmin: u64,
+    ini_lim: u64,
     reltol: u64,
     abstol: u64,
     vntol: u64,
@@ -570,6 +583,8 @@ struct SimTolerances {
 impl Default for SimTolerances {
     fn default() -> Self {
         Self {
+            epsmin: 1e-28_f64.to_bits(),
+            ini_lim: 0,
             reltol: 1e-4_f64.to_bits(),
             abstol: 1e-12_f64.to_bits(),
             vntol: 1e-6_f64.to_bits(),
@@ -602,9 +617,23 @@ impl Default for BypassOptions {
     }
 }
 
+// Only this exact setup was observed to be independent of the entity seed.
+struct SeedProbe {
+    settings: Box<[Setting]>,
+    temperature: u64,
+    terminals: Box<[u32]>,
+}
+
+fn same_settings(a: &[Setting], b: &[Setting]) -> bool {
+    a.iter()
+        .map(|s| (s.param.id, &s.value))
+        .eq(b.iter().map(|s| (s.param.id, &s.value)))
+}
+
 /// Fixed-address native model data and the strings referenced by its parameter slots.
 #[repr(align(64))]
 pub struct OsdiModel {
+    seed_independent: OnceLock<Option<SeedProbe>>,
     setup_conditions: Option<(u64, u64)>,
     tolerances: SimTolerances,
     bypass: BypassOptions,
@@ -616,6 +645,7 @@ pub struct OsdiModel {
 impl OsdiModel {
     fn blank(bytes: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            seed_independent: OnceLock::new(),
             storage: Allocation::new(bytes.max(1))?,
             setup_conditions: None,
             tolerances: SimTolerances::default(),
@@ -687,12 +717,6 @@ impl ModelKey {
         order.sort_unstable_by_key(|&i| (inputs[i].param.id, std::cmp::Reverse(i)));
         order.dedup_by_key(|i| inputs[*i].param.id);
         self.settings.clear();
-        // The qualification wire format encodes the two absolute tolerances
-        // and this canonical list. Reserve a host-only setting for reltol.
-        // Every native parameter ID is strictly below the u32 parameter count.
-        const HOST_RELTOL: u32 = u32::MAX;
-        self.settings
-            .push((HOST_RELTOL, Value::Real(tolerances.reltol)));
         self.settings.extend(order.iter().map(|&i| {
             let s = &inputs[i];
             (s.param.id, s.value.clone())
@@ -754,6 +778,7 @@ pub struct InstanceBuilder(OsdiArena, Vec<Setting>);
 pub struct InstanceTemplate {
     library: Arc<OsdiLibrary>,
     descriptor: usize,
+    entity_seed: u32,
     model: Arc<OsdiModel>,
     scatter: Arc<ScatterMap>,
 }
@@ -795,13 +820,15 @@ impl InstanceTemplate {
     }
 
     fn builder(&self, storage: Storage) -> InstanceBuilder {
-        InstanceBuilder::new(
+        let mut builder = InstanceBuilder::new(
             &self.library,
             self.descriptor,
             storage,
             self.model.clone(),
             self.scatter.clone(),
-        )
+        );
+        builder.set_entity_seed(self.entity_seed);
+        builder
     }
 }
 
@@ -888,6 +915,8 @@ impl Transient {
 
 #[derive(Default)]
 struct Runtime05 {
+    events: Option<Arc<events::History>>,
+    entity_seed: u32,
     // Solver context spans all Newton retries, independent of snapshot restores.
     origin: Option<f64>,
     pending: Option<StepInfo>,
@@ -895,6 +924,7 @@ struct Runtime05 {
 
 #[derive(Debug, Clone, Copy)]
 struct StepInfo {
+    corner: bool,
     time: f64,
     dt: f64,
     flags: u32,
@@ -939,6 +969,8 @@ pub struct OsdiArena {
 // Moving the owner leaves its backing allocation and CStrings fixed. The native
 // contract permits thread migration. Raw pointers prevent Sync and all calls
 // (including access) require exclusive mutable access.
+// SAFETY: The DSO permits thread migration. Moving the arena leaves its storage and retained
+// strings at fixed addresses.
 unsafe impl Send for OsdiArena {}
 
 impl Drop for OsdiArena {
@@ -949,23 +981,42 @@ impl Drop for OsdiArena {
     }
 }
 
+/// Live evaluation inputs. Setup, transient and ordinary DC use unity drive.
+#[derive(Clone, Copy)]
+pub struct EvalBias {
+    pub gmin: f64,
+    pub source_scale: f64,
+}
+
+impl From<f64> for EvalBias {
+    fn from(gmin: f64) -> Self {
+        Self {
+            gmin,
+            source_scale: 1.,
+        }
+    }
+}
+
+pub const SIMULATOR_VERSION: f64 = 47.;
+
 /// OSDI 0.4 OsdiSimParas, numeric null-terminated name/value arrays.
 /// ngspice 47 src/osdi/osdiload.c get_simparams supplies temperatures in
 /// Celsius, convergence options and source scaling. Advertise compatibility
-/// version 47 and full source scale. CMC Verilog-A $simparam geometry and
+/// version 47 and the live DC source scale. CMC Verilog-A $simparam geometry and
 /// junction defaults use unity scale, zero shrink and 1 A current limits.
 /// Deliberately omit iteration so setup, trials and replay agree.
 struct HostSimParamTable;
 
 impl HostSimParamTable {
     fn with_paras<T>(
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         tnom: f64,
         tolerances: SimTolerances,
         f: impl FnOnce(&mut OsdiSimParas) -> T,
     ) -> T {
         // OSDI models scan until the null name and supply their own defaults for
         // absent keys. Keep "iteration" absent so probes and replays see the same inputs.
+        let EvalBias { gmin, source_scale } = bias.into();
         let imax = 1.0;
         let params = [
             (c"gmin".as_ptr(), gmin),
@@ -974,9 +1025,10 @@ impl HostSimParamTable {
             (c"scale".as_ptr(), 1.),
             (c"shrink".as_ptr(), 0.), // CMC/Verilog-A shrink percentage (0.0 = no shrink).
             (c"reltol".as_ptr(), f64::from_bits(tolerances.reltol)),
-            (c"epsmin".as_ptr(), 1e-28),
-            (c"sourceScaleFactor".as_ptr(), 1.),
-            (c"simulatorVersion".as_ptr(), 47.),
+            (c"epsmin".as_ptr(), f64::from_bits(tolerances.epsmin)),
+            (c"iniLim".as_ptr(), f64::from_bits(tolerances.ini_lim)),
+            (c"sourceScaleFactor".as_ptr(), source_scale),
+            (c"simulatorVersion".as_ptr(), SIMULATOR_VERSION),
             (c"abstol".as_ptr(), f64::from_bits(tolerances.abstol)),
             (c"vntol".as_ptr(), f64::from_bits(tolerances.vntol)),
             (c"imax".as_ptr(), imax),
@@ -995,14 +1047,23 @@ impl HostSimParamTable {
     }
 }
 
-fn setup_status(stage: &'static str, call: impl FnOnce(*mut OsdiInitInfo)) -> Result<()> {
+// SAFETY: The native setup contract uses the host C allocator for error arrays.
+unsafe extern "C" {
+    fn free(p: Data);
+}
+
+fn setup_status(
+    stage: &'static str,
+    entity_seed: u32,
+    call: impl FnOnce(*mut OsdiInitInfo),
+) -> Result<()> {
     let mut info = OsdiInitInfo05 {
         base: OsdiInitInfo {
             flags: 0,
             num_errors: 0,
             errors: ptr::null_mut(),
         },
-        entity_seed: 0,
+        entity_seed,
     };
     // Derive the callback pointer from the entire allocation so 0.5 can read the tail.
     call((&raw mut info).cast::<OsdiInitInfo>());
@@ -1027,14 +1088,12 @@ fn setup_status(stage: &'static str, call: impl FnOnce(*mut OsdiInitInfo)) -> Re
         .map(|e| OsdiInitErrorReport {
             code: e.code,
             parameter_id: match e.code {
+                // SAFETY: This discriminant selects the initialized parameter_id union member.
                 INIT_ERR_OUT_OF_BOUNDS => Some(unsafe { e.payload.parameter_id }),
                 _ => None,
             },
         })
         .collect();
-    unsafe extern "C" {
-        fn free(p: Data);
-    }
     // SAFETY: reports own their data and the DSO uses the C allocator.
     unsafe { free(info.errors.cast()) };
     if info.flags != 0 || !reports.is_empty() {
@@ -1133,6 +1192,14 @@ impl InstanceBuilder {
                 || model.eq_ignore_ascii_case("bsim4_ecl"))
     }
 
+    /// Seed only the instance callback. The immutable shared model has
+    /// no instance path and must not depend on which lane was set up first.
+    pub fn set_entity_seed(&mut self, seed: u32) {
+        if let Transient::Osdi05(runtime) = &mut self.0.transient {
+            runtime.entity_seed = seed;
+        }
+    }
+
     /// Set the absolute current and voltage tolerances seen by $simparam.
     /// Templates inherit the original model's tolerances and cannot change them.
     pub fn set_sim_tolerances(&mut self, abstol: f64, vntol: f64) -> Result<()> {
@@ -1156,12 +1223,32 @@ impl InstanceBuilder {
             reltol: reltol.to_bits(),
             abstol: abstol.to_bits(),
             vntol: vntol.to_bits(),
+            ..self.0.configured_model.tolerances
         };
         if self.0.configured_model.tolerances != tolerances {
             self.0.private_builder_model()?;
             Arc::get_mut(&mut self.0.configured_model)
                 .expect("private model")
                 .tolerances = tolerances;
+        }
+        Ok(())
+    }
+
+    /// Configure the numerical floor and initial limiting option seen by VA.
+    pub fn set_sim_limits(&mut self, epsmin: f64, ini_lim: f64) -> Result<()> {
+        if !epsmin.is_finite() || epsmin <= 0. || !ini_lim.is_finite() {
+            return Err(invalid("invalid epsmin or iniLim"));
+        }
+        let limits = SimTolerances {
+            epsmin: epsmin.to_bits(),
+            ini_lim: ini_lim.to_bits(),
+            ..self.0.configured_model.tolerances
+        };
+        if limits != self.0.configured_model.tolerances {
+            self.0.private_builder_model()?;
+            Arc::get_mut(&mut self.0.configured_model)
+                .expect("private model")
+                .tolerances = limits;
         }
         Ok(())
     }
@@ -1293,6 +1380,8 @@ impl InstanceBuilder {
             self.0.private_builder_model()?;
         }
         let p = self.0.access(setting.param, setting.scope, true)?;
+        // SAFETY: access checked the writable scalar slot against the private blob. The setting
+        // retains any CString for the lifetime of the slot.
         unsafe {
             match &setting.value {
                 Value::Real(v) => p.cast::<f64>().write(f64::from_bits(*v)),
@@ -1368,6 +1457,7 @@ impl InstanceBuilder {
             let mut report = if arena.settings.is_empty()
                 && !arena.model_uses_abstime()
                 && !arena.has_accept()
+                && !arena.has_events()
             {
                 report.clone()
             } else {
@@ -1413,10 +1503,10 @@ impl InstanceBuilder {
         a.gmin = gmin;
         let lib = a.lib.clone();
         let m = &lib.models[a.id];
-        if terminals.len() > m.terminals {
+        if terminals.len() > m.wiring_limit() {
             return Err(OsdiError::InvalidNodeIndex {
                 index: terminals.len(),
-                count: m.terminals,
+                count: m.wiring_limit(),
             });
         }
         if [temperature, tnom]
@@ -1439,42 +1529,87 @@ impl InstanceBuilder {
         } else {
             lib.configured.lock().unwrap().configure(&mut a)?;
         }
-        let (inst, model) = a.data();
-        let map = a.storage.ptr::<u32>(m.mapping as usize);
+        let inst = a.data().0;
+        // SAFETY: The loader validates the map, state indices, collapse bytes and optional tail
+        // slot against the instance layout. Setup receives live private storage and scoped
+        // parameter/status buffers. The 0.5 contract preserves initialized setup bytes for the
+        // seed comparison.
         unsafe {
-            for i in 0..m.nodes.len() {
-                map.add(i).write(i as u32)
-            }
-            // V1 gives the native setup callback private zeroed scratch.
-            // The loader validated the trailing pointer slot and alignment.
-            let mut size = Vec::<u64>::new();
-            if m.shared_size_words != 0 {
-                size.try_reserve_exact(m.shared_size_words)
-                    .map_err(|e| OsdiError::LayoutMismatch(e.to_string()))?;
-                size.resize(m.shared_size_words, 0);
-                a.storage
-                    .ptr::<Data>(m.inst_bytes - size_of::<Data>())
-                    .write(size.as_mut_ptr().cast());
-            }
-            HostSimParamTable::with_paras(gmin, tnom, a.configured_model.tolerances, |paras| {
-                setup_status("instance", |out| {
-                    (m.setup_instance)(
-                        ptr::null_mut(),
-                        inst,
-                        model,
-                        temperature,
-                        terminals.len() as u32,
-                        paras,
-                        out,
-                    )
-                })
-            })?;
-            if !size.is_empty() {
-                let shared = a.configured_model.intern_size(size);
-                a.storage
-                    .ptr::<Data>(m.inst_bytes - size_of::<Data>())
-                    .write(shared.as_ptr().cast_mut().cast());
-                a.shared_size = Some(shared);
+            let setup = |a: &mut OsdiArena| -> Result<()> {
+                let (inst, model) = a.data();
+                let map = a.storage.ptr::<u32>(m.mapping as usize);
+                for i in 0..m.nodes.len() {
+                    map.add(i).write(i as u32)
+                }
+                // V1 gives the native setup callback private zeroed scratch.
+                // The loader validated the trailing pointer slot and alignment.
+                let mut size = Vec::<u64>::new();
+                if m.shared_size_words != 0 {
+                    size.try_reserve_exact(m.shared_size_words)
+                        .map_err(|e| OsdiError::LayoutMismatch(e.to_string()))?;
+                    size.resize(m.shared_size_words, 0);
+                    a.storage
+                        .ptr::<Data>(m.inst_bytes - size_of::<Data>())
+                        .write(size.as_mut_ptr().cast());
+                }
+                HostSimParamTable::with_paras(
+                    gmin,
+                    tnom,
+                    a.configured_model.tolerances,
+                    |paras| {
+                        setup_status("instance", a.entity_seed(), |out| {
+                            // 0.5 reads the initialization request before writing status.
+                            if m.module_flags & MODULEFLAG_HIDDEN_STATE != 0
+                                || !m.events.transitions.is_empty()
+                            {
+                                (*out).flags = INIT_HIDDEN_STATE;
+                            }
+                            (m.setup_instance)(
+                                ptr::null_mut(),
+                                inst,
+                                model,
+                                temperature,
+                                terminals.len().min(m.terminals) as u32,
+                                paras,
+                                out,
+                            )
+                        })
+                    },
+                )?;
+                if !size.is_empty() {
+                    let shared = a.configured_model.intern_size(size);
+                    a.storage
+                        .ptr::<Data>(m.inst_bytes - size_of::<Data>())
+                        .write(shared.as_ptr().cast_mut().cast());
+                    a.shared_size = Some(shared);
+                }
+                Ok(())
+            };
+            setup(&mut a)?;
+            if lib.version() == crate::AbiVersion::V0_5 {
+                // Probe once per configured card, before binding arena-local
+                // Jacobian pointers. A failed alternate seed cannot justify reuse.
+                a.configured_model.seed_independent.get_or_init(|| {
+                    let probe = || -> Result<bool> {
+                        let mut other = a.instance_template().instance()?;
+                        other.set_entity_seed(!a.entity_seed());
+                        for setting in &a.settings {
+                            other.apply(setting.clone())?;
+                        }
+                        setup(&mut other.0)?;
+                        // Both zero-filled allocations cover the validated instance
+                        // extent. Compare before binding arena-local Jacobian pointers.
+                        let bytes = std::slice::from_raw_parts(inst.cast::<u8>(), m.inst_bytes);
+                        let alternate =
+                            std::slice::from_raw_parts(other.0.data().0.cast::<u8>(), m.inst_bytes);
+                        Ok(bytes == alternate)
+                    };
+                    probe().unwrap_or(false).then(|| SeedProbe {
+                        settings: a.settings.clone(),
+                        temperature: temperature.to_bits(),
+                        terminals: terminals.into(),
+                    })
+                });
             }
             let collapsed = if m.pairs.is_empty() {
                 &[]
@@ -1522,6 +1657,15 @@ impl InstanceBuilder {
                             .is_some_and(|e| e <= m.inst_bytes)
                     })
                     .ok_or_else(|| invalid("instance string slot outside blob"))?;
+                if m.events
+                    .transitions
+                    .iter()
+                    .any(|tr| tr.output_offset as usize == off)
+                {
+                    return Err(invalid("transition output overlaps string pointer"));
+                }
+                // SAFETY: access checked pointer alignment and the range check above covers the
+                // entire initialized string slot.
                 fixups.push((off, unsafe { slot.cast::<*mut c_char>().read() }));
             }
             let numeric_ranges = if a.stateless_instance() {
@@ -1538,6 +1682,7 @@ impl InstanceBuilder {
             let _ = m.numeric_ranges.set(a.snapshot_ranges(&[])?);
         }
         a.rebind();
+        a.setup_events()?;
         a.prepare_bsim4()?;
         Ok(a)
     }
@@ -1556,6 +1701,8 @@ impl OsdiArena {
         // The validated mapping has one entry per descriptor node. The extra
         // voltage slot following the compact rows always reads zero.
         for (i, &v) in self.scatter.node_mapping.iter().enumerate() {
+            // SAFETY: ScatterMap has one entry per descriptor node and the loader checked the
+            // extent and alignment of the mapping array.
             unsafe {
                 map.add(i)
                     .write(if v == GROUND { self.active_nodes } else { v })
@@ -1571,7 +1718,9 @@ impl OsdiArena {
             f64::from_bits(key.tnom),
             key.tolerances,
             |paras| {
-                setup_status("model", |out| unsafe {
+                // SAFETY: The builder owns this model exclusively. Both parameter and status
+                // records live through the synchronous callback.
+                setup_status("model", 0, |out| unsafe {
                     (self.model().setup_model)(ptr::null_mut(), model, paras, out)
                 })
             },
@@ -1613,6 +1762,7 @@ impl OsdiArena {
         InstanceTemplate {
             library: self.lib.clone(),
             descriptor: self.id,
+            entity_seed: self.entity_seed(),
             model: self.configured_model.clone(),
             scatter: self.scatter.clone(),
         }
@@ -1646,6 +1796,7 @@ impl OsdiArena {
     pub fn stamp_may_depend_on_time(&self) -> bool {
         self.model_uses_abstime()
             || self.has_accept()
+            || self.has_events()
             || !(self.lib.time_independent_stamp || self.lib.is_pinned_psp103(&self.model().name))
     }
 
@@ -1667,17 +1818,35 @@ impl OsdiArena {
             && self.same_instance_setup(other)
     }
 
+    pub fn entity_seed(&self) -> u32 {
+        match &self.transient {
+            Transient::Osdi05(runtime) => runtime.entity_seed,
+            _ => 0,
+        }
+    }
+
+    // Only qualification and equivalent-stamp reuse can elide the seed.
+    // Templates and replay identities always retain the actual path seed.
+    fn qualification_seed(&self) -> u32 {
+        if let Some(Some(probe)) = self.configured_model.seed_independent.get()
+            && probe.temperature == self.temperature.to_bits()
+            && *probe.terminals == self.scatter.terminals
+            && same_settings(&probe.settings, &self.settings)
+        {
+            0
+        } else {
+            self.entity_seed()
+        }
+    }
+
     fn same_instance_setup(&self, other: &Self) -> bool {
-        self.temperature.to_bits() == other.temperature.to_bits()
+        self.qualification_seed() == other.qualification_seed()
+            && self.temperature.to_bits() == other.temperature.to_bits()
             && (Arc::ptr_eq(&self.scatter, &other.scatter)
                 || (self.scatter.terminals == other.scatter.terminals
                     && self.scatter.node_mapping == other.scatter.node_mapping
                     && self.scatter.collapse_bits == other.scatter.collapse_bits))
-            && self
-                .settings
-                .iter()
-                .map(|s| (s.param.id, &s.value))
-                .eq(other.settings.iter().map(|s| (s.param.id, &s.value)))
+            && same_settings(&self.settings, &other.settings)
     }
     pub fn active_nodes(&self) -> usize {
         debug_assert_eq!(
@@ -1767,7 +1936,7 @@ impl OsdiArena {
     /// are then scratch, valid until the next evaluation. The Berkeley shim
     /// rejects nonzero trnqsMod and acnqsMod before publishing an instance.
     pub fn stateless_instance(&self) -> bool {
-        self.lib.stateless_instance && !self.has_accept()
+        self.lib.stateless_instance && !self.has_accept() && !self.has_events()
     }
     /// One name per compact voltage slot. Tied or collapsed nodes use the first
     /// descriptor name for that slot. Ground has no compact slot.
@@ -1844,6 +2013,8 @@ impl OsdiArena {
         } else {
             ACCESS_FLAG_READ
         };
+        // SAFETY: The descriptor supplies the parameter ID and callback. Both blobs are live and
+        // setters operate only on private storage.
         let slot = unsafe { (self.model().access)(inst, model, p.id, flags) };
         let aligned = match p.flags & PARA_TY_MASK {
             PARA_TY_REAL => slot.cast::<f64>().is_aligned(),
@@ -1853,7 +2024,7 @@ impl OsdiArena {
         if slot.is_null() || !aligned {
             return Err(invalid(format!("invalid access slot for id {}", p.id)));
         }
-        if set {
+        {
             let (base, len) = match scope {
                 ParamScope::Model => (model, self.model().model_bytes),
                 ParamScope::Instance => (inst, self.model().inst_bytes),
@@ -1939,6 +2110,8 @@ impl OsdiArena {
         Ok(self.parameter(ParamScope::Instance, name, PARA_TY_REAL)?.id)
     }
     pub fn get_real_param(&mut self, scope: ParamScope, name: &str) -> Result<f64> {
+        // SAFETY: read_param checks the scalar type, non-null slot and alignment. The DSO
+        // supplies an initialized real.
         Ok(unsafe {
             self.read_param(scope, name, PARA_TY_REAL)?
                 .cast::<f64>()
@@ -1946,6 +2119,8 @@ impl OsdiArena {
         })
     }
     pub fn get_int_param(&mut self, scope: ParamScope, name: &str) -> Result<i32> {
+        // SAFETY: read_param validates the scalar slot and the DSO supplies an initialized
+        // integer.
         Ok(unsafe {
             self.read_param(scope, name, PARA_TY_INT)?
                 .cast::<i32>()
@@ -1953,6 +2128,8 @@ impl OsdiArena {
         })
     }
     pub fn get_string_param(&mut self, scope: ParamScope, name: &str) -> Result<String> {
+        // SAFETY: read_param validates an aligned scalar string slot. Its initialized pointer
+        // may be null.
         let s = unsafe {
             self.read_param(scope, name, PARA_TY_STR)?
                 .cast::<*const c_char>()
@@ -1961,12 +2138,19 @@ impl OsdiArena {
         if s.is_null() {
             return Err(invalid("unset string"));
         }
+        // SAFETY: The non-null string is NUL terminated by the DSO and copied before the next
+        // callback.
         Ok(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
     }
     /// Read a scalar real or integer output of the most recent CALC_OP evaluation.
     /// For bsim4va without native outputs, sample the quasi-static terminal
     /// quantities at the last evaluated voltages. See [Self::dc_opvars].
     pub fn get_opvar(&mut self, name: &str) -> Result<f64> {
+        if self.epoch != 0 && opvars::vbic_layout(&self.model().name, self.node_names()) {
+            let v = self.storage.values(self.prev_solve())[..self.active_nodes()].to_vec();
+            return self.vbic_opvars(&v, [name])?[0]
+                .ok_or_else(|| OsdiError::UnknownParam(name.into()));
+        }
         if self.epoch != 0 && self.bsim4_without_outputs() {
             let v = self.storage.values(self.prev_solve())[..self.active_nodes()].to_vec();
             return self.bsim4_opvars(&v, [name])?[0]
@@ -1984,7 +2168,11 @@ impl OsdiArena {
         }
         let slot = self.access(p, ParamScope::Instance, false)?;
         match p.flags & PARA_TY_MASK {
+            // SAFETY: access validated the aligned slot and the descriptor identifies an
+            // initialized real output.
             PARA_TY_REAL => Ok(unsafe { slot.cast::<f64>().read() }),
+            // SAFETY: The validated scalar output slot contains an integer of the declared ABI
+            // type.
             PARA_TY_INT => Ok(f64::from(unsafe { slot.cast::<i32>().read() })),
             _ => Err(OsdiError::UnsupportedFeature(format!(
                 "expected numeric opvar {name}"
@@ -2005,6 +2193,24 @@ impl OsdiArena {
         if self.bsim4_without_outputs() {
             return self.bsim4_opvars(v, names);
         }
+        if opvars::vbic_layout(&self.model().name, self.node_names()) {
+            return self.vbic_opvars(v, names);
+        }
+        let pins = ["id", "ig", "is", "ib"];
+        let currents = if names.iter().any(|name| {
+            pins.contains(name)
+                && !self
+                    .model()
+                    .params
+                    .get(*name)
+                    .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
+        }) && self.model().terminals == 4
+            && self.lib.mos_terminal_order(&self.model().name).is_ok()
+        {
+            Some(self.mos_currents(v)?)
+        } else {
+            None
+        };
         let image = self.snapshot();
         let result = (|| {
             self.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
@@ -2021,6 +2227,8 @@ impl OsdiArena {
                         return Err(invalid(format!("non-finite opvar {name}")));
                     }
                     *dst = Some(value);
+                } else if let Some(i) = pins.iter().position(|&s| s == name) {
+                    *dst = currents.map(|pins| pins[i]);
                 }
             }
             Ok(values)
@@ -2065,7 +2273,7 @@ impl OsdiArena {
         } else {
             self.storage.buffer_ptr(l.jac[1])
         };
-        let resist = (0..m.jac.len()).map(move |i| {
+        let resist = (0..m.jac.len() - 2 * m.events.delays.len()).map(move |i| {
             (
                 m.resist as usize + i * size_of::<Data>(),
                 jr.wrapping_add(i),
@@ -2083,9 +2291,13 @@ impl OsdiArena {
     fn rebind(&mut self) {
         self.transient.forget_stamp();
         self.jacobian_pointers()
+            // SAFETY: Loader-checked pointer slots are inside this instance. Their targets are
+            // stable entries of the current stamp buffers.
             .for_each(|(off, p)| unsafe { self.storage.ptr::<*mut f64>(off).write(p) });
         if let Some(strings) = &self.strings {
             for &(off, p) in &strings.fixups {
+                // SAFETY: Setup saved only aligned, in-bounds slots whose strings remain live
+                // for the instance lifetime.
                 unsafe { self.storage.ptr::<*mut c_char>(off).write(p) }
             }
         }
@@ -2149,6 +2361,9 @@ impl OsdiArena {
 
     fn capture(&self, image: &mut StateImage) {
         image.pending = None;
+        if let Transient::Osdi05(runtime) = &self.transient {
+            image.events.clone_from(&runtime.events);
+        }
         image.state_epoch = self.transient.state_epoch();
         if let Transient::Osdi05(runtime) = &self.transient
             && let Some(step) = runtime.pending
@@ -2177,6 +2392,8 @@ impl OsdiArena {
             None => self.model().numeric_ranges.get().expect("setup completed"),
         };
         for r in ranges {
+            // SAFETY: snapshot_ranges excludes pointer slots and stays within inst_bytes. The
+            // separate MaybeUninit destination also covers any padding.
             unsafe {
                 ptr::copy_nonoverlapping(
                     self.storage.ptr(r.start),
@@ -2396,6 +2613,8 @@ impl OsdiArena {
             return;
         }
         if !image.inst_bytes.is_empty() {
+            // SAFETY: The same-arena snapshot holds exactly inst_bytes of possibly uninitialized
+            // data, disjoint from the destination. rebind restores pointers before use.
             unsafe {
                 ptr::copy_nonoverlapping(
                     image.inst_bytes.as_ptr(),
@@ -2405,14 +2624,10 @@ impl OsdiArena {
             }
             self.rebind();
         }
-        unsafe {
-            ptr::copy_nonoverlapping(
-                image.prev_solve.as_ptr(),
-                self.storage.buffer_ptr(self.prev_solve()),
-                image.prev_solve.len(),
-            );
-        }
+        self.storage.values_mut(self.prev_solve())[..image.prev_solve.len()]
+            .copy_from_slice(&image.prev_solve);
         if let Transient::Osdi05(runtime) = &mut self.transient {
+            runtime.events.clone_from(&image.events);
             runtime.pending = image.pending.as_deref().map(|(info, _)| *info);
             if let Some((_, values)) = image.pending.as_deref() {
                 self.restore_state_buffer(!self.current, values);
@@ -2425,6 +2640,19 @@ impl OsdiArena {
         self.restore_limiter(image);
     }
 
+    // Qualification and transient noise need only the native source densities.
+    // No small-signal transfer matrix is requested or returned here.
+    pub(crate) fn prepare_noise_sources(&mut self, bias: &[f64], time: f64) -> Result<()> {
+        self.eval_mode(
+            bias,
+            time,
+            ANALYSIS_NOISE | CALC_NOISE,
+            self.gmin,
+            EvalMode::NoiseSources,
+        )?;
+        Ok(())
+    }
+
     fn load_native_densities(
         &self,
         hz: f64,
@@ -2432,8 +2660,13 @@ impl OsdiArena {
         log_density: &mut Vec<f64>,
     ) -> Result<()> {
         let desc = self.model();
+        if psd.len() != desc.noise_sources.len() {
+            return Err(invalid("noise output length mismatch"));
+        }
         psd.fill(f64::NAN);
         let (inst, model) = self.data();
+        // SAFETY: The loaded ABI selects the signature. Each output covers all noise sources and
+        // both native blobs remain live.
         unsafe {
             if let Some(load) = desc.load_noise03 {
                 log_density.resize(psd.len(), 0.);
@@ -2472,6 +2705,7 @@ impl OsdiArena {
         bias: &[f64],
         grid: &'g [f64],
     ) -> Result<crate::NoiseTape<'g>> {
+        self.check_small_signal()?;
         crate::noise::validate_frequency_grid(grid)?;
         let row = |n| {
             if n == GROUND {
@@ -2600,6 +2834,7 @@ impl OsdiArena {
 
     /// Frequency-domain adjoints already include internal flow equations.
     pub fn periodic_noise(&mut self, v: &[f64], time: f64) -> Result<crate::WhiteNoiseSample> {
+        self.check_small_signal()?;
         self.sample_noise(v, time, true)
     }
 
@@ -2621,7 +2856,7 @@ impl OsdiArena {
         let mut density = vec![0.; desc.noise_sources.len()];
         let image = self.snapshot();
         let sample = (|| {
-            self.eval(v, time, ANALYSIS_NOISE | CALC_NOISE)?;
+            self.prepare_noise_sources(v, time)?;
             let mut logs = Vec::new();
             self.load_densities(1., &mut density, &mut logs)?;
             // A sampled PSD cannot establish that a colored spectrum vanishes
@@ -2680,9 +2915,10 @@ impl OsdiArena {
 
     /// Commit the successful, unlimited transient evaluation at this endpoint
     /// once. Restore the endpoint snapshot first if other probes intervened.
-    /// A descriptor without an accept hook requires no action.
+    /// Also commits host-managed event and delay histories.
     pub fn accept_step(&mut self, time: f64) -> Result<()> {
-        let Some(accept) = self.model().accept else {
+        let accept = self.model().accept;
+        if accept.is_none() && !self.has_events() {
             return Ok(());
         };
         let Transient::Osdi05(runtime) = &mut self.transient else {
@@ -2698,6 +2934,9 @@ impl OsdiArena {
             .ok_or_else(|| invalid("arena epoch exhausted"))?;
         self.epoch = self.last_issued_epoch;
         runtime.pending = None;
+        let Some(accept) = accept else {
+            return self.commit_events(step);
+        };
         let (inst, model) = self.data();
         let tolerances = self.configured_model.tolerances;
         // SAFETY: the checked descriptor stride selects the callback ABI.
@@ -2725,7 +2964,7 @@ impl OsdiArena {
                 }
             }
         }
-        Ok(())
+        self.commit_events(step)
     }
 
     /// Evaluate a compact voltage vector, advancing limiter state on success.
@@ -2819,7 +3058,7 @@ impl OsdiArena {
         rows: &[usize],
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         load_jacobians: bool,
     ) -> Result<InstanceEvalOutput<'_>> {
         // Small, uncolored solver layouts have usize rows. Dispatch a
@@ -2842,7 +3081,7 @@ impl OsdiArena {
                 std::iter::once(&compact[..rows.len()]),
                 time,
                 flags,
-                gmin,
+                bias,
                 stamp,
                 |out| output = Some(out),
             )?;
@@ -2852,7 +3091,7 @@ impl OsdiArena {
         self.eval_prepared(
             time,
             flags & !preset,
-            gmin,
+            bias,
             self.dae_mode(flags, load_jacobians),
         )
     }
@@ -2865,17 +3104,18 @@ impl OsdiArena {
         rows: &[u32],
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
     ) -> Result<InstanceEvalOutput<'_>> {
+        let bias = bias.into();
         self.gather(x, rows, |i| i as usize)?;
         let flags = flags & !(EVAL_BYPASS_AX | EVAL_BYPASS_MX);
         let (stamp, _) = stamp.into();
         match stamp {
-            MappedStamp::Transient(k) => self.eval_transient_prepared(time, flags, gmin, k),
+            MappedStamp::Transient(k) => self.eval_transient_prepared(time, flags, bias.gmin, k),
             _ => {
                 let mode = self.dae_mode(flags, matches!(stamp, MappedStamp::Newton));
-                self.eval_prepared(time, flags, gmin, mode)
+                self.eval_prepared(time, flags, bias, mode)
             }
         }
     }
@@ -2975,7 +3215,7 @@ impl OsdiArena {
         bindings: impl ExactSizeIterator<Item = &'r [u32]>,
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         emit: impl FnMut(InstanceEvalOutput<'a>),
     ) -> Result<()> {
@@ -2985,7 +3225,7 @@ impl OsdiArena {
             bindings,
             time,
             flags,
-            gmin,
+            bias,
             stamp,
             Self::batch_policy(),
             emit,
@@ -3039,7 +3279,7 @@ impl OsdiArena {
         bindings: impl Fn(usize) -> &'r [u32],
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         emit: impl FnMut(usize, InstanceEvalOutput<'a>),
     ) -> Result<()> {
@@ -3049,7 +3289,7 @@ impl OsdiArena {
             |i| Ok(bindings(i)),
             time,
             flags,
-            gmin,
+            bias,
             stamp,
             Self::batch_policy(),
             emit,
@@ -3065,7 +3305,7 @@ impl OsdiArena {
         bindings: impl Fn(usize) -> &'r [u32],
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         emit: impl FnMut(usize, InstanceEvalOutput<'a>, u32),
     ) -> Result<()> {
@@ -3075,7 +3315,7 @@ impl OsdiArena {
             |i| Ok(bindings(i)),
             time,
             flags,
-            gmin,
+            bias,
             stamp,
             Self::batch_policy(),
             emit,
@@ -3094,7 +3334,7 @@ impl OsdiArena {
         bindings: impl ExactSizeIterator<Item = &'r [u32]>,
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         native: bool,
         emit: impl FnMut(InstanceEvalOutput<'a>),
@@ -3116,7 +3356,7 @@ impl OsdiArena {
             bindings,
             time,
             flags,
-            gmin,
+            bias,
             (stamp, fast),
             policy,
             emit,
@@ -3130,7 +3370,7 @@ impl OsdiArena {
         mut bindings: impl ExactSizeIterator<Item = &'r [u32]>,
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         policy: BatchPolicy,
         mut emit: impl FnMut(InstanceEvalOutput<'a>),
@@ -3147,7 +3387,7 @@ impl OsdiArena {
             |_| bindings.next().ok_or_else(wrong_count),
             time,
             flags,
-            gmin,
+            bias,
             stamp,
             policy,
             |_, out| emit(out),
@@ -3161,7 +3401,7 @@ impl OsdiArena {
         rows: impl FnMut(usize) -> Result<&'r [u32]>,
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         policy: BatchPolicy,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>),
@@ -3172,7 +3412,7 @@ impl OsdiArena {
             rows,
             time,
             flags,
-            gmin,
+            bias,
             stamp,
             policy,
             |i, out, _| emit(i, out),
@@ -3186,11 +3426,12 @@ impl OsdiArena {
         mut rows: impl FnMut(usize) -> Result<&'r [u32]>,
         time: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         stamp: impl Into<BatchStamp>,
         policy: BatchPolicy,
         mut emit: impl FnMut(usize, InstanceEvalOutput<'a>, u32),
     ) -> Result<()> {
+        let bias = bias.into();
         let (stamp, fast_residual) = stamp.into();
         let preset = flags & (EVAL_BYPASS_AX | EVAL_BYPASS_MX);
         let flags = flags & !(preset | EVAL_OVERWRITE);
@@ -3198,7 +3439,7 @@ impl OsdiArena {
             for (i, a) in arenas {
                 emit(
                     i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
                     0,
                 );
             }
@@ -3233,7 +3474,7 @@ impl OsdiArena {
                 let (i, a) = arenas.next().unwrap();
                 emit(
                     i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
                     0,
                 );
                 continue;
@@ -3309,7 +3550,7 @@ impl OsdiArena {
                 }
                 let mut hint = 0;
                 if mx && reuse {
-                    match a.mx_predict(mode, flags, gmin, distinct != 0) {
+                    match a.mx_predict(mode, flags, bias.gmin, distinct != 0) {
                         Ok(hit) => {
                             run[pos] = Some((i, a, Work::Hit(hit)));
                             continue;
@@ -3347,7 +3588,7 @@ impl OsdiArena {
                 let (i, a) = arenas.next().unwrap();
                 emit(
                     i,
-                    a.eval_mapped_stamp(x, rows(i)?, time, flags, gmin, stamp)?,
+                    a.eval_mapped_stamp(x, rows(i)?, time, flags, bias, stamp)?,
                     0,
                 );
                 continue;
@@ -3369,10 +3610,7 @@ impl OsdiArena {
                         native_flags |= EVAL_RESET_BYPASS;
                     }
                 }
-                // SAFETY: the loaded single descriptor owns this callback.
-                // Each lane borrows disjoint, fixed-address arena buffers.
-                // Parameters and lane pointers live through this call only.
-                HostSimParamTable::with_paras(gmin, tnom, tolerances, |paras| {
+                HostSimParamTable::with_paras(bias, tnom, tolerances, |paras| {
                     let mut extended;
                     let parameters = if mx {
                         native_flags |= EVAL_MX_HOT;
@@ -3384,6 +3622,8 @@ impl OsdiArena {
                     } else {
                         ptr::from_mut(paras)
                     };
+                    // SAFETY: The checked batch callback receives distinct lanes with disjoint
+                    // storage and live parameter and optional hot-entry tables.
                     unsafe {
                         eval(
                             batch.lanes.as_mut_ptr(),
@@ -3426,7 +3666,7 @@ impl OsdiArena {
                     break;
                 }
                 if mx {
-                    a.mx_record_native(mode, flags, gmin, ret);
+                    a.mx_record_native(mode, flags, bias.gmin, ret);
                 }
                 if leader < pos {
                     a.replay_finger(prefix[leader].as_ref().unwrap().1, mode, anchor);
@@ -3629,8 +3869,7 @@ impl OsdiArena {
                 v.len()
             )));
         }
-        // SAFETY: the active node count was checked above.
-        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), self.storage.buffer_ptr(self.input()), n) };
+        self.storage.values_mut(self.input())[..n].copy_from_slice(v);
         Ok(())
     }
 
@@ -3679,14 +3918,20 @@ impl OsdiArena {
         &mut self,
         abstime: f64,
         flags: u32,
-        gmin: f64,
+        bias: impl Into<EvalBias>,
         mode: EvalMode,
     ) -> Result<InstanceEvalOutput<'_>> {
+        let bias = bias.into();
+        let gmin = bias.gmin;
+        if flags & (ANALYSIS_AC | ANALYSIS_NOISE) != 0 && mode != EvalMode::NoiseSources {
+            self.check_small_signal()?;
+        }
         let (inst, model) = self.data();
         let mut dt = 0.;
         if let Transient::Osdi05(runtime) = &mut self.transient {
             runtime.pending = None;
             if flags & ANALYSIS_TRAN != 0
+                && flags & (ANALYSIS_IC | FINAL_STEP) == 0
                 && let Some(origin) = runtime.origin
             {
                 // Historical charge probes at or before the origin are not steps.
@@ -3698,13 +3943,18 @@ impl OsdiArena {
         self.transient.forget_stamp();
         self.issue_epoch()?;
         let flags = mode.native_flags(flags);
+        self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
         let m = &self.lib.models[self.id];
         let bound_step;
+        let corner;
         let ret;
+        // SAFETY: The live instance has exclusive solve and state buffers from prepare_buffers.
+        // The extended record covers both ABI versions. The loader validated optional
+        // discontinuity and bound offsets.
         unsafe {
             ret = HostSimParamTable::with_paras(
-                gmin,
+                bias,
                 self.tnom,
                 self.configured_model.tolerances,
                 |paras| {
@@ -3728,7 +3978,13 @@ impl OsdiArena {
                 },
             );
             Self::check_return(ret)?;
-            bound_step = if m.bound != u32::MAX {
+            corner = ret & RET_FLAG_STOP_STEP != 0
+                || m.events
+                    .discontinuity
+                    .is_some_and(|off| self.storage.ptr::<i32>(off as usize).read() >= 0);
+            bound_step = if m.bound != u32::MAX
+                && (flags & ANALYSIS_TRAN != 0 || !matches!(self.transient, Transient::Osdi05(_)))
+            {
                 let dt = self.storage.ptr::<f64>(m.bound as usize).read();
                 if dt.is_nan() || dt <= 0.0 {
                     return Err(invalid("nonpositive or NaN bound_step"));
@@ -3741,20 +3997,25 @@ impl OsdiArena {
         // Commit both buffers only after a successful callback. The junction
         // loader reads the newly committed voltage.
         self.commit_buffers();
-        if self.has_accept()
+        self.load_dae_stamp(abstime, flags, mode)?;
+        let events = self.has_events();
+        if (self.has_accept() || events)
             && dt.is_finite()
-            && dt > 0.
+            && (dt > 0.
+                || (events
+                    && flags & ANALYSIS_TRAN != 0
+                    && flags & (ANALYSIS_IC | FINAL_STEP) != 0))
             && ret & EVAL_RET_FLAG_LIM == 0
             && let Transient::Osdi05(runtime) = &mut self.transient
         {
             runtime.pending = Some(StepInfo {
+                corner,
                 time: abstime,
                 dt,
                 flags,
                 gmin,
             });
         }
-        self.load_stamp(flags, mode);
         let m = &self.lib.models[self.id];
         if let EvalMode::Combined(k) = mode
             && m.states == 0
@@ -3834,6 +4095,14 @@ impl OsdiArena {
         self.buffer_mut(self.stamp_buffer(mode)).fill(0.);
     }
 
+    fn load_dae_stamp(&mut self, time: f64, flags: u32, mode: EvalMode) -> Result<()> {
+        self.load_stamp(flags, mode);
+        if mode == EvalMode::NoiseSources {
+            return Ok(());
+        }
+        self.stamp_delays(time, flags, mode)
+    }
+
     // Load the stamp from the current native instance without advancing it.
     fn load_stamp(&mut self, flags: u32, mode: EvalMode) {
         let (inst, model) = self.data();
@@ -3846,6 +4115,9 @@ impl OsdiArena {
         self.clear_stamp(mode);
         let m = &self.lib.models[self.id];
         let l = &m.layout;
+        // SAFETY: The descriptor fixes the callback types and node counts. Layout reserves the
+        // ground sentinel and one slot per Jacobian entry. Direct values have checked type,
+        // alignment and blob extent.
         unsafe {
             for j in 0..2 {
                 (m.residual[j])(inst, model, self.storage.buffer_ptr(l.residual[j]));
@@ -3948,6 +4220,7 @@ impl ParamProbe {
                         f64::from_bits(t.abstol),
                         f64::from_bits(t.vntol),
                     )?;
+                    b.set_sim_limits(f64::from_bits(t.epsmin), f64::from_bits(t.ini_lim))?;
                     let opts = base.configured_model.bypass;
                     b.set_bypass_options(f64::from_bits(opts.radius_uv), opts.history_free)?;
                     for input in &base.configured_model.settings {
@@ -3956,6 +4229,7 @@ impl ParamProbe {
                     b
                 }
             };
+            b.set_entity_seed(base.entity_seed());
             for input in &base.settings {
                 b.apply(input.clone())?;
             }
@@ -4074,13 +4348,14 @@ fn normalized_model_key_reuses_capacity_without_stale_or_rounded_values() {
     assert!(key != original);
     key.normalize(0, 300., 0., tolerances, &[], &mut order);
     assert!(order.is_empty());
-    let empty_card = key.settings.clone();
+    let empty_card = key.clone();
     let other = SimTolerances {
         reltol: 2e-4_f64.to_bits(),
         ..tolerances
     };
     key.normalize(0, 300., 0., other, &[], &mut order);
-    assert!(key.settings != empty_card);
+    assert!(key != empty_card);
+    assert!(key.settings.is_empty());
     assert_eq!(buffers, (key.settings.as_ptr(), order.as_ptr()));
 }
 
@@ -4627,6 +4902,7 @@ mod osdi_dir;
 #[ignore = "requires third_party/osdi pinned PSP103 library"]
 fn psp103_transient_residual_request_omits_both_jacobians() {
     let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    // SAFETY: This opt-in test requires the trusted pinned PSP103 image.
     let lib = unsafe { OsdiLibrary::load(path) }.unwrap();
     let mut arena = lib
         .instance("PSP103VA")
@@ -4717,6 +4993,7 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
         .arg("pdk/prepare_bsim4_ecl.py")
         .arg(osdi_dir::osdi_dir());
     assert!(build.arg(&path).status()?.success());
+    // SAFETY: The test loads the adapter just built from the pinned Berkeley sources.
     let library = unsafe { OsdiLibrary::load(&path)? };
     // The full gate, access and body network needs more than the 49 core
     // entries at a single bias, including both junction capacitances.

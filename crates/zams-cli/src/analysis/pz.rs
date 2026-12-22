@@ -1,7 +1,8 @@
 //! Map named drives and SPICE input ports to the solver's unit XF excitations.
 use super::{Flags, LoadedDeck, Result, Table};
+use crate::probe_core::voltage_difference;
 use crate::{front::tokens, rf::voltage_nodes};
-use zams_solve::{voltage, Circuit, PoleZero, SensOutput, Source, XfSource, GROUND};
+use zams_solve::{Circuit, PoleZero, SensOutput, Source, XfSource, GROUND};
 
 pub(super) const HELP: &str =
     "Find finite s-plane poles and zeros at the DC operating point (rad/s).
@@ -111,7 +112,7 @@ fn port_bias(deck: &LoadedDeck, pins: &[String; 2]) -> Result<f64> {
     let bias = deck
         .resistances(&original)?
         .operating_point(&mut original, 0., None, None)?;
-    Ok(voltage(&bias, p) - voltage(&bias, n))
+    Ok(voltage_difference(&bias, (p, n)))
 }
 
 impl Input {

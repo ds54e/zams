@@ -199,8 +199,8 @@ pub(super) fn compare(
     }
     let mut samples = 0;
     for run in runs {
-        let a = window.rows(left, run)?;
-        let b = window.rows(right, run)?;
+        let a = window.sampled_rows(left, run)?;
+        let b = window.sampled_rows(right, run)?;
         let count = a.end - a.start;
         if count != b.end - b.start {
             return Err(format!("time grids differ in sample count in run {run}").into());

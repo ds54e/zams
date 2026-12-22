@@ -184,7 +184,8 @@ impl PurityReport {
                 // Declared abstime use may only affect outputs outside the probe window.
                 // An accept callback can change history even when every
                 // speculative evaluation is perfectly repeatable.
-                let mut independent_of_time = !arena.model_uses_abstime() && !arena.has_accept();
+                let mut independent_of_time =
+                    !arena.model_uses_abstime() && !arena.has_accept() && !arena.has_events();
                 let mut first_tran_time = None;
                 for (mode, time) in [
                     (ANALYSIS_DC, 0.0),

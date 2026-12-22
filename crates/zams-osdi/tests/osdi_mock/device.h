@@ -45,6 +45,10 @@ typedef struct {
     Geometry geometry;
 #endif
     double rd, hidden, op, bound;
+#ifdef CONTRACT
+    double start, rise, fall, tol, pending, accepted, output;
+    uint32_t indices[5];
+#endif
     int mode;
     char *label;
 } Instance;

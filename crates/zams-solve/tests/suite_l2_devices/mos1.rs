@@ -16,10 +16,10 @@ fn model_card_identifies_builtin_mos1_stamps() -> Result<()> {
          .model sp __cli_pmos1",
         None,
     )?;
-    for name in ["mn", "mp", "sn", "sp"] {
+    for name in ["mn", "mp", "sn", "sp", "unspecified"] {
         assert!(deck.models[name].is_mos1(), "{name}");
     }
-    for name in ["native", "unspecified", "diode"] {
+    for name in ["native", "diode"] {
         assert!(!deck.models[name].is_mos1(), "{name}");
     }
     let mut card = deck.models["mn"].clone();

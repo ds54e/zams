@@ -156,26 +156,28 @@ fn batch_launcher_reproduces_the_transient_export() {
     let launcher = Path::new(CACE).join("../xschem/zams-ngspice");
     let batch = run(Command::new(launcher).env("ZAMS_BIN", ZAMS).arg("-b"));
     let direct = run(Command::new(ZAMS).args(["sim", "--netlist"]));
-    // The control block writes the last analysis after running .op, .ac and .tran.
+    // The control block exports .tran before running AC.
     assert_eq!(batch.0, direct.0, "transient wrdata must match at 0 ULP");
     assert!(batch.1.is_empty(), "{}", batch.1);
     assert!(direct.2.is_empty());
 
     // Batch stdout summarizes the full-precision measurements logged by each command.
     let (_, ac_log, _) = run(Command::new(ZAMS).args(["ac", "--netlist"]));
-    let mut expected = String::from("op  1 point\nac  161 points\n");
+    let settled = measurement(&direct.1, "settled");
+    let mut expected =
+        format!("op  1 point\ntran  61 points\n  .meas settled = {settled:.8e}\nac  161 points\n");
+    assert!((measurement(&ac_log, "phase") + 1.56980).abs() < 1e-5);
+    assert!((measurement(&ac_log, "phase_margin") - 90.0573).abs() < 1e-4);
     for name in ["dc_gain", "gbw", "phase", "phase_margin"] {
         let value = measurement(&ac_log, name);
         writeln!(expected, "  .meas {name} = {value:.8e}").unwrap();
     }
-    let settled = measurement(&direct.1, "settled");
-    writeln!(expected, "tran  60 points\n  .meas settled = {settled:.8e}").unwrap();
     assert_eq!(String::from_utf8(batch.2).unwrap(), expected);
 }
 
 #[test]
 fn ota_wrdata_and_measurements_match_at_zero_ulp() {
-    for (mode, rows, width) in [("dc", 1, 3), ("ac", 161, 5), ("sim", 60, 3)] {
+    for (mode, rows, width) in [("dc", 1, 3), ("ac", 161, 5), ("sim", 61, 3)] {
         let simulate =
             |threads| run(Command::new(ZAMS).args([mode, "--threads", threads, "--netlist"]));
         let (table, log, stdout) = simulate("1");

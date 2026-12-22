@@ -87,7 +87,7 @@ struct Track {
     post: f64, // observed minus corrected phase at last transition
     acquisition: Option<Acquisition>,
     first_interval: bool,
-    measured: bool,             // the last arrival contributed to the locked eye
+    last_error: Option<f64>, // pre-update residual if the last arrival was measured
     residual_range: (f64, f64), // locked phase errors in recovered UIs
 }
 
@@ -99,7 +99,7 @@ impl Track {
             period_clock: Clock::new(1., 0.),
             post: 0.,
             first_interval: true,
-            measured: false,
+            last_error: None,
             residual_range: (0., 0.),
             acquisition: acquire.then(|| Acquisition::new(first)),
         }
@@ -251,8 +251,9 @@ impl Timing {
             return;
         };
         let elapsed = c.elapsed(track.last, ui);
+        let mut post = track.post;
         let mut ambiguous = false;
-        if std::mem::take(&mut track.first_interval) {
+        if track.first_interval {
             // A phase adjustment cannot recover an unknown coast count.
             let raw = elapsed / track.period;
             ambiguous = ambiguous_cycles(raw, raw.round());
@@ -261,15 +262,26 @@ impl Timing {
             // cycle, use the nominal edge to disambiguate this first interval.
             let nominal = track.last.tie / ui;
             if (elapsed + 0.5 * nominal).round() != elapsed.round() {
-                track.post = nominal;
+                post = nominal;
             }
         }
-        let predicted = (elapsed + track.post) / track.period;
+        let predicted = (elapsed + post) / track.period;
         let m = predicted.round();
         // A cycle count must be unique throughout the holdover tolerance.
         ambiguous |= ambiguous_cycles(predicted, m);
+        // An unambiguous repeat on the same recovered edge still bounds
+        // the eye. Keep its displacement from the pre-update crossing
+        // without steering the loop or consuming an acquisition interval.
+        if m == 0. && !ambiguous && elapsed < 0.5 * track.period {
+            if let Some(error) = track.last_error {
+                eye.arrival((error + elapsed) * ui);
+                self.repeat_crossings += 1;
+            }
+            return;
+        }
+        track.first_interval = false;
         let offset = ((c.edge - track.last.edge) as f64 - m) + (c.tie - track.last.tie) / ui;
-        let error = (-m).mul_add(track.period - 1., offset) + track.post;
+        let error = (-m).mul_add(track.period - 1., offset) + post;
         // Check for phase wrap relative to the center of the observed jitter.
         // Using the last crossing as the reference would declare a slip when
         // jitter moves directly between -0.3 and +0.3 recovered UIs.
@@ -294,7 +306,7 @@ impl Timing {
             return;
         }
 
-        track.measured = true;
+        track.last_error = Some(error);
         let period = track.period;
         let phase_error = error / period;
         track.residual_range = (low.min(phase_error), high.max(phase_error));
@@ -344,7 +356,7 @@ impl Timing {
             // A real plateau extends the preceding arrival, even if it is
             // the last locked transition of this run. Keep other rail data
             // pending until the next crossing validates the interval.
-            let opening = if track.measured && x == threshold && y == threshold {
+            let opening = if track.last_error.is_some() && x == threshold && y == threshold {
                 &mut eye.opening
             } else {
                 &mut self.pending
@@ -365,7 +377,7 @@ impl Timing {
         Ok(true)
     }
 
-    pub(super) fn report(mut self, ui: f64) -> Result<(f64, String)> {
+    pub(super) fn report(mut self, ui: f64, eye: &Eye) -> Result<(f64, String)> {
         if self.transitions < MIN_TRANSITIONS || self.bits == 0 {
             return Err(format!(
                 "need at least 64 locked transitions with measured UI intervals (found {})",
@@ -388,7 +400,8 @@ impl Timing {
                 ",\"cdr\":\"pll\",\"lock_segments\":{},\"lock_losses\":{}",
                 self.segments, self.losses
             );
-        } else {
+        }
+        if self.pll.is_none() || self.repeat_crossings > 0 {
             fields += &format!(",\"repeat_crossings\":{}", self.repeat_crossings);
         }
         if let Some(target) = self.target {
@@ -398,6 +411,11 @@ impl Timing {
             if ![dj, rj, tj, width].iter().all(|v| v.is_finite()) {
                 return Err("BER eye width or jitter exceeds the finite time range".into());
             }
+            // The fitted tails use one transition per bit. The measured
+            // envelope also includes ringing and time spent at threshold.
+            let observed = eye.width(ui_hat);
+            let tj = tj.max(eye.jitter_pp()).max(ui_hat - observed);
+            let width = width.min(observed).min(ui_hat - tj);
             fields += &format!(",\"target_ber\":{target},\"dj_pp\":{dj},\"rj_rms\":{rj},\"tj_at_ber\":{tj},\"eye_width_at_ber\":{width}");
         }
         Ok((ui_hat, fields))

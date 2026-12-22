@@ -1,4 +1,4 @@
-# Zams 0.15.2
+# Zams 0.16.0
 
 Read the linked task guide. Before invoking any command, verify every flag with `zams COMMAND --help` or [docs/cli-help.txt](docs/cli-help.txt). For nested modes, check mode-specific help. Never invent flags.
 
@@ -20,7 +20,7 @@ Fetch guides at `https://raw.githubusercontent.com/ds54e/zams/main/docs/<file>` 
 
 ## Invocation rules
 
-- The 17 primary commands are `demo`, `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `rf`, `sens`, `mc`, `mismatch`, `pvt`, `cosim`, `check`, `why`, `wave`, `pdk`.
+- The 18 primary commands are `demo`, `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `rf`, `sens`, `mc`, `mismatch`, `pvt`, `cosim`, `check`, `compat`, `why`, `wave`, `pdk`.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id` and `sim --soa` even if a nested help banner uses an older spelling.
 - Run a user's deck directly with `zams deck.sp` (`--json` for `.meas`/summary, `-o out.zwf` / `-o out.fst` / `-o out.raw` for waveforms). Direct runs exit 0 on success, 1 for unresolved `.meas`/diagnostics, 2 for usage, 3 for a deck error, 4 for a solve error, 5 for an output write error.
 - `zams sim` with `--wave-out`, `--plot-out`, or `--verify-ngspice` requires `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals).
@@ -32,5 +32,7 @@ Fetch guides at `https://raw.githubusercontent.com/ds54e/zams/main/docs/<file>` 
 - For SystemVerilog, `cosim` selects Xezim → Icarus. Default outputs are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to change the waveform name. Successful runs replace recognized recordings unless `--no-clobber` is set. Explicit checkpoints are create-only.
 - No prebuilt OSDI archive is published on GitHub Releases yet. `pdk install --from-archive` and `--url` are Python-free. Named offline kit staging runs Python. Load trusted native code only.
 - Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` selections and check output paths.
-- Foundry OSDI MOS ring oscillators may fail with `.ic`/`uic` on ideal `Vdd`. Remove forced startup and inject a short current pulse.
+- OSDI startup now recovers failed `.ic` clamp releases, floating charge groups and some first-step Newton failures with `uic`. If a ring still fails, try a [short current pulse](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
+- Check [OSDI limits](docs/limits.md#osdi-transient-and-thermal-limits-in-v0160) before trusting early samples. With nonzero node `.ic` and `uic`, Zams solves for private OSDI nodes before initializing charge. Check for fallback warnings. Inverters can still fail after a tiny first step.
+- Use distinct regular files for JSON, waveforms and checkpoints. Avoid symlinks and FIFOs.
 - Never set `ZAMS_OSDI_BATCH=1` for these runs. BSIM4 batches by default. Unknown `ZAMS_MX_*` variables are hard errors even at zero.

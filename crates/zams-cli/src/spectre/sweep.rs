@@ -54,13 +54,7 @@ pub(super) fn operating_temperature(line: &Line) -> Result<Option<String>> {
         return crate::front::operating_temperature(cmd, args)
             .map_err(|e| located(Some(&line.origin), e));
     }
-    let (kind, params) = split(args);
-    if kind == "options" {
-        if let Some(temp) = Params::read(&fields(params)?)?.0.remove("temp") {
-            return Ok(Some(super::front::expression(&temp)?));
-        }
-    }
-    Ok(None)
+    super::temperature_option(args, "temp")
 }
 
 pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
@@ -139,7 +133,7 @@ fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<
     // aligned stops. Reuse its ascending grid for sizing and validation.
     let sweep = crate::rf::sweep(scale, density, start.min(stop), start.max(stop))?;
     crate::limits::frequency(sweep)?;
-    let mut values = sweep.frequencies()?;
+    let mut values = sweep.parameter_values()?;
     if start <= stop {
         return Ok(values);
     }
@@ -324,6 +318,40 @@ pub(super) fn take(
     wanted: Option<&str>,
     use_waveform: bool,
 ) -> Result<(Option<RowAxis>, bool)> {
+    // A standalone design-parameter DC scan is a sweep of operating
+    // points. Reuse the row binder so dependent expressions and temperature
+    // are reevaluated for each bias, with the original location throughout.
+    let mut depth = ScopeDepth::default();
+    for index in (0..lines.len())
+        .filter(|&i| {
+            depth.top_level(&lines[i]) && !lines[i].spice && lines[i].text.contains("param")
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let line = &lines[index];
+        let (name, tail) = split(&line.text);
+        let (analysis, args) = split(tail);
+        if analysis != "dc" {
+            continue;
+        }
+        let p = fields(args)
+            .and_then(|w| Params::read(&w))
+            .map_err(|e| located(Some(&line.origin), e))?;
+        if p.contains("param") && !p.contains("dev") {
+            let cards = [
+                format!("{name} sweep {args} {{"),
+                format!("{name} dc"),
+                "}".into(),
+            ]
+            .map(|text| Line {
+                text,
+                ..line.clone()
+            });
+            lines.splice(index..=index, cards);
+        }
+    }
     let has_blocks = lines.iter().any(|l| {
         !l.spice
             && l.text.ends_with('{')

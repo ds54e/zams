@@ -57,11 +57,13 @@ static void instance_probe(void *h, void *i, void *m, double temp, uint32_t nt,
 
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     i->op = simparam(&s->paras, m->label, -42.);
-    // Only the conductance can change between setup and evaluation.
-    if (strcmp(m->label, "gdev") && strcmp(m->label, "gmin") && i->op != m->r)
+    // Conductance and source drive can change between setup and evaluation.
+    if (strcmp(m->label, "gdev") && strcmp(m->label, "gmin") &&
+        strcmp(m->label, "sourceScaleFactor") && i->op != m->r)
         return EVAL_RET_FLAG_FATAL;
     double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
     double g = simparam(&s->paras, "scale", 0.);
+    if (!strcmp(m->label, "sourceScaleFactor")) g = i->op;
     branch(i->f, i->g, 0, 1, g * v, g);
     return 0;
 }

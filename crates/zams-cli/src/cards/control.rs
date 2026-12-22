@@ -1,5 +1,5 @@
 //! SPICE batch commands shared by the plain and mixed-language readers.
-use super::{append_continuation, lowercase, split, BTreeSet, IncludeSite};
+use super::{append_continuation, lowercase, split, BTreeSet, IncludeSite, Invocation};
 use crate::Result;
 use std::path::Path;
 use zams_solve::{SourceLine, SpiceLine};
@@ -19,6 +19,7 @@ pub(crate) struct ControlBlock {
     pub(super) opening: usize,
     pub cards: Vec<(String, SourceLine)>,
     first_run: Option<usize>,
+    program: Vec<(SourceLine, String)>,
     // Replay vector lifetimes in expanded include order, across blocks.
     vector_commands: Vec<(SourceLine, String)>,
     // Position between solver cards, including consecutive runs.
@@ -30,6 +31,8 @@ pub(crate) struct ControlBlock {
 #[derive(Default)]
 pub(crate) struct ControlState {
     pub present: bool,
+    pub radians: bool,
+    pub program: Vec<(SourceLine, String)>,
     started: bool,
     tainted: BTreeSet<String>,
     standalone: Option<usize>,
@@ -42,12 +45,24 @@ pub(crate) struct ControlState {
 impl ControlState {
     pub fn accept(&mut self, block: &ControlBlock) -> Result<()> {
         self.present = true;
+        self.program.extend_from_slice(&block.program);
         for (origin, command) in &block.vector_commands {
             self.check_vectors(origin, command)?;
         }
         for (index, (card, origin)) in block.cards.iter().enumerate() {
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
+        }
+        for (_, _, output) in &block.outputs {
+            if let Output::Set(settings) = output {
+                for (key, value) in settings {
+                    if key == "units" {
+                        self.radians = value
+                            .as_ref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("radians"));
+                    }
+                }
+            }
         }
         self.outputs
             .extend(block.outputs.iter().map(|(index, source, output)| {
@@ -120,10 +135,13 @@ impl ControlState {
     }
 
     fn check_option(&self, card: &str, origin: &SourceLine) -> Result<()> {
-        if self.started && matches!(split(card).0, ".option" | ".options") {
+        if self.started && matches!(split(card).0, ".option" | ".options" | ".temp") {
+            let command = card.strip_prefix(".temp ").map_or_else(
+                || card[1..].to_owned(),
+                |temp| format!("option temp={temp}"),
+            );
             return Err(format!(
-                "{origin}: unsupported .control command: {} (place options before run or an analysis)",
-                &card[1..]
+                "{origin}: unsupported .control command: {command} (place options before run or an analysis)"
             ).into());
         }
         Ok(())
@@ -147,6 +165,7 @@ pub(crate) enum Analysis {
     Dc,
     Ac,
     Noise,
+    Sp,
     Tran,
     Tf,
     Sens,
@@ -170,6 +189,7 @@ impl Directive {
             "dc" => Self::Execute(Dc),
             "ac" => Self::Execute(Ac),
             "noise" => Self::Execute(Noise),
+            "sp" => Self::Execute(Sp),
             "tran" => Self::Execute(Tran),
             "tf" => Self::Execute(Tf),
             "sens" => Self::Execute(Sens),
@@ -177,9 +197,9 @@ impl Directive {
             "meas" | "measure" => Self::Measure,
             "control" => Self::Marker,
             "run" => Self::Run,
-            "xf" | "pz" | "stb" | "sp" | "hb" | "pss" | "pac" | "pnoise" | "hbnoise" | "hbac"
-            | "pxf" | "envlp" | "disto" | "soa" | "fft" | "mc" | "dcmatch" | "acmatch"
-            | "tranmatch" | "stbmatch" | "hbmatch" => Self::Reject,
+            "xf" | "pz" | "stb" | "hb" | "pss" | "pac" | "pnoise" | "hbnoise" | "hbac" | "pxf"
+            | "envlp" | "disto" | "soa" | "fft" | "mc" | "dcmatch" | "acmatch" | "tranmatch"
+            | "stbmatch" | "hbmatch" => Self::Reject,
             // The front end validates all other device and configuration cards.
             _ => Self::Configure,
         }
@@ -207,7 +227,7 @@ fn analysis(name: &str) -> bool {
         | Directive::Marker => false,
         Directive::Execute(_) => true,
         // These commands also have a standalone reader outside batch mode.
-        Directive::Reject => matches!(lowercase(name).as_ref(), "xf" | "pz" | "stb" | "sp" | "hb"),
+        Directive::Reject => matches!(lowercase(name).as_ref(), "xf" | "pz" | "stb" | "hb"),
     }
 }
 
@@ -237,7 +257,7 @@ impl ControlBlock {
                     source: Some(source.clone()),
                 });
             }
-            if matches!(split(card).0, ".option" | ".options") {
+            if matches!(split(card).0, ".option" | ".options" | ".temp") {
                 lines.push(SpiceLine {
                     text: format!(".control {card}"),
                     source: Some(source.clone()),
@@ -250,7 +270,18 @@ impl ControlBlock {
         }
     }
 
+    // Disk cache decoding and the mixed reader have no Cards instance here.
     pub fn read<'a>(
+        lines: &mut impl Iterator<Item = (usize, &'a str)>,
+        opening: SourceLine,
+        args: &str,
+        dir: &Path,
+    ) -> Result<Self> {
+        Self::read_with_invocation(Invocation::default(), lines, opening, args, dir)
+    }
+
+    pub(crate) fn read_with_invocation<'a>(
+        invocation: Invocation,
         lines: &mut impl Iterator<Item = (usize, &'a str)>,
         opening: SourceLine,
         args: &str,
@@ -261,10 +292,28 @@ impl ControlBlock {
             cards: Vec::new(),
             first_run: None,
             vector_commands: Vec::new(),
+            program: Vec::new(),
             outputs: Vec::new(),
         };
-        Self::commands(lines, opening, args, |origin, command| {
-            block.push(origin, &command, dir)
+        Self::commands(invocation, lines, opening, args, |origin, command| {
+            if invocation.sequential {
+                block.program.push((origin.clone(), command.clone()));
+                let (cmd, args) = split(&command);
+                match lowercase(cmd).as_ref() {
+                    "let" | "unlet" | "echo" | "print" | "setplot" | "destroy" | "alter"
+                    | "alterparam" | "altermod" | "foreach" | "while" | "dowhile" | "if"
+                    | "else" | "end" | "meas" | "measure" | "setscale" | "settype" | "deftype"
+                    | "setcs" => return Ok(()),
+                    "set"
+                        if args.to_ascii_lowercase().contains("$curplot")
+                            || args.contains("$&") =>
+                    {
+                        return Ok(())
+                    }
+                    _ => {}
+                }
+            }
+            block.push(origin, &command, dir, invocation)
         })?;
         Ok(block)
     }
@@ -272,12 +321,16 @@ impl ControlBlock {
     // The mixed .func prepass must see the same logical commands and source
     // lines as the reader. Return the zero-based closing delimiter index.
     pub(crate) fn commands<'a>(
+        invocation: Invocation,
         lines: &mut impl Iterator<Item = (usize, &'a str)>,
         opening: SourceLine,
         args: &str,
         mut emit: impl FnMut(SourceLine, String) -> Result<()>,
     ) -> Result<usize> {
-        let mut comments = Comments::default();
+        let mut comments = Comments {
+            sequential: invocation.sequential,
+            ..Default::default()
+        };
         if !comments.strip(args, &opening, None)?.trim().is_empty() {
             return Err(format!("{opening}: invalid .control {args}").into());
         }
@@ -294,7 +347,7 @@ impl ControlBlock {
                 .map(|(_, command)| command.as_str());
             let clean = comments.strip(raw, &origin, previous)?;
             let text = clean.trim();
-            if text.is_empty() {
+            if text.is_empty() || text.starts_with('#') {
                 continue;
             }
             let (cmd, args) = split(text);
@@ -348,28 +401,35 @@ impl ControlBlock {
         Err(format!("{opening}: unclosed .control").into())
     }
 
-    fn push(&mut self, origin: SourceLine, command: &str, dir: &Path) -> Result<()> {
+    fn push(
+        &mut self,
+        origin: SourceLine,
+        command: &str,
+        dir: &Path,
+        invocation: Invocation,
+    ) -> Result<()> {
         let (cmd, args) = split(command);
         let cmd = lowercase(cmd);
-        if analysis(&cmd)
-            || matches!(
-                cmd.as_ref(),
-                "run"
-                    | "let"
-                    | "unlet"
-                    | "destroy"
-                    | "write"
-                    | "wrdata"
-                    | "four"
-                    | "fourier"
-                    | "meas"
-                    | "measure"
-                    | "plot"
-                    | "iplot"
-                    | "gnuplot"
-                    | "print"
-                    | "hardcopy"
-            )
+        if self.program.is_empty()
+            && (analysis(&cmd)
+                || matches!(
+                    cmd.as_ref(),
+                    "run"
+                        | "let"
+                        | "unlet"
+                        | "destroy"
+                        | "write"
+                        | "wrdata"
+                        | "four"
+                        | "fourier"
+                        | "meas"
+                        | "measure"
+                        | "plot"
+                        | "iplot"
+                        | "gnuplot"
+                        | "print"
+                        | "hardcopy"
+                ))
         {
             self.vector_commands
                 .push((origin.clone(), command.to_owned()));
@@ -381,6 +441,19 @@ impl ControlBlock {
             }
             name if analysis(name) => {
                 self.first_run.get_or_insert(self.cards.len());
+                // The optional ngspice noise summary interval controls the
+                // per-source listing, not the output and input spectra.
+                if cmd == "noise" && !self.program.is_empty() {
+                    let fields =
+                        crate::front::tokens(args).map_err(|e| format!("{origin}: {e}"))?;
+                    if let [spectrum @ .., interval] = fields.as_slice() {
+                        if spectrum.len() == 6 && interval.parse::<usize>().is_ok() {
+                            self.cards
+                                .push((format!(".noise {}", spectrum.join(" ")), origin));
+                            return Ok(());
+                        }
+                    }
+                }
                 format!(".{cmd} {args}")
             }
             "disto" => {
@@ -395,7 +468,7 @@ impl ControlBlock {
             // Default output and listing settings have no effect in batch mode.
             "write" | "set" if args.is_empty() => return Ok(()),
             "save" | "write" | "wrdata" | "set" | "quit" => {
-                let output = output_directive(&cmd, args).map_err(|e| {
+                let output = output_directive(&cmd, args, invocation).map_err(|e| {
                     format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
                 })?;
                 self.outputs.push((self.cards.len(), origin, output));
@@ -428,11 +501,20 @@ impl ControlBlock {
             }
             // Historical display-only commands in xschem batch decks.
             "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
-            | "rusage" | "listing" | "unset" => return Ok(()),
+            | "acct" | "rusage" | "listing" | "unset" => return Ok(()),
             "option" | "options" => {
-                let (settings, _) = solver_settings(args).map_err(|e| {
+                let (mut settings, _) = solver_settings(args, false, invocation).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
                 })?;
+                // The VM applies temperature when this command executes. Single-analysis
+                // readers have no VM, so give the override explicit .temp precedence.
+                let (mut options, rest) = crate::front::take_options(&settings, &["temp"])?;
+                if let Some(temp) = options.remove("temp") {
+                    if self.program.is_empty() {
+                        self.cards.push((format!(".temp {temp}"), origin.clone()));
+                    }
+                    settings = rest;
+                }
                 if settings.is_empty() {
                     return Ok(());
                 }
@@ -489,12 +571,12 @@ fn redirects(args: &str) -> bool {
     false
 }
 
-fn output_directive(cmd: &str, args: &str) -> Result<Output> {
+fn output_directive(cmd: &str, args: &str, invocation: Invocation) -> Result<Output> {
     match cmd {
         "quit" if matches!(args, "" | "0") => Ok(Output::Quit),
         "quit" => Err("expected quit or quit 0".into()),
         "set" => {
-            let (solver, settings) = solver_settings(args)?;
+            let (solver, settings) = solver_settings(args, true, invocation)?;
             if !solver.is_empty() || settings.is_empty() {
                 return Err(
                     "expected output settings such as filetype=ascii or wr_vecnames".into(),
@@ -508,10 +590,15 @@ fn output_directive(cmd: &str, args: &str) -> Result<Output> {
         }
         _ => {
             let (file, rest) = super::file_arg(args)?;
-            if file.is_empty() || file.contains(['|', '>', '<', '`', '$']) {
+            if file.is_empty()
+                || file.contains(['|', '>', '<', '`'])
+                || (file.contains('$') && !(cmd == "wrdata" && invocation.sequential))
+            {
                 return Err("expected a literal output file name".into());
             }
-            if !super::below_root(Path::new(&file.replace('\\', "/"))) {
+            if !(invocation.sequential && Path::new(file).is_absolute() && !file.starts_with("//"))
+                && !super::below_root(Path::new(&file.replace('\\', "/")))
+            {
                 return Err("expected a relative output path without parent traversal".into());
             }
             let file = file.to_owned();
@@ -527,7 +614,11 @@ fn output_directive(cmd: &str, args: &str) -> Result<Output> {
             } else {
                 Ok(Output::Wrdata {
                     file,
-                    vectors: vectors(rest)?,
+                    vectors: if rest.is_empty() && crate::batch_plan::sequential() {
+                        vec![]
+                    } else {
+                        vectors(rest)?
+                    },
                 })
             }
         }
@@ -549,7 +640,7 @@ type Settings = Vec<(String, Option<String>)>;
 
 // A single option command can mix display precision and solver settings.
 // Consume complete assignments so an output flag cannot mask a state change.
-fn solver_settings(args: &str) -> Result<(String, Settings)> {
+fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(String, Settings)> {
     let mut settings = Vec::new();
     let fields = crate::front::comma_fields(args)?;
     let mut solver = Vec::new();
@@ -565,6 +656,15 @@ fn solver_settings(args: &str) -> Result<(String, Settings)> {
             (name, [_] | [_, "=", _]) if name.starts_with("color") || name.starts_with("hcopy") => {
                 settings.push((key.into_owned(), setting.get(2).map(|s| (*s).to_owned())));
             }
+            ("units", [_, "=", v])
+                if set && matches!(lowercase(v).as_ref(), "degrees" | "radians") =>
+            {
+                settings.push((key.into_owned(), Some((*v).to_owned())));
+            }
+            ("num_threads" | "temp" | "curplot", [_, "=", v]) if set && invocation.sequential => {
+                settings.push((key.into_owned(), Some((*v).to_owned())));
+            }
+            ("sqrnoise", [_]) if invocation.sequential => settings.push((key.into_owned(), None)),
             ("savecurrent", [_]) => solver.push("savecurrent"),
             ("filetype", [_, "=", kind]) => {
                 let (kind, tail) = super::file_arg(kind)?;
@@ -616,6 +716,7 @@ fn solver_settings(args: &str) -> Result<(String, Settings)> {
 
 #[derive(Default)]
 struct Comments {
+    sequential: bool,
     depth: usize,
     opening: Option<SourceLine>,
 }
@@ -647,6 +748,7 @@ impl Comments {
             // inside commands (including quoted operands) before discarding text.
             if self.depth == 0
                 && c == '$'
+                && !self.sequential
                 && (previous.is_some() || !out.trim().is_empty())
                 && !split(&out).0.eq_ignore_ascii_case(".endc")
                 && chars
@@ -680,7 +782,9 @@ impl Comments {
             } else if c == ';' || (c == '*' && out.trim().is_empty()) {
                 break;
             } else if (c == '/' && matches!(chars.peek(), Some((_, '/'))))
-                || (c == '$' && (out.is_empty() || out.ends_with(char::is_whitespace)))
+                || (c == '$'
+                    && (out.is_empty() || out.ends_with(char::is_whitespace))
+                    && (!self.sequential || chars.peek().is_none_or(|(_, c)| c.is_whitespace())))
             {
                 if !in_destination(&out) || matches!(split(&raw[i..]).0, "//" | "$") {
                     break;
@@ -701,6 +805,30 @@ impl Comments {
 mod tests {
     use crate::{cards::Cards, Result, Scratch};
     use std::fs;
+
+    #[test]
+    fn control_parsing_uses_the_deck_invocation() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("control.sp");
+        fs::write(
+            &path,
+            "title\n.control\nwrdata $file v(out)\nset sqrnoise\n.endc\n.end",
+        )?;
+        let read = |sequential| -> Result<Cards> {
+            let mut cards = Cards::default();
+            cards.invocation.sequential = sequential;
+            cards.read_root(&path, &mut Default::default())?;
+            Ok(cards)
+        };
+        let batch = read(true)?;
+        assert_eq!(batch.control.program[0].1, "wrdata $file v(out)");
+        assert_eq!(batch.control.outputs.len(), 2);
+        let error = read(false).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("unsupported .control substitution"));
+        Ok(())
+    }
 
     #[test]
     fn typed_output_requests_keep_order_vectors_and_origins_on_cache_hits() -> Result<()> {

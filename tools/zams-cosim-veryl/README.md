@@ -20,3 +20,5 @@ defines both versions of the stream.
 
 Use [V2 transport](../../docs/cosim.md#runner-protocol-and-backend-parity) for four-state ports, real values and Norton pairs. Limit each port to 64 bits.
 For target support see [execution engines](../../docs/cosim.md#choose-an-execution-engine).
+
+Scalar clocks and asynchronous resets use four-state edge detection. Two-state inputs require known values.

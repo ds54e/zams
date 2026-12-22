@@ -30,6 +30,34 @@ module TwoClocks (
     }
 }
 
+module SharedClock (
+    clk: input clock,
+    rst: input reset_async_high,
+    q: output logic,
+    p: output logic,
+) {
+    always_ff (clk, rst) {
+        if_reset { q = 0; }
+        else { q = !q; }
+    }
+    always_ff (clk) { p = q; }
+}
+
+module AliasedClock (
+    clk: input 'd clock,
+    rst_n: input 'd reset_async_low,
+    q: output 'd logic,
+    p: output 'd logic,
+) {
+    var g: 'd clock;
+    assign g = clk;
+    always_ff (clk, rst_n) {
+        if_reset { q = 0; }
+        else { q = !q; }
+    }
+    always_ff (g) { p = q; }
+}
+
 module WideClock (
     clk: input clock<2>,
     q: output logic,

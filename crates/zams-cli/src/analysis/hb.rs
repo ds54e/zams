@@ -9,7 +9,7 @@ mod sp;
 pub(super) mod summary;
 use super::{Flags, LoadedDeck, RawOutput, Result, Table};
 use crate::wave::raw::{self, Encoding::Binary, Sample};
-use crate::{expr::scalar, four::Spectrum, measure::Signal};
+use crate::{expr::scalar, four::Spectrum, probe_core::Signal};
 pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
 use std::path::Path;
@@ -475,14 +475,7 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
         &mut std::io::stderr().lock(),
     )?;
     let waveform = write_orbit(&path, &label, &hb, p, n)?;
-    let swing = waveform
-        .iter()
-        .map(|&(_, x)| x)
-        .fold(f64::NEG_INFINITY, f64::max)
-        - waveform
-            .iter()
-            .map(|&(_, x)| x)
-            .fold(f64::INFINITY, f64::min);
+    let swing = crate::probe_core::peak_to_peak(waveform.iter().map(|&(_, x)| x));
     eprintln!(
         "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e}",
         hb.frequency_hz.recip(),

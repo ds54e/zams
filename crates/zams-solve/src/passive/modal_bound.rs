@@ -1,4 +1,4 @@
-//! Full-band bounded-real test for reciprocal, end-symmetric two-ports and
+//! Full-band bounded-real test for one-ports, reciprocal, end-symmetric two-ports and
 //! balanced four-ports. The orthogonal even/odd transforms are independent of
 //! frequency. In each scalar channel H=P/Q, passivity is polynomial positivity
 //! of |Q(jw)|²-|P(jw)|² on w² >= 0. This includes contact with unity at DC,
@@ -51,6 +51,11 @@ fn certified(model: &PassiveModel, mode: usize, unit: f64) -> bool {
     if !q[0].powi(2).is_normal() || p.iter().chain(&q).any(|x| !x.is_finite()) {
         return false;
     }
+    // Use the same roundoff allowance as the singular-value test at
+    // lossless contacts. Scale Q uniformly to test |P/Q| <= limit.
+    for v in &mut q {
+        *v *= super::passivity::GAIN_LIMIT;
+    }
     let mut coeff = vec![0.; order + 1];
     // Re[(Q-P)(jw) conj((Q+P)(jw))] avoids subtracting squared moduli.
     for (i, (&a, &b)) in q.iter().zip(&p).enumerate() {
@@ -98,7 +103,7 @@ fn positive(b: &[f64], depth: u32) -> bool {
 
 pub(super) fn bounded(model: &PassiveModel, unit: f64) -> bool {
     let n = model.ports();
-    if !matches!(n, 2 | 4) || unit <= 0. || model.pole_count() > 32 {
+    if !matches!(n, 1 | 2 | 4) || unit <= 0. || model.pole_count() > 32 {
         return false;
     }
     for i in 1..n {

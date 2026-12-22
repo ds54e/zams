@@ -1,6 +1,24 @@
+#if defined(CONTRACT_FD) || defined(CONTRACT_DELAY)
+#define MODEL_NAME "resistor"
+#define N 4
+#ifdef CONTRACT_FD
+#define T 4
+static char *node_names[]={"d","g","s","b"};
+#else
+#define T 2
+static char *node_names[]={"p","n","y","z"};
+#endif
+#elif defined(VBIC_TERMINAL_PROBE)
+#define MODEL_NAME "vbic13_4t"
+#define N 5
+#define T 4
+static char *node_names[]={"c","b","e","s","dt"};
+#else
 #define MODEL_NAME "resistor"
 #define N 2
 #define T 2
+static char *node_names[]={"p","n"};
+#endif
 #if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE)
 #define HAS_CHARGE 1
 #else
@@ -23,9 +41,12 @@ MOCK_EXPORT uint32_t OSDI_LIM_TABLE_LEN = 1;
 typedef double (*LimVds)(bool, bool *, double, double);
 #endif
 
-static char *node_names[]={"p","n"};
 static OsdiParamOpvar params[]={
+#ifdef SIGMA_PROBE
+    PARAM("sigma",PARA_KIND_INST,PARA_TY_REAL),
+#else
     PARAM("label",PARA_KIND_INST,PARA_TY_STR),
+#endif
     {.name=(char *[]){"R","resistance"},.num_alias=1,.flags=PARA_TY_REAL},
     PARAM("scale",PARA_KIND_MODEL,PARA_TY_INT),
     PARAM("current",PARA_KIND_OPVAR,PARA_TY_REAL),
@@ -33,7 +54,11 @@ static OsdiParamOpvar params[]={
 static void *access_param(void *inst,void *model,uint32_t id,uint32_t flags) {
     Instance *i=inst; Model *m=model;
     switch(id) {
+#ifdef SIGMA_PROBE
+    case 0: return flags & ACCESS_FLAG_INSTANCE ? &i->hidden : &m->setup_gmin;
+#else
     case 0: return flags & ACCESS_FLAG_INSTANCE ? &i->label : &m->label;
+#endif
     case 1: if (flags & ACCESS_FLAG_SET) m->r_given=true; return &m->r;
     case 2: return &m->scale;
     case 3: return &i->op;
@@ -53,6 +78,9 @@ static void configure(Model *m,OsdiInitInfo *out) {
 static void initialize(Instance *i,Model *m) {if (!i->label) i->label=m->label;}
 static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
     double g=m->scale/m->r;
+#ifdef SIGMA_PROBE
+    g *= 1. + i->rd;
+#endif
 #ifdef DC_PREDICTION_PROBE
     // The damped 0, 1 V secant visits 1.99 V. Either fail immediately or
     // poison private state and force a singular tangent before the retry.

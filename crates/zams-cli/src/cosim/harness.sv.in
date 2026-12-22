@@ -59,8 +59,8 @@ module zams_cosim_harness;
                 $fatal(1, "cosim reply pipe closed");
             `endif
             @PRE_CAPTURE@
+            @REAL_DELIVER@@REAL_SETTLE@
             senses = reply;
-            @REAL_DELIVER@
             @POST_CAPTURE@
             `ifndef ZAMS_VPI
             // Postponed-region sampling includes every same-time NBA stage.

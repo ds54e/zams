@@ -1,4 +1,5 @@
 //! In-process bindings between elaborated Verilog-AMS connectmodules and the solver.
+pub mod campaign;
 pub mod connect;
 pub mod cosim_config;
 pub mod env_compat;
@@ -7,9 +8,13 @@ pub mod numeric;
 mod paths;
 pub mod pdk_install;
 pub mod phase_counters;
-pub(crate) mod publish;
+pub mod publish;
 pub mod vams;
 pub mod xwf2;
+
+#[cfg(test)]
+#[path = "../tests/support/test_dir.rs"]
+mod test_dir;
 
 /// First field of a version-one JSON report or standalone telemetry object.
 pub const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;

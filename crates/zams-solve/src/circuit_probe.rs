@@ -47,6 +47,20 @@ fn probe_radius(value: Option<&str>) -> f64 {
         .unwrap_or(DEFAULT_RADIUS)
 }
 
+/// Report each explicit override independently, using the solver's validated values.
+pub fn probe_overrides() -> impl Iterator<Item = (&'static str, f64)> {
+    use crate::solve_env::{INPUTS, PROBE_RADIUS, PROBE_THETA};
+
+    let radius = INPUTS.probe_radius.as_deref();
+    let theta = INPUTS.probe_theta.as_deref();
+    [
+        radius.map(|v| (PROBE_RADIUS, probe_radius(Some(v)))),
+        theta.map(|v| (PROBE_THETA, probe_theta(Some(v)))),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 const CONDENSE_LIMITS: (f64, f64) = (50e-6, 0.05);
 const SAMPLE_LIMITS: (f64, f64) = (10e-6, 0.01);
 
@@ -3733,7 +3747,7 @@ mod tests {
                 matrix,
                 &Backend::Sparse,
                 workers,
-                &c.core.newton_plan,
+                &c.core.plans.newton_plan,
             )?;
             if w.use_fused() {
                 w.prepare_fused(&c.core);

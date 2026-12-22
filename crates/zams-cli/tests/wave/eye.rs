@@ -116,11 +116,9 @@ fn isolates_nan_and_run_boundaries_and_reports_closed_eyes() {
     assert_eq!(r["crossings"].number(), 1.);
     assert_eq!(r["eye_height"].number(), 2.);
     assert_eq!(r["eye_width"].number(), 1.);
-    for flags in [
-        &["--run", "1"][..],
-        &["--threshold", "4"],
-        &["--phase", "0.5"],
-    ] {
+    let shifted = f.post(&[&args[..], &["--phase", "0.5"]].concat());
+    assert_eq!(shifted["eye_width"].number(), 1.);
+    for flags in [&["--run", "1"][..], &["--threshold", "4"]] {
         let o = f.run(&[&args[..], flags].concat());
         assert!(!o.status.success() && o.stdout.is_empty());
         assert!(String::from_utf8_lossy(&o.stderr).contains("closed eye"));
@@ -161,7 +159,7 @@ fn preserves_sub_timestamp_jitter_and_phase_at_a_large_ui_index() {
     ]);
     assert_eq!(r["eye_width"].number(), 1. - 1. / 8192.);
     assert_eq!(r["jitter_pp"].number(), 1. / 8192.);
-    assert_eq!(r["jitter_rms"].number(), 5_f64.sqrt() / 16384.);
+    assert_eq!(r["jitter_rms"].number(), 1. / 16384.);
     assert_eq!(r["eye_height"].number(), 8192.);
 }
 
@@ -223,13 +221,18 @@ fn million_ui_projected_reader_stays_under_128_mib() {
 fn differential_access_and_ground_references_resolve_and_preserve_tiny_jitter() {
     let f = Fixture::new();
     let mut w = f.writer("eye", &["time_s", "v(outp,outn)", "v(p)"]);
-    for (t, x) in [(-0.5, -1.), (1e-180, 0.), (0.5, 1.)] {
-        w.row(&[t, x, x]).unwrap();
+    for offset in [-1e-180, 1e-180] {
+        if offset > 0. {
+            w.start_run();
+        }
+        for (t, x) in [(-0.5, -1.), (offset, 0.), (0.5, 1.)] {
+            w.row(&[t, x, x]).unwrap();
+        }
     }
     w.finish().unwrap();
     for label in ["V(outp, OUTN)", "v(p),v(0)", "v(p),v(gnd)", "v(p,0)"] {
         let r = f.post(&["eye", "eye", "--ui", "1", "--probe", label]);
-        assert_eq!(r["crossings"].number(), 1.);
+        assert_eq!(r["crossings"].number(), 2.);
         assert_eq!(r["eye_height"].number(), 2.);
         assert_eq!(r["jitter_rms"].number(), 1e-180);
     }

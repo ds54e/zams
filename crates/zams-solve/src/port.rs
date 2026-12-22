@@ -186,6 +186,57 @@ impl Circuit {
         flicker: bool,
         backend: &Backend,
     ) -> Result<Vec<PortPoint>> {
+        self.map_port_noise::<false, _>(frequencies, workers, flicker, backend, |p, _| p)
+    }
+
+    /// S parameters and the two reflection margins 1 - |Sii|². Near total
+    /// reflection the margins retain information lost in the rounded waves.
+    /// With noise disabled, only S and the margins are computed.
+    pub fn two_port_sweep(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        noise: bool,
+        backend: &Backend,
+    ) -> Result<Vec<(PortPoint, [f64; 2])>> {
+        if self.core.rf_ports.len() != 2 || frequencies.is_empty() {
+            return Err(error("two-port sweep requires two ports and frequencies"));
+        }
+        if noise {
+            return self
+                .map_port_noise::<true, _>(frequencies, workers, false, backend, |p, m| (p, m));
+        }
+        if frequencies
+            .iter()
+            .any(|f| !f.is_finite() || *f < 0. || f.is_subnormal())
+        {
+            return Err(error("invalid two-port sweep frequency"));
+        }
+        self.with_lti(backend, |c, _, matrix| {
+            matrix.frequency_sweep(workers)?.run(
+                frequencies,
+                || Ok(()),
+                |_, _, hz, lane| {
+                    c.port_point::<false, true>(
+                        hz,
+                        &matrix,
+                        lane,
+                        std::iter::empty(),
+                        std::iter::empty(),
+                    )
+                },
+            )
+        })
+    }
+
+    fn map_port_noise<const MARGINS: bool, T: Send>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        flicker: bool,
+        backend: &Backend,
+        project: impl Fn(PortPoint, [f64; 2]) -> T + Sync,
+    ) -> Result<Vec<T>> {
         if self.core.rf_ports.is_empty() || frequencies.is_empty() {
             return Err(error("RF sweep requires ports and frequencies"));
         }
@@ -235,13 +286,14 @@ impl Circuit {
                             .filter_map(|(&(p, n, include), &density)| {
                                 include.then_some(Ok((p, n, density)))
                             });
-                        c.port_point(
+                        let (point, margins) = c.port_point::<true, MARGINS>(
                             hz,
                             &matrix,
                             lane,
                             builtin.chain(native),
                             tapes.iter().filter_map(|t| t.drain_gate),
-                        )
+                        )?;
+                        Ok(project(point, margins))
                     },
                 )?);
             }
@@ -249,14 +301,50 @@ impl Circuit {
         })
     }
 
-    fn port_point(
+    // The adjoint drive is 1/sqrt(Z0), so the incident power is 1/4.
+    // In a reciprocal RLC network the adjoint voltages are also the driven
+    // voltages. Sum only real losses, including the other matched load.
+    // Neither reactive branches nor the driving termination dissipate DUT power.
+    fn reflection_margin(&self, j: usize, h: &[ComplexSum]) -> f64 {
+        let port = self.core.rf_ports[j];
+        if self.core.passive_rlc && self.switches.is_empty() && self.core.shorts.is_empty() {
+            let losses = self.core.resistors.iter().copied().chain(
+                self.core
+                    .rf_ports
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != j)
+                    .map(|(_, p)| (p.p, p.n, p.z0)),
+            );
+            return 4.
+                * losses
+                    .map(|(p, n, r)| {
+                        let drop = noise_weight(h, p).difference(noise_weight(h, n));
+                        drop.power().weighted(r.recip()).value()
+                    })
+                    .sum::<f64>();
+        }
+
+        // Even for a nonreciprocal DUT the diagonal transfer is unchanged
+        // by transposition. Use the stamped conductance and keep both words
+        // until after forming the signed real power V * conj(I_in).
+        let mut voltage = ComplexSum::default();
+        voltage.add_scaled(noise_weight(h, self.residual_row(port.p)), ONE);
+        voltage.add_scaled(noise_weight(h, self.residual_row(port.n)), ONE * -1.);
+        let mut current = ComplexSum::from(ONE * port.inv_root());
+        current.add_scaled(voltage, ONE * -port.z0.recip());
+        4. * voltage.real_inner(current)
+    }
+
+    fn port_point<const NOISE: bool, const MARGINS: bool>(
         &self,
         hz: f64,
         matrix: &FrozenMatrix,
         lane: &mut SweepLane,
         sources: impl Iterator<Item = Result<(Node, Node, f64)>>,
         pairs: impl Iterator<Item = zams_osdi::DrainGate>,
-    ) -> Result<PortPoint> {
+    ) -> Result<(PortPoint, [f64; 2])> {
+        let mut margins = [0.; 2];
         let ports = &self.core.rf_ports;
         let n = ports.len();
         let SweepLane {
@@ -282,24 +370,44 @@ impl Circuit {
             .get_or_insert_with(|| Box::new(PortScratch::new(self, work.len())))
             .as_mut();
         for (j, port) in ports.iter().enumerate() {
-            // Unit normalized Norton current corresponds to an incident wave of 1/2.
+            // Preserve the AC unit-current drive and normalization order
+            // for noise-disabled sweeps, including selected port subsets.
+            // Noise sweeps drive a normalized incident wave of 1/2.
             rhs.fill(Z::default());
             inject(
                 rhs,
                 self.residual_row(port.p),
                 self.residual_row(port.n),
-                inv_roots[j],
+                if NOISE { inv_roots[j] } else { 1. },
             );
             lu.solve(rhs, work);
             for (i, out) in ports.iter().enumerate() {
-                v[i][j] = (value(rhs, out.p) - value(rhs, out.n)) * inv_roots[i];
+                let drop = value(rhs, out.p) - value(rhs, out.n);
+                let normalized = if NOISE { drop } else { drop * inv_roots[j] };
+                v[i][j] = normalized * inv_roots[i];
             }
 
+            // Refine before cancellation costs more than five decimal
+            // digits, even when the LU pivots themselves are well scaled.
+            if MARGINS {
+                let u = ComplexSum::from(v[j][j]);
+                let mut i = ComplexSum::from(ONE);
+                i.add(v[j][j] * -1.);
+                margins[j] = 4. * u.real_inner(i);
+            }
+            let refine = MARGINS && margins[j].abs() < 1e-5;
+            if !NOISE && !refine {
+                continue;
+            }
             // Bilinear transpose gives the complex transfer directly. Conjugation
             // belongs on the second output in the spectral outer product.
             rhs.fill(Z::default());
             inject(rhs, port.p, port.n, inv_roots[j]);
-            adjoints[j].copy_from_slice(noise.solve(lu, matrix.noise_tails(hz), rhs, work)?);
+            let h = noise.solve_with_refinement(lu, matrix.noise_tails(hz), rhs, work, refine)?;
+            adjoints[j].copy_from_slice(h);
+            if refine {
+                margins[j] = self.reflection_margin(j, h);
+            }
         }
         let mut s = zeros(n);
         for i in 0..n {
@@ -308,6 +416,22 @@ impl Circuit {
                 current[i][j] = incident - v[i][j];
                 s[i][j] = v[i][j] - current[i][j];
             }
+        }
+        if !NOISE {
+            if s.iter().flatten().any(|z| !z.is_finite()) {
+                return Err(error(format!("non-finite RF port response at {hz} Hz")));
+            }
+            return Ok((
+                PortPoint {
+                    frequency_hz: hz,
+                    s,
+                    y: None,
+                    z: None,
+                    c_b: Vec::new(),
+                    c_y: None,
+                },
+                margins,
+            ));
         }
         elimination.clone_from(v);
         let has_y = inverse(elimination, inv_v, 0.);
@@ -361,14 +485,17 @@ impl Circuit {
         {
             return Err(error(format!("non-finite RF port response at {hz} Hz")));
         }
-        Ok(PortPoint {
-            frequency_hz: hz,
-            s,
-            y,
-            z,
-            c_b,
-            c_y,
-        })
+        Ok((
+            PortPoint {
+                frequency_hz: hz,
+                s,
+                y,
+                z,
+                c_b,
+                c_y,
+            },
+            margins,
+        ))
     }
 }
 
@@ -562,7 +689,13 @@ mod tests {
                     |_, _, hz, lane| {
                         let expected = baseline_point(c, &matrix, &sources, hz, lane)?;
                         let builtin = sources.iter().map(|s| Ok((s.p, s.n, s.density(hz)?)));
-                        let point = c.port_point(hz, &matrix, lane, builtin, std::iter::empty())?;
+                        let (point, _) = c.port_point::<true, false>(
+                            hz,
+                            &matrix,
+                            lane,
+                            builtin,
+                            std::iter::empty(),
+                        )?;
                         assert_eq!(point_bits(&point), point_bits(&expected));
                         assert_eq!(point.c_b[0][1].im.to_bits(), (-0.0_f64).to_bits());
                         Ok(point)

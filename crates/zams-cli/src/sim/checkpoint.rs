@@ -81,7 +81,7 @@ impl<'a> Pending<'a> {
         let mut context = deck.startup_identity(&sim.circuit)?;
         context.extend(measure::checkpoint::encode(readings)?);
         sim.save_analog_with_context(fs::File::create(&tmp)?, &context)?;
-        fs::rename(tmp, path)?;
+        zams_cli::publish::replace_regular(&tmp, path)?;
         eprintln!("saved analog checkpoint at {:.17e} s", sim.time);
         self.0 = None;
         Ok(())

@@ -77,7 +77,7 @@ impl Leaf<'_> {
 }
 
 // A duplicate definition is ambiguous even if its first header happens to fit.
-fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>> {
+pub(super) fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>> {
     let mut modules = BTreeMap::new();
     while let Some(start) = words
         .iter()
@@ -101,6 +101,35 @@ fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>> {
     modules
 }
 
+// Only unconditional module items can be lowered without elaborating SV.
+pub(super) fn module_items(body: Words<'_>) -> impl Iterator<Item = usize> + '_ {
+    let mut depth = 0usize;
+    (0..body.len()).filter(move |&i| {
+        match body[i] {
+            "begin" | "generate" | "case" | "casez" | "casex" | "fork" => depth += 1,
+            "end" | "endgenerate" | "endcase" | "join" | "join_any" | "join_none" => {
+                depth = depth.saturating_sub(1)
+            }
+            _ => (),
+        }
+        depth == 0
+            && matches!(
+                &body[..i],
+                [] | [
+                    ..,
+                    ";" | "end"
+                        | "endcase"
+                        | "endgenerate"
+                        | "endfunction"
+                        | "endtask"
+                        | "join"
+                        | "join_none"
+                        | "join_any"
+                ] | [.., "end", ":", _]
+            )
+    })
+}
+
 // Only unconditional module-scope instances have a simple, stable path.
 // Do not mistake a procedure, an inactive generate arm or an array for one.
 fn child<'a>(
@@ -115,32 +144,9 @@ fn child<'a>(
     let header = after_header_imports_and_parameters(header);
     let body = &header[boundary(header, &[";"])..];
     let mut found = None;
-    let mut depth = 0usize;
-    for (i, &word) in body.iter().enumerate() {
-        match word {
-            "begin" | "generate" | "case" | "casez" | "casex" | "fork" => depth += 1,
-            "end" | "endgenerate" | "endcase" | "join" | "join_any" | "join_none" => {
-                depth = depth.saturating_sub(1)
-            }
-            _ => (),
-        }
-        if depth != 0
-            || !modules.contains_key(sv_name(word))
-            || !matches!(
-                &body[..i],
-                [
-                    ..,
-                    ";" | "end"
-                        | "endcase"
-                        | "endgenerate"
-                        | "endfunction"
-                        | "endtask"
-                        | "join"
-                        | "join_none"
-                        | "join_any"
-                ] | [.., "end", ":", _]
-            )
-        {
+    for i in module_items(body) {
+        let word = body[i];
+        if !modules.contains_key(sv_name(word)) {
             continue;
         }
         let rest = &body[i + 1..];

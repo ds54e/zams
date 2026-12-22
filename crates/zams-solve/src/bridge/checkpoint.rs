@@ -386,8 +386,8 @@ impl Timeline {
             return Ok(false);
         }
         let projected = self.project_time(time, receiver)?;
-        // A past noisy stop may have since been extended and sealed away.
-        if projected == at || (self.noise_stop().is_some() && self.seconds(at) == time) {
+        // A past step limit may have since been extended and sealed away.
+        if projected == at || (self.step_stop().is_some() && self.seconds(at) == time) {
             return Ok(true);
         }
         // queue_events clamps only to the ends of its interval. A projected
@@ -422,7 +422,7 @@ impl Timeline {
         count: usize,
         mut prev: PhysTime,
     ) -> Result<()> {
-        if count != 0 && self.noise_stop().is_none() {
+        if count != 0 && self.step_stop().is_none() {
             return Err(invalid());
         }
         for _ in 0..count {

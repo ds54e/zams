@@ -111,8 +111,7 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
     let period = hb.frequency_hz.recip();
     let n = (16 * hb.fft_size).max(256);
     let values: Vec<_> = (0..n).map(|i| series(&bins, i as f64 / n as f64)).collect();
-    let swing = values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-        - values.iter().copied().fold(f64::INFINITY, f64::min);
+    let swing = crate::probe_core::peak_to_peak(values.iter().copied());
     eprintln!(
         "period_s={period:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e}",
         hb.frequency_hz,
@@ -139,8 +138,8 @@ fn shoot(
     let wave: Vec<_> = (0..count)
         .map(|i| series(&section_bins, i as f64 / count as f64))
         .collect();
-    let low = wave.iter().copied().fold(f64::INFINITY, f64::min);
-    let high = wave.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let low = crate::probe_core::minimum(wave.iter().copied());
+    let high = crate::probe_core::maximum(wave.iter().copied());
     // An off-center section avoids scaling every in-phase voltage at a zero crossing.
     let mid = low + 0.75 * (high - low);
     let i = (0..count)

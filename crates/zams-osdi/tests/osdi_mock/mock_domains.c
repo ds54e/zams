@@ -4,7 +4,7 @@
 #define T 3
 #define HAS_CHARGE 1
 #define COLLAPSES 0
-#define PARAMS 1
+#define PARAMS 2
 #define INST_PARAMS 1
 #define STATES 0
 #define BOUND X
@@ -13,6 +13,7 @@
 static char *node_names[] = {"t", "n", "theta", "gi", "branch", "aux"};
 static OsdiParamOpvar params[] = {
     PARAM("fault", PARA_KIND_INST, PARA_TY_INT),
+    PARAM("cth0", PARA_KIND_MODEL, PARA_TY_REAL),
     PARAM("current", PARA_KIND_OPVAR, PARA_TY_REAL),
 };
 
@@ -22,9 +23,14 @@ static void *access_param(void *inst, void *model, uint32_t id, uint32_t flags) 
         if (flags & ACCESS_FLAG_INSTANCE) return &i->mode;
         return &((Model *)model)->scale;
     }
+    if (id == 1) {
+        Model *m = model;
+        if (flags & ACCESS_FLAG_SET) m->r_given = true;
+        return &m->r;
+    }
     return &i->op;
 }
-static void configure(Model *m, OsdiInitInfo *out) { (void)m; (void)out; }
+static void configure(Model *m, OsdiInitInfo *out) { if (!m->r_given) m->r = 1e-13; (void)out; }
 static void initialize(Instance *i, Model *m) { (void)i; (void)m; }
 
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *info) {
@@ -33,8 +39,9 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *info) {
     branch(i->f, i->g, 0, 1, v[i->mapping[0]] - v[i->mapping[1]], 1.0);
 
     // Balanced dQ/dT, plus independent thermal storage.
-    const double storage = 1e-13;
     double theta = v[i->mapping[2]];
+    // Mode 8 stores CTH0 * theta^2 / 2, with a zero slope at zero bias.
+    const double storage = i->mode == 8 ? m->r * theta : m->r;
     double forward = 3e-14;
     double back = -forward;
     if (i->mode == 1 && (info->flags & ENABLE_LIM)) {
@@ -44,7 +51,7 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *info) {
     }
     i->q[0] = forward * theta;
     i->q[1] = back * theta;
-    i->q[2] = storage * theta;
+    i->q[2] = storage * theta * (i->mode == 8 ? 0.5 : 1.);
     i->c[0*N+2] = forward;
     i->c[1*N+2] = back;
     i->c[2*N+2] = storage;

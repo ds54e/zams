@@ -1,5 +1,7 @@
-//! Independent complex star-mesh elimination down to the port admittance.
-//! Store only the upper triangle. Never materialize a dense port matrix.
+//! Independent AC check. Small networks retain the exact upper triangle.
+//! Large networks apply the port operator to a fixed block of voltages.
+mod probes;
+pub(super) mod star;
 use super::{Edge, HybridRow};
 use crate::{error, Complex64 as Y, Result};
 use std::cmp::Reverse;
@@ -7,6 +9,60 @@ use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 type Key = (u32, u32);
+
+impl super::Verification {
+    pub(super) fn select(fixed: &[bool], ground: Option<u32>) -> Self {
+        let ports = fixed.iter().filter(|&&b| b).count() - usize::from(ground.is_some());
+        if ports > 512 {
+            Self::Sampled16
+        } else {
+            Self::Exact
+        }
+    }
+}
+
+pub(super) enum Reference {
+    Exact(Original),
+    Probed(Vec<probes::Block>),
+}
+
+impl Reference {
+    pub(super) fn new(
+        verification: super::Verification,
+        edges: &[Edge],
+        fixed: &[bool],
+        ground: Option<u32>,
+        hz: f64,
+        previous: Option<&Self>,
+        plan: &mut Order,
+    ) -> Result<Self> {
+        if verification == super::Verification::Sampled16 {
+            return probes::response(edges, fixed, ground, hz, plan).map(Self::Probed);
+        }
+        let previous = match previous {
+            Some(Self::Exact(old)) => Some(old),
+            _ => None,
+        };
+        Original::new(edges, fixed, ground, hz, previous, plan).map(Self::Exact)
+    }
+
+    pub(super) fn compare(
+        &self,
+        edges: &[Edge],
+        fixed: &[bool],
+        ground: Option<u32>,
+        hz: f64,
+        plan: &mut Order,
+    ) -> Result<(f64, f64)> {
+        match self {
+            Self::Exact(old) => compare(old, edges, fixed, ground, hz, plan),
+            Self::Probed(old) => {
+                let new = probes::response(edges, fixed, ground, hz, plan)?;
+                probes::compare(old, &new)
+            }
+        }
+    }
+}
 
 pub(super) struct Original {
     keys: Rc<Vec<Key>>,
@@ -89,6 +145,17 @@ fn put(graph: &mut [Row], i: u32, j: u32, y: Y) {
     graph[j as usize].get_or_insert_default().insert(i, y);
 }
 
+// Divide the larger arm first. Scaling a tiny arm by the pivot can
+// underflow even when the final branch is normal.
+fn series(a: Y, b: Y, pivot: Y) -> Y {
+    let (large, small) = if a.re.abs().max(a.im.abs()) >= b.re.abs().max(b.im.abs()) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (large / pivot) * small
+}
+
 fn response(
     edges: &[Edge],
     fixed: &[bool],
@@ -149,7 +216,7 @@ fn response(
         // Every pair of neighbors will occupy one entry after this pivot,
         // even when the clique overlaps existing edges.
         if degree as u64 * degree.saturating_sub(1) as u64 / 2 > MAX_EDGES as u64 {
-            return Err(error("AC Kron fill exceeds the 16 GiB workspace budget"));
+            return Err(error("AC Kron fill exceeds the exact check edge budget"));
         }
         star.clear();
         let mut pivot = Y::default();
@@ -168,16 +235,9 @@ fn response(
                 let old = graph[i as usize].as_ref().unwrap().get(j);
                 nnz += usize::from(old.is_none());
                 if nnz > MAX_EDGES {
-                    return Err(error("AC Kron fill exceeds the 16 GiB workspace budget"));
+                    return Err(error("AC Kron fill exceeds the exact check edge budget"));
                 }
-                // Divide the larger arm first. Scaling a tiny arm by the
-                // pivot can underflow even when the final branch is normal.
-                let (large, small) = if a.re.abs().max(a.im.abs()) >= b.re.abs().max(b.im.abs()) {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                let next = old.unwrap_or_default() + (large / pivot) * small;
+                let next = old.unwrap_or_default() + series(a, b, pivot);
                 if !next.is_finite() {
                     return Err(error("nonfinite TICER port response"));
                 }

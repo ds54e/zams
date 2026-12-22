@@ -1,4 +1,6 @@
 //! Ordered qualification using the same CSV bytes as the simulation commands.
+use crate::probe_core::{phase_near, waveform_labels, PrintGrid, PrintSample};
+use crate::sim::append_csv_fields;
 use crate::{
     compile,
     deck::{self, LoadedDeck},
@@ -141,8 +143,12 @@ fn grid_mode(value: &str) -> Result<bool> {
 
 struct Bound {
     name: String,
-    min: f64,
-    max: f64,
+    requirement: Requirement,
+}
+
+enum Requirement {
+    Range { min: f64, max: f64 },
+    Target { target: f64, limit: f64 },
 }
 
 impl Bound {
@@ -166,18 +172,25 @@ impl Bound {
         }
         let range = min.is_some() || max.is_some();
         let tolerance = abs.is_some() || rel.is_some();
-        let (min, max) = match target {
-            None if range && !tolerance => (min.unwrap_or(f64::MIN), max.unwrap_or(f64::MAX)),
-            Some(t) if !range && tolerance => {
-                let limit = abs.unwrap_or(0.) + rel.unwrap_or(0.) * t.abs();
-                (t - limit, t + limit)
+        let requirement = match target {
+            None if range && !tolerance => {
+                let min = min.unwrap_or(f64::MIN);
+                let max = max.unwrap_or(f64::MAX);
+                if min > max {
+                    return Err(format!("invalid .meas bounds for {name}").into());
+                }
+                Requirement::Range { min, max }
+            }
+            Some(target) if !range && tolerance => {
+                let limit = abs.unwrap_or(0.) + rel.unwrap_or(0.) * target.abs();
+                if !limit.is_finite() {
+                    return Err(format!("invalid .meas bounds for {name}").into());
+                }
+                Requirement::Target { target, limit }
             }
             _ => return Err("meas requires min/max or target with abs_tol and/or rel_tol".into()),
         };
-        if !min.is_finite() || !max.is_finite() || min > max {
-            return Err(format!("invalid .meas bounds for {name}").into());
-        }
-        Ok(Self { name, min, max })
+        Ok(Self { name, requirement })
     }
 }
 
@@ -315,7 +328,7 @@ fn validate(cases: &[Case]) -> Result<()> {
             }
             let mut unique = BTreeSet::new();
             for label in deck::probe::list(selection) {
-                if !unique.insert(deck::Probe::parse(label)?.to_string()) {
+                if !unique.insert(check_probe(label, checks.analysis)?.to_string()) {
                     return Err(format!("duplicate probe {label:?}").into());
                 }
             }
@@ -352,6 +365,49 @@ fn thread_counts(flags: &BTreeMap<String, String>) -> Result<Vec<usize>> {
     Ok(counts)
 }
 
+fn check_probe(label: &str, analysis: Analysis) -> Result<deck::Probe> {
+    if analysis == Analysis::Tran && label.contains(',') {
+        deck::Probe::waveform(label)
+    } else {
+        deck::Probe::parse(label)
+    }
+}
+
+// Signal names occupy one CSV record. Decode quoted commas and doubled
+// quotes before interpreting probe syntax or checking for duplicate names.
+fn header_fields(line: &str) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = line.trim().chars().peekable();
+    loop {
+        let mut field = String::new();
+        while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                let ch = chars.next().ok_or("unterminated quoted CSV header")?;
+                if ch == '"' && chars.next_if_eq(&'"').is_none() {
+                    break;
+                }
+                field.push(ch);
+            }
+            while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
+            if chars.peek().is_some_and(|&ch| ch != ',') {
+                return Err("unexpected text after quoted CSV header".into());
+            }
+        } else {
+            while let Some(ch) = chars.next_if(|&ch| ch != ',') {
+                if ch == '"' {
+                    return Err("unexpected quote in CSV header".into());
+                }
+                field.push(ch);
+            }
+        }
+        fields.push(field.trim().to_ascii_lowercase());
+        if chars.next().is_none() {
+            return Ok(fields);
+        }
+    }
+}
+
 // A sweep prefix (if present) identifies independent curves. Never form
 // a segment between points from different parameter values or outer biases.
 struct Header {
@@ -363,11 +419,7 @@ impl Header {
     fn read(csv: &mut impl BufRead, analysis: Analysis) -> Result<Self> {
         let mut line = String::new();
         csv.read_line(&mut line)?;
-        let mut axes: Vec<_> = line
-            .trim()
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
+        let mut axes = header_fields(&line)?;
         let axis = axes
             .iter()
             .rposition(|s| match analysis {
@@ -401,12 +453,21 @@ impl Header {
     fn selection(&self, analysis: Analysis) -> Result<Option<String>> {
         match analysis {
             Analysis::Tran | Analysis::Dc => Ok(Some(self.signals.join(","))),
-            Analysis::Ac => self
-                .signals
-                .iter()
-                .find_map(|s| s.strip_prefix("real(")?.strip_suffix(')'))
-                .map(|p| Some(p.to_owned()))
-                .ok_or_else(|| "specify probe for an AC magnitude/phase reference".into()),
+            Analysis::Ac => {
+                let mut probes = Vec::new();
+                for signal in &self.signals {
+                    if let Some((_, probe)) = signal.split_once('(') {
+                        let probe = probe.strip_suffix(')').ok_or("invalid AC probe suffix")?;
+                        if !probes.contains(&probe) {
+                            probes.push(probe);
+                        }
+                    }
+                }
+                if probes.is_empty() {
+                    return Err("specify probe for an AC magnitude/phase reference".into());
+                }
+                Ok(Some(probes.join(",")))
+            }
             Analysis::Noise => Ok(None), // Use the .noise card's output.
         }
     }
@@ -422,23 +483,15 @@ enum Metric {
     Noise,
 }
 
-fn angle(delta: f64) -> f64 {
-    let d = delta % 360.;
-    if d > 180. {
-        d - 360.
-    } else if d < -180. {
-        d + 360.
-    } else {
-        d
-    }
-}
+const CURRENT_FLOOR: f64 = 1e-9;
+const CURRENT_REL: f64 = 0.01;
 
 impl Metric {
     fn error(self, actual: f64, reference: f64) -> Result<f64> {
         let error = match self {
             Self::Magnitude if actual == reference => 0.,
             Self::Magnitude => 20. * (actual.log10() - reference.log10()),
-            Self::Phase => angle(actual - reference),
+            Self::Phase => phase_near((actual - reference) % 360., 0.),
             Self::Noise if actual == reference => 0.,
             Self::Noise => 100. * ((actual - reference) / reference),
             _ => actual - reference,
@@ -453,7 +506,7 @@ impl Metric {
         match self {
             Self::Voltage => (checks.max_abs_v.unwrap_or(MAX_ABS_V), "V"),
             Self::Current => {
-                let limit = (0.01 * reference.abs()).max(1e-9);
+                let limit = (CURRENT_REL * reference.abs()).max(CURRENT_FLOOR);
                 (limit.min(checks.max_abs_a.unwrap_or(limit)), "A")
             }
             Self::Magnitude | Self::Db => (checks.max_abs_db.unwrap_or(MAX_ABS_DB), "dB"),
@@ -484,7 +537,7 @@ fn channels(actual: &Header, reference: &Header, analysis: Analysis) -> Result<V
             let (label, metric) = match analysis {
                 Analysis::Tran | Analysis::Dc => (
                     name.as_str(),
-                    match deck::Probe::parse(name)? {
+                    match check_probe(name, analysis)? {
                         deck::Probe::Voltage(_) => Metric::Voltage,
                         deck::Probe::Current(_) => Metric::Current,
                         deck::Probe::Device(_) => {
@@ -499,8 +552,12 @@ fn channels(actual: &Header, reference: &Header, analysis: Analysis) -> Result<V
                     "magnitude" => ("magnitude", Metric::Magnitude),
                     "magnitude_db" | "gain_db" | "db" => ("magnitude", Metric::Db),
                     "phase_deg" => ("phase_deg", Metric::Phase),
-                    s if s.starts_with("real(") => (s, Metric::Magnitude),
-                    s if s.starts_with("imag(") => (s, Metric::Phase),
+                    s if s.starts_with("real(") || s.starts_with("magnitude(") => {
+                        (s, Metric::Magnitude)
+                    }
+                    s if s.starts_with("imag(") || s.starts_with("phase_deg(") => {
+                        (s, Metric::Phase)
+                    }
                     _ => return Err(format!("unsupported AC column {name}").into()),
                 },
                 _ => return Err(format!("unsupported noise column {name}").into()),
@@ -520,23 +577,30 @@ struct CurveReader<R> {
     line: String,
     header: Header,
     pending: Option<Vec<f64>>,
-    complex: Option<(usize, usize)>,
+    complex: Vec<(usize, usize)>,
     analysis: Analysis,
 }
 
 impl<R: BufRead> CurveReader<R> {
     fn new(mut csv: R, analysis: Analysis) -> Result<Self> {
         let header = Header::read(&mut csv, analysis)?;
-        let complex = if analysis == Analysis::Ac {
-            let find = |prefix: &str| header.signals.iter().position(|s| s.starts_with(prefix));
-            match (find("real("), find("imag(")) {
-                (Some(re), Some(im)) => Some((re + header.axes.len(), im + header.axes.len())),
-                (None, None) => None,
-                _ => return Err("AC reference requires both real and imaginary components".into()),
+        let mut complex = Vec::new();
+        if analysis == Analysis::Ac {
+            let mut pairs = BTreeMap::new();
+            for (i, label) in header.signals.iter().enumerate() {
+                let index = Some(i + header.axes.len());
+                if let Some(probe) = label.strip_prefix("real(") {
+                    pairs.entry(probe).or_insert((None, None)).0 = index;
+                } else if let Some(probe) = label.strip_prefix("imag(") {
+                    pairs.entry(probe).or_insert((None, None)).1 = index;
+                }
             }
-        } else {
-            None
-        };
+            for (re, im) in pairs.into_values() {
+                complex.push(re.zip(im).ok_or(
+                    "AC reference requires both real and imaginary components for each probe",
+                )?);
+            }
+        }
         Ok(Self {
             csv,
             line: String::new(),
@@ -562,17 +626,25 @@ impl<R: BufRead> CurveReader<R> {
         if row.len() != n + self.header.signals.len() {
             return Err("wrong CSV field count".into());
         }
-        if let Some((re, im)) = self.complex {
+        for &(re, im) in &self.complex {
             let (x, y) = (row[re], row[im]);
             row[re] = x.hypot(y);
-            row[im] = y.atan2(x).to_degrees();
+            row[im] = if row[re] == 0. {
+                0.
+            } else {
+                y.atan2(x).to_degrees()
+            };
             if !row[re].is_finite() {
                 return Err("AC magnitude overflow".into());
             }
         }
         if matches!(self.analysis, Analysis::Ac | Analysis::Noise) {
             for (label, value) in self.header.signals.iter().zip(&row[n..]) {
-                if (self.analysis == Analysis::Noise || label == "magnitude") && *value < 0. {
+                if (self.analysis == Analysis::Noise
+                    || label == "magnitude"
+                    || label.starts_with("magnitude("))
+                    && *value < 0.
+                {
                     return Err(format!("negative {label}").into());
                 }
             }
@@ -580,7 +652,7 @@ impl<R: BufRead> CurveReader<R> {
         Ok(Some(row))
     }
 
-    fn curve(&mut self) -> Result<Vec<Vec<f64>>> {
+    fn curve(&mut self, interpolate: bool) -> Result<Vec<Vec<f64>>> {
         let axis = self.header.axes.len() - 1;
         let mut rows = Vec::new();
         if let Some(first) = self.pending.take() {
@@ -592,6 +664,11 @@ impl<R: BufRead> CurveReader<R> {
                 break;
             }
             rows.push(row);
+        }
+        // Strict DC grids are ordered visits. LIST can repeat a bias or
+        // change direction, and reversing just one side would mask a mismatch.
+        if self.analysis == Analysis::Dc && !interpolate {
+            return Ok(rows);
         }
         if self.analysis == Analysis::Dc && rows.len() > 1 && rows[0][axis] > rows[1][axis] {
             rows.reverse();
@@ -663,7 +740,7 @@ impl<'a> Segment<'a> {
         } else if f == 1. {
             b
         } else if matches!(metric, Metric::Phase) {
-            a + f * angle(b - a)
+            a + f * phase_near((b - a) % 360., 0.)
         } else {
             (1. - f) * a + f * b
         };
@@ -684,36 +761,96 @@ fn compare_v2(csv: impl BufRead, path: &Path, checks: &Checks) -> Result<Compari
     let mut actual = CurveReader::new(csv, checks.analysis)?;
     let mut golden = CurveReader::new(BufReader::new(input(path)?), checks.analysis)?;
     let channels = channels(&actual.header, &golden.header, checks.analysis)?;
+    // The complex pair also uses a wrapped angle for the AC tolerance.
+    // Only an explicit phase reference requires a defined angle at a null.
+    let phase_magnitudes = |header: &Header, pairs: &[(usize, usize)]| {
+        pairs
+            .iter()
+            .filter_map(|&(mag, _)| {
+                let probe = header.signals[mag - header.axes.len()].strip_prefix("real")?;
+                golden
+                    .header
+                    .signals
+                    .iter()
+                    .any(|label| {
+                        label == "phase_deg" || label.strip_prefix("phase_deg") == Some(probe)
+                    })
+                    .then_some(mag)
+            })
+            .collect::<Vec<_>>()
+    };
+    let actual_phase = phase_magnitudes(&actual.header, &actual.complex);
+    let golden_phase = phase_magnitudes(&golden.header, &golden.complex);
     let axis = actual.header.axes.len() - 1;
     let mut result = Comparison::default();
+    let interpolate = checks.interpolate.unwrap_or(false);
     loop {
-        let a = actual.curve()?;
-        let g = golden.curve()?;
+        let a = actual.curve(interpolate)?;
+        let g = golden.curve(interpolate)?;
         if a.is_empty() && g.is_empty() && !result.peaks.is_empty() {
             return Ok(result);
         }
         if a.is_empty() || g.is_empty() || a[0][..axis] != g[0][..axis] {
             return Err("missing samples or mismatched sweep coordinates".into());
         }
+        // The native CSV also prints atan2(0, 0). Check the phasor
+        // magnitude before interpolating or comparing any phase channel.
+        for (magnitudes, rows) in [(&actual_phase, &a), (&golden_phase, &g)] {
+            for &mag in magnitudes {
+                if let Some(row) = rows.iter().find(|row| row[mag] == 0.) {
+                    return Err(format!(
+                        "undefined phase at zero AC magnitude at {} Hz",
+                        row[axis]
+                    )
+                    .into());
+                }
+            }
+        }
+        let mut previous = vec![None::<(f64, f64, f64)>; channels.len()];
         let mut compare_sample = |x: f64, sample: Segment, reference: Segment| -> Result<()> {
             for (i, channel) in channels.iter().enumerate() {
                 let metric = channel.metric;
                 let value = sample.value(channel.actual, metric, true)?;
                 let expected = reference.value(i, metric, false)?;
-                let error = metric.error(value, expected)?;
-                let (limit, unit) = metric.limit(expected, checks);
-                let peak = result.peaks.entry(unit).or_default();
-                *peak = peak.max(error);
-                if error > limit && result.failure.is_none() {
-                    let label = &golden.header.signals[i];
-                    result.failure = Some(format!(
-                        "{label} at {x:e}: error {error:e} {unit} exceeds {limit:e} {unit}"
-                    ));
+                let mut compare = |x: f64, error: f64, expected: f64| {
+                    let (limit, unit) = metric.limit(expected, checks);
+                    let peak = result.peaks.entry(unit).or_default();
+                    *peak = peak.max(error);
+                    if error > limit && result.failure.is_none() {
+                        let label = &golden.header.signals[i];
+                        result.failure = Some(format!(
+                            "{label} at {x:e}: error {error:e} {unit} exceeds {limit:e} {unit}"
+                        ));
+                    }
+                };
+                compare(x, metric.error(value, expected)?, expected);
+                if interpolate && matches!(metric, Metric::Current) {
+                    // Between merged knots the signed error is linear. Check
+                    // where the reference crosses the absolute floor too.
+                    // A fixed max_abs_a cap is already covered by the knots.
+                    let residual = value - expected;
+                    if let Some((x0, e0, r0)) = previous[i] {
+                        let knee = CURRENT_FLOOR / CURRENT_REL;
+                        for level in [0., -knee, knee] {
+                            if (r0 < level && level < expected) || (expected < level && level < r0)
+                            {
+                                let f = (level - r0) / (expected - r0);
+                                // Interpolate the residual directly to preserve
+                                // an exact match across large opposing currents.
+                                compare(
+                                    (1. - f) * x0 + f * x,
+                                    ((1. - f) * e0 + f * residual).abs(),
+                                    level,
+                                );
+                            }
+                        }
+                    }
+                    previous[i] = Some((x, residual, expected));
                 }
             }
             Ok(())
         };
-        if !checks.interpolate.unwrap_or(false) {
+        if !interpolate {
             if a.len() != g.len()
                 || a.iter()
                     .zip(&g)
@@ -871,7 +1008,7 @@ impl Measurements {
     }
 
     fn check(&self, bounds: &[Bound], report: &mut Report) {
-        for Bound { name, min, max } in bounds {
+        for Bound { name, requirement } in bounds {
             let Some(values) = self.values.get(name) else {
                 report
                     .inconclusive
@@ -892,11 +1029,26 @@ impl Measurements {
                     continue;
                 }
                 report.meas_checked = true;
-                if value < *min || value > *max {
-                    report.failure.get_or_insert_with(|| {
-                        format!(".meas {name} = {value:e} outside [{min:e}, {max:e}]")
-                    });
-                }
+                let reason = match *requirement {
+                    Requirement::Range { min, max } if value < min || value > max => {
+                        format!("outside [{min:e}, {max:e}]")
+                    }
+                    Requirement::Target { target, limit } => {
+                        // Allow conversion roundoff at decimal boundaries. Cap
+                        // it relative to the requested tolerance so zero and
+                        // sub-ulp limits on large integers stay meaningful.
+                        let scale = value.abs().max(target.abs());
+                        let slack = (4. * f64::EPSILON * scale).min(limit * f64::EPSILON.sqrt());
+                        if (value - target).abs() - limit <= slack {
+                            continue;
+                        }
+                        format!("differs from target {target:e} by more than {limit:e}")
+                    }
+                    _ => continue,
+                };
+                report
+                    .failure
+                    .get_or_insert_with(|| format!(".meas {name} = {value:e} {reason}"));
             }
         }
     }
@@ -1017,9 +1169,7 @@ impl<'a> Run<'a> {
         let workers = crate::analysis::threads(flags)?;
         let preset = flags.get("--preset").map_or("cx", String::as_str);
         let mx = preset == "mx";
-        let probes = deck::probe::list(&flags["--probe"])
-            .map(deck::Probe::parse)
-            .collect::<Result<Vec<_>>>()?;
+        let probes = deck::Probe::parse_list(&flags["--probe"])?;
         let (cards, parasitics) =
             deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some("tran"))?;
         sim::control::requests(&cards, flags)?;
@@ -1089,10 +1239,7 @@ impl<'a> Run<'a> {
         }
         let mut drives = BTreeMap::new();
         let mut circuit = deck.finish_circuit(deck.builder_with_drives(&mut drives)?)?;
-        let nodes = probes
-            .iter()
-            .map(|p| deck.resolve(p, &circuit))
-            .collect::<Result<Vec<_>>>()?;
+        let nodes = deck.resolve_probes(probes, &circuit)?;
         let (config, mut four) = transient_config(deck, &mut circuit, flags, stop)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
@@ -1100,11 +1247,7 @@ impl<'a> Run<'a> {
         for reading in &four {
             reading.check_restart(time)?;
         }
-        let grid = PrintGrid {
-            start: deck.tran_start,
-            dt,
-            stop,
-        };
+        let grid = PrintGrid::new(deck.tran_start, dt, stop);
         let resample = sim::project_algebraic(deck, &sim);
         let mut next = grid.first_index();
         let mut capture = None;
@@ -1132,9 +1275,7 @@ impl<'a> Run<'a> {
             }
         }
         if sim.time == 0. {
-            for m in &mut measurements {
-                m.sample(0., |n| sim.voltage(n));
-            }
+            crate::measure::sample_state(&mut measurements, 0., &sim.x);
         }
         let jumps = sim::prepare_transient(&mut sim, deck, &resistances)?;
         let initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
@@ -1158,6 +1299,7 @@ impl<'a> Run<'a> {
                          mut capture: Option<&mut Vec<u8>>| {
             sim::advance(
                 sim,
+                deck,
                 end,
                 &jumps,
                 &resistances,
@@ -1244,24 +1386,7 @@ fn transient_config(
     } else {
         config.tral = Some(zams_solve::TralConfig::default());
     }
-    if deck.measures.iter().any(|m| m.analysis == "tran") {
-        sim::limit_measurement_step(&mut config, circuit);
-    }
-    let four = deck
-        .four
-        .iter()
-        .map(|r| {
-            crate::four::Reading::start(
-                r,
-                crate::four::DEFAULT_HARMONICS,
-                false,
-                deck,
-                stop,
-                circuit,
-                &mut config,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let four = sim::configure_measurements(deck, circuit, stop, &mut config)?;
     config.osdi_workers = crate::analysis::threads(flags)?;
     config.observe_trajectory_hash = true;
     Ok((config, four))
@@ -1328,40 +1453,6 @@ fn inputs<'a>(deck: &LoadedDeck, extra: &'a [u8]) -> Result<PrefixInputs<'a>> {
     })
 }
 
-// Match the private print-grid and CSV conventions in sim.rs.
-fn waveform_labels(axes: &[String]) -> Vec<String> {
-    let mut labels = axes.to_vec();
-    if axes.iter().any(|axis| axis.eq_ignore_ascii_case("time_s")) {
-        let mut reserved: std::collections::BTreeSet<_> =
-            axes.iter().map(|axis| axis.to_ascii_lowercase()).collect();
-        for label in &mut labels {
-            if label.eq_ignore_ascii_case("time_s") {
-                *label = "sweep_time_s".into();
-                let mut suffix = 2;
-                while !reserved.insert(label.clone()) {
-                    *label = format!("sweep_time_s_{suffix}");
-                    suffix += 1;
-                }
-            }
-        }
-    }
-    labels.push("time_s".into());
-    labels
-}
-
-fn append_csv_fields(line: &mut String, values: &[f64]) {
-    for value in values {
-        // The first field is always printed, even for a missing coordinate.
-        if !line.is_empty() {
-            line.push(',');
-            if value.is_nan() {
-                continue;
-            }
-        }
-        write!(line, "{value:.17e}").unwrap();
-    }
-}
-
 struct Sampler<'a> {
     resistances: &'a crate::devices::resistance::Resistances,
     probes: Vec<(Node, Option<&'a crate::devices::VoltageDrive>)>,
@@ -1380,37 +1471,17 @@ impl Sampler<'_> {
         at: f64,
         label: f64,
     ) -> Result<&[u8]> {
-        if at <= step.start {
-            return Err("unrepresentable sample interval".into());
-        }
-        // At a jump the printed sample is the settled right limit. Static
-        // tone circuits need a projection between accepted steps, as in sim.
-        let projected;
-        let state = if at == step.end && (self.resample || jump) {
-            Some(&sim.x[..])
-        } else if self.resample {
-            projected = sim.circuit.jump_with_charge(
-                at,
-                &step.first,
-                sim.accepted_charge(),
-                &sim.config.backend,
-            )?;
-            self.resistances.check(at, &projected)?;
-            Some(&projected[..])
-        } else {
-            None
-        };
+        let sample = PrintSample::at(
+            sim,
+            step,
+            at,
+            jump,
+            self.resample.then_some(self.resistances),
+        )?;
         self.line.truncate(self.prefix_len);
         append_csv_fields(&mut self.line, &[label]);
-        let u = (at - step.start) / (step.end - step.start);
         for &(node, drive) in &self.probes {
-            let value = if let Some(x) = state {
-                zams_solve::voltage(x, node)
-            } else if let Some(drive) = drive {
-                drive.sample(step, u, at, &mut self.drive_inputs)
-            } else {
-                step.node_at(node, u)
-            };
+            let value = sample.node(node, drive.map(|d| (d, &mut self.drive_inputs)));
             if !value.is_finite() {
                 return Err(format!("non-finite waveform at {label:e} s").into());
             }
@@ -1418,44 +1489,6 @@ impl Sampler<'_> {
         }
         self.line.push('\n');
         Ok(self.line.as_bytes())
-    }
-}
-
-struct PrintGrid {
-    start: f64,
-    dt: f64,
-    stop: f64,
-}
-
-impl PrintGrid {
-    fn first_index(&self) -> u64 {
-        u64::from(self.start == 0.)
-    }
-
-    fn end(&self, config: &zams_solve::Config) -> f64 {
-        config.noise_sample_time(self.stop).min(self.stop)
-    }
-
-    fn time(&self, index: u64, config: &zams_solve::Config, jumps: &[f64]) -> f64 {
-        let time = config.noise_sample_time(self.start + self.dt * index as f64);
-        // A decimal TD and index * dt can round to adjacent floats.
-        let i = jumps.partition_point(|&td| td < time);
-        if let Some(&td) = jumps.get(i).filter(|&&td| td <= time.next_up()) {
-            td
-        } else if i > 0 && jumps[i - 1] == time.next_down() {
-            jumps[i - 1]
-        } else {
-            time
-        }
-    }
-
-    fn sample(&self, index: u64, config: &zams_solve::Config, jumps: &[f64]) -> (f64, f64) {
-        let time = self.time(index, config, jumps);
-        if self.stop - time <= 8. * f64::EPSILON * self.stop {
-            (self.end(config), self.stop)
-        } else {
-            (time, time)
-        }
     }
 }
 
@@ -1471,8 +1504,10 @@ fn simulate(
     for (key, value) in flags {
         sim.args([key, value]);
     }
-    if analysis == Analysis::Dc && deck::probe::list(&flags["--probe"]).count() > 1 {
-        // DC enables probe lists when recording a RAW file. Keep it private
+    if matches!(analysis, Analysis::Dc | Analysis::Ac)
+        && deck::probe::list(&flags["--probe"]).count() > 1
+    {
+        // DC and AC enable probe lists when recording a RAW file. Keep it private
         // alongside the CSV, which remains the sole input to the digest.
         sim.arg("--raw-out").arg(path.with_extension("raw"));
     }

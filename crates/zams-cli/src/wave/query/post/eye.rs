@@ -3,7 +3,7 @@ use super::{
     bare_voltage, canonical_label, find_column, is_ground, terminal, Flags, Input, Probe,
     Recording, Segments, Window,
 };
-use crate::measure::{crossing_coordinate, interpolate};
+use crate::probe_core::{arrival, crossing_coordinate, interpolate};
 use crate::{number, quoted, Result};
 use std::{fs::File, ops::Range, path::Path};
 
@@ -15,6 +15,7 @@ struct Clock {
     ui: f64,
     phase: f64,
     scale: f64,
+    offset: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,7 @@ impl Clock {
             ui: ui * scale,
             phase: phase * scale,
             scale,
+            offset: 0.,
         }
     }
 
@@ -50,7 +52,8 @@ impl Clock {
         // Recover the low part of t - phase before reducing to the nearest UI.
         let v = t - delta;
         let low = (t - (delta + v)) + (v - self.phase);
-        let r = (-k).mul_add(self.ui, delta) + low;
+        // Apply the learned phase locally so a large epoch cannot swallow it.
+        let r = ((-k).mul_add(self.ui, delta) + low) - self.offset;
         let mut edge = k as i64;
         let mut tie = r;
         if r >= self.ui * 0.5 {
@@ -180,6 +183,8 @@ struct Eye {
     arrivals: u64,
     max_abs_tie: f64,
     scaled_squares: f64,
+    scaled_mean: Option<f64>,
+    phase_sum: Option<(f64, f64)>,
 }
 
 impl Eye {
@@ -191,6 +196,8 @@ impl Eye {
             arrivals: 0,
             max_abs_tie: 0.,
             scaled_squares: 0.,
+            scaled_mean: None,
+            phase_sum: None,
         }
     }
 
@@ -225,8 +232,7 @@ impl Eye {
         let half = ui * 0.5;
         let (a, b) = self.clock.fold_pair(t0, t1, previous)?;
         let threshold = self.opening.threshold;
-        let arrives = (x < threshold && y >= threshold) || (x > threshold && y <= threshold);
-        let crossing = if !arrives {
+        let crossing = if arrival(x, y, threshold).is_none() {
             None
         } else if y == threshold {
             Some(b)
@@ -245,6 +251,14 @@ impl Eye {
                 tie: r - offset as f64 * ui,
             })
         };
+        if let Some((sin, cos)) = &mut self.phase_sum {
+            if let Some(c) = crossing {
+                let (s, c) = (std::f64::consts::TAU * (c.tie / ui)).sin_cos();
+                *sin += s;
+                *cos += c;
+            }
+            return Ok(());
+        }
         if let Some(timing) = timing {
             if timing.segment(self, a, b, x, y, crossing)? {
                 return Ok(());
@@ -266,6 +280,15 @@ impl Eye {
         Ok(())
     }
 
+    fn width(&self, ui_hat: f64) -> f64 {
+        let half = 0.5 * (ui_hat * self.clock.scale);
+        ((half - self.opening.occupied.1) + (half + self.opening.occupied.0)) / self.clock.scale
+    }
+
+    fn jitter_pp(&self) -> f64 {
+        (self.ties.1 - self.ties.0) / self.clock.scale
+    }
+
     fn arrival(&mut self, tie: f64) {
         self.opening.occupy(tie);
         self.ties.0 = self.ties.0.min(tie);
@@ -274,11 +297,22 @@ impl Eye {
         if tie.abs() > self.max_abs_tie {
             let ratio = self.max_abs_tie / tie.abs();
             self.scaled_squares *= ratio * ratio;
+            if let Some(mean) = &mut self.scaled_mean {
+                *mean *= ratio;
+            }
             self.max_abs_tie = tie.abs();
         }
         if self.max_abs_tie > 0. {
             let normalized = tie / self.max_abs_tie;
-            self.scaled_squares = normalized.mul_add(normalized, self.scaled_squares);
+            if let Some(mean) = &mut self.scaled_mean {
+                // Welford variance in scaled coordinates avoids both cancellation
+                // and squaring very small or very large times directly.
+                let delta = normalized - *mean;
+                *mean += delta / self.arrivals as f64;
+                self.scaled_squares = delta.mul_add(normalized - *mean, self.scaled_squares);
+            } else {
+                self.scaled_squares = normalized.mul_add(normalized, self.scaled_squares);
+            }
         }
     }
 
@@ -466,6 +500,20 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     };
     let mut timing = Timing::new(flags, ui, threshold)?;
     let mut eye = Eye::new(Clock::new(ui, phase), threshold);
+    if !flags.contains_key("--cdr") {
+        // Find the circular mean before assigning bit indices, measuring dwells
+        // or counting repeated transitions. This pass needs no stored edges.
+        eye.phase_sum = Some((0., 0.));
+        eye.opening.center(threshold);
+        for run in runs.clone() {
+            let rows = window.rows(&mut r, run)?;
+            eye.scan(&mut r, rows, signal, prune, None)?;
+        }
+        let (sin, cos) = eye.phase_sum.take().unwrap();
+        eye.clock.offset = (sin.atan2(cos) / std::f64::consts::TAU) * eye.clock.ui;
+        eye.opening = Opening::new(threshold);
+        eye.scaled_mean = Some(0.);
+    }
     let mut has_samples = false;
     for run in runs {
         let rows = window.rows(&mut r, run)?;
@@ -476,7 +524,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         return Err("empty waveform window".into());
     }
     let (ui_hat, extra) = match timing {
-        Some(timing) => timing.report(ui)?,
+        Some(timing) => timing.report(ui, &eye)?,
         None => (ui, String::new()),
     };
     if eye.arrivals == 0 {
@@ -485,9 +533,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     if !eye.opening.low.is_finite() || !eye.opening.high.is_finite() {
         return Err("closed eye: both rails must be observed at the UI center".into());
     }
-    let half = 0.5 * (ui_hat * eye.clock.scale);
-    let width =
-        ((half - eye.opening.occupied.1) + (half + eye.opening.occupied.0)) / eye.clock.scale;
+    let width = eye.width(ui_hat);
     let height = eye.opening.high - eye.opening.low;
     if width <= 0. || height <= 0. {
         return Err("closed eye: waveform reaches the threshold at the UI center".into());
@@ -495,7 +541,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     if !height.is_finite() {
         return Err("eye height exceeds the finite voltage range".into());
     }
-    let pp = (eye.ties.1 - eye.ties.0) / eye.clock.scale;
+    let pp = eye.jitter_pp();
     let rms = (eye.scaled_squares / eye.arrivals as f64).sqrt() * eye.max_abs_tie / eye.clock.scale;
     if !width.is_finite() || !pp.is_finite() || !rms.is_finite() {
         return Err("eye width or jitter exceeds the finite time range".into());

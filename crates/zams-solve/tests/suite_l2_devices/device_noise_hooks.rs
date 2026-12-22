@@ -173,7 +173,9 @@ fn transient_white_noise_rejects_mos1_before_retrying() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let d = b.node("d");
     b.resistor(d, GROUND, 1000.);
-    b.mos1(Mos1::new(MosType::Nmos, d, GROUND, GROUND, GROUND));
+    let mut mos = Mos1::new(MosType::Nmos, d, GROUND, GROUND, GROUND);
+    mos.kf = 1e-25;
+    b.mos1(mos);
     let config = Config {
         method: Method::SpiceTrap,
         white_noise_seed: Some(7),
@@ -182,10 +184,7 @@ fn transient_white_noise_rejects_mos1_before_retrying() -> Result<()> {
     let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
     let err = sim.advance(1e-9).unwrap_err();
     assert_eq!((sim.time, sim.stats.rejected), (0., 0));
-    assert!(
-        err.to_string().contains("unknown device noise capability"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("flicker"), "{err}");
     Ok(())
 }
 

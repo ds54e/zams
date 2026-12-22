@@ -40,14 +40,8 @@ impl<B: SimBackend> TypedBackend for Celox<B> {
                 .is_some_and(|old| self.data_pins.iter().any(|&pin| old[pin] != levels[pin]));
         if previous.is_some() {
             for (pin, bits) in levels.iter().enumerate() {
-                if bits.planes().1.iter().any(|&word| word != 0)
-                    && (!self.signals[pin].is_4state || self.triggers.iter().any(|t| t.pin == pin))
-                {
-                    return Err(format!(
-                        "X/Z on two-state or trigger input {}",
-                        self.ports[pin].name
-                    )
-                    .into());
+                if bits.planes().1.iter().any(|&word| word != 0) && !self.signals[pin].is_4state {
+                    return Err(format!("X/Z on two-state input {}", self.ports[pin].name).into());
                 }
             }
         }

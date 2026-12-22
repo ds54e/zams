@@ -3,7 +3,7 @@ use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Tab
 use crate::front::located_at;
 use crate::scaled::{scale, Scaled};
 use crate::wave::raw::{self, Sample};
-use zams_solve::{Complex64 as Z, Node, PortPoint, Source, GROUND};
+use zams_solve::{Complex64 as Z, PortPoint, Source};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
@@ -15,6 +15,9 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
+Touchstone nport inputs allow 5e-4 rounding above unity gain and up to 0.02 absolute
+imaginary part at DC. A passivity error includes a JSON object on stderr with
+frequency_hz, sigma_max and limit. A causal passive fit must meet -60 dB relative RMS.
 Two-port noise figures use port 1 as input, matched terminations and T0=290 K.
 Rn is in ohms. Gamma_opt uses rectangular coordinates. Undefined values are NaN in CSV
 and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported as zero.";
@@ -44,14 +47,14 @@ pub(super) fn complement(z: Z) -> f64 {
     product_minus_norm(1., 1., z)
 }
 
-fn stability(p: &PortPoint) -> [f64; 4] {
+fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f64; 4] {
     let (s11, s12, s21, s22) = (p.s[0][0], p.s[0][1], p.s[1][0], p.s[1][1]);
     let product = s12 * s21;
     let delta = s11 * s22 - product;
     let feedback = product.abs();
-    let (in_margin, out_margin) = (complement(s11), complement(s22));
-    // Expand |S11 S22 - S12 S21|² and factor the reflection terms
-    // before rounding. Near unit reflection their product can be tiny.
+    // With m_i = 1 - |Sii|² and t = S12 S21, the Rollett numerator is
+    // m_1 m_2 + |t|² - 2 Re(S11 S22 conj(t)). Divide termwise by 2|t|
+    // so the resolved powers survive even when |Sii| rounds to one.
     let (reverse, forward) = (s12.abs(), s21.abs());
     let k = if reverse == 0. || forward == 0. {
         in_margin * out_margin / 0.
@@ -73,15 +76,31 @@ fn stability(p: &PortPoint) -> [f64; 4] {
             margin / (residual.abs() + feedback)
         }
     };
-    let mu = stability_ratio(in_margin, s22 - conj(s11) * delta);
-    let mu_prime = stability_ratio(out_margin, s11 - conj(s22) * delta);
+    // Expand the residual before rounding Delta. Both terms can be
+    // much smaller than the reflected wave when transmission is weak.
+    let mu = stability_ratio(in_margin, s22 * in_margin + conj(s11) * product);
+    let mu_prime = stability_ratio(out_margin, s11 * out_margin + conj(s22) * product);
     [k, delta.abs(), mu, mu_prime]
 }
 
-fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
-    let (s11, s21) = (p.s[0][0], p.s[1][0]);
+fn noise(p: &PortPoint, z0: f64, margin: f64) -> [f64; 5] {
+    let (mut s11, s21) = (p.s[0][0], p.s[1][0]);
     if s21 == Z::default() {
         return [f64::NAN; 5];
+    }
+    // With nearly total reflection use the solver's power margin throughout.
+    // Recover the smaller of 1 ± Re(S11) from their product. In particular,
+    // Rn needs 1 + Re(S11) even if the printed real part rounded to -1.
+    let mut one_plus = 1. + s11.re;
+    if margin.abs() < 1e-5 && s11.re.abs() > 0.5 {
+        let small = s11.im.mul_add(s11.im, margin) / (1. + s11.re.abs());
+        if s11.re < 0. {
+            one_plus = small;
+            s11.re = small - 1.;
+        } else {
+            s11.re = 1. - small;
+            one_plus = 2. - small;
+        }
     }
     // Refer the covariance to the input before optimizing. Keep a binary
     // exponent for each entry so even an unrepresentable forward power gain
@@ -115,7 +134,7 @@ fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
     // h and the determinant can be many orders smaller than the matched
     // noise at unit reflection. Normalize the quadratic independently.
     let h = matched
-        .mul(Scaled::new(complement(s11)))
+        .mul(Scaled::new(margin))
         .mul(Scaled::new(0.5))
         .add(projected)
         .add(input.mul(Scaled::new(-0.5)));
@@ -143,7 +162,17 @@ fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
         (large_root, small_root)
     };
     let q = a + other_root.relative_to(exponent);
-    let opt = if q > 0. {
+    // A fitted matched through can have roundoff-sized I - S S^H.
+    // Normalizing that residue by its own exponent gives an arbitrary
+    // optimum. Apply the noiseless convention only at a unit transmission
+    // match, preserving resolved losses and the computed noise powers.
+    let tol = 32. * f64::EPSILON;
+    let noiseless_match = s11.abs() <= tol
+        && p.s[1][1].abs() <= tol
+        && complement(s21).abs() <= tol
+        && complement(p.s[0][1]).abs() <= tol
+        && p.c_b.iter().flatten().all(|z| z.abs() <= tol * KT0);
+    let opt = if q > 0. && !noiseless_match {
         Z::new(-b.re / q, b.im / q)
     } else {
         Z::default()
@@ -164,7 +193,7 @@ fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
     let resistance = if matched.mantissa == 0. {
         input
     } else {
-        let real = matched.mul(Scaled::new(1. + s11.re));
+        let real = matched.mul(Scaled::new(one_plus));
         let imag = matched.mul(Scaled::new(s11.im));
         let exponent = Scaled::common_exponent(&[real, imag, cross_re, cross_im]);
         let output = Z::new(real.relative_to(exponent), imag.relative_to(exponent));
@@ -229,18 +258,13 @@ fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<Por
         .collect();
     for (j, (name, _, _, root)) in ports.iter().enumerate() {
         let column = c.map_ac_frequencies(grid, Some(name), workers, &Backend::Auto, |point| {
-            let voltage = |node: Node| {
-                if node == GROUND {
-                    Z::default()
-                } else {
-                    point.x[node.0]
-                }
-            };
             ports
                 .iter()
                 .enumerate()
                 .map(|(i, &(_, p, n, out_root))| {
-                    let v = (voltage(p) - voltage(n)) * root.recip() * out_root.recip();
+                    let v = crate::probe_core::ac_difference(&point, (p, n))
+                        * root.recip()
+                        * out_root.recip();
                     v - (Z::new(f64::from(i == j), 0.) - v)
                 })
                 .collect::<Vec<_>>()
@@ -308,12 +332,14 @@ pub(super) fn run(
     let file = NetworkFile::from_flags(deck, flags, n)?;
     let output = super::raw_output(deck, flags)?;
     let report_noise = n == 2 && deck.rf.noise.unwrap_or(true);
-    let points = if report_noise {
+    let (points, margins): (Vec<_>, Vec<_>) = if n == 2 {
         let c = circuit(deck)?;
         deck.resistances(&c)?.check_implicit_dc(&c)?;
-        c.port_sweep_with_workers(&grid, workers, &Backend::Auto)?
+        c.two_port_sweep(&grid, workers, report_noise, &Backend::Auto)?
+            .into_iter()
+            .unzip()
     } else {
-        scattering(deck, &grid, workers)?
+        (scattering(deck, &grid, workers)?, Vec::new())
     };
     let mut columns = vec!["frequency_hz".to_owned()];
     for i in 1..=n {
@@ -360,7 +386,7 @@ pub(super) fn run(
     }
     let mut row = Vec::with_capacity(columns.len());
     table.columns(columns)?;
-    for point in &points {
+    for (index, point) in points.iter().enumerate() {
         row.clear();
         row.push(point.frequency_hz);
         for z in point.s.iter().flatten() {
@@ -375,10 +401,10 @@ pub(super) fn run(
             }
         }
         if report_noise {
-            row.extend(noise(point, first.z0));
+            row.extend(noise(point, first.z0, margins[index][0]));
         }
         if n == 2 {
-            row.extend(stability(point));
+            row.extend(stability(point, margins[index]));
         }
         let json = table.json;
         table.numeric_row(row.iter().map(|&v| (!json || v.is_finite()).then_some(v)));
@@ -415,6 +441,14 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
+        super::noise(p, z0, complement(p.s[0][0]))
+    }
+
+    fn stability(p: &PortPoint) -> [f64; 4] {
+        super::stability(p, [complement(p.s[0][0]), complement(p.s[1][1])])
+    }
 
     fn two_port() -> PortPoint {
         PortPoint {

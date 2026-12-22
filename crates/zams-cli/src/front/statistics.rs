@@ -19,13 +19,13 @@ impl Binding {
         expressions: &ExprCache,
         rhs: &str,
         key: DrawKey,
-        mut resolve: impl FnMut(&str) -> Result<Self>,
+        mut resolve: impl FnMut(&str, bool) -> Result<Self>,
     ) -> Result<Self> {
         let expr = expressions.parse(rhs, key)?;
         if let Expr::Name(name) = expr {
-            return resolve(&name);
+            return resolve(&name, true);
         }
-        eval_constant(expr, rhs, &mut |k| Ok(resolve(k)?.value)).map(Self::nominal)
+        eval_constant(expr, rhs, &mut |k| Ok(resolve(k, false)?.value)).map(Self::nominal)
     }
 }
 
@@ -107,7 +107,12 @@ impl<'a> Arguments<'a> {
         if !self.active.insert(name.into()) {
             return Err(format!("circular .param dependency at {name}").into());
         }
-        let arg = self.evaluate(name, &self.defs[name].1, self.key.named(name));
+        let arg = Binding::expression(
+            &self.caller.expressions,
+            &self.defs[name].1,
+            self.key.named(name),
+            |key, alias| self.lookup(name, key, alias),
+        );
         self.active.remove(name);
         let arg = arg?;
         self.values.insert(name.into(), arg.clone());
@@ -139,15 +144,6 @@ impl<'a> Arguments<'a> {
             }
         }
         lookup(&self.caller.env, name).map(Binding::nominal)
-    }
-
-    fn evaluate(&mut self, formal: &str, rhs: &str, key: DrawKey) -> Result<Binding> {
-        let expr = self.caller.expressions.parse(rhs, key)?;
-        if let Expr::Name(name) = expr {
-            return self.lookup(formal, &name, true);
-        }
-        eval_constant(expr, rhs, &mut |k| Ok(self.lookup(formal, k, false)?.value))
-            .map(Binding::nominal)
     }
 }
 
@@ -220,7 +216,7 @@ impl Bindings<'_> {
                 self.expressions,
                 rhs,
                 self.key.named(self.path).named(name),
-                |k| self.get(k),
+                |k, _| self.get(k),
             )?
         } else if let Some(v) = self.process.get(name) {
             v.clone()?

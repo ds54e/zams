@@ -11,11 +11,20 @@ fn non_line_xamsckp2_wire_image() -> Result<()> {
     let context = b"TLINHST1";
     let mut image = Vec::new();
     simulator()?.save_analog_with_context(&mut image, context)?;
-    assert_eq!(image, original);
-    assert_eq!(
-        simulator()?.restart_analog_with_context(&original[..])?,
-        context
-    );
+    // At time zero rc2 inserts the explicit startup mode before the
+    // length-prefixed context. All other bytes except the checksum are fixed.
+    let mut expected = original[..original.len() - 8].to_vec();
+    let pos = expected.len() - context.len() - 8;
+    expected.splice(pos..pos, *b"UICSTART\0");
+    let checksum = zams_solve::fnv1a(zams_solve::FNV_OFFSET, &expected);
+    expected.extend_from_slice(&checksum.to_le_bytes());
+    assert_eq!(image, expected);
+    for bytes in [&original, &image] {
+        assert_eq!(
+            simulator()?.restart_analog_with_context(&bytes[..])?,
+            context
+        );
+    }
     Ok(())
 }
 

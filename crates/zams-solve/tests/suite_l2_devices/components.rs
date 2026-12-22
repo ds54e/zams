@@ -33,14 +33,20 @@ fn netlist_dc_pivoting_controlled_sources_diode_and_ic() {
     near(v("bias"), 2., 1e-12);
     let c = parse_netlist("L1 tank 0 1n IC=2m\nC1 tank 0 1p\n.ic V(tank)=0.4 I(L1)=3m").unwrap();
     assert_eq!(c.initial(), vec![0.4, 0.003]);
+    // Equal PWL times form a step. DC starts at the first knot, and
+    // the 1 ohm load sees the second current immediately afterward.
+    let c = parse_netlist("I1 x 0 PWL(0 1 0 2)\nR1 x 0 1").unwrap();
+    assert_eq!(c.dc(0., &Backend::Sparse).unwrap(), [-1.]);
+    assert_eq!(c.dc(1e-9, &Backend::Sparse).unwrap(), [-2.]);
     for invalid in [
-        "I1 x 0 PWL(0 1 0 2)",
-        "R1 x 0 -1",
+        "I1 x 0 PWL(1n 1 0 2)",
+        "R1 x 0 NaN",
+        "R1 x 0 inf",
         "D1 a 0 unknown",
         "S1 a b c 0 foo",
         ".ic I(foo)=1",
     ] {
-        assert!(parse_netlist(invalid).is_err())
+        assert!(parse_netlist(invalid).is_err(), "{invalid}")
     }
 }
 

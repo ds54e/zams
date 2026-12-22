@@ -200,7 +200,7 @@ C1 b 0 1n
             "mc",
             RC,
             &["--runs", "2", "--probe", "v(out)"],
-            "Monte Carlo Trial 0 (op)",
+            "Monte Carlo Operating Point Trial 0",
         ),
     ] {
         let bench = Bench::new(deck);

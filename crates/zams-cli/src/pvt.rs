@@ -8,12 +8,14 @@ use std::{env, thread};
 
 const HELP: &str =
     "Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
+       zams pvt mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
        zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
 {corner} in flag values and deck paths expands to the corner name.
---threads (1..20) controls solver workers per job.
+For sim and pss, --threads (1..20) controls solver workers per job.
+For mc, --threads controls independent trials. See zams pvt mc --help.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
@@ -52,18 +54,38 @@ impl Corner {
     }
 }
 
+pub(crate) fn parse_corner(val: &str, names: &mut BTreeSet<String>) -> Result<(String, String)> {
+    let (name, file) = val
+        .split_once('=')
+        .ok_or("expected --corner NAME=FILE.sp")?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+        || matches!(name, "." | "..")
+        || file.is_empty()
+        || !names.insert(name.to_owned())
+    {
+        return Err(format!("invalid or duplicate corner {val:?}").into());
+    }
+    Ok((name.to_owned(), file.replace("{corner}", name)))
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{HELP}");
         return Ok(());
     }
     let mut args = args.into_iter();
+    if args.as_slice().first().is_some_and(|s| s == "mc") {
+        return crate::analysis::campaign::run(args.skip(1));
+    }
     let analysis = if args.as_slice().first().is_some_and(|a| a.starts_with("--")) {
         "sim".to_owned()
     } else {
         args.next()
             .filter(|s| matches!(s.as_str(), "sim" | "pss"))
-            .ok_or("pvt requires sim or pss")?
+            .ok_or("pvt requires sim, mc or pss")?
     };
     if matches!(
         args.as_slice().first().map(String::as_str),
@@ -80,20 +102,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match arg.as_str() {
             "--corner" => {
                 let val = args.next().ok_or("missing --corner NAME=FILE.sp")?;
-                let (name, file) = val
-                    .split_once('=')
-                    .ok_or("expected --corner NAME=FILE.sp")?;
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
-                    || matches!(name, "." | "..")
-                    || file.is_empty()
-                    || !names.insert(name.to_owned())
-                {
-                    return Err(format!("invalid or duplicate corner {val:?}").into());
-                }
-                corners.push((name.to_owned(), file.replace("{corner}", name)));
+                corners.push(parse_corner(&val, &mut names)?);
             }
             "--jobs" if jobs.is_none() => {
                 jobs = Some(
@@ -105,6 +114,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
             "--autonomous" if analysis == "pss" => common.push((arg, String::new())),
+            flag if analysis == "pss" && flag.starts_with("--vctrl=") => {
+                let (_, volts) = flag.split_once('=').unwrap();
+                common.push(("--vctrl".into(), volts.into()));
+            }
             flag if analysis == "sim"
                 && crate::sim::is_switch(flag)
                 && args
@@ -354,6 +367,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     }
 
     let mut inputs = BTreeSet::new();
+    let mut missing = BTreeSet::new();
     for corner in corners {
         // Select the same transient sweep as the child. Other Spectre
         // analyses can have independent axes in the same corner file.
@@ -385,7 +399,11 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
         }
         inputs.extend(cards.inputs.iter().cloned());
         // Spectre keeps embedded SPICE cards in its templates, outside cards.lines.
-        if cards.has_deferred_cards() || !cards.spectre.is_empty() {
+        let has_nport = cards
+            .lines
+            .iter()
+            .any(|line| crate::cards::split(&line.text).0.starts_with(['y', 'Y']));
+        if cards.has_deferred_cards() || !cards.spectre.is_empty() || has_nport {
             let seed = corner
                 .value("--param-seed")
                 .map(crate::integer)
@@ -393,7 +411,29 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                 .unwrap_or(0);
             let template = crate::front::Template::new(&cards, seed)?;
             for index in 0..template.point_count() {
-                let (deck, ..) = template.elaborate(index, &mut inputs)?;
+                let (deck, _, _, _, _, _, rf, ..) = template.elaborate(index, &mut inputs)?;
+                for instance in rf.nports {
+                    match instance.file.canonicalize() {
+                        Ok(path) => {
+                            inputs.insert(path);
+                        }
+                        // Let sim diagnose the file in its own corner. Reserve
+                        // the missing leaf so another job cannot create it.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            if let Ok(path) = output_path(&instance.file) {
+                                missing.insert(path);
+                            }
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "corner {}: {}: {e}",
+                                corner.name,
+                                instance.file.display()
+                            )
+                            .into())
+                        }
+                    }
+                }
                 for path in deck.libraries {
                     inputs.insert(path.canonicalize()?);
                 }
@@ -418,6 +458,9 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                 _ => {}
             }
         }
+    }
+    if let Some(path) = outputs.paths.intersection(&missing).next() {
+        return Err(format!("PVT output would overwrite input {}", path.display()).into());
     }
     outputs.check_inputs(&inputs)
 }

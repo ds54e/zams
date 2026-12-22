@@ -4,6 +4,18 @@ pub(crate) fn difference(a: Expr, b: Expr) -> Expr {
     Expr::Op("-".into(), Box::new(a), Box::new(b))
 }
 
+// Compare the winning operands of each half, avoiding a quadratic list of pairs.
+fn extrema(name: &str, args: &[Expr], out: &mut Vec<Expr>) -> Expr {
+    if let [arg] = args {
+        return arg.clone();
+    }
+    let (a, b) = args.split_at(args.len() / 2);
+    let left = extrema(name, a, out);
+    let right = extrema(name, b, out);
+    out.push(difference(left.clone(), right.clone()));
+    Expr::Call(name.into(), vec![left, right])
+}
+
 pub(crate) fn thresholds(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Expr>) {
     match expr {
         Expr::Neg(a) => thresholds(a, out, rounding),
@@ -16,18 +28,32 @@ pub(crate) fn thresholds(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Ex
             thresholds(a, out, rounding);
         }
         Expr::Op(op, a, b) => {
-            if matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=") {
+            if super::is_comparison(op) {
                 out.push(difference(*a.clone(), *b.clone()));
+            } else if op == "%" {
+                let quotient = Expr::Op("/".into(), a.clone(), b.clone());
+                rounding.push(Expr::Call("int".into(), vec![quotient]));
             }
             thresholds(a, out, rounding);
             thresholds(b, out, rounding);
         }
         Expr::Call(name, args) => {
             if matches!(name.as_str(), "min" | "max") {
-                out.push(difference(args[0].clone(), args[1].clone()));
-            } else if matches!(name.as_str(), "floor" | "ceil" | "int") {
+                extrema(name, args, out);
+            } else if name == "pwl" {
+                for knot in args[1..].as_chunks::<2>().0 {
+                    out.push(difference(args[0].clone(), knot[0].clone()));
+                }
+            } else if name == "limit" {
+                for bound in &args[1..] {
+                    out.push(difference(args[0].clone(), bound.clone()));
+                }
+            } else if super::core::is_rounding(name) {
                 rounding.push(expr.clone());
-            } else if name == "abs" || name == "if" {
+            } else if matches!(
+                name.as_str(),
+                "abs" | "if" | "not" | "!" | "sgn" | "sign" | "u" | "uramp" | "atan2" | "pwrs"
+            ) {
                 out.push(args[0].clone());
             }
             for arg in args {
@@ -70,4 +96,16 @@ pub(crate) fn crossings(grid: &[f64], mut value: impl FnMut(f64) -> f64, phases:
         }
         left = right;
     }
+}
+
+#[test]
+fn piecewise_thresholds() -> crate::Result<()> {
+    let expr = Expr::parse("limit(time,1,2)+min(3,8,time)+max(0,4,time)+time%5")?;
+    let (mut guards, mut rounding) = (vec![], vec![]);
+    thresholds(&expr, &mut guards, &mut rounding);
+    for t in [1., 2., 3., 4.] {
+        assert!(guards.iter().any(|g| g.value(&[], t) == 0.), "{t}");
+    }
+    assert_eq!(rounding[0].value(&[], 5.), 1.);
+    Ok(())
 }

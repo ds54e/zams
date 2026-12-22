@@ -42,10 +42,10 @@ impl Circuit {
     /// charge. The jump starts a fresh interval, so callers must differentiate
     /// the complete trial (including this initialization) with paired solves.
     pub fn start_sine_mismatch(mut self, config: crate::Config) -> Result<crate::Simulator> {
-        let core = std::sync::Arc::make_mut(&mut self.core);
+        let biases = self.core.source_bias.clone();
         let mut drives = Vec::new();
-        for (i, (_, _, source)) in core.sources.iter_mut().enumerate() {
-            let Some(&Some(bias)) = core.source_bias.get(i) else {
+        for (i, (_, _, source)) in self.edit_sources().iter_mut().enumerate() {
+            let Some(&Some(bias)) = biases.get(i) else {
                 continue;
             };
             if matches!(source, Source::Analytic(w) if w.hb_sin_parameters(w.max_frequency()).is_some())
@@ -54,9 +54,9 @@ impl Circuit {
             }
         }
         let mut sim = crate::Simulator::new(self, config, vec![], true)?;
-        let core = std::sync::Arc::make_mut(&mut sim.circuit.core);
+        let sources = sim.circuit.edit_sources();
         for (i, source) in drives {
-            core.sources[i].2 = source;
+            sources[i].2 = source;
         }
         sim.jump()?;
         Ok(sim)
@@ -183,7 +183,7 @@ impl Circuit {
                     // Include both windings in dM/dL for coupled inductors.
                     let devices = self.core.sens_devices.iter().filter(|(n, d)| match d {
                         Device::Inductor(_) | Device::Mutual { .. } => true,
-                        Device::Resistor(_)
+                        Device::Resistor(..)
                         | Device::Capacitor(_)
                         | Device::DiodeSeries(..)
                         | Device::Gain { .. } => n.eq_ignore_ascii_case(&key),

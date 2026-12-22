@@ -31,6 +31,61 @@ pub(crate) fn paths(
     Ok(paths)
 }
 
+pub(super) fn load_inputs(
+    name: &str,
+    path: &Path,
+    map: &Map,
+    flags: &super::Flags,
+    unmatched: &mut BTreeSet<String>,
+) -> Result<crate::deck::Inputs> {
+    let load = |flags| crate::deck::load_cosim_inputs(path, flags, false, Some("tran"));
+    let Some(sets) = flags.get("--set").filter(|_| !map.islands.is_empty()) else {
+        return load(flags);
+    };
+    let mut local = flags.clone();
+    let mut assignments = Vec::new();
+    let mut shared = BTreeSet::new();
+    for pair in sets.split('\0') {
+        let (key, value) = pair.split_once('=').ok_or("expected --set NAME=VALUE")?;
+        if let Some((island, param)) = key.trim().split_once('.') {
+            if !map.islands.contains_key(island) {
+                return Err(format!("unknown --set island {island:?}").into());
+            }
+            if name == island {
+                assignments.push(format!("{param}={value}"));
+            }
+        } else {
+            shared.insert(key.trim().to_ascii_lowercase());
+            assignments.push(pair.to_owned());
+        }
+    }
+    if assignments.is_empty() {
+        local.remove("--set");
+    } else {
+        local.insert("--set".into(), assignments.join("\0"));
+    }
+    let (mut cards, rc) = load(&local)?;
+    if !shared.is_empty() {
+        let seed = flags
+            .get("--param-seed")
+            .map(|s| crate::integer(s))
+            .transpose()?
+            .unwrap_or(0);
+        let known = crate::front::island_parameters(&cards, seed)?;
+        cards.sets.retain(|set| {
+            if !shared.contains(&set.name) {
+                return true;
+            }
+            if known.contains(&set.name) {
+                unmatched.remove(&set.name);
+                return true;
+            }
+            false
+        });
+    }
+    Ok((cards, rc))
+}
+
 /// The map name is the stable noise stream ID, even when replaying one named
 /// deck in isolation. Keep the original stream for the unnamed --netlist.
 pub(super) fn noise_seed(base: u64, name: &str) -> u64 {
@@ -332,10 +387,17 @@ pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pi
                 }
             }
             let [dd_name, ss_name] = port.electrical.rails_for(bit);
-            let (dd, ss) = if let Some(zams_cli::cosim_config::Supply::Volts(volts)) =
-                port.electrical.supply
-            {
-                let ss = rails(groups, group, [None, Some(ss_name)])?[1].unwrap();
+            let high = match port.electrical.supply {
+                Some(zams_cli::cosim_config::Supply::Volts(v)) => Some(v),
+                _ => None,
+            };
+            let [dd, ss] = rails(
+                groups,
+                group,
+                [high.is_none().then_some(dd_name), Some(ss_name)],
+            )?;
+            let ss = ss.unwrap();
+            if high.is_some() {
                 // Recheck the resolved node before relying on one-ULP trip offsets.
                 let model = &port.electrical.ie.model;
                 if ss != GROUND
@@ -347,25 +409,27 @@ pub(super) fn pins<'a>(groups: &mut [Island<'_>], map: &'a Map) -> Result<Vec<Pi
                         port.name
                     ).into());
                 }
-                // Share one private source per domain, including all three slots of a split pad.
-                let dd = *fixed
-                    .entry((group, ss, volts.to_bits()))
+            }
+            // Share sources by island, reference and voltage. A fixed low
+            // rail can accompany either a live or a fixed high rail.
+            let mut rail = |reference, voltage: f64| {
+                *fixed
+                    .entry((group, reference, voltage.to_bits()))
                     .or_insert_with(|| {
                         let island = &mut groups[group];
                         let node = island.builder.private_node();
                         island
                             .builder
-                            .voltage(node, ss, zams_solve::Source::Dc(volts));
+                            .voltage(node, reference, zams_solve::Source::Dc(voltage));
                         island.rails.insert(node);
                         node
-                    });
-                (dd, ss)
+                    })
+            };
+            let dd = high.map_or_else(|| dd.unwrap(), |volts| rail(ss, volts));
+            let ss = if port.electrical.fixed_return == 0. {
+                ss
             } else {
-                let [Some(dd), Some(ss)] = rails(groups, group, [Some(dd_name), Some(ss_name)])?
-                else {
-                    unreachable!()
-                };
-                (dd, ss)
+                rail(ss, port.electrical.fixed_return)
             };
             pins.push(Pin {
                 group,

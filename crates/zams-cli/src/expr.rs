@@ -3,53 +3,39 @@ mod bounds;
 pub(crate) mod knots;
 use crate::{front::DrawKey, Result};
 pub(crate) use bounds::Bounds;
-use zams_cli::numeric::{parse_scale, ParsedScale, UNITS};
+use zams_solve::expr::{
+    self as core, engineering_literal, numeric_token_len, parse_scale, ParsedScale,
+};
+pub(super) use zams_solve::scale_decimal;
 
 pub(super) type NumberParser = fn(&str) -> Result<f64>;
 
 pub fn scalar(s: &str) -> Result<f64> {
-    let x = if let Ok(x) = s.parse::<f64>() {
-        x
-    } else {
-        let (number, power, multiplier) = parse_scale(s)
-            .and_then(ParsedScale::unambiguous)
-            .map_err(|reason| format!("invalid scalar {s}: {reason}"))?;
-        engineering_literal(s, number, power, multiplier)
-            .ok_or_else(|| format!("invalid scalar {s}"))?
-    };
+    let x = core::scalar(s)?;
     x.is_finite()
         .then_some(x)
         .ok_or_else(|| format!("non-finite scalar {s}").into())
 }
 
-/// Measurement operands may carry an explicit unit with or without a scale.
-/// Check the entire suffix here. The general SPICE reader ignores arbitrary
-/// letters after a scale, which can silently turn a typo into a different bound.
+/// Measurements interpret standalone A as amperes and require a known unit
+/// after a scale so a typo cannot silently change a measurement bound.
 pub(super) fn measurement_scalar(s: &str) -> Result<f64> {
-    let number = match parse_scale(s)
-        .map_err(|reason| format!("invalid measurement scalar {s}: {reason}"))?
-    {
-        ParsedScale::AmbiguousA(number) => return scalar(number),
-        ParsedScale::Scaled(number, ..) => number,
-    };
-    if number.len() == s.len() {
-        return scalar(s);
+    match parse_scale(s).map_err(|reason| format!("invalid measurement scalar {s}: {reason}"))? {
+        ParsedScale::AmbiguousA(number) => scalar(number),
+        ParsedScale::Scaled(number, power, multiplier) => {
+            let unit = s[number.len() + core::scale_len(power)..].to_ascii_lowercase();
+            // A mil is a length in its own right. Only its plural is valid.
+            let valid = if multiplier != 1 {
+                matches!(unit.as_str(), "" | "s")
+            } else {
+                matches!(unit.as_str(), "" | "f") || core::UNITS.contains(&unit.as_str())
+            };
+            if !valid {
+                return Err(format!("invalid measurement suffix in {s}").into());
+            }
+            scalar(s)
+        }
     }
-    let suffix = s[number.len()..].to_ascii_lowercase();
-    if UNITS.contains(&suffix.as_str()) {
-        return scalar(number);
-    }
-    // A mil is already a length, not a prefix for another unit.
-    if matches!(suffix.as_str(), "mil" | "mils") {
-        return scalar(s);
-    }
-    // Delegate scale factors and decimal rounding to the SPICE parser.
-    // A lone F means femto, while the F in pF denotes farads.
-    let tail = suffix.strip_prefix("meg").unwrap_or(&suffix[1..]);
-    if !matches!(tail, "" | "f") && !UNITS.contains(&tail) {
-        return Err(format!("invalid measurement suffix in {s}").into());
-    }
-    scalar(s)
 }
 
 #[test]
@@ -104,44 +90,12 @@ fn measurement_units_preserve_spice_scale_and_decimal_rounding() -> Result<()> {
     ] {
         assert_eq!(measurement_scalar(s)?, value, "{s}");
     }
-    for s in ["1e+", "1e999V", "1.2.3ns", "1Megjunk", "1kHz2"] {
+    for s in [
+        "1e+", "1e999V", "1.2.3ns", "1um", "1kk", "1Megjunk", "1kHz2",
+    ] {
         assert!(measurement_scalar(s).is_err(), "{s}");
     }
     Ok(())
-}
-
-/// Apply the unit in decimal before rounding, including in parameter expressions.
-pub(super) fn scale_decimal(
-    number: &str,
-    power: i32,
-) -> std::result::Result<f64, std::num::ParseFloatError> {
-    if power == 0 {
-        return number.parse();
-    }
-    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
-    match exponent.parse::<i64>() {
-        Ok(e) => format!("{mantissa}e{}", e.saturating_add(i64::from(power))).parse(),
-        // A valid exponent outside i64 dominates any engineering suffix.
-        Err(_) => number.parse(),
-    }
-}
-
-fn numeric_token_len(s: &str) -> usize {
-    // Only a sign directly after the mantissa's exponent marker belongs
-    // to this token. A unit ending in E (e.g. ampere) can precede an operator.
-    let mantissa = s
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .count();
-    let mut end = mantissa;
-    if matches!(s.as_bytes().get(end), Some(b'e' | b'E')) {
-        end += 1;
-        end += usize::from(matches!(s.as_bytes().get(end), Some(b'+' | b'-')));
-    }
-    end + s[end..]
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'.')
-        .count()
 }
 
 // Normalize only numeric tokens in parameter declarations and sweep axes.
@@ -152,10 +106,7 @@ pub(super) fn decimal_bindings(rest: &str) -> Result<String> {
 
 // Probe arguments are node or branch names, even when they look like quantities.
 fn identifier_or_probe_len(s: &str) -> usize {
-    let n = s
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
+    let n = core::identifier_len(s);
     let tail = s[n..].trim_start_matches([' ', '\t']);
     const PROBES: &[&str] = &[
         "v", "i", "vr", "vi", "vm", "vp", "vdb", "vph", "ir", "ii", "im", "ip", "idb", "iph",
@@ -177,7 +128,12 @@ fn identifier_or_probe_len(s: &str) -> usize {
 
 // Search expression operands without mistaking units, function names,
 // option keys or the nodes in V(...) and I(...) for parameters.
-pub(super) fn references_name(mut rest: &str, name: &str) -> bool {
+pub(super) fn references_name(rest: &str, name: &str) -> bool {
+    name_offset(rest, name).is_some()
+}
+
+pub(super) fn name_offset(text: &str, name: &str) -> Option<usize> {
+    let mut rest = text;
     while let Some(ch) = rest.chars().next() {
         let n = if ch.is_ascii_digit() || ch == '.' {
             numeric_token_len(rest)
@@ -188,7 +144,7 @@ pub(super) fn references_name(mut rest: &str, name: &str) -> bool {
                 && !tail.starts_with('(')
                 && (!tail.starts_with('=') || tail.starts_with("=="))
             {
-                return true;
+                return Some(text.len() - rest.len());
             }
             n
         } else {
@@ -196,7 +152,7 @@ pub(super) fn references_name(mut rest: &str, name: &str) -> bool {
         };
         rest = &rest[n..];
     }
-    false
+    None
 }
 
 pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Result<String> {
@@ -214,11 +170,7 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Resul
                 if preserve_scales && multiplier == 1 {
                     // Raw stamps and PWL knots rely on native scale rounding.
                     // Drop only the unit letters following the scale.
-                    let prefix = match power {
-                        0 => 0,
-                        6 => 3, // meg
-                        _ => 1,
-                    };
+                    let prefix = core::scale_len(power);
                     out.push_str(&token[..number.len() + prefix]);
                     rest = tail;
                     continue;
@@ -270,8 +222,16 @@ fn spice_literals_round_once_for_every_scale() -> Result<()> {
     for (literal, expected) in [
         ("1T", 1e12_f64),
         ("1g", 1e9),
+        ("50gig", 50e9),
         ("1meg", 1e6),
         ("1MeGOhm", 1e6),
+        ("1Megjunk", 1e6),
+        ("1kk", 1e3),
+        ("1um", 1e-6),
+        ("130nm", 130e-9),
+        ("1mm", 1e-3),
+        ("10pFarad", 10e-12),
+        ("1uHenry", 1e-6),
         ("10kohm", 1e4),
         ("3.3V", 3.3),
         ("1M", 1e-3),
@@ -296,11 +256,8 @@ fn spice_literals_round_once_for_every_scale() -> Result<()> {
             literal.to_owned(),
         ] {
             assert_eq!(scalar(&text)?.to_bits(), expected.to_bits(), "{text}");
-            assert_eq!(
-                Expr::parse(&text)?.constant_value()?.to_bits(),
-                expected.to_bits(),
-                "{text}"
-            );
+            let value = Expr::parse(&text)?.constant_value()?;
+            assert_eq!(value.to_bits(), expected.to_bits(), "{text}");
         }
     }
     assert_eq!(Expr::parse("1ampere+2e-3k-1V")?.constant_value()?, 2.);
@@ -330,7 +287,6 @@ fn malformed_literals_are_never_partially_scaled() {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
     assert_eq!(
@@ -347,16 +303,6 @@ fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
     }
 }
 
-fn engineering_literal(s: &str, number: &str, power: i64, multiplier: u16) -> Option<f64> {
-    if multiplier == 1 {
-        return scale_decimal(number, power as i32).ok();
-    }
-    let (sign, raw) = s.split_at(usize::from(s.starts_with(['+', '-'])));
-    let (digits, exponent) = zams_cli::numeric::decimal(raw)?;
-    format!("{sign}{digits}e{exponent}").parse().ok()
-}
-
-#[cfg(test)]
 #[test]
 fn spice_mil_is_a_thousandth_of_an_inch() -> Result<()> {
     for literal in ["1mil", "1MIL", "0.1e1Mil", "1mils"] {
@@ -427,6 +373,17 @@ impl Expr {
         seed: Option<DrawKey>,
         number: NumberParser,
     ) -> Result<Self> {
+        Self::parse_law(s, seed, number, false)
+    }
+    pub fn parse_behavior(s: &str) -> Result<Self> {
+        Self::parse_law(s, None, scalar, true)
+    }
+    fn parse_law(
+        s: &str,
+        seed: Option<DrawKey>,
+        number: NumberParser,
+        behavior: bool,
+    ) -> Result<Self> {
         let s = s.trim();
         let s = s
             .strip_prefix('\'')
@@ -434,6 +391,7 @@ impl Expr {
             .unwrap_or(s);
         let mut p = Parser {
             rest: s.trim(),
+            behavior,
             seed,
             number,
             draw: 0,
@@ -462,6 +420,17 @@ impl Expr {
             _ => false,
         }
     }
+    /// Structural dependency after binding, including inactive conditional arms.
+    pub fn reads_input(&self, col: usize) -> bool {
+        match self {
+            Self::Input(i) => *i == col,
+            Self::Neg(a) | Self::Table(_, a) => a.reads_input(col),
+            Self::Op(_, a, b) => a.reads_input(col) || b.reads_input(col),
+            Self::Call(_, args) => args.iter().any(|a| a.reads_input(col)),
+            _ => false,
+        }
+    }
+
     pub fn uses_time(&self) -> bool {
         match self {
             Self::Time => true,
@@ -598,12 +567,62 @@ impl Expr {
             .map_or(f64::NAN, |(value, _)| value)
     }
 
+    // Carry the mixed derivative separately through arithmetic so an
+    // affine term never enters the curvature. Leave piecewise and other
+    // unsupported laws to the solver's checked numerical stencil.
+    pub fn mixed_partial(&self, x: &[f64], i: usize, j: usize) -> Option<f64> {
+        fn eval(e: &Expr, x: &[f64], i: usize, j: usize) -> Option<[f64; 4]> {
+            let at = |a| eval(a, x, i, j);
+            Some(match e {
+                Expr::Number(v) => [*v, 0., 0., 0.],
+                Expr::Time => [0.; 4],
+                Expr::Input(k) => [x[*k], f64::from(i == *k), f64::from(j == *k), 0.],
+                Expr::Neg(a) => at(a)?.map(|v| -v),
+                Expr::Op(op, a, b) => {
+                    let [u, ui, uj, uij] = at(a)?;
+                    let [v, vi, vj, vij] = at(b)?;
+                    match op.as_str() {
+                        "+" => [u + v, ui + vi, uj + vj, uij + vij],
+                        "-" => [u - v, ui - vi, uj - vj, uij - vij],
+                        "*" => [
+                            u * v,
+                            ui * v + u * vi,
+                            uj * v + u * vj,
+                            uij * v + ui * vj + uj * vi + u * vij,
+                        ],
+                        "/" if v != 0. => {
+                            let q = u / v;
+                            let qi = (ui - q * vi) / v;
+                            let qj = (uj - q * vj) / v;
+                            [q, qi, qj, (uij - qi * vj - qj * vi - q * vij) / v]
+                        }
+                        "^" | "**" if matches!(**b, Expr::Number(_)) && v >= 2. => {
+                            let d = v * u.powf(v - 1.);
+                            let dd = v * (v - 1.) * u.powf(v - 2.);
+                            [u.powf(v), d * ui, d * uj, d * uij + dd * ui * uj]
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            })
+        }
+        let d = eval(self, x, i, j)?[3];
+        d.is_finite().then_some(d)
+    }
+
     // The value accompanying a derivative is local to its selected branch.
     pub fn eval(&self, x: &[f64], time: f64, col: usize) -> (f64, f64) {
         if col == usize::MAX {
             return (self.value(x, time), 0.);
         }
         self.eval_path(x, time, 0., &|i| f64::from(i == col))
+    }
+
+    /// Forward time selects the outgoing branch at an exact tie.
+    pub(crate) fn time_path(&self, x: &[f64], time: f64, rates: &[f64]) -> (f64, f64) {
+        self.eval_side(x, time, 1., &|i| rates[i], EvalMode::Derivative(1.))
+            .unwrap_or((f64::NAN, f64::NAN))
     }
 
     pub fn eval_path(
@@ -624,12 +643,16 @@ impl Expr {
             Self::Neg(x) | Self::Table(_, x) => x.is_continuous_expr(),
             Self::Op(op, a, b) => {
                 !is_comparison(op)
-                    && !matches!(op.as_str(), "&&" | "||")
+                    && !matches!(op.as_str(), "&&" | "||" | "%")
                     && a.is_continuous_expr()
                     && b.is_continuous_expr()
             }
             Self::Call(name, args) => {
-                !matches!(name.as_str(), "if" | "floor" | "ceil" | "int")
+                !core::is_rounding(name)
+                    && !matches!(
+                        name.as_str(),
+                        "if" | "sgn" | "sign" | "!" | "not" | "atan2" | "tan" | "u"
+                    )
                     && args.iter().all(Self::is_continuous_expr)
             }
             _ => true,
@@ -767,39 +790,7 @@ impl Expr {
                     return Some((f64::from(a != 0.), 0.));
                 }
                 let (b, db) = eval(b)?;
-                match op.as_str() {
-                    "+" => (a + b, da + db),
-                    "-" => (a - b, da - db),
-                    "*" => (a * b, da * b + a * db),
-                    "/" if b == 0. => return None,
-                    "/" => (a / b, (da - (a / b) * db) / b),
-                    "^" | "**" => {
-                        if (a == 0. && b < 0.) || (a < 0. && b.fract() != 0.) {
-                            return None;
-                        }
-                        let v = a.powf(b);
-                        (
-                            v,
-                            if da == 0. || b == 0. {
-                                0.
-                            } else if a == 0. && b < 1. {
-                                f64::NAN
-                            } else {
-                                b * a.powf(b - 1.) * da
-                            } + if db == 0. || (a == 0. && b > 0.) {
-                                // 0^b is constant in b throughout b > 0.
-                                0.
-                            } else if a <= 0. {
-                                f64::NAN
-                            } else {
-                                v * a.ln() * db
-                            },
-                        )
-                    }
-                    "&&" | "||" => (f64::from(b != 0.), 0.),
-                    "<" | ">" | "<=" | ">=" | "==" | "!=" => (f64::from(compare(op, a, b)), 0.),
-                    _ => unreachable!(),
-                }
+                binary_slope(op, (a, da), (b, db), 0.)?
             }
             Self::Call(name, args) if name == "if" => {
                 let arm = |test| &args[if test { 1 } else { 2 }];
@@ -859,52 +850,85 @@ impl Expr {
                         let dspread = (dscale * variation + scale * dv - spread * ds) / sigma;
                         (a + spread * draw, d + dspread * draw)
                     }
-                    "max" | "min" => {
-                        let b = eval(&args[1])?;
-                        if let (true, Some(side)) = (b.0 == a, mode.direction()) {
-                            let delta = side * (b.1 - d);
-                            if (name == "max" && delta > 0.) || (name == "min" && delta < 0.) {
-                                return Some((a, b.1));
-                            }
-                        }
-                        if (name == "max" && b.0 > a) || (name == "min" && b.0 < a) {
-                            b
+                    "limit" => {
+                        let (lo, dl) = eval(&args[1])?;
+                        let (hi, dh) = eval(&args[2])?;
+                        let side = mode.direction().unwrap_or(0.);
+                        let slope = if a < lo || (a == lo && side * (d - dl) < 0.) {
+                            dl
+                        } else if a > hi || (a == hi && side * (d - dh) > 0.) {
+                            dh
                         } else {
-                            (a, d)
-                        }
+                            d
+                        };
+                        (core::limit(a, lo, hi)?, slope)
                     }
-                    // At either signed zero the symmetric slope is zero. A
-                    // tied guard can select a side of the input perturbation.
-                    "abs" if a == 0. => (a.abs(), mode.direction().unwrap_or(0.) * d.abs()),
-                    "abs" => (a.abs(), d * a.signum()),
-                    "int" => (a.trunc(), 0.),
-                    "floor" => (a.floor(), 0.),
-                    "ceil" => (a.ceil(), 0.),
-                    "sqrt" if a < 0. => return None,
-                    "sqrt" => {
-                        let v = a.sqrt();
-                        let slope = if d == 0. {
-                            0.
-                        } else if v == 0. {
-                            f64::NAN
+                    "uramp" => (
+                        a.max(0.),
+                        if a > 0. || (a == 0. && mode.direction().unwrap_or(0.) * d > 0.) {
+                            d
                         } else {
-                            d / (2. * v)
+                            0.
+                        },
+                    ),
+                    "pwl" => {
+                        // Differentiate the interpolation fraction too: both
+                        // coordinates of a knot may be live expressions.
+                        let mut left = (eval(&args[1])?, eval(&args[2])?);
+                        let mut segment = None;
+                        for pair in args[3..].as_chunks::<2>().0 {
+                            let right = (eval(&pair[0])?, eval(&pair[1])?);
+                            let ((x0, _), _) = left;
+                            let ((x1, _), _) = right;
+                            if x1 <= x0 {
+                                return None;
+                            }
+                            if a >= x0 || segment.is_none() {
+                                segment = Some((left, right));
+                            }
+                            left = right;
+                        }
+                        let (((x0, dx0), (y0, dy0)), ((x1, dx1), (y1, dy1))) = segment?;
+                        let f = (a - x0) / (x1 - x0);
+                        let df = (d - dx0 - f * (dx1 - dx0)) / (x1 - x0);
+                        (y0 + f * (y1 - y0), dy0 + f * (dy1 - dy0) + df * (y1 - y0))
+                    }
+                    _ if args.len() > 1 => {
+                        let mut v = (a, d);
+                        for arg in &args[1..] {
+                            v = binary_slope(name, v, eval(arg)?, mode.direction().unwrap_or(0.))?;
+                        }
+                        v
+                    }
+                    _ => {
+                        let v = core::unary(name)?(a);
+                        let slope = match name.as_str() {
+                            "abs" if a == 0. => mode.direction().unwrap_or(0.) * d.abs(),
+                            "abs" => d * a.signum(),
+                            "sqrt" if d != 0. && v == 0. => f64::NAN,
+                            "sqrt" if d != 0. => d / (2. * v),
+                            "exp" => v * d,
+                            "ln" | "log" => d / a,
+                            "log10" => d / a / std::f64::consts::LN_10,
+                            "sin" => a.cos() * d,
+                            "cos" => -a.sin() * d,
+                            "tan" => (1. + v * v) * d,
+                            "atan" => d / a.hypot(1.) / a.hypot(1.),
+                            "asin" | "acos" if d != 0. && a.abs() != 1. => {
+                                (if name == "asin" { d } else { -d }) / ((1. - a) * (1. + a)).sqrt()
+                            }
+                            "sinh" => a.cosh() * d,
+                            "cosh" => a.sinh() * d,
+                            "tanh" => {
+                                // tanh rounds to ±1 while its slope is still representable.
+                                let q = (-2. * a.abs()).exp();
+                                let denom = 1. + q;
+                                d * (4. * q / (denom * denom)).min(1.)
+                            }
+                            _ => 0.,
                         };
                         (v, slope)
                     }
-                    "exp" => (a.exp(), a.exp() * d),
-                    "ln" | "log" if a <= 0. => return None,
-                    "ln" | "log" => (a.ln(), d / a),
-                    "sin" => (a.sin(), a.cos() * d),
-                    "cos" => (a.cos(), -a.sin() * d),
-                    "tanh" => {
-                        // tanh rounds to ±1 while its slope is still representable.
-                        // Form the bounded factor before scaling the chain derivative.
-                        let q = (-2. * a.abs()).exp();
-                        let denom = 1. + q;
-                        (a.tanh(), d * (4. * q / (denom * denom)).min(1.))
-                    }
-                    _ => unreachable!(),
                 }
             }
             _ => unreachable!("unbound expression"),
@@ -912,20 +936,70 @@ impl Expr {
     }
 }
 
-fn is_comparison(op: &str) -> bool {
+pub(crate) fn is_comparison(op: &str) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=" | "==" | "!=")
 }
 
 fn compare(op: &str, a: f64, b: f64) -> bool {
-    match op {
-        "<" => a < b,
-        ">" => a > b,
-        "<=" => a <= b,
-        ">=" => a >= b,
-        "==" => a == b,
-        "!=" => a != b,
-        _ => unreachable!(),
-    }
+    core::binary(op).unwrap()(a, b) != 0.
+}
+
+fn binary_slope(
+    op: &str,
+    (a, da): (f64, f64),
+    (b, db): (f64, f64),
+    side: f64,
+) -> Option<(f64, f64)> {
+    let v = core::binary(op)?(a, b);
+    let slope = match op {
+        "+" => da + db,
+        "-" => da - db,
+        "*" => da * b + a * db,
+        "/" => (da - v * db) / b,
+        "%" => da - (a / b).trunc() * db,
+        "max" | "min" => {
+            let delta = if a == b { side * (db - da) } else { b - a };
+            if (op == "max" && delta > 0.) || (op == "min" && delta < 0.) {
+                db
+            } else {
+                da
+            }
+        }
+        "hypot" if v != 0. => (a / v) * da + (b / v) * db,
+        "hypot" => side * da.hypot(db),
+        "atan2" if a != 0. || b != 0. => {
+            let r = a.hypot(b);
+            ((b / r) * da - (a / r) * db) / r
+        }
+        "^" | "**" | "pow" | "pwr" | "pwrs" => {
+            let x = if matches!(op, "pwr" | "pwrs") {
+                a.abs()
+            } else {
+                a
+            };
+            if (x == 0. && b < 0.) || (x < 0. && b.fract() != 0.) {
+                return None;
+            }
+            let dx = if op == "pwr" { da * a.signum() } else { da };
+            let base = if dx == 0. || b == 0. {
+                0.
+            } else if x == 0. && b < 1. {
+                f64::NAN
+            } else {
+                b * x.powf(b - 1.) * dx
+            };
+            // 0^b is constant in b throughout b > 0.
+            base + if db == 0. || (x == 0. && b > 0.) {
+                0.
+            } else if x <= 0. {
+                f64::NAN
+            } else {
+                v * x.ln() * db
+            }
+        }
+        _ => 0.,
+    };
+    Some((v, slope))
 }
 
 pub(super) const MAX_EXPR_DEPTH: usize = 128;
@@ -942,21 +1016,13 @@ impl std::fmt::Display for ExpressionTooDeep {
 impl std::error::Error for ExpressionTooDeep {}
 
 struct Parser<'a> {
+    behavior: bool,
     rest: &'a str,
     seed: Option<DrawKey<'a>>,
     number: NumberParser,
     draw: u64,
 }
 impl Parser<'_> {
-    fn eat(&mut self, token: &str) -> bool {
-        self.rest = self.rest.trim_start();
-        if let Some(rest) = self.rest.strip_prefix(token) {
-            self.rest = rest;
-            true
-        } else {
-            false
-        }
-    }
     fn complete_expression(&mut self, remaining: usize) -> Result<(Expr, usize)> {
         let expr = self.expression(0, remaining)?;
         if !self.rest.trim().is_empty() {
@@ -968,22 +1034,23 @@ impl Parser<'_> {
     // tree height too, since left-associative operators grow it in a loop.
     fn expression(&mut self, prec: u8, remaining: usize) -> Result<(Expr, usize)> {
         let child = remaining.checked_sub(1).ok_or(ExpressionTooDeep)?;
-        self.rest = self.rest.trim_start();
-        let (mut a, mut height) = if self.eat("-") {
-            let (arg, height) = self.expression(6, child)?;
-            (Expr::Neg(Box::new(arg)), height + 1)
-        } else if self.eat("+") {
-            self.expression(6, child)?
-        } else if self.eat("(") {
+        let (mut a, mut height) = if let Some((op, min)) = core::prefix(&mut self.rest, prec) {
+            let (arg, height) = self.expression(min, child)?;
+            match op {
+                "+" => (arg, height),
+                "-" => (Expr::Neg(Box::new(arg)), height + 1),
+                _ => (Expr::Call(op.into(), vec![arg]), height + 1),
+            }
+        } else if core::take(&mut self.rest, "(") {
             let a = self.expression(0, child)?;
-            if !self.eat(")") {
+            if !core::take(&mut self.rest, ")") {
                 return Err("missing )".into());
             }
             a
-        } else if self.eat("{") {
+        } else if core::take(&mut self.rest, "{") {
             // SKY130 quotes the entire expression inside the braces. Limit
             // the same parser to that body, preserving depth and draw order.
-            let a = if self.eat("\"") {
+            let a = if core::take(&mut self.rest, "\"") {
                 let (body, suffix) = self.rest.split_once('"').ok_or("missing closing quote")?;
                 self.rest = body;
                 let expr = self.complete_expression(child)?;
@@ -992,53 +1059,27 @@ impl Parser<'_> {
             } else {
                 self.expression(0, child)?
             };
-            if !self.eat("}") {
+            if !core::take(&mut self.rest, "}") {
                 return Err("missing }".into());
             }
             a
         } else {
             self.atom(child)?
         };
-        loop {
-            self.rest = self.rest.trim_start();
-            let Some((op, p)) = [
-                ("**", 7),
-                ("^", 7),
-                ("*", 5),
-                ("/", 5),
-                ("+", 4),
-                ("-", 4),
-                ("==", 3),
-                ("!=", 3),
-                ("<=", 3),
-                (">=", 3),
-                ("<", 3),
-                (">", 3),
-                ("&&", 2),
-                ("||", 1),
-            ]
-            .into_iter()
-            .find(|(op, _)| self.rest.starts_with(op)) else {
-                break;
-            };
-            if p < prec {
-                break;
-            }
-            self.rest = &self.rest[op.len()..];
+        while let Some((op, rhs_prec)) = core::infix(&mut self.rest, prec, false) {
             if height > child {
                 return Err(ExpressionTooDeep.into());
             }
-            let rhs_prec = if matches!(op, "^" | "**") { p } else { p + 1 };
             let (b, rhs_height) = self.expression(rhs_prec, child)?;
             height = 1 + height.max(rhs_height);
             a = Expr::Op(op.into(), Box::new(a), Box::new(b));
         }
-        if prec == 0 && self.eat("?") {
+        if prec == 0 && core::take(&mut self.rest, "?") {
             if height > child {
                 return Err(ExpressionTooDeep.into());
             }
             let (yes, yes_height) = self.expression(0, child)?;
-            if !self.eat(":") {
+            if !core::take(&mut self.rest, ":") {
                 return Err("missing : in conditional".into());
             }
             let (no, no_height) = self.expression(0, child)?;
@@ -1049,21 +1090,18 @@ impl Parser<'_> {
     }
     fn atom(&mut self, child: usize) -> Result<(Expr, usize)> {
         let s = self.rest;
-        if s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-            let n = numeric_token_len(s);
+        let n = numeric_token_len(s);
+        if n > 0 {
             self.rest = &s[n..];
             return Ok((Expr::Number((self.number)(&s[..n])?), 1));
         }
-        let n = s
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
+        let n = core::identifier_len(s);
         if n == 0 {
             return Err(format!("expected expression near {s:?}").into());
         }
         let name = s[..n].to_ascii_lowercase();
         self.rest = &s[n..];
-        if !self.eat("(") {
+        if !core::take(&mut self.rest, "(") {
             let expr = if name == "time" {
                 Expr::Time
             } else {
@@ -1097,31 +1135,21 @@ impl Parser<'_> {
         }
         let (first, mut height) = self.expression(0, child)?;
         let mut args = vec![first];
-        while self.eat(",") {
+        while core::take(&mut self.rest, ",") {
             let (arg, arg_height) = self.expression(0, child)?;
             height = height.max(arg_height);
             args.push(arg);
         }
-        if !self.eat(")")
-            || !matches!(
-                (name.as_str(), args.len()),
-                ("if" | "agauss" | "gauss", 3)
-                    | ("max" | "min" | "pow", 2)
-                    | (
-                        "sqrt"
-                            | "int"
-                            | "floor"
-                            | "ceil"
-                            | "exp"
-                            | "abs"
-                            | "ln"
-                            | "log"
-                            | "sin"
-                            | "cos"
-                            | "tanh",
-                        1
-                    )
-            )
+        if !core::take(&mut self.rest, ")")
+            || !match (name.as_str(), args.len()) {
+                ("if" | "limit" | "agauss" | "gauss", 3) => true,
+                ("ddt", 1) => self.behavior,
+                ("pwl", n) => n >= 5 && n % 2 == 1,
+                ("min" | "max", 2..) => true,
+                (_, 1) => core::unary(&name).is_some(),
+                (_, 2) => core::binary(&name).is_some(),
+                _ => false,
+            }
         {
             return Err(format!("invalid function {name} or argument count").into());
         }
@@ -1132,14 +1160,15 @@ impl Parser<'_> {
             args.push(Expr::Number(seed.gaussian(self.draw)));
             self.draw += 1;
         }
-        if name == "pow" {
+        if name == "pow" || name == "pwr" {
             let exponent = args.pop().unwrap();
+            let mut base = args.pop().unwrap();
+            if name == "pwr" {
+                base = Expr::Call("abs".into(), vec![base]);
+                height += 1;
+            }
             return Ok((
-                Expr::Op(
-                    "^".into(),
-                    Box::new(args.pop().unwrap()),
-                    Box::new(exponent),
-                ),
+                Expr::Op("^".into(), Box::new(base), Box::new(exponent)),
                 height + 1,
             ));
         }
@@ -1238,6 +1267,14 @@ fn zero_base_has_zero_exponent_derivative_for_positive_exponents() -> Result<()>
     // The base contribution still matters if both operands vary.
     let expr = Expr::parse("time^(1+time)")?;
     assert_eq!(expr.eval_path(&[], 0., 1., &|_| 0.), (0., 1.));
+    Ok(())
+}
+
+#[test]
+fn atan2_has_zero_slope_at_the_origin() -> Result<()> {
+    let mut expr = Expr::parse("atan2(v(z),v(z))")?;
+    expr.bind(&mut |_| Ok(Expr::Input(0)))?;
+    assert_eq!(expr.eval(&[0.], 0., 0), (0., 0.));
     Ok(())
 }
 
@@ -1345,7 +1382,8 @@ fn comparisons_share_precedence_and_associate_left() -> Result<()> {
         ("-2^2", -4.),
         ("+2**-2", 0.25),
         ("2^-2^2", 0.0625),
-        ("2**3^2", 512.),
+        ("2**3^2", 64.),
+        ("2**(3^2)", 512.),
     ] {
         assert_eq!(Expr::parse(expr)?.constant_value()?, expected, "{expr}");
     }
@@ -1484,6 +1522,59 @@ fn compound_guards_skip_invalid_operands_in_values_and_bounds() -> Result<()> {
     }
     for formula in ["1 && 1/0", "0 || log(-1)"] {
         assert!(Expr::parse(formula)?.constant_value().is_err(), "{formula}");
+    }
+    Ok(())
+}
+
+#[test]
+fn atan2_derivative_is_finite_at_origin() -> Result<()> {
+    let f = Expr::parse("atan2(time,0)")?;
+    assert_eq!(f.eval_path(&[], 0., 1., &|_| 0.), (0., 0.));
+    let f = Expr::parse("atan2(time,2)")?;
+    assert_eq!(f.eval_path(&[], 0., 1., &|_| 0.).1, 0.5);
+    Ok(())
+}
+
+#[test]
+fn nint_rounds_halfway_values_and_bounds_to_even() -> Result<()> {
+    let expr = Expr::parse("nint(time)")?;
+    for (time, expected) in [(0.5, 0.), (2.5, 2.), (-2.5, -2.), (1.5, 2.)] {
+        assert_eq!(expr.value(&[], time), expected);
+        let range = expr
+            .bounds(&|_| unreachable!(), Bounds::point(time))
+            .unwrap();
+        assert_eq!((range.lo, range.hi), (expected, expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn spice_math_derivatives_and_ranges_follow_live_inputs() -> Result<()> {
+    for (formula, slope) in [
+        ("log10(time)", std::f64::consts::LOG10_E / 2.),
+        ("atan(time)", 0.2),
+        ("atan2(time,3)", 3. / 13.),
+        ("atan2(3,time)", -3. / 13.),
+        ("tan(time)", 1. / 2_f64.cos().powi(2)),
+        ("hypot(3,time*2)", 1.6),
+        ("limit(10,0,time)", 1.),
+        ("pwrs(-time,3)", -12.),
+        ("sgn(time)", 0.),
+        ("nint(time)", 0.),
+    ] {
+        let expr = Expr::parse(formula)?;
+        let (value, derivative) = expr.eval_path(&[], 2., 1., &|_| 0.);
+        assert!(
+            (derivative - slope).abs() < 1e-12,
+            "{formula}: {derivative}"
+        );
+        let bounds = expr
+            .bounds(&|_| unreachable!(), Bounds::new(1.9, 2.1))
+            .unwrap();
+        assert!((bounds.lo..=bounds.hi).contains(&value), "{formula}");
+    }
+    for formula in ["log10(0)", "limit(2,3,1)"] {
+        assert!(Expr::parse(formula)?.constant_value().is_err());
     }
     Ok(())
 }

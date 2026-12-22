@@ -197,6 +197,31 @@ Eflip c 0 a 0 -1
             ["--readout", "average"],
             ["--readout", "sampled"],
         ] {
+            if mode[1] == "sampled" && circuit == deck {
+                // In-phase subtraction removes the direct white path. The
+                // single and antiphase outputs both fold unbounded noise.
+                close(noise(&circuit, "v(a,b)", &mode), 0., hb * 1e-20);
+                for probe in ["v(a)", "v(a,c)"] {
+                    let out = run(
+                        &circuit,
+                        &[
+                            "pnoise",
+                            "--period",
+                            "1u",
+                            "--probe",
+                            probe,
+                            "--readout",
+                            "sampled",
+                        ],
+                    );
+                    assert!(
+                        !out.status.success()
+                            && String::from_utf8_lossy(&out.stderr).contains("unbounded"),
+                        "{out:?}"
+                    );
+                }
+                continue;
+            }
             let single = noise(&circuit, "v(a)", &mode);
             assert!(single > 1e-18);
             if mode[1] != "sampled" {

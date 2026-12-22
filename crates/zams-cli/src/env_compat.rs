@@ -61,6 +61,10 @@ pub const SV_BIN: Setting = Setting(&["ZAMS_SV_BIN", "XEZIM_BIN"]);
 pub const CACHE_DIR: Setting = Setting(&["ZAMS_CACHE_DIR"]);
 
 impl Setting {
+    pub fn primary_name(&self) -> &'static str {
+        self.0[0]
+    }
+
     fn lookup(
         &self,
         mut read: impl FnMut(&str) -> Option<OsString>,

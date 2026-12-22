@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
+import struct
 import subprocess
 import sys
 import tarfile
@@ -15,7 +17,49 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "build_osdi_archive.py"
-ARCHIVE = "zams-osdi-bundle-v0.15.2-linux-x86_64.tar.gz"
+ARCHIVE = "zams-osdi-bundle-v0.16.0-linux-x86_64.tar.gz"
+
+
+class MachOExportTests(unittest.TestCase):
+    def test_arm64_dylib_exports(self):
+        parser = SCRIPT.parents[1] / "crates/zams-cli/pdk/osdi_exports.py"
+        require_batch = runpy.run_path(str(parser))["require_batch"]
+
+        # One LC_SEGMENT_64 with code and read-only data, followed by LC_SYMTAB.
+        commands_size = 72 + 2 * 80 + 24
+        header = struct.pack("<8I", 0xfeedfacf, 0x0100000c, 0, 6, 2, commands_size, 0, 0)
+        code = len(header) + commands_size
+        flag = code + 4
+        segment = struct.pack("<II16s4Q4I", 0x19, 72 + 2 * 80, b"__TEXT",
+                              0, 4096, 0, flag + 4, 5, 5, 2, 0)
+
+        def section(name, offset, flags):
+            return struct.pack("<16s16sQQ5I12x", name, b"__TEXT", offset, 4,
+                               offset, 2, 0, 0, flags)
+
+        batch = b"_ZAMS_OSDI_EVAL_BATCH_V1\0"
+        strings = b"\0" + batch + b"_ZAMS_OSDI_MX_HOT_V1\0"
+        symbols = (struct.pack("<IBBHQ", 1, 0x0f, 1, 0, code)
+                   + struct.pack("<IBBHQ", 1 + len(batch), 0x0f, 2, 0, flag))
+        table = flag + 4
+        symtab = struct.pack("<6I", 2, 24, table, 2, table + len(symbols), len(strings))
+        payload = struct.pack("<II", 0xd65f03c0, 1)  # ARM64 ret and the MX_HOT flag
+        instructions = 0x80000000  # S_ATTR_PURE_INSTRUCTIONS
+
+        def image(code_flags, flag_flags):
+            return (header + segment + section(b"__text", code, code_flags)
+                    + section(b"__const", flag, flag_flags) + symtab + payload + symbols + strings)
+
+        dylib = image(instructions, 0)
+        require_batch(dylib)
+
+        # Both names remain present, but each must have the right section type.
+        with self.assertRaisesRegex(ValueError, "missing export ZAMS_OSDI_EVAL_BATCH_V1"):
+            require_batch(image(0, 0))
+        with self.assertRaisesRegex(ValueError, "missing export ZAMS_OSDI_MX_HOT_V1"):
+            require_batch(image(instructions, instructions))
+        with self.assertRaisesRegex(ValueError, "missing export"):
+            require_batch(dylib[:-1])
 
 
 class OsdiArchiveTests(unittest.TestCase):
@@ -58,7 +102,7 @@ class OsdiArchiveTests(unittest.TestCase):
         (self.source / "unrelated.osdi").write_bytes(b"unrelated")
         for name in self.files:
             os.utime(self.source / name, (123, 123))
-        first = self.build("first", "--verify-reproducible", "--version", "v0.15.2")
+        first = self.build("first", "--verify-reproducible", "--version", "v0.16.0")
         for name in self.files:
             os.utime(self.source / name, (1700000000, 1700000000))
             (self.source / name).chmod(0o755)
@@ -87,7 +131,7 @@ class OsdiArchiveTests(unittest.TestCase):
         manifest = json.loads(data)
         entries = manifest.pop("entries")
         self.assertEqual(manifest, {"schema": "zams.osdi-bundle/1", "target": "linux-x86_64",
-                                    "version": "v0.15.2"})
+                                    "version": "v0.16.0"})
         self.assertEqual([e["name"] for e in entries], sorted(self.files))
         for item in entries:
             self.assertEqual(set(item), {"name", "size_bytes", "sha256", "license", "upstream_source"})
@@ -201,7 +245,7 @@ class OsdiArchiveTests(unittest.TestCase):
 
     def test_rejects_invalid_inputs(self):
         self.build("dist", "--target", "../escape", error="invalid target")
-        self.build("dist", "--version", "v0.15.2/../../escape", error="invalid version")
+        self.build("dist", "--version", "v0.16.0/../../escape", error="invalid version")
         notice = self.source / "NOTICE"
         notice.write_bytes(b"")
         self.build(error="empty file")

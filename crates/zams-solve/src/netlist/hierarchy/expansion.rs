@@ -46,6 +46,9 @@ impl Paths {
     }
 
     pub(super) fn qualify(&self, id: u32, local: &str) -> String {
+        self.terminal(id, &escape_spice_name(local))
+    }
+    pub(super) fn terminal(&self, id: u32, local: &str) -> String {
         fn append(paths: &Paths, id: u32, out: &mut String) {
             if id != 0 {
                 let (parent, component) = &paths.0[id as usize - 1];
@@ -56,7 +59,7 @@ impl Paths {
         }
         let mut out = String::new();
         append(self, id, &mut out);
-        out.push_str(&escape_spice_name(local));
+        out.push_str(local);
         out
     }
 }
@@ -125,7 +128,7 @@ impl SubcktTemplate {
                     } else if globals.contains(name) {
                         Terminal::Global(escape_spice_name(name).into_owned())
                     } else {
-                        Terminal::Local(escape_spice_name(name).into_owned())
+                        Terminal::Local(scope.local_terminal(name).into_owned())
                     };
                     t.terminals.push(terminal);
                     slot
@@ -360,9 +363,9 @@ impl Expansion {
     fn port_name(&self, (path, symbol): (u32, u32)) -> Cow<'_, str> {
         let label = &self.symbols[symbol as usize];
         if path == 0 {
-            escape_spice_name(label)
+            label.as_ref().into()
         } else {
-            self.paths.qualify(path, label).into()
+            self.paths.terminal(path, label).into()
         }
     }
 
@@ -724,7 +727,7 @@ mod tests {
             ),
             (
                 "R1 p 0 10\n.ic v(missing)=1",
-                "unknown .ic node x%2ea%25.missing",
+                "array.sp:3: unknown .ic node x%2ea%25.missing",
             ),
             (
                 "R1 p 0 10\n.nodeset v(missing)=1",
@@ -876,8 +879,8 @@ mod tests {
         for i in 0..DEPTH {
             writeln!(hierarchy, ".subckt level{i} p gain=1000\n.param gain=5").unwrap();
         }
-        // The override captures relay's gain, but the free gain in leaf
-        // belongs to the enclosing level. The forward z shadows root z.
+        // Both the override and the free gain in leaf see the relay's
+        // gain. The forward z shadows root z.
         hierarchy.push_str(
             ".subckt leaf p offset=0
              .param sum={z+gain+offset} z={seed}
@@ -898,7 +901,7 @@ mod tests {
         let mut flat = String::from("V1 p 0 1\n");
         for start in [5, 100] {
             let deepest = start + DEPTH - 1;
-            writeln!(flat, "Rleaf{start} p 0 {}", 3 + deepest + 201).unwrap();
+            writeln!(flat, "Rleaf{start} p 0 {}", 3 + 200 + 201).unwrap();
             for gain in (start..=deepest).rev() {
                 writeln!(flat, "R{gain} p 0 {gain}").unwrap();
             }
@@ -978,12 +981,7 @@ mod tests {
         for deck in [t.point(0)?, t.point_flat(0)?] {
             let c = unsafe { deck.build_circuit()? };
             let x = c.dc(0., &Backend::Auto)?;
-            for (name, expected) in [
-                ("x1.x2.m", 1.),
-                ("x1%2ex2.m", 3.),
-                ("x1%252ex2.m", 4.),
-                ("x1%2ex2%2em", 8.),
-            ] {
+            for (name, expected) in [("x1.x2.m", 8.), ("x1%2ex2.m", 3.), ("x1%252ex2.m", 4.)] {
                 assert_eq!(x[c.node(name).unwrap().0], expected);
             }
         }

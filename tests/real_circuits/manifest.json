@@ -159,5 +159,21 @@
         "held_V": [1.10, 1.12], "decision_V": [0, 0.15], "reacquired_V": [0.29, 0.31]
       }
     }
+  ],
+  "hbt_certification": [
+    {
+      "id": "sg13g2_lna", "source": "IHP SG13G2", "model_family": "VBIC 1.3",
+      "license": "Apache-2.0", "analysis": "sp+noise+hb+tran", "probes": "v(c)",
+      "provenance": "Original Zams CE stage with the nominal one-finger IHP core.",
+      "limitations": "Ideal bias, lumped load, isothermal. S and NF use 50 ohm ports.",
+      "metrics": {"drive_Hz": 5e9, "harmonics": 9, "max_steps": 400, "max_error_V": 0.0005}
+    },
+    {
+      "id": "sg13g2_hbt_vco", "source": "IHP SG13G2", "model_family": "VBIC 1.3",
+      "license": "Apache-2.0", "analysis": "autonomous HB+tran", "probes": "v(p,n)",
+      "provenance": "Original Zams cross-coupled HBT pair using the LNA core card.",
+      "limitations": "Ideal tail source, parallel tank losses, isothermal. Startup pulse ends at 110 ps.",
+      "metrics": {"f0_relative_error": 1e-4, "amplitude_relative_error": 1e-3}
+    }
   ]
 }

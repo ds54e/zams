@@ -819,6 +819,43 @@ fn issue_395_deriv_at_keeps_the_incoming_block_one_ulp_below_at() {
 }
 
 #[test]
+fn derivative_replay_snaps_a_smooth_zero_across_recording_blocks() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    for i in 0..8191 {
+        w.row(&[i as f64, i as f64 - 8191.]).unwrap();
+    }
+    w.row(&[8191., -f64::EPSILON]).unwrap();
+    w.row(&[8191., 0.]).unwrap();
+    w.row(&[8192., 2.]).unwrap();
+    w.finish().unwrap();
+    for clause in ["at=8191", "when v(out)=0"] {
+        let card = format!("tran slope deriv v(out) {clause}");
+        let result = f.post(&["meas", "wave", "--meas", &card]);
+        assert_eq!(result["measurements"]["slope"].number(), 1.);
+    }
+}
+
+#[test]
+fn derivative_replay_keeps_the_steep_edge_before_a_pruned_block_boundary() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    let td = 1e-6_f64;
+    for i in 0..8190 {
+        w.row(&[i as f64 * 1e-10, 0.]).unwrap();
+    }
+    w.row(&[td - 0.5e-9, 0.]).unwrap();
+    // The incoming limit ends the first block just below the trigger.
+    let edge = |t: f64| 2.5 + 5e9 * (t - td);
+    w.row(&[td, edge(td.next_down())]).unwrap();
+    w.row(&[td, 2.5]).unwrap();
+    w.finish().unwrap();
+    let card = "tran slope deriv v(out) when v(out)=2.5";
+    let result = f.post(&["meas", "wave", "--meas", card]);
+    assert!((result["measurements"]["slope"].number() / 5e9 - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn sampled_peaks_and_edges_across_pruned_subtrees() {
     let f = Fixture::new();
     let mut w = f.writer("wave", &["time_s", "v(p)", "v(n)"]);
@@ -1409,7 +1446,8 @@ fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {
     assert!(!out.status.success());
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(
-        err.contains("d(pin[1]) high pulse") && err.contains(&format!("{ps}.800fffffffffffff")),
+        err.contains("d(pin[1]) high pulse")
+            && err.contains(&format!("from {ps}.5 to {ps}.50024414062499999994")),
         "{err}"
     );
     assert!(!f.0.join("failed.vcd").exists());
@@ -1673,7 +1711,7 @@ fn delayed_carriers_record_both_limits_on_and_between_print_points() {
             assert_eq!(edge, [[0., 0.], [1., 2.]], "{grid}: {csv}");
             if grid == "print" {
                 let times: Vec<_> = rows.iter().map(|r| r[0]).filter(|&t| t != td).collect();
-                let expected: Vec<_> = [0.125, 0.25, 0.375, 0.5]
+                let expected: Vec<_> = [0., 0.125, 0.25, 0.375, 0.5]
                     .into_iter()
                     .filter(|&t| t != td)
                     .collect();

@@ -1107,7 +1107,7 @@ impl Circuit {
             for (name, device) in &self.core.sens_devices {
                 use super::sens::Device;
                 let index = match *device {
-                    Device::Resistor(i) | Device::DiodeSeries(i, _) => i,
+                    Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => i,
                     Device::Switch(i) => self.core.resistors.len() + i,
                     Device::Diode { index, .. } => {
                         self.core.resistors.len() + self.switches.len() + index
@@ -1346,9 +1346,7 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        api::AmsError, parse_netlist, AcScale, AcSweep, CircuitBuilder, Mos1, MosType, Source,
-    };
+    use crate::{api::AmsError, parse_netlist, AcScale, AcSweep, CircuitBuilder, Source};
 
     // Uneven chunk lengths, repeats, and a grid that crosses several decades in both directions.
     fn test_grid() -> Vec<f64> {
@@ -2251,14 +2249,35 @@ mod tests {
         let mut builder = CircuitBuilder::new();
         let node = builder.node("out");
         builder.named_voltage("vin", node, GROUND, Source::Dc(1.), ONE)?;
-        builder.mos1(Mos1::new(MosType::Nmos, node, node, GROUND, GROUND));
+        // An opaque device with no noise declaration must still be rejected.
+        struct Opaque([Node; 1]);
+        impl crate::DeviceEval for Opaque {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                false
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(
+                &self,
+                _: &crate::EvalPoint<'_>,
+                out: &mut crate::LocalStamp,
+            ) -> crate::EvalFlags {
+                out.clear(1);
+                crate::EvalFlags::default()
+            }
+        }
+        builder.device(Box::new(Opaque([node])));
         let error = builder
             .build()?
             .noise_sweep(&[1e3], (node, GROUND), "vin", &Backend::Auto)
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("unsupported noise model") && error.contains("Mos1"),
+            error.contains("unsupported noise model") && error.contains("Opaque"),
             "{error}"
         );
         Ok(())

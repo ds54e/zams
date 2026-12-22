@@ -264,7 +264,7 @@ impl SpiceTemplate {
                 source: Some(origin.clone()),
             });
         }
-        Self::from_cards(cards).map(Some)
+        Self::from_cards(cards, true).map(Some)
     }
 }
 
@@ -394,7 +394,7 @@ fn expression(s: &str) -> Result<String> {
             rest = &tail[suffix..];
         } else if b == b'^' {
             return Err(error("unsupported Spectre XOR operator ^"));
-        } else if b"+-*/(){} \t".contains(&b) {
+        } else if b"+-*/(){},=!<>&|?: \t".contains(&b) {
             out.push(char::from(b));
             rest = &rest[1..];
         } else {
@@ -449,6 +449,11 @@ impl Params {
 
 fn source(p: &mut Params) -> Result<String> {
     let ty = p.0.remove("type").unwrap_or_else(|| "dc".into());
+    if ty == "sine" && !p.0.contains_key("sinedc") {
+        if let Some(dc) = p.0.get("dc") {
+            p.0.insert("sinedc".into(), dc.clone());
+        }
+    }
     let mut waveform = match ty.as_str() {
         // Keep even a single identifier opaque to SPICE waveform and AC parsing.
         "dc" => format!("{{{}}}", p.optional("dc", "0")?),
@@ -474,20 +479,28 @@ fn source(p: &mut Params) -> Result<String> {
             }
             format!("pwl ({})", points.join(" "))
         }
-        "pulse" => format!(
-            "pulse ({})",
-            [
+        "pulse" => {
+            let mut args = vec![
                 p.take("val0")?,
                 p.take("val1")?,
                 p.optional("delay", "0")?,
-                p.take("rise")?,
-                p.take("fall")?,
-                p.take("width")?,
-                p.take("period")?,
-            ]
-            .map(|s| format!("{{{s}}}"))
-            .join(" ")
-        ),
+                p.optional("rise", "0")?,
+                p.optional("fall", "0")?,
+            ];
+            if p.0.contains_key("width") || p.0.contains_key("period") {
+                args.push(p.take("width")?);
+            }
+            if p.0.contains_key("period") {
+                args.push(p.take("period")?);
+            }
+            format!(
+                "pulse ({})",
+                args.into_iter()
+                    .map(|s| format!("{{{s}}}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        }
         "sine" => format!(
             "sin ({})",
             [
@@ -783,6 +796,33 @@ fn lower(
                             _ => "l",
                         };
                         (key.as_bytes()[0], format!("{{{}}}", p.take(key)?))
+                    }
+                    "vcvs" | "vccs" | "ccvs" | "cccs" => {
+                        let (kind, control, coefficient) = match *master {
+                            "vcvs" => (b'e', false, "gain"),
+                            "vccs" => (b'g', false, "gm"),
+                            "ccvs" => (b'h', true, "rm"),
+                            _ => (b'f', true, "gain"),
+                        };
+                        let count = if control { 2 } else { 4 };
+                        if nodes.len() != count {
+                            return Err(error(format!("{master} requires {count} terminals")));
+                        }
+                        let probe = if control {
+                            let branch =
+                                p.0.remove("probe")
+                                    .ok_or_else(|| error("missing parameter probe"))?;
+                            format!(" {branch}")
+                        } else {
+                            String::new()
+                        };
+                        let gain = p.take(coefficient)?;
+                        p.finish()?;
+                        return Ok((
+                            name.to_ascii_lowercase(),
+                            Some(kind),
+                            format!("{pins}{probe} {{{gain}}}"),
+                        ));
                     }
                     "vsource" | "isource" => (master.as_bytes()[0], source(&mut p)?),
                     "diode" => {

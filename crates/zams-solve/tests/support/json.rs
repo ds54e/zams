@@ -1,4 +1,4 @@
-//! Reader for the objects, arrays, unescaped UTF-8 strings, booleans and numbers in test reports.
+//! Reader for JSON test reports, including escaped paths and nullable metrics.
 use std::{collections::BTreeMap, ops::Index};
 
 #[derive(Debug)]
@@ -9,6 +9,7 @@ pub enum Json {
     Number(f64),
     True,
     False,
+    Null,
 }
 impl Index<&str> for Json {
     type Output = Json;
@@ -56,10 +57,33 @@ impl Reader<'_> {
     }
     fn string(&mut self) -> String {
         assert!(self.eat("\""));
-        let (s, rest) = self.0.split_once('"').expect("unterminated string");
-        assert!(!s.contains('\\'), "unsupported escape in fixture");
-        self.0 = rest;
-        s.into()
+        let mut s = String::new();
+        loop {
+            let i = self.0.find(['"', '\\']).expect("unterminated string");
+            let (part, rest) = self.0.split_at(i);
+            assert!(!part.chars().any(|c| c < ' '));
+            s.push_str(part);
+            self.0 = &rest[1..];
+            if rest.starts_with('"') {
+                return s;
+            }
+            let escape = self.0.as_bytes()[0] as char;
+            self.0 = &self.0[1..];
+            s.push(match escape {
+                '"' | '\\' | '/' => escape,
+                't' => '\t',
+                'r' => '\r',
+                'n' => '\n',
+                'b' => '\x08',
+                'f' => '\x0c',
+                'u' => {
+                    let code = u32::from_str_radix(&self.0[..4], 16).unwrap();
+                    self.0 = &self.0[4..];
+                    char::from_u32(code).unwrap()
+                }
+                _ => panic!("invalid JSON escape"),
+            });
+        }
     }
     fn value(&mut self) -> Json {
         if self.eat("{") {
@@ -94,6 +118,8 @@ impl Reader<'_> {
             Json::True
         } else if self.eat("false") {
             Json::False
+        } else if self.eat("null") {
+            Json::Null
         } else {
             let end = self
                 .0

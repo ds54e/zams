@@ -2,7 +2,7 @@
 //! reports, in column vectors private to a worker until the ordered join.
 use super::{Result, Table};
 
-pub(super) struct Spec {
+pub(in crate::analysis) struct Spec {
     name: String,
     compare: fn(f64, f64) -> bool,
     threshold: f64,
@@ -55,12 +55,19 @@ impl Spec {
 }
 
 #[derive(Clone)]
-pub(super) struct Limit {
+pub(in crate::analysis) struct Limit {
     column: usize,
     known: bool,
     compare: fn(f64, f64) -> bool,
     threshold: f64,
     passed: u64,
+}
+
+impl Limit {
+    pub fn passes(&self, values: &[u64]) -> bool {
+        let v = f64::from_bits(values[self.column]);
+        v.is_finite() && (self.compare)(v, self.threshold)
+    }
 }
 
 pub(super) struct Samples {
@@ -209,7 +216,7 @@ impl Samples {
 
 // Sum in trial order with Neumaier compensation. Scaling prevents overflow
 // even for opposite signs near MAX. Never add a +0 identity to constant -0.
-fn statistics(values: &mut [f64]) -> [Option<f64>; 5] {
+pub(in crate::analysis) fn statistics(values: &mut [f64]) -> [Option<f64>; 5] {
     let Some(&first) = values.first() else {
         return [None; 5];
     };

@@ -28,7 +28,7 @@ fn jitter_band(flags: &Flags, offsets: &[f64]) -> Result<Option<(f64, f64)>> {
         }
         return Ok(Some((lo, hi)));
     }
-    let lo = offsets.iter().copied().fold(f64::INFINITY, f64::min);
+    let lo = crate::probe_core::minimum(offsets.iter().copied());
     let hi = offsets.iter().copied().fold(0., f64::max);
     Ok((hi > lo).then_some((lo, hi)))
 }

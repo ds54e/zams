@@ -29,14 +29,18 @@ const COMMANDS: &[(&str, &str)] = &[
         "Run simulations across process, voltage and temperature corners",
     ),
     ("check", "Check golden waveforms and determinism"),
-    ("why", "Explain singularities and conflicting drivers"),
+    ("compat", "Check SPICE and Spectre dialect compatibility"),
+    (
+        "why",
+        "Explain circuit faults or run live diagnostics with --live --json",
+    ),
     (
         "wave",
-        "Query, compare or export .zwf waveforms, or run four, fft or zoom",
+        "Run wave summary, query, diff, export, four, fft or zoom on .zwf files",
     ),
     (
         "pdk",
-        "Install or inspect models, compile, check-bin or analyze rc",
+        "Install, roll back or inspect models, run doctor, compile, check-bin or rc",
     ),
 ];
 
@@ -252,6 +256,9 @@ pub fn unknown(input: &str) -> String {
 }
 
 pub const INSTALL: &str =
-    "Usage: zams pdk install (--from-archive FILE | --url URL) --sha256 HEX [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl} [--from DIR]
-Verify and install a prebuilt OSDI bundle or install a supported offline kit.";
+    "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+       zams pdk rollback [--dest DIR]
+       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
+Use --offline with a digest to reuse the archive cache without downloading.";

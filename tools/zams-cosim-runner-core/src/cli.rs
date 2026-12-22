@@ -67,9 +67,14 @@ pub struct Design {
     pub defines: Vec<String>,
 }
 
-fn interface(layout: &Layout, top: &str, out: &mut impl Write) -> Result<()> {
+fn interface(
+    ports: &[crate::Port],
+    is_real: impl Fn(usize) -> bool,
+    top: &str,
+    out: &mut impl Write,
+) -> Result<()> {
     write!(out, "module {top}(")?;
-    for (i, port) in layout.ports.iter().enumerate() {
+    for (i, port) in ports.iter().enumerate() {
         if i > 0 {
             write!(out, ", ")?;
         }
@@ -77,7 +82,11 @@ fn interface(layout: &Layout, top: &str, out: &mut impl Write) -> Result<()> {
             Direction::Input => "input",
             Direction::Output => "output",
         };
-        write!(out, "{dir} [{}:0] {}", port.width - 1, port.name)?;
+        if is_real(i) {
+            write!(out, "{dir} real {}", port.name)?;
+        } else {
+            write!(out, "{dir} [{}:0] {}", port.width - 1, port.name)?;
+        }
     }
     writeln!(out, "); endmodule")?;
     Ok(())
@@ -115,7 +124,12 @@ pub fn run<B: DigitalBackend>(
     }
     let backend = load(&design)?;
     match mode {
-        "--emit-ports" => interface(&Layout::new(backend.ports())?, &design.top, &mut out),
+        "--emit-ports" => interface(
+            &Layout::new(backend.ports())?.ports,
+            |_| false,
+            &design.top,
+            &mut out,
+        ),
         "--event" => bridge.run(Machine::new(backend)?, &mut input, &mut out),
         _ => standalone::run(
             Machine::new(backend)?,
@@ -296,9 +310,30 @@ pub fn run_dual_stdio<B: crate::TypedBackend>(
         if version.is_none() && std::env::var_os("ZAMS_COSIM_PORTS_PROTOCOL").is_some() {
             println!("// {}", crate::PROTOCOL_V2);
         }
-        return run(rest, io::stdin().lock(), io::stdout().lock(), |design| {
-            load(design, Protocol::V1)
-        });
+        if version == Some(Protocol::V1) {
+            return run(rest, io::stdin().lock(), io::stdout().lock(), |design| {
+                load(design, Protocol::V1)
+            });
+        }
+        let (design, _, bridge) = parse(&rest)?;
+        if bridge != Bridge::default() {
+            return Err("bridge options require --event".into());
+        }
+        // Discover the same typed interface that will execute the design.
+        let backend = load(&design, Protocol::V2)?;
+        let mut names = BTreeSet::new();
+        for port in backend.ports() {
+            identifier(&port.name)?;
+            if port.width == 0 || !names.insert(&port.name) {
+                return Err(format!("invalid or duplicate port {}", port.name).into());
+            }
+        }
+        return interface(
+            backend.ports(),
+            |pin| backend.is_real(pin),
+            &design.top,
+            &mut io::stdout().lock(),
+        );
     }
     if let [arg] = rest.as_slice() {
         if arg == "--protocol" {
@@ -315,6 +350,7 @@ pub fn run_dual_stdio<B: crate::TypedBackend>(
   --d2a SPEC          Bind an output in Drive order (repeatable)
   --no-d2a            Bind zero outputs in Drive order
                       SPEC is PORT:WIDTH, PORT:real or G,I:norton_net
+  --split             Append logic captures before and after input delivery
   --protocol-version 1 --help   Show V1 event and standalone options"
             );
             return Ok(());
@@ -323,6 +359,7 @@ pub fn run_dual_stdio<B: crate::TypedBackend>(
     let (design, _, mut bridge) = parse(&rest)?;
     let inputs = std::mem::take(&mut bridge.inputs);
     let outputs = std::mem::take(&mut bridge.outputs);
+    let split = std::mem::take(&mut bridge.split);
     let no_inputs = std::mem::take(&mut bridge.no_inputs);
     let no_outputs = std::mem::take(&mut bridge.no_outputs);
     if no_inputs && !inputs.is_empty() {
@@ -348,5 +385,10 @@ pub fn run_dual_stdio<B: crate::TypedBackend>(
     } else {
         Some(outputs.as_slice())
     };
-    crate::typed::run(load(&design, Protocol::V2)?, input_specs, output_specs)
+    crate::typed::run(
+        load(&design, Protocol::V2)?,
+        input_specs,
+        output_specs,
+        split,
+    )
 }

@@ -69,7 +69,7 @@ impl Probe {
     // RAW uses a comma-separated voltage label for a differential field.
     // Keep that same label for CSV and XWF, but resolve and protect both nodes.
     pub(super) fn waveform(label: &str) -> Result<Probe> {
-        if label.starts_with('@') {
+        if label.contains('@') {
             return Ok(Probe::Device(
                 crate::wave::raw::Observable::parse(label)?.canonical_name(),
             ));
@@ -94,7 +94,7 @@ impl Probe {
         Ok(probe)
     }
 
-    fn parse_pair(label: &str) -> Result<(Self, Option<String>)> {
+    pub(crate) fn parse_pair(label: &str) -> Result<(Self, Option<String>)> {
         let expected =
             || format!("invalid --probe {label:?}: expected v(node), v(node,ref) or i(branch)");
         let (kind, args) = label
@@ -116,15 +116,6 @@ impl Probe {
             Self::Voltage(name)
         };
         Ok((probe, reference.map(str::to_ascii_lowercase)))
-    }
-
-    pub(super) fn resolve(&self, circuit: &Circuit) -> Result<Node> {
-        match self {
-            Self::Device(_) => None,
-            Self::Voltage(name) => circuit.probe_node(name),
-            Self::Current(name) => circuit.branch(name),
-        }
-        .ok_or_else(|| format!("unknown probe {self}").into())
     }
 
     /// Render a wrdata expression without changing the public probe label.
@@ -247,6 +238,13 @@ pub(super) struct DcList {
     pub values: Vec<f64>,
 }
 
+pub(crate) enum TransientProbes {
+    Batch,
+    Scalar,
+    Full(OnceLock<usize>),
+    Verify(OnceLock<Option<crate::wave::raw::PublicState>>),
+}
+
 pub(super) struct LoadedDeck {
     pub saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
@@ -273,6 +271,9 @@ pub(super) struct LoadedDeck {
     display_names: OnceLock<BTreeMap<String, String>>,
     spice_spellings: OnceLock<BTreeMap<String, String>>,
     probe_index: OnceLock<ProbeIndex>,
+    pub device_index: OnceLock<crate::analysis::op::DeviceIndex>,
+    pub op_bias: OnceLock<crate::analysis::op::AcBias>,
+    pub transient_probes: Option<TransientProbes>,
     pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
     pub dc_list: Option<DcList>,
@@ -302,6 +303,10 @@ pub(super) fn dc_source_value(args: &[String]) -> Option<f64> {
     crate::expr::scalar(value).ok()
 }
 
+pub(super) fn first_numeric(card: &zams_solve::ModelCard, key: &str) -> Option<f64> {
+    card.numeric.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+}
+
 // Match the solver's built-in MOS1 stamps when numbering OP and trial slots.
 pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
     match e.kind {
@@ -310,16 +315,7 @@ pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> 
             .args
             .first()
             .and_then(|name| deck.models.get(name))
-            .is_some_and(|card| match card.model_type.as_str() {
-                "__cli_nmos1" | "__cli_pmos1" => true,
-                "nmos" | "pmos" => card
-                    .numeric
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("level"))
-                    .is_some_and(|(_, level)| *level == 1.),
-                _ => false,
-            }),
+            .is_some_and(zams_solve::ModelCard::is_mos1),
         _ => false,
     }
 }
@@ -442,7 +438,7 @@ impl LoadedDeck {
             .get(crate::cards::lowercase(name).as_ref())
             .map_or(name, String::as_str)
     }
-    fn element_names(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn element_names(&self) -> impl Iterator<Item = &String> {
         let extra = self
             .extra
             .iter()
@@ -467,14 +463,22 @@ impl LoadedDeck {
             .is_some_and(|v| v == "true")
     }
 
+    // Print points carry the solution but no per-device charge history.
+    // Keep the drain operating-point output, as in ngspice's BSIM4 saves.
+    pub(crate) fn mos_current_available(&self, param: &str) -> bool {
+        self.transient_probes.is_none() || !matches!(param, "ig" | "is" | "ib")
+    }
+
     // Only the assembled circuit knows which devices have a named current
-    // unknown (for example, a switch with switch=branch). Keep public names
+    // unknown (for example, a switch with switch=branch). Device probes have
+    // no branch and use GROUND as the unused slot. Keep public names
     // in stable order even when lowering separates primitives and extra stamps.
     pub fn saved_currents(&self, circuit: &Circuit) -> Vec<(Probe, Node)> {
         if !self.save_currents() {
             return Vec::new();
         }
-        self.element_names()
+        let mut saved: Vec<_> = self
+            .element_names()
             .filter_map(|name| {
                 let node = circuit.branch(name)?;
                 Some((self.probe_name(name).to_ascii_lowercase(), node))
@@ -482,7 +486,44 @@ impl LoadedDeck {
             .collect::<BTreeMap<_, _>>()
             .into_iter()
             .map(|(name, node)| (Probe::Current(name), node))
-            .collect()
+            .collect();
+        // The scalar transient writer can read branch unknowns, but cannot
+        // evaluate device currents from a single voltage difference.
+        if matches!(self.transient_probes, Some(TransientProbes::Scalar)) {
+            return saved;
+        }
+        let mut index = 0;
+        for e in self.elements() {
+            if osdi_instance(self, e) {
+                let info = circuit.osdi_model_info(index);
+                index += 1;
+                if !info.is_some_and(crate::analysis::op::mos_outputs) {
+                    continue;
+                }
+            } else if e.kind != 'm' {
+                continue;
+            }
+            if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
+                if inputs
+                    .get_or_init(|| crate::wave::raw::PublicState::new(self, circuit))
+                    .is_none()
+                {
+                    eprintln!("warning: --verify-ngspice omits implicit MOS currents because public probes do not cover private solution nodes");
+                    break;
+                }
+            }
+            let name = crate::analysis::op::raw_device_name(self, &e.name);
+            for param in ["id", "ig", "is", "ib"] {
+                if !self.mos_current_available(param) {
+                    continue;
+                }
+                saved.push((
+                    Probe::Device(format!("@{name}[{param}]")),
+                    zams_solve::GROUND,
+                ));
+            }
+        }
+        saved
     }
     pub fn node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         if !name.contains(['.', '%']) {
@@ -527,23 +568,6 @@ impl LoadedDeck {
             })
             .get(name)
             .map_or(name, String::as_str)
-    }
-    pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
-        match probe {
-            Probe::Device(_) => None,
-            Probe::Current(name) => circuit.branch(self.element_name(name)?),
-            Probe::Voltage(name) => circuit.probe_node(self.node_name(name)?),
-        }
-        .ok_or_else(|| format!("unknown probe {probe}").into())
-    }
-    pub(super) fn resolve_pair(&self, label: &str, circuit: &Circuit) -> Result<(Node, Node)> {
-        let (probe, reference) = Probe::parse_pair(label)?;
-        let p = self.resolve(&probe, circuit)?;
-        let n = match reference {
-            Some(name) => self.resolve(&Probe::Voltage(name), circuit)?,
-            None => zams_solve::GROUND,
-        };
-        Ok((p, n))
     }
     pub(super) fn independent_sources(&self) -> impl Iterator<Item = (&str, bool, &[String])> {
         self.elements()
@@ -623,6 +647,7 @@ impl LoadedDeck {
     }
 
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
+        self.op_bias.take();
         let name = self.element_name(name)?.to_owned();
         let (_, value) = self.source_bias(&name, value);
         for (extra, _) in &mut self.extra {
@@ -688,6 +713,32 @@ impl LoadedDeck {
     fn factor_dc(circuit: &Circuit, time: f64, bias: &[f64]) -> Result<()> {
         let (flow, _) = circuit.jacobians(time, bias)?;
         Ok(SparseFactor::analyze(&flow)?.factor(&flow)?)
+    }
+
+    // Ordinary SPICE simulations allow jumpers and active conductances.
+    // Diagnostic callers can require passive R cards at selected source sites.
+    pub(crate) fn check_passive_resistors(
+        &self,
+        selected: impl Fn(&zams_solve::SourceLine) -> bool,
+    ) -> Result<()> {
+        for element in self.elements().iter().filter(|e| e.kind == 'r') {
+            let Some(site) = &element.location else {
+                continue;
+            };
+            if selected(site)
+                && element
+                    .args
+                    .first()
+                    .is_some_and(|s| crate::expr::scalar(s).is_ok_and(|r| r <= 0.))
+            {
+                return Err(format!(
+                    "{site}: invalid device parameter for {}: expected positive resistance",
+                    element.name
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     pub fn resistances(
@@ -794,7 +845,7 @@ impl LoadedDeck {
         base: &SpiceDeck,
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
     ) -> Result<zams_solve::CircuitBuilder> {
-        self.base_builder_with_drives(base, channels, None)
+        self.base_builder_with_observer(base, channels, None, false)
     }
 
     pub(crate) fn node_probe(
@@ -820,19 +871,113 @@ impl LoadedDeck {
         &self,
         drives: &mut BTreeMap<Node, crate::devices::VoltageDrive>,
     ) -> Result<zams_solve::CircuitBuilder> {
-        let mut builder = self.base_builder_with_drives(&self.base, None, Some(drives))?;
+        let mut builder = self.base_builder_with_observer(
+            &self.base,
+            None,
+            Some(crate::devices::Observer::Drives(drives)),
+            false,
+        )?;
         self.stamp_typed(&mut builder, false, false)?;
         Ok(builder)
     }
 
-    fn base_builder_with_drives(
+    // Reuse the solver's temperature, geometry and junction laws on four
+    // independent pins, even when source and body are tied in the deck.
+    pub fn mos1_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
+        let line = format!(
+            "MOS1 probe\n.model dut nmos level=1\nM1 d g s b dut {}\n.end",
+            e.args[1..].join(" ")
+        );
+        let mut base = zams_solve::parse_spice_str(&line, None)?;
+        let mut intrinsic = self.models[&e.args[0]].clone();
+        // The probe samples the already solved internal D/S voltages.
+        intrinsic
+            .numeric
+            .retain(|(key, _)| !matches!(key.as_str(), "rd" | "rs" | "rsh"));
+        base.models.insert("dut".into(), intrinsic);
+        base.options.clone_from(&self.options);
+        Ok(self
+            .base_builder_with_observer(&base, None, None, true)?
+            .build()?)
+    }
+
+    pub(super) fn builtin_model_type(ty: &str) -> bool {
+        matches!(
+            ty,
+            "d" | "c"
+                | "r"
+                | "res"
+                | "sw"
+                | "csw"
+                | "npn"
+                | "pnp"
+                | "ltra"
+                | "mtl"
+                | "__cli_mtline"
+                | "__cli_invalid_d"
+                | "__cli_nport"
+                | "__cli_laplace"
+                | "__cli_port"
+                | "bsimcmg_va"
+                | "bsimbulk"
+                | "bsimsoi_va"
+                | "hicuml2va"
+                | "pspnqs103va"
+                | "psp103tva"
+                | "r3_cmc"
+                | "mosvar"
+        )
+    }
+
+    pub(super) fn known_model_type(&self, ty: &str) -> bool {
+        Self::builtin_model_type(ty)
+            || self
+                .osdi_libraries
+                .iter()
+                .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(ty)))
+    }
+
+    // Model descriptors can remain unresolved during trial planning. At
+    // assembly reject unknown declarations even when no device uses them.
+    fn validate_models(&self, base: &SpiceDeck) -> Result<()> {
+        for (name, model) in &base.models {
+            let ty = model.model_type.as_str();
+            if model.is_mos1()
+                || zams_cli::pdk_install::Engine::for_card(ty, &model.numeric).is_some()
+                || (ty == "grid"
+                    && name
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|n| n.starts_with("__zams_")))
+                || self.known_model_type(ty)
+            {
+                continue;
+            }
+            return Err(crate::front::located_at(
+                base.model_origins.get(name),
+                format!(
+                    "unknown OSDI model {ty} for .model {name}, supply a matching OSDI descriptor"
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn base_builder_with_observer(
         &self,
         base: &SpiceDeck,
         mut channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
-        drives: Option<&mut BTreeMap<Node, crate::devices::VoltageDrive>>,
+        observer: Option<crate::devices::Observer<'_>>,
+        isolated_primitive: bool,
     ) -> Result<zams_solve::CircuitBuilder> {
+        self.validate_models(base)?;
         // DeckPlan validates native library paths before handing out a point.
         let mut b = unsafe { base.circuit_builder_cached(&mut self.cache.lock().unwrap())? };
+        if isolated_primitive {
+            return Ok(b);
+        }
+        b.set_resistor_nominals(&self.rf.resistor_nominals);
         self.rf.stamp(&mut b)?;
         for line in &self.rf.lines {
             line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
@@ -868,9 +1013,14 @@ impl LoadedDeck {
             self.periodic_stb && !self.coupled_windings.is_empty(),
             default_roff,
             &mut b,
-            drives,
+            (
+                self.transient_probes.is_some()
+                    || matches!(observer, Some(crate::devices::Observer::Drives(_))),
+                observer,
+            ),
         )?;
         if let Some(rc) = &self.parasitics {
+            rc.check_remaining_nodes(&b)?;
             rc.stamp(&mut b);
         }
         if let Some(rc) = &self.sens_rc {
@@ -987,25 +1137,26 @@ fn load_single_deck(
 }
 
 pub(super) struct DeckPlan<'a> {
-    saves: crate::cards::SaveSet,
+    pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
     use_sp_ports: bool,
     standalone_dc_table: bool,
-    transient: bool,
+    pub(super) transient: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     pub(super) variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
+    campaign_sources: Option<&'a crate::cards::CampaignSources>,
     parasitics: Option<Arc<crate::rc::Network>>,
     sens_rc: Option<Arc<SensRc>>,
     artifact: Option<compile::Artifact>,
     typed: Option<Arc<TypedLaw>>,
     flags: &'a BTreeMap<String, String>,
 }
-type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
+pub(crate) type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
 pub(super) fn load_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
@@ -1036,7 +1187,7 @@ fn load_inputs_with(
         Some("tran" | "hb") => flags.get("--source").map(String::as_str),
         _ => None,
     };
-    let (network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
+    let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
         let path = Path::new(file)
             .canonicalize()
             .map_err(|e| format!("--parasitics {file}: {e}"))?;
@@ -1047,11 +1198,18 @@ fn load_inputs_with(
         }
         .map_err(|e| format!("--parasitics {file}: {e}"))?;
         let sens_rc = SensRc::from_network(&path, &mut rc);
-        (Some(Arc::new(rc)), Some(path), sens_rc.map(Arc::new))
+        (Some(rc), Some(path), sens_rc.map(Arc::new))
     } else {
         (None, None, None)
     };
     let load = || {
+        if flags.contains_key("--campaign") {
+            return crate::cards::Cards::load_campaign(
+                path,
+                analysis,
+                flags.get("--corner").map(Path::new),
+            );
+        }
         crate::cards::Cards::load_with_options(
             path,
             meters,
@@ -1093,11 +1251,14 @@ fn load_inputs_with(
         cards.meter_native_lines &=
             flags.contains_key("--top-k") || flags.contains_key("--sideband");
     }
-    if network.as_ref().is_some_and(|rc| rc.has_pins()) {
+    if let (Some(rc), Some(path)) = (&mut network, &extraction) {
+        rc.bind_ground(path, &mut cards, flags.get("--source").map(String::as_str))?;
+    }
+    if network.as_ref().is_some_and(|rc| rc.needs_binding()) {
         cards.spice_lines()?;
     }
     cards.inputs.extend(extraction);
-    Ok((cards, network))
+    Ok((cards, network.map(Arc::new)))
 }
 impl<'a> DeckPlan<'a> {
     pub fn typed_ir(&self) -> Option<&zams_vams::TypedAnalogIr> {
@@ -1137,7 +1298,7 @@ impl<'a> DeckPlan<'a> {
             crate::front::Template::with_pins(
                 cards,
                 seed,
-                parasitics.clone().filter(|rc| rc.has_pins()),
+                parasitics.clone().filter(|rc| rc.needs_binding()),
                 grid_key,
             )
         };
@@ -1207,6 +1368,7 @@ impl<'a> DeckPlan<'a> {
             )?,
             inputs,
             models: Default::default(),
+            campaign_sources: cards.preloaded.campaign.as_deref(),
             // The template keeps the network for pin binding. Once the RC
             // cards are named primitives only the anonymous ties need stamps.
             parasitics: parasitics.filter(|_| cards.sens_rc.is_none()),
@@ -1249,6 +1411,20 @@ impl<'a> DeckPlan<'a> {
                 "mismatch analysis requires --probe or an output on the selected Spectre card"
                     .into()
             })
+    }
+
+    /// Campaign adjoints must perturb the same draw families sampled by MC.
+    pub fn frozen_trial(
+        &self,
+        index: usize,
+        ledger: &crate::front::DrawLedger,
+    ) -> Result<LoadedDeck> {
+        self.build_point(
+            index,
+            Some(self.variation),
+            self.template.draw_key(0).frozen(ledger),
+            &self.models,
+        )
     }
 
     pub fn frozen_point(
@@ -1338,6 +1514,7 @@ impl<'a> DeckPlan<'a> {
                     mut rf,
                     mut dc_list,
                     mut current_multipliers,
+                    scoped_saves,
                     startup,
                 ),
                 coordinates,
@@ -1428,6 +1605,7 @@ impl<'a> DeckPlan<'a> {
         if let (Some(_), Some(rc)) = (spectre, &self.sens_rc) {
             rc.spectre_aliases(&deck, &mut aliases);
         }
+        deck.bind_current_controls(&aliases);
         for (hz, output) in std::mem::take(&mut deck.four) {
             use zams_solve::SensOutput;
             let probe = match output {
@@ -1451,10 +1629,17 @@ impl<'a> DeckPlan<'a> {
         }
         rf.order_ports(self.use_sp_ports)?;
         router.bind(&mut deck, &loaded_libraries)?;
+        // Share only the immutable network fits. Each trial still builds
+        // fresh model state and applies its own nport multipliers.
+        let networks = if self.campaign_sources.is_some() {
+            &self.models.networks
+        } else {
+            &cache.networks
+        };
         let nports = rf
             .nports
             .drain(..)
-            .map(|instance| cache.networks.bind(instance, &mut inputs))
+            .map(|instance| networks.bind(instance, &mut inputs, self.campaign_sources))
             .collect::<Result<_>>()?;
         // File sources are registered directly with named_current, outside
         // SpiceDeck. Their nominal samples and phasors already include M.
@@ -1468,9 +1653,23 @@ impl<'a> DeckPlan<'a> {
                 }
             }
         }
+        for (name, model) in &deck.models {
+            if matches!(model.model_type.as_str(), "nmos" | "pmos")
+                && model.numeric.iter().any(|(key, _)| key == "wd")
+            {
+                eprintln!("warning: model {name}: ignoring unrecognized MOS1 parameter wd");
+            }
+        }
+        deck.meyer_mos1 = true;
         deck.capacitor_ic = startup.capacitors;
         let mut loaded = LoadedDeck {
-            saves: self.saves.clone(),
+            saves: {
+                let mut saves = self.saves.clone();
+                for (label, origin) in scoped_saves {
+                    saves.insert(label, origin);
+                }
+                saves
+            },
             osdi_libraries: loaded_libraries,
             osdi_load,
             uic,
@@ -1493,6 +1692,21 @@ impl<'a> DeckPlan<'a> {
             display_names: OnceLock::new(),
             spice_spellings: OnceLock::new(),
             probe_index: OnceLock::new(),
+            device_index: OnceLock::new(),
+            op_bias: OnceLock::new(),
+            transient_probes: self.transient.then(|| {
+                // Only sim with a dedicated RAW stream owns its input columns.
+                // Batch and XWF share scalar bindings with the public output.
+                let raw = self.flags.contains_key("--raw-out")
+                    || (self.flags.contains_key("--netlist") && self.template.has_control_output());
+                if !raw || self.flags.contains_key("--wave-out") {
+                    TransientProbes::Scalar
+                } else if self.flags.contains_key("--verify-ngspice") {
+                    TransientProbes::Verify(OnceLock::new())
+                } else {
+                    TransientProbes::Full(OnceLock::new())
+                }
+            }),
             grids,
             base: deck,
             extra,
@@ -1549,7 +1763,9 @@ impl<'a> DeckPlan<'a> {
         loaded.dc_list = dc_list;
         let mut measures = measures;
         for measure in &mut measures {
-            measure.bind_names(&loaded)?;
+            measure
+                .bind_names(&loaded)
+                .map_err(|e| crate::front::located_at(measure.origin.as_ref(), e))?;
         }
         loaded.measures = measures;
         Ok(loaded)
@@ -1557,8 +1773,87 @@ impl<'a> DeckPlan<'a> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/milliohm_mesh.rs"]
+mod milliohm_mesh;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_signal_mesh_has_only_voltage_unknowns() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("mesh.sp");
+        for (side, r) in [(30, "1m"), (60, "1m"), (30, "100n")] {
+            std::fs::write(&file, milliohm_mesh::deck(side, r))?;
+            for analysis in ["ac", "noise", "tf"] {
+                let deck = load_single_deck(&file, &BTreeMap::new(), false, Some(analysis))?;
+                assert_eq!(
+                    deck.circuit()?.initial().len(),
+                    side * side,
+                    "{analysis} {r}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_signal_link_checks_the_other_conductance_at_either_end() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("link.sp");
+        for (left, right, rows) in [
+            ("1k", "1k", 2),
+            ("1k", "100k", 3),
+            ("100k", "1k", 3),
+            ("1k", "10meg", 3),
+        ] {
+            // At 100 kΩ the link conductance is exactly 1e9 times the load.
+            let text = format!("* link\nRa a 0 {left}\nRs a b 100u\nRb b 0 {right}\n.end\n");
+            std::fs::write(&file, text)?;
+            let deck = load_single_deck(&file, &BTreeMap::new(), false, Some("ac"))?;
+            assert_eq!(deck.circuit()?.initial().len(), rows, "{left} {right}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tran_milliohm_mesh_with_ac_drive_has_no_resistor_branches() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("mesh.sp");
+        std::fs::write(
+            &file,
+            "milliohm mesh
+V1 a 0 dc 1 ac 1
+R1 a b 1m
+R2 a c 1m
+R3 b d 1m
+R4 c d 1m
+RL d 0 1k
+CL d 0 1n
+.tran 1n 3n
+.ac lin 3 1 3
+.end",
+        )?;
+        let flags = BTreeMap::new();
+        let deck = load_transient_deck(&file, &flags)?;
+        let circuit = deck.circuit()?;
+        // Four node voltages and the source current, even with both AC triggers.
+        assert_eq!(circuit.initial().len(), 5);
+        let mut sim = zams_solve::Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
+        sim.advance(deck.tran.unwrap().1)?;
+
+        for analysis in ["dc", "ac", "xf", "pz", "tf", "noise"] {
+            let deck = load_single_deck(&file, &flags, false, Some(analysis))?;
+            assert_eq!(deck.circuit()?.initial().len(), 5, "{analysis}");
+        }
+        // HB with a PAC readout keeps ordinary resistors, bypassing the
+        // spectrum-only CCVS conversion for sub-ohm current measurements.
+        let flags = BTreeMap::from([("--pac".into(), String::new())]);
+        let hb = load_single_deck(&file, &flags, false, Some("hb"))?;
+        assert_eq!(hb.circuit()?.initial().len(), 5);
+        Ok(())
+    }
 
     #[test]
     fn fine_step_transients_pass_deck_preflight_without_running_the_grid() -> Result<()> {

@@ -18,6 +18,7 @@ pub(crate) struct Options {
     start: f64,
     max_newton: usize,
     workers: usize,
+    pub(crate) intervals: usize,
 }
 
 pub(super) fn start(flags: &BTreeMap<String, String>) -> Result<f64> {
@@ -51,6 +52,7 @@ impl Options {
         Ok(Self {
             probe: Probe::parse(flags.get("--probe").or(card).ok_or("missing --probe")?)?,
             period,
+            intervals: 128,
             start,
             workers: super::shooting_workers(flags)?,
             max_newton: flags
@@ -94,19 +96,22 @@ impl Options {
             .period
             .filter(|p| (p - estimate).abs() <= SEED_RTOL * estimate)
             .unwrap_or(estimate);
+        // A refined tuning mesh also needs tighter closure, especially
+        // for oscillators with slow amplitude restoration.
+        let precision = (128. / self.intervals as f64).powi(3).max(0.01);
         let orbit = AutonomousOrbit::shoot(
             &sim,
             AutonomousShooting {
                 shooting: Shooting {
                     period,
                     max_newton: self.max_newton,
-                    atol: 1e-9,
-                    rtol: 2e-7,
+                    atol: 1e-9 * precision,
+                    rtol: 2e-7 * precision,
                 },
                 probe,
                 v_cross: cross,
                 min_swing: swing * 0.25,
-                intervals: 128,
+                intervals: self.intervals,
                 mesh_rtol: 1e-3,
             },
         )?;

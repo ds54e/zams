@@ -188,7 +188,7 @@ fn transient_plots_follow_xwf_samples_on_both_grids() {
             .unwrap();
             assert_eq!(plot.rows, csv_bits(&csv));
             assert!(!plot.rows.is_empty());
-            assert_eq!(plot.rows[0][0] == 0, grid == "accepted");
+            assert_eq!(plot.rows[0][0], 0, "{grid}");
         }
     }
 }
@@ -218,7 +218,7 @@ fn transient_raw_defaults_follow_each_step_and_alter_topology() {
                     expected.push(("i(v2)", "current"));
                 }
                 assert_eq!(plot.variables, variables(&expected));
-                assert_eq!(plot.rows.len(), 2);
+                assert_eq!(plot.rows.len(), 3);
                 if i == 1 {
                     for row in &plot.rows {
                         assert_eq!(f64::from_bits(row[2]), 2.);
@@ -445,7 +445,7 @@ C1 out 0 1n
 .ac lin 3 10 100000
 .end";
     for (cmd, prefix, scale, count) in [
-        ("sim", "tran", "time", 4),
+        ("sim", "tran", "time", 5),
         ("dc", "dc", "v(v-sweep)", 3),
         ("ac", "ac", "frequency", 3),
     ] {
@@ -623,7 +623,7 @@ quit
     for (cmd, outputs) in [
         ("dc", &[("bias.raw", 3)][..]),
         ("ac", &[("response.raw", 5)][..]),
-        ("sim", &[("short.raw", 2), ("long.raw", 4)][..]),
+        ("sim", &[("short.raw", 3), ("long.raw", 5)][..]),
     ] {
         let output = invoke(&f, cmd, &[]);
         assert!(output.status.success(), "{output:?}");
@@ -662,7 +662,7 @@ V1 out 0 2
     let plots = read_plots(&fs::read(f.0.join("both.raw")).unwrap(), false);
     assert_eq!(plots.len(), 2);
     for (plot, value) in plots.iter().zip([1., 2.]) {
-        assert_eq!(plot.rows.len(), 2);
+        assert_eq!(plot.rows.len(), 3);
         assert!(plot.rows.iter().all(|row| f64::from_bits(row[1]) == value));
     }
 }

@@ -3,6 +3,125 @@ use super::{write_numbers, Table};
 use std::fmt::Write as _;
 use zams_solve::AcMismatchPolar;
 
+#[path = "campaign_rank.rs"]
+pub(crate) mod campaign_rank;
+
+use campaign_rank::{RankSpec, RankStatus, Ranking};
+
+pub(super) struct DeviceRank {
+    pub spec: RankSpec,
+    pub owners: Vec<Option<String>>,
+}
+
+impl DeviceRank {
+    pub fn parse(probe: &str) -> crate::Result<Option<(Self, &str)>> {
+        let Some(args) = probe.strip_prefix("rank(") else {
+            return Ok(None);
+        };
+        let usage = "expected rank(spec,corner,sigma_mc,n_runs,probe)";
+        let fields = crate::front::comma_list(args.strip_suffix(')').ok_or(usage)?)?;
+        let [name, corner, sigma, runs, output] = fields.as_slice() else {
+            return Err(usage.into());
+        };
+        let spec = RankSpec {
+            spec_name: name.trim().to_owned(),
+            corner: corner.trim().to_owned(),
+            campaign_sigma: sigma.trim().parse()?,
+            n_runs: runs.trim().parse()?,
+        };
+        Ok(Some((
+            Self {
+                spec,
+                owners: Vec::new(),
+            },
+            output.trim(),
+        )))
+    }
+
+    pub fn rank(&self, variance: f64, terms: impl Iterator<Item = f64>) -> Ranking {
+        self.spec.rank(
+            variance,
+            self.owners.iter().map(Option::as_deref).zip(terms),
+        )
+    }
+
+    pub fn columns(table: &mut Table, axes: &[&str]) -> crate::Result<()> {
+        table.columns(
+            axes.iter()
+                .copied()
+                .chain([
+                    "spec_name",
+                    "corner",
+                    "device_path",
+                    "signed_share",
+                    "cumulative_share",
+                    "sigma_contribution",
+                    "status",
+                    "reason",
+                    "adjoint_sigma",
+                    "campaign_sigma",
+                    "threshold",
+                ])
+                .map(str::to_owned),
+        )
+    }
+
+    pub fn emit(&self, table: &mut Table, result: Ranking) {
+        if let Some((_, last)) = &mut table.campaign_rank {
+            *last = Some(result);
+            return;
+        }
+        let json = table.json;
+        let quote = |text: &str| super::hb::quoted(text, json);
+        let missing = table.missing();
+        let (status, reason, comparison) = match result.status {
+            RankStatus::Ranked => ("ranked", missing.to_owned(), [None; 3]),
+            RankStatus::Nonlinear {
+                adjoint_sigma,
+                campaign_sigma,
+                threshold,
+            } => (
+                "nonlinear",
+                missing.to_owned(),
+                [adjoint_sigma, campaign_sigma, threshold].map(Some),
+            ),
+            RankStatus::Unranked { reason } => ("unranked", quote(&reason), [None; 3]),
+        };
+        let status = quote(status);
+        if result.rows.is_empty() {
+            let name = quote(&self.spec.spec_name);
+            let corner = quote(&self.spec.corner);
+            table.screening_row(
+                format_args!(
+                    "{name},{corner},{missing},{missing},{missing},{missing},{status},{reason}"
+                ),
+                comparison,
+            );
+        }
+        for row in result
+            .rows
+            .iter()
+            .take(table.screening_limit.unwrap_or(usize::MAX))
+        {
+            let name = quote(&row.spec_name);
+            let corner = quote(&row.corner);
+            let path = quote(&row.device_path);
+            let values = table.screening_fields(
+                [
+                    row.signed_share,
+                    row.cumulative_share,
+                    row.sigma_contribution,
+                ]
+                .map(Some),
+            );
+            table.screening_row(
+                format_args!("{name},{corner},{path},{values},{status},{reason}"),
+                comparison,
+            );
+        }
+    }
+}
+
 // Canonicalize only exact zeros. Keep the solver's signed inputs intact for
 // phase calculations and let Display round-trip every other finite value.
 fn value(x: f64) -> Option<f64> {

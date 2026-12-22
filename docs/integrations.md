@@ -12,12 +12,30 @@
 
 Run inside the container where Xschem can see the checkout and model files. Use the same PATH and data home for both GUI and shell. On Windows use WSL2 Ubuntu 24.04 for this workflow.
 
-The [launcher](../integrations/xschem/zams-ngspice) translates `-b FILE`
-to `zams sim --netlist FILE` and sets `ZAMS_NGSPICE_COMPAT=1` for that run.
-It looks for `zams` on `PATH`, then beside the launcher. Set `ZAMS_BIN` to an
-absolute executable path to override both. Redirect logs with
+The [launcher](../integrations/xschem/zams-ngspice) passes `-b FILE`,
+`--batch FILE` and Xschem’s `-b -r "$n.raw" "$N"` to the batch parser.
+It accepts `-i "$N" -a` and `"$N" -a` as batch runs and prints a note on
+stderr. There is no interactive prompt. It sets `ZAMS_NGSPICE_COMPAT=1`
+for that run. It looks for `zams` on `PATH`, then beside the launcher.
+Set `ZAMS_BIN` to an absolute executable path to override both. Redirect logs with
 `>run.log 2>&1`. The launcher rejects `-o` and `--out` because they have
 different meanings in ngspice and Zams.
+
+### Use the stock ngspice command
+
+For a project that invokes `ngspice` by name, prepend the optional shim
+directory for just the process that needs it. Run from the checkout.
+
+```sh
+PATH="$PWD/integrations/xschem/bin:$PATH" xschem
+```
+
+The same prefix works with CACE. The shim calls the launcher and leaves
+`/usr/bin/ngspice` and the parent shell unchanged. Keep the system ngspice
+on the normal path when comparing results.
+
+Xschem reads SPICE RAW. For Surfer, export a transient in FST format with
+`zams -b -o x.fst circuit.sp` directly.
 
 ## Generate RAW plots
 
@@ -39,6 +57,55 @@ filename to your schematic.
 Use `.save all` with `.option savecurrents` to keep node voltages and add
 branch currents such as `i(v1)`. With `.save v(out)`, the same option adds
 currents while keeping the voltage selection limited to `v(out)`.
+For MOS1, BSIM and PSP devices, look for `i(@m1[id])`, `i(@m1[ig])`,
+`i(@m1[is])` and `i(@m1[ib])`. Hierarchical MOS names include the leaf
+prefix, for example `i(@m.x1.xm1.msky130_fd_pr__nfet_01v8[id])`.
+An explicit save of the same current adds only one column.
+
+A shared Xschem `.save` file can also request device outputs such as
+`@m1[gm]` in transient and AC plots. AC includes the DC operating point
+with zero imaginary part. Use `zams sim --netlist circuit.sp --raw-out x.raw`
+to evaluate device outputs at each transient print time, including private
+model voltages. These are instantaneous operating-point values. They exclude
+displacement currents and the time-step-dependent conductances that ngspice
+adds to VBIC `gpi` and `gmu` in transient analysis.
+
+For transient plots, batch mode (including the Xschem launcher) and `sim`
+without a dedicated RAW stream (including simultaneous `--wave-out`) save
+branch currents only for `.option savecurrents`. They reject explicit device
+saves that require the full solution. Use `.save ac @m1[gm]` to limit a save
+to AC in a mixed deck. With `--verify-ngspice`, Zams compares public node
+voltages and branch currents and uses them to compute RAW device outputs.
+If the solution includes private nodes that public probes cannot cover,
+verification omits implicit MOS currents with a warning and rejects explicit
+device outputs that need those nodes.
+
+MOS1 reports polarity-normalized terminal currents and `vgs`, `vds` and
+`vbs` as in ngspice. Its signed `vth` and `vdsat` include temperature and
+body bias.
+
+For SPICE level 1 cards, the CLI uses Meyer differential gate capacitances
+when the model specifies `tox`. Overlap capacitances are additive. The
+explicit `cox` extension retains the Ward–Dutton charge model. Rust callers
+can select the CLI behavior by setting `SpiceDeck::meyer_mos1` before
+building the circuit. The CLI warns about `wd` and uses the drawn width.
+The `ld` correction still applies to the channel length.
+
+For flicker noise, an explicit `nlev` selects the noise law. Meyer cards
+default to `nlev=2`, which applies `af` to frequency. Other MOS1 cards
+default to `nlev=0`, which applies `af` to channel current.
+
+With `.tran ... uic`, the first backward Euler step uses the average of
+the Meyer capacitances at the declared and solved biases. This accounts
+for charge transferred by ideal voltage sources at startup. When both
+`cgdo` and `cgso` are zero, transient analysis uses a numerical drain-source
+capacitance of one millionth of the total oxide capacitance to keep an
+unloaded drain solvable at pinch-off. AC uses the original partition.
+
+The Zams extension `@m1[region]` uses **0** for cutoff, **1** for linear,
+**2** for saturation and **3** for subthreshold. Below threshold, positive
+polarity-normalized gate drive selects subthreshold. Above threshold,
+the model’s saturation voltage separates linear and saturated operation.
 
 An unresolved `.meas` leaves the waveform available. For
 example, run `zams -b circuit.sp --json >results.json` directly to save the
@@ -72,7 +139,7 @@ deck or pass `--osdi FILE` directly to Zams. Load only trusted libraries.
 | Process | Model and checks |
 | --- | --- |
 | SKY130 | Use `bsim4_ecl.osdi` for BSIM4. Check the gate capacitances before calculating `fT` below. |
-| IHP SG13G2 | Use `psp103.osdi` for PSP103 (`PSP103VA`). Keep channel current `ids` distinct from terminal current `ide`. |
+| IHP SG13G2 | Use `psp103.osdi` for PSP103 (`PSP103VA`). Keep channel current `ids` distinct from terminal current `ide`. SG13G2 HBTs use `vbic_1p3.osdi` (`vbic13_4t`). |
 | ISHI-kai OpenRule1um | NMOS and PMOS cards with `LEVEL=8` select BSIM3v3. Supply `bsim3v3.osdi`. |
 
 Try the [OpenRule1um-style inverter](../examples/xschem/openrule1um_bsim3v3_inv.spice)
@@ -114,6 +181,49 @@ fT = @m1[gm] / (2*pi*(@m1[cgg] + @m1[cgdo] + @m1[cgso]))
 Use the intrinsic gate capacitance plus both overlaps exactly once.
 If the adapter reports a total gate capacitance, adding overlaps again
 would underestimate `fT`.
+
+## SG13G2 HBT annotation
+
+`zams pdk install sg13g2 --from DIR` also installs a prebuilt
+`vbic_1p3.osdi` when the bundle includes it. A separate verified engine
+can be installed with `zams pdk install vbic --from DIR`. Supply the
+bundle manifest or a matching `.osdi.sha256` file. If the optional VBIC
+engine fails validation, the installer warns and keeps PSP103 registered.
+
+For the `npn13G2` symbol in `XQ1`, the menu saves the following fields on
+`@q.xq1.qnpn13g2`. RAW wraps the voltages in `v()` and currents in `i()`.
+
+```spice
+.save @q.xq1.qnpn13g2[gm] @q.xq1.qnpn13g2[go] @q.xq1.qnpn13g2[gmu]
+.save @q.xq1.qnpn13g2[gpi] @q.xq1.qnpn13g2[gx]
+.save @q.xq1.qnpn13g2[vbe] @q.xq1.qnpn13g2[vbc]
+.save @q.xq1.qnpn13g2[ib] @q.xq1.qnpn13g2[ic]
+.save @q.xq1.qnpn13g2[cbe] @q.xq1.qnpn13g2[cbc]
+.save @q.xq1.qnpn13g2[cbep] @q.xq1.qnpn13g2[cbcp]
+```
+
+The adapter also exposes `ie`, `is`, `vce`, `beta`, `cje`, `cjc` and `ft`.
+Here `cje` and `cjc` alias the biased `cbe` and `cbc`. The `ft` estimate
+uses the sum of all four capacitances above. The substrate current `is`
+flows into the device for terminal current balance, opposite to the ngspice
+level 9 reference direction.
+
+## Check for a stale Berkeley engine
+
+Run `zams pdk doctor` with trusted installed engines. It loads the verified
+BSIM4 descriptor and lists any missing `ng_*` outputs, including
+`ng_cgso` and `ng_cgdo`. To rebuild on Linux, set `ZAMS_OSDI_DIR` to the
+offline source bundle containing `osdi.h` and `tarballs/ngspice-47.tar.gz`.
+Run these commands from the checkout.
+
+```sh
+python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py "$ZAMS_OSDI_DIR" target/bsim4_ecl.osdi
+sha256sum target/bsim4_ecl.osdi | cut -d ' ' -f1 > target/bsim4_ecl.osdi.sha256
+zams pdk install bsim4-ecl --from target
+```
+
+An explicit `--osdi` or installed archive can take precedence over this
+cache entry. Check the selected path with `zams pdk doctor --format json`.
 
 ## CACE templates
 

@@ -73,28 +73,34 @@ fn commands(cards: &Cards) -> Result<BTreeMap<cards::IncludeSite, Command>> {
             let (_, args) = cards::split(lines[start]);
             let mut input = lines.iter().copied().enumerate().skip(start + 1);
             let mut analysis = None;
-            ControlBlock::commands(&mut input, opening, args, |origin, text| {
-                let site = (origin.file, origin.line);
-                if wanted.contains(&site.1) {
-                    commands.insert(
-                        site,
-                        Command {
-                            text,
-                            analysis: analysis.clone(),
-                        },
-                    );
-                } else {
-                    let cmd = cards::lowercase(cards::split(&text).0);
-                    match cmd.as_ref() {
-                        "run" | "op" | "dc" | "tran" | "ac" | "tf" | "xf" | "pz" | "sens"
-                        | "noise" | "stb" | "sp" | "hb" => {
-                            analysis = Some((cmd.into_owned(), site))
+            ControlBlock::commands(
+                cards.invocation,
+                &mut input,
+                opening,
+                args,
+                |origin, text| {
+                    let site = (origin.file, origin.line);
+                    if wanted.contains(&site.1) {
+                        commands.insert(
+                            site,
+                            Command {
+                                text,
+                                analysis: analysis.clone(),
+                            },
+                        );
+                    } else {
+                        let cmd = cards::lowercase(cards::split(&text).0);
+                        match cmd.as_ref() {
+                            "run" | "op" | "dc" | "tran" | "ac" | "tf" | "xf" | "pz" | "sens"
+                            | "noise" | "stb" | "sp" | "hb" => {
+                                analysis = Some((cmd.into_owned(), site))
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
         }
     }
     Ok(commands)
@@ -107,7 +113,7 @@ fn source_text(path: &Path) -> Result<String> {
 
 // Resolve the parent even when the leaf does not exist. Keep the resolved
 // path for staging and for the input checks at every sweep point.
-fn destination(
+pub(crate) fn destination(
     root: &Path,
     file: &str,
     inputs: &BTreeSet<PathBuf>,
@@ -188,20 +194,26 @@ fn mixed_destinations(cards: &Cards, root: &Path, paths: &mut Vec<PathBuf>) -> R
                     file: path.as_path().into(),
                     line: i + 1,
                 };
-                ControlBlock::commands(&mut lines, opening, args, |origin, text| {
-                    let (cmd, args) = cards::split(&text);
-                    // A bare write is a batch-mode no-op in the front end.
-                    if (cmd.eq_ignore_ascii_case("write") && !args.is_empty())
-                        || cmd.eq_ignore_ascii_case("wrdata")
-                    {
-                        let (file, _) = cards::file_arg(args)?;
-                        paths.push(
-                            destination(root, file, &cards.inputs, true)
-                                .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?,
-                        );
-                    }
-                    Ok(())
-                })?;
+                ControlBlock::commands(
+                    cards.invocation,
+                    &mut lines,
+                    opening,
+                    args,
+                    |origin, text| {
+                        let (cmd, args) = cards::split(&text);
+                        // A bare write is a batch-mode no-op in the front end.
+                        if (cmd.eq_ignore_ascii_case("write") && !args.is_empty())
+                            || cmd.eq_ignore_ascii_case("wrdata")
+                        {
+                            let (file, _) = cards::file_arg(args)?;
+                            paths
+                                .push(destination(root, file, &cards.inputs, true).map_err(
+                                    |e| format!("{origin}: .control {cmd} {file}: {e}"),
+                                )?);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
     }
@@ -290,7 +302,8 @@ fn collect(
         // Reject any stale or changed command before it can select a file.
         let mut replay = ControlState::default();
         let mut input = [(origin.line - 1, text.as_str()), (origin.line, ".endc")].into_iter();
-        replay.accept(&ControlBlock::read(
+        replay.accept(&ControlBlock::read_with_invocation(
+            cards.invocation,
             &mut input,
             origin.clone(),
             "",
@@ -407,7 +420,7 @@ pub(crate) fn transient(
     deck: &crate::deck::LoadedDeck,
     circuit: zams_solve::Circuit,
     readings: &mut [crate::measure::Reading],
-    mut emit: impl FnMut(f64, &dyn Fn(zams_solve::Node) -> f64),
+    mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
     let (dt, stop) = deck.tran.ok_or("missing .tran")?;
     if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
@@ -416,19 +429,19 @@ pub(crate) fn transient(
     let (config, _) = super::measurement_config(deck, &circuit, &Default::default(), stop)?;
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
-    for m in &mut *readings {
-        m.sample(0., |n| sim.voltage(n));
+    crate::measure::sample_state(readings, 0., &sim.x);
+    // Capture the initial bias before releasing any startup clamps.
+    if deck.tran_start == 0. {
+        emit(0., &sim.circuit, &|n| sim.voltage(n))?;
     }
     let jumps = super::prepare_transient(&mut sim, deck, &resistances)?;
-    let grid = super::PrintGrid {
-        start: deck.tran_start,
-        dt,
-        stop,
-    };
+    let grid = super::PrintGrid::new(deck.tran_start, dt, stop);
+    let project = super::project_algebraic(deck, &sim);
     let mut index = grid.first_index();
     let mut finished = false;
     super::advance(
         &mut sim,
+        deck,
         stop,
         &jumps,
         &resistances,
@@ -439,17 +452,14 @@ pub(crate) fn transient(
                 if time > step.end {
                     break;
                 }
-                if time <= step.start {
-                    return Err("unrepresentable sample interval".into());
-                }
-                let u = (time - step.start) / (step.end - step.start);
-                emit(label, &|n| {
-                    if time == step.end && landing == super::Landing::ModulationJump {
-                        sim.voltage(n)
-                    } else {
-                        step.node_at(n, u)
-                    }
-                });
+                let sample = super::PrintSample::at(
+                    sim,
+                    step,
+                    time,
+                    landing == super::Landing::ModulationJump,
+                    project.then_some(&resistances),
+                )?;
+                emit(label, &sim.circuit, &|n| sample.node(n, None))?;
                 finished = label == stop;
                 index += 1;
             }
@@ -473,10 +483,16 @@ pub(crate) fn command_sites(cards: &Cards) -> Result<BTreeSet<cards::IncludeSite
             std::collections::btree_map::Entry::Vacant(e) => e.insert(source_text(&opening.file)?),
         };
         let mut lines = source.lines().enumerate().skip(opening.line);
-        ControlBlock::commands(&mut lines, opening.clone(), "", |origin, _| {
-            sites.insert((origin.file, origin.line));
-            Ok(())
-        })?;
+        ControlBlock::commands(
+            cards.invocation,
+            &mut lines,
+            opening.clone(),
+            "",
+            |origin, _| {
+                sites.insert((origin.file, origin.line));
+                Ok(())
+            },
+        )?;
     }
     Ok(sites)
 }
