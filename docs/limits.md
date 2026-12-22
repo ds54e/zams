@@ -25,6 +25,15 @@ Avoid `--accuracy fast` for timing signoff or nodes below 10 fF. Edge times
 can shift by tens of picoseconds. Changing `chgtol` prevents reuse of
 checkpoints and incremental results made with a different charge tolerance.
 
+## Transient `.ic` and `uic` on foundry OSDI MOS circuits
+
+Transients starting from `.ic` or `uic` on foundry OSDI MOS decks with an
+ideal voltage supply can fail with `"incompatible charge and algebraic
+constraints"`, `"underdetermined jump state"` or `"Newton iteration limit"`
+(the `i(vdd)` column named in the diagnostic is not the cause). For ring
+oscillators, omit `.ic` and start the ring with a short current pulse
+instead (for example `Ik n0 0 PULSE(0 50u 10p 1p 1p 50p 1)`).
+
 ## MX solver settings
 
 `ZamsEnv` reads and validates solver overrides once per process. The MX

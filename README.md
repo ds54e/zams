@@ -118,7 +118,7 @@ Celox and Veryl use `ZAMS_COSIM_RUNNER_V2` by default in v0.13.0. The [backend p
 
 ## Install
 
-Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.15.2`.
+Download the CLI archive for Linux (x86_64 or aarch64) or Windows (x86_64) and `SHA256SUMS` from [Releases](https://github.com/ds54e/zams/releases). Prebuilt Linux archives target **Ubuntu 24.04 or newer (`glibc 2.39+`)**; on older Linux distributions, build from source. Verify the archive, extract it and put the executable on your `PATH`. Run `zams --version` to check for `zams 0.15.2`.
 
 > On Windows, **WSL2 Ubuntu 24.04** is recommended for Xschem + bundled `zams-xezim` (matching open-PDK workshops and `IIC-OSIC-TOOLS`).<br>
 > Native Windows runs `zams.exe` + `zams-celox-cosim.exe` + user-installed Icarus Verilog (optional).
