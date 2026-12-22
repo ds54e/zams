@@ -21,7 +21,12 @@ endmodule"#;
             &format!(r#"{{"{key}":[{{"port":"pad","node":"pad","rlo":5,"tr_ps":0}}]}}"#),
         );
         let stdout = b.recording("dut.sp", "sar", key, &["--wave-grid", "uniform"]);
-        assert!(stdout.contains("sense 1\nsense 0\nsense 1"), "{stdout}");
+        assert!(
+            stdout
+                .replace("\r\n", "\n")
+                .contains("sense 1\nsense 0\nsense 1"),
+            "{stdout}"
+        );
         let mut wave = b.wave(&format!("{key}.xwf2"));
         let v = column(&mut wave, "v(pad)");
         assert!(v[2] > 0.99 && v[6] < 0.01 && v[10] > 0.99, "{v:?}");
