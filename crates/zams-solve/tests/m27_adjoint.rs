@@ -483,7 +483,12 @@ fn thousand_parameter_cost_and_solve_count() -> Result<()> {
     }
     times.sort_by(f64::total_cmp);
     eprintln!("1024 parameters, total/forward ratios {times:?}");
-    assert!(times[2] <= 4.);
+    let max_ratio = if cfg!(debug_assertions) { 6. } else { 4. };
+    assert!(
+        times[2] <= max_ratio,
+        "median total/forward ratio {} exceeded {max_ratio}",
+        times[2]
+    );
     Ok(())
 }
 
