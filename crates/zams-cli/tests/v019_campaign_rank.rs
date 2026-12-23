@@ -312,5 +312,14 @@ Rbot out 0 {agauss(1000,21,1)}
     assert_eq!(bits(&dc, 4), slopes);
     assert_eq!(bits(&ac, 4), slopes);
     assert_eq!(bits(&dc, 3), [0.007668930825078117_f64.to_bits(); 3]);
+    #[cfg(target_os = "linux")]
     assert_eq!(bits(&ac, 11), [0.007668930825078118_f64.to_bits(); 3]);
+    #[cfg(not(target_os = "linux"))]
+    {
+        // hypot can round one ULP differently across platforms, but all rows must agree.
+        let ac_bits = bits(&ac, 11);
+        assert_eq!(ac_bits.len(), 3);
+        assert_eq!(ac_bits, [ac_bits[0]; 3]);
+        assert!(ac_bits[0].abs_diff(0.007668930825078118_f64.to_bits()) <= 1);
+    }
 }
