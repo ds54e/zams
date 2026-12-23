@@ -1,9 +1,10 @@
 # Contributing to Zams
 
-Use [GitHub Discussions](https://github.com/ds54e/zams/discussions) (`General`
-and `Ideas`) for architecture RFCs, benchmark methodology, and usage questions.
-Use [GitHub Issues](https://github.com/ds54e/zams/issues) for reproducible
-bugs, numerical regressions, and targeted feature requests.
+Use [GitHub Discussions](https://github.com/ds54e/zams/discussions) (`Q&A` for
+usage questions, `Ideas` for architecture RFCs and feature proposals, and
+`General` for benchmark methodology and broader discussion). Use
+[GitHub Issues](https://github.com/ds54e/zams/issues) for reproducible bugs,
+numerical regressions, and targeted feature requests.
 
 For a simulation bug, share the smallest redistributable deck that shows the
 problem. Include the command, `zams --version`, host, model versions, expected
@@ -14,7 +15,7 @@ Use [private reporting](SECURITY.md) for security concerns.
 
 ## Run a focused check
 
-Public CI runs on Ubuntu 24.04 (`x86_64` and `aarch64`) macOS 14 (ARM64) and Windows (`x86_64`) with Rust 1.100.0, GCC/MSVC, Icarus Verilog, Verilator's GTKWave FST sources and zlib development headers. From the repository root, start with the docs check and CLI workflow tests or substitute the crate and test target you changed.
+Public CI runs on Ubuntu 24.04 (`x86_64` and `aarch64`), macOS 15 (ARM64), and Windows (`x86_64`) with Rust 1.100.0, GCC/MSVC, Icarus Verilog, Verilator's GTKWave FST sources and zlib development headers. From the repository root, start with the docs check and CLI workflow tests or substitute the crate and test target you changed.
 
 ```sh
 ./scripts/check_docs.sh
