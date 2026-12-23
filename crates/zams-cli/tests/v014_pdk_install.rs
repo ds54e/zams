@@ -814,11 +814,13 @@ fn sky130_stages_foundry_globals_and_only_available_cells() {
 fn unsigned_v1_with_optional_vbic_and_no_license_passes_doctor() {
     let f = Fixture::native();
     let vbic = zams_cli::pdk_install::Engine::Vbic;
+    let built = f.root.join(vbic.filename());
     native::compile(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk/router_model.c"),
-        &f.src.join("osdi").join(vbic.filename()),
+        &built,
         &[&format!(r#"-DMODEL_NAME="{}""#, vbic.descriptor())],
     );
+    fs::copy(&built, f.src.join("osdi").join(vbic.filename())).unwrap();
     let entries = MODELS
         .into_iter()
         .chain([vbic.filename()])
