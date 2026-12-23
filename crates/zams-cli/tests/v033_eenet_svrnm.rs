@@ -88,16 +88,22 @@ impl Wave {
 const ICARUS: &[&str] = &["--digital-backend", "icarus"];
 
 fn live_vpi(check: impl Fn(&[&str])) {
-    check(&["--digital-backend", "icarus", "--sync", "vpi"]);
-    if let Some(bin) = xezim::binary() {
-        check(&[
-            "--digital-backend",
-            "xezim",
-            "--digital-bin",
-            bin.to_str().unwrap(),
-            "--sync",
-            "vpi",
-        ]);
+    if cfg!(unix) {
+        check(&["--digital-backend", "icarus", "--sync", "vpi"]);
+    } else {
+        check(&["--digital-backend", "icarus", "--sync", "sv"]);
+    }
+    if cfg!(unix) {
+        if let Some(bin) = xezim::binary() {
+            check(&[
+                "--digital-backend",
+                "xezim",
+                "--digital-bin",
+                bin.to_str().unwrap(),
+                "--sync",
+                "vpi",
+            ]);
+        }
     }
 }
 
@@ -107,7 +113,8 @@ fn pad_draws_live_supply_current_in_the_same_settle() {
     b.pad("assign pad = ee_supply(1, 1.0, 10.0, 0.0);");
     b.put("model.sp","supply\nVsrc src 0 PWL(0 1.8 4p 1.8 5p 1.7)\nRdd src rail 5\nIload pad 0 10m\nRp pad 0 1e9\n.tran 1p 12p\n.end\n");
     b.put("pins.json",r#"{"schema_version":2,"sample_ps":1,"domains":{"io":{"vdd":"rail","vss":"0"}},"acmi":[{"port":"pad","node":"pad"}],"probes":["pad","rail"]}"#);
-    for sync in ["sv", "vpi"] {
+    let syncs: &[&str] = if cfg!(unix) { &["sv", "vpi"] } else { &["sv"] };
+    for &sync in syncs {
         let mut w = b.run("dut", &["--digital-backend", "icarus", "--sync", sync]);
         let rail = w.column("v(rail)");
         let pad = w.column("v(pad)");
@@ -1062,13 +1069,14 @@ endmodule"#,
             ports.join(", ")
         ),
     );
+    let sync = if cfg!(unix) { "vpi" } else { "sv" };
     let mut wave = b.run(
         "dut",
         &[
             "--digital-backend",
             "icarus",
             "--sync",
-            "vpi",
+            sync,
             "--mode",
             "sampled",
         ],
