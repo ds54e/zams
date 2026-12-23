@@ -17,8 +17,8 @@ Digital simulation
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
-  --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
-  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs requires VPI)
+  --sync sv|vpi|auto          Default sv, auto at 1fs for SV. VPI requires Unix and cc
+  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V3)
 
 Recordings and results
   --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)

@@ -3,7 +3,15 @@
 //! represent consecutive derivatives in normalized time.
 use crate::{cards::split, front::comma_fields, scaled::Scaled, Result};
 use std::fmt::Write;
+use zams_api::support::{binding_error, Kind};
 use zams_solve::{CircuitBuilder, Node, GROUND};
+
+pub(crate) fn at_element(name: &str, mut err: Box<dyn std::error::Error>) -> String {
+    if let Some(refusal) = err.downcast_mut::<zams_api::support::Refusal>() {
+        refusal.element = name.into();
+    }
+    format!("{name} LAPLACE: {err}")
+}
 
 const MAX_ORDER: usize = 8;
 const DEFAULT_OUTPUT_ATOL: f64 = 1e-12;
@@ -132,7 +140,7 @@ impl Transfer {
         }
         let order = denom.len() - 1;
         if order > MAX_ORDER || numer.len() > order + 1 {
-            return Err("LAPLACE requires a proper transfer with degree 0 <= m <= n <= 8".into());
+            return Err(binding_error(Kind::Improper, "LAPLACE").into());
         }
         if !numer.iter().chain(denom).all(|x| x.is_finite()) || denom[order] == 0. {
             return Err(
@@ -141,7 +149,7 @@ impl Transfer {
         }
         let k0 = denom.iter().take_while(|&&d| d == 0.).count();
         if k0 > 1 {
-            return Err("LAPLACE denominator has multiple poles at the origin".into());
+            return Err(binding_error(Kind::MultipleOrigin, "LAPLACE").into());
         }
         if k0 == 1 {
             if numer[0] == 0. {
@@ -344,7 +352,7 @@ impl Interval {
 }
 
 fn certify(denom: &[f64], frequency_exponent: i32) -> Result<()> {
-    let unstable = "LAPLACE denominator cannot be certified strictly stable (Routh-Hurwitz)";
+    let unstable = binding_error(Kind::Unstable, "LAPLACE");
     // Exact positive power-of-two changes of variable and common scale keep
     // GHz filters in range. Enclose rounding even at the subnormal boundary.
     let coefficients: Vec<_> = denom

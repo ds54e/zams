@@ -29,6 +29,7 @@ pub(super) struct Spool {
     raw: bool,
     specs: Vec<summary::Spec>,
     failures: AtomicU64,
+    assertions: AtomicU64,
     min_yield_pct: Option<f64>,
     below_target: AtomicU64,
 }
@@ -102,6 +103,7 @@ struct Writer<'a> {
     trial_prefix: Option<String>,
     report: Report,
     failures: u64,
+    assertions: &'a AtomicU64,
     diagnostics: BufWriter<File>,
     first: bool,
     bound: bool,
@@ -201,14 +203,20 @@ impl Writer<'_> {
             Ok(values) if values.contains(&None) => ("unresolved", values),
             Ok(values) => ("ok", values),
             Err(e) => {
-                if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
+                let assertion = e.is::<crate::soa::AssertionError>();
+                if assertion {
+                    self.assertions.fetch_add(1, Ordering::Relaxed);
+                } else if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
                     self.failures += 1;
                 } else if !status_column {
                     // Compact OP rows have no status field to report an invalid draw.
                     return Err(format!("MC run {run}: {e}"));
                 }
                 writeln!(self.diagnostics, "MC run {run}: {e}").map_err(|e| e.to_string())?;
-                ("failed", Vec::new())
+                // Assertion checks completed a solve but gated the scalar
+                // measurements. Count those cells as unresolved in summaries.
+                let cells = if assertion { self.metrics.len() } else { 0 };
+                ("failed", vec![None; cells])
             }
         };
         let width = self.table.columns.len();
@@ -262,6 +270,7 @@ impl Spool {
             summary: hb::summary::requested(flags)? || !specs.is_empty(),
             specs,
             failures: AtomicU64::default(),
+            assertions: AtomicU64::default(),
             min_yield_pct: min_yield(flags)?,
             below_target: AtomicU64::default(),
             directory: crate::Scratch::new()?,
@@ -272,6 +281,14 @@ impl Spool {
     // Report failures only after every corner's summary has been published.
     pub(super) fn status(&self) -> Result<()> {
         let failed = self.failures.load(Ordering::Relaxed);
+        let assertions = self.assertions.load(Ordering::Relaxed);
+        if assertions > 0 {
+            let mut message = format!("MC failed or unknown assertions: {assertions}");
+            if failed > 0 {
+                message.push_str(&format!(", MC solver failures: {failed}"));
+            }
+            return Err(message.into());
+        }
         if failed > 0 {
             return Err(format!("MC solver failures: {failed}").into());
         }
@@ -326,6 +343,7 @@ impl Spool {
                 trial_prefix: None,
                 first: true,
                 failures: 0,
+                assertions: &self.assertions,
                 report: if self.summary {
                     Report::Summary(summary::Samples::new(metrics.len(), &limits))
                 } else {

@@ -4,7 +4,7 @@ use super::{bathtub, interpolate, number, Clock, Eye, Flags, Fold, Opening, Resu
 // Allow the oscillator to wander by ±1000 ppm while coasting between edges.
 const COAST_TOLERANCE: f64 = 1e-3;
 const HOLDOVER: f64 = 0.5 / COAST_TOLERANCE;
-const MIN_TRANSITIONS: u64 = 64;
+pub(super) const MIN_TRANSITIONS: u64 = 64;
 
 fn ambiguous_cycles(predicted: f64, m: f64) -> bool {
     // Each perturbed count differs from m by at most

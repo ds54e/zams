@@ -295,6 +295,7 @@ fn grid(
         // The peer is retimed to each actual trial. Its initial configuration
         // and the scalar schema do not require draw zero to have a valid stop.
         let settings = Session::new(flags, map, clock.quantum.seconds(), clock)?;
+        settings.prepare_vector_labels(flags, include_dirs)?;
         let mut corners =
             (0..points).map(|point| prepare_corner(&plans, point, &settings, &cache, flags, mc));
         let first = corners.next().ok_or("empty cosim sweep")??;

@@ -172,8 +172,15 @@ fn changes(
     if center.options != side.options {
         return Err("draw changes simulator options".into());
     }
+    let fixed_hb = command == "hbmatch"
+        && center.nports.len() == side.nports.len()
+        && center
+            .nports
+            .iter()
+            .zip(&side.nports)
+            .all(|(a, b)| a.same_network(b));
     for d in [center, side] {
-        if !(d.rf.ports.is_empty() && d.rf.lines.is_empty() && d.nports.is_empty()) {
+        if !(d.rf.ports.is_empty() && d.rf.lines.is_empty() && (d.nports.is_empty() || fixed_hb)) {
             return Err("mismatch analysis does not support RF ports or transmission lines".into());
         }
     }

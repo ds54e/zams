@@ -2,6 +2,16 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.19.0] - 2026-12-23
+
+- **M36 · Parasitic extraction.** Flat and hierarchical SPICE decks can stream runs of resistors and capacitors with interned names. The CLI tries supernodal sparse LDLᵀ on eligible linear RC transients above 32 unknowns. It checks pivots and the full system residual, then falls back to LU if certification fails. Library callers can opt in with `Config::spd_ldlt`. See [qualification and limits](bench/m36.md).
+- **M37 · Device evaluation and convergence.** Grouped OSDI storage and flat scatter reduce indirect memory access. MOS1 evaluation batches independent devices for SIMD. Fixed `--tral on` at tight relative tolerances and Gear restarts at waveform corners. Two optional DC recovery stages use implicit pseudo-transient continuation and latch feedback groups. Both are off by default.
+- **M38 · Analysis compatibility.** `compat --analysis` and execution share element checks with source locations. Parallel inductors preserve initial flux differences under UIC. DC and 0 Hz AC now use zero flux difference, changing the reported branch currents for parallel windings. Harmonic balance integrates repeating PWL sources over whole cycles. Unsupported LAPLACE forms, FREQ tables and Verilog-A `$table_model` now have explicit diagnostics.
+- **M38 · OSDI archives.** Added reproducibility checks and signed archive verification for Linux x86-64 and ARM64, macOS ARM64 and Windows x86-64. The checked-in key verifies test fixtures. [Release signing](docs/linux-release.md#verify-the-result) still requires approved inputs and a production key. No signed binaries accompany this change.
+- **M38.1 · Structural Reset VI.** Shared the compact element inventory across model binding and compatibility checks, and unified N-port diagnostic locations.
+- **28 post-v0.18.0 dogfood fixes (#802–#829).** SOA and assertion checks now evaluate the monitored component even with an unrelated capacitor (P0 #811). Split-rail `ee_abs` drives reference ground (P0 #821). Other corrections cover eye tails, sensitivity, EM/IR, cell characterization, importance sampling, stability margins, signed flicker noise, HDL timing and assertion reporting. Zams v0.19.0 ships unsigned `SHA256SUMS` and no prebuilt OSDI bundle.
+- **Breaking change to nonlinear assertions (#811).** A capacitor or inductor no longer establishes that a transient peak was resolved. Even a generous limit on a switching inverter output can now give `UNKNOWN` when no excess is observed. This also applies to nonlinear transients driven by initial charge or flux. For a mandatory assertion, `sim --soa` and direct runs then exit 1 and `check` exits 5. See [dynamic limits](docs/reliability.md#dynamic-limits-and-aging).
+
 ## [0.18.0] - 2026-12-23
 
 - **M30 · Cell characterization.** `zams char --liberty` generates NLDM and CCS tables. `--ibis` generates IBIS v5 models. Warm and cold characterization matched at 0 ULP on the regression cells.

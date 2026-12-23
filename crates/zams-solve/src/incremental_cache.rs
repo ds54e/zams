@@ -157,7 +157,7 @@ impl PrefixCacheKey {
             return Err(error("invalid prefix cache inputs"));
         }
         let mut w = Encoder(Vec::new());
-        w.blob(b"zams/prefix/v3");
+        w.blob(b"zams/prefix/v4");
         w.blob(env!("CARGO_PKG_VERSION").as_bytes());
         w.blob(inputs.solver_version.as_bytes());
         w.blob(inputs.build_fingerprint.as_bytes());
@@ -165,6 +165,8 @@ impl PrefixCacheKey {
         w.blob(inputs.solver_mode.as_bytes());
         w.float(time);
         w.flag(inputs.dc);
+        w.flag(sim.circuit.implicit_ptc);
+        w.flag(sim.circuit.latch_scc);
         w.float(inputs.temperature);
         w.float(inputs.tnom);
         w.blob(inputs.extra);
@@ -216,6 +218,9 @@ impl PrefixCacheKey {
 }
 
 fn encode_config(c: &Config, w: &mut Encoder) {
+    if c.spd_ldlt {
+        w.word(crate::sparse_lu::ldl::FINGERPRINT);
+    }
     w.words(&[
         c.method as u64,
         c.errpreset as u64,
@@ -364,9 +369,16 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
     let (layout, _) = circuit.checkpoint_key(true)?;
     w.word(layout.0);
     w.word(core.physical_unknowns as u64);
-    for names in [&core.names, &core.branches] {
-        w.word(names.len() as u64);
-        for (name, &node) in names {
+    {
+        w.word(core.names.iter().len() as u64);
+        for (name, &node) in core.names.iter() {
+            w.blob(name.as_bytes());
+            w.nodes(&[node]);
+        }
+    }
+    {
+        w.word(core.branches.len() as u64);
+        for (name, &node) in &core.branches {
             w.blob(name.as_bytes());
             w.nodes(&[node]);
         }

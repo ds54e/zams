@@ -961,6 +961,8 @@ impl Case {
 #[derive(Default)]
 struct Measurements {
     points: usize,
+    assertion_failure: Option<(bool, String)>,
+    unresolved: BTreeSet<String>,
     values: BTreeMap<String, Vec<f64>>,
 }
 
@@ -974,10 +976,16 @@ impl Measurements {
     fn transient(&mut self, text: &str) -> Result<()> {
         let summary = sim::summary::read(text, |j| {
             j.object(|name, j| {
-                self.record(name, j.finite()?);
+                if j.rest().starts_with("null") {
+                    j.skip_value(1)?;
+                    self.unresolved.insert(name.to_owned());
+                } else {
+                    self.record(name, j.finite()?);
+                }
                 Ok(())
             })
         })?;
+        self.assertion_failure = summary.assertion_failure;
         self.points += summary.points;
         Ok(())
     }
@@ -989,6 +997,11 @@ impl Measurements {
         for line in std::str::from_utf8(diagnostics)?.lines() {
             if line.starts_with("sweep ") {
                 self.points += 1;
+            } else if let Some((name, _)) = line
+                .strip_prefix("measurement ")
+                .and_then(|s| s.split_once(" did not resolve"))
+            {
+                self.unresolved.insert(name.to_owned());
             } else if let Some((name, text)) = line.split_once(" = ") {
                 if !name.contains(char::is_whitespace) {
                     let value = sample_number(".meas", text)?;
@@ -1011,7 +1024,25 @@ impl Measurements {
     }
 
     fn check(&self, bounds: &[Bound], report: &mut Report) {
+        if let Some((violated, soa)) = &self.assertion_failure {
+            if *violated {
+                report.failure = Some(".assert violated".into());
+                report.soa = Some(soa.clone());
+            } else {
+                report.inconclusive = Some(".assert UNKNOWN".into());
+                report.soa.get_or_insert_with(|| soa.clone());
+            }
+        }
+        if let Some(name) = self.unresolved.first() {
+            report
+                .inconclusive
+                .get_or_insert_with(|| format!("measurement {name} did not resolve"));
+        }
         for Bound { name, requirement } in bounds {
+            if self.unresolved.contains(name) {
+                report.failure = Some(format!("gated measurement {name} did not resolve"));
+                continue;
+            }
             let Some(values) = self.values.get(name) else {
                 report
                     .inconclusive
@@ -1220,6 +1251,12 @@ impl<'a> Run<'a> {
                 .iter()
                 .map(|k| deck.coordinates.get(k).copied().unwrap_or(f64::NAN))
                 .collect();
+            let (soa, verdict) = crate::soa::assess(&deck, false)?;
+            if verdict == crate::soa::Verdict::Violated {
+                self.results.assertion_failure = Some((true, soa));
+            } else if verdict == crate::soa::Verdict::Unknown {
+                self.results.assertion_failure.get_or_insert((false, soa));
+            }
             self.point(&deck, flags, &probes, &coords, &mut csv)?;
         }
         csv.flush()?;
@@ -1365,8 +1402,11 @@ impl<'a> Run<'a> {
         }
         self.results.points += 1;
         for reading in measurements {
-            let (name, value) = reading.finish()?;
-            self.results.record(name, value);
+            if let Ok((name, value)) = reading.finish() {
+                self.results.record(name, value);
+            } else {
+                self.results.unresolved.insert(reading.name().to_owned());
+            }
         }
         if let Some(initial) = initial {
             for reading in four {
@@ -1518,12 +1558,23 @@ fn simulate(
     sim.stdout(File::create(path)?);
     let mut results = Measurements::default();
     let summary = path.with_extension("json");
-    if measure && analysis == Analysis::Tran {
+    if analysis == Analysis::Tran {
         sim.arg("--json-out").arg(&summary);
     }
     let output = sim.output()?;
     io::stderr().write_all(&output.stderr)?;
-    if !output.status.success() {
+    // Only a published result can turn a nonzero exit into evidence.
+    if output.status.success() || output.status.code() == Some(1) {
+        if analysis == Analysis::Tran && summary.is_file() {
+            results.transient(&fs::read_to_string(summary)?)?;
+        } else if measure && analysis != Analysis::Tran {
+            results.sweep(&output.stderr, analysis)?;
+        }
+    }
+    if !output.status.success()
+        && results.assertion_failure.is_none()
+        && results.unresolved.is_empty()
+    {
         let workers = &flags["--threads"];
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -1532,13 +1583,6 @@ fn simulate(
             diagnostic.trim()
         )
         .into());
-    }
-    if measure {
-        if analysis == Analysis::Tran {
-            results.transient(&fs::read_to_string(summary)?)?;
-        } else {
-            results.sweep(&output.stderr, analysis)?;
-        }
     }
     Ok(results)
 }
@@ -1567,6 +1611,7 @@ impl Status {
 
 #[derive(Default)]
 struct Report {
+    soa: Option<String>,
     meas_checked: bool,
     inconclusive: Option<String>,
     csv_sha256: Option<String>,
@@ -1713,6 +1758,10 @@ impl Report {
         let diagnostics = reason.map_or_else(String::new, |s| {
             format!(r#","diagnostics":[{}]"#, quoted(s))
         });
+        let soa = self
+            .soa
+            .as_ref()
+            .map_or_else(String::new, |s| format!(r#","soa":{s}"#));
         let measurement = self.failed_measurement.as_ref().map_or_else(
             String::new,
             |(name, value, requirement)| {
@@ -1761,7 +1810,7 @@ impl Report {
             )
         });
         format!(
-            r#"{{"name":{},"status":"{status}","max_abs_error":{},"determinism_0_ulp":{},"csv_sha256":{},"wall_s":{wall_s}{units}{incremental}{diagnostics}{measurement}}}"#,
+            r#"{{"name":{},"status":"{status}","max_abs_error":{},"determinism_0_ulp":{},"csv_sha256":{},"wall_s":{wall_s}{units}{incremental}{diagnostics}{measurement}{soa}}}"#,
             quoted(name),
             max_abs_error.map_or("null".into(), |v| format!("{v:e}")),
             self.determinism_0_ulp

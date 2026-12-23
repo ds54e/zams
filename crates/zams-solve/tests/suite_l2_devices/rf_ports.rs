@@ -148,7 +148,7 @@ fn transient_white_noise_rejects_passive_scattering_channels_upfront() -> Result
     let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
     let err = sim.advance(1e-9).unwrap_err().to_string();
     assert!(
-        err.contains("transient white noise") && err.contains("passive N-port"),
+        err.contains("NPORT_UNSUPPORTED") && err.contains("analysis=trannoise"),
         "{err}"
     );
     assert_eq!(sim.time, 0.);

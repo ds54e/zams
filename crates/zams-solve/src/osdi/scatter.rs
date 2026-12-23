@@ -499,6 +499,77 @@ impl ReducedScatter {
     }
 }
 
+// The uncolored path has no private sums. Bind each descriptor once,
+// including the reactive subset, and stream directly into the caller's
+// accumulators. Duplicate destinations stay in descriptor order.
+#[derive(Debug, Default)]
+pub(super) struct Flat {
+    offsets: Vec<(usize, usize)>,
+    rows: Vec<(usize, Node)>,
+    jac: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl Flat {
+    pub(super) fn bind(devices: &[Arc<InstanceSlots>]) -> Self {
+        let mut flat = Self::default();
+        flat.offsets.push((0, 0));
+        for d in devices {
+            flat.rows
+                .extend(d.rows.iter().copied().zip(d.charge_rows.iter().copied()));
+            let mut charge = d.charge_slots.iter().copied().peekable();
+            for &(src, slot) in &d.static_slots {
+                let cap = charge.next_if(|&(k, _)| k == src).map(|(_, q)| q);
+                flat.jac.push((src, slot, cap));
+            }
+            debug_assert!(charge.next().is_none());
+            flat.offsets.push((flat.rows.len(), flat.jac.len()));
+        }
+        flat
+    }
+
+    pub(super) fn add(
+        &self,
+        i: usize,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        local: &mut [f64],
+        dst: &mut Buffers<'_>,
+        request: &DeviceEvaluation<'_>,
+        direct: bool,
+    ) {
+        let (r, j) = self.offsets[i];
+        let (end, stop) = self.offsets[i + 1];
+        if !direct {
+            local.copy_from_slice(out.q);
+        }
+        for (k, &(row, q)) in self.rows[r..end].iter().enumerate() {
+            dst.flow[row] += out.f[k];
+            if !direct {
+                dst.scale[row] += out.f[k].abs();
+            }
+            inject(dst.charge, q, out.q[k]);
+            if request.mode.limit {
+                dst.lim[row] += out.lim_rhs_resist[k];
+                inject(dst.qlim, q, out.lim_rhs_react[k]);
+            }
+        }
+        if request.need_jacobian {
+            for &(src, slot, cap) in &self.jac[j..stop] {
+                let mut g = out.jr[src];
+                if let Some(q) = cap {
+                    if let Some(k) = request.combined {
+                        if !out.jq.is_empty() {
+                            g += k * out.jq[src];
+                        }
+                    } else {
+                        dst.jq[q] += out.jq[src];
+                    }
+                }
+                dst.jr[slot] += g;
+            }
+        }
+    }
+}
+
 // Batch boundaries fix the floating-point reduction tree, even at one worker.
 pub(super) fn batch_size_for_devices(n: usize) -> usize {
     match n {

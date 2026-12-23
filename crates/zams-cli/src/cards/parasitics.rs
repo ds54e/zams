@@ -2,17 +2,18 @@
 //! The principal element retains its name for branch probes and coupling.
 use super::*;
 
+pub(super) fn candidate(line: &SpiceLine) -> bool {
+    let (cmd, args) = split(&line.text);
+    cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V'])
+        && args.contains('=')
+        && args.split('=').any(|s| {
+            s.split_whitespace()
+                .next_back()
+                .is_some_and(|key| matches!(lowercase(key).as_ref(), "rser" | "rpar" | "cpar"))
+        })
+}
+
 pub(super) fn lower(lines: &mut Vec<SpiceLine>) -> Result<()> {
-    let candidate = |line: &SpiceLine| {
-        let (cmd, args) = split(&line.text);
-        cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V'])
-            && args.contains('=')
-            && args.split('=').any(|s| {
-                s.split_whitespace()
-                    .next_back()
-                    .is_some_and(|key| matches!(lowercase(key).as_ref(), "rser" | "rpar" | "cpar"))
-            })
-    };
     if !lines.iter().any(candidate) {
         return Ok(());
     }

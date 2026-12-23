@@ -29,6 +29,8 @@ const MAX_RECORD: usize =
 pub enum TrialStatus {
     Ok,
     SolverFailed { code: i32, message: String },
+    AssertionViolated,
+    AssertionUnknown,
 }
 
 /// Bitwise equality deliberately distinguishes signed zero and NaN payloads.
@@ -99,6 +101,8 @@ fn encode(
     for trial in trials {
         match &trial.status {
             TrialStatus::Ok => bytes.push(0),
+            TrialStatus::AssertionViolated => bytes.push(2),
+            TrialStatus::AssertionUnknown => bytes.push(3),
             TrialStatus::SolverFailed { code, message } => {
                 let len = u16::try_from(message.len())
                     .map_err(|_| CampaignError::InvalidChunk("solver message too long"))?;
@@ -109,7 +113,9 @@ fn encode(
             }
         }
         let count = trial.metric_bits.len();
-        if count != metrics && !(count == 0 && trial.status != TrialStatus::Ok) {
+        if count != metrics
+            && !(count == 0 && matches!(trial.status, TrialStatus::SolverFailed { .. }))
+        {
             return Err(CampaignError::InvalidChunk("wrong metric count"));
         }
         bytes.extend((count as u16).to_le_bytes());
@@ -155,6 +161,8 @@ fn decode(bytes: &[u8], declared: usize, metrics: usize) -> io::Result<Chunk> {
     for _ in 0..count {
         let status = match take(&mut src)? {
             [0] => TrialStatus::Ok,
+            [2] => TrialStatus::AssertionViolated,
+            [3] => TrialStatus::AssertionUnknown,
             [1] => {
                 let code = i32::from_le_bytes(take(&mut src)?);
                 let len = u16::from_le_bytes(take(&mut src)?) as usize;
@@ -169,7 +177,7 @@ fn decode(bytes: &[u8], declared: usize, metrics: usize) -> io::Result<Chunk> {
             _ => return Err(invalid("invalid trial status")),
         };
         let n = u16::from_le_bytes(take(&mut src)?) as usize;
-        if n != metrics && !(n == 0 && status != TrialStatus::Ok) {
+        if n != metrics && !(n == 0 && matches!(status, TrialStatus::SolverFailed { .. })) {
             return Err(invalid("invalid metric count"));
         }
         let mut metric_bits = Vec::with_capacity(n);

@@ -104,7 +104,9 @@ fn fixtures() -> &'static Fixtures {
             compile(&dir, "mock_mos4.c", out, &[flag], true);
         }
         for (out, flag) in [
-            ("negative_noise", "-DBAD_COLORED_PSD"),
+            ("negative_noise", "-DNEGATIVE_WHITE_PSD"),
+            ("signed_flicker", "-DFLICKER_POWER=-1e-15"),
+            ("infinite_flicker", "-DFLICKER_POWER=-INFINITY"),
             ("nan_noise", "-DBAD_WHITE_PSD"),
         ] {
             compile(&dir, "mock_resistor.c", out, &["-DVERSION_04", flag], true);
@@ -2042,6 +2044,20 @@ fn grounded_collapsed_and_tied_nodes() {
     assert!(ground.eval(&[], 0., 0).unwrap().f.is_empty());
 }
 #[test]
+fn signed_flicker_has_the_same_power_in_spectral_and_clocked_noise() -> zams_osdi::Result<()> {
+    let lib = open("signed_flicker")?;
+    let mut arena = lib.instance("resistor_2")?.setup(300., &[0, 1], 2)?;
+    let bias = [1., 0.];
+    let tape = arena.noise_tape(&bias, &[1., 1000.])?;
+    assert_eq!(tape.densities(0).unwrap()[1], 1e-15);
+    assert_eq!(tape.densities(1).unwrap()[1], 1e-15 / 1000.);
+    let sample = arena.white_noise(&bias, 0.)?;
+    assert_eq!(sample.power_laws, [(0, 1, 1e-15, 1.)]);
+    assert_eq!(sample.sources.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn load_rejects_inconsistent_derivatives_and_noise() {
     open("colored_flow").unwrap();
     for (library, check) in [
@@ -2056,6 +2072,7 @@ fn load_rejects_inconsistent_derivatives_and_noise() {
         ("wrong_c", "dQ/dV"),
         ("nan_noise", "PSD"),
         ("negative_noise", "PSD"),
+        ("infinite_flicker", "PSD"),
     ] {
         assert!(
             matches!(open(library), Err(OsdiError::QualificationFailed { reason, .. }) if reason.contains(check)),

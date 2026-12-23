@@ -42,6 +42,7 @@ struct ChannelOrbit {
     states: Vec<Vec<f64>>,
     period: f64,
     iterations: usize,
+    tail: f64,
 }
 
 struct ShootingMesh {
@@ -424,6 +425,11 @@ impl ForcedOrbit {
     /// harmonics and HB convergence checks instead of shooting tolerances.
     /// That representation supports samples and time-average PNoise.
     pub fn shoot(sim: &Simulator, config: Shooting) -> Result<Self> {
+        Self::shoot_with_harmonics(sim, config, 9)
+    }
+
+    /// Channel history is represented by K positive Fourier coefficients.
+    pub fn shoot_with_harmonics(sim: &Simulator, config: Shooting, k: usize) -> Result<Self> {
         sim.circuit.reject_osdi_delay()?;
         let end = sim.time + config.period;
         if !end.is_finite()
@@ -445,11 +451,16 @@ impl ForcedOrbit {
             if sim.time != 0. {
                 return Err(error("nport harmonic balance requires a zero start time"));
             }
-            let (spectrum, iterations) = sim.harmonic_balance_counted(config.period.recip(), 9)?;
+            if sim.config.method == Method::BackwardEuler {
+                sim.circuit.check_channels("shooting")?;
+            }
+            let tail = sim.circuit.check_channel_drive(config.period.recip(), k)?;
+            let (spectrum, iterations) = sim.harmonic_balance_counted(config.period.recip(), k)?;
             let states = spectrum.phase_states();
             return Ok(Self(ForcedSolution::Channels(Box::new(ChannelOrbit {
                 circuit: sim.circuit.clone(),
                 spectrum,
+                tail,
                 states,
                 period: config.period,
                 iterations,
@@ -1657,11 +1668,20 @@ impl ForcedOrbit {
         }
     }
 
-    /// Scaled endpoint mismatch. Fourier synthesis is periodic by construction.
+    /// Number of positive harmonics and relative RMS of unrepresented drive.
+    pub fn hb_report(&self) -> Option<(usize, f64)> {
+        match &self.0 {
+            ForcedSolution::Channels(h) => Some((h.spectrum.harmonics.len() - 1, h.tail)),
+            ForcedSolution::Mesh(_) => None,
+        }
+    }
+
+    /// Scaled endpoint mismatch. Undefined for frequency-domain orbits.
+    /// Use hb_report for the harmonic truncation estimate.
     pub fn closure_error(&self) -> f64 {
         match &self.0 {
             ForcedSolution::Mesh(m) => m.closure_error,
-            ForcedSolution::Channels(_) => 0.,
+            ForcedSolution::Channels(_) => f64::NAN,
         }
     }
 
@@ -1690,9 +1710,30 @@ impl ForcedOrbit {
         probe: impl Into<(Node, Node)>,
         sideband: i32,
     ) -> Result<PacPoint> {
+        let probe = probe.into();
+        if let ForcedSolution::Channels(h) = &self.0 {
+            let k = h.spectrum.harmonics.len() - 1;
+            if sideband.unsigned_abs() as usize > k || !valid_probe(probe, rhs.len()) {
+                return Err(error(
+                    "invalid HB PAC probe or sideband outside retained harmonics",
+                ));
+            }
+            let bands = h.circuit.hb_pac(&h.spectrum, hz, rhs)?;
+            let mut strobe = Complex64::default();
+            for band in &bands {
+                strobe += probe_value(band, probe);
+            }
+            return Ok(PacPoint {
+                strobe,
+                sideband: probe_value(
+                    &bands[k.checked_add_signed(sideband as isize).unwrap()],
+                    probe,
+                ),
+            });
+        }
         Ok(self
             .mesh()?
-            .pac_readouts(hz, rhs, &[probe.into()], sideband)?
+            .pac_readouts(hz, rhs, &[probe], sideband)?
             .remove(0))
     }
 }

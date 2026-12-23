@@ -186,12 +186,14 @@ static void load_noise(void *inst, void *model, double freq, double *dst) {
     dst[1] = 1.e-15 / freq;
 #ifdef ZERO_COLORED_PSD
     dst[1] = 0.;
+#elif defined(FLICKER_POWER)
+    dst[1] = FLICKER_POWER / freq;
 #endif
 #ifdef BAND_COLORED_PSD
     if (freq != ((Model *)model)->r) dst[1] = 0.;
 #endif
-#ifdef BAD_COLORED_PSD
-    if (freq > 100.) dst[1] = -1.e-20;
+#ifdef NEGATIVE_WHITE_PSD
+    if (freq > 100.) dst[0] = -1.e-20;
 #endif
 #ifdef BAD_WHITE_PSD
     dst[0] = NAN;
@@ -200,7 +202,7 @@ static void load_noise(void *inst, void *model, double freq, double *dst) {
     dst[3] = 0.125 * i->bound;
     dst[4] = 0.125 * i->bound;
 }
-#ifdef ZERO_COLORED_PSD
+#if defined(ZERO_COLORED_PSD) || defined(FLICKER_POWER)
 static void load_noise_params(void *inst, void *model, double *power, double *exponent) {
     load_noise(inst, model, 1., power);
     for (size_t k=0; k<5; k++) exponent[k] = k==1 ? 1. : 0.;
@@ -225,7 +227,7 @@ static void set_noise(OsdiDescriptor *d) {
     d->num_noise_src = sizeof(src)/sizeof(src[0]);
     d->noise_source_type = types;
     d->load_noise = load_noise;
-#ifdef ZERO_COLORED_PSD
+#if defined(ZERO_COLORED_PSD) || defined(FLICKER_POWER)
     d->load_noise_params = load_noise_params;
 #endif
 }

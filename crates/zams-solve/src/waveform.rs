@@ -173,6 +173,18 @@ impl AnalyticWaveform {
         })
     }
 
+    pub(crate) fn absolute_bound(&self) -> Option<f64> {
+        match self.shape {
+            Shape::Sin {
+                offset,
+                amplitude,
+                damping,
+                ..
+            } if damping >= 0. => Some(offset.abs() + amplitude.abs()),
+            _ => None,
+        }
+    }
+
     /// Closed-form derivative of a sinusoidal drive on its active interval.
     /// The caller handles the left limit at a delayed onset.
     pub(crate) fn sine_derivative(&self) -> Option<Self> {

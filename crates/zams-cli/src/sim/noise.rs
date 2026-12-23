@@ -114,7 +114,8 @@ impl LoadedDeck {
         flags: &Map,
         stop: f64,
     ) -> Result<Config> {
-        let config = self.transient_noise_settings(flags, stop)?;
+        let mut config = self.transient_noise_settings(flags, stop)?;
+        config.spd_ldlt = circuit.sparse_rc_candidate();
         self.validate_noise_config(circuit, &config, flags)?;
         Ok(config)
     }

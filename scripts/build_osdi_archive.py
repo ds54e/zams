@@ -7,7 +7,7 @@ directory. LICENSE collects the model terms (including the BSIM3v3 license).
 NOTICE records the exact upstream builds, attributions and Si2 CMC notice.
 
     python3 scripts/build_osdi_archive.py --input-dir staged --output-dir dist \
-        --version v0.18.0 --target linux-x86_64 --verify-reproducible
+        --version v0.19.0 --target linux-x86_64 --verify-reproducible
     python3 scripts/build_osdi_archive.py --check-bundle dist/*.tar.gz
 
 The verifier checks the contents without extracting or loading native code.
@@ -43,6 +43,28 @@ PAYLOAD = {
     "psp103.osdi": ("LicenseRef-Si2-CMC", "IHP Open-PDK SG13G2 PSP103 103.8.2"),
 }
 MEMBERS = sorted([*PAYLOAD, "manifest.json"])
+
+
+def check_text(name, data):
+    if name in ("NOTICE", "LICENSE"):
+        text = data.decode("utf-8-sig")
+        # Match the token boundaries in pdk_install.rs.
+        words = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]", " ", text)
+        if (not words.strip() or "\0" in text
+                or re.search(r"(?:^|\s)(?ai:\.(?:model|lib)\b)", words)):
+            raise ValueError(f"empty file or prohibited SPICE card in {name}")
+
+
+def compare_builders(first, second):
+    if first.samefile(second):
+        raise ValueError("two separate builder directories required")
+    for name in PAYLOAD:
+        paths = first / name, second / name
+        if any(p.is_symlink() or not p.is_file() for p in paths) or paths[0].samefile(paths[1]):
+            raise ValueError(f"missing or shared builder payload: {name}")
+        with paths[0].open("rb") as a, paths[1].open("rb") as b:
+            if sha256(a) != sha256(b):
+                raise ValueError(f"builder divergence: {name}")
 
 
 def archive_name(version, target):
@@ -87,6 +109,7 @@ def build(source, dest, version, target):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"expected regular input file: {path}")
         data = path.read_bytes()
+        check_text(name, data)
         if name == "bsim4_ecl.osdi":
             require_batch(data)
         files[name] = data
@@ -147,6 +170,12 @@ def verify_contents(archive, bsim):
                     if member.size > 65536:
                         raise ValueError("oversized manifest")
                     manifest_data = stream.read()
+                elif name in ("NOTICE", "LICENSE"):
+                    if member.size > 16 * 1024 * 1024:
+                        raise ValueError(f"oversized {name}")
+                    data = stream.read()
+                    check_text(name, data)
+                    entries.append(entry(name, member.size, hashlib.sha256(data).hexdigest()))
                 elif name == "bsim4_ecl.osdi":
                     shutil.copyfileobj(stream, bsim)
                     bsim.seek(0)
@@ -185,11 +214,12 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--input-dir", type=Path)
+    parser.add_argument("--second-builder", type=Path, help="independent compilation to compare before packaging")
     parser.add_argument("--output-dir", type=Path, default=Path("dist"))
-    parser.add_argument("--version", default="v0.18.0")
+    parser.add_argument("--version", default="v0.19.0")
     parser.add_argument("--target", help="release platform, e.g. linux-x86_64 or linux-aarch64")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--verify-reproducible", action="store_true", help="compare two independent builds")
+    mode.add_argument("--verify-reproducible", action="store_true", help="repeat deterministic packaging")
     mode.add_argument("--check-bundle", type=Path, help="check a tar.gz and its receipt if present")
     args = parser.parse_args()
     try:
@@ -199,6 +229,8 @@ def main():
         if not args.input_dir or not args.target:
             parser.error("building requires --input-dir and --target")
         name = archive_name(args.version, args.target)
+        if args.second_builder:
+            compare_builders(args.input_dir, args.second_builder)
         dest = args.output_dir
         dest.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest) as first:

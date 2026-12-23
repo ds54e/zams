@@ -67,6 +67,7 @@ impl Circuit {
         if !(1..=SWEEP_CHUNKS).contains(&workers) {
             return Err(error("pole-zero analysis requires 1..=20 workers"));
         }
+        self.check_channels("pz")?;
         let selector = self.output_selector(output)?;
         let rhs = input
             .as_ref()

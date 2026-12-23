@@ -111,6 +111,18 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
     Source::timed_pwl(points, repeat, delay)
 }
 
+impl SpiceElement {
+    /// Resolve knots from the same bound tokens used for the actual stamp.
+    pub fn pwl(&self) -> Result<Option<Source>> {
+        if matches!(self.kind, 'v' | 'i') {
+            if let Some(i) = self.args.iter().position(|s| s == "pwl") {
+                return pwl_source(&self.args[i + 1..]).map(Some).map_err(error);
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl Source {
     /// Apply the same timing rules to file-backed and inline PWL samples.
     pub fn timed_pwl(
@@ -2047,7 +2059,7 @@ pub fn parse_spice_lines_with_ports(lines: Vec<SpiceLine>, ports: &[String]) -> 
         .rev()
         .find(|line| dc_card(&line.text))
         .and_then(|line| line.source.clone());
-    let mut deck = hierarchy::parse_lines(lines, Path::new("."), ports)?;
+    let mut deck = hierarchy::single_point(SpiceTemplate::from_lines(lines)?, ports)?;
     deck.dc_origin = origin;
     Ok(deck)
 }
@@ -2360,6 +2372,18 @@ impl SpiceDeck {
         self.ac_sources.get(&ordinal).copied()
     }
 
+    /// Primitive kinds for inventory checks, in unspecified order.
+    pub fn element_kinds(&self) -> impl Iterator<Item = char> + '_ {
+        self.kinds_and_args().map(|(kind, _)| kind)
+    }
+
+    fn kinds_and_args(&self) -> impl Iterator<Item = (char, &[String])> {
+        self.elements
+            .iter()
+            .map(|e| (e.kind, e.args.as_slice()))
+            .chain(self.expansion.kinds_and_args())
+    }
+
     /// Materialize and cache the ordered flat view on first access.
     pub fn elements(&self) -> &[SpiceElement] {
         if self.expansion.is_empty() {
@@ -2384,11 +2408,7 @@ impl SpiceDeck {
         {
             remap(origin);
         }
-        for element in self.elements_mut() {
-            if let Some(origin) = &mut element.location {
-                remap(origin);
-            }
-        }
+        self.remap_element_locations(remap);
     }
 
     /// Apply a signed threshold shift to a single flattened MOS instance.
@@ -2742,18 +2762,22 @@ impl SpiceDeck {
         for lib in &self.libraries {
             attach(&mut b, lib)?;
         }
-        // Visit only kind tags. Asking for elements() here would materialize
-        // every qualified name and argument in a hierarchical deck.
+        // Count qualified cards while visiting the template tags. Borrow
+        // their arguments without materializing the expanded netlist.
         let mut counts = SpiceCounts::default();
-        for kind in self
-            .elements
-            .iter()
-            .map(|e| e.kind)
-            .chain(self.expansion.kinds())
-        {
+        let mut instances = BTreeMap::new();
+        for (kind, args) in self.kinds_and_args() {
             counts.record(kind);
+            if matches!(kind, 'm' | 'n') {
+                if let Some(model) = args.first() {
+                    *instances.entry(model.as_str()).or_insert(0usize) += 1;
+                }
+            }
         }
         b.reserve_spice(&counts, branch_switch);
+        if !self.expansion.is_empty() {
+            b.share_names(self.terminal_names()?);
+        }
         b.initial_conditions.reserve(self.ic.len());
         // Resolve instance.local ICs only for requested paths. A real net
         // with that name still takes precedence once expansion finishes.
@@ -2837,7 +2861,10 @@ impl SpiceDeck {
                             .map_err(|e| located(loc, e))?;
                     }
                     ('r', [r]) if !self.models.contains_key(*r) => {
-                        let value = stamp_number(r)?;
+                        let value = match element.literal {
+                            Some(v) => v,
+                            None => stamp_number(r)?,
+                        };
                         if value.is_finite() {
                             b.spice_resistor(p, n, value)
                         } else {
@@ -2873,7 +2900,10 @@ impl SpiceDeck {
                         }
                     }
                     ('c', [c]) => {
-                        let c = stamp_number(c)?;
+                        let c = match element.literal {
+                            Some(v) => v,
+                            None => stamp_number(c)?,
+                        };
                         let stamped = b.stamp_capacitor(p, n, c);
                         if let Some(ic) = cap_ic {
                             b.record_capacitor_ic(p, n, c, ic);
@@ -3030,6 +3060,9 @@ impl SpiceDeck {
                             )
                             .map_err(crate::circuit::native_error)
                             .map_err(|e| located(loc, e))?;
+                        }
+                        if let Some(count) = instances.remove(*model) {
+                            binding.reserve_instances(count)?;
                         }
                         b.add_osdi_instance_at(binding, ip, element.nodes, temp, Some(name))
                             .map_err(|e| located(loc, e))?;

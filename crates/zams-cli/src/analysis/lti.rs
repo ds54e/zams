@@ -871,6 +871,12 @@ fn phase_batch<const N: usize, T: Copy>(
     const MAX_DEPTH: usize = 24;
     // Always allow the initial midpoint on every sweep interval.
     let mut budget = intervals.len() + 8192;
+    let negligible = |p: &PhasePoint<N, T>| p.gains.iter().all(|g| g.abs() <= f64::EPSILON.sqrt());
+    let mut bridge_noise = last_point
+        .iter()
+        .chain(&points)
+        .chain(&history)
+        .all(negligible);
     for depth in 0..=MAX_DEPTH {
         if intervals.is_empty() {
             break;
@@ -878,13 +884,7 @@ fn phase_batch<const N: usize, T: Copy>(
         // Subtracting the two injections in a reciprocal bridge can
         // amplify roundoff. If refinement fails and even the largest
         // sampled gain is negligible, don't unwrap turns from that noise.
-        if (depth == MAX_DEPTH || intervals.len() > budget)
-            && last_point
-                .iter()
-                .chain(&points)
-                .chain(&history)
-                .all(|p| p.gains.iter().all(|gain| gain.abs() <= f64::EPSILON.sqrt()))
-        {
+        if (depth == MAX_DEPTH || intervals.len() > budget) && bridge_noise {
             history.clear();
             break;
         }
@@ -906,6 +906,7 @@ fn phase_batch<const N: usize, T: Copy>(
         }
         let mut next = Vec::new();
         let samples = solve(&probes)?;
+        bridge_noise &= samples.iter().all(negligible);
         debug_assert_eq!(samples.len(), probes.len());
         let (groups, _) = samples.as_chunks::<4>();
         for ((left, right), &[quarter, mid, nearby, three_quarters]) in
@@ -917,6 +918,17 @@ fn phase_batch<const N: usize, T: Copy>(
             // A steep flank can be adjacent to a nearly symmetric
             // interval spanning the peak. Probe both children again.
             if (0..N).any(|i| {
+                // A half turn through the origin cannot be resolved by
+                // subdivision. Stop only when every probe of this mode
+                // is far inside unity. Preserve the separate fallback
+                // for reciprocal bridges with no resolved signal at all.
+                if !bridge_noise
+                    && [left, quarter, mid, nearby, three_quarters, right]
+                        .iter()
+                        .all(|p| p.gains[i].abs() < 1e-6)
+                {
+                    return false;
+                }
                 needs_refinement(
                     left.gains[i],
                     quarter.gains[i],
@@ -1119,7 +1131,16 @@ impl StabilityTrace {
             Some(mag),
             Some(phase),
             unity,
-            pm.map(|raw| Self::margin(raw, self.phase_origin.or(previous_origin))),
+            pm.map(|raw| {
+                let margin = Self::margin(raw, self.phase_origin.or(previous_origin));
+                // Crossing outward reverses the orientation of
+                // the angular distance to the negative real axis.
+                if mag > last_mag {
+                    -margin
+                } else {
+                    margin
+                }
+            }),
             crossing,
             gm,
         ])
@@ -1254,7 +1275,7 @@ fn unity_crossings_on_both_sides_of_an_exact_notch() -> Result<()> {
     trace.sample(1., Complex64::new(0., -2.))?;
     let falling = trace.sample(4., Complex64::default())?;
     let rising = trace.sample(16., Complex64::new(0., 2.))?;
-    for (row, hz, pm) in [(falling, 2., 90.), (rising, 8., -90.)] {
+    for (row, hz, pm) in [(falling, 2., 90.), (rising, 8., 90.)] {
         assert!((row[4].unwrap() - hz).abs() < 1e-14);
         assert_eq!(row[5..], [Some(pm), None, None]);
     }

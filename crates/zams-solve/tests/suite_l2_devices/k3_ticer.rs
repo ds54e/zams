@@ -1,3 +1,5 @@
+#[path = "../support/libm.rs"]
+mod libm;
 use zams_solve::ticer::{reduce, Branch, Edge};
 use zams_solve::Complex64;
 
@@ -181,8 +183,7 @@ fn large_rc_ladders_match_uncached_reductions() {
     // glibc 2.34 rounds this 1 kHz row norm one ULP lower. That
     // changes the relative error bits, but never the exported network.
     // Probe the host libm at runtime and pin both baselines from 36573f10.
-    let norm = std::hint::black_box(0.0028029660925818277_f64).hypot(3.31841452023137e-7);
-    let legacy = usize::from(norm == 0.0028029661122250813);
+    let legacy = usize::from(libm::legacy_hypot());
     for (nodes, eliminated, edge_hash, hashes) in [
         (
             50_000,

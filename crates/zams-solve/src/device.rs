@@ -514,15 +514,41 @@ struct DepletionCurve {
 }
 
 fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve {
+    depletion_curve_math::<false>(v, c0, m, pb, fc)
+}
+
+fn depletion_curve_math<const MOS: bool>(
+    v: f64,
+    c0: f64,
+    m: f64,
+    pb: f64,
+    fc: f64,
+) -> DepletionCurve {
+    let log1p = |x: f64| {
+        if MOS {
+            crate::detmath::log1p(x)
+        } else {
+            x.ln_1p()
+        }
+    };
+    let expm1 = |x: f64| {
+        if MOS {
+            crate::detmath::expm1(x)
+        } else {
+            x.exp_m1()
+        }
+    };
+    let logarithm = |x: f64| if MOS { crate::detmath::log(x) } else { x.ln() };
+    let exp = |x: f64| if MOS { crate::detmath::exp(x) } else { x.exp() };
     let knee = fc * pb;
     let u = v.min(knee);
     let ratio = -u / pb;
     let log = if v > knee {
-        (-fc).ln_1p()
+        log1p(-fc)
     } else if ratio.is_infinite() {
-        (-u).ln() - pb.ln()
+        logarithm(-u) - logarithm(pb)
     } else {
-        ratio.ln_1p()
+        log1p(ratio)
     };
     if m == 0. || v == 0. {
         return DepletionCurve {
@@ -532,13 +558,13 @@ fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve 
         };
     }
     let exponent = -m * log;
-    let mut c = c0 * exponent.exp();
+    let mut c = c0 * exp(exponent);
     if !c.is_normal() {
-        c = (c0.ln() + exponent).exp();
+        c = exp(logarithm(c0) + exponent);
     }
     let power = 1. - m;
     let z = power * log;
-    let integral = if z == 0. { log } else { z.exp_m1() / power };
+    let integral = if z == 0. { log } else { expm1(z) / power };
     let mut q = -c0 * (pb * integral);
     if u != 0. && !q.is_normal() {
         // Compute the scale and power together when their product is
@@ -547,12 +573,16 @@ fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve 
             c0 * u
         } else {
             let log_integral = if z == 0. {
-                log.abs().ln()
+                logarithm(log.abs())
             } else {
-                let log_numerator = if z > 700. { z } else { z.exp_m1().abs().ln() };
-                log_numerator - power.abs().ln()
+                let log_numerator = if z > 700. {
+                    z
+                } else {
+                    logarithm(expm1(z).abs())
+                };
+                log_numerator - logarithm(power.abs())
             };
-            (c0.ln() + pb.ln() + log_integral).exp().copysign(u)
+            exp(logarithm(c0) + logarithm(pb) + log_integral).copysign(u)
         };
     }
     let at_bias = if v <= knee {
@@ -561,7 +591,9 @@ fn depletion_curve(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> DepletionCurve 
         let d = v - knee;
         let mut delta = c * (m * (d / pb) / (1. - fc));
         if !delta.is_normal() {
-            delta = (c0.ln() + exponent + m.ln() + d.ln() - pb.ln() - (-fc).ln_1p()).exp();
+            delta = exp(logarithm(c0) + exponent + logarithm(m) + logarithm(d)
+                - logarithm(pb)
+                - log1p(-fc));
         }
         (q + d * (c + 0.5 * delta), c + delta)
     };

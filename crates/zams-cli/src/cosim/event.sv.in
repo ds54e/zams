@@ -52,7 +52,7 @@ module zams_cosim_harness;
         `ifdef ZAMS_VPI
         forever begin
             tick = $time / quantum_fs;
-            #0;
+            @OPEN_DELAY@
             @PRE_CAPTURE@
             $zams_vpi_open;
             @REAL_DELIVER@@REAL_SETTLE@
@@ -82,7 +82,7 @@ module zams_cosim_harness;
         forever begin
             tick = $time / quantum_fs;
             changes = 0;
-            #0;
+            @OPEN_DELAY@
             $display("\nZAMS_COSIM %0d", tick);
             $fflush();
             if ($fscanf(stdin_fd, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)

@@ -218,6 +218,9 @@ fn finish_key(
         g.hash_definition(&mut layout, &mut params)?;
     }
     policy.encode(|word| params.word(word));
+    if config.spd_ldlt {
+        params.word(crate::sparse_lu::ldl::FINGERPRINT);
+    }
     params.words(&[
         config.method as u64,
         config.sparse_lu_mode as u64,

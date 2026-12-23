@@ -126,15 +126,25 @@ impl Point<'_> {
         if self.corner.flags["--analysis"] == "dc" {
             deck.set_dc_start()?;
         }
-        if self.corner.flags["--analysis"] == "tran" {
-            crate::soa::check_assertions(&deck)?;
-        }
+        // Preserve the scalar values for statistics, individual specs and
+        // the high-sigma pilot even when a mandatory monitor fails.
+        let status = if self.corner.flags["--analysis"] == "tran" {
+            match crate::soa::assess(&deck, false)?.1 {
+                crate::soa::Verdict::Pass => TrialStatus::Ok,
+                crate::soa::Verdict::Violated => TrialStatus::AssertionViolated,
+                crate::soa::Verdict::Unknown => TrialStatus::AssertionUnknown,
+            }
+        } else {
+            TrialStatus::Ok
+        };
         let request = &self.request;
         let labels = request.labels(&deck);
         let circuit = deck.circuit()?;
         circuit.set_osdi_workers(1);
         if self.corner.flags.contains_key("--threshold") {
-            return self.timing(&deck, circuit);
+            let mut trial = self.timing(&deck, circuit)?;
+            trial.status = status;
+            return Ok(trial);
         }
         let bound = request.bind(&deck, &circuit)?;
         // Loading, elaboration and binding errors above are fatal. Only the
@@ -162,7 +172,7 @@ impl Point<'_> {
             bits[i] = value.unwrap_or(f64::NAN).to_bits();
         }
         Ok(Trial {
-            status: TrialStatus::Ok,
+            status,
             metric_bits: bits,
         })
     }
@@ -520,16 +530,17 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     }
     let mut ledger = Campaign::open(&dir, &fp, &fingerprints, resume)?;
     solve(&mut ledger, &points, &fp.metric_names, runs, threads)?;
-    let (csv, json, reason) = if high {
+    let reports = if high {
         report::high_sigma(ledger.reader(), &points, &fp, runs, &specs, &limits)?
     } else {
-        let (csv, json) =
-            report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
-        (csv, json, None)
+        report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?
     };
-    ledger.publish_reports(&csv, &json)?;
+    ledger.publish_reports(&reports.csv, &reports.json)?;
     ledger.close()?;
-    if let Some(reason) = reason {
+    if reports.assertion_failed {
+        return Err("campaign .assert violated or UNKNOWN (see report.json)".into());
+    }
+    if let Some(reason) = reports.inconclusive {
         return Err(format!("inconclusive: {reason}").into());
     }
     Ok(())

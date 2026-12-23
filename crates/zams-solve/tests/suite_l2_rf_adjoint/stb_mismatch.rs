@@ -127,8 +127,14 @@ Rp p 0 1",
     let r = run(1)?;
     assert_eq!(bits(&r), bits(&run(20)?));
     assert_eq!(r.points[0].return_ratio, Z::default());
-    close(r.unity_gain_hz.unwrap().value, (2. - 3_f64.sqrt()) / TAU);
-    close(r.phase_margin_deg.unwrap().value, 240.);
+    let w = 2. - 3_f64.sqrt();
+    close(r.unity_gain_hz.unwrap().value, w / TAU);
+    // The first crossing is outward at +60 degrees. Differentiate
+    // 180 - arg(T), including the motion of the crossing with Ga.
+    let pm = r.phase_margin_deg.unwrap();
+    close(pm.value, 120.);
+    let slope = 1. / (4. * w) - w / (2. * (1. - w * w));
+    close(pm.derivatives[0], slope.to_degrees());
     assert!(r.phase_crossing_hz.is_none());
     Ok(())
 }

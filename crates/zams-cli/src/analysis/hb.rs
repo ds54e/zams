@@ -560,7 +560,12 @@ fn spectrum(
         .map(|(h, block)| differential(block, p, n) * if h == 0 { 1. } else { 2. })
         .collect();
     let ac_peak = bins[1..].iter().map(|z| z.abs()).fold(0., f64::max);
-    let spectrum = Spectrum::from_bins(label, hb.frequency_hz, bins, ac_peak)?;
+    // A repeating PWL can occupy only multiples of the requested grid.
+    // Preserve its nonzero bins even when THD relative to bin one is undefined.
+    let spectrum = Spectrum::projected(label, hb.frequency_hz, bins, ac_peak)?;
+    if summary {
+        spectrum.require_thd()?;
+    }
     if let Some(output) = output {
         write_spectrum(
             output,

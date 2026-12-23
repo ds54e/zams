@@ -6,6 +6,7 @@ pub(crate) struct Summary<'a> {
     /// Preserve the original array (including full-precision values) for PVT.
     pub runs: Option<&'a str>,
     pub points: usize,
+    pub assertion_failure: Option<(bool, String)>,
 }
 
 pub(crate) fn read<'a>(
@@ -17,11 +18,32 @@ pub(crate) fn read<'a>(
     let mut summary = Summary {
         runs: None,
         points: 1,
+        assertion_failure: None,
     };
     let mut field = |key: &str, j: &mut Json<'_>| match key {
         "schema_version" => j.schema_version(&[1]).map(drop),
         "protocol_version" => Err("unexpected protocol_version in sim summary".into()),
         "measurements" => measurements(j),
+        "assertion_failure" => {
+            let mut violated = false;
+            let mut soa = None;
+            j.object(|key, j| {
+                match key {
+                    "resolved" => violated = j.boolean()?,
+                    "soa" => {
+                        let start = j.rest();
+                        j.skip_value(8)?;
+                        soa = Some(start[..start.len() - j.rest().len()].trim_end().to_owned());
+                    }
+                    _ => j.skip_value(8)?,
+                }
+                Ok(())
+            })?;
+            if violated || summary.assertion_failure.is_none() {
+                summary.assertion_failure = Some((violated, soa.ok_or("missing SOA evidence")?));
+            }
+            Ok(())
+        }
         "runs" => Err("unexpected nested runs in sim summary".into()),
         _ => j.skip_value(64),
     };

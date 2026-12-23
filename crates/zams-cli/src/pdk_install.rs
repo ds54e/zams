@@ -55,7 +55,7 @@ fn check_digest(value: &str) -> Result<()> {
     Ok(())
 }
 
-// VBIC is optional in version 1 archives. Keep accepting MOS-only releases.
+// Version 1 archives can also contain optional engines.
 const REQUIRED: [&str; 3] = ["bsim4_ecl.osdi", "psp103.osdi", "bsim3v3.osdi"];
 const VBIC: &str = "vbic_1p3.osdi";
 fn engine_file(name: &str) -> bool {
@@ -290,9 +290,13 @@ impl Drop for Stage {
 
 fn run_tool(command: &mut Command) -> Result<Vec<u8>> {
     let tool = command.get_program().to_string_lossy().into_owned();
-    let output = command
-        .output()
-        .map_err(|e| format!("cannot run {tool}: {e}"))?;
+    let output = command.output().map_err(|e| {
+        if tool == "gpgv" && e.kind() == io::ErrorKind::NotFound {
+            "GPGV_MISSING: signed installation requires gpgv".to_string()
+        } else {
+            format!("cannot run {tool}: {e}")
+        }
+    })?;
     if !output.status.success() {
         return Err(format!(
             "{tool} failed ({}): {}",
@@ -359,6 +363,23 @@ fn extract(stage: &Path) -> Result<PathBuf> {
 }
 
 impl OsdiBundleEntry {
+    // Signed releases have a closed payload and per-file license policy.
+    // The v1 schema used by digest installs and doctor permits absent metadata.
+    fn check_release_license(&self) -> Result<()> {
+        let basename = self.name.as_str();
+        let required = match basename {
+            "bsim4_ecl.osdi" => "ECL-2.0",
+            "bsim3v3.osdi" => "LicenseRef-BSIM3v3",
+            "psp103.osdi" => "LicenseRef-Si2-CMC",
+            "LICENSE" | "NOTICE" => "LicenseRef-Bundle",
+            _ => return Err(format!("OSDI_LICENSE: no approved license for {basename}").into()),
+        };
+        if self.license.as_deref() != Some(required) {
+            return Err(format!("OSDI_LICENSE: {basename} requires {required}").into());
+        }
+        Ok(())
+    }
+
     fn model_alias(&self) -> Option<PathBuf> {
         let alias = Path::new("osdi").join(&self.name);
         (self.path != alias && engine_file(&self.name)).then_some(alias)
@@ -372,6 +393,32 @@ impl OsdiBundleEntry {
         }
         if sha256_file(path)? != self.sha256 {
             return Err(format!("SHA-256 mismatch for {}", path.display()).into());
+        }
+        if matches!(self.name.as_str(), "LICENSE" | "NOTICE") {
+            let text = fs::read_to_string(path).at(path)?;
+            // Keep token boundaries in sync with build_osdi_archive.py.
+            let separator = |c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
+            };
+            if text.trim_matches(separator).is_empty()
+                || text.contains('\0')
+                || text.split(separator).any(|word| {
+                    let Some(rest) = word.strip_prefix('.') else {
+                        return false;
+                    };
+                    let key = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap();
+                    key.eq_ignore_ascii_case("model") || key.eq_ignore_ascii_case("lib")
+                })
+            {
+                return Err(
+                    format!("OSDI_LICENSE: empty or prohibited card in {}", self.name).into(),
+                );
+            }
         }
         Ok(())
     }
@@ -719,7 +766,10 @@ fn repair_generation(dest: &Path, digest: &str, payload: &Path) -> Result<()> {
 
 enum InstallMode<'a> {
     DataOnly,
-    Native { cache: Option<&'a Path> },
+    Native {
+        cache: Option<&'a Path>,
+        signed: Option<&'a SignedRelease>,
+    },
 }
 
 fn install(
@@ -739,10 +789,35 @@ fn install(
 
     let payload = extract(&stage.0)?;
     let manifest = verify_bundle(&payload, Layout::Archive)?;
-    if let InstallMode::Native { cache } = mode {
+    if let InstallMode::Native { cache, signed } = mode {
+        if let Some(release) = signed {
+            for entry in &manifest.entries {
+                entry.check_release_license()?;
+            }
+            let version = manifest
+                .version
+                .as_deref()
+                .ok_or("missing signed version")?;
+            if release.name != format!("zams-osdi-bundle-{version}-{}.tar.gz", manifest.target)
+                || manifest.entries.len() != 5
+            {
+                return Err(
+                    "OSDI_RELEASE_MISMATCH: signed filename does not match manifest".into(),
+                );
+            }
+        }
         probe_bundle(&payload, &manifest)?;
         if let Some(cache) = cache {
-            if let Err(e) = cache_archive(&archive, cache, &digest) {
+            if let Some(release) = signed {
+                cache_archive(&archive, cache, &digest)?;
+                for suffix in ["sums", "sig"] {
+                    cache_archive(
+                        &release.stage.0.join(suffix),
+                        cache,
+                        &format!("{}.{suffix}", release.name),
+                    )?;
+                }
+            } else if let Err(e) = cache_archive(&archive, cache, &digest) {
                 let _ = writeln!(
                     std::io::stderr(),
                     "zams: warning: cannot cache archive in {}: {e}",
@@ -849,7 +924,11 @@ fn download(url: &str, archive: &Path) -> Result<()> {
     Ok(())
 }
 
+mod signed;
+use signed::SignedRelease;
+
 fn install_from_args(args: &[&str]) -> Result<PathBuf> {
+    let (mut sums, mut sig) = (None, None);
     let (mut archive, mut url, mut digest, mut dest) = (None, None, None, None);
     let (mut cache, mut offline) = (None, false);
     let mut args = args.iter().copied();
@@ -858,6 +937,8 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
             "--from-archive" => &mut archive,
             "--url" => &mut url,
             "--sha256" => &mut digest,
+            "--sums" => &mut sums,
+            "--sig" => &mut sig,
             "--dest" => &mut dest,
             "--cache-dir" => &mut cache,
             "--offline" if !offline => {
@@ -874,14 +955,33 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
             return Err(format!("duplicate install option {flag}").into());
         }
     }
-    let digest = digest.ok_or("archive install requires --sha256 HEX")?;
-    check_digest(digest)?;
     let paths = ZamsPaths::from_env()?;
     let dest = paths.install_root(dest.map(Path::new))?;
     let cache = paths
         .cache_dir(cache.map(Path::new))
         .map(|dir| dir.join("archives"));
+    let signed = match (sums, sig, digest) {
+        (None, None, Some(_)) => None,
+        (Some(s), Some(t), None) => Some(SignedRelease::verify(
+            &dest,
+            archive.or(url),
+            Some((s, t)),
+            None,
+        )?),
+        (None, None, None) if offline => Some(SignedRelease::verify(
+            &dest,
+            archive.or(url),
+            None,
+            cache.as_deref().ok(),
+        )?),
+        _ => return Err("archive install requires --sha256 HEX or --sums FILE --sig FILE".into()),
+    };
+    let digest = digest
+        .or_else(|| signed.as_ref().map(|s| s.digest.as_str()))
+        .unwrap();
+    check_digest(digest)?;
     let save = InstallMode::Native {
+        signed: signed.as_ref(),
         cache: cache.as_deref().ok(),
     };
     match (archive.map(Path::new), url) {
@@ -896,7 +996,10 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
             install(
                 &dest,
                 digest,
-                InstallMode::Native { cache: None },
+                InstallMode::Native {
+                    cache: None,
+                    signed: signed.as_ref(),
+                },
                 |archive| {
                     copy_archive(&cached, archive)
                         .map_err(|e| format!("offline cache {}: {e}", cached.display()).into())

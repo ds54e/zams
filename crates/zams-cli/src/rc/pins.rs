@@ -175,7 +175,7 @@ impl Network {
             }
             kind => kind,
         };
-        for (raw, &id) in &self.names {
+        for (raw, id) in self.names.iter() {
             let kind = classify(raw, id);
             let flat = match literal(raw, divider) {
                 Cow::Borrowed(_) if kind == Mapping::Raw => continue,

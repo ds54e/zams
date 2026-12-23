@@ -12,6 +12,7 @@ use crate::{
 };
 mod compact;
 mod helix;
+pub(crate) mod ldl;
 mod ordering;
 mod panel;
 mod solve_plan;

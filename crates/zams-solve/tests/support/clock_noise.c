@@ -63,7 +63,9 @@ static void set_noise(OsdiDescriptor *d) {
     d->noise_sources = src;
     d->noise_source_type = types;
     d->load_noise = noise;
+#ifndef NO_POWER_PARAMS
     d->load_noise_params = noise_params;
+#endif
 }
 #define MOCK_NOISE
 #include "descriptor.h"

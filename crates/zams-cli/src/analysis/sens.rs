@@ -24,8 +24,14 @@ fn schedule(value: &str) -> Result<CheckpointSchedule> {
 
 fn transient_request(flags: &Flags) -> Result<Option<Transient<'_>>> {
     let expr = flags.get("--probe").map(String::as_str);
+    if flags.get("--analysis").is_some_and(|a| a == "noise") {
+        if flags.contains_key("--checkpoints") {
+            return Err("--checkpoints requires transient sensitivity".into());
+        }
+        return Ok(None);
+    }
     if flags.get("--analysis").is_some_and(|a| a != "tran") {
-        return Err("sens --analysis requires tran".into());
+        return Err("sens --analysis requires tran or noise".into());
     }
     let mut budget = flags.get("--checkpoints").map(String::as_str);
     let Some(args) = expr.and_then(|s| s.trim().strip_prefix("tran(")) else {
@@ -101,6 +107,18 @@ pub(crate) fn solve(
     workers: usize,
     ac: bool,
 ) -> Result<zams_solve::SensitivityTable> {
+    if flags.get("--analysis").is_some_and(|a| a == "noise") {
+        let grid = lti::prepare_sweep(deck, "noise", flags)?;
+        let output = if let Some(expr) = flags.get("--probe") {
+            deck.resolve_pair(expr, c)?
+        } else {
+            deck.noise
+                .as_ref()
+                .ok_or("noise sensitivity requires .noise or --probe")?
+                .resolve_output(c)?
+        };
+        return Ok(c.noise_sensitivity(&grid, output, None, &Backend::Auto)?);
+    }
     let grid = ac
         .then(|| lti::prepare_sweep(deck, "sens", flags))
         .transpose()?;
@@ -125,7 +143,9 @@ pub(super) fn run(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
-    let ac = deck.sens.as_ref().and_then(|s| s.sweep).is_some() || lti::sweep_override(flags);
+    let ac = flags.get("--analysis").is_some_and(|a| a == "noise")
+        || deck.sens.as_ref().and_then(|s| s.sweep).is_some()
+        || lti::sweep_override(flags);
     if let Some(request) = transient_request(flags)? {
         if ac {
             return Err("transient sens cannot be combined with an AC sweep".into());

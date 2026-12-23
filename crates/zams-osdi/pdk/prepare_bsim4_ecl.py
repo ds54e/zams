@@ -1220,12 +1220,17 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
         (tmp / "model.def").write_text("EXPORTS\n" + "".join(f"  {s} DATA\n" for s in symbols) +
                                        "  ZAMS_OSDI_EVAL_BATCH_V1\n")
         command = [os.getenv("CC", "cl.exe"), "/nologo", "/std:c11", "/MD", "/O2",
-                   *flags, "/LD", "/I", tmp, source, "/link", "/DEF:model.def",
+                   *flags, "/LD", "/I", tmp, source, "/link", "/Brepro", "/DEF:model.def",
                    "/OUT:model.osdi"]
     else:
         (tmp / "exports").write_text("{ global: OSDI_*; ZAMS_OSDI_EXPLICIT_RESIDUALS; ZAMS_OSDI_STATELESS_INSTANCE; ZAMS_OSDI_BYPASS_WORDS_V2; ZAMS_OSDI_BYPASS_OFFSET_V2; ZAMS_OSDI_BSIM4_OVERWRITE_V1; ZAMS_OSDI_MX_HOT_V1; ZAMS_OSDI_TIME_INDEPENDENT_CHARGE; ZAMS_OSDI_TIME_INDEPENDENT_STAMP; ZAMS_OSDI_EVAL_BATCH_V1; ZAMS_OSDI_SHARED_SIZE_V1; local: *; };")
+        linker = ["-shared", "-Wl,-z,defs,--version-script=exports"]
+        if platform.system() == "Darwin":
+            names = (tmp / "exports").read_text().split("global:")[1].split("local:")[0]
+            linker = ["-dynamiclib", "-Wl,-no_uuid,-install_name,@rpath/bsim4_ecl.osdi",
+                      *(f"-Wl,-exported_symbol,_{s.strip()}" for s in names.split(";") if s.strip())]
         command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *optimize, *flags,
-                   "-shared", "-fPIC", "-Wl,-z,defs,--version-script=exports", "-I", tmp,
+                   *linker, "-fPIC", "-I", tmp,
                    source, "-lm", "-o", tmp / "model.osdi"]
     subprocess.run(command, cwd=tmp, check=True)
     (tmp / "model.osdi").replace(output)

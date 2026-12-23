@@ -168,7 +168,7 @@ fn summary_reports_file_errors_as_json() {
 
 // Oracle = (deck body, fault category, physical line, node or device).
 // Each deck has a title on line 1. Unrelated valid cards are deliberate.
-const FAULTS: [(&str, &str, usize, &str); 40] = [
+const FAULTS: [(&str, &str, usize, &str); 41] = [
     ("Vok ok 0 1\nRisland a b 10k", "floating_node", 3, "a"),
     ("Vfloat x y 1", "floating_node", 2, "x"),
     ("V1 in 0 1\nCgate in gate 1p", "floating_node", 3, "gate"),
@@ -219,7 +219,8 @@ const FAULTS: [(&str, &str, usize, &str); 40] = [
         "lshort",
     ),
     ("V1 a 0 2\nVcopy a 0 2", "singular_matrix", 3, "vcopy"),
-    ("Vshort x 0 0\nL2 x 0 2u", "singular_matrix", 3, "l2"),
+    ("Vshort x 0 0\nL2 x 0 2u", "voltage_conflict", 3, "l2"),
+    ("V1 x 0 0\nVshort x 0 0", "singular_matrix", 3, "vshort"),
     (
         "V1 a 0 1\nV2 b 0 2\nVloop b a 1",
         "singular_matrix",
@@ -318,8 +319,9 @@ fn forty_seeded_faults_zero_false_pass_and_located_top_three() {
         }
     }
     eprintln!(
-        "{} / 40 located top-three hits, 0 false passes. Misses {misses:?}",
-        40 - misses.len()
+        "{} / {} located top-three hits, 0 false passes. Misses {misses:?}",
+        FAULTS.len() - misses.len(),
+        FAULTS.len()
     );
     assert!(misses.is_empty(), "{misses:?}");
 }

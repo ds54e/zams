@@ -18,7 +18,7 @@
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
-Zams v0.18.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
+Zams v0.19.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
 The [startup tests](../crates/zams-solve/tests/v0160_ic_osdi_jump.rs) cover
 loaded and capless rings, coupled nodes and latches. If a jump needs local
@@ -210,9 +210,10 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
   libraries can load and may execute unreported hooks during qualification
   or Newton trials. Use only trusted models with independently verified behavior.
 - With `flicker=yes`, clocked transient noise and periodic spectra accept
-  generic OSDI instances whose sources all declare KCL flicker currents
-  with finite power and `0 <= exponent < 2` through `load_noise_params`.
-  Mixed and table descriptors need model-specific support. The pinned
+  independent white and flicker KCL sources in the same OSDI instance.
+  Flicker sources must declare finite power and `0 <= exponent < 2`
+  through `load_noise_params`. Signed flicker power uses its magnitude.
+  Table descriptors need model-specific support. The pinned
   PSP103 and BSIM4 paths retain their existing source order.
 - Driven periodic noise totals default to white sources. Zams warns when
   excluding model flicker. Use `--flicker` or `flicker=yes` on `.pnoise` or
@@ -301,11 +302,11 @@ dependencies.
   it estimates the transition time from the signal swing divided by
   the maximum slew rate. Check convergence against the distributed AC
   response for electrically long traces.
-- Statistical eyes use a fixed clock, 2048 voltage intervals and at least
-  68 complete UIs in a single run. The phase grid holds up to 32 million
-  samples. Added jitter must satisfy `6 RJ + DJ/2 <= UI/2`. Gaussian
-  tails are truncated at six standard deviations. The estimated tails
-  depend on the transitions present in the input recording.
+- Statistical eyes use a fixed clock and 2048 voltage bins. Record at
+  least 68 UIs in one run (32 million phase samples maximum). With
+  `6 RJ + DJ/2 <= UI/2`, integration covers at least ±12σ. Explicit
+  BER targets require ≥64 symbol transitions and BER ≥ `1e-15`.
+  Tail estimates depend on the recorded transitions.
 
 ## Liberty and IBIS
 

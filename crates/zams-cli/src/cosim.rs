@@ -181,6 +181,30 @@ impl RealPort {
 }
 
 impl Map {
+    fn logic_label(&self, port: &Port, bit: usize) -> String {
+        // The protocol and node list are LSB first. A packed SV vector's
+        // least significant bit is its right bound, in either direction.
+        // Single-node bindings (including split pads declared [0:0])
+        // retain their scalar names.
+        if port.nodes.len() == 1 {
+            return port.name.clone();
+        }
+        let bounds = self
+            .design
+            .get()
+            .map_or(&self.controller_ranges, |d| &d.ports.ranges);
+        if let Some(&(left, right)) = bounds.get(&port.name) {
+            let index = if left < right {
+                right - bit as i128
+            } else {
+                right + bit as i128
+            };
+            format!("{}[{index}]", port.name)
+        } else {
+            format!("{}[{bit}]", port.name)
+        }
+    }
+
     fn peer_offer(&self, quantum: Tick) -> String {
         let logic = |ports: &[Port]| {
             ports
@@ -396,7 +420,17 @@ fn harness(
         "watched"
     };
     let split_only = |sv| if map.io.is_empty() { "" } else { sv };
+    let early_real = map.design.get().is_some_and(|d| d.early_real);
     template
+        .replace(
+            "@OPEN_DELAY@",
+            if early_real {
+                "if (tick != 0) #0;"
+            } else {
+                "#0;"
+            },
+        )
+        .replace("@EARLY_REAL@", if early_real { "1" } else { "0" })
         .replace(
             "@DPI_BEFORE@",
             split_only("before_reply = drives; pre_nba = ~pre_nba;"),
@@ -637,11 +671,7 @@ impl<'a> Circuit<'a> {
             pads.push((group, pad));
             transfers.push(port.electrical.transfer);
             parameters.push((&port.electrical, dd, ss, differential));
-            labels.push(if port.nodes.len() == 1 {
-                port.name.clone()
-            } else {
-                format!("{}[{bit}]", port.name)
-            });
+            labels.push(map.logic_label(port, bit));
         }
         let mut voltages = Vec::new();
         for label in &map.probes {
@@ -1570,6 +1600,13 @@ fn sv_files(flags: &Flags, include_dirs: &[PathBuf]) -> Result<filelist::FileLis
     Ok(project)
 }
 
+struct SvDesign {
+    early_real: bool,
+    sources: Vec<PathBuf>,
+    include_args: Vec<std::ffi::OsString>,
+    ports: ports::Validated,
+}
+
 fn sv_project(
     flags: &Flags,
     include_dirs: &[PathBuf],
@@ -1754,6 +1791,14 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
         .find_map(|(_, deck)| deck.tran)
         .ok_or("cosim requires a transient stop time")?;
     for (name, deck) in decks {
+        // The standalone SOA replay has no digital drives or rollback
+        // history. It cannot certify the coupled trajectory.
+        if deck.soa.iter().any(|m| m.assertion) {
+            return Err(".assert is unsupported in cosim (including MC trials)".into());
+        }
+        if !deck.soa.is_empty() {
+            return Err(".soa is unsupported in cosim (including MC trials)".into());
+        }
         if deck.uic {
             return Err("cosim requires DC initialization and does not support UIC".into());
         }
@@ -1954,12 +1999,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if !flags.contains_key("--no-wave") {
         session.check_wave_grid()?;
     }
+    // Protect source paths, including nested HDL inputs, before inspecting
+    // port declarations or starting a backend.
+    let mut recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
+    session.prepare_vector_labels(&flags, &include_dirs)?;
     let scalars = if flags.contains_key("--incremental") {
-        incremental::run(&session, &decks, &flags, &include_dirs, profile)?
+        incremental::run(&session, &decks, &flags, &include_dirs, recording)?
     } else {
-        let trial = session.bind(&decks, &flags, save.is_some(), 0)?;
-        let mut recording =
-            CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
+        let trial = session.bind(&decks, &flags, recording.save.is_some(), 0)?;
         let runner = session.prepare_sv(&flags, &include_dirs)?;
         session.run(&runner, trial, Some(&mut recording))?
     };
@@ -1985,14 +2032,29 @@ impl Clock {
     pub(crate) fn from_flags(flags: &Flags) -> Result<Self> {
         controller::validate(flags)?;
         let quantum = Tick::parse(flags.get("--tick").map_or("1ps", String::as_str))?;
-        let vpi = match flags.get("--sync").map(String::as_str).unwrap_or("sv") {
+        // V3 controllers have their own framed transport, with no SV ACK
+        // delay. Legacy --sv-backend cmd wrappers still run the SV harness.
+        let framed = controller::requested(flags);
+        let default_sync = if quantum == Tick::Fs1
+            && !framed
+            && (flags.contains_key("--sv") || flags.contains_key("-f"))
+        {
+            "auto"
+        } else {
+            "sv"
+        };
+        let vpi = match flags
+            .get("--sync")
+            .map(String::as_str)
+            .unwrap_or(default_sync)
+        {
+            "auto" | "vpi" if framed => false,
             "sv" => false,
             sync @ ("auto" | "vpi") => {
-                let controller = controller::requested(flags)
-                    || (!flags.contains_key("--sv")
-                        && !flags.contains_key("-f")
-                        && !flags.contains_key("--sv-backend")
-                        && !flags.contains_key("--digital-backend"));
+                let controller = !flags.contains_key("--sv")
+                    && !flags.contains_key("-f")
+                    && !flags.contains_key("--sv-backend")
+                    && !flags.contains_key("--digital-backend");
                 let pipe_only = controller
                     || matches!(
                         Backend::select(flags)?,
@@ -2018,7 +2080,7 @@ impl Clock {
             }
             _ => return Err("--sync requires sv, vpi or auto".into()),
         };
-        if quantum == Tick::Fs1 && !vpi {
+        if quantum == Tick::Fs1 && !vpi && !framed {
             return Err("--tick 1fs requires --sync vpi or auto with VPI support. The --sync sv ACK delay races the next exchange in the IEEE 1800 Active region".into());
         }
         Ok(Self { quantum, vpi })
@@ -2168,6 +2230,49 @@ impl Session {
         }
     }
 
+    // Bind probes to the same preprocessed declarations as the harness,
+    // including the nominal validation pass before the first MC trial.
+    pub(crate) fn prepare_vector_labels(&self, flags: &Flags, includes: &[PathBuf]) -> Result<()> {
+        if self.map.controller.is_none()
+            && self
+                .map
+                .d2a
+                .iter()
+                .chain(&self.map.a2d)
+                .any(|p| p.nodes.len() > 1)
+        {
+            self.inspect_sv(flags, includes)?;
+        }
+        Ok(())
+    }
+
+    fn inspect_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<&SvDesign> {
+        if let Some(design) = self.map.design.get() {
+            return Ok(design);
+        }
+        let backend = Backend::select(flags)?;
+        let top = flags.get("--top").ok_or("missing --top")?;
+        map::identifier(top)?;
+        let (project, include_args) = sv_project(flags, include_dirs, &backend)?;
+        let ports = ports::validate(&project.sources, top, &self.map, &backend, &include_args)?;
+        // Xezim and Verilator run real-sensitive processes on their first
+        // settle. Icarus needs a delta to arm the DUT before changing the word.
+        let early_real = matches!(
+            backend,
+            Backend::Sv(DigitalBackend::Xezim(_)) | Backend::Verilator(_)
+        ) && self
+            .map
+            .packed_senses()
+            .iter()
+            .any(|p| ports.real.contains(&p.port));
+        Ok(self.map.design.get_or_init(|| SvDesign {
+            early_real,
+            sources: project.sources,
+            include_args,
+            ports,
+        }))
+    }
+
     pub(crate) fn prepare_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<PreparedSv> {
         let Self {
             ref map,
@@ -2183,20 +2288,22 @@ impl Session {
         }
         let backend = Backend::select(flags)?;
         let top = required("--top")?;
-        map::identifier(top)?;
-        let (mut project, include_args) = sv_project(flags, include_dirs, &backend)?;
+        let design = self.inspect_sv(flags, include_dirs)?;
+        let include_args = design.include_args.clone();
+        let mut files = design.sources.clone();
         let ports::Validated {
             check_timescales,
             lowered,
             real,
-        } = ports::validate(&project.sources, top, map, &backend, &include_args)?;
+            ..
+        } = &design.ports;
         let verilator = matches!(backend, Backend::Verilator(_));
         let template = if verilator {
             include_str!("cosim/dpi_harness.sv.in")
         } else {
             mode.template()
         };
-        let mut sv = harness(map, top, &real, stop, template, quantum, period);
+        let mut sv = harness(map, top, real, stop, template, quantum, period);
         if verilator && map.udn != 0 {
             // DPI requests arrive after initial combinational evaluation.
             // Verilator has no inactive #0 region.
@@ -2268,9 +2375,9 @@ impl Session {
         let dut = dir.0.join("dut.sv");
         if let Some((index, text)) = lowered {
             fs::write(&dut, text)?;
-            project.sources[index] = dut;
+            files[*index] = dut;
         }
-        sources.extend(project.sources.iter().map(PathBuf::as_path));
+        sources.extend(files.iter().map(PathBuf::as_path));
         sources.push(&wrapper);
         let harness_top = "zams_cosim_harness";
         let backend = match backend {
@@ -2286,7 +2393,7 @@ impl Session {
             &sources,
             Some(BoundaryRun::Harness {
                 stop_fs: self.stop_fs(),
-                check_timescales,
+                check_timescales: check_timescales.clone(),
                 include_args,
                 vpi,
             }),

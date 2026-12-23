@@ -107,7 +107,8 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 Use `zams wave eye link.zwf --probe out --ui 40p --mode statistical --target-ber 0.001`
 for an NRZ recording. Add `--modulation pam4` for three adjacent eyes.
 Select a single run and set `--phase` to the symbol boundary in seconds.
-The middle threshold defaults to mid-swing or zero for differential data.
+Statistical mode recovers phase at mid-swing or zero for differential data.
+Use `--threshold` to change the middle decision level independently.
 PAM4 assumes equally spaced rails. Check that centers half a UI after
 each boundary decode correctly before interpreting the result.
 

@@ -28,6 +28,20 @@ impl CircuitBuilder {
             if k.abs() > 1. {
                 return Err(invalid("RANGE", "coupling coefficient must be in [-1, 1]"));
             }
+            if k.abs() == 1. {
+                let pins = |row| {
+                    self.inductors
+                        .iter()
+                        .find(|x| x.2 == row)
+                        .map(|&(p, n, ..)| (p.min(n), p.max(n)))
+                };
+                if pins(a).is_some() && pins(a) == pins(b) {
+                    return Err(invalid(
+                        "SINGULAR",
+                        "singular parallel winding inductance matrix",
+                    ));
+                }
+            }
             if a == b {
                 return Err(invalid("SELF", "self-coupling of an inductor"));
             }

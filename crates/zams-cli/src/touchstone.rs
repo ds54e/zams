@@ -283,6 +283,15 @@ impl Cache {
 }
 
 impl Bound {
+    // All points in a draw share the fit cache. A changed impedance,
+    // port order or Touchstone payload cannot be a fixed HB coefficient.
+    pub fn same_network(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.pins == other.pins
+            && self.network.references == other.network.references
+            && Arc::ptr_eq(&self.network.model, &other.network.model)
+    }
+
     pub fn stamp(
         &self,
         builder: &mut CircuitBuilder,
@@ -296,6 +305,7 @@ impl Bound {
             .zip(&self.network.references)
             .map(|([p, n], &r)| (builder.node(p), builder.node(n), r))
             .collect::<Vec<_>>();
+        builder.record_nport(&self.name, &self.origin);
         crate::rf::stamp_channel(
             builder,
             ports,

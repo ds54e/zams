@@ -81,7 +81,11 @@ const P5: f64 = 4.13813679705723846039e-08; /* 0x3E663769, 0x72BEA4D0 */
 ///
 /// Calculate the exponential of `x`, that is, *e* raised to the power `x`
 /// (where *e* is the base of the natural system of logarithms, approximately 2.71828).
-pub fn exp(mut x: f64) -> f64 {
+pub fn exp<const COMPENSATE: bool>(x: f64) -> f64 {
+    kernel::<COMPENSATE, false>(x)
+}
+
+pub(super) fn kernel<const COMPENSATE: bool, const MINUS_ONE: bool>(mut x: f64) -> f64 {
     let x1p1023 = f64::from_bits(0x7fe0000000000000); // 0x1p1023 === 2 ^ 1023
 
     let hi: f64;
@@ -109,7 +113,7 @@ pub fn exp(mut x: f64) -> f64 {
             return x;
         }
         if x < -745.13321910194110842 {
-            return 0.0;
+            return if MINUS_ONE { -1. } else { 0. };
         }
     }
 
@@ -131,12 +135,38 @@ pub fn exp(mut x: f64) -> f64 {
         hi = x;
         lo = 0.;
     } else {
-        return 1. + x;
+        return if MINUS_ONE { x } else { 1. + x };
     }
 
     /* x is now in primary range */
     xx = x * x;
     c = x - xx * (P1 + xx * (P2 + xx * (P3 + xx * (P4 + xx * P5))));
-    y = 1. + (x * c / (2. - c) - lo + hi);
-    if k == 0 { y } else { scalbn(y, k) }
+    let remainder = x * c / (2. - c) - lo;
+    y = if COMPENSATE {
+        // Recover the low part of leading + hi before adding the
+        // nonlinear remainder. For expm1 subtract 2^-k before rounding.
+        // Above k=53 the subtraction belongs in the low part instead.
+        let (leading, remainder) = if MINUS_ONE {
+            if k < -53 {
+                return scalbn(1. + (hi + remainder), k) - 1.;
+            }
+            let unit = scalbn(1., -k);
+            if k <= 53 {
+                (1. - unit, remainder)
+            } else {
+                (1., remainder - unit)
+            }
+        } else {
+            (1., remainder)
+        };
+        let base = leading + hi;
+        base + ((hi - (base - leading)) + remainder)
+    } else {
+        // Preserve the published preload library's evaluation order.
+        1. + (remainder + hi)
+    };
+    if k == 0 {
+        return y;
+    }
+    scalbn(y, k)
 }

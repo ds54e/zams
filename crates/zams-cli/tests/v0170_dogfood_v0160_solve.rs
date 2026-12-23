@@ -108,13 +108,17 @@ L1 a 0 1m
 L2 a 0 2m
 .ac lin 2 0 1k
 .end";
-    for (probe, dc, re, im) in [
-        ("v(a)", 0., 0., TAU * 2. / 3.),
-        ("i(l1)", 1., 2. / 3., 0.),
-        ("i(l2)", 0., 1. / 3., 0.),
+    // With no trapped flux, L1*i1 = L2*i2 and i1 + i2 = 1 A.
+    // The zero-frequency sample must agree with the DC operating point
+    // and the limit of the AC solution, including after a cache hit.
+    for (probe, re, im) in [
+        ("v(a)", 0., TAU * 2. / 3.),
+        ("i(l1)", 2. / 3., 0.),
+        ("i(l2)", 1. / 3., 0.),
     ] {
         let p = rows(&run(grounded, &["ac", "--probe", probe], true).0);
-        close(p[0][1], dc, 1e-14);
+        close(p[0][1], re, 1e-14);
+        close(p[0][2], 0., 1e-14);
         close(p[1][1], re, 1e-14);
         close(p[1][2], im, 1e-14);
     }

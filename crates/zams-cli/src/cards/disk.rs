@@ -5,8 +5,8 @@ use super::*;
 use crate::compile::digest;
 use std::io::Write;
 
-// v10 preserves PDK variables and replays control commands from the verified source.
-const SCHEMA: &[u8] = b"zams-spice-cards-v10";
+// v12 spans contain only plain literals with native unit spellings.
+const SCHEMA: &[u8] = b"zams-spice-cards-v12";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -425,6 +425,14 @@ impl ParsedCards {
         for (index, action) in &self.actions {
             out.number(*index);
             match action {
+                Action::RcRun {
+                    first, start, end, ..
+                } => {
+                    out.number(3);
+                    out.number(first.line);
+                    out.number(*start);
+                    out.number(*end);
+                }
                 Action::Include(edge) => {
                     out.number(0);
                     out.number(edge.origin.line);
@@ -523,6 +531,18 @@ impl ParsedCards {
                             .ok()?;
                     Action::Control(block, guarded)
                 }
+                3 => {
+                    let first = origin(input.number()?)?;
+                    let start = input.number()?;
+                    let end = input.number()?;
+                    src.get(start..end)?;
+                    Action::RcRun {
+                        first,
+                        src: src.clone(),
+                        start,
+                        end,
+                    }
+                }
                 _ => return None,
             };
             parsed.actions.push((index, action));
@@ -594,6 +614,32 @@ mod tests {
                 .1;
             Ok((hits, value.to_bits()))
         }
+    }
+
+    #[test]
+    fn rc_run_replays_locations_comments_and_final_continuation() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.pdk.0.join("deck.sp"),
+            "pex\n.include leaf.inc\nX1 in cell",
+        )?;
+        fs::write(
+            fixture.pdk.0.join("leaf.inc"),
+            ".subckt cell in\r\n  R1 in n 1 ; lead\r\n c1 n 0 2p // cap\r\n R2 n 0 3\n* comment\n+ tc=1\n.ends",
+        )?;
+        for hits in [0, 1] {
+            let cards = fixture.read_cards()?;
+            assert_eq!(cards.preloaded.disk.hits, hits);
+            let lines: Vec<_> = cards.lines[1..4]
+                .iter()
+                .map(|l| (l.source.as_ref().unwrap().line, l.text.as_str()))
+                .collect();
+            assert_eq!(
+                lines,
+                [(2, "R1 in n 1"), (3, "c1 n 0 2p"), (4, "R2 n 0 3 tc=1")]
+            );
+        }
+        Ok(())
     }
 
     #[test]

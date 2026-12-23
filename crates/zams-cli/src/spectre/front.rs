@@ -1274,7 +1274,9 @@ impl Declarations {
             return Ok(None);
         };
         if td.is_some() {
-            return Err("TD on LAPLACE is unsupported".into());
+            return Err(
+                zams_api::support::binding_error(zams_api::support::Kind::Delay, name).into(),
+            );
         }
         let [cp, cn] = card.input;
         let [num, den] = card.polynomials;

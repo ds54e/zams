@@ -84,9 +84,7 @@ impl Circuit {
             return Err(error("STB requires a zero-volt probe"));
         }
         self.sens_selector((p, n))?;
-        if !self.channels.is_empty() {
-            return Err(error("STB mismatch requires frequency-independent G and C"));
-        }
+        self.check_channels("stbmatch")?;
         self.with_lti(backend, |c, bias, matrix| {
             let parts = if parameters.is_empty() {
                 super::Partials::default()
@@ -258,8 +256,10 @@ impl StbMismatch {
                             Some(p.metric(p.frequency_hz, r, |g| -g.re / k.re / TAU)?);
                         let left = previous_phase.unwrap_or_else(|| wrap(p.phase()));
                         let pm = PI + left + wrap(p.phase() - left);
+                        let direction = -k.re.signum();
+                        let pm = if k.re > 0. { -wrap(pm) } else { pm };
                         self.phase_margin_deg = Some(p.metric(pm.to_degrees(), r, |g| {
-                            (g.im - k.im * (g.re / k.re)).to_degrees()
+                            direction * (g.im - k.im * (g.re / k.re)).to_degrees()
                         })?);
                     }
                 }

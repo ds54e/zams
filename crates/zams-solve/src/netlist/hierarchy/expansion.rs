@@ -7,6 +7,113 @@ use super::{
 use crate::{escape_spice_name, CircuitBuilder, Complex64, Node};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
+// Retain numeric spelling for explicit flat exports. Stamping uses the
+// historical literal parser once, independently of parameter arithmetic.
+#[derive(Clone, Debug, Default)]
+pub(in crate::netlist) struct RcColumns {
+    kind: Vec<u8>,
+    pins: Vec<[u32; 2]>,
+    value: Vec<f64>,
+    line: Vec<u32>,
+    file: Option<Arc<std::path::Path>>,
+    // The duplicate-report API returns borrowed source locations.
+    locations: std::sync::OnceLock<Vec<Option<SourceLine>>>,
+    nodes: crate::NameArena,
+    bytes: String,
+    spans: Vec<[u32; 3]>,
+}
+impl RcColumns {
+    pub(super) fn consume(
+        cards: &mut Vec<Card>,
+        cmd: &str,
+        args: &str,
+        loc: Option<&SourceLine>,
+    ) -> Result<bool> {
+        if args.contains(['(', ')', '{', '}', '=', ',', '\'', '"']) || cmd.contains(['.', '%']) {
+            return Ok(false);
+        }
+        let mut words = args.split_whitespace();
+        let (Some(p), Some(n), Some(text), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Ok(false);
+        };
+        let Ok(value) = crate::expr::stamp_number(text) else {
+            return Ok(false);
+        };
+        if !value.is_finite() || !crate::expr::number(text).is_ok_and(f64::is_finite) {
+            return Ok(false);
+        }
+        let file = loc.map(|l| &l.file);
+        if cards
+            .last()
+            .and_then(|c| c.rc.as_ref())
+            .is_none_or(|rc| rc.file.as_ref() != file)
+        {
+            let rc = Self {
+                file: file.cloned(),
+                ..Default::default()
+            };
+            cards.push(Card {
+                cmd: cmd.to_ascii_lowercase(),
+                args: String::new(),
+                kind: None,
+                source: loc.cloned(),
+                rc: Some(Arc::new(rc)),
+            });
+        }
+        let rc = Arc::get_mut(cards.last_mut().unwrap().rc.as_mut().unwrap()).unwrap();
+        rc.kind.push(cmd.as_bytes()[0].to_ascii_lowercase());
+        let mut pin = |name| {
+            let name = super::terminal_name(name, false);
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                rc.nodes.intern(&name.to_ascii_lowercase())
+            } else {
+                rc.nodes.intern(name)
+            }
+        };
+        rc.pins.push([pin(p)?, pin(n)?]);
+        rc.value.push(value);
+        rc.line.push(index(loc.map_or(0, |l| l.line))?);
+        let start = index(rc.bytes.len())?;
+        rc.bytes.push_str(cmd);
+        rc.bytes[start as usize..].make_ascii_lowercase();
+        let split = index(rc.bytes.len())?;
+        rc.bytes.push_str(text);
+        rc.spans.push([start, split, index(rc.bytes.len())?]);
+        Ok(true)
+    }
+    pub(super) fn len(&self) -> usize {
+        self.kind.len()
+    }
+    fn name(&self, i: usize) -> &str {
+        let [a, b, _] = self.spans[i];
+        &self.bytes[a as usize..b as usize]
+    }
+    fn text(&self, i: usize) -> &str {
+        let [_, a, b] = self.spans[i];
+        &self.bytes[a as usize..b as usize]
+    }
+    fn location(&self, i: usize) -> Option<SourceLine> {
+        Some(SourceLine {
+            file: self.file.clone()?,
+            line: self.line[i] as usize,
+        })
+    }
+    pub(super) fn card(&self, i: usize) -> (&str, [&str; 3], Option<SourceLine>) {
+        let [p, n] = self.pins[i];
+        (
+            self.name(i),
+            [self.nodes.name(p), self.nodes.name(n), self.text(i)],
+            self.location(i),
+        )
+    }
+    pub(super) fn models(&self, scope: &Scope) -> bool {
+        scope.lexical.iter().any(|f| !f.models.is_empty())
+            && (0..self.len()).any(|i| scope.lookup_model(self.text(i)).is_some())
+    }
+}
+
 fn index(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(|_| error("hierarchy index exceeds u32"))
 }
@@ -68,11 +175,13 @@ impl Paths {
 enum Terminal {
     Global(String),
     Local(String),
+    Interned(u32),
     Port(u32),
 }
 
 #[derive(Clone, Debug, Default)]
 struct SubcktTemplate {
+    rc: Option<Arc<RcColumns>>,
     ports: Vec<String>,
     terminals: Vec<Terminal>,
     // Connectivity is a contiguous array of u32 terminal slots in card order.
@@ -155,6 +264,66 @@ pub(super) struct Compiler {
 }
 
 impl Compiler {
+    pub(super) fn emit_rc(
+        &mut self,
+        deck: &mut SpiceDeck,
+        scope: &Scope,
+        card: &Card,
+        rc: &Arc<RcColumns>,
+        globals: &BTreeSet<String>,
+    ) -> Result<()> {
+        let start = std::ptr::from_ref(card);
+        let plan = &mut deck.expansion;
+        let params =
+            match self
+                .specializations
+                .entry((start, 0, 1f64.to_bits(), ScopedValues::default()))
+            {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let mut t = SubcktTemplate {
+                        rc: Some(rc.clone()),
+                        ..Default::default()
+                    };
+                    for (name, id) in rc.nodes.iter() {
+                        let term = if name == "0" {
+                            Terminal::Global("0".into())
+                        } else if scope.ports.contains_key(name) {
+                            let slot = index(t.ports.len())?;
+                            t.ports.push(name.into());
+                            Terminal::Port(slot)
+                        } else if globals.contains(name) {
+                            Terminal::Global(escape_spice_name(name).into_owned())
+                        } else {
+                            match scope.local_terminal(name) {
+                                Cow::Borrowed(_) => Terminal::Interned(id),
+                                Cow::Owned(s) => Terminal::Local(s),
+                            }
+                        };
+                        t.terminals.push(term);
+                    }
+
+                    let template = index(plan.templates.len())?;
+                    plan.templates.push(t);
+                    let id = index(plan.parameters.len())?;
+                    plan.parameters.push(Parameters {
+                        template,
+                        args: vec![],
+                        ac: vec![],
+                        polar: vec![],
+                        multipliers: vec![],
+                    });
+                    *e.insert(id)
+                }
+            };
+        plan.bind(
+            params,
+            scope,
+            deck.elements.len(),
+            &mut self.symbols,
+            &mut deck.ac_sources,
+        )
+    }
     pub(super) fn emit(
         &mut self,
         deck: &mut SpiceDeck,
@@ -250,6 +419,7 @@ struct Run {
 
 #[derive(Clone, Default, Debug)]
 pub(in crate::netlist) struct Expansion {
+    node_names: std::sync::OnceLock<Result<Arc<crate::NameArena>>>,
     pub(super) paths: Paths,
     templates: Vec<SubcktTemplate>,
     parameters: Vec<Parameters>,
@@ -260,6 +430,7 @@ pub(in crate::netlist) struct Expansion {
 }
 
 pub(in crate::netlist) struct ElementView<'a> {
+    pub literal: Option<f64>,
     pub name: &'a str,
     pub kind: char,
     pub nodes: &'a [Node],
@@ -275,11 +446,43 @@ enum Segment<'a> {
 }
 
 impl SubcktTemplate {
+    fn name(&self, i: usize) -> &str {
+        self.rc
+            .as_ref()
+            .map_or_else(|| self.names[i].as_str(), |rc| rc.name(i))
+    }
+    fn kind(&self, i: usize) -> char {
+        self.rc
+            .as_ref()
+            .map_or_else(|| self.kinds[i], |rc| char::from(rc.kind[i]))
+    }
+    fn len(&self) -> usize {
+        self.rc.as_ref().map_or(self.kinds.len(), |rc| rc.len())
+    }
+    fn locations(&self) -> &[Option<SourceLine>] {
+        match &self.rc {
+            None => &self.locations,
+            Some(rc) => rc
+                .locations
+                .get_or_init(|| (0..rc.len()).map(|i| rc.location(i)).collect()),
+        }
+    }
+    fn location(&self, i: usize) -> Option<SourceLine> {
+        match &self.rc {
+            Some(rc) => rc.location(i),
+            None => self.locations[i].clone(),
+        }
+    }
     fn devices(&self) -> impl Iterator<Item = (usize, &[u32])> {
-        self.offsets
-            .windows(2)
-            .enumerate()
-            .map(|(i, span)| (i, &self.pins[span[0] as usize..span[1] as usize]))
+        (0..self.len()).map(|i| {
+            (
+                i,
+                match &self.rc {
+                    Some(rc) => rc.pins[i].as_slice(),
+                    None => &self.pins[self.offsets[i] as usize..self.offsets[i + 1] as usize],
+                },
+            )
+        })
     }
 }
 
@@ -292,13 +495,14 @@ impl Expansion {
         self.element_count
     }
 
-    pub(in crate::netlist) fn kinds(&self) -> impl Iterator<Item = char> + '_ {
+    pub(in crate::netlist) fn kinds_and_args(
+        &self,
+    ) -> impl Iterator<Item = (char, &[String])> + '_ {
         self.runs.iter().flat_map(|run| {
             let params = &self.parameters[run.parameters as usize];
-            self.templates[params.template as usize]
-                .kinds
-                .iter()
-                .copied()
+            let t = &self.templates[params.template as usize];
+            (0..t.len())
+                .map(move |i| (t.kind(i), params.args.get(i).map_or(&[][..], Vec::as_slice)))
         })
     }
 
@@ -330,7 +534,7 @@ impl Expansion {
         for &(slot, polar) in &params.polar {
             ac.insert(flat_before + self.element_count + slot, polar);
         }
-        self.element_count += t.names.len();
+        self.element_count += t.len();
         self.runs.push(Run {
             parameters,
             path: scope.prefix,
@@ -383,21 +587,27 @@ impl Expansion {
                         .map(|term| match term {
                             Terminal::Port(port) => self.port_name(self.binding(run, *port)),
                             Terminal::Global(label) => Cow::Borrowed(label.as_str()),
+                            Terminal::Interned(id) => {
+                                format!("{prefix}{}", t.rc.as_ref().unwrap().nodes.name(*id)).into()
+                            }
                             Terminal::Local(label) => format!("{prefix}{label}").into(),
                         })
                         .collect();
                     for (i, pins) in t.devices() {
                         out.push(SpiceElement {
-                            name: format!("{prefix}{}", t.names[i]),
-                            kind: t.kinds[i],
+                            name: format!("{prefix}{}", t.name(i)),
+                            kind: t.kind(i),
                             nodes: pins
                                 .iter()
                                 .map(|&pin| terminals[pin as usize].to_string())
                                 .collect(),
-                            args: params.args[i].clone(),
-                            location: t.locations[i].clone(),
-                            ac: params.ac[i],
-                            multiplier: params.multipliers[i],
+                            args: t.rc.as_ref().map_or_else(
+                                || params.args[i].clone(),
+                                |rc| vec![rc.text(i).into()],
+                            ),
+                            location: t.location(i),
+                            ac: params.ac.get(i).copied().flatten(),
+                            multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
                         });
                     }
                 }
@@ -438,6 +648,7 @@ impl Expansion {
                     f(
                         builder,
                         ElementView {
+                            literal: None,
                             name: &e.name,
                             kind: e.kind,
                             nodes: &nodes,
@@ -454,6 +665,7 @@ impl Expansion {
                     slots.clear();
                     slots.resize(t.terminals.len(), None);
                     for (i, pins) in t.devices() {
+                        let location = t.location(i);
                         // Allocate on first use, never ahead of an intervening
                         // branch or native internal row. Ports can refer to any
                         // ancestor, so cache by defining path AND symbol.
@@ -469,31 +681,41 @@ impl Expansion {
                                         })
                                     }
                                     Terminal::Global(label) => builder.node(label),
+                                    Terminal::Interned(id) => {
+                                        name.truncate(prefix_len);
+                                        name.push_str(t.rc.as_ref().unwrap().nodes.name(*id));
+                                        builder.node(&name)
+                                    }
                                     Terminal::Local(label) => {
                                         name.truncate(prefix_len);
                                         name.push_str(label);
                                         builder.node(&name)
                                     }
                                 });
-                            if let Some(loc) = &t.locations[i] {
+                            if let Some(loc) = &location {
                                 builder.record_source_line(node, loc.clone());
                             }
                             nodes.push(node);
                         }
                         name.truncate(prefix_len);
-                        name.push_str(&t.names[i]);
+                        name.push_str(t.name(i));
                         args.clear();
-                        args.extend(params.args[i].iter().map(String::as_str));
+                        if let Some(rc) = &t.rc {
+                            args.push(rc.text(i));
+                        } else {
+                            args.extend(params.args[i].iter().map(String::as_str));
+                        }
                         f(
                             builder,
                             ElementView {
+                                literal: t.rc.as_ref().map(|rc| rc.value[i]),
                                 name: &name,
-                                kind: t.kinds[i],
+                                kind: t.kind(i),
                                 nodes: &nodes,
                                 args: &args,
-                                location: t.locations[i].as_ref(),
-                                ac: params.ac[i],
-                                multiplier: params.multipliers[i],
+                                location: location.as_ref(),
+                                ac: params.ac.get(i).copied().flatten(),
+                                multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
                             },
                         )?;
                     }
@@ -505,6 +727,122 @@ impl Expansion {
 }
 
 impl SpiceDeck {
+    /// Independent source names, arguments and definition sites in stamp
+    /// order. Packed R/C runs need no inspection or flat element storage.
+    pub fn source_cards(
+        &self,
+    ) -> impl Iterator<Item = (Cow<'_, str>, &[String], Option<&SourceLine>)> {
+        self.expansion
+            .segments(&self.elements)
+            .flat_map(move |segment| {
+                let count = match segment {
+                    Segment::Flat(_) => 1,
+                    Segment::Bound(_, t, _) => t.kinds.len(),
+                };
+                (0..count).filter_map(move |i| match segment {
+                    Segment::Flat(e) if matches!(e.kind, 'v' | 'i') => Some((
+                        Cow::Borrowed(e.name.as_str()),
+                        e.args.as_slice(),
+                        e.location.as_ref(),
+                    )),
+                    Segment::Bound(run, t, params) if matches!(t.kinds[i], 'v' | 'i') => Some((
+                        Cow::Owned(self.expansion.paths.terminal(run.path, t.name(i))),
+                        params.args[i].as_slice(),
+                        t.locations[i].as_ref(),
+                    )),
+                    _ => None,
+                })
+            })
+    }
+
+    /// Enumerate names without constructing a flat array of SpiceElements.
+    pub fn visit_paths(&self, mut visit: impl FnMut(bool, &str)) {
+        let Ok(()) = self.try_visit_paths(|branch, name| {
+            visit(branch, name);
+            Ok::<_, std::convert::Infallible>(())
+        });
+    }
+
+    /// Stop the walk as soon as the consuming index reports an error.
+    pub fn try_visit_paths<E>(
+        &self,
+        mut visit: impl FnMut(bool, &str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        for segment in self.expansion.segments(&self.elements) {
+            match segment {
+                Segment::Flat(e) => {
+                    visit(true, &e.name)?;
+                    for n in &e.nodes {
+                        visit(false, n)?
+                    }
+                }
+                Segment::Bound(run, t, _) => {
+                    let mut name = self.expansion.paths.qualify(run.path, "");
+                    let prefix = name.len();
+                    for i in 0..t.len() {
+                        name.truncate(prefix);
+                        name.push_str(t.name(i));
+                        visit(true, &name)?;
+                    }
+                    for term in &t.terminals {
+                        match term {
+                            Terminal::Global(label) => visit(false, label)?,
+                            Terminal::Port(i) => visit(
+                                false,
+                                &self.expansion.port_name(self.expansion.binding(run, *i)),
+                            )?,
+                            Terminal::Interned(id) => {
+                                name.truncate(prefix);
+                                name.push_str(t.rc.as_ref().unwrap().nodes.name(*id));
+                                visit(false, &name)?;
+                            }
+                            Terminal::Local(label) => {
+                                name.truncate(prefix);
+                                name.push_str(label);
+                                visit(false, &name)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn terminal_names(&self) -> Result<Arc<crate::NameArena>> {
+        self.expansion
+            .node_names
+            .get_or_init(|| {
+                let mut arena = crate::NameArena::default();
+                self.try_visit_paths(|branch, name| {
+                    if !branch {
+                        arena.intern(name)?;
+                    }
+                    Ok::<_, crate::api::AmsError>(())
+                })?;
+                Ok(Arc::new(arena))
+            })
+            .clone()
+    }
+
+    /// Restore source locations after a front end has bound its generated names.
+    /// Keep the shared templates and any cached flat view in sync.
+    pub fn remap_element_locations(&mut self, mut remap: impl FnMut(&mut SourceLine)) {
+        for element in self
+            .elements
+            .iter_mut()
+            .chain(self.flat_view.get_mut().into_iter().flatten())
+        {
+            if let Some(origin) = &mut element.location {
+                remap(origin);
+            }
+        }
+        for template in &mut self.expansion.templates {
+            for origin in template.locations.iter_mut().flatten() {
+                remap(origin);
+            }
+        }
+    }
+
     /// Return the first repeated element in card order and both definition sites.
     /// Expanded names have escaped components, so a literal dot never aliases
     /// a scope separator. No flat view is created by this check.
@@ -537,7 +875,8 @@ impl SpiceDeck {
                     }
                     let prefix = self.expansion.paths.qualify(run.path, "");
                     let names = scopes.entry(prefix.into()).or_default();
-                    for (local, loc) in t.names.iter().zip(&t.locations) {
+                    for (i, loc) in t.locations().iter().enumerate() {
+                        let local = t.name(i);
                         if let Some(first) = names.insert(local, loc.as_ref()) {
                             let mut name = self.expansion.paths.qualify(run.path, "");
                             name.push_str(local);
@@ -623,6 +962,28 @@ mod tests {
         assert_eq!(first.unwrap().line, 2);
         assert_eq!(second.unwrap().line, 2);
         assert!(compact.flat_view.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn m36_top_level_stream_keeps_runs_and_source_ordinals() -> Result<()> {
+        let mut text = String::new();
+        for i in 0..300 {
+            writeln!(text, "R{i} a b 1k\nC{i} b GND 2.4f").unwrap();
+            if i == 149 {
+                writeln!(text, "Va a 0 1 ac 2 45").unwrap();
+            }
+        }
+        let deck = SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?.point(0)?;
+        assert_eq!(deck.elements.len(), 1);
+        assert_eq!(deck.expansion.element_count(), 600);
+        assert_eq!(deck.expansion.runs.len(), 2);
+        assert_eq!(deck.ac_polar(300), Some((2., 45.)));
+        assert_eq!(deck.source_cards().next().unwrap().0, "va");
+        assert!(deck.flat_view.get().is_none());
+        assert_eq!(deck.elements()[299].nodes, ["b", "0"]);
+        assert_eq!(deck.elements()[300].name, "va");
+        assert_eq!(deck.elements()[301].name, "r150");
         Ok(())
     }
 

@@ -16,7 +16,7 @@ pub(super) struct Variable {
     /// Use the first source column as the stable VCD identifier.
     pub id: usize,
     pub kind: Kind,
-    /// One scalar column or a contiguous bus in descending bit order.
+    /// One scalar column or a contiguous bus in MSB-first order.
     pub cols: Vec<usize>,
 }
 
@@ -25,13 +25,14 @@ pub(super) struct Layout {
     mode: TraceLayout,
 }
 
-fn indexed(pin: &str) -> Option<(&str, u64)> {
+fn indexed(pin: &str) -> Option<(&str, i128)> {
     let (base, index) = pin.strip_suffix(']')?.rsplit_once('[')?;
     // Only canonical decimal suffixes can be packed without losing a name.
     if base.is_empty() || index.starts_with('+') || (index.len() > 1 && index.starts_with('0')) {
         return None;
     }
-    Some((base, index.parse().ok()?))
+    let value = index.parse::<i128>().ok()?;
+    (value.to_string() == index).then_some((base, value))
 }
 
 impl TraceLayout {
@@ -67,8 +68,17 @@ impl TraceLayout {
             bits.sort_unstable();
             // Never synthesize unselected bits across a hole in a probe list.
             for run in bits.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
-                let lo = run[0].0;
-                let hi = run[run.len() - 1].0;
+                // Cosim writes columns in LSB-first order. A contiguous
+                // reversed run therefore represents an ascending declaration.
+                // Keep numeric ordering for shuffled legacy waveforms.
+                let ascending = run.windows(2).all(|pair| pair[1].1 + 1 == pair[0].1);
+                let mut cols: Vec<_> = run.iter().map(|&(_, col)| col).collect();
+                let (lo, hi) = if ascending {
+                    (run[run.len() - 1].0, run[0].0)
+                } else {
+                    cols.reverse();
+                    (run[0].0, run[run.len() - 1].0)
+                };
                 let (name, kind) = if lo == hi {
                     (format!("{base}[{lo}]"), Kind::Wire)
                 } else {
@@ -81,7 +91,7 @@ impl TraceLayout {
                     name: trace_name(&name),
                     id: run.iter().map(|&(_, col)| col).min().unwrap(),
                     kind,
-                    cols: run.iter().rev().map(|&(_, col)| col).collect(),
+                    cols,
                 });
             }
         }

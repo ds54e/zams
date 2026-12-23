@@ -7,10 +7,14 @@ use super::{
     Backend, Circuit, Core, Equation, Factorization, Instant, Matrix, Metrics, RankPolicy, Result,
     Workspace, DENSE_MAX,
 };
+use crate::sparse_lu::ldl;
 use std::sync::{Arc, Weak};
 
 #[derive(Debug, Default)]
 pub(super) struct FactorCaches {
+    pub(super) max_spd_error: f64,
+    pub(super) spd_hits: u64,
+    pub(super) spd_retries: u64,
     pub(super) sparse: [Option<CachedNewtonLu>; 2],
     // Bordered factors have their own reload map, not a single CSC.
     pub(super) partition_lu: Option<Box<CachedNewtonLu>>,
@@ -69,6 +73,7 @@ impl FactorCaches {
             if std::mem::take(&mut slot.touched) {
                 // Keep the symbolic schedule, but never certify a rejected RHS.
                 slot.stamp = None;
+                slot.spd = None;
                 slot.linear = None;
                 slot.refresh = true;
             }
@@ -264,6 +269,7 @@ pub(super) struct LinearKey {
     k: u64,
     gmin: u64,
     temperature: u64,
+    spd: bool,
     condense: bool,
     reduced: bool,
     workers: usize,
@@ -284,6 +290,7 @@ impl LinearKey {
             k: k.to_bits(),
             gmin: circuit.core.gmin.to_bits(),
             temperature: circuit.core.temperature.to_bits(),
+            spd: circuit.spd_ldlt,
             condense: circuit.condense,
             reduced: circuit.reduced_newton,
             workers,
@@ -300,6 +307,7 @@ impl LinearKey {
             && self.topology.ptr_eq(&other.topology)
             && self.gmin == other.gmin
             && self.temperature == other.temperature
+            && self.spd == other.spd
             && self.condense == other.condense
             && self.reduced == other.reduced
             && self.workers == other.workers
@@ -317,6 +325,7 @@ struct LinearStamp {
 
 #[derive(Debug, Default)]
 struct LinearSlot {
+    spd: Option<ldl::Factor>,
     stamp: Option<Box<LinearStamp>>,
     // The selected slot lends its LU to sparse[0] for ordinary Newton dispatch.
     lu: Option<CachedNewtonLu>,
@@ -451,6 +460,67 @@ impl Circuit {
 }
 
 impl Workspace {
+    pub(super) fn try_spd(
+        &mut self,
+        circuit: &Circuit,
+        eq: Equation,
+        backend: &Backend,
+    ) -> Option<Result<(Vec<f64>, Metrics)>> {
+        if self.sparse.has_linear_stamp() {
+            return None;
+        }
+
+        let core = &circuit.core;
+        if !circuit.spd_ldlt
+            || !matches!(backend, Backend::Sparse | Backend::Auto)
+            || !matches!(eq, Equation::Transient(k, _) if k > 0. && k.is_finite())
+            || self.floating.is_some()
+            || !circuit.linear_rc()
+        {
+            return None;
+        }
+        let start = Instant::now();
+        let a = &self.matrix;
+        let plan = core.plans.spd.get_or_init(|| {
+            let mut rails = Vec::new();
+            for law in &core.kvl {
+                if !law.is_voltage_source || law.control_term.is_some() || law.source.is_none() {
+                    return Ok(None);
+                }
+                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                let Some((node, sign)) = super::circuit_components::grounded_rail(p, n) else {
+                    return Ok(None);
+                };
+                rails.push((node.0, law.row.0, sign));
+            }
+            ldl::Plan::build(a, rails)
+        });
+        let plan = match plan {
+            Ok(Some(p)) => p,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e.clone())),
+        };
+        self.sparse.linear.current_mut().spd = plan.factor(a);
+        self.timing.lu_factor_time += start.elapsed();
+        let start = Instant::now();
+        let result = self
+            .sparse
+            .linear
+            .current()
+            .spd
+            .as_ref()?
+            .solve(a, &self.rhs, self.workers);
+        self.timing.lu_solve_time += start.elapsed();
+        if let Some((x, m, eta)) = result {
+            self.sparse.spd_hits += 1;
+            self.sparse.max_spd_error = self.sparse.max_spd_error.max(eta);
+            Some(Ok((x, m)))
+        } else {
+            self.sparse.spd_retries += 1;
+            None
+        }
+    }
+
     pub(super) fn prepare_linear_stage(
         &mut self,
         circuit: &Circuit,
@@ -503,6 +573,7 @@ impl Workspace {
         slot.touched = true;
         if !slot.matches(&key) {
             slot.stamp = None;
+            slot.spd = None;
             // A different k can round to the same G + kC. Still require
             // a numeric update before it can become a certified slot.
             slot.refresh = true;
@@ -513,31 +584,32 @@ impl Workspace {
     pub(super) fn remember_linear_stage(&mut self, key: LinearKey, eq: Equation, capacity: usize) {
         let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
         // Never promote an RHS-dependent retry or a value-dispatched star.
-        let stored = match &key.backend {
-            Backend::Schur { .. } => self.sparse.cached_schur.is_some(),
-            plan if sparse_plan(plan, a) => {
-                if super::requires_numeric_dispatch(plan, a) {
-                    return;
+        let stored = self.sparse.linear.current().spd.is_some()
+            || match &key.backend {
+                Backend::Schur { .. } => self.sparse.cached_schur.is_some(),
+                plan if sparse_plan(plan, a) => {
+                    if super::requires_numeric_dispatch(plan, a) {
+                        return;
+                    }
+                    let Some(factor) = self.sparse.sparse[0]
+                        .as_mut()
+                        .and_then(|lu| lu.factorization.sparse_numeric())
+                    else {
+                        return;
+                    };
+                    let bytes = LinearSlots::estimate(a, factor.stats());
+                    // Recheck actual fill after rematching before cloning the stamp.
+                    if !self.sparse.linear.admit(capacity, bytes) {
+                        self.sparse.sparse[0] = None;
+                        return;
+                    }
+                    // Tied maxima can prevent partial updates at a different k.
+                    // The completed LU is valid for any RHS at this exact key.
+                    factor.certify_column_maxima();
+                    true
                 }
-                let Some(factor) = self.sparse.sparse[0]
-                    .as_mut()
-                    .and_then(|lu| lu.factorization.sparse_numeric())
-                else {
-                    return;
-                };
-                let bytes = LinearSlots::estimate(a, factor.stats());
-                // Recheck actual fill after rematching before cloning the stamp.
-                if !self.sparse.linear.admit(capacity, bytes) {
-                    self.sparse.sparse[0] = None;
-                    return;
-                }
-                // Tied maxima can prevent partial updates at a different k.
-                // The completed LU is valid for any RHS at this exact key.
-                factor.certify_column_maxima();
-                true
-            }
-            _ => self.floating.is_none() && self.sparse.linear_lu.is_some(),
-        };
+                _ => self.floating.is_none() && self.sparse.linear_lu.is_some(),
+            };
         if stored {
             let slot = self.sparse.linear.current_mut();
             slot.refresh = false;
@@ -569,13 +641,28 @@ impl Workspace {
         let cache = &mut self.sparse;
         let stamp = cache.linear.current().stamp.as_ref()?;
         let a = &stamp.matrix;
+        let start = Instant::now();
+        let _stage = crate::profiling::Stage::Solve.enter();
+        if let Some(f) = &cache.linear.current().spd {
+            let result = f.solve(a, &self.rhs, self.workers);
+            self.timing.lu_solve_time += start.elapsed();
+            if let Some((x, mut metrics, eta)) = result {
+                cache.max_spd_error = cache.max_spd_error.max(eta);
+                cache.spd_hits += 1;
+                cache.linear_hits += 1;
+                metrics.reused_factor = true;
+                metrics.assembly = assembly;
+                return Some((x, metrics));
+            }
+            // Keep the certified factor. Restamp for LU on this RHS only.
+            cache.spd_retries += 1;
+            return None;
+        }
         let factor = match &stamp.key.backend {
             Backend::Schur { .. } => &mut cache.cached_schur.as_mut()?.factors,
             plan if sparse_plan(plan, a) => &mut cache.sparse[0].as_mut()?.factorization,
             _ => &mut cache.linear_lu.as_mut()?.lu.factorization,
         };
-        let start = Instant::now();
-        let _stage = crate::profiling::Stage::Solve.enter();
         // Leave any fresh factorization (including a sparse retry) to ordinary dispatch.
         let solved = factor.solve_checked_into(a, &self.rhs, self.newton_scratch.take_iterate());
         self.timing.lu_solve_time += start.elapsed();
@@ -776,6 +863,82 @@ mod tests {
         assert!(!diode.is_purely_linear_for_lu_reuse());
         check(&diode, 1., false)?;
         check(&diode, 1., false)
+    }
+
+    #[test]
+    fn spd_reject_matches_lu() {
+        for [d, l, u] in [
+            [1., 2., 2.],
+            [1., -1., -1.],
+            [1f64.next_up(), 1., 1.],
+            [2., 1., 1f64.next_up()],
+            [f64::NAN, 1., 1.],
+        ] {
+            let mut a = Matrix::new(2);
+            a.add(0, 0, 1.);
+            a.add(0, 1, u);
+            a.add(1, 0, l);
+            a.add(1, 1, d);
+            let b = [1., -1.];
+            let dispatch = |enabled| {
+                let mut builder = CircuitBuilder::new();
+                let p = builder.node("p");
+                let n = builder.node("n");
+                builder.resistor(p, n, 1.);
+                builder.capacitor(n, GROUND, 1.);
+                let mut c = builder.build().unwrap();
+                c.spd_ldlt = enabled;
+                let mut w = c.workspace.lock().unwrap();
+                w.matrix = a.clone();
+                w.rhs.copy_from_slice(&b);
+                let eq = Equation::Transient(1., &b);
+                let plan = &Backend::Sparse;
+                assert!(w.try_spd(&c, eq, plan).is_none());
+                assert_eq!(c.core.plans.spd.get().is_some(), enabled);
+                assert!(w.sparse.linear.current().spd.is_none());
+                w.solve_iteration(eq, plan, 0, false, c.sparse_lu_mode, &mut None)
+                    .map(|(x, _)| x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())
+            };
+            assert_eq!(dispatch(true), dispatch(false));
+        }
+    }
+
+    #[test]
+    fn ldl_zero_ulp_1_to_20_forced_rhs_retry() -> Result<()> {
+        for workers in 1..=20 {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            b.resistor(a, GROUND, 1.);
+            b.capacitor(a, GROUND, 1.);
+            let mut c = b.build()?;
+            c.set_osdi_workers(workers);
+            c.spd_ldlt = true;
+            let stage = |rhs| c.stage(1., &[0.], 1., &[rhs], &Backend::Sparse);
+            assert_eq!(stage(1.)?.0, [0.5]);
+            // Perturb exactly one warm solve. Refinement with the bad pivot
+            // also fails, so the complete original system must reach LU.
+            let swap = |v| {
+                c.workspace
+                    .lock()
+                    .unwrap()
+                    .sparse
+                    .linear
+                    .current_mut()
+                    .spd
+                    .as_mut()
+                    .unwrap()
+                    .exchange_pivot(v)
+            };
+            let d = swap(4.);
+            assert_eq!(stage(2.)?.0, [1.]);
+            swap(d);
+            assert_eq!(stage(3.)?.0, [1.5]);
+            assert_eq!(c.ldlt_stats().0, 2);
+            assert_eq!(c.ldlt_stats().1, 1);
+            assert_eq!(c.linear_lu_hits(), 1);
+        }
+        Ok(())
     }
 
     #[test]

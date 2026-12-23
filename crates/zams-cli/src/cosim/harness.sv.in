@@ -56,7 +56,7 @@ module zams_cosim_harness;
         forever begin
             tick = $time / quantum_fs;
             drive_changes = 0;
-            #0;
+            @OPEN_DELAY@
             `ifdef ZAMS_VPI
             $zams_open;
             `else

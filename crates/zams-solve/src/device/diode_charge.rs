@@ -352,13 +352,27 @@ impl DiodeCapacitance {
 /// voltages separately. Form the scaled exponential in log space only when
 /// exp(z) itself would overflow, retaining expm1 accuracy near equilibrium.
 pub(crate) fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
+    diode_tangent_math::<false>(v, isat, vt)
+}
+
+pub(super) fn diode_tangent_math<const MOS: bool>(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
     if isat == 0. {
         return (v, 0., 0.);
     }
     let z = v / vt;
     if z > f64::MAX.ln() {
-        let e = (isat.ln() + z).exp();
+        let e = if MOS {
+            crate::detmath::exp(crate::detmath::log(isat) + z)
+        } else {
+            (isat.ln() + z).exp()
+        };
         (v, e - isat, e / vt)
+    } else if MOS {
+        (
+            v,
+            isat * crate::detmath::expm1(z),
+            isat / vt * crate::detmath::exp(z),
+        )
     } else {
         (v, isat * z.exp_m1(), isat / vt * z.exp())
     }

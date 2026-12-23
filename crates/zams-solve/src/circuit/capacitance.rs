@@ -32,14 +32,14 @@ struct Shunt {
     magnitude: f64,
 }
 
-pub(super) fn node_name(names: &BTreeMap<String, Node>, node: Node) -> String {
+pub(super) fn node_name(names: &crate::names::Nodes, node: Node) -> String {
     if node == GROUND {
         return "0".into();
     }
     names
         .iter()
         .find(|&(_, &n)| n == node)
-        .map_or_else(|| format!("row {}", node.0), |(name, _)| name.clone())
+        .map_or_else(|| format!("row {}", node.0), |(name, _)| name.to_owned())
 }
 
 impl Circuit {

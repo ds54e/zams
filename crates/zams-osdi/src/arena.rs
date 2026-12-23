@@ -772,6 +772,58 @@ impl ModelCache {
 /// Configure model defaults and instance overrides before native setup.
 pub struct InstanceBuilder(OsdiArena, Vec<Setting>);
 
+/// Fixed-address storage reserved before the first setup of a model card.
+/// Each issued builder owns its region even after the slab cursor is dropped.
+pub struct InstanceSlab {
+    library: Arc<OsdiLibrary>,
+    descriptor: usize,
+    batch: Batch,
+    remaining: usize,
+}
+
+impl InstanceSlab {
+    pub fn new(library: &Arc<OsdiLibrary>, model: &str, count: usize) -> Result<Self> {
+        let descriptor = library
+            .models
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(model))
+            .ok_or_else(|| OsdiError::UnknownModel(model.into()))?;
+        let layout = &library.models[descriptor].layout;
+        let batch = Batch::new(std::iter::repeat_n(layout, count))?;
+        Ok(Self {
+            library: library.clone(),
+            descriptor,
+            batch,
+            remaining: count,
+        })
+    }
+
+    /// The first instance can configure a model. Subsequent instances can
+    /// start from that template without replaying immutable inputs.
+    pub fn take(&mut self, template: Option<&InstanceTemplate>) -> Result<InstanceBuilder> {
+        if self.remaining == 0
+            || template.is_some_and(|t| {
+                t.descriptor != self.descriptor || !Arc::ptr_eq(&t.library, &self.library)
+            })
+        {
+            return Err(invalid("invalid instance slab binding"));
+        }
+        let model = &self.library.models[self.descriptor];
+        let storage = self.batch.take(&model.layout);
+        self.remaining -= 1;
+        Ok(match template {
+            Some(t) => t.builder(storage),
+            None => InstanceBuilder::new(
+                &self.library,
+                self.descriptor,
+                storage,
+                OsdiModel::blank(model.model_bytes)?,
+                Arc::default(),
+            ),
+        })
+    }
+}
+
 /// Immutable model and layout of a configured instance, for building private
 /// workers. Native setup still runs for every instance and may change its layout.
 #[derive(Clone)]
@@ -788,6 +840,30 @@ impl InstanceTemplate {
     pub fn instance(&self) -> Result<InstanceBuilder> {
         let layout = self.layout();
         Ok(self.builder(Batch::new(std::iter::once(layout))?.take(layout)))
+    }
+
+    /// Lay out native blobs and stamps by library, descriptor and configured
+    /// model. Only the offsets are permuted. Callbacks and setup still visit
+    /// the original sequence. Never relocate a live native instance, which
+    /// can contain pointers into its own blob or stamp.
+    pub fn grouped_builders<'a>(
+        templates: impl Iterator<Item = &'a Self>,
+    ) -> Result<impl Iterator<Item = InstanceBuilder> + 'a> {
+        let bindings: Vec<_> = templates.collect();
+        let mut batch = Batch::new(bindings.iter().map(|t| t.layout()))?;
+        let mut order: Vec<_> = (0..bindings.len()).collect();
+        order.sort_by_key(|&i| {
+            let t = bindings[i];
+            (Arc::as_ptr(&t.library), t.descriptor, Arc::as_ptr(&t.model))
+        });
+        let mut slots: Vec<_> = (0..bindings.len()).map(|_| None).collect();
+        for i in order {
+            slots[i] = Some(batch.take(bindings[i].layout()));
+        }
+        Ok(bindings
+            .into_iter()
+            .zip(slots)
+            .map(|(t, s)| t.builder(s.unwrap())))
     }
 
     /// Allocate disjoint native regions for a worker's instances in one block.
@@ -2689,11 +2765,15 @@ impl OsdiArena {
     fn load_densities(&self, hz: f64, psd: &mut [f64], log_density: &mut Vec<f64>) -> Result<()> {
         self.load_native_densities(hz, psd, log_density)?;
         for (source, p) in psd.iter_mut().enumerate() {
-            // R3_CMC signs its independent body flicker power with Irb.
-            // Only this named source encodes orientation in the density.
+            // A compact model can sign flicker power with branch current.
+            // Orientation belongs to the terminals, not the scalar PSD.
             let desc = self.model();
-            if desc.name.eq_ignore_ascii_case("r3_cmc")
-                && desc.noise_sources[source].0 == "body 1/f noise"
+            if desc
+                .noise
+                .get(source)
+                .is_some_and(|entry| matches!(entry.transfer, crate::noise::NoiseTransfer::Flicker))
+                || (desc.name.eq_ignore_ascii_case("r3_cmc")
+                    && desc.noise_sources[source].0 == "body 1/f noise")
             {
                 *p = p.abs();
             }
@@ -4645,6 +4725,42 @@ mod setup_tests {
         let dir = mock::build_dir();
         mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
         load_mos4(&dir)
+    }
+
+    #[test]
+    fn primary_slab_groups_storage_without_permuting_callbacks() -> Result<()> {
+        let lib = mos4();
+        let mut slab = InstanceSlab::new(&lib, "mos4", 2)?;
+        let a = slab.take(None)?.setup(300., &[0, 1, 2, 3], 4)?;
+        let ta = a.instance_template();
+        let second = slab.take(Some(&ta))?.setup(300., &[0, 1, 2, 3], 4)?;
+        assert!(slab.take(None).is_err());
+        let adjacent = |x: &OsdiArena, y: &OsdiArena| {
+            assert!(Arc::ptr_eq(&x.storage.memory, &y.storage.memory));
+            let l = &x.model().layout;
+            assert_eq!(
+                y.storage.native_base,
+                x.storage.native_base + l.native_stride
+            );
+            assert_eq!(y.storage.stamp_base, x.storage.stamp_base + l.stamp_stride);
+        };
+        adjacent(&a, &second);
+
+        let mut other = lib.instance("mos4")?;
+        other.set_real_param(ParamScope::Model, "w", 2e-6)?;
+        let other = other.setup(300., &[0, 1, 2, 3], 4)?;
+        let tb = other.instance_template();
+        assert!(!Arc::ptr_eq(&ta.model, &tb.model));
+        let templates = [&ta, &tb, &ta, &tb];
+        let bound = InstanceTemplate::grouped_builders(templates.into_iter())?
+            .map(|builder| builder.setup(300., &[0, 1, 2, 3], 4))
+            .collect::<Result<Vec<_>>>()?;
+        for (arena, t) in bound.iter().zip(templates) {
+            assert!(Arc::ptr_eq(&arena.configured_model, &t.model));
+        }
+        adjacent(&bound[0], &bound[2]);
+        adjacent(&bound[1], &bound[3]);
+        Ok(())
     }
 
     #[test]

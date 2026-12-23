@@ -187,12 +187,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     };
     let mut plots = vec![];
     if let Err(e) = plan.execute(&mut report, &mut plots) {
-        // Deferred expression evaluation is part of execution. Preserve
-        // its exit code even when a point fails before circuit binding.
         let detail = e.to_string();
-        let failure = if detail.contains("expression syntax near")
-            || detail.contains(".param dependency cycle")
-        {
+        let failure = if detail.contains(".param dependency cycle") {
             Failure::Solve
         } else {
             plan.failure
@@ -693,15 +689,26 @@ impl BatchPlan {
         };
         // Isolate repeated sweeps and transient windows. The front end
         // still binds parameters, sources and .meas expressions per point.
+        // A prior analysis may have requested an expanded reference.
+        self.cards.full_lines.take();
         self.cards.analysis = Some(analysis.into());
         self.cards.alter_analysis = (step.index >= self.alter_start).then_some(kind);
         if let Some(point) = scoped {
             self.cards = *point;
             self.cards.lines.splice(..0, lines.iter().cloned());
         } else {
+            let separate_tran = !matches!(kind, Analysis::Tran | Analysis::Four)
+                && self.steps.iter().any(|s| s.analysis == Analysis::Tran);
             self.cards.lines = lines
                 .iter()
                 .enumerate()
+                // A mixed deck runs its monitors on the transient step.
+                .filter(|(_, line)| {
+                    !separate_tran
+                        || !crate::cards::split(&line.text)
+                            .0
+                            .eq_ignore_ascii_case(".assert")
+                })
                 .filter(|(i, _)| match self.directives[*i] {
                     Directive::Execute(replacement) if *i >= self.alter_start => {
                         replacement == kind
@@ -765,7 +772,14 @@ impl BatchPlan {
             }
             if matches!(kind, Analysis::Tran | Analysis::Four) {
                 crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
-                crate::soa::check_assertions(&deck)?;
+            }
+            let mut soa = String::new();
+            if kind == Analysis::Tran {
+                let (records, verdict) = crate::soa::assess(&deck, true)?;
+                soa = records;
+                if let Err(e) = verdict.check() {
+                    report.diagnostics.push(e.to_string());
+                }
             }
             // Batch reads the solver directly, without a scalar stream adapter.
             deck.transient_probes =
@@ -802,6 +816,7 @@ impl BatchPlan {
             check_analysis_bindings(kind, &deck, &circuit)?;
             let readings = measure::start(&deck.measures, analysis, &circuit)?;
             let mut run = Run {
+                soa,
                 analysis: kind.name(),
                 coordinates: deck.coordinates.clone(),
                 ..Run::default()
@@ -913,14 +928,7 @@ fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit)
             }
         }
         Analysis::Tf => {
-            let tf = deck.tf.as_ref().ok_or("tf requires a .tf card")?;
-            circuit.xf_source(&tf.input)?;
-            if let zams_solve::SensOutput::Current(name) = &tf.output {
-                circuit
-                    .xf_source(name)
-                    .map_err(|_| ".tf current output requires an independent voltage source")?;
-            }
-            tf.output.resolve(circuit)?;
+            deck.check_tf(circuit)?;
         }
         Analysis::Noise => {
             deck.noise

@@ -43,6 +43,7 @@ zams emir --netlist supply.sp --parasitics supply.spef --pad vdd --ground vss \
 
 Expect `PASS`. The 2 µm width permits a 2 mA average. The wire dissipates 10 µW, so 120 K/W adds 0.0012 K to the 4 K tile rise.
 
+The `--tile-k` option takes a nonnegative rise above ambient in kelvin.
 Every wire option requires an extraction file, even alongside `--thermal-audit`. Omitting it gives `UNKNOWN` and a nonzero exit. The command accepts `--spef FILE` and `--dspf FILE` as aliases for `--parasitics FILE`.
 
 ## Reading the report

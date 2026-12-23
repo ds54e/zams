@@ -6,7 +6,7 @@ if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
   export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 
-version=0.18.0
+version=0.19.0
 
 # The public export checks the same pinned version without a live bundle.
 release_target() {
@@ -49,6 +49,13 @@ print(target)
 
 if [[ $# == 2 && $1 == --metadata-only ]]; then
   cd -- "$2"
+  message=$(git log -1 --format=%B)
+  closing='(fix(es|ed)?|close[sd]?|resolve[sd]?)'
+  issue='(([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+|https://github\.com/[^[:space:]]+/issues/[0-9]+)'
+  if grep -Eiq "(^|[^[:alnum:]_])${closing}[[:space:]:]+${issue}" <<< "$message"; then
+    echo "Export commit must not close issues automatically" >&2
+    exit 1
+  fi
   # Compare all assignments so an obsolete pin cannot hide a later override.
   if [[ $(grep -E '^[[:blank:]]*version=' scripts/check_release.sh) != "version=$version" ]]; then
     echo "Release version mismatch in exported scripts/check_release.sh (expected $version)" >&2

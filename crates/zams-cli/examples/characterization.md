@@ -49,16 +49,20 @@ combination of data, clock and stored bit `iq`. A clock pulse selects the
 stored bit before the final DC solve. Setup and hold use the largest load
 and a data-slew by clock-slew grid. DFF and PAD transients use Gear2 for
 both built-in cells and supplied netlists. DFF setup and hold runs limit
-the step to 1/40 of the shorter physical ramp.
+the step to 1/40 of the shorter physical ramp. LATCH includes clock-to-Q
+timing and a positive-unate data-to-Q arc measured with the clock high.
 
 Each input capacitance is the mean leakage-corrected charge in the
 direction of the input transition divided by VDD. Timing arcs contribute
-both half-swings across all grid points and conditions. For data and enable
-pins without arcs, a separate rising edge uses the smallest slew and load.
-Data drives the transparent input latch. Enable turns on the low driver.
+both half-swings across all grid points and conditions. Each half-swing
+subtracts the integral of the linear interpolation between the two static
+input currents during the ramp. For DFF data and PAD enable, a separate
+rising edge uses the smallest slew and load.
 
 IBIS uses a common time origin for rising and falling edges into 50 ohms
-to each rail.
+to each rail. At each supply corner, the disabled pad current magnitude
+must be at most 1% of the corresponding enabled drive for both data states
+at 25%, 50% and 75% of VDD.
 The validator runs before publication when available. Add
 `--strict-external-check` to require OpenSTA (`sta` or `opensta`) or
 `ibischk5` on PATH. A validator error or warning leaves the previous file intact.

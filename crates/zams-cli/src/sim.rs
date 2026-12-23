@@ -957,6 +957,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
     let mut unresolved = false;
+    let mut assertions = crate::soa::Verdict::Pass;
     let mut osdi_warnings = std::collections::BTreeSet::new();
     let mut ticer_notice_emitted = false;
     let mut bandwidth_warned = false;
@@ -968,7 +969,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut deck = plan.point(point, &plan.models)?;
         preset.configure_deck(&mut deck, &flags)?;
         configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
-        crate::soa::check_assertions(&deck)?;
+        let (soa, verdict) = crate::soa::assess(&deck, false)?;
+        if verdict != crate::soa::Verdict::Pass {
+            writeln!(io::stderr(), "{soa}")?;
+            assertions = assertions.max(verdict);
+        }
         let mut reduced_fmax = None;
         if fold || fmax.is_some() {
             let stats = plan.template.take_optimizations(point)?;
@@ -1928,6 +1933,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             } else {
                 format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
             };
+            if verdict != crate::soa::Verdict::Pass {
+                let resolved = verdict == crate::soa::Verdict::Violated;
+                write!(
+                    metadata,
+                    r#","assertion_failure":{{"resolved":{resolved},"soa":{soa}}}"#
+                )?;
+            }
             if flicker {
                 write!(
                     metadata,
@@ -1978,6 +1990,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             result.flush()?;
         }
     }
+    assertions.check()?;
     crate::measure::status(unresolved)
 }
 
@@ -2323,9 +2336,8 @@ pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
         && deck.rf.lines.is_empty()
         && deck.nports.is_empty()
         && deck
-            .elements()
-            .iter()
-            .all(|e| matches!(e.kind, 'r' | 'v' | 'i'))
+            .element_kinds()
+            .all(|kind| matches!(kind, 'r' | 'v' | 'i'))
         && deck.extra.iter().all(|(device, _)| {
             matches!(
                 device,

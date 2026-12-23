@@ -141,7 +141,9 @@ fn portable_invalid_active_drivers_cannot_publish() {
     ] {
         b.put(
             "dut.sv",
-            &format!("module sar(inout interconnect pad); assign pad = {drive}; endmodule"),
+            &format!(
+                "import zams_norton_pkg::*;\nmodule sar(inout interconnect pad); assign pad = {drive}; endmodule"
+            ),
         );
         let out = b.cosim("dut.sp", &[]);
         let err = String::from_utf8_lossy(&out.stderr);

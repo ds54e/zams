@@ -390,14 +390,13 @@ fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> 
 // The harness instantiates the selected top without parameter overrides.
 // Fold only decimal literals and simple integer defaults from its parameter list.
 fn last_index(expr: &[&str], header: &[&str]) -> Option<usize> {
-    let [n, "-", "1"] = expr else {
-        return match expr {
-            [last] => last.parse().ok(),
-            _ => None,
-        };
+    let (n, offset) = match expr {
+        [n] => (n, 0),
+        [n, "-", "1"] => (n, 1),
+        _ => return None,
     };
     if let Ok(n) = n.parse::<usize>() {
-        return n.checked_sub(1);
+        return n.checked_sub(offset);
     }
     let mut params = header.strip_suffix(&[")"])?;
     let open = params.windows(2).position(|w| w == ["#", "("])?;
@@ -412,7 +411,7 @@ fn last_index(expr: &[&str], header: &[&str]) -> Option<usize> {
             | ["int" | "integer", "unsigned" | "signed", name, "=", value]
                 if name == n =>
             {
-                return value.parse::<usize>().ok()?.checked_sub(1);
+                return value.parse::<usize>().ok()?.checked_sub(offset);
             }
             _ => (),
         }
@@ -483,17 +482,26 @@ fn record_port_refs<'a>(
     found
 }
 
-// Signed bounds must also accommodate the full usize range of parameter defaults.
-fn range_bounds(dim: &[&str], header: &[&str]) -> Option<(i128, i128)> {
+fn literal_index(expr: &[&str]) -> Option<i128> {
+    match expr {
+        [value] => value.parse().ok(),
+        ["-", value] => value.parse::<i128>().ok()?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn parse_range(dim: &[&str], index: impl Fn(&[&str]) -> Option<i128>) -> Option<(i128, i128)> {
     let ["[", range @ .., "]"] = dim else {
         return None;
     };
     let colon = range.iter().position(|w| *w == ":")?;
-    let index = |expr: &[&str]| match expr {
-        ["-", value] => value.parse::<i128>().ok()?.checked_neg(),
-        _ => i128::try_from(last_index(expr, header)?).ok(),
-    };
     Some((index(&range[..colon])?, index(&range[colon + 1..])?))
+}
+
+fn range_bounds(dim: &[&str], header: &[&str]) -> Option<(i128, i128)> {
+    parse_range(dim, |expr| {
+        literal_index(expr).or_else(|| i128::try_from(last_index(expr, header)?).ok())
+    })
 }
 
 fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
@@ -533,6 +541,7 @@ pub(super) enum Crossing {
 #[derive(Default, Debug)]
 struct Checked<'a> {
     inferred: BTreeMap<String, Crossing>,
+    ranges: BTreeMap<String, (i128, i128)>,
     lower: Vec<(&'a str, String)>,
     real: BTreeSet<String>,
 }
@@ -647,6 +656,21 @@ fn inspect_module<'a>(
                     "COSIM-WIDTH: {top}.{name} is {bits} bits, expected {width} for {mapping}"
                 )
                 .into());
+            }
+            if matches!(mapping, "a2d" | "d2a") {
+                // A default can help diagnose a width mismatch, but an
+                // override can shift or reverse indices at the same width.
+                let dimension = &kind[boundary(kind, &["["])..];
+                // A scalar split I/O pin has no bit labels to reorder.
+                if let Some(bounds) = parse_range(dimension, literal_index) {
+                    checked.ranges.insert(name.to_owned(), bounds);
+                } else if width > 1 && !dimension.is_empty() {
+                    return Err(format!(
+                        "COSIM-WIDTH: cannot resolve packed indices of {top}.{name}: \
+                         use literal integer bounds"
+                    )
+                    .into());
+                }
             }
             Ok(())
         };
@@ -1201,6 +1225,7 @@ fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Re
 }
 
 pub(super) struct Validated {
+    pub ranges: BTreeMap<String, (i128, i128)>,
     pub check_timescales: Vec<String>,
     pub lowered: Option<(usize, String)>,
     pub real: BTreeSet<String>,
@@ -1436,7 +1461,12 @@ fn validate_ports(
         mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
     let udn = &map.udn_shapes;
-    let Checked { lower, real, .. } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
+    let Checked {
+        lower,
+        real,
+        ranges,
+        ..
+    } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
     // Rewrite only the selected top's mapped pads in a scratch copy.
     // Keep original directives (preprocessing consumes timescales).
     let lowered = if lower.is_empty() {
@@ -1466,6 +1496,7 @@ fn validate_ports(
         }
     }
     Ok(Validated {
+        ranges,
         check_timescales: delayed.into_iter().map(str::to_owned).collect(),
         lowered,
         real,
@@ -1495,6 +1526,8 @@ mod tests {
         for (kind, expected) in [
             ("logic signed [N-1:0]", Some(8)),
             ("wire [0:N-1]", Some(8)),
+            ("[N:1]", Some(8)),
+            ("[M:N]", Some(8)),
             ("[M-1:0]", Some(1)),
             ("[64 - 1 : 0]", Some(64)),
             ("[7:4]", Some(4)),

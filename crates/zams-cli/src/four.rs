@@ -457,7 +457,7 @@ impl Spectrum {
         }
         Ok(())
     }
-    fn projected(label: String, hz: f64, bins: Vec<Z>, excursion: f64) -> Result<Self> {
+    pub(crate) fn projected(label: String, hz: f64, bins: Vec<Z>, excursion: f64) -> Result<Self> {
         let fundamental = bins[1].abs();
         let distortion = bins[2..].iter().fold(0_f64, |norm, z| norm.hypot(z.abs()));
         // A flat trace has no AC spectrum. Otherwise retain all harmonics

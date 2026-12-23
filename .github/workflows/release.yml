@@ -10,11 +10,48 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  build:
+  preflight:
     if: github.repository == 'ds54e/zams'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require full Public CI on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          sha=$(gh api "$repo/commits/$GITHUB_SHA" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          runs=$(gh api --paginate "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" |
+            jq -r --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              .workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo
+                and .status == "completed" and .conclusion == "success"
+                and (.event == "workflow_dispatch" or
+                     (.event == "push" and (.head_branch == "main" or (.head_branch | startswith("release/"))))))
+              | .id')
+          for run in $runs; do
+            if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
+              jq -se '
+                [.[].jobs[]] as $jobs |
+                ["ci-gate", "release", "test", "test-macos",
+                 "test-windows (cli)", "test-windows (remaining-workspace)", "test-windows (static-release-smoke)",
+                 "cosim-runners (ubuntu-latest)", "cosim-runners (ubuntu-24.04-arm)", "cosim-runners (windows-latest)"]
+                | all(.[]; . as $name | any($jobs[]; .name == $name and .conclusion == "success"))'; then
+              echo "Full Public CI passed for $sha in run $run"
+              exit 0
+            fi
+          done
+          echo "No successful full Public CI run for $sha" >&2
+          exit 1
+
+  build:
+    needs: preflight
     strategy:
       matrix:
-        package: ${{ fromJSON(vars.RELEASE_COSIM_RUNNERS == 'false' && '["cli"]' || '["cli","cosim-runners"]') }}
+        package: [cli, cosim-runners]
         platform:
           - os: linux
             arch: x86_64
@@ -52,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.18.0 or v0.18.0-rc.1" >&2
+            echo "Expected a release tag such as v0.19.0 or v0.19.0-rc.1" >&2
             exit 1
           fi
           if [[ "$TARGET_OS" == "linux" ]]; then
@@ -83,7 +120,6 @@ jobs:
         run: |
           python3 -m unittest scripts/tests/test_check_glibc_max.py
           ./target/release/zams-bench --verify
-          ./scripts/check_docs.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: matrix.platform.os == 'linux' && matrix.package == 'cli'
         with:
@@ -98,7 +134,6 @@ jobs:
           cargo +1.100.0 build --release --locked -p zams-cli --bin zams --bin zams-bench
           if [[ "$TARGET_OS" == "macos" ]]; then
             ./target/release/zams-bench --verify
-            cargo +1.100.0 test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor --test v014_pdk_install
           else
             ./target/release/zams-bench.exe --verify
           fi
@@ -147,6 +182,14 @@ jobs:
           fi
           "$bin" dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > "$RUNNER_TEMP/divider.csv"
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - "$RUNNER_TEMP/divider.csv"
+          # Native archive-smoke for both Linux architectures, macOS and Windows.
+          if [[ "$TARGET_OS" == windows ]]; then
+            bin=$(cygpath -m "$bin")
+          fi
+          export PYTHONUTF8=1
+          python3 scripts/archive_smoke.py --zams "$bin"
+          cold_home=$(mktemp -d)
+          ZAMS_BIN="$bin" HOME="$cold_home" USERPROFILE="$cold_home" ./scripts/check_docs.sh
       - name: Build Windows companion runners
         if: matrix.platform.os == 'windows' && matrix.package == 'cosim-runners'
         shell: bash
@@ -234,7 +277,7 @@ jobs:
         platform:
           - {arch: x86_64, runner: ubuntu-24.04}
           - {arch: aarch64, runner: ubuntu-24.04-arm}
-        image: ['ubuntu:22.04', 'debian:12', 'almalinux:9']
+        image: ['almalinux:8', 'ubuntu:22.04', 'debian:12', 'almalinux:9']
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 10
     steps:
@@ -270,17 +313,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Verify all release archives and create the release
+      - name: Verify the seven archives
         working-directory: dist
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COSIM_RUNNERS: ${{ vars.RELEASE_COSIM_RUNNERS != 'false' }}
         run: |
           set -euo pipefail
           assets=(
@@ -288,18 +330,49 @@ jobs:
             "zams-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
             "zams-$GITHUB_REF_NAME-macos-aarch64.tar.gz"
             "zams-$GITHUB_REF_NAME-windows-x86_64.zip"
+            "zams-cosim-runners-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+            "zams-cosim-runners-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
+            "zams-cosim-runners-$GITHUB_REF_NAME-windows-x86_64.zip"
           )
-          if [[ "$COSIM_RUNNERS" == "true" ]]; then
-            assets+=(
-              "zams-cosim-runners-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
-              "zams-cosim-runners-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
-              "zams-cosim-runners-$GITHUB_REF_NAME-windows-x86_64.zip"
-            )
-          fi
-          cat "${assets[@]/%/.sha256}" > SHA256SUMS
+          sha256sum "${assets[@]}" > SHA256SUMS
+          cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+      - name: Sign checksums when a release key is pinned
+        if: hashFiles('keys/zams-release.asc') != ''
+        working-directory: dist
+        env:
+          RELEASE_SIGNED: "true"
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
+        run: |
+          : "${RELEASE_GPG_FINGERPRINT:?missing release fingerprint}"
+          RELEASE_GPG_PUBLIC_KEY=../keys/zams-release.asc ../scripts/sign_osdi_manifest.sh
+      - name: Verify uploaded draft before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=${GITHUB_REF_NAME#v}
+          VER=${VER%%-*}
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "Zams $GITHUB_REF_NAME" \
-            --verify-tag --generate-notes "${flags[@]}" "${assets[@]}" SHA256SUMS
+          mapfile -t assets < <(awk '{print "dist/" $2}' dist/SHA256SUMS)
+          assets+=(dist/SHA256SUMS)
+          expected=8
+          if [[ -e keys/zams-release.asc ]]; then
+            test -s dist/SHA256SUMS.asc
+            assets+=(dist/SHA256SUMS.asc)
+            expected=9
+          fi
+          gh release create "$GITHUB_REF_NAME" --title "Zams $GITHUB_REF_NAME" \
+            --draft --verify-tag --notes-file .github/release-notes/v${VER}.md "${flags[@]}" "${assets[@]}"
+          downloaded=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" --dir "$downloaded"
+          test "$(find "$downloaded" -type f | wc -l)" -eq "$expected"
+          cmp dist/SHA256SUMS "$downloaded/SHA256SUMS"
+          if [[ -e keys/zams-release.asc ]]; then
+            cmp dist/SHA256SUMS.asc "$downloaded/SHA256SUMS.asc"
+          fi
+          (cd "$downloaded" && sha256sum --check --strict SHA256SUMS)
+          gh release edit "$GITHUB_REF_NAME" --draft=false

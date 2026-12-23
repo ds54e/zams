@@ -25,7 +25,15 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 20);
+    let table = include_str!("../../src/help.rs")
+        .split_once("const COMMANDS:")
+        .unwrap()
+        .1
+        .split_once("];")
+        .unwrap()
+        .0;
+    let expected: BTreeSet<_> = table.split('"').skip(1).step_by(4).collect();
+    assert_eq!(seen, expected);
     assert!(seen.contains("char"));
     assert!(seen.contains("emir"));
     assert!(seen.contains("compat"));

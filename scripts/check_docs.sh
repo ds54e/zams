@@ -2,6 +2,7 @@
 # Documentation gate v2. Only the optional ZAMS_BIN checks run a simulator.
 set -euo pipefail
 unset CDPATH
+export PYTHONUTF8=1
 
 cd "$(dirname "$0")/.."
 
@@ -11,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -75,6 +77,19 @@ if os.path.exists(public_ci_path):
     if stale_ver_checks:
         fail(f"{public_ci_path} contains stale version checks: {stale_ver_checks}")
 
+# Match each release pin exactly, including both examples and defaults.
+pins = {
+    "scripts/check_release.sh": (r"^[ \t]*version=(.*)$", [ver]),
+    ".github/workflows/osdi-archive.yml": (r"^ +default: (v\S+)$", [f"v{ver}"]),
+    "scripts/build_osdi_archive.py": (r'--version(?: |", default=")([^"\s]+)', [f"v{ver}"] * 2),
+    "docs/cosim.md": (r"(?:setup-zams@|^ +version: )(\S+)", [f"v{ver}"] * 2),
+}
+for runner in ("celox", "runner-core", "veryl"):
+    pins[f"tools/zams-cosim-{runner}/Cargo.toml"] = (r'^version\s*=\s*"([^"]+)"', [ver])
+for path, (pattern, expected) in pins.items():
+    if re.findall(pattern, read(path), re.M) != expected:
+        fail(f"{path}: expected release pins {expected}")
+
 # Changelog parity, descending order and stale draft markers
 changelog = open("CHANGELOG.md", encoding="utf-8").read()
 headings = re.findall(r'^## \[([0-9]+\.[0-9]+\.[0-9]+)\]', changelog, re.M)
@@ -87,11 +102,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 26 releases through 0.18.0 and only stable CHANGELOG headings")
+    fail("expected all 27 releases through 0.19.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -109,7 +124,8 @@ paths = read(allowlist).splitlines() if allowlist.exists() else []
 tracked = set(subprocess.check_output(
     ["git", "--literal-pathspecs", "ls-files", "-z", "--error-unmatch", "--", *paths]
 ).decode().split("\0")) - {""}
-for rel in ("docs/cli-help.txt", "docs/benchmarks.json"):
+notes = f".github/release-notes/v{ver}.md"
+for rel in ("docs/cli-help.txt", "docs/benchmarks.json", notes):
     if rel not in tracked:
         fail(f"missing tracked public reference: {rel}")
 docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
@@ -217,7 +233,7 @@ for rel in sorted(f for f in tracked if f.startswith("crates/")):
         if "/src/" in rel:
             sources.append(src)
         for target in include.findall(src):
-            resolved = os.path.normpath(os.path.join(os.path.dirname(rel), target))
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
             if resolved in allow:
                 fail(f"Rust source {rel} includes docs-only file {resolved}")
 
@@ -252,7 +268,7 @@ def anchors(body):
 fences = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n(.*?)^ {0,3}\1[ \t]*$", re.M | re.S)
 prose = {f: fences.sub("", body) for f, body in docs.items()}
 ids = {f: anchors(body) for f, body in prose.items()}
-directories = {str(p) for f in tracked for p in Path(f).parents}
+directories = {p.as_posix() for f in tracked for p in Path(f).parents}
 for rel, body in prose.items():
     # Inline links (including nested badge images), reference definitions and HTML.
     links = re.findall(r'\]\(\s*(<[^>]+>|(?:[^\s()]|\([^()\n]*\))+)', body)
@@ -263,11 +279,11 @@ for rel, body in prose.items():
         if url.scheme or url.netloc:
             continue
         path, fragment = unquote(url.path), unquote(url.fragment)
-        dest = os.path.normpath(os.path.join(os.path.dirname(rel), path)) if path else rel
+        dest = posixpath.normpath(posixpath.join(posixpath.dirname(rel), path)) if path else rel
         if (dest not in tracked and dest not in directories) or not Path(dest).exists():
             fail(f"{rel}: broken link {link} -> {dest}")
         if dest in directories:
-            dest = os.path.normpath(dest + "/README.md")
+            dest = posixpath.normpath(dest + "/README.md")
         if fragment and dest in ids and fragment not in ids[dest]:
             fail(f"{rel}: missing #{fragment} in {dest}")
     for wf in re.findall(r'actions/workflows/([^/]+\.ya?ml)/badge\.svg', body):
@@ -308,7 +324,7 @@ for rel, fragments in required.items():
             fail(f"{rel}: expected explicit legacy anchor {fragment}")
     if rel == provenance:
         targets = re.findall(r"\]\(([^)#]+)", prose[rel])
-        if not any(os.path.normpath(os.path.join(os.path.dirname(rel), t)) in pages for t in targets):
+        if not any(posixpath.normpath(posixpath.join(posixpath.dirname(rel), t)) in pages for t in targets):
             fail(f"{rel}: missing canonical link")
 for rel, cap in {"README.md": 130, "AGENTS.md": 30, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
@@ -334,8 +350,8 @@ if not rows or [f"  {name:<10} {desc}" for name, desc in rows] != [
         line for line in topics["--help"].splitlines() if re.match(r"  [a-z]", line)]:
     fail("Refresh docs/cli-help.txt from zams --help")
 
-primary = set(re.findall(r"^  ([a-z]+) +", topics["--help"], re.M))
-if len(primary) != 20 or any(f"{cmd} --help" not in topics for cmd in primary):
+primary = set(re.findall(r"^  ([a-z][a-z-]*) +", topics["--help"], re.M))
+if primary != {name for name, _ in rows} or len(primary) != len(rows) or any(f"{cmd} --help" not in topics for cmd in primary):
     fail("incomplete primary command help")
 if topics["--version"] != f"zams {ver}\n" or not docs["llms.txt"].startswith(f"# Zams {ver}\n"):
     fail("CLI transcript or llms.txt version mismatch")
@@ -483,8 +499,8 @@ for version, path in data["sealed"].items():
         fail(f"unexpected sealed report {path}")
 
 # G7. Style checks apply only to the active user documentation.
-for rel in active:
-    bad = re.search(r"\b(?:EX44|Lane\s+A|D2-B5|Qiita|KT-5b)\b|\bin\s+`?v\d+\.\d+", docs[rel], re.I)
+for rel in active | {notes}:
+    bad = re.search(r"\b(?:compliant|EX44|Lane\s+A|D2-B5|Qiita|KT-5b)\b|\bin\s+`?v\d+\.\d+", docs[rel], re.I)
     if bad:
         fail(f"{rel}: forbidden prose {bad[0]!r}")
 print(f"check_docs v2 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(docs)} documents, {total} reference bytes)")
@@ -499,7 +515,7 @@ if not binary.is_file() or not os.access(binary, os.X_OK):
 
 def run(*args, code=0, exe=binary):
     r = subprocess.run([exe, *args], cwd=work, text=True, capture_output=True,
-                       timeout=60, env={**os.environ, "ZAMS_BIN": str(binary)})
+                       timeout=60, env={**os.environ, "ZAMS_BIN": binary.as_posix()})
     if r.returncode != code:
         fail(f"{args}: expected exit {code}, got {r.returncode}\n{r.stderr}\n{r.stdout[:400]}")
     return r.stdout
@@ -611,8 +627,8 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     results = json.loads(run("check", "--manifest", smoke, "--determinism-threads", "1,4", "--json"))
     if results["total"] != 18 or not all(c["status"] == "PASS" for c in results["cases"]):
         fail("offline smoke pack failed")
-    run("-b", Path("examples/xschem/transient.spice").resolve(),
-        exe=Path("integrations/xschem/zams-ngspice").resolve())
+    wrapper = Path("integrations/xschem/zams-ngspice").resolve().as_posix()
+    run(wrapper, "-b", Path("examples/xschem/transient.spice").resolve().as_posix(), exe="sh")
     if not (work / "transient.raw").stat().st_size:
         fail("missing Xschem waveform")
 

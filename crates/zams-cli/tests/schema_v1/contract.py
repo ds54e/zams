@@ -176,6 +176,13 @@ corpus = parse(Path("golden.json").read_bytes())
 assert corpus["schema_version"] == 1
 family = sys.argv[2]
 assert corpus[family]
+if sys.argv[3:] == ["glibc234"]:
+    # Select complete reference rows before running the executable.
+    legacy = parse(Path("rows_glibc234.json").read_bytes())
+    for case in corpus[family]:
+        key = " ".join(case["argv"])
+        if key in legacy:
+            case["json"]["rows"] = legacy[key]
 for case in corpus[family]:
     print("checking", *case["argv"], file=sys.stderr)
     if family == "errors":

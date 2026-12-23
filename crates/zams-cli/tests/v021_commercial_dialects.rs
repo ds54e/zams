@@ -1200,7 +1200,7 @@ fn compat_checks_output_operands_and_preserves_error_sites() {
     ] {
         let report = compat_report(
             &path,
-            &format!("* site\n.param esr=0\nV1 x 0 1\n{card}\n.end"),
+            &format!("* site\n.param esr=0\nV1 x 0 1\n{card}\n.tran 1u 2m\n.end"),
             1,
         );
         assert!(
@@ -1264,6 +1264,7 @@ C1 x 0 1u Rser={esr}
 V1 x 0 1
 .probe v(x) i(V1)
 .save v(x,0)
+.tran 1u 2m
 .four 1k v(x,0) i(V1)
 .nodeset v(x)=1
 .print ac vm(x)

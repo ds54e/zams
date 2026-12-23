@@ -112,7 +112,7 @@ pub(super) fn run(
     decks: &[(String, LoadedDeck)],
     flags: &Flags,
     includes: &[PathBuf],
-    profile: Profile,
+    mut recording: CliRecording,
 ) -> Result<TrialResult> {
     let target = match flags.get("--prefix-time") {
         Some(value) => session
@@ -144,7 +144,6 @@ pub(super) fn run(
         path: pending.clone(),
         wire: Default::default(),
     };
-    let mut recording = CliRecording::new(flags, None, profile, session, decks, includes)?;
     // A private XWF2 and journal are needed even for scalar-only output.
     let private = || -> Result<output::Recordings> {
         let mut local = Flags::new();

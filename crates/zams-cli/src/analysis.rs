@@ -265,6 +265,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
+  --analysis noise selects output PSD derivatives using the .noise grid and probe.
   With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
@@ -415,8 +416,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         );
     let typed_analysis = matches!(
         command,
-        "dc" | "ac" | "xf" | "pz" | "tf" | "noise" | "stb" | "sp" | "hb" | "rf"
-    );
+        "op" | "dc" | "ac" | "xf" | "pz" | "tf" | "noise" | "stb" | "sp" | "hb" | "rf" | "sens"
+    ) || mismatch(command);
     let typed_flags: &[&str] = if typed_analysis {
         &["--typed-vams", "--top"]
     } else {
@@ -1075,10 +1076,17 @@ fn spectrum_table(spectrum: crate::four::Spectrum, table: &mut Table) -> Result<
     } else {
         format!("\"{}\"", spectrum.label.replace('"', "\"\""))
     };
+    let thd = if spectrum.thd.is_finite() {
+        spectrum.thd.to_string()
+    } else if table.json {
+        "null".into()
+    } else {
+        String::new()
+    };
     for (k, hz, amplitude, phase) in spectrum.harmonics() {
         table.row_fmt(format_args!(
             "{probe},{},{k},{hz},{amplitude},{phase},{}",
-            spectrum.hz, spectrum.thd
+            spectrum.hz, thd
         ));
     }
     Ok(())

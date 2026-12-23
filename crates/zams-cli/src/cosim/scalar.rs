@@ -21,10 +21,24 @@ pub(crate) fn check_columns<'a>(columns: impl IntoIterator<Item = &'a String>) -
 
 // A differential voltage has a comma inside its terminal list. Keep the
 // original spelling for both the table schema and the final readings.
-fn probe_labels(selected: Option<&String>) -> impl Iterator<Item = &str> {
+fn probe_labels<'a>(
+    selected: Option<&'a String>,
+    decks: impl Iterator<Item = (&'a str, &'a LoadedDeck)>,
+) -> impl Iterator<Item = &'a str> {
+    // All transient measurements already have a column in declaration
+    // order. Use the same selection for the schema and the actual trial.
+    let measures = decks
+        .flat_map(|(name, deck)| {
+            deck.measures
+                .iter()
+                .filter(|m| m.analysis == "tran")
+                .map(move |m| qualified(name, &m.name).to_ascii_lowercase())
+        })
+        .collect::<BTreeSet<_>>();
     selected
         .into_iter()
         .flat_map(|list| crate::deck::probe::list(list))
+        .filter(move |label| !measures.contains(&label.to_ascii_lowercase()))
 }
 
 impl Session {
@@ -33,7 +47,8 @@ impl Session {
         decks: &[(String, LoadedDeck)],
         flags: &Flags,
     ) -> Vec<String> {
-        probe_labels(flags.get("--probe"))
+        let points = decks.iter().map(|(name, deck)| (name.as_str(), deck));
+        probe_labels(flags.get("--probe"), points)
             .map(str::to_owned)
             .chain(decks.iter().flat_map(|(name, deck)| {
                 deck.measures
@@ -83,7 +98,7 @@ pub(super) fn bind(
     rnm: &Rnm,
 ) -> Result<Vec<(String, Probe)>> {
     let mut probes = Vec::new();
-    for label in probe_labels(selected) {
+    for label in probe_labels(selected, groups.iter().map(|g| (g.name, g.deck))) {
         let (kind, name) = label
             .strip_suffix(')')
             .and_then(|s| s.split_once('('))

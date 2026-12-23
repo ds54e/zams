@@ -353,6 +353,7 @@ struct Scope<'a> {
     params: &'a Parameters,
     nature_tolerances: &'a BTreeMap<String, Option<f64>>,
     conditional: bool,
+    assigned: Option<&'a str>,
     noise_power: bool,
     differentiating: bool,
 }
@@ -459,6 +460,10 @@ pub(crate) fn check_analog_call(
     code: &'static str,
 ) -> Result<(), Diagnostic> {
     let count = args.len();
+    if matches!(name, "table_model" | "$table_model") {
+        let refusal = zams_api::support::binding_error(zams_api::support::Kind::TableModel, name);
+        return Err(Diagnostic::error(refusal.code, span, refusal.to_string()));
+    }
     let native = code == "VAMS-TYPE001";
     let (signature, expected) = match (name, count) {
         ("ddt", 1..=2) | ("idt", 1..=4) | ("absdelay", 2..=3) => return Ok(()),
@@ -1032,6 +1037,7 @@ impl TypedAnalogIr {
                 params: bindings.params,
                 nature_tolerances: bindings.nature_tolerances,
                 conditional: false,
+                assigned: None,
                 noise_power: false,
                 differentiating: false,
             },
@@ -1080,7 +1086,13 @@ impl TypedAnalogIr {
                 ));
             }
             AnalogStmt::Assign { lhs, rhs, span } => {
-                let mut value = self.lower_expr(rhs, scope)?;
+                let mut value = self.lower_expr(
+                    rhs,
+                    Scope {
+                        assigned: Some(lhs),
+                        ..scope
+                    },
+                )?;
                 let kind = scope.variables[lhs];
                 if kind == NumericKind::Integer && !rhs.is_i32_literal() {
                     let round = Unary::Round {
@@ -1548,10 +1560,20 @@ impl TypedAnalogIr {
                     ));
                 }
                 let branch = noise_branch.ok_or_else(|| {
-                    error(
-                        span,
-                        format!("{name} requires an unconditional additive I(p,n) contribution"),
-                    )
+                    if let Some(variable) = scope.assigned {
+                        let refusal = zams_api::support::binding_error(
+                            zams_api::support::Kind::SharedNoise,
+                            variable,
+                        );
+                        Diagnostic::error(refusal.code, span, refusal.to_string())
+                    } else {
+                        error(
+                            span,
+                            format!(
+                                "{name} requires an unconditional additive I(p,n) contribution"
+                            ),
+                        )
+                    }
                 })?;
                 self.noise_source(name, branch, args, scope, span)?;
                 Parts::scalar(0, true)

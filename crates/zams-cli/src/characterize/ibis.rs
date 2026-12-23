@@ -173,6 +173,25 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
         return Err("bias_v must cover -Vmax through 2*Vmax".into());
     }
     check_iv(&sorted)?;
+    // Test both data states inside the rails where the protection
+    // diodes should be off. A disabled output must suppress drive by
+    // at least two orders of magnitude at each supply corner.
+    let (_, n) = sweep(s, s.cells[0], &s.rails, |b, &v| {
+        for fraction in [0.25, 0.5, 0.75] {
+            let bias = fraction * v;
+            for data in [0, 1] {
+                let off = dc(b, v, bias, data)?;
+                let on = dc(b, v, bias, data | 2)?;
+                let drive = if data == 0 { on } else { -on };
+                if !drive.is_finite() || drive <= 0. || !off.is_finite() || off.abs() > 0.01 * drive
+                {
+                    return Err(format!("IBIS enable failed high-impedance check at VDD={v} V, pad={bias} V, data={data}: enabled {on} A, disabled {off} A").into());
+                }
+            }
+        }
+        Ok(())
+    })?;
+    report.fallbacks += n;
     for (x, currents) in sorted {
         let row = currents.map(Currents::components);
         if s.audit {

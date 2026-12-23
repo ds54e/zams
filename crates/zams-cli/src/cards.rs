@@ -107,7 +107,12 @@ pub struct Cards {
     pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<(Analysis, Cards)>,
+    // Native elaboration keeps the first card of each literal run here.
+    // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
+    pub(crate) stream_rc: bool,
+    pub(crate) rc_runs: BTreeMap<IncludeSite, (Arc<String>, std::ops::Range<usize>)>,
+    pub(crate) full_lines: OnceLock<Vec<SpiceLine>>,
     pub(crate) mixed_functions: bool,
     pub(crate) mixed_option_origins: BTreeMap<String, SourceLine>,
     pub(crate) option_warnings: std::sync::Mutex<BTreeSet<String>>,
@@ -1205,8 +1210,67 @@ impl Cards {
         if !self.spectre.is_empty() {
             return Err("this operation requires SPICE source cards".into());
         }
-        Ok(&self.lines)
+        if self.rc_runs.is_empty() {
+            return Ok(&self.lines);
+        }
+        Ok(self.full_lines.get_or_init(|| self.expand_runs(&mut [])))
     }
+
+    // Call before editing individual cards or replaying a mutable deck.
+    pub(crate) fn materialize_runs(&mut self) {
+        if self.rc_runs.is_empty() {
+            return;
+        }
+        let mut blocks = std::mem::take(&mut self.control_blocks);
+        self.lines = self.expand_runs(&mut blocks);
+        self.control_blocks = blocks;
+        self.rc_runs.clear();
+        self.full_lines.take();
+    }
+
+    fn expand_runs(&self, blocks: &mut [(usize, SourceLine)]) -> Vec<SpiceLine> {
+        let mut lines = Vec::new();
+        let mut blocks = blocks.iter_mut().peekable();
+        for (index, line) in self.lines.iter().enumerate() {
+            while let Some((at, _)) = blocks.next_if(|(at, _)| *at == index) {
+                *at = lines.len();
+            }
+            lines.extend(self.stream_line(line).map(|(text, source)| SpiceLine {
+                text: text.into(),
+                source,
+            }));
+        }
+        for (at, _) in blocks {
+            *at = lines.len();
+        }
+        lines
+    }
+
+    pub(crate) fn stream_line<'a>(
+        &'a self,
+        line: &'a SpiceLine,
+    ) -> impl Iterator<Item = (&'a str, Option<SourceLine>)> {
+        let tail = line.source.as_ref().and_then(|first| {
+            let (src, range) = self.rc_runs.get(&(first.file.clone(), first.line))?;
+            Some(
+                src[range.clone()]
+                    .lines()
+                    .enumerate()
+                    .skip(1)
+                    .map(move |(i, raw)| {
+                        (
+                            physical_card(raw, None),
+                            Some(SourceLine {
+                                file: first.file.clone(),
+                                line: first.line + i,
+                            }),
+                        )
+                    }),
+            )
+        });
+        std::iter::once((line.text.as_str(), line.source.clone())).chain(tail.into_iter().flatten())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_with_line_meters(path, false, None, false)
     }
@@ -1245,6 +1309,7 @@ impl Cards {
         sens_rc: Option<Arc<crate::deck::SensRc>>,
     ) -> Result<Self> {
         let mut cards = Self {
+            stream_rc: !meter_native_lines && !check_ie_invariance && sens_rc.is_none(),
             sampled_source: sampled_source.map(str::to_ascii_lowercase),
             analysis: analysis.map(str::to_owned),
             periodic_stb,
@@ -1542,6 +1607,33 @@ impl Cards {
             self.lines.extend_from_slice(&parsed.lines[start..*end]);
             start = *end;
             match action {
+                Action::RcRun {
+                    first,
+                    src,
+                    start,
+                    end,
+                } => {
+                    let mut lines =
+                        src[*start..*end]
+                            .lines()
+                            .enumerate()
+                            .map(|(i, raw)| SpiceLine {
+                                text: physical_card(raw, None).into(),
+                                source: Some(SourceLine {
+                                    file: first.file.clone(),
+                                    line: first.line + i,
+                                }),
+                            });
+                    if self.stream_rc && end - start >= 256 {
+                        self.rc_runs.insert(
+                            (first.file.clone(), first.line),
+                            (src.clone(), *start..*end),
+                        );
+                        self.lines.extend(lines.next());
+                    } else {
+                        self.lines.extend(lines);
+                    }
+                }
                 Action::Include(edge) => {
                     self.read_include(&edge.resolve(&mut cache.sourcepath)?, stack, cache)?;
                 }
@@ -1789,6 +1881,23 @@ impl Cards {
             self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
         }
         result?;
+        // Card-indexed rewrites and guarded sections need the complete
+        // mutable sequence before any preprocessing or control replay.
+        if !self.rc_runs.is_empty()
+            && (self.control.present
+                || self.has_deferred_cards()
+                || self.lines.iter().any(|line| {
+                    let (cmd, args) = split(&line.text);
+                    matches!(lowercase(cmd).as_ref(), ".alter" | ".step" | ".data")
+                        || (cmd.eq_ignore_ascii_case(".dc")
+                            && args.split_whitespace().any(|arg| {
+                                arg.starts_with(['r', 'R']) || arg.eq_ignore_ascii_case("temp")
+                            }))
+                        || parasitics::candidate(line)
+                }))
+        {
+            self.materialize_runs();
+        }
         self.select_control_outputs(cache)
     }
 }
@@ -1984,6 +2093,14 @@ impl EagerInclude {
 }
 
 enum Action {
+    // Syntax replay borrows consecutive R/C cards from the verified input
+    // snapshot. Only the last line can still acquire a continuation.
+    RcRun {
+        first: SourceLine,
+        src: Arc<String>,
+        start: usize,
+        end: usize,
+    },
     Include(EagerInclude),
     Deferred(IncludeSite),
     Control(ControlBlock, bool),
@@ -1996,7 +2113,7 @@ impl ParsedCards {
         !self.lines.is_empty()
             || self.actions.iter().any(|(_, action)| match action {
                 Action::Control(block, _) => !block.cards.is_empty(),
-                Action::Include(..) | Action::Deferred(_) => true,
+                Action::Include(..) | Action::Deferred(_) | Action::RcRun { .. } => true,
             })
     }
 
@@ -2108,6 +2225,54 @@ impl ParsedCards {
                 (Some((name, _)), Some(requested)) => name.eq_ignore_ascii_case(requested),
                 _ => false,
             } {
+                continue;
+            }
+            // Match only literals that need no CLI unit rewrite. Leave
+            // the final physical card mutable until all continuations,
+            // including those after comments, have been seen.
+            let simple_rc = |s: &str| {
+                if !s.starts_with(['R', 'r', 'C', 'c'])
+                    || s.contains(['=', '(', ')', '{', '}', ',', '\'', '"'])
+                {
+                    return false;
+                }
+                let (cmd, args) = split(s);
+                let mut fields = args.split_whitespace();
+                let Some(value) = fields.nth(2) else {
+                    return false;
+                };
+                !cmd.contains(['.', '%'])
+                    && fields.next().is_none()
+                    && matches!(zams_solve::expr::parse_scale(value),
+                        Ok(zams_solve::expr::ParsedScale::Scaled(n, power, 1))
+                            if n.len() + zams_solve::expr::scale_len(power) == value.len())
+            };
+            if !data && simple_rc(raw) {
+                let mut last = (i, raw);
+                while let Some((j, next)) =
+                    lines.next_if(|(_, next)| simple_rc(physical_card(next, None)))
+                {
+                    last = (j, physical_card(next, None));
+                }
+                if last.0 > i {
+                    let offset = |s: &str| s.as_ptr() as usize - src.as_ptr() as usize;
+                    let start = offset(raw);
+                    let end = start + src[start..offset(last.1)].trim_end().len();
+                    self.record(Action::RcRun {
+                        first: source(),
+                        src: src.clone(),
+                        start,
+                        end,
+                    });
+                }
+                previous = Some(self.lines.len());
+                self.lines.push(SpiceLine {
+                    text: last.1.into(),
+                    source: Some(SourceLine {
+                        file: file.clone(),
+                        line: last.0 + 1,
+                    }),
+                });
                 continue;
             }
             // Keep enclosing boundaries visible even if the table is

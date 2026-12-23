@@ -90,6 +90,8 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
         live.then_some("tran")
     };
     let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
+    // Diagnostic replay rewrites the analysis cards and may report any site.
+    cards.materialize_runs();
     let result = if schedule {
         live::run(&flags, &mut cards, parasitics, report)
     } else {

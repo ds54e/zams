@@ -99,7 +99,7 @@ pub(super) fn noise_seed(base: u64, name: &str) -> u64 {
 
 pub(super) struct Island<'a> {
     pub name: &'a str,
-    deck: &'a LoadedDeck,
+    pub(super) deck: &'a LoadedDeck,
     pub builder: CircuitBuilder,
     pub rails: BTreeSet<Node>,
     pub guards: Vec<SsE2l>,

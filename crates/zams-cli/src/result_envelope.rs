@@ -9,6 +9,7 @@ use std::process::ExitCode;
 pub(crate) struct Run {
     pub analysis: &'static str,
     pub points: usize,
+    pub soa: String,
     pub measurements: crate::measure::Measurements,
     pub coordinates: std::collections::BTreeMap<String, f64>,
     pub results: Vec<(String, f64)>,
@@ -72,6 +73,9 @@ impl Report {
             out.push_str(&run.measurements.json());
             out.push_str(r#"},"coordinates":"#);
             write_numbers(&mut out, &run.coordinates);
+            if !run.soa.is_empty() {
+                write!(out, r#","soa":{}"#, run.soa).unwrap();
+            }
             if !run.results.is_empty() {
                 out.push_str(r#","results":"#);
                 write_numbers(&mut out, run.results.iter().map(|(k, v)| (k, v)));
@@ -88,6 +92,9 @@ impl Report {
         for run in &self.runs {
             let suffix = if run.points == 1 { "" } else { "s" };
             writeln!(text, "{}  {} point{suffix}", run.analysis, run.points).unwrap();
+            if !run.soa.is_empty() {
+                writeln!(text, "  SOA {}", run.soa).unwrap();
+            }
             for (name, value) in &run.results {
                 writeln!(text, "  {name} = {value:.8e}").unwrap();
             }

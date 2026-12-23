@@ -23,11 +23,12 @@ const STORE: &str = "PDK store";
 
 fn manifest(path: &str) -> String {
     let digest = "0".repeat(64);
+    let license = engine_bundle::license("bsim4_ecl.osdi");
     format!(
         r#"{{"schema":"zams.osdi-bundle/1","target":"{MAC}","entries":[
-        {{"path":{},"sha256":"{digest}"}},
-        {{"name":"psp103.osdi","sha256":"{digest}"}},
-        {{"name":"bsim3v3.osdi","sha256":"{digest}"}}]}}"#,
+        {{"path":{},"license":"{license}","sha256":"{digest}"}},
+        {{"name":"psp103.osdi","license":"LicenseRef-Si2-CMC","sha256":"{digest}"}},
+        {{"name":"bsim3v3.osdi","license":"LicenseRef-BSIM3v3","sha256":"{digest}"}}]}}"#,
         quote_json(path)
     )
 }
@@ -311,7 +312,7 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
         MAC,
         "runner: macos-15",
         "shasum -a 256",
-        "v020_cross_os_paths",
+        "scripts/archive_smoke.py --zams",
         "\"$bin\" demo",
         "pdk doctor --format json",
     ] {

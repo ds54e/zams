@@ -18,49 +18,40 @@ python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_sig
 
 Publication requires the archived CLI to report the release version, run
 the demo and load an OSDI resistor with `pdk inspect` on Ubuntu 22.04,
-Debian 12 and AlmaLinux 9 for each architecture. Only the smoke jobs receive
+Debian 12 and AlmaLinux 8 and 9 for each architecture. Only the smoke jobs receive
 the separately built test library.
 
 ## Build OSDI review archives
 
-Dispatch [OSDI packaging](../.github/workflows/osdi-archive.yml) with the
-version and a successful, trusted, same-repository source run ID. Review
-the run and model redistribution terms first. Supply two artifacts named
-`osdi-inputs-linux-x86_64` and `osdi-inputs-linux-aarch64`. Each needs
-the following files at its root, with the indicated subdirectories.
+[OSDI packaging](../.github/workflows/osdi-archive.yml) takes a trusted
+same-repository run ID and the checkout version prefixed with `v`.
+Supply one `osdi-inputs-TARGET` artifact for each [target](pdk.md).
+Each needs the pinned ngspice-47 tarball, PSP103 tree, reviewed BSIM3v3
+source with includes, native OpenVAF-R, LICENSE and NOTICE. The workflow
+supplies the ABI header. See [input paths](../scripts/osdi_release.py).
+For [OpenVAF v24.0.2mob](https://github.com/OpenVAF/OpenVAF-Reloaded/releases/tag/v24.0.2mob)
+keep the macOS ARM64 `bin/` and `lib/` layout. Place the Windows UCRT
+executable and its DLLs together under `bin/`. The Linux ARM64 compiler,
+BSIM3v3 tree, LICENSE and NOTICE still need approved pins.
 
-| Input | Purpose |
-| --- | --- |
-| `tarballs/ngspice-47.tar.gz` | Pinned Berkeley BSIM4 sources. The workflow supplies the checked-in ABI header. |
-| `ihp_sg13g2/psp103/` | Complete PSP103 tree from the [base toolchain](pdk.md#base-toolchain), including every [pinned file](../scripts/osdi-inputs.sha256) in this directory. |
-| `bsim3v3/bsim3v3.va` | Reviewed BSIM3v3 source with its relative includes. Supply this separately from the base toolchain. |
-| `bin/openvaf-r` | Native OpenVAF-Reloaded with the Ubuntu 24.04 LLVM 18 runtime. The x86_64 executable must match the repository pin. Set repository variable `OSDI_OPENVAF_AARCH64_SHA256` to the independently reviewed lowercase SHA-256 of the native ARM executable. |
-| `LICENSE` and `NOTICE` | Combined model terms including BSIM3v3, exact source and compiler revisions, attributions and Si2 CMC notice. |
-
-The archive job compiles C BSIM4 with baseline CPU flags in manylinux_2_28.
-The newer OpenVAF compiler runs on Ubuntu 24.04 with `--target_cpu generic`
-for both Verilog-A models. Only freshly compiled libraries enter staging.
-All three must pass the glibc, machine and ISA checks before the job compares
-two independent packagings of the same files.
+Release preparation is incomplete. Review source revisions, model terms
+and redistribution rights. Compare `python3 scripts/osdi_release.py review
+inputs TARGET` with independently obtained hashes and add approved values
+to [the release pins](../scripts/osdi-release-inputs.sha256). Builders reject any
+unlisted file. Two fresh machines compile each target. A separate job
+compares normalized libraries and notices byte for byte by SHA-256 before
+packaging. Review artifacts end in `-unsigned`.
 
 ## Verify the result
 
-Each artifact contains the tarball, its `.sha256` receipt, the embedded
-per-file `manifest.json` as a separate file, and `SHA256SUMS` covering all
-three. Configure the ASCII-armored `OSDI_GPG_PRIVATE_KEY` secret and, for
-an encrypted key, `OSDI_GPG_PASSPHRASE`. With a key, signing and verification
-must succeed. Without one, only unsigned review runs are allowed. Select
-`release_signed` to require a verified detached signature before upload.
+The checked-in [fingerprint](../scripts/osdi-release.fingerprint) and
+[public keyring](../scripts/osdi-release.gpg.hex) are verification fixtures.
+No prebuilt OSDI bundles accompany this release. The archive workflow
+produces unsigned review artifacts only. Before distributing signed models,
+replace the fixture pins with the approved fingerprint and public keyring,
+update the signature fixtures and rebuild the CLI.
 
-Download one artifact into `dist/`. For a signed release, use a keyring
-containing the independently verified release public key. From the checkout run
-
-```sh
-cd dist
-gpg --verify SHA256SUMS.asc SHA256SUMS
-sha256sum --check --strict SHA256SUMS
-python3 ../scripts/build_osdi_archive.py --check-bundle zams-osdi-bundle-*.tar.gz
-```
-
-For unsigned review, omit the GPG command and compare the archive digest
-with a trusted source before loading any native code.
+CLI and runner checksums are unsigned for this release. Once
+`keys/zams-release.asc` is tracked, publication requires a matching
+`RELEASE_GPG_FINGERPRINT` and `RELEASE_GPG_PRIVATE_KEY`, plus
+`RELEASE_GPG_PASSPHRASE` for an encrypted key.

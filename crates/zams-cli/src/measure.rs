@@ -791,12 +791,9 @@ pub(crate) fn snap_derivative_limit(
 pub(super) fn modulation_jumps(deck: &zams_solve::SpiceDeck) -> Result<Vec<f64>> {
     let (step, stop) = deck.tran.ok_or("missing .tran")?;
     let mut jumps = Vec::new();
-    for e in deck.elements() {
-        if !matches!(e.kind, 'v' | 'i') {
-            continue;
-        }
+    for (_, args, _) in deck.source_cards() {
         // Source sweeps and explicit biases both elaborate to DC value waveform.
-        let waveform = match e.args.as_slice() {
+        let waveform = match args {
             [dc, _, rest @ ..] if dc == "dc" => rest,
             args => args,
         };

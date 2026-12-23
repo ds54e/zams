@@ -165,6 +165,8 @@ pub struct Config {
     /// Relative LTE budget for transient acceptance and adaptive step sizing.
     pub errpreset: ErrPreset,
     pub backend: Backend,
+    /// Try certified LDLᵀ for passive transient RC stages.
+    pub spd_ldlt: bool,
     /// Pivot selection and numeric column reuse in sparse transient Newton solves.
     pub sparse_lu_mode: crate::SparseLuMode,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
@@ -221,6 +223,7 @@ impl Default for Config {
             uic: false,
             errpreset: ErrPreset::default(),
             backend: Backend::Auto,
+            spd_ldlt: false,
             sparse_lu_mode: Default::default(),
             chord_depth: 1,
             condense: false,
@@ -312,9 +315,7 @@ impl Config {
 
     fn check_noise_sources(&self, c: &Circuit) -> Result<()> {
         if self.noise_scale != 0. && self.white_noise_seed.is_some() {
-            if !c.channels.is_empty() {
-                return Err(error("transient white noise does not support passive N-port scattering channel noise"));
-            }
+            c.check_channels("trannoise")?;
             if self.noise_fmax.is_none() && c.has_diode_flicker() {
                 return Err(error(
                     "transient noise does not support diode flicker noise (nonzero KF)",
@@ -2027,7 +2028,7 @@ impl Simulator {
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.
         circuit.reject_bjt_delay()?;
-        circuit = circuit.start_transient()?;
+        circuit = circuit.start_transient(config.uic)?;
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
         if config.noise_seed().is_some() && config.noise_fmax.is_none() {
@@ -5329,6 +5330,7 @@ impl Simulator {
         }
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
+        self.circuit.spd_ldlt = self.config.spd_ldlt;
         self.circuit.sparse_lu_mode = self.config.sparse_lu_mode;
         self.circuit.linear_capacity = if self.config.sqrt2_ladder() && self.config.adaptive {
             4
@@ -5641,6 +5643,7 @@ impl Simulator {
                 next_h = next_h.min(bound.min(self.config.initial_step).max(floor));
             }
         }
+        let breakpoint_cap = next_break == Some(cap);
         let original_cap = cap;
         if cap < limit && cap < cell_end {
             let slack = (8. * f64::EPSILON * cap).min(0.25 * next_h.min(cap - self.time));
@@ -5738,7 +5741,10 @@ impl Simulator {
             && self.circuit.tral.is_some_and(|cfg| cfg.rho_v == MX_RADIUS);
         let governor = self.controller.governor();
         let wake_start = (governed && !governor.paused()).then(|| self.tral_stats().defect_wakes);
+        // Retry policy is local to this accepted origin. Never publish it
+        // in a controller, checkpoint, or shared circuit workspace.
         let mut sync_tral = false;
+        let mut numerical_rejects = 0;
         let mut failed_storage = Vec::new();
         let mut lte_rejected = false;
         let mut force_restart = false;
@@ -5812,7 +5818,30 @@ impl Simulator {
                 let needs_repair = || {
                     image.is_some_and(|im| im.anchors.iter().flatten().any(|a| a.step != im.step))
                 };
-                let sync = sync_tral || end == limit;
+                // Land on the native charge law before the corner clears
+                // previous and the LTE stencil. A later wake cannot remove
+                // a fixed Q_exact - Q_affine from the accepted DAE by
+                // cutting h. Recompute landing on every retry.
+                let landing = knee.is_some()
+                    || (end == cap && (breakpoint_cap || cap != original_cap || c.is_corner(end)));
+                // Preserve individual limiter wakes and fixed-step defect
+                // certification on intrinsic-only networks at the reference
+                // tolerance. Explicit storage (including floating plates)
+                // or tighter tolerances always require the exact landing.
+                // Gear drops its incoming history at a corner. Keep the
+                // outgoing Euler sample native too: it and the landing
+                // supply both charges for the first BDF2 step. Recompute
+                // from the accepted origin so every retry uses the same law.
+                let gear_start = self.config.method == Method::Gear2
+                    && self.config.adaptive
+                    && self.controller.previous.is_none()
+                    && self.time > 0.
+                    && c.is_corner(self.time);
+                let exact_corner = (landing || gear_start)
+                    && (self.config.rtol.min(c.newton_tolerances()[0]) < 1e-4
+                        || !c.history_capacitors().is_empty()
+                        || (self.config.adaptive && !c.stateful()));
+                let sync = sync_tral || end == limit || exact_corner;
                 if !c.reduced_newton {
                     // Full Newton uses motion on any unknown, even at a stop.
                     // Wake pure devices together for one repair step, but
@@ -5824,8 +5853,18 @@ impl Simulator {
                                 .zip(self.x.iter())
                                 .any(|(a, b)| (a - b).abs() > motion)
                         });
-                    if !moving || needs_repair() {
-                        c.begin_tral(image, end, sync || (moving && !c.stateful()));
+                    // A synchronized TRAL trial still owns the endpoint and
+                    // disables ordinary native Newton probes. With a native
+                    // landing and no stale anchors to repair, use the same
+                    // unlimited balance checks as a non-TRAL restart.
+                    let native_restart = gear_start && exact_corner;
+                    if (!moving && !native_restart) || needs_repair() {
+                        c.begin_full_tral(
+                            image,
+                            end,
+                            sync || (moving && !c.stateful()),
+                            self.config.rtol,
+                        );
                     }
                 } else if governed && governor.paused() {
                     // Wake dormant charge once before dropping the image.
@@ -5929,6 +5968,8 @@ impl Simulator {
                     }
                     if e.newton_time.is_some() {
                         self.stats.rejection_reasons.newton += 1;
+                        numerical_rejects += 1;
+                        sync_tral |= numerical_rejects >= 2;
                     } else {
                         self.stats.rejection_reasons.other += 1;
                     }
@@ -6111,6 +6152,8 @@ impl Simulator {
                 // Shrinking the step cannot resolve a change from affine
                 // to exact charge. Wake dormant models and repair their
                 // history on the retry before testing the Gear stencil.
+                numerical_rejects += 1;
+                sync_tral |= numerical_rejects >= 2;
                 if scratch.lte.track_tral {
                     // Keep the union across retries, never across accepted
                     // steps. A device woken earlier still needs its repair.
@@ -6121,7 +6164,7 @@ impl Simulator {
                         }
                     }
                 } else {
-                    sync_tral = method == Method::Gear2 && !self.circuit.reduced_newton;
+                    sync_tral |= method == Method::Gear2 && !self.circuit.reduced_newton;
                 }
                 lte_rejected = true;
                 self.stats.lte_rejected += 1;

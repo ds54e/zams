@@ -107,22 +107,24 @@ impl Simulator {
         // A memoryless nonlinearity can turn even a linear ramp into an
         // arbitrarily narrow peak. Refinement can prove an excess, but
         // missing one on both meshes cannot certify a safe upper bound.
-        let time_resolved = stop == self.time
-            || !(self.circuit.has_opaque_time_law()
-                || self.circuit.has_driven_memoryless_nonlinearity(self.time));
+        let driven = stop > self.time
+            && self
+                .circuit
+                .has_driven_nonlinear_component(self.time, self.config.uic);
+        let opaque = stop > self.time && self.circuit.has_opaque_time_law();
         let mut monitors = Vec::with_capacity(probes.len());
         for &(p, n, signed) in probes {
             let stress = Stress(p, n, signed);
             let mut peak = SoaPeak {
                 time: self.time,
                 value: stress.value(&self.x),
-                time_resolved,
+                time_resolved: !opaque && (!driven || self.circuit.prescribed_voltage(p, n)),
             };
             peak.observe(self.time, stress.value(&self.x), signed)?;
             monitors.push(Monitor { stress, peak });
         }
-        if !time_resolved {
-            let cap = (stop - self.time) / 1024.;
+        if monitors.iter().any(|m| !m.peak.time_resolved) {
+            let cap = (stop - self.time) / if driven { 4096. } else { 1024. };
             let mark = self.snapshot()?;
             self.with_isolated_replay(&mark, &mut None, |refined| {
                 refined.peaks_on_mesh(&mut monitors, stop, cap, &mut |_| Ok(()))

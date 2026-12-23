@@ -135,6 +135,9 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;
     let tile = input("--tile-k")?.unwrap_or(0.);
+    if tile < 0. {
+        return Err("--tile-k must be a nonnegative temperature rise above ambient".into());
+    }
     let tc = input("--tc1")?.unwrap_or(0.);
     if rth.is_some_and(|v| v <= 0.) || !(1. + tc * tile).is_finite() || 1. + tc * tile <= 0. {
         return Err("invalid wire thermal parameters".into());

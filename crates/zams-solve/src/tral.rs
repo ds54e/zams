@@ -30,6 +30,15 @@ impl Default for TralConfig {
     }
 }
 
+impl TralConfig {
+    // The affine remainder is quadratic in the local displacement. Use
+    // the same square-root budget scaling as calibrated_radius. Leave the
+    // 1e-4 reference, looser presets and explicit smaller bounds intact.
+    pub(crate) fn full_radius(self, reltol: f64) -> f64 {
+        self.rho_v * (reltol / 1e-4).min(1.).sqrt()
+    }
+}
+
 // Presets are expanded before entering the solver. Only mx requests this
 // radius with reduced Newton. Leave the default TRAL calibration unchanged.
 pub(crate) const MX_RADIUS: f64 = 2.5e-4;

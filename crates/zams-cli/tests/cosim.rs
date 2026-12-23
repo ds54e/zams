@@ -1036,7 +1036,7 @@ module sar(input cmp,rail,zero, output pad);
     always #1 clk = ~clk;
     logic drv;
     initial drv <= 1'b0;
-    always_ff @(posedge clk) drv <= ~drv;
+    always @(posedge clk) drv <= ~drv;
     assign pad = drv;
 endmodule",
     );

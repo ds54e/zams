@@ -23,6 +23,23 @@ Resume requires the same proposal, method, specs and budget. Choose N before run
 
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens`.
 
+`.assert` requires a `.tran` analysis. Co-simulation and its MC trials reject
+`.soa` and `.assert` because the SOA replay cannot reproduce digital feedback.
+Direct and batch runs include monitor results under `runs[].soa` in JSON.
+An advisory `.soa` excess keeps the run successful. A mandatory violation
+or unknown verdict retains measurements and exits 1.
+
+Time-varying drives and released initial charge or flux can hide a narrow
+nonlinear peak. A replay can prove an excess. Otherwise stress can remain
+unknown even with storage. Ideal DC, pulse and piecewise-linear sources
+constrain their terminal voltages independently of load current.
+In `mc`, a failed or unknown assertion leaves scalar measurements unresolved.
+
+Transient `pvt mc` campaigns record `assertion_failures` and `assertion_unknown`
+separately from `solver_failures`. Both prevent a trial passing joint yield.
+Reports include the solved metrics. The command exits nonzero after publishing
+the reports, including on resume.
+
 Run `zams sim --soa --netlist stress.sp --aging law.txt --thermal-history die.csv` for one MOS instance in a single transient. The following synthetic coefficients illustrate the file format only. Supply calibrated values and validity bounds for the device.
 
 ```text

@@ -144,8 +144,10 @@ impl Model {
     pub(crate) fn pure_power_laws(&self) -> bool {
         self.load_noise_params.is_some()
             && self.noise.iter().all(|s| {
-                matches!(s.transfer, NoiseTransfer::Flicker)
-                    && matches!(self.white_transfer(&s.name, s.nodes), NoiseTransfer::Kcl)
+                // Independent white KCL sources are sampled separately.
+                matches!(s.transfer, NoiseTransfer::Kcl)
+                    || (matches!(s.transfer, NoiseTransfer::Flicker)
+                        && matches!(self.white_transfer(&s.name, s.nodes), NoiseTransfer::Kcl))
             })
     }
 
@@ -248,9 +250,8 @@ impl WhiteNoiseSample {
                     if pure {
                         let (p, e) =
                             flicker_params.ok_or_else(|| invalid("missing OSDI 1/f parameters"))?;
-                        let (p, e) = (p[src.index], e[src.index]);
+                        let (p, e) = (p[src.index].abs(), e[src.index]);
                         if !p.is_finite()
-                            || p < 0.
                             || !(0.0..2.0).contains(&e)
                             || (p - power).abs() > 1e-12 * p.max(power)
                         {

@@ -53,6 +53,7 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
     }
 
     let Some(temp) = temp else { return Ok(()) };
+    cards.full_lines.take();
     let mut depth = crate::cards::SpiceDepth::default();
     let mut kept = Vec::with_capacity(cards.lines.len());
     for mut line in std::mem::take(&mut cards.lines) {

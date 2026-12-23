@@ -1,7 +1,7 @@
 //! Differentiate SPICE top-level parameters. Card differences require elaboration
 //! only. A missing column invalidates the entire pullback for that variable.
 use super::*;
-use crate::{deck::load_deck, expr::scalar, quoted};
+use crate::{deck::load_single_deck, expr::scalar, quoted};
 use std::io::Write as _;
 use std::{collections::BTreeSet, path::Path, time::Instant};
 use zams_cli::json_envelope::Status;
@@ -52,11 +52,9 @@ impl Request<'_> {
             sets.push(format!("{key}={value:e}"));
             flags.insert("--set".into(), sets.join("\0"));
         }
-        let mut deck = if self.analysis == "tran" {
-            crate::deck::load_forced_deck(self.path, &flags, false)?
-        } else {
-            load_deck(self.path, &flags)?
-        };
+        // Select the same source clauses as the corresponding standalone
+        // analysis on every load, including overrides and stencil points.
+        let mut deck = load_single_deck(self.path, &flags, false, Some(self.analysis))?;
         // The card stencil differentiates the already scaled R arguments.
         // Keep the solver axes in those same effective ohms. Ordinary sens
         // restores nominal ohms here and includes the scale in its derivative.

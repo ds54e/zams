@@ -110,7 +110,7 @@ mod complexity {
                 ":130: subcircuit definition depth exceeds limit of 128",
                 1000,
             ),
-            ("continuations.sp", 4, "expression syntax near", 1000),
+            ("continuations.sp", 3, "expression syntax near", 1000),
             (
                 "cycle.sp",
                 4,

@@ -7,10 +7,13 @@ const PHASES: usize = 128;
 const BINS: usize = 2048;
 type Pdf = Vec<f64>;
 
-fn quantile(pdf: &[f64], p: f64) -> usize {
+// Integrate from the relevant tail. Forming 1 - BER would lose
+// significant bits and subtracting bulk bins would swamp a rare tail.
+fn quantile(pdf: &[f64], p: f64, upper: bool) -> usize {
     let mut target = pdf.iter().sum::<f64>() * p;
-    for (i, &v) in pdf.iter().enumerate() {
-        target -= v;
+    for j in 0..=BINS {
+        let i = if upper { BINS - j } else { j };
+        target -= pdf[i];
         if target <= 0. {
             return i;
         }
@@ -66,25 +69,33 @@ fn distribution(
     out
 }
 
-fn kernel(rj: f64, dj: f64) -> Vec<(isize, f64)> {
-    // Equal-weight Dirac pair broadened by independent Gaussian jitter.
-    let mut weights = std::collections::BTreeMap::new();
-    for sign in [-1., 1.] {
-        for j in -120..=120 {
-            let z = j as f64 / 20.;
-            let x = (0.5 * sign * dj + rj * z) * PHASES as f64;
-            let f = x - x.floor();
-            for (k, w) in [(0, 1. - f), (1, f)] {
-                *weights.entry(x.floor() as isize + k).or_insert(0.) += w * (-0.5 * z * z).exp();
-            }
+// One UI of padding covers at least twelve sigma on either side
+// under the jitter constraint. The discarded mass is below 4e-33.
+fn kernel(rj: f64, dj: f64, shift: f64) -> Vec<(isize, f64)> {
+    use crate::spectre::statistics::normal::survival;
+    let phases = PHASES as f64;
+    let radius = PHASES as isize;
+    let mut weights = Vec::new();
+    for k in -radius..=radius {
+        let mut weight = 0.;
+        for sign in [-1., 1.] {
+            let x = k as f64 + shift - 0.5 * sign * dj * phases;
+            let mass = if rj == 0. {
+                // Linear interpolation for an off-grid Dirac impulse.
+                (1. - x.abs()).max(0.)
+            } else {
+                // Reflect each interval to the smaller Gaussian tail
+                // before differencing, avoiding cancellation near one.
+                let sigma = rj * phases;
+                survival((x.abs() - 0.5) / sigma) - survival((x.abs() + 0.5) / sigma)
+            };
+            weight += 0.5 * mass;
+        }
+        if weight > 0. {
+            weights.push((k, weight));
         }
     }
-    let sum = weights.values().sum::<f64>();
     weights
-        .into_iter()
-        .filter(|v| v.1 > 0.)
-        .map(|(i, w)| (i, w / sum))
-        .collect()
 }
 
 fn width(open: &[bool]) -> usize {
@@ -131,9 +142,12 @@ pub(super) fn run(
     let ber = value("--target-ber", 1e-3)?;
     let rj = value("--rj", 0.)? / ui;
     let dj = value("--dj", 0.)? / ui;
-    if !(0. < ber && ber < 0.5 && rj >= 0. && dj >= 0. && 6. * rj + dj / 2. <= 0.5) {
+    if ber < 1e-15 {
+        return Err("statistical eye target BER below supported precision (minimum 1e-15)".into());
+    }
+    if !(ber < 0.5 && rj >= 0. && dj >= 0. && 6. * rj + dj / 2. <= 0.5) {
         return Err(
-            "expected 0 < BER < 0.5 and nonnegative jitter with 6 RJ + DJ/2 <= UI/2".into(),
+            "expected 1e-15 <= BER < 0.5 and nonnegative jitter with 6 RJ + DJ/2 <= UI/2".into(),
         );
     }
     let rows = window.rows(r, runs.start)?;
@@ -185,18 +199,40 @@ pub(super) fn run(
     let digits: Vec<_> = (0..symbols)
         .map(|i| thresholds.partition_point(|&t| samples[i * PHASES + PHASES / 2] > t))
         .collect();
-    let codes: Vec<_> = (3..symbols - 1)
+    let transitions = digits.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    if flags.contains_key("--target-ber") && transitions < cdr::MIN_TRANSITIONS as usize {
+        return Err(format!(
+            "need at least 64 qualifying symbol transitions (found {transitions})"
+        )
+        .into());
+    }
+    let padding = if rj > 0. { PHASES } else { PHASES / 2 };
+    let history = 3..symbols - 1 - usize::from(rj > 0.);
+    let codes: Vec<_> = history
+        .clone()
         .map(|i| digits[i - 3..=i].iter().fold(0, |a, d| a * levels + d))
         .collect();
     if (0..levels).any(|l| !codes.iter().any(|c| c % levels == l)) {
         return Err("missing symbol level at UI center".into());
     }
-    let jitter = kernel(rj, dj);
+    // Sample Gaussian intervals at their midpoints, so a transition
+    // on a grid boundary gets no artificial half-bin of probability.
+    // Evaluate the center separately for the vertical opening.
+    let jitter = kernel(rj, dj, 0.);
+    let center = kernel(rj, dj, if rj > 0. { 0.5 } else { 0. });
     let mut pdfs = vec![];
     let mut extremes = vec![];
-    for phase in 0..=2 * PHASES {
-        let values: Vec<_> = (3..symbols - 1)
-            .map(|i| samples[i * PHASES + phase - PHASES / 2])
+    for phase in 0..=PHASES + 2 * padding {
+        let values: Vec<_> = history
+            .clone()
+            .map(|i| {
+                let k = i * PHASES + phase - padding;
+                if rj > 0. {
+                    samples[k].midpoint(samples[k + 1])
+                } else {
+                    samples[k]
+                }
+            })
             .collect();
         let mut range = vec![(f64::INFINITY, f64::NEG_INFINITY); levels];
         for (&v, &c) in values.iter().zip(&codes) {
@@ -209,17 +245,11 @@ pub(super) fn run(
     }
     let mut reports = vec![];
     for (l, &threshold) in thresholds.iter().enumerate() {
-        let mut open = vec![];
-        let mut peak = vec![];
-        let mut height = 0.;
-        let mut bound = 0.;
-        for phase in 0..=PHASES {
+        let opening = |phase: usize, offsets: &[(isize, f64)]| {
             let mut pair = [vec![0.; BINS + 1], vec![0.; BINS + 1]];
             let (mut lower, mut upper) = (f64::NEG_INFINITY, f64::INFINITY);
-            for &(offset, weight) in &jitter {
-                let i = (phase + PHASES / 2)
-                    .checked_add_signed(offset)
-                    .ok_or("jitter exceeds phase grid")?;
+            for &(offset, weight) in offsets {
+                let i = (phase + padding).strict_add_signed(offset);
                 lower = lower.max(extremes[i][l].1);
                 upper = upper.min(extremes[i][l + 1].0);
                 for (j, pdf) in pair.iter_mut().enumerate() {
@@ -228,17 +258,29 @@ pub(super) fn run(
                     }
                 }
             }
-            let a = quantile(&pair[0], 1. - ber) as f64;
-            let b = quantile(&pair[1], ber) as f64;
-            open.push(a < threshold && threshold < b);
-            peak.push(lower < threshold && threshold < upper);
-            if phase == PHASES / 2 {
-                height = (b - a).max(0.) * dv;
-                bound = (upper - lower).max(0.) * dv;
-            }
+            let a = quantile(&pair[0], ber, true) as f64;
+            let b = quantile(&pair[1], ber, false) as f64;
+            (a, b, lower, upper)
+        };
+        let (a, b, lower, upper) = opening(PHASES / 2, &center);
+        let height = (b - a).max(0.) * dv;
+        let bound = (upper - lower).max(0.) * dv;
+        let mut open = [false; PHASES];
+        let mut peak = [false; PHASES];
+        for phase in 0..PHASES {
+            let (lo, hi, min, max) = opening(phase, &jitter);
+            open[phase] = lo < threshold && threshold < hi;
+            peak[phase] = min < threshold && threshold < max;
         }
-        let width_s = width(&open) as f64 * ui / PHASES as f64;
-        let peak_s = width(&peak) as f64 * ui / PHASES as f64;
+        let span = |low: f64, high: f64, mask: &[bool]| {
+            if low < threshold && threshold < high {
+                width(mask) as f64 * ui / PHASES as f64
+            } else {
+                0.
+            }
+        };
+        let width_s = span(a, b, &open);
+        let peak_s = span(lower, upper, &peak);
         reports.push(format!(r#"{{"threshold":{},"eye_width":{width_s},"eye_height":{height},"peak_distortion_height":{bound},"peak_distortion_width":{peak_s}}}"#,lo+threshold*dv));
     }
     writeln!(

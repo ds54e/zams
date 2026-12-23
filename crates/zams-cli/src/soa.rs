@@ -15,9 +15,10 @@ enum Kind {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Monitor {
-    probe: String,
+    pub probe: String,
+    pub origin: Option<zams_solve::SourceLine>,
     limit: f64,
-    assertion: bool,
+    pub assertion: bool,
     kind: Kind,
 }
 
@@ -36,6 +37,7 @@ impl Monitor {
         }
         Ok(Self {
             probe,
+            origin: None,
             limit,
             assertion,
             kind,
@@ -48,10 +50,10 @@ impl Monitor {
             Kind::Min => v < self.limit,
         }
     }
-    fn report(&self, peak: SoaPeak) -> String {
+    fn report(&self, peak: SoaPeak, bounded: bool) -> String {
         let verdict = if self.exceeds(peak.value) {
             "true"
-        } else if peak.time_resolved {
+        } else if peak.time_resolved || bounded {
             "false"
         } else {
             "null"
@@ -142,26 +144,53 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     }
     let (report, failed) = evaluate(&deck, deck.circuit()?, &requested, None)?;
     writeln!(std::io::stdout(), "{report}")?;
-    verdict(failed)
+    failed.check()
 }
 
-fn verdict(failed: bool) -> Result<()> {
-    if failed {
-        return Err(".assert violated or UNKNOWN".into());
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Verdict {
+    #[default]
+    Pass,
+    Unknown,
+    Violated,
+}
+
+#[derive(Debug)]
+pub(super) struct AssertionError(&'static str);
+
+impl std::fmt::Display for AssertionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
-    Ok(())
+}
+
+impl std::error::Error for AssertionError {}
+
+impl Verdict {
+    pub fn check(self) -> Result<()> {
+        match self {
+            Self::Pass => Ok(()),
+            Self::Unknown => Err(AssertionError(".assert UNKNOWN").into()),
+            Self::Violated => Err(AssertionError(".assert violated").into()),
+        }
+    }
+}
+
+pub(super) fn assess(deck: &LoadedDeck, advisory: bool) -> Result<(String, Verdict)> {
+    if deck.soa.iter().any(|m| advisory || m.assertion) {
+        crate::sim::noise::reject_unsupported(deck, ".assert/.soa")?;
+        evaluate(deck, deck.circuit()?, &deck.soa, None)
+    } else {
+        Ok((String::new(), Verdict::Pass))
+    }
 }
 
 pub(super) fn check_assertions(deck: &LoadedDeck) -> Result<()> {
-    if deck.soa.iter().any(|m| m.assertion) {
-        crate::sim::noise::reject_unsupported(deck, ".assert")?;
-        let (report, failed) = evaluate(deck, deck.circuit()?, &deck.soa, None)?;
-        if failed {
-            let _ = writeln!(std::io::stderr(), "{report}");
-        }
-        verdict(failed)?;
+    let (report, verdict) = assess(deck, false)?;
+    if verdict != Verdict::Pass {
+        let _ = writeln!(std::io::stderr(), "{report}");
     }
-    Ok(())
+    verdict.check()
 }
 
 fn evaluate(
@@ -169,7 +198,7 @@ fn evaluate(
     c: Circuit,
     monitors: &[Monitor],
     mut aging: Option<&mut aging::Exposure>,
-) -> Result<(String, bool)> {
+) -> Result<(String, Verdict)> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut pairs = monitors
         .iter()
@@ -183,11 +212,15 @@ fn evaluate(
         })
         .collect::<Result<Vec<_>>>()?;
     // Resolution belongs to the stress trajectory even without .assert.
-    // Keep this internal peak out of the requested monitor reports.
+    // Keep these internal peaks out of the requested monitor reports.
     if let Some(a) = &aging {
         pairs.push((a.voltage.0, a.voltage.1, false));
+        if let Some((p, n)) = a.current {
+            pairs.push((p, n, false));
+        }
     }
     let resistances = deck.resistances(&c)?;
+    let dc_start = !deck.uic && resistances.is_empty();
     let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &resistances)?;
     // The solver owns the SOA step loop. Check its underlying trajectory
     // before reporting peaks, then replay from the same initial state.
@@ -210,18 +243,33 @@ fn evaluate(
         })?
     };
     if let Some(a) = aging {
-        a.time_resolved = peaks.last().is_some_and(|p| p.time_resolved);
+        a.time_resolved = peaks[monitors.len()..].iter().all(|p| p.time_resolved);
     }
-    let mut failed = false;
+    let mut failed = Verdict::Pass;
     let reports = monitors
         .iter()
         .zip(peaks)
-        .map(|(m, mut peak)| {
+        .zip(pairs)
+        .map(|((m, mut peak), (p, n, _))| {
+            // A rail bound can settle a loose limit without claiming that the
+            // sampled peak itself is resolved (e.g. for aging calculations).
+            let bounded = !peak.time_resolved
+                && dc_start
+                && sim
+                    .circuit
+                    .soa_voltage_bound(p, n)
+                    .is_some_and(|v| !m.exceeds(v) && !m.exceeds(-v));
             if m.kind == Kind::Min {
                 peak.value = -peak.value;
             }
-            failed |= m.assertion && (!peak.time_resolved || m.exceeds(peak.value));
-            m.report(peak)
+            if m.assertion {
+                if m.exceeds(peak.value) {
+                    failed = Verdict::Violated;
+                } else if !peak.time_resolved && !bounded {
+                    failed = failed.max(Verdict::Unknown);
+                }
+            }
+            m.report(peak, bounded)
         })
         .collect::<Vec<_>>();
     Ok((

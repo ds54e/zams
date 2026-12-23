@@ -13,6 +13,8 @@ struct Key {
     tolerances: [u64; 3],
     time: u64,
     native_sweep: bool,
+    implicit_ptc: bool,
+    latch_scc: bool,
     sources: Vec<u64>,
     switches: Vec<bool>,
     drives: Vec<u8>,
@@ -66,6 +68,8 @@ impl Key {
             tolerances: c.core.tolerances.map(f64::to_bits),
             time: t.to_bits(),
             context: context.clone(),
+            implicit_ptc: c.implicit_ptc,
+            latch_scc: c.latch_scc,
             // Native sweeps have a separate cold shunt ladder. Otherwise
             // the effective source vector covers both sweep axes.
             native_sweep: terms.swept.is_some() && c.traits().osdi,

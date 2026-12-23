@@ -245,6 +245,9 @@ impl ForcedOrbit {
         probe: &str,
         workers: usize,
     ) -> Result<PstbReport> {
+        if let super::ForcedSolution::Channels(h) = &self.0 {
+            h.circuit.check_channels("pstb")?;
+        }
         self.mesh()?.pstb_with_workers(frequencies, probe, workers)
     }
 }

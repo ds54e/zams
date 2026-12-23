@@ -1,7 +1,30 @@
-use super::{depletion, diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use super::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
 use crate::pnjlim;
 #[path = "mos1_derivative.rs"]
 mod derivative;
+
+fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
+    super::diode_charge::diode_tangent_math::<true>(v, isat, vt)
+}
+
+fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
+    if c0 == 0. || m == 0. || v == 0. {
+        (c0 * v, c0)
+    } else {
+        // For the abrupt junction, rationalize 1 - sqrt(1 - v/pb)
+        // to retain the small-signal limit without log/exp cancellation.
+        // Leave the knee continuation and extreme scales to the general law.
+        if m == 0.5 && v <= fc * pb {
+            let root = (1. - v / pb).sqrt();
+            let q = c0 * (v / (0.5 + 0.5 * root));
+            let c = c0 / root;
+            if q.is_normal() && c.is_normal() {
+                return (q, c);
+            }
+        }
+        super::depletion_curve_math::<true>(v, c0, m, pb, fc).at_bias
+    }
+}
 
 // ngspice-47 physical constants for MOS1 thermal voltage.
 const K_OVER_Q: f64 = 1.38064852e-23 / 1.6021766208e-19;
@@ -844,16 +867,96 @@ impl DeviceEval for Mos1 {
     }
 
     fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
-        out.clear(4);
-        let x = p.x;
+        let bias = self.bias(p.x);
+        let channel = self.channel(bias.u, bias.vds);
+        self.stamp_bias(p.x, p.tran, bias, channel, out);
+        EvalFlags::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bias {
+    d: usize,
+    s: usize,
+    vds: f64,
+    von: f64,
+    body: f64,
+    u: f64,
+}
+
+// Keep contiguous vectors across the arithmetic boundary. Interleaving
+// scalar stamp stores with this polynomial inhibits LLVM's SLP pass.
+// Use the exact operation order of channel(), with no FMA contraction.
+type Quad = [f64; 4];
+#[inline(never)]
+fn channel4(beta: Quad, lambda: Quad, u: Quad, vds: Quad) -> [Quad; 3] {
+    let drop: Quad = std::array::from_fn(|i| vds[i].min(u[i]));
+    let modulation: Quad = std::array::from_fn(|i| 1. + lambda[i] * vds[i]);
+    let channel: Quad = std::array::from_fn(|i| beta[i] * drop[i] * (u[i] - 0.5 * drop[i]));
+    let current = std::array::from_fn(|i| channel[i] * modulation[i]);
+    let gm = std::array::from_fn(|i| beta[i] * modulation[i] * drop[i]);
+    let gds = std::array::from_fn(|i| {
+        beta[i] * modulation[i] * (u[i] - drop[i]) + lambda[i] * channel[i]
+    });
+    [current, gm, gds]
+}
+
+impl Mos1 {
+    fn bias(&self, x: &[f64]) -> Bias {
         let sign = self.sign();
         let vds = sign * (x[0] - x[2]);
         let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
-        let vds = vds.abs();
         let (von, body) = self.threshold(sign * (x[3] - x[s]));
-        let u = sign * (x[1] - x[s]) - von;
+        Bias {
+            d,
+            s,
+            vds: vds.abs(),
+            von,
+            body,
+            u: sign * (x[1] - x[s]) - von,
+        }
+    }
+
+    /// Independent four-terminal stamps. The array operations expose the
+    /// channel polynomial to LLVM's packed arithmetic without contraction.
+    /// Orientation, cutoff and body bias are local to each lane.
+    pub fn evaluate_batch(lanes: &mut [(&Self, [f64; 4], &mut LocalStamp)], tran: bool) {
+        let (groups, tail) = lanes.as_chunks_mut::<4>();
+        for group in groups {
+            let b = group.each_ref().map(|(m, x, _)| m.bias(x));
+            let beta = group.each_ref().map(|(m, _, _)| m.kp * m.w / m.l);
+            let lambda = group.each_ref().map(|(m, _, _)| m.lambda);
+            let [current, gm, gds] = channel4(beta, lambda, b.map(|p| p.u), b.map(|p| p.vds));
+            for (i, (m, x, out)) in group.iter_mut().enumerate() {
+                m.stamp_bias(x, tran, b[i], (current[i], gm[i], gds[i]), out);
+            }
+        }
+        for (m, x, out) in tail {
+            let b = m.bias(x);
+            m.stamp_bias(x, tran, b, m.channel(b.u, b.vds), out);
+        }
+    }
+
+    fn stamp_bias(
+        &self,
+        x: &[f64],
+        tran: bool,
+        b: Bias,
+        channel: (f64, f64, f64),
+        out: &mut LocalStamp,
+    ) {
+        out.clear(4);
+        let sign = self.sign();
+        let Bias {
+            d,
+            s,
+            vds,
+            von,
+            body,
+            u,
+        } = b;
         if u > 0. {
-            let (channel, gm, gds) = self.channel(u, vds);
+            let (channel, gm, gds) = channel;
             let gmb = gm * body;
             out.f[d] = sign * channel;
             out.f[s] = -out.f[d];
@@ -864,7 +967,7 @@ impl DeviceEval for Mos1 {
         }
 
         if self.cox != 0. {
-            if p.tran || self.ac_charge_integrable() {
+            if tran || self.ac_charge_integrable() {
                 self.gate_charge(x, (d, s), von, body, out);
             } else {
                 for (i, cap) in [d, s, 3].into_iter().zip(self.meyer(u, vds)) {
@@ -904,7 +1007,15 @@ impl DeviceEval for Mos1 {
         out.f[3] = -(out.f[0] + out.f[2]);
         out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
         out.scale(self.multiplier);
-        EvalFlags::default()
+        // Invalid operations may choose different NaN signs and payloads
+        // in packed and scalar arithmetic. Canonicalize at the stamp boundary.
+        for values in [&mut out.f, &mut out.q, &mut out.jf, &mut out.jq] {
+            for v in values {
+                if v.is_nan() {
+                    *v = f64::NAN;
+                }
+            }
+        }
     }
 }
 

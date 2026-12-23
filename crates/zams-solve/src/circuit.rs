@@ -174,6 +174,27 @@ pub(crate) fn whole_cycles(cycles: f64) -> bool {
             && (cycles - cycles.round()).abs() <= (32. * f64::EPSILON * cycles).min(1e-8)
 }
 impl Source {
+    /// Whether this drive repeats from the shooting start time onward.
+    pub fn repeats(&self, start: f64, period: f64) -> bool {
+        match self {
+            Source::Dc(_) => true,
+            Source::Analytic(w) => w.repeats(start, period),
+            Source::RepeatingPwl(p) => {
+                start >= p.points[p.repeat].0 && whole_cycles(period / p.period)
+            }
+            Source::Pulse(p) => {
+                p.lo == p.hi || start >= p.periodic_start() && whole_cycles(period / p.period)
+            }
+            Source::Pwl(points) => {
+                let value = self.value(start);
+                points
+                    .iter()
+                    .filter(|(t, _)| *t > start)
+                    .all(|(_, v)| *v == value)
+            }
+        }
+    }
+
     fn min_edge_time_before(&self, stop: f64) -> f64 {
         match self {
             Self::Pwl(points) | Self::RepeatingPwl(RepeatingPwl { points, .. }) => points
@@ -618,6 +639,7 @@ struct ChargeModel {
     corners: Vec<(Node, Node, f64)>,
     lin: Matrix,
     floating_plate: Vec<bool>,
+    delta_newton: bool,
     sparse_linear_rows: Option<u64>,
     pat: Matrix,
     atol: Vec<f64>,
@@ -651,8 +673,8 @@ fn assemble_linear<const CHARGE: bool>(
     }
     let (pattern, values) = crate::sparse_lu::CscPattern::from_triplets::<CHARGE>(dim, &triplets);
     drop(triplets);
-    // Large capacitance matrices stay packed for repeated C*x sweeps.
-    let packed = CHARGE && values.len() >= crate::linear::CHUNK_ROWS;
+    // Keep both large linear matrices in CSR for repeated sweeps.
+    let packed = values.len() >= crate::linear::CHUNK_ROWS;
     Ok(Matrix::from_transposed_csc(pattern, values, packed))
 }
 
@@ -679,21 +701,36 @@ impl ChargeModel {
         }
     }
 
+    // A long C row can accumulate more error than the eight-epsilon
+    // allowance in native_balanced. In delta Newton the error is amplified
+    // by 1/h at a corner. Sum those rows with compensation, and scale the
+    // same rounded Q once in both Newton and the accepted history. Linear
+    // solves use absolute voltages and keep their ordered matrix product.
+    fn sum_plate(&self, i: usize) -> bool {
+        self.floating_plate[i] || (self.delta_newton && self.lin.row(i).len() > 8)
+    }
+
     fn linear_row(&self, i: usize, x: &[f64]) -> f64 {
-        if !self.floating_plate[i] {
+        if !self.sum_plate(i) {
             return self.lin.boundary_product(i, x);
         }
         let row = self.lin.row(i);
-        // No shunt on a floating plate. Form each voltage difference
-        // before multiplying, so a common-mode shift injects no charge.
+        // Floating plates have no shunt. Use voltage differences there so
+        // a common-mode shift injects no charge.
         let mut sum = 0.;
         let mut tail = 0.;
         for &(j, a) in row {
-            if i != j {
-                let (next, low) = crate::linear::two_sum(sum, a * (x[j] - x[i]));
-                sum = next;
-                tail += low;
-            }
+            let voltage = if self.floating_plate[i] {
+                if i == j {
+                    continue;
+                }
+                x[j] - x[i]
+            } else {
+                x[j]
+            };
+            let (next, low) = crate::linear::two_sum(sum, a * voltage);
+            sum = next;
+            tail += low;
         }
         sum + tail
     }
@@ -701,7 +738,7 @@ impl ChargeModel {
     // Match the sampled plate law in every delta-form Newton path.
     // Other rows retain the per-term scaling and subtraction order.
     fn subtract_linear(&self, i: usize, x: &[f64], k: f64, b: &mut f64) {
-        if self.floating_plate[i] {
+        if self.sum_plate(i) {
             *b -= k * self.linear_row(i, x);
         } else {
             for &(j, c) in self.lin.row(i) {
@@ -1165,10 +1202,10 @@ pub struct CircuitBuilder {
     pub(crate) nodeset: BTreeMap<String, f64>,
     pub(crate) initial_conditions: Vec<(String, f64, Option<SourceLine>)>,
     capacitor_ic: Vec<CapacitorIc>,
-    names: BTreeMap<String, Node>,
+    names: crate::names::Nodes,
     init: Vec<f64>,
     g: Vec<(Node, Node, f64)>,
-    sens_devices: Vec<(String, sens::Device)>,
+    sens_devices: sens::Devices,
     resistors: Vec<(Node, Node, f64)>,
     pub(crate) series_branch_mode: SeriesBranchMode,
     // (resistor, linear branch, first conductance triplet) for small floating links.
@@ -1187,10 +1224,13 @@ pub struct CircuitBuilder {
     source_bias: Vec<Option<f64>>,
     diode_charge_count: usize,
     mutual_count: usize,
+    windings: Vec<(Node, Node, f64)>,
+    nport_origin: Option<(String, SourceLine)>,
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
     devices: Vec<Device>,
+    mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
     smooth: Vec<SmoothCurrent>,
     current_jumps: Vec<f64>,
@@ -1206,7 +1246,7 @@ pub struct CircuitBuilder {
 }
 // A qualified path wins. Within that path the final node identifier may
 // itself contain literal dots or percent signs.
-fn resolve_probe(names: &BTreeMap<String, Node>, name: &str) -> Option<Node> {
+fn resolve_probe(names: &crate::names::Nodes, name: &str) -> Option<Node> {
     let name = name.to_ascii_lowercase();
     if matches!(name.as_str(), "0" | "gnd") {
         return Some(GROUND);
@@ -1261,7 +1301,8 @@ impl CircuitBuilder {
         self.bjts.reserve(counts.bjts);
         self.devices.reserve(counts.bjts + counts.mos);
         self.damping_devices.reserve(counts.bjts + counts.mos);
-        self.sens_devices.reserve(counts.elements - counts.bjts);
+        self.sens_devices
+            .reserve(counts.elements - counts.bjts - counts.resistors - counts.capacitors);
     }
 
     pub(crate) const DEFAULT_GMIN: f64 = 1e-12;
@@ -1289,7 +1330,7 @@ impl CircuitBuilder {
     /// Associate a branch with its defining driver, or record a node's first terminal use.
     pub fn record_source_line(&mut self, row: Node, source: SourceLine) {
         if row != GROUND {
-            self.origins.unknowns.entry(row).or_insert(source);
+            self.origins.unknowns.record(row, source);
         }
     }
 
@@ -1320,15 +1361,37 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    /// Reserve extraction storage without allocating any unknowns.
+    pub fn reserve_rc(&mut self, nodes: usize, r: usize, c: usize) {
+        self.init.reserve(nodes);
+        self.resistors.reserve(r);
+        self.capacitors.reserve(c);
+        self.caps.reserve(c);
+        self.linear_branches.reserve(r);
+        self.g.reserve(4 * r);
+        self.q.reserve(4 * c);
+    }
+    pub fn share_names(&mut self, arena: Arc<crate::NameArena>) {
+        self.names.share(arena);
+    }
     pub fn node(&mut self, name: &str) -> Node {
-        let key = name.to_ascii_lowercase();
-        if key == "0" || key == "gnd" {
+        if name == "0" || name.eq_ignore_ascii_case("gnd") {
             return GROUND;
         }
-        *self.names.entry(key).or_insert_with(|| {
-            self.init.push(0.);
-            Node(self.init.len() - 1)
-        })
+        let folded;
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            folded = name.to_ascii_lowercase();
+            &folded
+        } else {
+            name
+        };
+        if let Some(&n) = self.names.get(key) {
+            return n;
+        }
+        let node = Node(self.init.len());
+        self.init.push(0.);
+        self.names.bind(key, node);
+        node
     }
     /// Allocate a voltage unknown outside the SPICE namespace.
     pub fn private_node(&mut self) -> Node {
@@ -1383,7 +1446,7 @@ impl CircuitBuilder {
             let name = self
                 .names
                 .iter()
-                .chain(&self.branches)
+                .chain(self.branches.iter().map(|(k, n)| (k.as_str(), n)))
                 .find(|(_, row)| **row == n)
                 .map_or_else(
                     || format!("row={}", n.0),
@@ -1811,8 +1874,7 @@ impl CircuitBuilder {
     ) {
         self.record_sens_mutual(name, branches, inductances, k);
         let m = k * inductances.0.sqrt() * inductances.1.sqrt();
-        self.device(Box::new(crate::device::Mutual([branches.0, branches.1], m)));
-        self.mutual_count += 1;
+        self.windings.push((branches.0, branches.1, m));
     }
 
     pub(crate) fn set_next_source_bias(&mut self, value: f64) -> Result<()> {
@@ -2001,6 +2063,12 @@ impl CircuitBuilder {
             waves.push(self.scattering_port(port, GROUND, z0, 2. / z0, 1.));
         }
         Ok(self.add_channel(waves, z0, model))
+    }
+
+    /// Record the first scattering device for analysis-specific diagnostics.
+    pub fn record_nport(&mut self, name: &str, site: &SourceLine) {
+        self.nport_origin
+            .get_or_insert_with(|| (name.to_owned(), site.clone()));
     }
 
     /// Connect a power-wave scattering model. Each tuple gives its positive
@@ -2572,6 +2640,7 @@ impl CircuitBuilder {
         }
         let m = Arc::new(m);
         let channel = self.register_device(Some(name), m.clone(), true);
+        self.mos1_group.push((channel, m.clone()));
         let end = self.resistors.len();
         let stamps = sens::Mos1Stamps {
             channel,
@@ -2690,7 +2759,67 @@ impl CircuitBuilder {
         self.assemble(Some(circuit))
     }
 
+    // Subtract the oriented tree KVL from each parallel chord. The result
+    // is d(phi_chord - sign*phi_tree)/dt = 0. Integrate once, preserving the
+    // initial flux difference under UIC and using zero otherwise. For every
+    // nonzero harmonic this is the same row divided by jω.
+    // At DC (including HB bin zero) it selects the otherwise undetermined
+    // current split. Shooting has no neutral mode.
+    fn constrain_parallel_flux(&mut self) -> Result<BTreeMap<Node, FluxLoop>> {
+        let mut first = BTreeMap::new();
+        let mut loops = BTreeMap::new();
+        for &(p, n, row, l) in &self.inductors {
+            let (pin, tree, other) = *first.entry((p.min(n), p.max(n))).or_insert((p, row, l));
+            if tree != row {
+                let sign = if pin == p { 1. } else { -1. };
+                loops.insert(
+                    row,
+                    FluxLoop {
+                        tree,
+                        sign,
+                        scale: l.max(other).recip(),
+                    },
+                );
+            }
+        }
+        let mut flux = BTreeMap::<Node, Vec<(Node, f64)>>::new();
+        for (a, b, m) in std::mem::take(&mut self.windings) {
+            if loops.is_empty() {
+                self.device(Box::new(crate::device::Mutual([a, b], m)));
+                self.mutual_count += 1;
+            } else {
+                self.q.extend([(a, b, -m), (b, a, -m)]);
+            }
+        }
+        if loops.is_empty() {
+            return Ok(loops);
+        }
+        for &(row, col, q) in &self.q {
+            flux.entry(row).or_default().push((col, -q));
+        }
+        self.g.retain(|(row, ..)| !loops.contains_key(row));
+        self.q.retain(|(row, ..)| !loops.contains_key(row));
+        self.kvl.retain(|law| {
+            if !loops.contains_key(&law.row) {
+                return true;
+            }
+            self.linear_branches[law.voltage_term].4 = 0.;
+            false
+        });
+        for (&row, gauge) in &loops {
+            for (branch, weight) in [(row, gauge.scale), (gauge.tree, -gauge.sign * gauge.scale)] {
+                for &(col, l) in &flux[&branch] {
+                    self.stamp_vccs(row, GROUND, col, GROUND, weight * l);
+                }
+            }
+        }
+        Ok(loops)
+    }
+
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
+        if let Some(e) = self.names.failure.take() {
+            return Err(e);
+        }
         // A forest of DC shorts already enforces KVL on each chord.
         // Set the free chord currents to zero only in the DC solve.
         let mut dc_chords = Vec::new();
@@ -2774,6 +2903,9 @@ impl CircuitBuilder {
         }
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
+        let flux_loops = self.constrain_parallel_flux()?;
+        // Integrated flux already fixes the current split on these chords.
+        dc_chords.retain(|row| !flux_loops.contains_key(row));
         self.ground_idle_thermal_ports();
         for (name, value, source) in std::mem::take(&mut self.initial_conditions) {
             let node = self
@@ -2918,12 +3050,7 @@ impl CircuitBuilder {
             num_workers: 1,
         });
         let q = assemble_linear::<true>(dim, self.q)?;
-        let mut pat = Matrix::new(dim);
-        for i in 0..dim {
-            for &(j, _) in q.row(i) {
-                pat.add(i, j, 1.);
-            }
-        }
+        let mut pat = Matrix::frozen_pattern(dim, |i| q.row(i));
         let layouts = osdi::BoundLayout::collect(&self.arenas);
         let native = !layouts.is_empty();
         for l in &layouts {
@@ -3059,6 +3186,7 @@ impl CircuitBuilder {
         let mut q = ChargeModel {
             sparse_linear_rows: ChargeModel::sparse_rows(&q),
             floating_plate,
+            delta_newton: traits.nonlinear(),
             history_caps: None,
             kind,
             lin: q,
@@ -3209,6 +3337,7 @@ impl CircuitBuilder {
             gmin_nodes,
             origins: self.origins,
             devices: self.devices,
+            mos1_group: self.mos1_group,
             damping_devices: self.damping_devices,
             init: self.init,
             sens_devices: self.sens_devices,
@@ -3218,6 +3347,8 @@ impl CircuitBuilder {
             resistor_temperatures: self.resistor_temperatures,
             resistor_models: self.resistor_models,
             dc_chords,
+            nport_origin: self.nport_origin,
+            flux_loops,
             inductors: self.inductors,
             capacitors: self.capacitors,
             has_negative_capacitance: self.has_negative_capacitance,
@@ -3437,6 +3568,8 @@ impl CircuitBuilder {
         let circuit = Circuit {
             run_inputs: None,
             dcop_cache: None,
+            implicit_ptc: false,
+            latch_scc: false,
             dc_block_local: true,
             line_history,
             active_clamps: None,
@@ -3450,10 +3583,12 @@ impl CircuitBuilder {
             tral: None,
             hb_transient_control: None,
             source_limit: SourceLimit::Normal,
+            trapped_flux: Vec::new(),
             floating_jump: None,
             sparse_lu_mode: Default::default(),
             linear_capacity: 1,
             linear_landing: false,
+            spd_ldlt: false,
             chord_depth: 1,
             condense: false,
             reduced_newton: false,
@@ -3494,24 +3629,51 @@ impl Circuit {
     }
 }
 fn floating_caps(dim: usize, caps: &[(Node, Node)]) -> Vec<Vec<usize>> {
-    let mut graph = vec![vec![]; dim + 1];
-    for &(a, b) in caps {
-        let i = a.0.min(dim);
-        let j = b.0.min(dim);
-        graph[i].push(j);
-        graph[j].push(i)
+    if caps.is_empty() {
+        return Vec::new();
     }
-    let mut seen = vec![false; dim + 1];
+    let mut sets = circuit_components::Components::new(dim + 1);
+    for &(a, b) in caps {
+        sets.join(a.0.min(dim), b.0.min(dim));
+    }
+    let ground = sets.root(dim);
+    // Keep breadth-first order (including edge insertion order) within
+    // floating components. Grounded components need no adjacency storage.
+    let mut offsets = vec![0usize; dim + 1];
+    for &(a, b) in caps {
+        if sets.root(a.0.min(dim)) != ground {
+            offsets[a.0 + 1] += 1;
+            offsets[b.0 + 1] += 1;
+        }
+    }
+    for i in 0..dim {
+        offsets[i + 1] += offsets[i];
+    }
+    if offsets[dim] == 0 {
+        return Vec::new();
+    }
+    let mut edges = vec![0; offsets[dim]];
+    for &(a, b) in caps.iter().rev() {
+        if sets.root(a.0.min(dim)) != ground {
+            for (i, j) in [(a, b), (b, a)] {
+                offsets[i.0 + 1] -= 1;
+                edges[offsets[i.0 + 1]] = j.0;
+            }
+        }
+    }
+    offsets.remove(0);
+    offsets.push(edges.len());
+    let mut seen = vec![false; dim];
     let mut groups = vec![];
     for i in 0..dim {
-        if seen[i] || graph[i].is_empty() {
+        if seen[i] || offsets[i] == offsets[i + 1] {
             continue;
         }
         let mut group = vec![i];
         seen[i] = true;
         let mut k = 0;
         while k < group.len() {
-            for &j in &graph[group[k]] {
+            for &j in &edges[offsets[group[k]]..offsets[group[k] + 1]] {
                 if !seen[j] {
                     seen[j] = true;
                     group.push(j)
@@ -3553,6 +3715,7 @@ pub(crate) struct HistoryLte {
 // the entire group before Workspace::new binds numeric storage to it.
 #[derive(Clone, Debug, Default)]
 struct NumericalPlans {
+    spd: std::sync::OnceLock<Result<Option<Arc<crate::sparse_lu::ldl::Plan>>>>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
@@ -3601,7 +3764,7 @@ struct Core {
     private_nodes: Vec<Node>,
     caps: Vec<(Node, Node)>,
     shorts: Vec<(Node, Node)>,
-    names: BTreeMap<String, Node>,
+    names: crate::names::Nodes,
     g: Matrix,
     q: ChargeModel,
     traits: Traits,
@@ -3614,7 +3777,16 @@ struct Core {
 // Everything rebound from device cards at a fixed layout. Build and restamp
 // share this initializer so native policy and temperature scaling cannot drift.
 #[derive(Clone, Debug)]
+struct FluxLoop {
+    tree: Node,
+    sign: f64,
+    scale: f64,
+}
+
+#[derive(Clone, Debug)]
 struct DeviceLaws {
+    nport_origin: Option<(String, SourceLine)>,
+    flux_loops: BTreeMap<Node, FluxLoop>,
     die: thermal::Die,
     has_behavioral_sources: bool,
     aperiodic_behavioral_sources: Vec<usize>,
@@ -3649,7 +3821,7 @@ struct DeviceLaws {
     replayable_limiters: bool,
     recipes: Arc<[(osdi::ArenaRecipe, zams_osdi::PurityReport)]>,
     init: Vec<f64>,
-    sens_devices: Vec<(String, sens::Device)>,
+    sens_devices: sens::Devices,
     dc_chords: Vec<Node>,
     resistors: Vec<(Node, Node, f64)>,
     resistor_branches: BTreeMap<usize, Node>,
@@ -3667,6 +3839,7 @@ struct DeviceLaws {
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
     devices: Vec<Device>,
+    mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
     breaks: Vec<f64>,
     source_jumps: Vec<f64>,
@@ -3859,6 +4032,8 @@ enum InputEdit {
 pub struct Circuit {
     pub(crate) run_inputs: Option<Arc<RunInputs>>,
     dcop_cache: Option<DcopCache>,
+    pub(crate) implicit_ptc: bool,
+    pub(crate) latch_scc: bool,
     dc_block_local: bool,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     // The deck retains all ICs for diagnostics. Only independent voltage
@@ -3874,12 +4049,14 @@ pub struct Circuit {
     pub(crate) tral: Option<TralConfig>,
     // Analysis controls carried by a circuit taken from a simulator.
     source_limit: SourceLimit,
+    trapped_flux: Vec<(Node, f64)>,
     // Belongs to the accepted circuit snapshot, never to its shared workspace.
     pub(crate) floating_jump: Option<f64>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
     pub(crate) linear_capacity: usize,
     linear_landing: bool,
+    pub(crate) spd_ldlt: bool,
     pub(crate) chord_depth: u8,
     pub(crate) condense: bool,
     pub(crate) reduced_newton: bool,
@@ -5528,6 +5705,9 @@ impl ReducedNewton {
             let v = circuit.source_value(DcTerms::CLEAN, i, t, true);
             add(p, v);
             add(n, -v);
+        }
+        for &(row, flux) in &circuit.trapped_flux {
+            add(row, flux);
         }
         for tr in circuit.transitions.iter() {
             add(tr.branch, tr.value(t));
@@ -7707,7 +7887,7 @@ impl Projection {
         }
         let mut perfect_couplings = Vec::new();
         if !transient {
-            for (_, device) in &core.sens_devices {
+            for (_, device) in core.sens_devices.ordinary() {
                 if let &sens::Device::Mutual {
                     branches: (primary, secondary),
                     inductances: (lp, ls),
@@ -7865,7 +8045,7 @@ pub struct DcSteps {
 pub struct DcStats {
     pub steps: DcSteps,
     /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
-    /// 5 for SCC, 6 for the final nested zero-source ramp.
+    /// 5 for SCC, 6 for nested source stepping, 7 for implicit PTC, 8 for latch SCC.
     pub stage: usize,
     /// Index of the accepted homotopy worker, when direct Newton needed recovery.
     pub portfolio_index: Option<usize>,
@@ -8701,6 +8881,11 @@ impl Workspace {
             add(*p, v);
             add(*n, -v);
         }
+        if self.mode.analysis == Analysis::Tran {
+            for &(row, flux) in &circuit.trapped_flux {
+                add(row, flux);
+            }
+        }
         for tr in circuit.transitions.iter() {
             add(tr.branch, perturb.alpha * tr.value(t));
         }
@@ -8731,11 +8916,67 @@ impl Workspace {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _phase = crate::profiling::Phase::Eval.enter();
         let mode = self.mode;
-        crate::linear::parallel(&mut self.prepared, workers, 128, |i, d| {
-            d.flags = evaluate(&*core.devices[i].0, t, x, mode, &mut d.local, &mut d.out);
-            Ok(())
-        })?;
-        Ok(())
+        let group = &core.mos1_group;
+        if group.len() < 4 {
+            crate::linear::parallel(&mut self.prepared, workers, 128, |i, d| {
+                d.flags = evaluate(&*core.devices[i].0, t, x, mode, &mut d.local, &mut d.out);
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        // Keep even large mixed netlists in the pool's inline job array.
+        // Round up to whole quads so contiguous MOS runs stay packed.
+        let chunk = self
+            .prepared
+            .len()
+            .div_ceil(crate::linear::INLINE_JOBS)
+            .next_multiple_of(4)
+            .max(128);
+        crate::linear::parallel_chunks(&mut self.prepared, chunk, workers, |start, part| {
+            let first = group.partition_point(|(i, _)| *i < start);
+            let last = group.partition_point(|(i, _)| *i < start + part.len());
+            let (batches, _) = group[first..last].as_chunks::<4>();
+            let mut cursor = 0;
+            for batch in batches {
+                let indices = batch.each_ref().map(|(i, _)| i - start);
+                // Mixed devices (including Meyer gates) stay in their
+                // original slots. Scatter reads those slots in netlist order.
+                for i in indices {
+                    for (j, d) in part[cursor..i].iter_mut().enumerate() {
+                        d.flags = evaluate(
+                            &*core.devices[start + cursor + j].0,
+                            t,
+                            x,
+                            mode,
+                            &mut d.local,
+                            &mut d.out,
+                        );
+                    }
+                    cursor = i + 1;
+                }
+                let mut lane = 0;
+                let mut stamps = part.get_disjoint_mut(indices).unwrap().map(|d| {
+                    let m = batch[lane].1.as_ref();
+                    lane += 1;
+                    let bias = m.terminals.map(|node| voltage(x, node));
+                    d.local.clear();
+                    d.local.extend(bias);
+                    d.flags = Default::default();
+                    (m, bias, &mut d.out)
+                });
+                Mos1::evaluate_batch(&mut stamps, mode.analysis == Analysis::Tran);
+            }
+            for (j, d) in part[cursor..].iter_mut().enumerate() {
+                d.flags = evaluate(
+                    &*core.devices[start + cursor + j].0,
+                    t,
+                    x,
+                    mode,
+                    &mut d.local,
+                    &mut d.out,
+                );
+            }
+        })
     }
 
     fn stamp_newton(
@@ -10286,8 +10527,7 @@ impl Circuit {
             .names
             .iter()
             .find(|(_, n)| n.0 == index)
-            .map(|(name, _)| name.as_str())
-            .map(str::to_owned)
+            .map(|(name, _)| name.to_owned())
             .or_else(|| {
                 self.osdi_node_name(index)
                     .map(|name| format!("{name}[{index}]"))
@@ -10847,7 +11087,20 @@ impl Circuit {
     }
 
     pub(crate) fn begin_tral(&self, image: Option<&TralImage>, end: f64, sync: bool) {
-        if let Some(config) = self.tral {
+        self.begin_full_tral(image, end, sync, self.core.tolerances[0]);
+    }
+
+    pub(crate) fn begin_full_tral(
+        &self,
+        image: Option<&TralImage>,
+        end: f64,
+        sync: bool,
+        rtol: f64,
+    ) {
+        if let Some(mut config) = self.tral {
+            if !self.reduced_newton {
+                config.rho_v = config.full_radius(rtol.min(self.core.tolerances[0]));
+            }
             let mut w = self.workspace.lock().unwrap();
             w.reduced_trial = self.reduced_newton.then(|| (image.cloned(), end));
             w.chord_anchors = image
@@ -11222,6 +11475,7 @@ impl Circuit {
     pub(crate) fn has_meyer_gates(&self) -> bool {
         self.core
             .sens_devices
+            .ordinary()
             .iter()
             .any(|(_, d)| matches!(d, sens::Device::Mos1(_, Some(_), ..)))
     }
@@ -11234,7 +11488,7 @@ impl Circuit {
         self.seed_uic_supplies(&mut guess, &mut vec![false; x.len()])?;
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
-        for (_, d) in &core.sens_devices {
+        for (_, d) in core.sens_devices.ordinary() {
             if let sens::Device::Mos1(_, Some(gate), ..) = d {
                 core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
                 core.damping_devices.push(gate.index);
@@ -11479,11 +11733,41 @@ impl Circuit {
             && self.switches.is_empty()
     }
 
+    fn linear_rc(&self) -> bool {
+        self.core.passive_rlc
+            && self.core.inductors.is_empty()
+            && self.core.resistor_branches.is_empty()
+            && self.is_purely_linear_for_lu_reuse()
+    }
+
+    /// Sparse RC candidate for automatic transient configuration. The stage
+    /// still checks rail constraints, matrix symmetry, pivots and residuals.
+    pub fn sparse_rc_candidate(&self) -> bool {
+        self.core.init.len() > DENSE_MAX && self.linear_rc()
+    }
+
     /// Transient stages that skipped Jacobian assembly using a fixed linear stamp.
     pub fn linear_lu_hits(&self) -> u64 {
         self.workspace.lock().unwrap().sparse.linear_hits
     }
 
+    /// Maximum componentwise backward error accepted by LDLᵀ on the full MNA matrix.
+    pub fn ldlt_max_error(&self) -> f64 {
+        self.workspace.lock().unwrap().sparse.max_spd_error
+    }
+    /// Successful certified solves, RHS retries, and panel counts by width minus one.
+    pub fn ldlt_stats(&self) -> (u64, u64, [usize; 32]) {
+        let w = self.workspace.lock().unwrap();
+        let h = self
+            .core
+            .plans
+            .spd
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map_or([0; 32], |p| p.histogram());
+        (w.sparse.spd_hits, w.sparse.spd_retries, h)
+    }
     pub fn traits(&self) -> Traits {
         self.core.traits
     }
@@ -12306,23 +12590,7 @@ impl Circuit {
     }
 
     fn forcing_repeats(&self, start: f64, period: f64) -> bool {
-        let independent = self.core.sources.iter().all(|(_, _, s)| match s {
-            Source::Dc(_) => true,
-            Source::Analytic(w) => w.repeats(start, period),
-            Source::RepeatingPwl(p) => {
-                start >= p.points[p.repeat].0 && whole_cycles(period / p.period)
-            }
-            Source::Pulse(p) => {
-                p.lo == p.hi || start >= p.periodic_start() && whole_cycles(period / p.period)
-            }
-            Source::Pwl(points) => {
-                let value = s.value(start);
-                points
-                    .iter()
-                    .filter(|(t, _)| *t > start)
-                    .all(|(_, v)| *v == value)
-            }
-        });
+        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
         let devices = self.core.devices.iter().all(|d| {
             let (tones, complete) = d.0.forcing_tones();
             complete && tones.iter().all(|hz| whole_cycles(hz * period))
@@ -12386,10 +12654,118 @@ impl Circuit {
                 || self.next_drive_break(time).is_some())
     }
 
-    pub(crate) fn has_driven_memoryless_nonlinearity(&self, time: f64) -> bool {
-        !self.has_storage()
-            && !self.core.native_storage.contains(&true)
-            && self.has_driven_nonlinearity(time)
+    // Independent piecewise-linear sources fix the terminal voltage at
+    // every corner. A behavioral source may also have a constant KVL offset,
+    // so only exempt DC rows registered as independent sources.
+    pub(crate) fn prescribed_voltage(&self, p: Node, n: Node) -> bool {
+        self.core.kvl.iter().any(|law| {
+            let Some(i) = law.source else { return false };
+            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+            law.control_term.is_none()
+                && ((p, n) == (a, b) || (p, n) == (b, a))
+                && match self.core.sources[i].2 {
+                    Source::Dc(_) => self.core.named_sources.values().any(|s| s.index == i),
+                    Source::Pwl(_) | Source::RepeatingPwl(_) | Source::Pulse(_) => true,
+                    Source::Analytic(_) => false,
+                }
+        })
+    }
+
+    /// Absolute rail bound for a ground-referenced voltage starting from DC.
+    /// At a voltage extremum, resistors, diodes and charge-free MOS1 channels
+    /// can only conduct toward the other terminal. With only grounded storage,
+    /// no node can cross the outermost supply. This says nothing about current
+    /// peaks, or even the time at which the voltage reaches its maximum.
+    pub fn soa_voltage_bound(&self, p: Node, n: Node) -> Option<f64> {
+        let c = &self.core;
+        let (node, _) = circuit_components::grounded_rail(p, n)?;
+        if *c.current_rows.get(node.0)?
+            || !c.ic_nodes.is_empty()
+            || !c.capacitor_ic.is_empty()
+            || c.source_bias.iter().any(Option::is_some)
+            || c.controlled_sources != 0
+            || c.sources.len() != c.kvl.len()
+            || !self.transitions.is_empty()
+            || !self.switches.is_empty()
+            || !self.drivers.is_empty()
+            || !c.norton_ports.is_empty()
+            || !c.layouts.is_empty()
+            || self.has_delay_history()
+            || self.has_opaque_time_law()
+            || c.devices.len() != c.mos1_group.len()
+            || self.traits().nl_charge
+            // SPICE R cards may stamp active negative conductances.
+            || c.resistors.iter().any(|&(_, _, r)| !r.is_finite() || r < 0.)
+            || c.mos1_group.iter().any(|(_, m)| m.lambda < 0. || m.kp < 0.)
+            || c.capacitors.iter().any(|&(a, b, cap)| cap < 0. || (a != GROUND && b != GROUND))
+        {
+            return None;
+        }
+        let mut bound = 0_f64;
+        for law in &c.kvl {
+            let (_, _, a, b, _) = c.linear_branches[law.voltage_term];
+            circuit_components::grounded_rail(a, b)?;
+            let peak = match &c.sources[law.source?].2 {
+                Source::Dc(v) => v.abs(),
+                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) =>
+                    points.iter().map(|(_, v)| v.abs()).fold(0., f64::max),
+                Source::Pulse(p) => p.lo.abs().max(p.hi.abs()),
+                Source::Analytic(w) => w.absolute_bound()?,
+            };
+            bound = bound.max(peak);
+        }
+        Some(bound)
+    }
+
+    pub(crate) fn has_driven_nonlinear_component(&self, time: f64, uic: bool) -> bool {
+        // Releasing initial charge or flux can drive a nonlinear transition
+        // even when every independent source stays at its DC value.
+        if uic || !self.core.ic_nodes.is_empty() {
+            return self.traits().nonlinear();
+        }
+        if !self.has_driven_nonlinearity(time) {
+            return false;
+        }
+        let c = &self.core;
+        if !self.has_storage() && !c.native_storage.contains(&true) {
+            return true;
+        }
+
+        // Reuse the structural partition, including private device rows
+        // and controls. Ground and fixed supply rails separate islands.
+        let Ok(topology) = self.connected_components(&[]) else {
+            return true;
+        };
+        let mut nonlinear = vec![false; c.init.len()];
+        let mut driven = vec![self.next_drive_break(time).is_some(); c.init.len()];
+        for &(p, n, ref source) in &c.sources {
+            if !matches!(source, Source::Dc(_)) {
+                for node in [p, n].into_iter().filter(|&n| n != GROUND) {
+                    driven[node.0] = true;
+                }
+            }
+        }
+        for diode in &c.diodes {
+            for node in [diode.p, diode.n].into_iter().filter(|&n| n != GROUND) {
+                nonlinear[node.0] = true;
+            }
+        }
+        for dev in &c.devices {
+            for &node in dev.0.nodes().iter().filter(|&&n| n != GROUND) {
+                nonlinear[node.0] |= dev.0.has_nonlinear_resist() || dev.0.has_nonlinear_charge();
+                driven[node.0] |= !dev.0.is_time_invariant();
+            }
+        }
+        for layout in c.layouts.iter() {
+            for &row in layout.rows() {
+                nonlinear[row] = true;
+            }
+        }
+        // Even storage in this component can follow an ideal ramp exactly
+        // and contribute no step error through a narrow conduction window.
+        topology.components.iter().any(|rows| {
+            rows.iter().any(|n| driven[n.0]) && rows.iter().any(|n| nonlinear[n.0])
+        })
     }
 
     fn device_tone_frequency(&self) -> f64 {
@@ -12942,6 +13318,23 @@ impl Circuit {
     pub fn uses_legacy_line_model(&self) -> bool {
         self.legacy_line_model
     }
+    fn channel_element(&self, kind: zams_api::support::Kind) -> zams_api::support::Element<'_> {
+        let site = self.core.nport_origin.as_ref();
+        zams_api::support::Element {
+            kind,
+            name: site.map_or("nport", |(name, _)| name),
+            origin: site.map(|(_, loc)| loc as &dyn std::fmt::Display),
+        }
+    }
+
+    pub(crate) fn check_channels(&self, analysis: &str) -> Result<()> {
+        use zams_api::support::{support, Kind};
+        if !self.channels.is_empty() {
+            support(self.channel_element(Kind::Nport), analysis).map_err(|e| error(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reset_channels(&mut self, dc: bool, prepare_band: bool) -> Result<()> {
         self.legacy_line_model = false;
         if self.channels.is_empty() {
@@ -13731,6 +14124,11 @@ impl Circuit {
             let v = self.source_value(terms, i, t, tran);
             add(*p, -v);
             add(*n, v);
+        }
+        if tran {
+            for &(row, flux) in &self.trapped_flux {
+                add(row, -flux);
+            }
         }
         for tr in self.transitions.iter() {
             add(tr.branch, -terms.alpha * tr.value(t));
@@ -14680,7 +15078,11 @@ impl Circuit {
                         } else {
                             self.sparse_lu_mode
                         };
-                        w.solve_iteration(eq, plan, factor_iter, nonlinear, mode, factors)
+                        if let Some(solution) = w.try_spd(self, eq, plan) {
+                            solution
+                        } else {
+                            w.solve_iteration(eq, plan, factor_iter, nonlinear, mode, factors)
+                        }
                     }
                 };
                 let solve = solve.or_else(|err| {
@@ -14854,7 +15256,14 @@ impl Circuit {
                         }
                         // Only relax the update screen. Chord defects and
                         // unlimited balance still use their original checks.
-                        if transient && self.reduced_newton && self.source_branch(i) {
+                        // After repeated full TRAL iterations a voltage
+                        // source can alternate by a few ulps of k*Q on its
+                        // incident plate. Apply the same local bound as in
+                        // reduced Newton before testing unlimited KCL.
+                        if transient
+                            && (self.reduced_newton || (self.tral.is_some() && iter >= 8))
+                            && self.source_branch(i)
+                        {
                             return self.voltage_source_roundoff(w, i, &y).is_some_and(|floor| {
                                 (a - b).abs() <= abstol.min(atol) + rtol * b.abs() + floor
                             });
@@ -15745,6 +16154,7 @@ impl Circuit {
     pub fn mos1_instance(&self, name: &str) -> Option<&Mos1> {
         self.core
             .sens_devices
+            .ordinary()
             .iter()
             .find_map(|(key, device)| match device {
                 sens::Device::Mos1(mos, ..) if key.eq_ignore_ascii_case(name) => Some(mos.as_ref()),
@@ -15756,6 +16166,7 @@ impl Circuit {
         // Both named and unnamed MOS1 instances register their scaled model here.
         self.core
             .sens_devices
+            .ordinary()
             .iter()
             .filter_map(|(_, device)| match device {
                 sens::Device::Mos1(mos, ..) => Some(mos.as_ref()),
@@ -22171,6 +22582,8 @@ R out 0 1",
             (385, false, 8193),
             // Cross both the parallel CSC stamp and CSR residual boundaries.
             (0, true, 8195),
+            // More than 128 chunks even with grouped MOS1 dispatch.
+            (0, false, 8195),
         ] {
             let mut b = CircuitBuilder::new();
             let rail = b.node("rail");
@@ -22190,6 +22603,10 @@ R out 0 1",
                         DiodeCapacitance::new(0.001, 0.8, 0.5, 0.2, 1e-10)?,
                     );
                     b.nonlinear_capacitor(NonlinearCapacitor::new(n, GROUND, 0.03, 0.01));
+                } else if count == 0 {
+                    for _ in 0..2 {
+                        b.mos1(Mos1::new(crate::MosType::Nmos, n, rail, GROUND, GROUND));
+                    }
                 }
             }
             if count > 0 {

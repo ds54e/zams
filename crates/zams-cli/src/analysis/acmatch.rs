@@ -172,7 +172,22 @@ pub(super) fn stability(
         if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
             let mut trace = lti::StabilityTrace::default();
             trace.batch(&[unity.value], tian, |_, _| {})?;
+            // Match the solver's crossing direction before comparing turns.
+            // At an exact grid hit use the local logarithmic gain slope.
+            let rising = r
+                .points
+                .iter()
+                .rev()
+                .find(|p| p.frequency_hz <= unity.value)
+                .is_some_and(|p| {
+                    if p.frequency_hz == unity.value {
+                        (p.d_t_d_omega / p.return_ratio).re > 0.
+                    } else {
+                        p.return_ratio.abs() < 1.
+                    }
+                });
             let margin = trace.margin_at_unity()?;
+            let margin = if rising { -margin } else { margin };
             pm.value += 360. * ((margin - pm.value) / 360.).round();
         }
         [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]

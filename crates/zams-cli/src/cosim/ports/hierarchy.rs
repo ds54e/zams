@@ -218,9 +218,13 @@ pub(super) fn check_ports<'a>(
                 false,
                 Some(&leaf),
             )?;
-            Ok((checked.inferred, checked.real))
+            Ok((checked.inferred, checked.real, checked.ranges))
         };
-        let (inferred, real) = resolve().map_err(|e| format!("COSIM-SV-TOP: {top}.{path}: {e}"))?;
+        let (inferred, real, ranges) =
+            resolve().map_err(|e| format!("COSIM-SV-TOP: {top}.{path}: {e}"))?;
+        for (pin, bounds) in ranges {
+            checked.ranges.insert(format!("{path}.{pin}"), bounds);
+        }
         for (pin, kind) in inferred {
             checked.inferred.insert(format!("{path}.{pin}"), kind);
         }

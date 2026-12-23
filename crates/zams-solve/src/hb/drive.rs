@@ -56,7 +56,104 @@ fn pulse_harmonic(p: &PulseWaveform, h: usize) -> Z {
         * ((p.hi - p.lo) / (TAU * h))
 }
 
+impl Source {
+    /// Number of complete cycles in one HB period. A delayed or prefixed
+    /// repeating suffix does not describe the original source at the strobe.
+    pub fn pwl_cycles(&self, f0: f64) -> Option<usize> {
+        let Source::RepeatingPwl(w) = self else {
+            return None;
+        };
+        let cycles = (f0 * w.period).recip();
+        (w.points[w.repeat].0 == 0. && cycles >= 0.5 && crate::circuit::whole_cycles(cycles))
+            .then(|| cycles.round() as usize)
+    }
+}
+
+// Integral over each affine segment in coordinates centered at its midpoint.
+// The constant and linear terms transform to sinc and i*sinc' respectively.
+// Zero-width steps have zero area, including at the periodic seam.
+fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
+    if !k.is_multiple_of(cycles) {
+        return Z::default();
+    }
+    let h = (k / cycles) as f64;
+    let mut sum = ComplexSum::default();
+    for pair in w.points[w.repeat..].windows(2) {
+        let [(t, a), (u, b)] = [pair[0], pair[1]];
+        let dt = (u - t) / w.period;
+        if dt == 0. {
+            continue;
+        }
+        let x = PI * h * dt;
+        let (sinc, deriv) = if x.abs() < 1e-4 {
+            (1. - x * x / 6., x * (x * x / 30. - 1. / 3.))
+        } else {
+            let sinc = x.sin() / x;
+            (sinc, (x.cos() - sinc) / x)
+        };
+        sum.add(
+            phase(-TAU * h * (t / w.period + 0.5 * dt))
+                * Z::new((a + b) * sinc, (b - a) * deriv)
+                * (0.5 * dt),
+        );
+    }
+    sum.value()
+}
+
 impl Circuit {
+    /// Parseval's identity gives the relative RMS of *all* omitted drive
+    /// harmonics, including those between very narrow pulse edges.
+    pub fn check_channel_drive(&self, f0: f64, k: usize) -> Result<f64> {
+        super::collocation_size(k)?;
+        let mut worst = 0_f64;
+        for (_, _, source) in &self.core.sources {
+            let (power, kept) = match source {
+                Source::Pulse(p) if p.lo != p.hi => {
+                    let p = shorter_pulse(*p);
+                    let variance = (p.width + (p.rise + p.fall) / 3.) / p.period - duty(&p).powi(2);
+                    (
+                        (p.hi - p.lo).powi(2) * variance,
+                        (1..=k)
+                            .map(|h| 2. * pulse_harmonic(&p, h).abs().powi(2))
+                            .sum::<f64>(),
+                    )
+                }
+                Source::RepeatingPwl(w) => {
+                    let Some(cycles) = source.pwl_cycles(f0) else {
+                        continue;
+                    };
+                    let mean = pwl_term(w, cycles, 0).re;
+                    let power = w
+                        .points
+                        .windows(2)
+                        .map(|p| {
+                            let (a, b) = (p[0].1 - mean, p[1].1 - mean);
+                            (p[1].0 - p[0].0) / w.period * (a * a + a * b + b * b) / 3.
+                        })
+                        .sum();
+                    (
+                        power,
+                        (1..=k)
+                            .map(|h| 2. * pwl_term(w, cycles, h).abs().powi(2))
+                            .sum(),
+                    )
+                }
+                _ => continue,
+            };
+            if power > 0. {
+                worst = worst.max((1. - kept / power).max(0.).sqrt());
+            }
+        }
+        if worst > 0.01 {
+            use zams_api::support::{support, Kind};
+            let refusal = support(self.channel_element(Kind::Truncated), "hb").unwrap_err();
+            return Err(error(format!(
+                "{refusal} engine=hb harmonics={k} harmonic_tail={worst:.8e}"
+            )));
+        }
+        Ok(worst)
+    }
+
     pub(super) fn hb_sin_quadratures(&self, (p, n): (Node, Node), mut tone: Z, degrees: f64) -> Z {
         // A voltage source owns its KVL row. Keep the waveform's Fourier
         // coefficient and its derivatives bit-exact on that branch.
@@ -92,7 +189,8 @@ impl Circuit {
         // stamped on the same row. Keep its low word through the sum.
         let mut drives: [_; N] = std::array::from_fn(|_| vec![vec![ComplexSum::default(); dim]]);
         let mut assigned = [None; N];
-        for (p, n, source) in &self.core.sources {
+        for (index, (p, n, source)) in self.core.sources.iter().enumerate() {
+            let mut pwl = None;
             let mut pulse = None;
             let (axis, dc, fundamental, hz) = match source {
                 Source::Dc(v) => (0, *v, Z::default(), 0.),
@@ -125,10 +223,40 @@ impl Circuit {
                         hz,
                     )
                 }
-                _ => {
-                    return Err(error(
-                        "harmonic balance requires DC, single-tone SIN or periodic PULSE sources",
-                    ))
+                Source::Pwl(_) | Source::RepeatingPwl(_) => {
+                    let axis = frequencies
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, &f)| source.pwl_cycles(f).map(|cycles| (i, cycles)));
+                    let (Source::RepeatingPwl(w), Some((i, cycles))) = (source, axis) else {
+                        use zams_api::support::{support, Element, Kind};
+                        let name = self
+                            .core
+                            .named_sources
+                            .iter()
+                            .find(|(_, s)| s.index == index)
+                            .map_or("PWL", |(name, _)| name);
+                        return Err(error(
+                            support(
+                                Element {
+                                    kind: Kind::Pwl,
+                                    name,
+                                    origin: None,
+                                },
+                                "hb",
+                            )
+                            .unwrap_err()
+                            .to_string(),
+                        ));
+                    };
+                    drives[i].resize_with(orders[i], || vec![ComplexSum::default(); dim]);
+                    pwl = Some((w, cycles));
+                    (
+                        i,
+                        pwl_term(w, cycles, 0).re,
+                        pwl_term(w, cycles, 1),
+                        w.period.recip(),
+                    )
                 }
             };
             if N > 1
@@ -155,6 +283,11 @@ impl Circuit {
                 }
             };
             stamp(&mut drives[axis][0], fundamental);
+            if let Some((w, cycles)) = pwl {
+                for (j, block) in drives[axis].iter_mut().enumerate().skip(1) {
+                    stamp(block, pwl_term(w, cycles, j + 1));
+                }
+            }
             if let Some(w) = pulse {
                 for (j, block) in drives[axis].iter_mut().enumerate().skip(1) {
                     stamp(block, pulse_harmonic(&w, j + 1));

@@ -102,7 +102,7 @@ pub struct Network {
     defined: DefinedNets,
     labels: Option<DspfLabels>,
     pub(crate) wires: Option<WireMap>,
-    names: HashMap<String, u32>,
+    names: std::sync::Arc<zams_solve::NameArena>,
     ports: BTreeSet<u32>,
     hierarchical_owners: BTreeSet<String>,
     formal_ports: Option<Vec<u32>>,
@@ -131,6 +131,9 @@ fn find(parent: &mut [u32], mut id: u32) -> u32 {
 }
 
 impl Network {
+    pub(crate) fn arena(&self) -> std::sync::Arc<zams_solve::NameArena> {
+        self.names.clone()
+    }
     fn id(&mut self, name: &str) -> Result<u32> {
         let name = if name.eq_ignore_ascii_case("gnd") {
             "0"
@@ -158,9 +161,8 @@ impl Network {
         if let Some(&i) = self.names.get(name.as_ref()) {
             return Ok(i);
         }
-        let id = u32::try_from(self.names.len())?;
+        let id = std::sync::Arc::make_mut(&mut self.names).intern(&name)?;
         self.name_bytes = self.name_bytes.saturating_add(name.len());
-        self.names.insert(name.into_owned(), id);
         Ok(id)
     }
     fn add_pin(&mut self, pin: pins::Pin) {
@@ -181,7 +183,7 @@ impl Network {
     }
     fn extraction_names(&self) -> Vec<&str> {
         let mut names = vec![""; self.names.len()];
-        for (name, &id) in &self.names {
+        for (name, id) in self.names.iter() {
             names[id as usize] = name;
         }
         names
@@ -216,6 +218,12 @@ impl Network {
     }
 
     pub fn stamp(&self, b: &mut CircuitBuilder) {
+        b.reserve_rc(
+            self.names.len(),
+            self.resistors.len(),
+            self.capacitors.len(),
+        );
+        b.share_names(self.names.clone());
         // Preserve node allocation order for existing checkpoint layouts.
         // A metadata-only port does not add an unknown to the host circuit.
         let mut used = vec![false; self.names.len()];
@@ -751,7 +759,8 @@ impl Network {
             cards
                 .lines
                 .iter()
-                .map(|line| split(&line.text))
+                .flat_map(|line| cards.stream_line(line))
+                .map(|(text, _)| split(text))
                 .filter(move |(cmd, _)| at_root(cmd))
         };
         let children = crate::front::global_node_devices(&cards.lines, ground)?;
@@ -800,10 +809,11 @@ impl Network {
         };
         let root = id(0, ground, &mut parent)?;
         let mut driven = Vec::new();
-        let children = children
-            .devices
-            .into_iter()
-            .map(|(scope, line)| (scope, split(&line.text)));
+        let children = children.devices.into_iter().flat_map(|(scope, line)| {
+            cards
+                .stream_line(line)
+                .map(move |(text, _)| (scope, split(text)))
+        });
         for (scope, (cmd, args)) in top().map(|card| (0, card)).chain(children) {
             let Some(kind) = cmd.as_bytes().first().map(u8::to_ascii_lowercase) else {
                 continue;
@@ -883,8 +893,7 @@ impl Network {
             }
             if !reduction && !self.names.contains_key("0") {
                 // Reuse the first reference's slot, including on large flat imports.
-                self.names.remove(name);
-                self.names.insert("0".into(), id);
+                std::sync::Arc::make_mut(&mut self.names).rename(id, "0")?;
             } else {
                 let zero = self.id("0")?;
                 self.aliases.insert(id, zero);

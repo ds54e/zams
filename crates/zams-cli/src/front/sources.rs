@@ -26,11 +26,8 @@ pub(super) fn is_waveform(keyword: &str) -> bool {
 // Keep the original arguments intact so the solver applies its own defaults.
 pub(super) fn check_waveforms(deck: &SpiceDeck) -> Result<()> {
     let (step, stop) = deck.tran.unwrap_or((1e-12, 1.));
-    for element in deck.elements() {
-        if !matches!(element.kind, 'v' | 'i') {
-            continue;
-        }
-        let args = match element.args.as_slice() {
+    for (name, args, location) in deck.source_cards() {
+        let args = match args {
             [dc, _, rest @ ..] if dc == "dc" => rest,
             args => args,
         };
@@ -42,10 +39,9 @@ pub(super) fn check_waveforms(deck: &SpiceDeck) -> Result<()> {
         }
         check_waveform(wave, params, step, stop).map_err(|e| {
             located_at(
-                element.location.as_ref(),
+                location,
                 format!(
-                    "invalid independent source {} ({}): {e}",
-                    element.name,
+                    "invalid independent source {name} ({}): {e}",
                     wave.to_ascii_uppercase()
                 ),
             )

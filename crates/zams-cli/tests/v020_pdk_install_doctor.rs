@@ -32,7 +32,8 @@ fn manifest(root: &Path, version: &str, target: &str) {
     let entries = [Engine::Bsim4, Engine::Psp103, Engine::Bsim3].map(|engine| {
         let name = engine.filename();
         let digest = sha256_file(&root.join(name)).unwrap();
-        format!(r#"{{"name":"{name}","sha256":"{digest}"}}"#)
+        let license = engine_bundle::license(name);
+        format!(r#"{{"name":"{name}","sha256":"{digest}","license":"{license}"}}"#)
     });
     fs::write(root.join("manifest.json"), format!(
         r#"{{"schema":"zams.osdi-bundle/1","version":"{version}","target":"{target}","entries":[{}]}}"#,

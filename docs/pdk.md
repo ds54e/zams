@@ -2,7 +2,7 @@
 
 ## Do this first
 
-1. Use a Linux x86_64 checkout. No prebuilt OSDI archive is published on GitHub Releases yet.
+1. Build locally on Linux x86_64. Archive signing still uses test keys.
 2. Install Bash, curl, tar, Git, SHA-256 tools, the OpenVAF LLVM runtime, a C toolchain with an ELF linker, make, readline development headers and Python 3.9+.
 3. Build from source in a writable directory. Setup verifies [pinned inputs](../scripts/osdi-inputs.sha256). Rerun `--check-only` to check files and hashes without downloading.
 
@@ -28,24 +28,23 @@ Load only trusted native libraries. Follow [SECURITY.md](../SECURITY.md) and ret
 | Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Python staging. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
 | Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
-After installing, run `zams pdk doctor`. Install, doctor and simulation
-select one generation per run through `ModelStore`. The default root is
+Each run selects one generation under
 `$XDG_DATA_HOME/zams/osdi` (normally `~/.local/share/zams/osdi`).
-Use `--dest DIR` with install, doctor and rollback to change roots.
-The `current` and `previous` pointers are regular SHA-256 files requiring
-no symlink privileges. Reinstall to repair an invalid regular pointer.
+Install, doctor and rollback accept `--dest DIR`. The `current` and
+`previous` pointers are regular SHA-256 files. Reinstall to repair them.
 
 Archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
-`aarch64-apple-darwin`. macOS needs an opt-in job and prebuilt ARM64 models.
-All use `.osdi`. Verify the archive digest independently. The CLI checks
-the digest, paths, file hashes and host target before probing ABI and
-descriptor in a child (five seconds per engine). This isolates loader
-failures without sandboxing native code.
+`aarch64-apple-darwin`. [Signed releases](linux-release.md#verify-the-result)
+require `gpgv`, the original filename, `--sums SHA256SUMS --sig SHA256SUMS.asc`
+and approved per-file licenses. `--offline` reverifies cached signatures.
+Verify `--sha256` independently. Digest installs and doctor accept
+[v1 archives](contract-v1.md) with optional VBIC and no `license` fields.
+After digest, path and host checks, a child probes ABI and descriptor
+(five seconds per engine, no sandbox).
 
-Local and URL installs cache verified archives under
-`$XDG_CACHE_HOME/zams/osdi/archives/<sha256>` or `DIR/archives` with
-`--cache-dir DIR`. Caching can fail independently. Keep the archive and
-digest. Offline installs recheck cached bytes and never run curl.
+Install caches verified archives under `$XDG_CACHE_HOME/zams/osdi/archives/<sha256>`
+or `DIR/archives` with `--cache-dir DIR`. Offline installs recheck cached bytes
+without curl. Keep the signed files for recovery.
 
 ```sh
 zams pdk install --offline --sha256 "$digest"

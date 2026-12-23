@@ -494,22 +494,33 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     // recording also contains both terminals.
     let differential = matches!(signal, Input(Some(a), Some(b))
         if !is_ground(&r.labels()[a]) && !is_ground(&r.labels()[b]));
-    let threshold = match flags.get("--threshold") {
-        Some(s) => number("--threshold", s)?,
-        None if differential => 0.,
-        None => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
+    // Recover the statistical symbol clock independently of the decision
+    // level. Off-center crossings of slow edges can be over half a UI apart.
+    let statistical = flags.get("--mode").is_some_and(|m| m == "statistical");
+    let decision = flags
+        .get("--threshold")
+        .map(|s| number("--threshold", s))
+        .transpose()?;
+    let clock_level = match decision {
+        Some(v) if !statistical => v,
+        _ if differential => 0.,
+        _ => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
     };
-    let mut eye = Eye::new(Clock::new(ui, phase), threshold);
+    let threshold = decision.unwrap_or(clock_level);
+    let mut eye = Eye::new(Clock::new(ui, phase), clock_level);
     if !flags.contains_key("--cdr") {
         // Find the circular mean before assigning bit indices, measuring dwells
         // or counting repeated transitions. This pass needs no stored edges.
         eye.phase_sum = Some((0., 0.));
-        eye.opening.center(threshold);
+        eye.opening.center(clock_level);
         for run in runs.clone() {
             let rows = window.rows(&mut r, run)?;
             eye.scan(&mut r, rows, signal, prune, None)?;
         }
         let (sin, cos) = eye.phase_sum.take().unwrap();
+        if statistical && sin.hypot(cos) <= 1e-10 {
+            return Err("ambiguous statistical eye clock phase".into());
+        }
         eye.clock.offset = (sin.atan2(cos) / std::f64::consts::TAU) * eye.clock.ui;
         eye.opening = Opening::new(threshold);
         eye.scaled_mean = Some(0.);

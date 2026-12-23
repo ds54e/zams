@@ -23,10 +23,8 @@ const PLANES: &str = r#"
     bit [@D@:0] drive_bval;
     bit [@A@:0] sense_bval, sense_four_state;
 
-    function automatic string open_planes(input longint unsigned tick, output bit [@A@:0] mask);
-        string payload;
+    function automatic string decode_planes(input string payload, output bit [@A@:0] mask);
         int pos;
-        payload = zams_open(tick);
         for (int i = 0; i < $bits(sense_bval); i++) begin
             pos = $bits(sense_bval) - 1 - i;
             mask[i] = payload[pos] == "x" || payload[pos] == "z";
@@ -68,7 +66,7 @@ fn plane_harness(mut sv: String) -> crate::Result<String> {
     };
     edit(
         "frame = zams_open(zams_tick($time));",
-        "frame = open_planes(zams_tick($time), reply_bval);",
+        "frame = zams_open(zams_tick($time));\n            frame = decode_planes(frame, reply_bval);",
     )?;
     edit(
         "senses = reply;",

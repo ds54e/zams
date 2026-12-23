@@ -99,6 +99,8 @@ def psp103_inputs(src, tool):
     pins = stage / "builder/osdi-inputs.sha256"
     expected = {}
     for line in pins.read_text().splitlines():
+        if line.startswith("#"):
+            continue
         digest, name = line.split()
         expected[name] = digest
     # Compile a private copy so additional files (including discipline.h)

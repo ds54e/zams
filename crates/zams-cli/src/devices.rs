@@ -107,6 +107,12 @@ pub(crate) fn eg_value(tail: &str) -> Option<&str> {
     .then_some(rhs)
 }
 
+fn freq_table(law: &str) -> bool {
+    let law = law.trim_start();
+    law.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("freq"))
+        && law[4..].trim_start().starts_with(['{', '('])
+}
+
 fn b_source(tail: &str) -> Result<(bool, &str)> {
     let expected = "expected V= or I= assignment";
     let (mode, rhs) = tail
@@ -251,7 +257,27 @@ impl Extra {
             return Err(format!("missing fields on {name}").into());
         }
         let (p, n) = (node(p), node(n));
+        if matches!(kind, b'e' | b'g' | b'b') {
+            // FREQ is also a legal control node or gain parameter.
+            let law = if kind == b'b' {
+                tail.split_once('=').map_or(tail, |(_, rhs)| rhs)
+            } else {
+                eg_value(tail).unwrap_or_else(|| positional_pair(tail).2)
+            };
+            if freq_table(tail) || freq_table(law) {
+                return Err(
+                    zams_api::support::binding_error(zams_api::support::Kind::Freq, name).into(),
+                );
+            }
+        }
         let (tail, td) = if matches!(kind, b'e' | b'g') {
+            use zams_api::support::{binding_error, Kind};
+            let first = positional(tail).0;
+            if first.eq_ignore_ascii_case("laplace")
+                && tail[first.len()..].trim_start().starts_with('{')
+            {
+                return Err(binding_error(Kind::Pspice, name).into());
+            }
             // Reserve a distinct draw from the gain, POLY/TABLE coefficients and TABLE M.
             let (law, delay) = crate::cards::take_scalar_option(tail, "TD")?;
             let td = delay
@@ -307,7 +333,11 @@ impl Extra {
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
                 if td.is_some() {
-                    return Err("TD on LAPLACE is unsupported".into());
+                    return Err(zams_api::support::binding_error(
+                        zams_api::support::Kind::Delay,
+                        name,
+                    )
+                    .into());
                 }
                 return Ok(Self::Laplace {
                     name: name.into(),
@@ -317,7 +347,7 @@ impl Extra {
                     input: card.input.map(node),
                     transfer: card
                         .transfer(coefficient)
-                        .map_err(|e| format!("{name} LAPLACE: {e}"))?,
+                        .map_err(|e| laplace::at_element(name, e))?,
                 });
             }
             if let Some(args) = poly::arguments(tail) {

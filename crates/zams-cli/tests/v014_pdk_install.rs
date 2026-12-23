@@ -53,7 +53,8 @@ impl Fixture {
     fn write_manifest(&self) {
         let entries = MODELS.map(|model| {
             let digest = sha256_file(&self.src.join("osdi").join(model)).unwrap();
-            format!(r#"{{"name":"{model}","path":"osdi/{model}","sha256":"{digest}"}}"#)
+            let license = engine_bundle::license(model);
+            format!(r#"{{"name":"{model}","path":"osdi/{model}","sha256":"{digest}","license":"{license}"}}"#)
         });
         fs::write(
             self.src.join("manifest.json"),
@@ -806,5 +807,164 @@ fn sky130_stages_foundry_globals_and_only_available_cells() {
     assert_eq!(
         index,
         format!(".lib tt\n.include lod.spice\n{lines}{globals}.endl tt\n")
+    );
+}
+
+#[test]
+fn unsigned_v1_with_optional_vbic_and_no_license_passes_doctor() {
+    let f = Fixture::native();
+    let vbic = zams_cli::pdk_install::Engine::Vbic;
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk/router_model.c"),
+        &f.src.join("osdi").join(vbic.filename()),
+        &[&format!(r#"-DMODEL_NAME="{}""#, vbic.descriptor())],
+    );
+    let entries = MODELS
+        .into_iter()
+        .chain([vbic.filename()])
+        .map(|model| {
+            let digest = sha256_file(&f.src.join("osdi").join(model)).unwrap();
+            format!(r#"{{"path":"osdi/{model}","sha256":"{digest}"}}"#)
+        })
+        .collect::<Vec<_>>();
+    fs::write(
+        f.src.join("manifest.json"),
+        format!(
+            r#"{{"schema":"zams.osdi-bundle/1","target":"{}","entries":[{}]}}"#,
+            engine_bundle::host(),
+            entries.join(",")
+        ),
+    )
+    .unwrap();
+    let digest = f.pack();
+    success(f.archive_command(&digest).arg("--dest").arg(&f.dest));
+    let report = success(
+        f.cli(&["pdk", "doctor", "--format", "json", "--dest"])
+            .arg(&f.dest),
+    );
+    assert!(report.contains(vbic.filename()), "{report}");
+}
+
+#[test]
+fn signed_metadata_policy_rejects_spice_in_text() {
+    let f = Fixture::new();
+    let src = fs::read_to_string(f.src.join("manifest.json")).unwrap();
+    for (name, text) in [
+        ("NOTICE", "text\n  .MoDel secret nmos"),
+        ("LICENSE", "\u{feff}.LIB foundry"),
+        ("NOTICE", "text\x1c.model x"),
+        ("LICENSE", "text\x1f.lib tt"),
+        ("NOTICE", "text\u{200b}.model x"),
+        ("LICENSE", "text\u{200b}.lib tt"),
+    ] {
+        let path = f.src.join(name);
+        fs::write(&path, text).unwrap();
+        let digest = sha256_file(&path).unwrap();
+        let entry =
+            format!(r#"{{"name":"{name}","license":"LicenseRef-Bundle","sha256":"{digest}"}}"#);
+        fs::write(
+            f.src.join("manifest.json"),
+            src.replace("]}", &format!(",{entry}]}}")),
+        )
+        .unwrap();
+        let err = f.failure(&f.pack());
+        assert!(err.contains("OSDI_LICENSE") && err.contains(name), "{err}");
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn signed_install_reverifies_offline_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::native();
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let filename = format!(
+        "zams-osdi-bundle-{version}-{}.tar.gz",
+        engine_bundle::host()
+    );
+    let json = fs::read_to_string(f.src.join("manifest.json")).unwrap();
+    let mut json = json.replacen('{', &format!(r#"{{"version":"{version}","#), 1);
+    for name in ["NOTICE", "LICENSE"] {
+        let path = f.src.join(name);
+        fs::write(&path, "fixture terms").unwrap();
+        let digest = sha256_file(&path).unwrap();
+        let entry =
+            format!(r#"{{"name":"{name}","license":"LicenseRef-Bundle","sha256":"{digest}"}}"#);
+        json = json.replace("]}", &format!(",{entry}]}}"));
+    }
+    fs::write(f.root.join("sig"), "detached").unwrap();
+    // Model only the status protocol here. The substitution suite separately
+    // exercises real detached signatures through the system gpgv.
+    let verifier = f.root.join("gpgv");
+    let pin = include_str!("../../../scripts/osdi-release.fingerprint").trim();
+    fs::write(&verifier,format!("#!/bin/sh\ntest -s release.gpg && test \"$(cat sig)\" = detached || exit 1\necho '[GNUPG:] VALIDSIG {pin} 2026-01-01'\n")).unwrap();
+    fs::set_permissions(&verifier, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![f.root.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let run = |args: &[&str]| {
+        f.cli(&[
+            "pdk",
+            "install",
+            "--cache-dir",
+            "cache",
+            "--dest",
+            "install",
+        ])
+        .env("PATH", env::join_paths(&paths).unwrap())
+        .args(args)
+        .output()
+        .unwrap()
+    };
+    let install = |manifest: &str| {
+        fs::write(f.src.join("manifest.json"), manifest).unwrap();
+        let digest = f.pack();
+        fs::rename(&f.archive, f.root.join(&filename)).unwrap();
+        fs::write(f.root.join("sums"), format!("{digest}  {filename}\n")).unwrap();
+        (
+            digest,
+            run(&[
+                "--from-archive",
+                &filename,
+                "--sums",
+                "sums",
+                "--sig",
+                "sig",
+            ]),
+        )
+    };
+    for bad in [
+        json.replacen(r#","license":"ECL-2.0""#, "", 1),
+        json.replace("ECL-2.0", "GPL-3.0-only"),
+        json.replace("ECL-2.0", "LicenseRef-Unknown"),
+        json.replace("LicenseRef-Si2-CMC", "LicenseRef-BSIM3v3"),
+    ] {
+        let (_, out) = install(&bad);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("OSDI_LICENSE"),
+            "{out:?}"
+        );
+        assert!(!f.root.join("install/current").exists());
+    }
+    let (digest, out) = install(&json);
+    assert!(out.status.success(), "{out:?}");
+    for file in [filename.as_str(), "sums", "sig"] {
+        fs::remove_file(f.root.join(file)).unwrap();
+    }
+    let out = run(&["--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    fs::write(
+        f.root.join(format!("cache/archives/{filename}.sig")),
+        "damaged",
+    )
+    .unwrap();
+    let out = run(&["--offline"]);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("gpgv failed"),
+        "{out:?}"
+    );
+    assert_eq!(
+        current_bundle_dir(&f.root.join("install")).unwrap(),
+        f.root.join("install").join(digest)
     );
 }

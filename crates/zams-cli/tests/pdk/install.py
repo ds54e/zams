@@ -162,7 +162,8 @@ with tempfile.TemporaryDirectory() as tmp:
         record.unlink()
     assert install(*args) == path and cached_sources.read_text() == adapter
     fresh = src.stat()
-    os.utime(src, ns=(fresh.st_atime_ns, 1))
+    # Public tarballs normalize builder source mtimes to the Unix epoch.
+    os.utime(src, ns=(fresh.st_atime_ns, -1_000_000_000))
     run("pdk", "install", *args, error=b"ngspice-47.tar.gz")
     sources.write_text(adapter + "\n")
     assert install(*args) == path

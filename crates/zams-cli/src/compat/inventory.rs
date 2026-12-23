@@ -39,21 +39,21 @@ pub(super) struct Declarations {
 
 impl Declarations {
     // Collect forward references without exposing declarations in sibling cells.
-    pub fn new(cards: &[Card]) -> Self {
+    pub fn new<'a>(cards: impl Iterator<Item = (bool, &'a str)>) -> Self {
         let mut scopes = vec![Scope::default()];
-        let mut scope_at = Vec::with_capacity(cards.len());
+        let mut scope_at = Vec::with_capacity(cards.size_hint().0);
         let mut scope = 0;
         let mut depth = 0usize;
-        let mut guarded = Vec::with_capacity(cards.len());
-        for card in cards {
+        let mut guarded = Vec::with_capacity(cards.size_hint().0);
+        for (spice, text) in cards {
             scope_at.push(scope);
             guarded.push(depth > 0);
-            let (mut cmd, mut args) = split(&card.line.text);
-            if !card.spice && cmd == "inline" {
+            let (mut cmd, mut args) = split(text);
+            if !spice && cmd == "inline" {
                 (cmd, args) = split(args);
             }
             let name = split(args).0.to_ascii_lowercase();
-            match (card.spice, cmd.to_ascii_lowercase().as_str()) {
+            match (spice, cmd.to_ascii_lowercase().as_str()) {
                 (true, ".if") => depth += 1,
                 (true, ".endif") => depth = depth.saturating_sub(1),
                 (true, ".param" | ".params") => scopes[scope].collect_parameters(args),

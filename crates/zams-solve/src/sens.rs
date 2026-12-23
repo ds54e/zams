@@ -34,6 +34,93 @@ mod transient;
 #[path = "sens/wire.rs"]
 mod wire;
 
+type Entry = (String, Device);
+#[derive(Clone, Debug)]
+enum Passive {
+    R(usize, f64, f64),
+    C(usize),
+}
+
+// Keep card order even when a native or controlled device separates
+// passive runs. Most analyses never request the owned sensitivity list.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Devices {
+    other: Vec<Entry>,
+    names: String,
+    rc: Vec<(usize, usize, Passive)>,
+    all: std::sync::OnceLock<Vec<Entry>>,
+}
+impl Devices {
+    pub(super) fn reserve(&mut self, n: usize) {
+        self.other.reserve(n);
+    }
+    pub(super) fn push(&mut self, e: Entry) {
+        if let Some(all) = self.all.get_mut() {
+            all.push(e)
+        } else {
+            self.other.push(e)
+        }
+    }
+    fn passive(&mut self, name: &str, d: Passive) {
+        if let Some(all) = self.all.get_mut() {
+            all.push((name.into(), d.device()));
+            return;
+        }
+        self.names.push_str(name);
+        self.rc.push((self.other.len(), self.names.len(), d));
+    }
+    pub(super) fn ordinary(&self) -> &[Entry] {
+        self.all.get().unwrap_or(&self.other)
+    }
+    fn expanded(&self) -> &Vec<Entry> {
+        if self.rc.is_empty() {
+            return &self.other;
+        }
+        self.all.get_or_init(|| {
+            let mut out = Vec::with_capacity(self.rc.len() + self.other.len());
+            let mut offset = 0;
+            let mut first = 0;
+            for &(pos, end, ref d) in &self.rc {
+                out.extend_from_slice(&self.other[first..pos]);
+                first = pos;
+                out.push((self.names[offset..end].into(), d.device()));
+                offset = end;
+            }
+            out.extend_from_slice(&self.other[first..]);
+            out
+        })
+    }
+}
+impl Passive {
+    fn device(&self) -> Device {
+        match *self {
+            Self::R(i, r, s) => Device::Resistor(i, r, s),
+            Self::C(i) => Device::Capacitor(i),
+        }
+    }
+}
+impl std::ops::Deref for Devices {
+    type Target = Vec<Entry>;
+    fn deref(&self) -> &Self::Target {
+        self.expanded()
+    }
+}
+impl<'a> IntoIterator for &'a Devices {
+    type Item = &'a Entry;
+    type IntoIter = std::slice::Iter<'a, Entry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a> IntoIterator for &'a mut Devices {
+    type Item = &'a mut Entry;
+    type IntoIter = std::slice::IterMut<'a, Entry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.expanded();
+        self.all.get_mut().unwrap_or(&mut self.other).iter_mut()
+    }
+}
+
 type Pair = (Node, Node);
 
 // Keep native fatal-error prefixes and the solver's original diagnostic.
@@ -172,10 +259,8 @@ impl CircuitBuilder {
     }
 
     pub(crate) fn record_sens_resistor(&mut self, name: &str, nominal: f64, scale: f64) {
-        self.sens_devices.push((
-            name.into(),
-            Device::Resistor(self.resistors.len() - 1, nominal, scale),
-        ));
+        self.sens_devices
+            .passive(name, Passive::R(self.resistors.len() - 1, nominal, scale));
     }
 
     pub(crate) fn record_sens_primitive(
@@ -186,7 +271,11 @@ impl CircuitBuilder {
     ) {
         let device = match kind {
             'r' => return self.record_sens_resistor(name, self.resistors.last().unwrap().2, 1.),
-            'c' => Device::Capacitor(self.capacitors.len() - 1),
+            'c' => {
+                return self
+                    .sens_devices
+                    .passive(name, Passive::C(self.capacitors.len() - 1))
+            }
             'l' => Device::Inductor(self.inductors.len() - 1),
             's' | 'w' => Device::Switch(self.switches.len() - 1),
             'm' | 'n' => Device::Osdi(self.arenas.len() - 1),
@@ -393,6 +482,42 @@ impl Partials {
             g,
             c,
         });
+    }
+
+    // Differentiate the integrated loop equation as well as each
+    // independent dynamic KVL. The derivative of the arbitrary row scaling
+    // multiplies a zero residual and drops out.
+    fn flux(
+        &mut self,
+        circuit: &Circuit,
+        bias: &[f64],
+        param: usize,
+        row: Node,
+        col: Node,
+        dl: f64,
+    ) {
+        let loops = &circuit.core.flux_loops;
+        if !loops.contains_key(&row) {
+            self.stamp(param, (row, GROUND), (col, GROUND), 0., 0., -dl);
+        }
+        for (&chord, gauge) in loops {
+            let sign = if chord == row {
+                1.
+            } else if gauge.tree == row {
+                -gauge.sign
+            } else {
+                continue;
+            };
+            let g = sign * gauge.scale * dl;
+            self.stamp(
+                param,
+                (chord, GROUND),
+                (col, GROUND),
+                -g * bias[col.0],
+                g,
+                0.,
+            );
+        }
     }
 
     fn device_stamp(&mut self, param: usize, nodes: &[Node], stamp: &crate::LocalStamp, ac: bool) {
@@ -1103,7 +1228,7 @@ impl Circuit {
                     let (_, _, b, l) = self.core.inductors[i];
                     let j = parts.label(name, l);
                     inductors.insert(b, j);
-                    parts.stamp(j, (b, GROUND), (b, GROUND), 0., 0., -1.);
+                    parts.flux(self, bias, j, b, b, 1.);
                 }
                 Device::Source {
                     index,
@@ -1228,7 +1353,7 @@ impl Circuit {
                 (inductor(b)?, 0.5 * k * scale / lb),
             ] {
                 for (row, col) in [(a, b), (b, a)] {
-                    parts.stamp(param, (row, GROUND), (col, GROUND), 0., 0., -dm);
+                    parts.flux(self, bias, param, row, col, dm);
                 }
             }
         }

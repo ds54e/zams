@@ -2188,6 +2188,9 @@ impl<'a> Parser<'a> {
     ) -> Result<(), Diagnostic> {
         let invalid = |message| Diagnostic::error(self.system_code, span, message);
         let (is_task, counts, expected) = match name {
+            "$table_model" => {
+                return crate::typed::check_analog_call(name, args, span, self.system_code)
+            }
             "$vt" => (false, 0..=1, "zero or one argument"),
             "$temperature" | "$abstime" | "$mfactor" => (false, 0..=0, "no arguments"),
             "$simparam" => (false, 1..=2, "one or two arguments"),

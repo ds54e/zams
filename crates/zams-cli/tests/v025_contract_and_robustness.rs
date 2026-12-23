@@ -262,6 +262,10 @@ mod robustness {
                         code: -3,
                         message: "no convergence Δ".into(),
                     }
+                } else if i == 2 {
+                    TrialStatus::AssertionViolated
+                } else if i == 3 {
+                    TrialStatus::AssertionUnknown
                 } else {
                     TrialStatus::Ok
                 },
@@ -379,7 +383,8 @@ mod robustness {
                     reject_record(data, reason);
                 }
             }
-            if byte > 1 {
+            // 0 is success, 1 is a solver error and 2/3 are assertion verdicts.
+            if byte > 3 {
                 let mut data = ledger.clone();
                 data[STATUS] = byte;
                 reject_record(data, "invalid trial status");
@@ -428,8 +433,13 @@ mod robustness {
         let ledger = fs::read(&path).unwrap();
         let entries = [Engine::Bsim4, Engine::Psp103, Engine::Bsim3].map(|engine| {
             format!(
-                r#"{{"name":"{}","sha256":"{}"}}"#,
+                r#"{{"name":"{}","license":"{}","sha256":"{}"}}"#,
                 engine.filename(),
+                match engine {
+                    Engine::Bsim4 => "ECL-2.0",
+                    Engine::Psp103 => "LicenseRef-Si2-CMC",
+                    _ => "LicenseRef-BSIM3v3",
+                },
                 "a".repeat(64)
             )
         });

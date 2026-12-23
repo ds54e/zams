@@ -102,6 +102,7 @@ impl Rnm {
                 vdd,
                 reads_pad_voltage,
                 passive_receivers,
+                cap,
                 ..
             } = &drive.source
             {
@@ -128,7 +129,7 @@ impl Rnm {
                         ..Feedback::default()
                     },
                 ));
-                for rail in [dd, return_node] {
+                for (rail, down) in [(dd, false), (return_node, true)] {
                     let id = groups[i].builder.norton_port_between_with_ramp(
                         node,
                         rail,
@@ -137,13 +138,24 @@ impl Rnm {
                         0.,
                         drive.transition,
                     )?;
+                    // The permanent pad capacitance remains tied to VSS
+                    // even when an absolute source is driving the pad.
+                    if down {
+                        groups[i].builder.norton_capacitance(id, *cap)?;
+                    }
                     ports.push((i, id));
                     drives.push((Stamp::Rail, None));
                 }
             }
             let id = groups[i].builder.norton_port_between_with_ramp(
                 node,
-                return_node,
+                // Only the rail stamps above are supply-relative. The
+                // resolved EEnet G/J pair is an absolute source.
+                if matches!(drive.source, Source::Ee { .. }) {
+                    zams_solve::GROUND
+                } else {
+                    return_node
+                },
                 1.,
                 f64::MAX,
                 0.,
@@ -152,7 +164,6 @@ impl Rnm {
             ports.push((i, id));
             drives.push((
                 if let Source::Ee { cap, .. } = drive.source {
-                    groups[i].builder.norton_capacitance(id, cap)?;
                     Stamp::Absolute { cap }
                 } else {
                     Stamp::Ordinary(drive.source.clone())

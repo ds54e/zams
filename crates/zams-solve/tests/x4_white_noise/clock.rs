@@ -668,7 +668,10 @@ fn runtime_zero_native_capacitance_is_projected_before_every_stage() -> Result<(
 
 #[test]
 fn bias_dependent_native_flicker_vanishing_at_cell_edges_rejects_clock() -> Result<()> {
-    let mut b = native_fixture("tests/support/clock_noise.c", &["-DBIAS_FLICKER"])?;
+    let mut b = native_fixture(
+        "tests/support/clock_noise.c",
+        &["-DBIAS_FLICKER", "-DNO_POWER_PARAMS"],
+    )?;
     let v = b.node("v");
     b.voltage(
         v,

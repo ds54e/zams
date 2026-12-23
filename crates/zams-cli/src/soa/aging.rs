@@ -1,4 +1,4 @@
-use super::{evaluate, quoted, verdict, LoadedDeck, Monitor, Result};
+use super::{evaluate, quoted, LoadedDeck, Monitor, Result};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use zams_solve::{
@@ -11,7 +11,7 @@ pub(super) struct Exposure {
     history: ThermalHistory,
     pub(super) voltage: (Node, Node),
     pub(super) time_resolved: bool,
-    current: Option<(Node, Node)>,
+    pub(super) current: Option<(Node, Node)>,
     damage: Damage,
 }
 impl Exposure {
@@ -274,7 +274,7 @@ pub(super) fn run(
     if !resolved {
         return Err("aging damage UNKNOWN: unresolved transient drive".into());
     }
-    verdict(bad || aged_bad)
+    bad.max(aged_bad).check()
 }
 
 #[cfg(test)]

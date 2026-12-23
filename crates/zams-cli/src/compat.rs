@@ -16,7 +16,9 @@ use std::{
 use zams_cli::json_envelope::v1_header;
 use zams_solve::{SourceLine, SpiceLine};
 
-const HELP: &str = "Usage: zams compat DECK [--json]
+const HELP: &str =
+    "Usage: zams compat DECK [--json] [--analysis MODE] [--typed-vams FILE] [--top MODULE]
+Use --analysis to select one analysis, with --fund, --period, --start, --harmonics or --method as needed.
 Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
 Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.";
@@ -125,6 +127,18 @@ impl Entry {
         let reason = self.issue.as_deref().unwrap_or_default();
         if json {
             let mut details = String::new();
+            if let Some((before, after)) = reason.split_once(" element=") {
+                if let Some((name, rest)) = after.split_once(" analysis=") {
+                    let code = before.split_whitespace().last().unwrap_or_default();
+                    let analysis = rest.split_whitespace().next().unwrap_or_default();
+                    details = format!(
+                        r#""code":{},"element":{},"analysis":{},"#,
+                        quoted(code),
+                        quoted(name),
+                        quoted(analysis)
+                    );
+                }
+            }
             if let Some(sample) = passivity.filter(|s| s.origin == self.origin) {
                 let gain = if sample.sigma_max.is_finite() {
                     sample.sigma_max.to_string()
@@ -229,8 +243,8 @@ fn evaluate(
     dialect: &str,
     entries: &mut Vec<Entry>,
     sites: &mut Sites,
+    flags: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let flags = BTreeMap::new();
     let tran = src.lines().any(|line| {
         let (cmd, args) = split(physical_card(line, None));
         cmd.eq_ignore_ascii_case(".tran") || split(args).0 == "tran"
@@ -239,28 +253,41 @@ fn evaluate(
     // Keep the original inventory available for independent diagnostics.
     let analysis = tran.then_some("tran");
     let mut cards = crate::cards::Cards {
+        stream_rc: true,
         analysis: analysis.map(str::to_owned),
         ..Default::default()
     };
     cards.invocation.command = Some("compat");
     let read = crate::cards::Cards::load_root(&mut cards, path, analysis, None);
-    for line in cards
-        .original_cards
-        .iter()
-        .map(|card| &card.line)
-        .chain(&cards.lines)
-    {
+    for line in &cards.lines {
         if let Some(origin) = &line.source {
             sites.insert((origin.file.clone(), origin.line));
         }
     }
-    let declarations = inventory::Declarations::new(&cards.original_cards);
+    // Both passes see every original site. Keep only the report's copy
+    // of each literal card while the solver builds the packed hierarchy.
+    let inventory = || {
+        cards.original_cards.iter().flat_map(|card| {
+            cards
+                .stream_line(&card.line)
+                .map(move |(text, source)| (card.spice, text, source))
+        })
+    };
+    let declarations =
+        inventory::Declarations::new(inventory().map(|(spice, text, _)| (spice, text)));
     let mut outputs = Vec::new();
     let mut parasitics = Sites::new();
-    for (index, card) in cards.original_cards.iter().enumerate() {
+    for (index, (spice, text, source)) in inventory().enumerate() {
+        let card = Card {
+            spice,
+            line: SpiceLine {
+                text: text.into(),
+                source,
+            },
+        };
         let line = &card.line;
-        let SpiceLine { text, source } = line;
-        let Some(origin) = source else { continue };
+        let Some(origin) = &line.source else { continue };
+        sites.insert((origin.file.clone(), origin.line));
         if text.is_empty() {
             continue;
         }
@@ -301,7 +328,7 @@ fn evaluate(
                 Some(format!("{origin}: unsupported directive {cmd}"))
             }
             _ => declarations
-                .check(index, card, ltspice)
+                .check(index, &card, ltspice)
                 .err()
                 .map(|e| front::located(line, e)),
         };
@@ -312,10 +339,11 @@ fn evaluate(
         }
         entries.push(Entry {
             origin: origin.clone(),
-            card: text.clone(),
+            card: card.line.text,
             issue,
         });
     }
+    let controls = (!cards.control.program.is_empty()).then_some(declarations);
     if let Err(e) = read {
         check_models(entries, dialect, deck::LoadedDeck::builtin_model_type);
         return Err(e);
@@ -324,7 +352,7 @@ fn evaluate(
     // this in-memory inventory. Never run or publish a repaired deck.
     loop {
         let mut validate = || -> Result<()> {
-            let plan = deck::DeckPlan::new(&cards, &flags, None)?;
+            let plan = deck::DeckPlan::new(&cards, flags, None)?;
             for i in 0..plan.template.point_count() {
                 let point = plan.point(i, &plan.models)?;
                 if i == 0 {
@@ -361,7 +389,27 @@ fn evaluate(
                     plan.frozen_trial(i, &front::DrawLedger::default())?;
                 }
                 let circuit = point.circuit()?;
-                declarations.check_control(&cards.control.program, &point, &circuit)?;
+                if let Some(declarations) = &controls {
+                    declarations.check_control(&cards.control.program, &point, &circuit)?;
+                }
+                if !point.nports.is_empty()
+                    && flags
+                        .get("--analysis")
+                        .is_some_and(|s| matches!(s.as_str(), "pss" | "pac" | "pnoise"))
+                {
+                    let k = flags
+                        .get("--harmonics")
+                        .map_or(Ok(point.rf.hb.map_or(9, |x| x.1)), |s| crate::integer(s))?;
+                    let f0 = flags
+                        .get("--period")
+                        .map(|s| crate::periodic::forced_period(s))
+                        .transpose()?
+                        .map(f64::recip)
+                        .or(point.rf.hb.map(|x| x.0));
+                    if let Some(f0) = f0 {
+                        circuit.check_channel_drive(f0, k)?;
+                    }
+                }
                 for &index in &outputs {
                     let entry = &mut entries[index];
                     if entry.issue.is_none() {
@@ -373,7 +421,52 @@ fn evaluate(
                         }
                     }
                 }
+                for m in &point.soa {
+                    point.resolve_pair(&m.probe, &circuit).map_err(|e| {
+                        let cmd = if m.assertion { ".assert" } else { ".soa" };
+                        front::located_at(m.origin.as_ref(), format!("{cmd}: {e}"))
+                    })?;
+                }
+                for name in point
+                    .dc
+                    .iter()
+                    .chain(&point.dc2)
+                    .map(|s| &s.source)
+                    .chain(point.dc_list.iter().map(|s| &s.source))
+                {
+                    // Temperature and resistor sweeps rebuild the deck.
+                    if name != "temp"
+                        && !point
+                            .elements()
+                            .iter()
+                            .any(|e| e.kind == 'r' && e.name == *name)
+                        && !point.has_dc_source(name)?
+                    {
+                        return Err(front::located_at(
+                            point.dc_origin.as_ref(),
+                            format!(".dc: unknown independent source '{name}'"),
+                        )
+                        .into());
+                    }
+                }
+                if point.tf.is_some() {
+                    point.check_tf(&circuit).map_err(|e| {
+                        let origin = cards
+                            .lines
+                            .iter()
+                            .find(|l| split(&l.text).0.eq_ignore_ascii_case(".tf"))
+                            .and_then(|l| l.source.as_ref());
+                        front::located_at(origin, format!(".tf: {e}"))
+                    })?;
+                }
                 for request in &point.four {
+                    if point.tran.is_none() {
+                        return Err(front::located_at(
+                            request.origin.as_ref(),
+                            ".four requires a .tran analysis",
+                        )
+                        .into());
+                    }
                     request.resolve(&point, &circuit).map_err(|e| {
                         front::located_at(request.origin.as_ref(), format!(".four: {e}"))
                     })?;
@@ -425,6 +518,7 @@ fn evaluate(
         {
             return Err(error);
         }
+        cards.full_lines.take();
         let before = cards.lines.len();
         cards
             .lines
@@ -446,7 +540,7 @@ fn failure(root: &Path, reason: &str) -> Entry {
         file: root.into(),
         line: 1,
     };
-    for (i, _) in reason.match_indices(':') {
+    for (i, _) in reason.rmatch_indices(':') {
         let Some((number, _)) = reason[i + 1..].split_once(':') else {
             continue;
         };
@@ -454,6 +548,7 @@ fn failure(root: &Path, reason: &str) -> Entry {
         let file = reason[..i]
             .rsplit_once('\n')
             .map_or(&reason[..i], |(_, s)| s);
+        let file = file.rsplit(": ").next().unwrap_or(file);
         let file = file.find('/').map_or(file, |n| &file[n..]);
         if Path::new(file).is_file() {
             origin = SourceLine {
@@ -568,7 +663,56 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
 }
 
 pub(super) fn run(args: &[String]) -> Result<ExitCode> {
-    let (file, json) = match args {
+    let mut args = args.to_vec();
+    let mut flags = BTreeMap::new();
+    for key in [
+        "--analysis",
+        "--typed-vams",
+        "--top",
+        "--fund",
+        "--period",
+        "--start",
+        "--method",
+        "--harmonics",
+    ] {
+        if let Some(i) = args.iter().position(|v| v == key) {
+            args.remove(i);
+            if i >= args.len() {
+                return Err(format!("missing value for {key}").into());
+            }
+            flags.insert(key.to_string(), args.remove(i));
+        }
+    }
+    if flags.get("--analysis").is_some_and(|s| {
+        !matches!(
+            s.as_str(),
+            "op" | "dc"
+                | "ac"
+                | "noise"
+                | "tran"
+                | "tf"
+                | "xf"
+                | "sp"
+                | "pz"
+                | "sens"
+                | "stb"
+                | "hb"
+                | "pac"
+                | "pss"
+                | "pnoise"
+                | "pstb"
+                | "dcmatch"
+                | "acmatch"
+                | "tranmatch"
+                | "stbmatch"
+                | "noise-sens"
+                | "trannoise"
+                | "hbmatch"
+        )
+    }) {
+        return Err("unsupported compat analysis".into());
+    }
+    let (file, json) = match args.as_slice() {
         [flag] if crate::help::is_help(flag) => {
             writeln!(io::stdout(), "{HELP}")?;
             return Ok(ExitCode::SUCCESS);
@@ -589,7 +733,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     let dialect = dialect(&path, &src);
     let mut entries = Vec::new();
     let mut sites = Sites::new();
-    let result = evaluate(&path, &src, dialect, &mut entries, &mut sites);
+    let result = evaluate(&path, &src, dialect, &mut entries, &mut sites, &flags);
     for (i, raw) in src.lines().enumerate() {
         let line = physical_card(raw, None);
         let cmd = split(line).0.to_ascii_lowercase();

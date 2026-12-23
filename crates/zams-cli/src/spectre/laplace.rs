@@ -94,7 +94,8 @@ impl Filter {
             } else {
                 Gain::Factor(gain)
             },
-        )?;
+        )
+        .map_err(|e| crate::devices::laplace::at_element(&name, e))?;
         Ok(Extra::Laplace {
             name,
             p: p.clone(),

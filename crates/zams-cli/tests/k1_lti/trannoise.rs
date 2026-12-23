@@ -810,7 +810,18 @@ fn osdi_power_law_cli_parallel_restore_and_mixed_rejection() {
         &bench.0.join("mixed.osdi"),
         &["-DVERSION_04", "-DBIAS_FLICKER"],
     );
-    let bad = bench.output(&deck, "sim", &[PROBE, &["--osdi", "mixed.osdi"]].concat());
+    replay(&bench, &deck, &[PROBE, &["--osdi", "mixed.osdi"]].concat());
+    // A sampled PSD alone still cannot establish a flicker law.
+    native::compile(
+        &source,
+        &bench.0.join("no_params.osdi"),
+        &["-DVERSION_04", "-DBIAS_FLICKER", "-DNO_POWER_PARAMS"],
+    );
+    let bad = bench.output(
+        &deck,
+        "sim",
+        &[PROBE, &["--osdi", "no_params.osdi"]].concat(),
+    );
     assert!(
         !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("1/f"),
         "{bad:?}"

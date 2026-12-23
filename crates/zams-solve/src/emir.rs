@@ -98,7 +98,15 @@ impl WireTrace {
         }
     }
     pub fn moments(&self, duration: f64) -> (f64, f64) {
-        (self.integral / duration, (self.square / duration).sqrt())
+        // Roundoff in either integral can push a constant current above
+        // its own peak. Enforce the physical bounds only on finite results.
+        let avg = self.integral / duration;
+        let rms = (self.square / duration).sqrt();
+        if avg.is_finite() && rms.is_finite() && self.peak.is_finite() {
+            (avg.clamp(-self.peak, self.peak), rms.min(self.peak))
+        } else {
+            (avg, rms)
+        }
     }
 }
 

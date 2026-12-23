@@ -515,7 +515,7 @@ impl Template<'_> {
                 // One private definition per invocation lets the post-bind
                 // pass edit a single call without changing its siblings.
                 let root = Block::indexed(
-                    &mut self.cards.lines.iter(),
+                    &mut self.cards.spice_lines()?.iter(),
                     None,
                     &self.cards.preloaded.bins,
                 )?;
@@ -1973,16 +1973,19 @@ fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
 }
 
 #[derive(Default)]
-struct ElementNames<'a>(BTreeMap<String, Option<&'a SourceLine>>);
+struct ElementNames {
+    names: zams_solve::NameArena,
+    origins: Vec<Option<SourceLine>>,
+}
 
-impl<'a> ElementNames<'a> {
-    fn declare(&mut self, cmd: &str, origin: Option<&'a SourceLine>) -> Result<()> {
+impl ElementNames {
+    fn declare(&mut self, cmd: &str, origin: Option<&SourceLine>) -> Result<()> {
         if cmd.starts_with('.') || cmd.eq_ignore_ascii_case("pre_osdi") {
             return Ok(());
         }
-        let entry = self.0.entry(cmd.to_ascii_lowercase());
-        if let std::collections::btree_map::Entry::Occupied(first) = entry {
-            let name = first.key();
+        let name = lowercase(cmd);
+        let id = self.names.intern(&name)? as usize;
+        if let Some(first) = self.origins.get(id) {
             let kind = match name.as_bytes().first() {
                 Some(b'c') => "capacitor",
                 Some(b'w') => "W instance",
@@ -1990,12 +1993,12 @@ impl<'a> ElementNames<'a> {
                 _ => "element",
             };
             let mut message = format!("duplicate {kind} {name} in the same scope");
-            if let Some(first) = first.get() {
+            if let Some(first) = first {
                 write!(message, " (first defined at {first})")?;
             }
             return Err(located_at(origin, message).into());
         }
-        entry.or_insert(origin);
+        self.origins.push(origin.cloned());
         Ok(())
     }
 }
@@ -2189,6 +2192,7 @@ fn prepare_lines(
     lines: &mut Vec<SpiceLine>,
     sources: &Sources,
     cards: &Cards,
+    native: bool,
 ) -> Result<PreparedLines> {
     let dc_origin = compatibility_cards(lines, cards)?;
     let mut scopes = vec![(ElementNames::default(), BTreeMap::new())];
@@ -2216,6 +2220,11 @@ fn prepare_lines(
                 declare_model(models, line, args)?;
             } else {
                 elements.declare(cmd, line.source.as_ref())?;
+                if native && !cards.rc_runs.is_empty() {
+                    for (text, origin) in cards.stream_line(line).skip(1) {
+                        elements.declare(split(text).0, origin.as_ref())?;
+                    }
+                }
                 let lowered = sources
                     .lower(&line.text, scopes.len() == 1)
                     .map_err(|e| located(line, e))?;
@@ -2399,6 +2408,7 @@ impl<'a> Template<'a> {
         let mut solver_only = false;
         let mut seen_step = false;
         let mut nested_current = false;
+        let mut uic = false;
         let mut body_m = false;
         let mut multiplied_call = false;
         let mut measurements = Vec::new();
@@ -2498,7 +2508,13 @@ impl<'a> Template<'a> {
                     soa.push(l);
                     specialize |= depth != 0;
                 }
-                _ if startup_directive(&c, args) => specialize = true,
+                _ if startup_directive(&c, args) => {
+                    if !cards.rc_runs.is_empty() && matches!(c.as_ref(), ".tran" | "tran") {
+                        uic = true;
+                    } else {
+                        specialize = true;
+                    }
+                }
                 // Leave ordinary top-level B laws intact for independent
                 // ngspice verification. Scoped parameter binding and dialect
                 // extensions still require reference expansion.
@@ -2528,9 +2544,22 @@ impl<'a> Template<'a> {
             subcircuits::check_calls(&cards.lines)?;
         }
         let expand_reference = specialize || parameters::needs_expansion(&cards.lines);
-        let body = if expand_reference || solver_only {
+        let body = if uic || expand_reference || solver_only {
+            // UIC needs the normal per-instance startup checks, but does
+            // not rewrite plain R/C literals. Keep their source spans
+            // through rendering, including instance-local diagnostics.
+            let stream = (!cards.rc_runs.is_empty()
+                && !expand_reference
+                && !solver_only
+                && !multiplied_call)
+                .then_some(cards);
+            let lines = if stream.is_some() {
+                &cards.lines[..]
+            } else {
+                cards.spice_lines()?
+            };
             let mut root = Block::read_block(
-                &mut cards.lines.iter(),
+                &mut lines.iter(),
                 None,
                 &cards.preloaded.bins,
                 0,
@@ -2540,9 +2569,10 @@ impl<'a> Template<'a> {
                     None
                 },
             )?;
+            root.stream = stream;
             root.swaps = swaps;
             root.deferred_views = deferred_views;
-            Self::specialized(root, grid_key, cards, !expand_reference, 0)?
+            Self::specialized(root, grid_key, cards, !uic && !expand_reference, 0)?
         } else {
             let sources = Sources::new(cards.lines.iter().map(|l| l.text.as_str()), cards);
             let mut lines: Vec<SpiceLine> = cards
@@ -2565,13 +2595,20 @@ impl<'a> Template<'a> {
             if let Some(rc) = &cards.sens_rc {
                 rc.append_to(&mut lines);
             }
-            let prepared = prepare_lines(&mut lines, &sources, cards)?;
+            let prepared = prepare_lines(&mut lines, &sources, cards, true)?;
             if cards.meter_native_lines {
                 meter_lines(&mut lines);
             }
             lines.iter_mut().try_for_each(normalize_spice_units)?;
             Body::Native {
-                template: SpiceTemplate::from_lines(lines).map_err(analysis_cards::diagnostic)?,
+                template: if cards.rc_runs.is_empty() {
+                    SpiceTemplate::from_lines(lines)
+                } else {
+                    SpiceTemplate::from_stream(
+                        lines.iter().flat_map(|line| cards.stream_line(line)),
+                    )
+                }
+                .map_err(analysis_cards::diagnostic)?,
                 prepared,
                 measurements,
                 four,
@@ -3210,7 +3247,11 @@ impl<'a> Template<'a> {
         let specialized;
         let body = if instance.is_some() && matches!(case.body, Body::Native { .. }) {
             specialized = Template::specialized(
-                Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?,
+                Block::indexed(
+                    &mut cards.spice_lines()?.iter(),
+                    None,
+                    &cards.preloaded.bins,
+                )?,
                 DrawKey::new(case.seed, 0),
                 cards,
                 false,
@@ -3264,7 +3305,7 @@ impl<'a> Template<'a> {
             // The native run already reports cross-directive warnings.
             data.initial.report(!ngspice)?;
             if data.sources.has_steps() {
-                prepare_lines(&mut out, &data.sources, self.cards)?;
+                prepare_lines(&mut out, &data.sources, self.cards, false)?;
             }
             inputs.append(&mut data.inputs);
             return Ok(out.into());
@@ -3490,8 +3531,13 @@ impl<'a> Template<'a> {
                 }
                 for line in soa {
                     let (directive, args) = split(&line.text);
-                    data.soa(args, &scope, directive.eq_ignore_ascii_case(".assert"))
-                        .map_err(|e| located(line, e))?;
+                    data.soa(
+                        args,
+                        &scope,
+                        directive.eq_ignore_ascii_case(".assert"),
+                        line.source.as_ref(),
+                    )
+                    .map_err(|e| located(line, e))?;
                 }
                 (deck, prepared.check_waveforms)
             }
@@ -3543,7 +3589,7 @@ impl<'a> Template<'a> {
                 if let Some(rc) = &self.cards.sens_rc {
                     rc.append_to(&mut out);
                 }
-                let prepared = prepare_lines(&mut out, &data.sources, self.cards)?;
+                let prepared = prepare_lines(&mut out, &data.sources, self.cards, false)?;
                 data.rf.noise_origin = prepared.noise_origin;
                 drop(data.sources);
                 if self.meter_native_lines {
@@ -3564,11 +3610,22 @@ impl<'a> Template<'a> {
                     .pins
                     .as_ref()
                     .map_or(&[][..], |net| net.flat_ports.as_slice());
+                let parse_lines = |lines: Vec<SpiceLine>| {
+                    if let Some(cards) = root.stream.filter(|_| self.transient.is_none()) {
+                        debug_assert!(ports.is_empty());
+                        SpiceTemplate::from_stream(
+                            lines.iter().flat_map(|line| cards.stream_line(line)),
+                        )
+                        .and_then(|template| template.point(0))
+                    } else {
+                        zams_solve::parse_spice_lines_with_ports(lines, ports)
+                    }
+                    .map_err(analysis_cards::diagnostic)
+                };
                 let parse = |lines, params| -> Result<SpiceDeck> {
                     let deck = match params {
-                        Some(params) => parse_bound_lines(lines, params, ports),
-                        None => zams_solve::parse_spice_lines_with_ports(lines, ports)
-                            .map_err(analysis_cards::diagnostic),
+                        Some(params) => parse_bound_lines(lines, params, parse_lines),
+                        None => parse_lines(lines),
                     }?;
                     if let Some(rc) = &self.pins {
                         rc.check_connections(&deck)?;
@@ -3709,7 +3766,7 @@ impl<'a> Template<'a> {
 fn parse_bound_lines(
     lines: Vec<SpiceLine>,
     mut params: Env,
-    ports: &[String],
+    parse: impl FnOnce(Vec<SpiceLine>) -> Result<SpiceDeck>,
 ) -> Result<SpiceDeck> {
     let mut declarations = Vec::new();
     for line in &lines {
@@ -3732,8 +3789,7 @@ fn parse_bound_lines(
     }
     // Consume the source buffer before the parser expands the hierarchy.
     declarations.extend(lines);
-    let mut deck = zams_solve::parse_spice_lines_with_ports(declarations, ports)
-        .map_err(analysis_cards::diagnostic)?;
+    let mut deck = parse(declarations)?;
     deck.parameters.append(&mut params);
     Ok(deck)
 }
@@ -4761,6 +4817,7 @@ pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<Str
 
 #[derive(Clone, Default)]
 struct Block<'a> {
+    stream: Option<&'a Cards>,
     sourcepath: Option<&'a crate::cards::SourcePath>,
     dc_source: Option<SpiceLine>,
     dc_resistor: Option<String>,
@@ -8474,7 +8531,13 @@ impl<'a> Expansion<'a> {
         }
         Ok(Some(text))
     }
-    fn soa(&mut self, args: &str, scope: &Scope, assertion: bool) -> Result<()> {
+    fn soa(
+        &mut self,
+        args: &str,
+        scope: &Scope,
+        assertion: bool,
+        origin: Option<&SourceLine>,
+    ) -> Result<()> {
         let fields = tokens(args)?;
         let (probe, limit, kind) = match fields.as_slice() {
             [probe, limit] => (*probe, *limit, "limit"),
@@ -8500,12 +8563,14 @@ impl<'a> Expansion<'a> {
         if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
             layout.outputs.signal(&signal.label(), str::to_owned);
         }
-        self.soa.push(crate::soa::Monitor::card(
+        let mut monitor = crate::soa::Monitor::card(
             signal.label(),
             scope.value(limit, self.seed.named(&scope.path).named(args))?,
             assertion,
             kind,
-        )?);
+        )?;
+        monitor.origin = origin.cloned();
+        self.soa.push(monitor);
         Ok(())
     }
     fn four(&mut self, a: &str, scope: &Scope, origin: Option<&SourceLine>) -> Result<()> {
@@ -9791,6 +9856,24 @@ impl<'a> Expansion<'a> {
             // Check the selected cards before any device (including K) is
             // extracted from the SPICE deck for separate stamping.
             elements.declare(&c, l.source.as_ref())?;
+            if let Some(cards) = frames[0].block.stream {
+                // A reference export or a layout rewrite needs every card.
+                // For simulation pass the run to the solver by its first line.
+                let mut tail = cards.stream_line(l).skip(1).peekable();
+                if tail.peek().is_some() {
+                    out.push(l.clone());
+                    for (text, source) in tail {
+                        elements.declare(split(text).0, source.as_ref())?;
+                        if self.reference || self.layout.is_some() {
+                            out.push(SpiceLine {
+                                text: text.into(),
+                                source,
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
             if let Some((shunt, node)) = &dummy {
                 if std::ptr::eq(*shunt, l) {
                     self.router.folded_thermal.insert(node.clone());
@@ -10058,7 +10141,7 @@ impl<'a> Expansion<'a> {
                     .four(a, &scope, l.source.as_ref())
                     .map_err(|e| located(l, e))?,
                 ".soa" | ".assert" => self
-                    .soa(a, &scope, c == ".assert")
+                    .soa(a, &scope, c == ".assert", l.source.as_ref())
                     .map_err(|e| located(l, e))?,
                 ".hb" => {
                     let card = crate::rf::hb_fields(a).map_err(|e| located(l, e))?;

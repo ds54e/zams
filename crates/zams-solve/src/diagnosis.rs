@@ -12,6 +12,64 @@ pub struct SourceLine {
     pub line: usize,
 }
 
+// Only diagnostics need an owned SourceLine per row.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Locations {
+    files: Vec<Arc<Path>>,
+    rows: Vec<Option<(u32, u32)>>,
+    map: std::sync::OnceLock<BTreeMap<Node, SourceLine>>,
+}
+impl Locations {
+    pub(super) fn record(&mut self, row: Node, source: SourceLine) {
+        if let Some(map) = self.map.get_mut() {
+            map.entry(row).or_insert(source);
+            return;
+        }
+        if self.rows.len() <= row.0 {
+            self.rows.resize(row.0 + 1, None);
+        }
+        if self.rows[row.0].is_some() {
+            return;
+        }
+        let Ok(line) = u32::try_from(source.line) else {
+            self.materialize();
+            self.map.get_mut().unwrap().entry(row).or_insert(source);
+            return;
+        };
+        let file = if self.files.last() == Some(&source.file) {
+            self.files.len() - 1
+        } else {
+            self.files.push(source.file);
+            self.files.len() - 1
+        };
+        self.rows[row.0] = Some((file as u32, line));
+    }
+    fn materialize(&self) -> &BTreeMap<Node, SourceLine> {
+        self.map.get_or_init(|| {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &loc)| {
+                    let (f, line) = loc?;
+                    Some((
+                        Node(i),
+                        SourceLine {
+                            file: self.files[f as usize].clone(),
+                            line: line as usize,
+                        },
+                    ))
+                })
+                .collect()
+        })
+    }
+}
+impl std::ops::Deref for Locations {
+    type Target = BTreeMap<Node, SourceLine>;
+    fn deref(&self) -> &Self::Target {
+        self.materialize()
+    }
+}
+
 impl fmt::Display for SourceLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.file.display(), self.line)
@@ -20,7 +78,7 @@ impl fmt::Display for SourceLine {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Origins {
-    pub unknowns: BTreeMap<Node, SourceLine>,
+    pub unknowns: Locations,
     pub initial: BTreeMap<Node, SourceLine>,
 }
 
@@ -333,7 +391,7 @@ impl Circuit {
             .names
             .iter()
             .find(|(_, node)| **node == n)
-            .map_or_else(|| format!("unknown {}", n.0), |(name, _)| name.clone())
+            .map_or_else(|| format!("unknown {}", n.0), |(name, _)| name.to_owned())
     }
 
     // A user can stamp additional flow into a public branch row. Only
@@ -564,7 +622,7 @@ impl Circuit {
                 .branches
                 .iter()
                 .find(|(_, row)| **row == k.row)
-                .map(|(name, _)| name.clone())
+                .map(|(name, _)| name.to_owned())
                 .unwrap_or_else(|| {
                     transition
                         .map_or_else(|| format!("KVL {}", k.row.0), |i| format!("transition {i}"))
@@ -621,11 +679,10 @@ impl Circuit {
                     .collect();
                 rows.push(ConflictTerm {
                     row,
-                    origin: core
-                        .branches
-                        .iter()
-                        .find(|(_, n)| **n == row)
-                        .map_or_else(|| format!("Tline row {}", row.0), |(name, _)| name.clone()),
+                    origin: core.branches.iter().find(|(_, n)| **n == row).map_or_else(
+                        || format!("Tline row {}", row.0),
+                        |(name, _)| name.to_owned(),
+                    ),
                     location: core.origins.unknowns.get(&row).cloned(),
                     writer: None,
                     coefficients,

@@ -135,12 +135,14 @@ impl Budget {
         self.map(&core.origins.initial, copies)?;
         self.map(&core.switch_branches, copies)?;
         self.map(&core.branches, copies)?;
-        self.map(&core.names, copies)?;
+        self.charge::<(String, usize, usize)>(&[copies, 3, core.names.iter().len()])?;
+        for (name, _) in core.names.iter() {
+            self.charge::<u8>(&[copies, name.len()])?;
+        }
         self.map(&core.named_sources, copies)?;
         for name in core
-            .names
+            .branches
             .keys()
-            .chain(core.branches.keys())
             .chain(core.named_sources.keys())
             .chain(core.sens_devices.iter().map(|(name, _)| name))
         {

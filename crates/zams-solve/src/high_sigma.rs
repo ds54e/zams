@@ -186,6 +186,7 @@ impl Proposal {
 pub struct Moments {
     n: usize,
     sum: f64,
+    scale: f64,
     squares: f64,
     unknown: f64,
     pub failures: usize,
@@ -208,16 +209,25 @@ impl Moments {
                 self.failures += 1;
                 self.unknown += weight;
             }
-            Some(true) => {
-                self.sum += weight;
-                self.squares += weight * weight;
+            Some(true) if weight > 0. => {
+                // Keep both moments in units of the largest failure weight.
+                // Squaring a raw likelihood can underflow even near 27 sigma.
+                if weight > self.scale {
+                    let ratio = self.scale / weight;
+                    self.sum *= ratio;
+                    self.squares *= ratio * ratio;
+                    self.scale = weight;
+                }
+                let relative = weight / self.scale;
+                self.sum += relative;
+                self.squares += relative * relative;
             }
-            Some(false) => {}
+            Some(_) => {}
         }
     }
     pub fn estimate(&self, veto: Option<Reason>) -> Estimate {
         let n = self.n as f64;
-        let p = self.sum / n;
+        let p = self.scale * self.sum / n;
         let ess = if self.squares > 0. {
             self.sum * self.sum / self.squares
         } else {
@@ -243,7 +253,7 @@ impl Moments {
         };
         Estimate {
             p,
-            upper_bound: (self.sum + self.unknown) / n,
+            upper_bound: (self.scale * self.sum + self.unknown) / n,
             ess,
             ci,
             beta_width,

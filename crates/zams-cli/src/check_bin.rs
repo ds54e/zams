@@ -82,6 +82,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         .map(str::trim)
         .collect();
     let mut cards = Cards::load(Path::new(required("--netlist")?))?;
+    cards.materialize_runs();
     cards.spice_lines()?;
     let geometry = cards.lines.len();
     cards.lines.push(SpiceLine {

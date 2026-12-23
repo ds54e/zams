@@ -651,7 +651,10 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         .collect();
     // A protected non-slash divider in a formal needs its declaration
     // before the subcircuit header is decoded.
-    let early_divider = n.names.keys().any(|name| name.contains(LITERAL_DIVIDER));
+    let early_divider = n
+        .names
+        .iter()
+        .any(|(name, _)| name.contains(LITERAL_DIVIDER));
     if early_divider {
         writeln!(out, "*|DIVIDER {}", escape(&divider.to_string(), divider))?;
     }

@@ -1,8 +1,5 @@
 name: Package OSDI release archives
 
-# Linux builds from source as described in docs/linux-release.md.
-# For macOS, supply osdi-inputs-aarch64-apple-darwin with native ARM64
-# bsim4_ecl.osdi, psp103.osdi, bsim3v3.osdi, LICENSE and NOTICE at its root.
 on:
   workflow_dispatch:
     inputs:
@@ -10,28 +7,48 @@ on:
         description: Release version for the archive and manifest
         required: true
         type: string
-        default: v0.18.0
+        default: v0.19.0
       run_macos:
-        description: Also package trusted prebuilt macOS ARM64 models
+        description: Build macOS ARM64 models (required for release comparison)
         type: boolean
-        default: false
+        default: true
       run_id:
-        description: Trusted run ID with both Linux source artifacts and optional macOS models
+        description: Trusted run ID with all four source artifacts
         required: true
         type: string
-      release_signed:
-        description: Require a detached GPG signature on SHA256SUMS
-        type: boolean
-        default: false
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  verify-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify source run before downloading models
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg run "$RUN_ID" '
+              (.id | tostring) == $run and
+              .repository.full_name == $repo and
+              .head_repository.full_name == $repo and
+              (.event | type == "string" and length > 0) and
+              .conclusion == "success" and
+              .event != "pull_request" and .event != "pull_request_target"
+            '
+
   archive:
+    needs: verify-source
     strategy:
       matrix:
+        builder: [first, second]
+        arch: [x86_64, aarch64]
         include:
           - runner: ubuntu-24.04
             arch: x86_64
@@ -51,8 +68,7 @@ jobs:
       TARGET: linux-${{ matrix.arch }}
       SOURCE_DATE_EPOCH: "0"
     steps:
-      - &checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - name: Test compiler flags and the offline packager
@@ -60,31 +76,21 @@ jobs:
           python3 -m unittest crates/zams-osdi/pdk/test_bsim4_ecl.py \
             scripts/tests/test_build_osdi_archive.py scripts/tests/test_check_glibc_max.py \
             scripts/tests/test_sign_osdi_manifest.py
-      - &verify-run
-        name: Verify source run before downloading models
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          set -euo pipefail
-          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
-            jq -e --arg repo "$GITHUB_REPOSITORY" --arg run "$RUN_ID" '
-              (.id | tostring) == $run and
-              .repository.full_name == $repo and
-              .head_repository.full_name == $repo and
-              (.event | type == "string" and length > 0) and
-              .conclusion == "success" and
-              .event != "pull_request" and .event != "pull_request_target"
-            '
-      - &download
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.run_id }}
           name: osdi-inputs-${{ env.TARGET }}
           path: inputs
+      - name: Verify every compiler and source input
+        shell: bash
+        run: |
+          git show HEAD:crates/zams-osdi/tests/osdi_mock/osdi_0_4.h > inputs/osdi.h
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/osdi_release.py verify inputs "$TARGET"
+          else
+            python3 scripts/osdi_release.py verify inputs "$TARGET"
+          fi
       - name: Build C BSIM4 on AlmaLinux 8 with glibc 2.28
         env:
           MARCH: ${{ matrix.march }}
@@ -94,7 +100,6 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           mkdir staged
           # prepare_bsim4_ecl verifies both the ABI and ngspice-47 tarball hashes.
-          cp crates/zams-osdi/tests/osdi_mock/osdi_0_4.h inputs/osdi.h
           docker run --rm --network none -v "$PWD:/src:ro" -v "$PWD/staged:/out" -w /src \
             -e MARCH "$MANYLINUX_IMAGE" bash -ec '
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
@@ -103,23 +108,10 @@ jobs:
             '
           scripts/check_glibc_max.py staged/bsim4_ecl.osdi
       - name: Build Verilog-A models with native openvaf-r on Ubuntu 24.04
-        env:
-          ARM_SHA256: ${{ vars.OSDI_OPENVAF_AARCH64_SHA256 }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libllvm18
-          (
-            cd inputs
-            pins=../scripts/osdi-inputs.sha256
-            grep '  ihp_sg13g2/psp103/' "$pins" | sha256sum --check --strict --quiet
-            if [[ "$ARCH" == x86_64 ]]; then
-              grep '  bin/openvaf-r$' "$pins" | sha256sum --check --strict
-            else
-              [[ "$ARM_SHA256" =~ ^[0-9a-f]{64}$ ]]
-              printf '%s  bin/openvaf-r\n' "$ARM_SHA256" | sha256sum --check --strict
-            fi
-          )
           chmod +x inputs/bin/openvaf-r
           inputs/bin/openvaf-r --target_cpu generic -o staged/psp103.osdi inputs/ihp_sg13g2/psp103/psp103.va
           inputs/bin/openvaf-r --target_cpu generic -o staged/bsim3v3.osdi inputs/bsim3v3/bsim3v3.va
@@ -159,72 +151,150 @@ jobs:
                 exit (!seen || bad)
               }'
           done
-      - &package
-        name: Compare two independent builds
+      - name: Smoke test local archive serialization
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/build_osdi_archive.py --input-dir staged --output-dir dist \
+        run: &package |
+          python3 scripts/build_osdi_archive.py --input-dir staged --output-dir smoke \
             --version "$VERSION" --target "$TARGET" --verify-reproducible
-      - &verify-archive
-        name: Verify archive SHA-256 and manifest
+      - name: Verify local archive and manifest
         shell: bash
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          archive="zams-osdi-bundle-$VERSION-$TARGET.tar.gz"
-          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
-            shasum -a 256 -c "$archive.sha256"
-          else
-            sha256sum --check --strict "$archive.sha256"
-          fi
-          python3 ../scripts/build_osdi_archive.py --check-bundle "$archive"
-          tar -xOzf "$archive" manifest.json | cmp - manifest.json
-          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
-            shasum -a 256 "$archive" "$archive.sha256" manifest.json > SHA256SUMS
-            shasum -a 256 -c SHA256SUMS
-          else
-            sha256sum "$archive" "$archive.sha256" manifest.json > SHA256SUMS
-            sha256sum --check --strict SHA256SUMS
-          fi
-      - &sign
-        name: Sign and verify a detached GPG signature when configured
-        working-directory: dist
-        env:
-          OSDI_GPG_PRIVATE_KEY: ${{ secrets.OSDI_GPG_PRIVATE_KEY }}
-          OSDI_GPG_PASSPHRASE: ${{ secrets.OSDI_GPG_PASSPHRASE }}
-          RELEASE_SIGNED: ${{ inputs.release_signed }}
-        run: ../scripts/sign_osdi_manifest.sh
-      - &upload
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        working-directory: smoke
+        run: &verify-archive |
+          python3 ../scripts/build_osdi_archive.py --check-bundle ./*.tar.gz
+          shasum -a 256 manifest.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: zams-osdi-bundle-${{ env.VERSION }}-${{ env.TARGET }}
-          path: dist/
+          name: compiled-${{ env.TARGET }}-${{ matrix.builder }}-unsigned
+          path: staged/
           if-no-files-found: error
 
   archive-macos:
+    needs: verify-source
     if: ${{ inputs.run_macos }}
+    strategy:
+      matrix:
+        builder: [first, second]
     runs-on: macos-15
-    timeout-minutes: 15
     env:
       VERSION: ${{ inputs.version }}
       TARGET: aarch64-apple-darwin
       SOURCE_DATE_EPOCH: "0"
     steps:
-      - *checkout
-      - run: python3 -m unittest scripts/tests/test_build_osdi_archive.py
-      - *verify-run
-      - *download
-      - name: Require native ARM64 Mach-O dynamic libraries
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: osdi-inputs-${{ env.TARGET }}
+          path: inputs
+      - name: Verify every compiler and source input
+        shell: bash
         run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          mv inputs staged
+          git show HEAD:crates/zams-osdi/tests/osdi_mock/osdi_0_4.h > inputs/osdi.h
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/osdi_release.py verify inputs "$TARGET"
+          else
+            python3 scripts/osdi_release.py verify inputs "$TARGET"
+          fi
+      - name: Compile native ARM64 models
+        run: |
+          mkdir staged
+          python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py inputs staged/bsim4_ecl.osdi
+          chmod +x inputs/bin/openvaf-r
+          inputs/bin/openvaf-r --target_cpu generic -o staged/psp103.osdi inputs/ihp_sg13g2/psp103/psp103.va
+          inputs/bin/openvaf-r --target_cpu generic -o staged/bsim3v3.osdi inputs/bsim3v3/bsim3v3.va
+          cp inputs/LICENSE inputs/NOTICE staged/
+          python3 scripts/osdi_release.py normalize staged "$TARGET"
           for model in bsim4_ecl psp103 bsim3v3; do
             test "$(lipo -archs "staged/$model.osdi")" = arm64
             otool -hv "staged/$model.osdi" | grep -w DYLIB
           done
-      - *package
-      - *verify-archive
-      - *sign
-      - *upload
+      - name: Smoke test local archive serialization
+        shell: bash
+        run: *package
+      - name: Verify local archive and manifest
+        shell: bash
+        working-directory: smoke
+        run: *verify-archive
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: compiled-${{ env.TARGET }}-${{ matrix.builder }}-unsigned
+          path: staged/
+          if-no-files-found: error
+
+  archive-windows:
+    needs: verify-source
+    strategy:
+      matrix:
+        builder: [first, second]
+    runs-on: windows-2022
+    env:
+      TARGET: windows-x86_64
+      SOURCE_DATE_EPOCH: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: osdi-inputs-${{ env.TARGET }}
+          path: inputs
+      - name: Verify every compiler and source input
+        shell: bash
+        run: |
+          git show HEAD:crates/zams-osdi/tests/osdi_mock/osdi_0_4.h > inputs/osdi.h
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/osdi_release.py verify inputs "$TARGET"
+          else
+            python3 scripts/osdi_release.py verify inputs "$TARGET"
+          fi
+      - name: Compile PE32+ engines in the MSVC environment
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          mkdir staged
+          python crates\zams-osdi\pdk\prepare_bsim4_ecl.py inputs staged\bsim4_ecl.osdi || exit /b 1
+          inputs\bin\openvaf-r.exe --target_cpu generic -o staged\psp103.osdi inputs\ihp_sg13g2\psp103\psp103.va || exit /b 1
+          inputs\bin\openvaf-r.exe --target_cpu generic -o staged\bsim3v3.osdi inputs\bsim3v3\bsim3v3.va || exit /b 1
+          copy inputs\LICENSE staged\ || exit /b 1
+          copy inputs\NOTICE staged\ || exit /b 1
+          python scripts\osdi_release.py normalize staged "%TARGET%" || exit /b 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: compiled-${{ env.TARGET }}-${{ matrix.builder }}-unsigned
+          path: staged/
+          if-no-files-found: error
+
+  compare:
+    needs: [archive, archive-macos, archive-windows]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [linux-x86_64, linux-aarch64, aarch64-apple-darwin, windows-x86_64]
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: compiled-${{ matrix.target }}-*-unsigned
+          path: builds
+      - name: Compare independent compilation SHA-256 values before packaging
+        run: |
+          python3 scripts/build_osdi_archive.py --target "$TARGET" --version "$VERSION" \
+            --input-dir "builds/compiled-$TARGET-first-unsigned" \
+            --second-builder "builds/compiled-$TARGET-second-unsigned" --output-dir dist
+          cd dist
+          python3 ../scripts/build_osdi_archive.py --check-bundle ./*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: zams-osdi-bundle-${{ env.VERSION }}-${{ env.TARGET }}-unsigned
+          path: dist/
+          if-no-files-found: error

@@ -703,6 +703,20 @@ impl StiffIslands {
 }
 
 impl Circuit {
+    /// Enable backward Euler pseudo-time recovery after nested DC fails.
+    /// Disabled by default. This does not change the ordinary portfolio.
+    pub fn set_implicit_ptc(&mut self, enabled: bool) {
+        self.implicit_ptc = enabled;
+    }
+
+    /// Enable differential feedback-block seeding after nested DC fails.
+    /// Independent of implicit PTC and disabled by default.
+    pub fn set_latch_scc(&mut self, enabled: bool) {
+        self.latch_scc = enabled;
+    }
+}
+
+impl Circuit {
     // Test the rounded update, just as Newton does after adding the
     // correction. This is a conservative screen for the unlimited DC
     // check, including native voltage jitter. The late plateau probe can
@@ -1303,7 +1317,7 @@ impl Circuit {
             .names
             .iter()
             .filter(|(_, node)| sets.root(node.0) != reference)
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| name)
             .take(5)
             .collect();
         if !names.is_empty() {
@@ -1789,6 +1803,30 @@ impl Circuit {
                     Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                     Err(_) => (), // Preserve the original portfolio diagnostic.
                 }
+                for (stage, enabled) in [(7, self.implicit_ptc), (8, self.latch_scc)] {
+                    if !enabled {
+                        continue;
+                    }
+                    self.native_restore(history)?;
+                    let recovery =
+                        DcSearch::with_history(self, t, backend, terms, stop, history.clone());
+                    let result = if stage == 7 {
+                        recovery.implicit_ptc(guess)
+                    } else {
+                        recovery.latch_scc(guess)
+                    };
+                    self.native_restore(history)?;
+                    match result {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok(root) if self.dc_balanced(t, &root, terms)? => {
+                            let mut w = self.workspace.lock().unwrap();
+                            w.dc_stats.stage = stage;
+                            w.dc_stats.portfolio_index = None;
+                            return Ok(root);
+                        }
+                        _ => (),
+                    }
+                }
             }
             if let AmsError::ProtocolViolation(message) = &mut cause {
                 message.insert_str(
@@ -1803,6 +1841,13 @@ impl Circuit {
         }
         result.map_err(|e| self.diagnose_dc_failure(t, terms, e))
     }
+}
+
+// Positive diagonal conductances and positive determinant give
+// restoring common and differential modes for a two-node RC latch.
+fn stable_pair(j: &Matrix, i: usize, k: usize) -> bool {
+    let (a, b) = (j.get(i, i), j.get(k, k));
+    a > 0. && b > 0. && a * b > j.get(i, k) * j.get(k, i)
 }
 
 struct DcSearch<'a> {
@@ -2404,6 +2449,190 @@ impl<'a> DcSearch<'a> {
             }
         }
         Err(error("pseudo-time continuation stalled"))
+    }
+
+    // Backward Euler on the physical Q plus a small diagonal pseudo
+    // capacitance. Each inner Newton solve keeps the accepted (x,Q) fixed.
+    // A cutback discards the entire iterate, including native history.
+    fn implicit_step(
+        &self,
+        old: &[f64],
+        q0: &[f64],
+        h: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+        let c = self.circuit;
+        let mut x = old.to_vec();
+        for iter in 0..16 {
+            let (mut r, mut scale) = self.sample(&x)?;
+            let mut j = self.tangent(&x)?;
+            self.resume()?;
+            let q = c.charges_at(self.t, &x)?;
+            self.resume()?;
+            let cap = c.capacitance(self.t, &x)?;
+            for i in 0..x.len() {
+                if self.terms.clamp_ic && c.dc_clamps().contains(&Node(i)) {
+                    continue;
+                }
+                let mut dq = q[i] - q0[i];
+                for &(col, v) in cap.row(i) {
+                    j.add(i, col, v / h);
+                }
+                if c.core.dc_voltage_rows.binary_search(&i).is_ok()
+                    && c.core.representative(Node(i)) == Node(i)
+                {
+                    const PSEUDO: f64 = 1e-12;
+                    dq += PSEUDO * (x[i] - old[i]);
+                    j.add(i, i, PSEUDO / h);
+                }
+                r[i] += dq / h;
+                scale[i] += (dq / h).abs();
+            }
+            if c.search_balanced(&r, &scale) {
+                return Ok((x, q, iter));
+            }
+            for v in &mut r {
+                *v = -*v;
+            }
+            let (dx, _) =
+                Factorization::with_workers(&j, self.backend, self.workers)?.solve(&j, &r)?;
+            let damping = 1. / c.excursion(&dx).max(1.);
+            for (v, d) in x.iter_mut().zip(dx) {
+                *v += damping * d;
+            }
+        }
+        Err(error("implicit pseudo-time Newton limit"))
+    }
+
+    // A small residual can also describe a metastable latch. Check
+    // reciprocal inverting paths even outside the pair we seeded.
+    fn stable_feedback(&self, j: &Matrix) -> bool {
+        let rows = &self.circuit.core.dc_voltage_rows;
+        for &i in rows {
+            for &(k, g) in j.row(i) {
+                if k > i
+                    && g > 0.
+                    && j.get(k, i) > 0.
+                    && rows.binary_search(&k).is_ok()
+                    && !stable_pair(j, i, k)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn implicit_ptc(&self, seed: &[f64]) -> Result<Vec<f64>> {
+        let mut x = seed.to_vec();
+        let mut q = self.circuit.charges_at(self.t, &x)?;
+        let mut h = 1e-10;
+        for _ in 0..160 {
+            match self.implicit_step(&x, &q, h) {
+                Ok((next, charge, iters)) => {
+                    x = next;
+                    q = charge;
+                    let (r, scale) = self.sample(&x)?;
+                    if self.circuit.search_balanced(&r, &scale) {
+                        let root = self.newton(&x, self.terms)?;
+                        let j = self.tangent(&root)?;
+                        if !self.stable_feedback(&j) {
+                            return Err(error("unstable differential mode after PTC"));
+                        }
+                        return Ok(root);
+                    }
+                    h = (h * if iters <= 4 {
+                        2.
+                    } else if iters <= 9 {
+                        1.25
+                    } else {
+                        0.5
+                    })
+                    .min(1e9);
+                }
+                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                Err(_) => h *= 0.25,
+            }
+            if h < 1e-22 {
+                break;
+            }
+        }
+        Err(error("implicit pseudo-time continuation stalled"))
+    }
+
+    // Select reciprocally coupled voltage unknowns within a matched SCC.
+    // Fixed supplies and branch currents must never receive the split.
+    fn latch_scc(&self, seed: &[f64]) -> Result<Vec<f64>> {
+        let c = self.circuit;
+        let mut base = seed.to_vec();
+        let mut free = vec![false; seed.len()];
+        for &i in &c.core.dc_voltage_rows {
+            free[i] = c.core.representative(Node(i)) == Node(i)
+                && !(self.terms.clamp_ic && c.dc_clamps().contains(&Node(i)));
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 0.0_f64;
+        for (law, index) in c.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.core.linear_branches[law.voltage_term];
+            if let Some((rail, sign)) = circuit_components::grounded_rail(p, n) {
+                let v = sign * c.source_value(self.terms, index, self.t, false);
+                base[rail.0] = v;
+                free[rail.0] = false;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if hi == lo {
+            hi = 1.;
+        }
+        let mut probes = 0;
+        for block in c.dc_blocks()?.iter().filter(|b| b.len() > 1) {
+            let mut rows: Vec<_> = block.iter().map(|&(_, i)| i).filter(|&i| free[i]).collect();
+            rows.sort_unstable();
+            if rows.len() < 2 {
+                continue;
+            }
+            let mut split = base.clone();
+            for &i in &rows {
+                split[i] = 0.5 * (hi + lo);
+            }
+            let pattern = self.tangent(&split)?;
+            for &i in &rows {
+                for &(k, _) in pattern.row(i) {
+                    if k <= i
+                        || rows.binary_search(&k).is_err()
+                        || pattern.row(k).binary_search_by_key(&i, |p| p.0).is_err()
+                    {
+                        continue;
+                    }
+                    for (a, b) in [(hi, lo), (lo, hi)] {
+                        probes += 1;
+                        if probes > 64 {
+                            return Err(error("latch SCC seed limit"));
+                        }
+                        split[i] = a;
+                        split[k] = b;
+                        // Release the differential seed before solving the
+                        // block. Polish the result on the full original MNA.
+                        let candidate = self
+                            .scc(&split, false)
+                            .and_then(|x| self.newton(&x, self.terms));
+                        match candidate {
+                            Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                            Ok(root) if (root[i] - root[k]).abs() > 0.1 * (hi - lo) => {
+                                let j = self.tangent(&root)?;
+                                if stable_pair(&j, i, k) && self.stable_feedback(&j) {
+                                    return Ok(root);
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    split[i] = 0.5 * (hi + lo);
+                    split[k] = split[i];
+                }
+            }
+        }
+        Err(error("no stable differential latch root"))
     }
 
     fn scc(&self, seed: &[f64], cold_init: bool) -> Result<Vec<f64>> {

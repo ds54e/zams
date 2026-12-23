@@ -1,4 +1,6 @@
 //! Run each family independently so a regression in one cannot hide the others.
+#[path = "../../zams-solve/tests/support/libm.rs"]
+mod libm;
 use std::process::Command;
 
 fn check(family: &str) {
@@ -11,6 +13,14 @@ fn check(family: &str) {
             env!("CARGO_BIN_EXE_zams"),
             family,
         ])
+        .args(
+            (cfg!(all(
+                target_os = "linux",
+                target_env = "gnu",
+                target_arch = "x86_64"
+            )) && libm::legacy_hypot())
+            .then_some("glibc234"),
+        )
         .output()
         .unwrap();
     assert!(

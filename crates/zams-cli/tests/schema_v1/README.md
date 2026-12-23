@@ -5,6 +5,10 @@ use Python 3's standard library and Icarus Verilog (`iverilog` and `vvp`).
 The flicker cases include a typed Verilog-AMS noise source. No OSDI bundle is needed.
 
 [golden.json](golden.json) records version 1 and the expected CLI payloads.
+On Linux x86-64, a runtime math probe selects [v0.18.0 rows for glibc 2.34](rows_glibc234.json)
+for the two PZ decks and the Fourier deck. Pass `glibc234` after the family
+when running `contract.py` manually on that platform. Both sets of rows
+require exact binary64 agreement.
 Every report carries `"schema_version": 1`. The `compat_v020` suite also checks
 frozen legacy bytes after adding the version field.
 Each `argv` starts with the subcommand and uses paths relative to this directory.

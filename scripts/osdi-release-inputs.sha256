@@ -1,0 +1,21 @@
+# OpenVAF-Reloaded v24.0.2mob. Preserve bin/ and lib/ on macOS.
+# Place the Windows UCRT binaries together in bin/.
+100c403babfff117ef368727be18fc6dd9b1ad0e5a83a499a2145125ce438660  aarch64-apple-darwin/bin/openvaf-r
+a7a451a6563deb608ac56803b7d84fdd1e330e6376a0a95fe73f5dcc04d205dd  aarch64-apple-darwin/lib/libLLVM.dylib
+14ef4b965fa63bf89b4a0fae26408f8e7c0e650b288c8daf1283e0bef2c9bcce  aarch64-apple-darwin/lib/libz3.4.16.dylib
+e8fa151efd978cd4f2aed3e16e7aeb016eb75c5bffd50b506bcbc143c413de33  aarch64-apple-darwin/lib/libzstd.1.dylib
+7d9f3cd369069f5fedb496b2d07814665e426a56430ed85870ff47c5a14ac2a6  windows-x86_64/bin/openvaf-r.exe
+f96cf79b75f33a10023d001673b564538023395c94b3c58e1db53114976a7c25  windows-x86_64/bin/libffi-8.dll
+80940372431cc76224dfda06e2d33f01e49af3b4e7c499c535be856ebcadd273  windows-x86_64/bin/libgcc_s_seh-1.dll
+94ec68fb8d342b6c91b6b48a8d95092819cdcd006a7166e0b68062f946afd08a  windows-x86_64/bin/libiconv-2.dll
+b6bc1d67155f4862353ea2a8badf08f62e1fdb388914838640beb29ad04ab50b  windows-x86_64/bin/libLLVM-22.dll
+69200d6d96b903dac4c873031813485a0455828be8101479efc56008862420cc  windows-x86_64/bin/libstdc++-6.dll
+e9627114952f819a97cdf72950e18d4d4f3a0a2739ad20bf32dd351e3c89a07e  windows-x86_64/bin/libwinpthread-1.dll
+be9f24e4506b73812c5f477a079d4c45b5dc2630222783195e913fcabd6c7eab  windows-x86_64/bin/libxml2-16.dll
+48368ab0ca622d0ec12f41ce85d91f22866bf5da92c77a69a06483564c93816c  windows-x86_64/bin/libzstd.dll
+11cd91171765cd65f1c3362e3df67e5f5a618a6b88c8cdec899b802eaf1c7b0d  windows-x86_64/bin/zlib1.dll
+# Pending maintainer review. Missing pins stop the builder before compilation.
+# bsim3v3/bsim3v3.va and all relative includes
+# LICENSE
+# NOTICE
+# linux-aarch64/bin/openvaf-r

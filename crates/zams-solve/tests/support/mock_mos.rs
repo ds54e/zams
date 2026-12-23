@@ -29,7 +29,7 @@ pub fn compile_mock(model: &str) -> PathBuf {
             root.join("../zams-osdi/tests/osdi_mock/mock_family.c")
         }
         "tnom" => root.join("tests/support/mock_tnom.c"),
-        "quadratic" => root.join("tests/support/mock_quadratic.c"),
+        "quadratic" | "offmos" => root.join(format!("tests/support/mock_{model}.c")),
         "limiter" => root.join("tests/support/mock_limiter.c"),
         "series2" | "series7" | "series9" => {
             interior = format!("-DINTERIOR={}", &model["series".len()..]);

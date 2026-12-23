@@ -29,6 +29,9 @@ zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [-
   SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
   pn (out 0) pnoise freq=HZ flicker=yes supplies the probe and frequencies.
 
+For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
+the .hb card order or 9. Shooting options are unavailable. The omitted drive
+RMS must be at most 1% of its AC RMS.
 All three commands accept --format csv|json and --threads 1..20.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 
@@ -292,7 +295,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         allowed.push("--frequency");
     }
     if cmd == "pac" {
-        allowed.extend(["--source", "--sideband"]);
+        allowed.extend(["--source", "--sideband", "--harmonics", "--engine"]);
     }
     if cmd == "pnoise" {
         allowed.extend([
@@ -335,7 +338,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             let deck = load_deck(Path::new(get("--netlist")?), &flags)?;
             return crate::analysis::hb::pss(&deck, flags);
         }
-        Some("hb") => return Err("--engine hb requires --autonomous".into()),
+        Some("hb") => (),
         None | Some("shooting") => (),
         _ => return Err("--engine requires hb or shooting".into()),
     }
@@ -348,7 +351,6 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         "--cross-check",
         "--initial-amplitude",
         "--fund",
-        "--harmonics",
     ]
     .iter()
     .any(|k| flags.contains_key(*k))
@@ -378,6 +380,16 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let start = autonomous::start(&flags)?;
     let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
     require_dc_start(&deck, cmd)?;
+    if !deck.nports.is_empty() {
+        let k = deck.rf.hb.map_or(9, |(_, k)| k);
+        flags
+            .entry("--harmonics".into())
+            .or_insert_with(|| k.to_string());
+    } else if flags.contains_key("--harmonics") || flags.get("--engine").is_some_and(|s| s == "hb")
+    {
+        return Err("forced --harmonics requires nport or --engine hb --autonomous".into());
+    }
+    let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
     let card = deck.rf.hb_readouts.get("pnoise");
     let flicker = cmd == "pnoise" && noise::flicker(&deck, &flags, "pnoise")?;
     if cmd == "pnoise"
@@ -429,12 +441,20 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     resistances.advance(&mut sim, start)?;
     let orbit = shoot(&sim, period, &flags, &resistances)?;
-    writeln!(
-        std::io::stderr(),
-        "newton_iterations={} scaled_closure={:.8e}",
-        orbit.newton_iterations(),
-        orbit.closure_error()
-    )?;
+    if let Some((k, tail)) = orbit.hb_report() {
+        writeln!(
+            std::io::stderr(),
+            "engine=hb harmonics={k} harmonic_tail={tail:.8e} newton_iterations={}",
+            orbit.newton_iterations()
+        )?;
+    } else {
+        writeln!(
+            std::io::stderr(),
+            "engine=shooting newton_iterations={} scaled_closure={:.8e}",
+            orbit.newton_iterations(),
+            orbit.closure_error()
+        )?;
+    }
     if cmd == "pss" {
         return write_pss(
             &flags,
@@ -578,7 +598,7 @@ pub(super) fn shoot(
     flags: &BTreeMap<String, String>,
     resistances: &crate::devices::resistance::Resistances,
 ) -> Result<ForcedOrbit> {
-    let orbit = ForcedOrbit::shoot(
+    let orbit = ForcedOrbit::shoot_with_harmonics(
         sim,
         Shooting {
             period,
@@ -590,6 +610,9 @@ pub(super) fn shoot(
             atol: sim.config.atol.min(1e-9),
             rtol: sim.config.rtol.min(1e-7),
         },
+        flags
+            .get("--harmonics")
+            .map_or(Ok(9), |s| crate::integer(s))?,
     )?;
     resistances.check_orbit(orbit.samples())?;
     Ok(orbit)

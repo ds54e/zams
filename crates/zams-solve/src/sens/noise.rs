@@ -22,13 +22,14 @@ impl Circuit {
         reference: Option<&str>,
         backend: &Backend,
     ) -> Result<SensitivityTable> {
+        self.check_channels("noise-sens")?;
         self.check_ac_sensitivity_devices()?;
         self.check_full_sensitivity()?;
         if self.core.resistor_models.values().any(|m| m.kf != 0.) {
             return Err(error("noise gradients do not support resistor flicker"));
         }
         self.validate_noise_sweep(frequencies, 1)?;
-        if self.traits().osdi || !self.channels.is_empty() || !self.switches.is_empty() {
+        if self.traits().osdi || !self.switches.is_empty() {
             return Err(error("noise gradients require independent built-in sources without switches, channels or OSDI"));
         }
         if output.0 == output.1 {

@@ -13,6 +13,13 @@ use crate::{
 use std::fmt::Write;
 use zams_cli::campaign::LedgerReader;
 
+pub(super) struct Reports {
+    pub csv: String,
+    pub json: String,
+    pub inconclusive: Option<&'static str>,
+    pub assertion_failed: bool,
+}
+
 fn ranking(
     point: &Point,
     name: &str,
@@ -102,6 +109,8 @@ fn rank_json(result: Ranking, top: usize) -> String {
 struct Samples {
     trials: u64,
     failed: u64,
+    violations: u64,
+    unknown: u64,
     passed: u64,
     specs: Vec<u64>,
     columns: Vec<Vec<f64>>,
@@ -112,6 +121,8 @@ impl Samples {
         Self {
             trials: 0,
             failed: 0,
+            violations: 0,
+            unknown: 0,
             passed: 0,
             specs: vec![0; specs],
             columns: vec![Vec::new(); width],
@@ -120,11 +131,16 @@ impl Samples {
 
     fn record(&mut self, trial: &Trial, limits: &[Limit]) {
         self.trials += 1;
-        if trial.status != TrialStatus::Ok {
-            self.failed += 1;
-            return;
+        match trial.status {
+            TrialStatus::SolverFailed { .. } => {
+                self.failed += 1;
+                return;
+            }
+            TrialStatus::AssertionViolated => self.violations += 1,
+            TrialStatus::AssertionUnknown => self.unknown += 1,
+            TrialStatus::Ok => (),
         }
-        let mut joint = true;
+        let mut joint = trial.status == TrialStatus::Ok;
         for (limit, passed) in limits.iter().zip(&mut self.specs) {
             let pass = limit.passes(&trial.metric_bits);
             *passed += u64::from(pass);
@@ -168,6 +184,7 @@ impl Samples {
             (String::new(), "overall,,,".into())
         };
         let fraction = |n: u64| n as f64 / self.trials as f64;
+        let (violations, unknown) = (self.violations, self.unknown);
         let (runs, failed, passed, yield_fraction) =
             (self.trials, self.failed, self.passed, fraction(self.passed));
         let specs = self
@@ -177,7 +194,7 @@ impl Samples {
             .collect::<Vec<_>>()
             .join(",");
         write!(json,
-            r#""trials":{runs},"solver_failures":{failed},"passed":{passed},"yield":{yield_fraction},"specs":[{specs}],"metrics":["#).unwrap();
+            r#""assertion_failures":{violations},"assertion_unknown":{unknown},"trials":{runs},"solver_failures":{failed},"passed":{passed},"yield":{yield_fraction},"specs":[{specs}],"metrics":["#).unwrap();
         for (i, (name, values)) in names.iter().zip(&mut self.columns).enumerate() {
             let [mean, sigma, p05, p50, p95] = statistics(values);
             let count = values.len();
@@ -226,7 +243,7 @@ impl Samples {
                 }
             }
             json.push('}');
-            csv.push('\n');
+            writeln!(csv, ",{violations},{unknown}").unwrap();
         }
         Ok(format!("{{{json}]}}"))
     }
@@ -240,7 +257,7 @@ pub(super) fn render(
     specs: &[String],
     limits: &[Limit],
     top: Option<u64>,
-) -> Result<(String, String)> {
+) -> Result<Reports> {
     let names = &fp.metric_names;
     let top = top.map(|n| n as usize);
     let mut csv = "point_index,corner,temperature,overrides,trials,solver_failures,passed,yield,metric,count,mean,sigma,min,max,p05,p50,p95".to_owned();
@@ -250,7 +267,7 @@ pub(super) fn render(
     if top.is_some() {
         csv.push_str(",ranking");
     }
-    csv.push('\n');
+    csv.push_str(",assertion_failures,assertion_unknown\n");
     let specs = crate::quoted_list(specs);
     let mut json = format!(
         r#"{{"schema_version":1,"schema":"zams.campaign/1","analysis":{},"seed":{},"variation":{},"runs":{runs},"specs":[{specs}],"points":["#,
@@ -283,7 +300,12 @@ pub(super) fn render(
     }
     let total = overall.emit(&mut csv, None, names, None)?;
     writeln!(json, r#"],"overall":{total},"worst_point":{}}}"#, worst.1).unwrap();
-    Ok((csv, json))
+    Ok(Reports {
+        csv,
+        json,
+        inconclusive: None,
+        assertion_failed: overall.violations != 0 || overall.unknown != 0,
+    })
 }
 
 // Exactly three scales. Subtract the first row to eliminate the intercept.
@@ -314,13 +336,14 @@ pub(super) fn high_sigma(
     runs: u64,
     specs: &[String],
     limits: &[Limit],
-) -> Result<(String, String, Option<&'static str>)> {
+) -> Result<Reports> {
     use zams_solve::high_sigma::{Moments, Reason};
     let scaled = points[0].sampling.as_ref().unwrap().scaled;
     let method = &fp.settings["method"];
-    let mut csv = "point_index,method,status,reason,p_hat,solver_failures\n".to_string();
+    let mut csv = "point_index,method,status,reason,p_hat,solver_failures,assertion_failures,assertion_unknown\n".to_string();
     let mut rows = Vec::new();
     let mut veto = None;
+    let mut assertion_failed = false;
     let mut trials = reader
         .collect_ordered()
         .into_iter()
@@ -333,10 +356,11 @@ pub(super) fn high_sigma(
             let reason = Reason::UnsupportedDistribution.label();
             veto.get_or_insert(reason);
             rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"inconclusive","reason":"{reason}","p_hat":null,"trials":0}}"#,quoted(&p.corner.name),p.temperature));
-            writeln!(csv, "{i},{method},inconclusive,{reason},null,0").unwrap();
+            writeln!(csv, "{i},{method},inconclusive,{reason},null,0,0,0").unwrap();
             continue;
         }
         let mut joint = Moments::default();
+        let (mut violations, mut unknown) = (0usize, 0usize);
         let mut marginal: Vec<_> = limits.iter().map(|_| Moments::default()).collect();
         let mut bins = [[0_usize; 3]; 3];
         for run in 0..runs {
@@ -345,23 +369,35 @@ pub(super) fn high_sigma(
                 .filter(|r| r.point_index as usize == i && r.trial_index == run)
                 .ok_or("incomplete high-sigma ledger")?
                 .trial;
-            let known = trial.status == TrialStatus::Ok;
-            let failed = known.then(|| limits.iter().any(|l| !l.passes(&trial.metric_bits)));
+            let solved = !matches!(trial.status, TrialStatus::SolverFailed { .. });
+            let failed = match trial.status {
+                TrialStatus::AssertionViolated => {
+                    violations += 1;
+                    Some(true)
+                }
+                TrialStatus::AssertionUnknown => {
+                    unknown += 1;
+                    None
+                }
+                TrialStatus::SolverFailed { .. } => None,
+                TrialStatus::Ok => Some(limits.iter().any(|l| !l.passes(&trial.metric_bits))),
+            };
             let (_, w) = sampling.draw(run);
             joint.record(w, failed);
             for (m, l) in marginal.iter_mut().zip(limits) {
-                m.record(w, known.then(|| !l.passes(&trial.metric_bits)));
+                m.record(w, solved.then(|| !l.passes(&trial.metric_bits)));
             }
             let bin = &mut bins[run as usize % 3];
             bin[0] += 1;
             bin[1] += usize::from(failed == Some(true));
-            bin[2] += usize::from(!known);
+            bin[2] += usize::from(failed.is_none());
         }
+        assertion_failed |= violations != 0 || unknown != 0;
         let estimate = joint.estimate(prop.veto);
-        let failures = joint.failures;
+        let failures = joint.failures - unknown;
         let (probability, reason, detail) = if scaled {
             let rates = bins.map(|[n, k, _]| k as f64 / n as f64);
-            let fit = extrapolate(rates).filter(|_| failures == 0 && prop.veto.is_none());
+            let fit = extrapolate(rates).filter(|_| joint.failures == 0 && prop.veto.is_none());
             let probability = fit.map(|[a, _, c]| (a - c).exp()).filter(|v| *v <= 1.);
             let reason = if failures > 0 {
                 Reason::SolverFailures
@@ -409,16 +445,20 @@ pub(super) fn high_sigma(
         } else {
             "verified"
         };
-        let why = reason.map(Reason::label);
+        let why = if unknown > 0 {
+            Some("assertion_unknown")
+        } else {
+            reason.map(Reason::label)
+        };
         veto = veto.or(why);
         let probability = number(probability);
         writeln!(
             csv,
-            "{i},{method},{status},{},{probability},{failures}",
+            "{i},{method},{status},{},{probability},{failures},{violations},{unknown}",
             why.unwrap_or("")
         )
         .unwrap();
-        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{failures},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
+        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{failures},"assertion_failures":{violations},"assertion_unknown":{unknown},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
     }
     let specs = crate::quoted_list(specs);
     let status = if veto.is_some() {
@@ -432,5 +472,10 @@ pub(super) fn high_sigma(
         fp.base_seed,
         rows.join(",")
     );
-    Ok((csv, json, veto))
+    Ok(Reports {
+        csv,
+        json,
+        inconclusive: veto,
+        assertion_failed,
+    })
 }

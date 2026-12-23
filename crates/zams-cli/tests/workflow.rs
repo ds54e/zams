@@ -3449,9 +3449,14 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             "actions/upload-artifact",
             "actions/download-artifact",
             "actions/download-artifact",
+            "actions/checkout",
             "actions/download-artifact"
         ]
     );
+    assert!(build.contains("needs: preflight"));
+    assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
+    assert!(build.contains("package: [cli, cosim-runners]"));
+    assert!(!release.contains("RELEASE_COSIM_RUNNERS"));
     assert!(build.contains("build --release --locked"));
     assert!(build.contains("+crt-static"));
     assert!(build.contains("zams-bench --verify"));
@@ -3461,9 +3466,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (_, unpacked) = build.split_once("ExtractToFile").unwrap();
     let (checks, _) = unpacked.split_once("sha256sum ").unwrap();
     assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
+    assert!(checks.contains("scripts/archive_smoke.py --zams"));
+    assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
     let (_, smoke) = build.split_once("\n  linux-smoke:\n").unwrap();
     assert!(smoke.contains("needs: build"));
-    for image in ["ubuntu:22.04", "debian:12", "almalinux:9"] {
+    for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
@@ -3471,7 +3478,12 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (verify, upload) = publish.split_once("gh release create").unwrap();
     assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
     assert!(verify.contains("windows-x86_64.zip"));
-    assert!(upload.contains("--verify-tag") && upload.contains("SHA256SUMS"));
+    assert!(upload.contains("--draft --verify-tag --notes-file .github/release-notes/v${VER}.md"));
+    assert!(!upload.contains("--generate-notes"));
+    let (_, downloaded) = upload.split_once("gh release download").unwrap();
+    let (verified, publish) = downloaded.split_once("gh release edit").unwrap();
+    assert!(verified.contains("sha256sum --check --strict SHA256SUMS"));
+    assert!(publish.contains("--draft=false"));
 }
 
 #[test]
@@ -3503,6 +3515,7 @@ fn setup_zams_requires_a_release_and_verifies_before_extraction() {
     let (_, installed) = verified.split_once("ExtractToFile").unwrap();
     let (before_path, _) = installed.split_once("$GITHUB_PATH").unwrap();
     assert!(before_path.contains("--version"));
+    assert!(before_path.contains(r#"expected_ver="${expected_ver%%-*}""#));
 }
 
 #[cfg(unix)]

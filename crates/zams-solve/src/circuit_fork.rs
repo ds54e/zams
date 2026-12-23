@@ -58,6 +58,7 @@ impl Circuit {
         }
         self.active_clamps = None;
         self.source_limit = SourceLimit::Normal;
+        self.trapped_flux.clear();
         self.floating_jump = None;
         self.tral = None;
         self.hb_transient_control = None;
@@ -67,8 +68,24 @@ impl Circuit {
         self.reset_channels(false, false)
     }
 
-    pub(crate) fn start_transient(&self) -> Result<Self> {
+    pub(crate) fn start_transient(&self, uic: bool) -> Result<Self> {
         let mut start = self.analysis_start()?;
+        if uic {
+            // Evaluate each integrated KVL row on the declared currents. The
+            // assembled row includes orientation, scaling and mutual terms.
+            for &row in start.core.flux_loops.keys() {
+                let flux: f64 = start
+                    .core
+                    .g
+                    .row(row.0)
+                    .iter()
+                    .map(|&(col, g)| g * start.core.init[col])
+                    .sum();
+                if flux != 0. {
+                    start.trapped_flux.push((row, flux));
+                }
+            }
+        }
         start.run_inputs = Some(Arc::new(RunInputs {
             editing: None,
             switches: start.switches.clone(),
@@ -486,6 +503,12 @@ impl Circuit {
     ) -> (Digest, Digest) {
         let mut layout = Digest(layout);
         let mut params = Digest(params);
+        if !self.trapped_flux.is_empty() {
+            params.bytes(b"UIC trapped flux");
+            for &(row, flux) in &self.trapped_flux {
+                params.words(&[row.0 as u64, flux.to_bits()]);
+            }
+        }
         if !self.channels.is_empty() {
             layout.bytes(b"passive channels");
             layout.word(self.channels.len() as u64);
@@ -613,9 +636,16 @@ impl Core {
         let mut layout = Digest::new();
         let mut params = Digest::new();
         layout.words(&[self.init.len() as u64, self.physical_unknowns as u64]);
-        for names in [&self.names, &self.branches] {
-            layout.word(names.len() as u64);
-            for (name, node) in names {
+        {
+            layout.word(self.names.iter().len() as u64);
+            for (name, node) in self.names.iter() {
+                layout.bytes(name.as_bytes());
+                layout.nodes(&[*node]);
+            }
+        }
+        {
+            layout.word(self.branches.len() as u64);
+            for (name, node) in &self.branches {
                 layout.bytes(name.as_bytes());
                 layout.nodes(&[*node]);
             }

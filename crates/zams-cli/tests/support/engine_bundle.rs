@@ -7,6 +7,15 @@ use std::{
 };
 use zams_cli::pdk_install::Engine;
 
+pub fn license(name: &str) -> &'static str {
+    match name {
+        "bsim4_ecl.osdi" => "ECL-2.0",
+        "bsim3v3.osdi" => "LicenseRef-BSIM3v3",
+        "psp103.osdi" => "LicenseRef-Si2-CMC",
+        _ => panic!("unexpected model"),
+    }
+}
+
 pub fn host() -> String {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "aarch64-apple-darwin".into()

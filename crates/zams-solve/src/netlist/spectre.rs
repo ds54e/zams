@@ -258,6 +258,7 @@ impl SpiceTemplate {
                 return Err(error(format!("{origin}: duplicate Spectre instance {cmd}")));
             }
             cards.push(Card {
+                rc: None,
                 cmd,
                 kind,
                 args,

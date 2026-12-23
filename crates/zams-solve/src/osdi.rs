@@ -145,6 +145,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 
 #[derive(Default)]
 pub(super) struct Libraries {
+    regroup: bool,
     bypass: Option<bool>,
     experimental_anchor: Option<bool>,
     tral_local_wake: Option<bool>,
@@ -169,12 +170,23 @@ pub(super) struct ModelInputs {
 // Per-build binding of a deck model. Instance selectors may specialize
 // its inputs, but never change the base card or another instance.
 pub(crate) struct PreparedModel {
+    slab: Option<zams_osdi::InstanceSlab>,
     library: Arc<OsdiLibrary>,
     verified_bsim4: bool,
     model: Arc<str>,
     bsim: Option<(Bsim, [usize; 4])>,
     inputs: Arc<ModelInputs>,
     tnom_c: Option<f64>,
+}
+
+impl PreparedModel {
+    pub(crate) fn reserve_instances(&mut self, count: usize) -> Result<()> {
+        self.slab = Some(
+            zams_osdi::InstanceSlab::new(&self.library, &self.model, count)
+                .map_err(native_error)?,
+        );
+        Ok(())
+    }
 }
 
 // A configured native model has a narrower key than an instance certificate.
@@ -370,7 +382,14 @@ impl ArenaRecipe {
     }
 
     pub(super) fn configure_model(&self) -> Result<zams_osdi::InstanceBuilder> {
-        let mut b = self.library.instance(&self.model).map_err(native_error)?;
+        let b = self.library.instance(&self.model).map_err(native_error)?;
+        self.configure_builder(b)
+    }
+
+    fn configure_builder(
+        &self,
+        mut b: zams_osdi::InstanceBuilder,
+    ) -> Result<zams_osdi::InstanceBuilder> {
         let [reltol, abstol, vntol, epsmin, ini_lim] = self.sim_tolerances;
         b.set_sim_limits(epsmin, ini_lim).map_err(native_error)?;
         let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
@@ -893,6 +912,7 @@ impl CircuitBuilder {
             if recipe.sim_tolerances.map(f64::to_bits) == sim_tolerances.map(f64::to_bits) {
                 continue;
             }
+            self.libraries.regroup = true;
             recipe.sim_tolerances = sim_tolerances;
             recipe.configured = None;
             let updated = recipe.build()?;
@@ -905,6 +925,33 @@ impl CircuitBuilder {
             recipe.configured = Some(updated.instance_template());
             *report = updated.purity_report().clone();
             *arena = updated;
+        }
+        // The incremental public builder cannot know the final card
+        // counts when assigning internal rows. Rebind those arenas and
+        // specialized cards once, with the final model identities.
+        if self.libraries.regroup && self.arenas.len() > 1 {
+            let builders = zams_osdi::InstanceTemplate::grouped_builders(
+                self.libraries
+                    .recipes
+                    .iter()
+                    .map(|(r, _)| r.configured.as_ref().unwrap()),
+            )
+            .map_err(native_error)?;
+            for ((recipe, report), (arena, builder)) in self
+                .libraries
+                .recipes
+                .iter()
+                .zip(self.arenas.iter_mut().zip(builders))
+            {
+                let bound = recipe.setup(builder)?;
+                if bound.scatter().local_to_external != arena.scatter().local_to_external
+                    || bound.scatter().node_mapping != arena.scatter().node_mapping
+                    || bound.purity_report() != report
+                {
+                    return Err(error("OSDI setup changed while binding primary slab"));
+                }
+                *arena = bound;
+            }
         }
         Ok(())
     }
@@ -1033,8 +1080,8 @@ impl CircuitBuilder {
         terminals: &[Node],
         temp_c: f64,
     ) -> Result<()> {
-        let card = self.prepare_osdi_model(model, params, strings, self.tnom, terminals)?;
-        self.add_osdi_instance_at(&card, instance.to_vec(), terminals, temp_c, None)
+        let mut card = self.prepare_osdi_model(model, params, strings, self.tnom, terminals)?;
+        self.add_osdi_instance_at(&mut card, instance.to_vec(), terminals, temp_c, None)
     }
 
     pub(crate) fn prepare_osdi_model(
@@ -1105,6 +1152,7 @@ impl CircuitBuilder {
             .transpose()
             .map_err(native_error)?;
         Ok(PreparedModel {
+            slab: None,
             library: lib.clone(),
             verified_bsim4: loaded.verified_bsim4,
             model: model.into(),
@@ -1134,7 +1182,7 @@ impl CircuitBuilder {
 
     pub(crate) fn add_osdi_instance_at(
         &mut self,
-        card: &PreparedModel,
+        card: &mut PreparedModel,
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
         temp_c: f64,
@@ -1206,6 +1254,7 @@ impl CircuitBuilder {
             })
             .collect::<Result<Vec<_>>>()?;
         let sim_tolerances = self.osdi_tolerances();
+        self.libraries.regroup |= !Arc::ptr_eq(&inputs, &card.inputs);
         let key = ModelCard {
             library: Arc::as_ptr(lib) as usize,
             descriptor: model.to_ascii_lowercase(),
@@ -1262,7 +1311,20 @@ impl CircuitBuilder {
             gmin: self.gmin.unwrap_or(1e-12),
             sim_tolerances,
         };
-        let arena = recipe.build()?;
+        let arena = if let Some(slab) = &mut card.slab {
+            let builder = slab
+                .take(recipe.configured.as_ref())
+                .map_err(native_error)?;
+            let builder = if recipe.configured.is_none() {
+                recipe.configure_builder(builder)?
+            } else {
+                builder
+            };
+            recipe.setup(builder)?
+        } else {
+            self.libraries.regroup = true;
+            recipe.build()?
+        };
         let template = arena.instance_template();
         if recipe.configured.is_none() {
             let mut models = self.libraries.models.lock().unwrap();
@@ -7585,6 +7647,7 @@ pub(super) struct StampPlan {
     flow_pattern: crate::sparse_lu::CscPattern,
     devices: Vec<Arc<InstanceSlots>>,
     colors: Option<scatter::Colors>,
+    flat: std::sync::OnceLock<scatter::Flat>,
     latent: std::sync::OnceLock<LatentPlan>,
     endpoint: std::sync::OnceLock<EndpointRefresh>,
     small_bindings: std::sync::OnceLock<Vec<(usize, Vec<u32>)>>,
@@ -7640,6 +7703,11 @@ impl StampPlan {
             .then(|| scatter::Colors::build(&devices, a.dim(), a.nnz(), jq.nnz()))
             .flatten();
         Self {
+            flat: if colors.is_none() {
+                scatter::Flat::bind(&devices).into()
+            } else {
+                Default::default()
+            },
             flow_pattern: flow.pattern.clone(),
             devices,
             colors,
@@ -8044,6 +8112,8 @@ impl Native {
                 Some(a)
                     if !cooling && !sync && step - a.step <= u64::from(config.max_latent_steps) =>
                 {
+                    // The full-Newton ceiling is scaled once per trial.
+                    // Reduced Newton calibrates separately for each k.
                     d.radius = config.rho_v;
                     if a.step + 1 == step {
                         Latency::StepLatent
@@ -8861,7 +8931,7 @@ impl Native {
     ) -> Result<Option<f64>> {
         let trial = self.trial.as_mut().unwrap();
         // Midpoint and embedded stages can change k within the same trial.
-        // Full Newton never supplies a packed plan or adjusts the radius.
+        // Full Newton already has its trial radius and no packed plan.
         let calibrate = reduced
             .map(|(_, step)| step.k)
             .filter(|k| self.calibrated_k != Some(k.to_bits()));
@@ -9499,7 +9569,13 @@ impl Native {
                 &request,
             )?;
         } else {
-            let mut scatter = |d: &Instance,
+            // Scalar reference replays of a colored plan bind lazily.
+            let flat = self
+                .plan
+                .flat
+                .get_or_init(|| scatter::Flat::bind(&self.plan.devices));
+            let direct = !endpoint && matches!(form, StampForm::TransientDelta(_)) && mode.limit;
+            let mut scatter = |i: usize,
                                out: &zams_osdi::InstanceEvalOutput<'_>,
                                local: &mut [f64],
                                dst: &mut scatter::Buffers<'_>| {
@@ -9511,60 +9587,7 @@ impl Native {
                     self.bound_step = self.bound_step.min(h);
                 }
 
-                // Keep LTE charges and flow scales for a possible exact
-                // endpoint. Other direct stamps need only the Newton RHS.
-                if !endpoint && matches!(form, StampForm::TransientDelta(_)) && mode.limit {
-                    for (k, &i) in d.slots.rows.iter().enumerate() {
-                        debug_assert_eq!(d.slots.charge_rows[k], Node(i));
-                        dst.flow[i] += out.f[k];
-                        dst.lim[i] += out.lim_rhs_resist[k];
-                        dst.charge[i] += out.q[k];
-                        dst.qlim[i] += out.lim_rhs_react[k];
-                    }
-                } else {
-                    local.copy_from_slice(out.q);
-                    for (k, &i) in d.slots.rows.iter().enumerate() {
-                        dst.flow[i] += out.f[k];
-                        dst.scale[i] += out.f[k].abs();
-                        let row = d.slots.charge_rows[k];
-                        inject(dst.charge, row, out.q[k]);
-                        if mode.limit {
-                            dst.lim[i] += out.lim_rhs_resist[k];
-                            inject(dst.qlim, row, out.lim_rhs_react[k]);
-                        }
-                    }
-                }
-                if !need_jacobian {
-                    return;
-                }
-                if let Some(k) = combined {
-                    let mut reactive = d.slots.charge_slots.iter().peekable();
-                    for &(src, slot) in &d.slots.static_slots {
-                        let mut v = out.jr[src];
-                        if !out.jq.is_empty() && reactive.next_if(|&&(j, _)| j == src).is_some() {
-                            v += k * out.jq[src];
-                        }
-                        dst.jr[slot] += v;
-                    }
-                    return;
-                }
-                // Reactive slots are a descriptor-ordered subset. When
-                // every entry carries both derivatives, stream them together
-                // while keeping each reduction in its original order.
-                if d.slots.static_slots.len() == d.slots.charge_slots.len() {
-                    for (&(k, r), &(_, q)) in d.slots.static_slots.iter().zip(&d.slots.charge_slots)
-                    {
-                        dst.jr[r] += out.jr[k];
-                        dst.jq[q] += out.jq[k];
-                    }
-                } else {
-                    for &(k, slot) in &d.slots.static_slots {
-                        dst.jr[slot] += out.jr[k];
-                    }
-                    for &(k, slot) in &d.slots.charge_slots {
-                        dst.jq[slot] += out.jq[k];
-                    }
-                }
+                flat.add(i, out, local, dst, &request, direct);
             };
             if let Some(slots) = taylor_slots {
                 for (i, ((arena, d), slot)) in arenas
@@ -9582,12 +9605,12 @@ impl Native {
                     if let Some((anchor, moved)) = request.taylor_sample(slot, arena, d) {
                         hits += 1;
                         checked += u64::from(moved);
-                        scatter(d, &anchor.output(arena), local, &mut buffers);
+                        scatter(i, &anchor.output(arena), local, &mut buffers);
                     } else if let Some(out) = request.evaluate(i, arena, d)? {
                         if trial.is_none() {
                             request.record_trial(d, None, &out);
                         }
-                        scatter(d, &out, local, &mut buffers);
+                        scatter(i, &out, local, &mut buffers);
                     }
                 }
             } else if let Some(order) = self.plan.colors.as_ref().filter(|_| trial.is_some()) {
@@ -9604,7 +9627,7 @@ impl Native {
                         let (q, rest) = local.split_at_mut(d.slots.rows.len());
                         local = rest;
                         if let Some(out) = &outputs[i] {
-                            scatter(d, out, q, dst);
+                            scatter(i, out, q, dst);
                         }
                     }
                 });
@@ -9618,7 +9641,7 @@ impl Native {
                         if entry.matches(d, &request) {
                             hits += 1;
                             let out = entry.affine(d, arena, &request);
-                            scatter(d, &out, local, &mut buffers);
+                            scatter(i, &out, local, &mut buffers);
                         } else {
                             let out = arena
                                 .eval_dae_mapped(
@@ -9631,10 +9654,10 @@ impl Native {
                                 )
                                 .map_err(native_error)?;
                             checked += u64::from(entry.observe(d, &request, &out));
-                            scatter(d, &out, local, &mut buffers);
+                            scatter(i, &out, local, &mut buffers);
                         }
                     } else if let Some(out) = request.evaluate(i, arena, d)? {
-                        scatter(d, &out, local, &mut buffers);
+                        scatter(i, &out, local, &mut buffers);
                     }
                 }
             }

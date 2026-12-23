@@ -60,16 +60,16 @@ lower (out 0) resistor r=r
 
 ### Deck compatibility
 
-Use `zams compat DECK [--json]` on trusted decks. It reads includes and builds each sweep point, which can load native OSDI libraries. It skips solves and convergence checks.
+`zams compat DECK [--json]` checks declared analyses across includes, subcircuits and sweeps. Use trusted decks. Validation may load OSDI libraries and skips convergence checks.
 
 ```sh
 zams compat amplifier.scs
-zams compat filter.net --json
+zams compat filter.net --json --analysis hb --fund 1meg --harmonics 9
 ```
 
-Exit codes are 0 for success, 1 for unsupported input and 2 for an unreadable root deck. JSON reports `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards`. Cards list file, one-based opening line, text, status, diagnostic and suggestion. Zams infers dialect from header, syntax and filename, defaulting to `spice`.
+Exit codes are 0 success, 1 unsupported and 2 unreadable root deck. JSON includes `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards` (file, one-based opening line, text, status, diagnostic and suggestion). Header, syntax and filename determine dialect (default `spice`).
 
-Zams checks device and model names even in inactive branches and unused subcircuits, resolves probes per circuit and checks static `.control` references in `alter` and `let`. Unreadable or encrypted blocks may halt validation.
+Checks cover inactive device and model names, probes per circuit and static `.control` references in `alter` and `let`. Unreadable or encrypted blocks may halt validation.
 
 * **Spectre** supports design-parameter DC scans, scalar `ic` and `nodeset`,
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
@@ -146,7 +146,7 @@ Unknown or invalid options fail. Compatibility options such as `acct` and `klu` 
 
 `PULSE(V1 V2 TD TR TF PW PER)` requires only V1 and V2. Defaults are zero delay, print step for edges and stop time for width and period. Negative delay advances phase. Omit period for a one-shot or specify it to restart even an unfinished pulse.
 
-Inline `PWL` linearly interpolates finite pairs at nondecreasing nonnegative times and holds the endpoint levels. Repeated times step to the last level.
+Inline `PWL` linearly interpolates finite pairs at nondecreasing nonnegative times and holds the endpoint levels. Repeated times step to the last level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
 
 B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `log10`, `sgn`, `nint`, `pwr`, `u` and `uramp`. `pwl(x,x0,y0,x1,y1,...)` interpolates linearly on strictly increasing coordinates and extrapolates end segments. `ddt(expr)` differentiates in time, yielding zero at DC and multiplying by jω in AC.
 
@@ -209,7 +209,7 @@ Use `RISE`, `FALL` or `CROSS` to disambiguate repeated crossings. Direct `--json
 
 ### Initial conditions
 
-`.tran TPRINT TSTOP [TSTART [TMAX]]` usually starts with a DC solve. `.ic V(out)=0` can clamp a node during that solve. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` skips it and uses `.ic` and capacitor/inductor `ic=` values, with unassigned storage initially zero. For OSDI models, review [startup limits](limits.md#osdi-transient-and-thermal-limits-in-v0160) before combining node `.ic` with `uic`. If a ring fails to start, try the [pulse startup recipe](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
+`.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#osdi-transient-and-thermal-limits-in-v0160) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 
 ### Transient verification with ngspice
 

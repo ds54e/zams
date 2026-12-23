@@ -1,7 +1,7 @@
-# Zams v0.18.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.19.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.18.0
+zams 0.19.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -175,6 +175,8 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
                        Selects the device table even with .option savecurrents.
                        Use zams pdk inspect --osdi FILE to list declared outputs.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
   --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
 
@@ -329,6 +331,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
+  --analysis noise selects output PSD derivatives using the .noise grid and probe.
   With .tran, use --probe 'tran(V(out))' or --analysis tran for terminal voltage derivatives.
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
@@ -345,6 +348,8 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
                        magnitude for complex mismatch, and derivative magnitude for sens.
                        Ties keep the original order. Totals include all draws.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
 
 === zams char --help (exit=0) ===
 Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]
@@ -485,8 +490,8 @@ Digital simulation
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
-  --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
-  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs requires VPI)
+  --sync sv|vpi|auto          Default sv, auto at 1fs for SV. VPI requires Unix and cc
+  --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V3)
 
 Recordings and results
   --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
@@ -662,7 +667,8 @@ requires a successful golden, meas bound, determinism or cold check.
 Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
 
 === zams compat --help (exit=0) ===
-Usage: zams compat DECK [--json]
+Usage: zams compat DECK [--json] [--analysis MODE] [--typed-vams FILE] [--top MODULE]
+Use --analysis to select one analysis, with --fund, --period, --start, --harmonics or --method as needed.
 Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
 Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.
@@ -747,12 +753,12 @@ nonfinite samples.
 
 === zams pdk --help (exit=0) ===
 Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
-Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
-Use --offline with a digest to reuse the archive cache without downloading.
+Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.
 
 === zams cosim --help map (exit=0) ===
 Connection-map schema for zams cosim --connect MAP.json
@@ -847,12 +853,12 @@ Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --to
 See docs/cosim.md for electrical parameters and worked examples.
 
 === zams pdk install --help (exit=0) ===
-Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
-Use --offline with a digest to reuse the archive cache without downloading.
+Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.
 
 === zams pdk compile --help (exit=0) ===
 Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODULE]

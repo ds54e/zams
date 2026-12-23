@@ -795,6 +795,8 @@ fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDriv
 }
 
 pub(crate) struct Map {
+    pub(super) controller_ranges: BTreeMap<String, (i128, i128)>,
+    pub(super) design: std::sync::OnceLock<super::SvDesign>,
     pub(super) controller: Option<super::controller::Controller>,
     vams: Vec<vams::Binding>,
     pub(super) source: String,
@@ -965,6 +967,8 @@ impl Map {
         let mut declarations = Vec::new();
         let mut files = Vec::new();
         let mut map = Self {
+            controller_ranges: BTreeMap::new(),
+            design: Default::default(),
             controller: None,
             source: src.into(),
             v2: false,
@@ -1252,6 +1256,26 @@ impl Map {
                 identifier(name)?;
                 if map.udn_shapes.insert(name.clone(), 0).is_some() {
                     return Err(format!("COSIM-UDN-PORT: duplicate {name}").into());
+                }
+            }
+        }
+        // V3 carries widths only. Recover literal SV declarations from
+        // the selected top when the controller owns the compilation.
+        if map.controller.is_some()
+            && !flags.contains_key("--veryl")
+            && map.d2a.iter().chain(&map.a2d).any(|p| p.nodes.len() > 1)
+        {
+            for path in super::sv_files(flags, includes)?.sources {
+                let src = std::fs::read_to_string(path)?;
+                let words = super::ports::tokens(&src);
+                if let Ok(top) =
+                    super::ports::inventory::extract(&words, flags.get("--top").map(String::as_str))
+                {
+                    for (name, port) in top.ports {
+                        if let Some(range) = port.bounds {
+                            map.controller_ranges.insert(name, range);
+                        }
+                    }
                 }
             }
         }

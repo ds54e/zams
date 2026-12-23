@@ -19,6 +19,8 @@ pub(super) use expansion::{ElementView, Expansion};
 // expansion uses a heap stack and can accommodate longer chains of flat cells.
 // Neither limit counts the top-level deck.
 const MAX_INCLUDE_DEPTH: usize = 128;
+// Tiny cells benefit from a single heterogeneous template.
+const PACK_THRESHOLD: usize = 256;
 const MAX_DEFINITION_DEPTH: usize = 64;
 const MAX_EXPANSION_DEPTH: usize = 256;
 
@@ -37,6 +39,7 @@ struct Block {
 }
 
 pub(super) struct Card {
+    pub(super) rc: Option<Arc<expansion::RcColumns>>,
     // Spectre selects device kind by master, independently of the instance name.
     pub(super) kind: Option<u8>,
     pub(super) cmd: String,
@@ -44,49 +47,121 @@ pub(super) struct Card {
     pub(super) source: Option<SourceLine>,
 }
 
-fn logical_lines(src: &str, path: &Path, title: bool) -> Result<Vec<SpiceLine>> {
-    let file: std::sync::Arc<Path> = path.into();
-    let mut lines = Vec::<SpiceLine>::new();
-    for (i, line) in src.lines().enumerate().skip(usize::from(title)) {
-        let line = line.split(';').next().unwrap().trim();
-        if line.is_empty() || line.starts_with('*') {
-            continue;
+// A source snapshot can lend every single-line card to the hierarchy
+// reader. Only continuations need a scratch string. Cloning the cursor for
+// .lib selection retains neither the skipped nor the selected card texts.
+fn logical_lines<'a>(
+    src: &'a str,
+    path: &Path,
+    title: bool,
+) -> Result<impl Iterator<Item = (std::borrow::Cow<'a, str>, Option<SourceLine>)> + Clone> {
+    let file: Arc<Path> = path.into();
+    let mut lines = src
+        .lines()
+        .enumerate()
+        .skip(usize::from(title))
+        .filter_map(|(i, raw)| {
+            let line = raw.split(';').next().unwrap().trim();
+            (!line.is_empty() && !line.starts_with('*')).then_some((i + 1, line))
+        })
+        .peekable();
+    if lines.peek().is_some_and(|(_, line)| line.starts_with('+')) {
+        return Err(error("unexpected continuation"));
+    }
+    Ok(std::iter::from_fn(move || {
+        let (line, raw) = lines.next()?;
+        let mut text = std::borrow::Cow::Borrowed(raw);
+        while let Some((_, rest)) = lines.next_if(|(_, next)| next.starts_with('+')) {
+            let buffer = text.to_mut();
+            buffer.push(' ');
+            buffer.push_str(&rest[1..]);
         }
-        if let Some(rest) = line.strip_prefix('+') {
-            let last = lines
-                .last_mut()
-                .ok_or_else(|| error("unexpected continuation"))?;
-            last.text.push(' ');
-            last.text.push_str(rest);
-        } else {
-            lines.push(SpiceLine {
-                text: line.into(),
+        Some((
+            text,
+            Some(SourceLine {
+                file: file.clone(),
+                line,
+            }),
+        ))
+    }))
+}
+
+// Direct includes also accept continuations across comment and blank lines.
+fn include_lines(
+    path: &Path,
+) -> Result<impl Iterator<Item = Result<(String, Option<SourceLine>)>>> {
+    use std::io::BufRead;
+    let input = std::fs::File::open(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+    let file: Arc<Path> = path.into();
+    let mut lines = std::io::BufReader::new(input).lines().enumerate();
+    let mut pending = None::<SpiceLine>;
+    Ok(std::iter::from_fn(move || {
+        for (i, line) in lines.by_ref() {
+            let mut text = match line {
+                Ok(s) => s,
+                Err(e) => return Some(Err(error(format!("{}: {e}", file.display())))),
+            };
+            if let Some(end) = text.find(';') {
+                text.truncate(end);
+            }
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('*') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('+') {
+                let Some(last) = &mut pending else {
+                    return Some(Err(error("unexpected continuation")));
+                };
+                last.text.push(' ');
+                last.text.push_str(rest);
+                continue;
+            }
+            text.truncate(text.trim_end().len());
+            let next = SpiceLine {
+                text,
                 source: Some(SourceLine {
                     file: file.clone(),
                     line: i + 1,
                 }),
-            });
+            };
+            if let Some(last) = pending.replace(next) {
+                return Some(Ok(owned_line(last)));
+            }
         }
-    }
-    Ok(lines)
+        pending.take().map(owned_line).map(Ok)
+    }))
 }
 
-fn read(
-    lines: Vec<SpiceLine>,
+fn owned_line(line: SpiceLine) -> (String, Option<SourceLine>) {
+    (line.text, line.source)
+}
+
+fn read<T: AsRef<str>>(
+    lines: impl Iterator<Item = Result<(T, Option<SourceLine>)>>,
+    pack: bool,
     dir: &Path,
     stack: &mut Vec<(PathBuf, Option<String>)>,
     cards: &mut Vec<Card>,
 ) -> Result<()> {
     let mut control = false;
-    cards.reserve(lines.len());
-    for SpiceLine { mut text, source } in lines {
-        let line = text.trim();
+    cards.reserve(lines.size_hint().0.min(4096));
+    for line in lines {
+        let (text, source) = line?;
+        let line = text.as_ref().trim();
         if line.is_empty() || line.starts_with('*') {
             continue;
         }
         let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let cmd = cmd.to_ascii_lowercase();
         let args = args.trim();
+        if pack
+            && !control
+            && cmd.starts_with(['r', 'R', 'c', 'C'])
+            && expansion::RcColumns::consume(cards, cmd, args, source.as_ref())
+                .map_err(|e| super::located(source.as_ref(), e))?
+        {
+            continue;
+        }
+        let cmd = cmd.to_ascii_lowercase();
         match cmd.as_str() {
             ".control" => control = true,
             ".endc" => control = false,
@@ -124,6 +199,7 @@ fn read(
                 let path = dir.join(file.trim_matches(['"', '\'']));
                 if cmd == "pre_osdi" {
                     cards.push(Card {
+                        rc: None,
                         kind: None,
                         cmd,
                         args: path.to_string_lossy().into_owned(),
@@ -147,55 +223,62 @@ fn read(
                         )),
                     ));
                 }
+                let Some(section) = key.1.as_deref() else {
+                    stack.push(key);
+                    read(
+                        include_lines(&path)?,
+                        true,
+                        path.parent().unwrap_or(dir),
+                        stack,
+                        cards,
+                    )?;
+                    stack.pop();
+                    continue;
+                };
                 let src = std::fs::read_to_string(&path)
                     .map_err(|e| error(format!("{}: {e}", path.display())))?;
                 let mut lines = logical_lines(&src, &path, false)?;
-                if let Some(section) = &key.1 {
-                    let start = lines
-                        .iter()
-                        .position(|line| {
-                            let mut words = line.text.split_whitespace();
-                            words.next().is_some_and(|w| w.eq_ignore_ascii_case(".lib"))
-                                && words
-                                    .next()
-                                    .is_some_and(|w| w.eq_ignore_ascii_case(section))
-                                && words.next().is_none()
-                        })
-                        .ok_or_else(|| {
-                            error(format!(
-                                "{}: missing .lib section {section}",
-                                path.display()
-                            ))
-                        })?
-                        + 1;
-                    let count = lines[start..]
-                        .iter()
-                        .position(|line| {
-                            line.text
-                                .split_whitespace()
+                lines
+                    .find(|(line, _)| {
+                        let mut words = line.split_whitespace();
+                        words.next().is_some_and(|w| w.eq_ignore_ascii_case(".lib"))
+                            && words
                                 .next()
-                                .is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
-                        })
-                        .ok_or_else(|| {
-                            error(format!("{}: missing .endl for {section}", path.display()))
-                        })?;
-                    lines.truncate(start + count);
-                    lines.drain(..start);
-                }
+                                .is_some_and(|w| w.eq_ignore_ascii_case(section))
+                            && words.next().is_none()
+                    })
+                    .ok_or_else(|| {
+                        error(format!(
+                            "{}: missing .lib section {section}",
+                            path.display()
+                        ))
+                    })?;
+                let count = lines
+                    .clone()
+                    .position(|(line, _)| {
+                        line.split_whitespace()
+                            .next()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(".endl"))
+                    })
+                    .ok_or_else(|| {
+                        error(format!("{}: missing .endl for {section}", path.display()))
+                    })?;
                 stack.push(key);
-                read(lines, path.parent().unwrap_or(dir), stack, cards)?;
+                read(
+                    lines.take(count).map(Ok),
+                    count >= PACK_THRESHOLD,
+                    path.parent().unwrap_or(dir),
+                    stack,
+                    cards,
+                )?;
                 stack.pop();
             }
             _ => {
-                // Keep the folded line's allocation for the argument string.
-                let end = text.trim_end().len();
-                let start = end - args.len();
-                text.truncate(end);
-                text.drain(..start);
                 cards.push(Card {
+                    rc: None,
                     kind: None,
                     cmd,
-                    args: text,
+                    args: args.into(),
                     source,
                 });
             }
@@ -630,23 +713,17 @@ pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
     if let Some(template) = SpiceTemplate::spectre(src, path, dir, &mut BTreeSet::new())? {
         return template.point(0);
     }
-    parse_lines(logical_lines(src, path, true)?, dir, &[])
+    single_point(SpiceTemplate::from_text(src, path, dir, true)?, &[])
 }
 
 pub(super) fn parse_untitled(src: &str) -> Result<SpiceDeck> {
-    parse_lines(
-        logical_lines(src, Path::new("<input>"), false)?,
-        Path::new("."),
+    single_point(
+        SpiceTemplate::from_text(src, Path::new("<input>"), Path::new("."), false)?,
         &[],
     )
 }
 
-pub(super) fn parse_lines(
-    lines: Vec<SpiceLine>,
-    dir: &Path,
-    ports: &[String],
-) -> Result<SpiceDeck> {
-    let mut template = SpiceTemplate::read(lines, dir)?;
+pub(super) fn single_point(mut template: SpiceTemplate, ports: &[String]) -> Result<SpiceDeck> {
     template
         .root
         .ports
@@ -675,17 +752,36 @@ impl SpiceTemplate {
         if let Some(template) = Self::spectre(&src, path, dir, &mut BTreeSet::new())? {
             return Ok(template);
         }
-        Self::read(logical_lines(&src, path, true)?, dir)
+        Self::from_text(&src, path, dir, true)
+    }
+
+    fn from_text(src: &str, path: &Path, dir: &Path, title: bool) -> Result<Self> {
+        let lines = logical_lines(src, path, title)?;
+        let pack = lines.clone().nth(PACK_THRESHOLD - 1).is_some();
+        Self::read(lines, dir, pack)
     }
 
     /// Read title-free, continuation-folded cards supplied by a front end.
     pub fn from_lines(lines: Vec<SpiceLine>) -> Result<Self> {
-        Self::read(lines, Path::new("."))
+        Self::from_stream(lines.into_iter().map(owned_line))
     }
 
-    fn read(lines: Vec<SpiceLine>, dir: &Path) -> Result<Self> {
+    /// Consume title-free, continuation-folded SPICE cards directly from
+    /// source spans. Only ordinary cards need owned argument strings.
+    pub fn from_stream<T: AsRef<str>>(
+        lines: impl Iterator<Item = (T, Option<SourceLine>)>,
+    ) -> Result<Self> {
+        let pack = lines.size_hint().1.is_none_or(|n| n >= PACK_THRESHOLD);
+        Self::read(lines, Path::new("."), pack)
+    }
+
+    fn read<T: AsRef<str>>(
+        lines: impl Iterator<Item = (T, Option<SourceLine>)>,
+        dir: &Path,
+        pack: bool,
+    ) -> Result<Self> {
         let mut cards = Vec::new();
-        read(lines, dir, &mut vec![], &mut cards)?;
+        read(lines.map(Ok), pack, dir, &mut vec![], &mut cards)?;
         Self::from_cards(cards, false)
     }
 
@@ -1024,6 +1120,19 @@ impl<'a> Elaborator<'a> {
                 active.pop();
                 continue;
             };
+            if let Some(rc) = &first.rc {
+                current.remaining = rest;
+                if self.compact && scope.multiplier == 1. && !rc.models(scope) {
+                    self.compiler.emit_rc(deck, scope, first, rc, globals)?;
+                } else {
+                    for i in 0..rc.len() {
+                        let (cmd, w, loc) = rc.card(i);
+                        card(deck, scope, cmd, &w, globals, loc.as_ref())
+                            .map_err(|e| super::located(loc.as_ref(), e))?;
+                    }
+                }
+                continue;
+            }
             // Keep directives and instance calls at their exact position. Every
             // contiguous primitive run has one ordered template per parameter point.
             if self.compact && scope.prefix != 0 && primitive_card(first) {
@@ -1038,6 +1147,7 @@ impl<'a> Elaborator<'a> {
                 args,
                 source,
                 kind,
+                ..
             } = first;
             if cmd == ".model" {
                 continue;
@@ -1157,6 +1267,9 @@ impl<'a> Elaborator<'a> {
 }
 
 fn primitive_card(card: &Card) -> bool {
+    if card.rc.is_some() {
+        return false;
+    }
     matches!(
         card.kind.unwrap_or(card.cmd.as_bytes()[0]),
         b'r' | b'c'
@@ -2345,7 +2458,7 @@ model nch.2 mos1 lmin=0 lmax=1u wmin=2u wmax=3u vto=0.25 kp=100u lambda=0 cox=0 
             &mut Default::default(),
         )?
         .expect("Spectre language header");
-        Ok([SpiceTemplate::from_lines(lines)?, spectre])
+        Ok([SpiceTemplate::from_stream(lines)?, spectre])
     }
 
     #[test]
@@ -2402,7 +2515,7 @@ Xnormal a cell
 Xsmall b cell unit=0.5u
 Mtop c c 0 0 nch l=1 w=3";
         let lines = super::logical_lines(text, Path::new("scale.sp"), false)?;
-        let template = SpiceTemplate::from_lines(lines)?;
+        let template = SpiceTemplate::from_stream(lines)?;
         for deck in [template.point(0)?, template.point_flat(0)?] {
             let elements = deck.elements();
             assert_eq!(elements[0].args[0], "nch%2e2");

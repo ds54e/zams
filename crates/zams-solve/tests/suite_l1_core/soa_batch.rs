@@ -324,13 +324,14 @@ fn nonlinear_window_only_refines_time_driven_memoryless_stress() -> Result<()> {
         assert!(sim.peak_soa(src, GROUND, 0.)?.time_resolved);
         let mark = sim.snapshot()?;
         let peak = sim.peak_soa(src, GROUND, 1e-9)?;
-        assert_eq!(peak.time_resolved, cap || dc, "{peak:?}");
-        if cap {
-            // The original mesh sees only the ramp current and the 1 MΩ load.
-            assert!((peak.value + 11e-6).abs() < 1e-14, "{peak:?}");
-        } else {
-            assert!((peak.value + 2.5e-3).abs() < 1e-11, "{peak:?}");
-        }
+        assert_eq!(peak.time_resolved, dc, "{peak:?}");
+        // The ideal ramp adds 10 µA through C, but the original mesh still
+        // misses the 2.5 mA conduction peak. Check both on the refined mesh.
+        let ramp_current = if cap && !dc { 10e-6 } else { 0. };
+        assert!(
+            (peak.value + 2.5e-3 + ramp_current).abs() < 1e-11,
+            "{peak:?}"
+        );
         let hash = sim.trajectory_hash;
         sim.restore(&mark)?;
         sim.advance(1e-9)?;

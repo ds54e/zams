@@ -1,4 +1,5 @@
 mod overrides;
+mod support;
 pub(crate) use overrides::apply_overrides;
 pub(crate) mod probe;
 mod sens_rc;
@@ -272,7 +273,7 @@ pub(super) struct LoadedDeck {
     aliases: BTreeMap<String, String>,
     display_names: OnceLock<BTreeMap<String, String>>,
     spice_spellings: OnceLock<BTreeMap<String, String>>,
-    probe_index: OnceLock<ProbeIndex>,
+    probe_index: OnceLock<zams_solve::Result<ProbeIndex>>,
     pub device_index: OnceLock<crate::analysis::op::DeviceIndex>,
     pub op_bias: OnceLock<crate::analysis::op::AcBias>,
     pub transient_probes: Option<TransientProbes>,
@@ -331,28 +332,34 @@ struct ProbeIndex {
 }
 
 impl ProbeIndex {
-    fn new(deck: &LoadedDeck) -> Self {
+    fn new(deck: &LoadedDeck) -> zams_solve::Result<Self> {
         let mut index = Self::default();
         for name in deck.aliases.keys() {
-            index.branches.insert(name);
+            index.branches.insert(name)?;
         }
-        for element in deck.elements() {
-            index.branches.insert(&element.name);
-            for node in &element.nodes {
-                index.nodes.insert(node);
+        index.nodes.shared.push(deck.terminal_names()?);
+        if let Some(net) = &deck.parasitics {
+            index.nodes.shared.push(net.arena());
+        }
+        deck.try_visit_paths(|branch, name| {
+            if branch {
+                index.branches.insert(name)?;
+            } else if name.contains('%') {
+                index.nodes.insert(name)?;
             }
-        }
+            Ok::<_, zams_api::AmsError>(())
+        })?;
         for port in &deck.rf.ports {
-            index.branches.insert(&port.name);
+            index.branches.insert(&port.name)?;
             for pin in &port.pins {
-                index.nodes.insert(pin);
+                index.nodes.insert(pin)?;
             }
         }
         // Extra stamps can introduce terminals absent from primitive cards.
         for (device, _) in &deck.extra {
             use crate::devices::Extra::*;
             if let Some(name) = device.branch_name() {
-                index.branches.insert(name);
+                index.branches.insert(name)?;
             }
             let pins = match device {
                 FileSource { pins: [p, n], .. }
@@ -369,23 +376,24 @@ impl ProbeIndex {
                 _ => continue,
             };
             for pin in pins.into_iter().flatten() {
-                index.nodes.insert(pin);
+                index.nodes.insert(pin)?;
             }
         }
-        index
+        Ok(index)
     }
 }
 
 #[derive(Clone, Default)]
 struct ProbePaths {
-    canonical: BTreeSet<String>,
+    canonical: zams_solve::NameArena,
+    shared: Vec<Arc<zams_solve::NameArena>>,
     escaped: BTreeMap<String, Vec<String>>,
 }
 
 impl ProbePaths {
-    fn insert(&mut self, name: &str) {
-        if !name.contains(['.', '%']) || self.canonical.contains(name) {
-            return;
+    fn insert(&mut self, name: &str) -> zams_solve::Result<()> {
+        if !name.contains(['.', '%']) || self.canonical.contains_key(name) {
+            return Ok(());
         }
         if name.contains('%') {
             self.escaped
@@ -393,7 +401,8 @@ impl ProbePaths {
                 .or_default()
                 .push(name.to_owned());
         }
-        self.canonical.insert(name.to_owned());
+        self.canonical.intern(name)?;
+        Ok(())
     }
 
     // A component may be printed or escaped, even when a literal percent
@@ -417,8 +426,10 @@ impl ProbePaths {
 
     fn lookup<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         let requested = crate::cards::lowercase(name);
-        if let Some(path) = self.canonical.get(requested.as_ref()) {
-            return Ok(path);
+        for arena in std::iter::once(&self.canonical).chain(self.shared.iter().map(Arc::as_ref)) {
+            if let Some(&id) = arena.get(&requested) {
+                return Ok(arena.name(id));
+            }
         }
         if let Some(paths) = self.escaped.get(&Self::key(&requested)) {
             return Ok(crate::spice_name(paths.iter(), &requested)?.unwrap_or(name));
@@ -482,14 +493,17 @@ impl LoadedDeck {
     }
     // Keep compact hierarchies intact for simple names. Only paths need
     // translation before the circuit's own node and branch lookups.
-    fn probe_index(&self) -> &ProbeIndex {
-        self.probe_index.get_or_init(|| ProbeIndex::new(self))
+    fn probe_index(&self) -> zams_solve::Result<&ProbeIndex> {
+        self.probe_index
+            .get_or_init(|| ProbeIndex::new(self))
+            .as_ref()
+            .map_err(Clone::clone)
     }
     pub fn element_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         if !name.contains(['.', '%']) {
             return Ok(self.name(name));
         }
-        let public = self.probe_index().branches.lookup(name)?;
+        let public = self.probe_index()?.branches.lookup(name)?;
         Ok(self.name(public))
     }
     pub fn save_currents(&self) -> bool {
@@ -564,7 +578,7 @@ impl LoadedDeck {
         if !name.contains(['.', '%']) {
             return Ok(name);
         }
-        self.probe_index().nodes.lookup(name)
+        self.probe_index()?.nodes.lookup(name)
     }
     // Fourier and waveform labels are probe expressions. Keep canonical
     // component escapes in those labels, including for public aliases.
@@ -626,6 +640,18 @@ impl LoadedDeck {
             .independent_sources()
             .find(|(source, _, _)| source.eq_ignore_ascii_case(name))
             .map(|(source, _, _)| source))
+    }
+
+    pub fn check_tf(&self, circuit: &Circuit) -> Result<()> {
+        let tf = self.tf.as_ref().ok_or("tf requires a .tf card")?;
+        circuit.xf_source(&tf.input)?;
+        if let zams_solve::SensOutput::Current(name) = &tf.output {
+            circuit
+                .xf_source(name)
+                .map_err(|_| ".tf current output requires an independent voltage source")?;
+        }
+        tf.output.resolve(circuit)?;
+        Ok(())
     }
 
     pub fn has_dc_source(&self, local: &str) -> Result<bool> {
@@ -891,7 +917,7 @@ impl LoadedDeck {
         let mut builder = self.base_builder(&self.base, None)?;
         bind(island, &mut builder)?;
         self.stamp_typed(&mut builder, false, false)?;
-        let paths = self.probe_index().nodes.clone();
+        let paths = self.probe_index()?.nodes.clone();
         Ok(Box::new(move |name: &str| {
             let resolved = if !name.contains(['.', '%']) {
                 name
@@ -1158,7 +1184,7 @@ pub(super) fn load_transient_deck(
     load_single_deck(path, flags, false, Some("tran"))
 }
 
-fn load_single_deck(
+pub(crate) fn load_single_deck(
     path: &Path,
     flags: &BTreeMap<String, String>,
     meters: bool,
@@ -1179,6 +1205,7 @@ fn load_single_deck(
 }
 
 pub(super) struct DeckPlan<'a> {
+    requested: String,
     pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
@@ -1397,6 +1424,20 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
+            requested: match (cards.invocation.command, cards.analysis.as_deref()) {
+                (Some("compat"), _) => flags
+                    .get("--analysis")
+                    .cloned()
+                    .unwrap_or_else(|| "compat".into()),
+                (Some(cmd @ ("pss" | "pac" | "pnoise")), _) => cmd.into(),
+                (Some("mismatch" | "tranmatch"), Some("tran")) => "tranmatch".into(),
+                (Some("mismatch" | "stbmatch"), Some("stb")) => "stbmatch".into(),
+                (_, Some("sens")) if flags.get("--analysis").is_some_and(|s| s == "noise") => {
+                    "noise-sens".into()
+                }
+                (_, Some(a)) => a.into(),
+                _ => "op".into(),
+            },
             saves: cards.saves_for(cards.analysis.as_deref().unwrap_or_default()),
             template,
             line_domain: crate::mtline::Domain::Transient,
@@ -1688,6 +1729,7 @@ impl<'a> DeckPlan<'a> {
             grids.insert("ac".into(), grid);
         }
         rf.order_ports(self.use_sp_ports)?;
+        self.check_support(&deck, &rf, &extra)?;
         let mut router = router;
         let selected_cells = std::mem::take(&mut router.selected_cells);
         router.bind(&mut deck, &loaded_libraries)?;
@@ -1835,6 +1877,15 @@ impl<'a> DeckPlan<'a> {
                 .map_err(|e| crate::front::located_at(measure.origin.as_ref(), e))?;
         }
         loaded.measures = measures;
+        if loaded.tran.is_none() {
+            if let Some(m) = loaded.soa.iter().find(|m| m.assertion) {
+                return Err(crate::front::located_at(
+                    m.origin.as_ref(),
+                    format!(".assert {} requires .tran", m.probe),
+                )
+                .into());
+            }
+        }
         Ok(loaded)
     }
 }
@@ -2060,7 +2111,7 @@ run tran stop=2n";
         .map(str::to_owned);
         let mut paths = ProbePaths::default();
         for name in &names {
-            paths.insert(name);
+            paths.insert(name).unwrap();
         }
         for probe in [
             "X.1.A",

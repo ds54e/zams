@@ -17,7 +17,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "build_osdi_archive.py"
-ARCHIVE = "zams-osdi-bundle-v0.18.0-linux-x86_64.tar.gz"
+ARCHIVE = "zams-osdi-bundle-v0.19.0-linux-x86_64.tar.gz"
 
 
 class MachOExportTests(unittest.TestCase):
@@ -102,7 +102,7 @@ class OsdiArchiveTests(unittest.TestCase):
         (self.source / "unrelated.osdi").write_bytes(b"unrelated")
         for name in self.files:
             os.utime(self.source / name, (123, 123))
-        first = self.build("first", "--verify-reproducible", "--version", "v0.18.0")
+        first = self.build("first", "--verify-reproducible", "--version", "v0.19.0")
         for name in self.files:
             os.utime(self.source / name, (1700000000, 1700000000))
             (self.source / name).chmod(0o755)
@@ -123,6 +123,38 @@ class OsdiArchiveTests(unittest.TestCase):
                 if m.name in self.files:
                     self.assertEqual(tar.extractfile(m).read(), self.files[m.name])
 
+    def test_release_gate_rejects_divergence_and_cards(self):
+        import shutil
+        second = self.root / "second"
+        shutil.copytree(self.source, second)
+        self.build("match", "--second-builder", second)
+        model = second / "psp103.osdi"
+        model.write_bytes(model.read_bytes()[:-1] + b"!")
+        self.build("diverged", "--second-builder", second, error="builder divergence")
+        self.assertFalse((self.root / "diverged" / ARCHIVE).exists())
+        data = (self.root / "match" / "manifest.json").read_bytes()
+        for value in (None, "GPL-3.0-only", "ECL-2.0"):
+            manifest = json.loads(data)
+            entry = manifest["entries"][0]
+            if value is None:
+                del entry["license"]
+            else:
+                entry["license"] = value
+            encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+            self.cli("--check-bundle", self.repack({**self.files, "manifest.json": encoded}),
+                     error="manifest mismatch")
+        for name, card in (
+            ("NOTICE", b"  .MoDel secret nmos"), ("LICENSE", b".LIB tt"),
+            ("NOTICE", b"text\x1c.model x"), ("LICENSE", b"text\x1f.lib tt"),
+            ("NOTICE", "text\u200b.model x".encode()), ("LICENSE", "text\u200b.lib tt".encode()),
+        ):
+            path = self.source / name
+            path.write_bytes(self.files[name] + card)
+            self.build("cards", error="prohibited SPICE card")
+            self.cli("--check-bundle", self.repack({**self.files, name: path.read_bytes(),
+                                                    "manifest.json": data}), error="prohibited")
+            path.write_bytes(self.files[name])
+
     def test_manifest_schema_and_payload_digests(self):
         archive = self.build()
         data = (archive.parent / "manifest.json").read_bytes()
@@ -131,7 +163,7 @@ class OsdiArchiveTests(unittest.TestCase):
         manifest = json.loads(data)
         entries = manifest.pop("entries")
         self.assertEqual(manifest, {"schema": "zams.osdi-bundle/1", "target": "linux-x86_64",
-                                    "version": "v0.18.0"})
+                                    "version": "v0.19.0"})
         self.assertEqual([e["name"] for e in entries], sorted(self.files))
         for item in entries:
             self.assertEqual(set(item), {"name", "size_bytes", "sha256", "license", "upstream_source"})
@@ -245,7 +277,7 @@ class OsdiArchiveTests(unittest.TestCase):
 
     def test_rejects_invalid_inputs(self):
         self.build("dist", "--target", "../escape", error="invalid target")
-        self.build("dist", "--version", "v0.18.0/../../escape", error="invalid version")
+        self.build("dist", "--version", "v0.19.0/../../escape", error="invalid version")
         notice = self.source / "NOTICE"
         notice.write_bytes(b"")
         self.build(error="empty file")
@@ -254,6 +286,68 @@ class OsdiArchiveTests(unittest.TestCase):
         notice.symlink_to(self.source / "LICENSE")
         self.build(error="expected regular input")
         self.assertFalse((self.root / "dist" / ARCHIVE).exists())
+
+
+class ReleaseInputTests(unittest.TestCase):
+    def setUp(self):
+        self.release = runpy.run_path(str(SCRIPT.with_name("osdi_release.py")))
+
+    def test_native_loader_metadata(self):
+        pe = bytearray(512)
+        struct.pack_into("<I", pe, 60, 64)
+        struct.pack_into("<4sHHI8xHH", pe, 64, b"PE\0\0", 0x8664, 1, 123, 240, 0x2000)
+        struct.pack_into("<H", pe, 88, 0x20b)
+        struct.pack_into("<II", pe, 88+112+6*8, 4096, 56)
+        struct.pack_into("<III", pe, 88+240+12, 4096, 56, 400)
+        for pos in (404, 432):
+            struct.pack_into("<II", pe, pos, 123, 456)
+        self.release["normalize_pe"](pe)
+        self.assertEqual(struct.unpack_from("<I", pe, 72)[0], 0)
+        for pos in (404, 432):
+            self.assertEqual(struct.unpack_from("<II", pe, pos), (0, 456))
+        macho = bytearray(struct.pack("<10I16s", 0xfeedfacf, 0x0100000c, 0, 6, 1, 24,
+                                      0, 0, 0x1b, 24, b"nonzero UUID"))
+        self.release["normalize_macho"](macho)
+        self.assertEqual(macho[40:], bytes(16))
+
+    def test_all_inputs_require_distinct_compiler_pins(self):
+        verify = self.release["verify"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "inputs"
+            pins = Path(tmp) / "pins"
+            verify.__globals__["PINS"] = pins
+            for target in self.release["TARGETS"]:
+                files = self.release["required"](target)
+                if target == "windows-x86_64":
+                    files.add("bin/libstdc++-6.dll")
+                if target == "aarch64-apple-darwin":
+                    files.add("lib/libLLVM.dylib")
+                files.add("bsim3v3/model.include")
+                files.add("ihp_sg13g2/psp103/PSP103_module.include")
+                rows = []
+                for name in sorted(files):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(name)
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    key = self.release["pin_name"](name, target)
+                    if name.startswith("bin/") and target != "linux-x86_64":
+                        self.assertTrue(key.startswith(target + "/"))
+                    rows.append(f"{digest}  {key}\n")
+                pins.write_text("".join(rows[1:]))
+                pins.with_name("osdi-release-inputs.sha256").write_text(rows[0])
+                verify(root, target)
+                for name in files:
+                    path = root / name
+                    path.write_text(name + "changed")
+                    with self.assertRaisesRegex(ValueError, "unapproved release input"):
+                        verify(root, target)
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, "missing release inputs"):
+                        verify(root, target)
+                    path.write_text(name)
+                for name in files:
+                    (root / name).unlink()
 
 
 if __name__ == "__main__":

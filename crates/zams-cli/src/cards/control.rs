@@ -198,7 +198,7 @@ impl Directive {
             "control" => Self::Marker,
             "run" => Self::Run,
             "xf" | "pz" | "stb" | "hb" | "pss" | "pac" | "pnoise" | "hbnoise" | "hbac" | "pxf"
-            | "envlp" | "disto" | "soa" | "fft" | "mc" | "dcmatch" | "acmatch" | "tranmatch"
+            | "envlp" | "disto" | "fft" | "mc" | "dcmatch" | "acmatch" | "tranmatch"
             | "stbmatch" | "hbmatch" => Self::Reject,
             // The front end validates all other device and configuration cards.
             _ => Self::Configure,

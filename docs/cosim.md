@@ -54,7 +54,7 @@ and override `rz` on pins that must float. For a Norton driver, set the
 first argument of `norton_thv` to zero to release it. Remove `--no-wave`
 to record waveforms and the event log.
 
-When you specify a DC Norton drive, each initial coefficient must agree with the declared value within `1e-15 + 1e-12 * max(abs(declared), abs(actual))`. Larger differences fail with `COSIM-DC-MISMATCH`. Omitting the DC fields starts the port released.
+Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declared), abs(actual))`. Larger errors give `COSIM-DC-MISMATCH`. Omit DC fields to start released.
 
 ## Pin map
 
@@ -62,10 +62,10 @@ When you specify a DC Norton drive, each initial coefficient must agree with the
 
 | Field | Contract |
 | --- | --- |
-| `schema_version` | Optional integer 1 (default) or 2. Use v2 only with `auto_connect` (even false), nonempty `domains` or v2 settings. Relabeling an ordinary v1 map as v2 is rejected |
+| `schema_version` | Integer 1 (default) or 2. Version 2 requires `auto_connect` (even false), nonempty `domains` or v2 settings |
 | `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
 | `islands`, `instance` | Map island names to map-relative decks with equal stop time. Qualify nodes as `island.node`. Keep differential probes within one island. Instance overrides top scope |
-| `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes`. DUT outputs drive analog, DUT inputs sense analog |
+| `d2a`, `a2d` | Arrays of `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. Outputs drive analog, inputs sense analog |
 | `acmi`, `io`, `inout` | Infer crossings from HDL with `acmi`. Split pads use `out`, `oe`, `in` and `node`. A scalar raw inout wire uses `port` and `node` |
 | `d2a_real`, `a2d_real` | Drive a node using `port` with `r_ohm` or `r_port`, or `g_port` with `j_port`. Sense with `port` and `node`, optionally `ref_node` and `delta_abs` or `delta_rel` |
 | `io_real`, `io_udn` | Real pairs use `v_in` with `v_out` and resistance or `g_out` and `j_out`. Map a `norton_net` using `port` and `node` or `nodes` (up to 256) |
@@ -76,7 +76,7 @@ When you specify a DC Norton drive, each initial coefficient must agree with the
 | `timing_checks` | Array of `name`, `data` and `clock` objects. Set `setup_ps`, `hold_ps` and rising or falling `clock_edge` and `data_edge` |
 | Measurement inputs | `jitter` with `node` and `period_ps`, `adc_spectrum` with `code`, `strobe`, `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
 
-Provide at least one mapped port or measurement. For a manual v1 map with matching ports use the following object.
+Map at least one port or measurement. A manual v1 example follows.
 
 ```json
 {"vdd":"dd","sample_ps":1,"d2a":[{"port":"dac","nodes":["b0","b1"]}],"a2d":[{"port":"cmp","node":"out"}],"probes":["out"]}
@@ -98,18 +98,24 @@ zams cosim load.sp dut.sv --top dut --connect pins.json --ie-report
 
 Expect `auto_connected=1 explicit=2`. Matching ignores case and accepts
 `data[0]` or `data_0` for a bus bit. Map ambiguous names explicitly.
-For a fully manual map, remove `auto_connect` and add
+Auto-connect needs literal bounds even on explicit pins.
+For a manual map, remove `auto_connect` and add
 `{"port":"q","node":"q"}` to `d2a`.
+
+Manual `a2d` and `d2a` maps require literal packed bounds. Replace
+`[W:1]` or `[0:W-1]` with the actual indices to avoid `COSIM-WIDTH`.
+A hidden typedef range assumes `[width-1:0]`.
 
 ## Choose a digital backend
 
-For SystemVerilog, the default `--digital-backend auto` search order is
-`xezim -> icarus`. Zams checks `zams-xezim` beside the CLI, then `xezim`
-on `PATH` (version 0.11.8 or later), then Icarus. A compilation or
-simulation error stops the run. Use `--digital-backend icarus` to pin
-Icarus. For native Norton ports at `--tick 1fs` on Unix, auto-selection
-uses Icarus. See the [Xezim guide](../tools/zams-cosim-xezim/README.md)
-for portable mode.
+For SV, `--digital-backend auto` tries `zams-xezim` beside the CLI,
+then `zams-xezim` and `xezim` on `PATH` (≥0.11.8), then Icarus.
+Compile or simulation errors stop the run. Pin Icarus with
+`--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
+and selects Icarus for native Norton ports. See the
+[Xezim guide](../tools/zams-cosim-xezim/README.md) for portable mode.
+Veryl, Celox and `--digital-backend cmd` use V3 at all ticks regardless of
+`--sync`. Packaged `zams-` runner names take priority on `PATH`.
 
 | Controller | Options for `zams cosim` | Executable |
 | --- | --- | --- |
@@ -120,15 +126,13 @@ for portable mode.
 | SystemVerilog on Verilator | `--sv controller.sv --digital-backend verilator` | `verilator` |
 | Veryl and SystemVerilog | `--veryl core.veryl --sv wrapper.sv` | [celox-cosim](../tools/zams-cosim-celox/README.md) |
 
-For Veryl, you can also pass a local project directory or `Veryl.toml`.
-See the [controller limits](limits.md#external-digital-controllers)
-before choosing a backend.
+Veryl also accepts a directory or `Veryl.toml`.
+See [controller limits](limits.md#external-digital-controllers).
 
-`--digital-backend verilator` is an alias for `--sv-backend verilator`.
-Both build the same native DPI peer
-with Verilator, Make and a C++ compiler. Use `--sv` or `-f` with the default
-`--sync sv`. The alias rejects `--veryl` and `--sync vpi`. To select a
-compiler, pair the new spelling with `--digital-bin PATH`.
+`--digital-backend verilator` aliases `--sv-backend verilator`.
+DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
+with `--sync sv`. The alias rejects `--veryl` and `--sync vpi`.
+Select the compiler with `--digital-bin PATH`.
 
 Verilator DPI uses two-state pins. A literal `1'bz` or `1'bx` can become
 zero before the analog bridge sees it. Use Xezim or Icarus for native
@@ -209,7 +213,7 @@ physical `vdd` and `vss` from the instance and island. Set `domain` if ambiguous
 `ee_supply(en, alpha, R, C)` connects the pad to live rails with conductances
 α/R to VDD and (1−α)/R to VSS for 0 ≤ α ≤ 1. Intermediate fractions draw
 divider current even without a load.
-`ee_abs(en, V, R, C)` injects V/R with conductance 1/R to the return.
+`ee_abs(en, V, R, C)` injects V/R with conductance 1/R to global ground (0), even on split supplies.
 Enabled drivers require R > 0. MNA solves loading and rail currents together.
 The host supplies `pad.V`. Contributions sum in canonical order per coordinate.
 
@@ -385,9 +389,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.18.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.19.0
   with:
-    version: v0.18.0
+    version: v0.19.0
     cosim-runners: 'true'
 ```
 
@@ -400,8 +404,6 @@ archive, leave the option off and build the runners from source.
 
 The [release workflow](../.github/workflows/release.yml) builds the Veryl runner with
 Rust 1.100.0 and `zams-celox-cosim` with Celox `0.17.0` and Rust 1.100.1.
-For a CLI-only release, maintainers can set the repository variable
-`RELEASE_COSIM_RUNNERS` to `false`.
 
 ## Build from source
 

@@ -304,6 +304,10 @@ impl Matrix {
             }
         }
     }
+    pub(crate) fn ldl_residual(&self, x: &[f64], b: &[f64], workers: usize) -> (f64, f64) {
+        let c = self.residual_check(x, b, None, |_, v| v, workers);
+        (c.eta, c.relative())
+    }
     pub fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
         self.residual_check(x, b, None, |_, v| v, 1).eta
     }
@@ -3244,7 +3248,7 @@ where
     )
 }
 
-const INLINE_JOBS: usize = 128;
+pub(crate) const INLINE_JOBS: usize = 128;
 
 #[derive(Clone, Copy)]
 enum Schedule {

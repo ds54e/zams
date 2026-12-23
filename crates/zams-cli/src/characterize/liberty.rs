@@ -16,11 +16,19 @@ struct Arc {
 }
 fn arcs(c: Cell) -> Vec<Arc> {
     if c.sequential() {
-        return vec![Arc {
+        let mut arcs = vec![Arc {
             pin: 1,
             mask: 0,
             positive: true,
         }];
+        if c.name == "LATCH" {
+            arcs.push(Arc {
+                pin: 0,
+                mask: 2,
+                positive: true,
+            });
+        }
+        return arcs;
     }
     let mut arcs = vec![];
     for pin in 0..c.pins.len() {
@@ -196,20 +204,17 @@ fn combinational(b: &mut Bench, j: Job) -> Result<(Trace, Window)> {
     ))
 }
 
-// Data and enable have no output timing arc. Drive data while its
-// input latch is transparent, or enable the low driver of a Hi-Z pad.
+// DFF data and PAD enable have no propagation arc.
 fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakage]) -> Result<f64> {
     let v = b.spec.rails[0];
-    let (t, w, before, after) = if b.cell.sequential() {
-        let latch = b.cell.name == "LATCH";
-        let mask = if latch { 2 } else { 0 };
-        let (inputs, w) = sequential::condition(b, mask | 1, false, b.spec.ramp(slew));
+    let (t, w, before, after) = if b.cell.name == "DFF" {
+        let (inputs, w) = sequential::condition(b, 1, false, b.spec.ramp(slew));
         let t = b.transient(v, &inputs, Fixture::Load(load), w)?;
         (
             t,
             w,
-            lookup(leaks, mask, Some(false)),
-            lookup(leaks, mask | 1, Some(latch)),
+            lookup(leaks, 0, Some(false)),
+            lookup(leaks, 1, Some(false)),
         )
     } else {
         let (t, w) = combinational(
@@ -236,7 +241,8 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
     let s = b.spec;
     let v = s.rails[0];
     let seq = b.cell.sequential();
-    let (t, w) = if seq {
+    let clock_arc = seq && j.arc.pin == 1;
+    let (t, w) = if clock_arc {
         Capture {
             data: j.slew,
             clock: j.slew,
@@ -255,9 +261,9 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
     let cross = |f| crossing(&t.output, v * f, j.rise).ok_or("missing output crossing");
     let delay = cross(0.5)? - w.mid;
     let transition = (cross(s.hi)? - cross(s.lo)?).abs() / s.derate;
-    let input_rise = seq || j.rise == j.arc.positive;
+    let input_rise = clock_arc || j.rise == j.arc.positive;
     let (mut before, mut after) = (j.arc.mask, j.arc.mask | (1 << j.arc.pin));
-    if seq && j.rise {
+    if clock_arc && j.rise {
         before |= 1;
         after |= 1;
     }
@@ -270,7 +276,9 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
         leak += state.rail * dt;
         gate[i] += state.gate[j.arc.pin] * dt;
     };
-    if seq {
+    let initial = lookup(leaks, before, seq.then_some(!j.rise));
+    let final_state = lookup(leaks, after, seq.then_some(j.rise));
+    if clock_arc {
         // The data edge precedes the clock edge by one period.
         let data = 0.75 * w.mid;
         accumulate(
@@ -278,16 +286,35 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
             lookup(leaks, usize::from(!j.rise), Some(!j.rise)),
             data - w.start,
         );
-        accumulate(0, lookup(leaks, before, Some(!j.rise)), w.mid - data);
+        accumulate(0, initial, w.mid - data);
     } else {
-        accumulate(0, lookup(leaks, before, None), w.mid - w.start);
+        accumulate(0, initial, w.mid - w.start);
     }
-    accumulate(
-        1,
-        lookup(leaks, after, seq.then_some(j.rise)),
-        w.stop - w.mid,
-    );
-    let cap = [0, 1].map(|i| (t.charge[i] - gate[i]) / (if input_rise { v / 2. } else { -v / 2. }));
+    accumulate(1, final_state, w.stop - w.mid);
+    // During a linear ramp the conductive current changes continuously.
+    // Each half differs from its endpoint baseline by a triangle of
+    // base ramp/2 and height (I_after - I_before)/2.
+    let correction = (final_state.gate[j.arc.pin] - initial.gate[j.arc.pin]) * s.ramp(j.slew) / 8.;
+    gate[0] += correction;
+    gate[1] -= correction;
+    let cap = [0, 1].map(|i| {
+        let displacement = t.charge[i] - gate[i];
+        // A purely resistive pin can cancel down to the rounding error
+        // of the per-step charge sum. Bound it relative to that sum.
+        let roundoff = t.output.len() as f64 * f64::EPSILON * t.charge[i].abs();
+        if displacement.is_finite() && displacement.abs() <= roundoff {
+            0.
+        } else {
+            displacement / (if input_rise { v / 2. } else { -v / 2. })
+        }
+    });
+    if cap.iter().any(|c| !c.is_finite() || *c < 0.) {
+        return Err(format!(
+            "{} {}: invalid receiver capacitance {cap:?} F",
+            b.cell.name, b.cell.pins[j.arc.pin]
+        )
+        .into());
+    }
     let internal = t.energy - leak - if j.rise { j.load * v * dv } else { 0. };
     let audit = if s.audit {
         let raw = [
@@ -532,10 +559,11 @@ pub fn generate(s: &Spec) -> Result<Report> {
             let halves = [&pts[..pts.len() / 2], &pts[pts.len() / 2..]];
             let condition = when(c, arc.mask, Some(arc.pin));
             let mut attr = format!("related_pin : \"{}\";", c.pins[arc.pin]);
-            if !condition.is_empty() && !c.sequential() {
+            let clock_arc = c.sequential() && arc.pin == 1;
+            if !condition.is_empty() && !clock_arc {
                 write!(attr, " when : \"{condition}\";").unwrap();
             }
-            let sense = if c.sequential() {
+            let sense = if clock_arc {
                 "non_unate"
             } else if arc.positive {
                 "positive_unate"
@@ -543,8 +571,10 @@ pub fn generate(s: &Spec) -> Result<Report> {
                 "negative_unate"
             };
             writeln!(out, "      timing () {{ {attr} timing_sense : {sense};").unwrap();
-            if c.sequential() {
+            if clock_arc {
                 out.push_str("        timing_type : rising_edge;\n");
+            } else if c.name == "LATCH" {
+                out.push_str("        timing_type : combinational;\n");
             }
             for (i, edge) in ["rise", "fall"].into_iter().enumerate() {
                 let grid = halves[i];
@@ -575,7 +605,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
                     cols,
                     grid.iter().map(|p| p.transition * 1e9),
                 );
-                if !c.sequential() || i == 0 {
+                if !clock_arc || i == 0 {
                     for k in 0..2 {
                         table(
                             out,
@@ -620,7 +650,8 @@ pub fn generate(s: &Spec) -> Result<Report> {
             }
             let q = charges[i].iter().sum::<f64>() / charges[i].len() as f64;
             let cap = q / s.rails[0] * 1e12;
-            if !cap.is_finite() || cap <= 0. {
+            // A resistive input with no charge storage has exactly zero capacitance.
+            if !cap.is_finite() || cap < 0. {
                 return Err(format!("{} {pin}: invalid input capacitance {cap} pF", c.name).into());
             }
             if s.audit {

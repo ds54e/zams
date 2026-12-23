@@ -1,3 +1,5 @@
+#[path = "../support/libm.rs"]
+mod libm;
 use zams_solve::{
     parse_netlist, Circuit, CircuitBuilder, Complex64 as Z, Node, PoleZero, Result, Source,
     XfSource, GROUND,
@@ -381,19 +383,25 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
 
 #[test]
 fn first_order_transfers_preserve_schema_v1_rounding() -> Result<()> {
+    // Match the exact schema_v1 rows selected by the CLI contract test.
+    let legacy = cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    )) && libm::legacy_hypot();
+    let (rc_error, all_pass_error) = if legacy {
+        (3.405024333224138e-16, 1.831026719408895e-15)
+    } else {
+        (4.386171382934437e-16, 1.8310267194088946e-15)
+    };
     for (deck, expected) in [
         (
             "Vin in 0 1\nR1 in out 1k\nC1 out 0 1u",
-            vec![
-                -1000.0000000000002,
-                0.,
-                999.9999999999998,
-                4.386171382934437e-16,
-            ],
+            vec![-1000.0000000000002, 0., 999.9999999999998, rc_error],
         ),
         (
             "Vin in 0 1\nR1 in a 1k\nC1 a 0 1n\nE1 out in a in 2",
-            vec![-1e6, 0., 999999.9999999999, 0., -1., 1.8310267194088946e-15],
+            vec![-1e6, 0., 999999.9999999999, 0., -1., all_pass_error],
         ),
     ] {
         let c = parse_netlist(deck)?;

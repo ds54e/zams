@@ -14,6 +14,15 @@ module zams_cosim_harness(input bit [1:0] request, output bit changed);
     assign changed = @WATCH@ != previous;
     bit checked;
 
+    // Prime the real carriers before the first idle eval settles the DUT.
+    // The normal OPEN below consumes the same frame for the logic inputs.
+    initial if (@EARLY_REAL@) begin
+        frame = zams_open(0);
+        if ($sscanf(frame, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
+            $fatal(1, "invalid DPI sense frame");
+        @REAL_DELIVER@
+    end
+
     // Resume in the active region so a coincident clock NBA sees the reply.
     // DRIVE runs in a separate eval after all same-time NBAs have settled.
     initial forever begin
@@ -24,7 +33,7 @@ module zams_cosim_harness(input bit [1:0] request, output bit changed);
                 @CHECK_WIDTHS@
                 checked = 1;
             end
-            frame = zams_open(zams_tick($time));
+            if (!@EARLY_REAL@ || $time != 0) frame = zams_open(zams_tick($time));
             // Reject four-state inputs before Verilator coerces them to zero.
             for (int i = 0; i < $bits(reply); i++)
                 if (frame[i] != "0" && frame[i] != "1")

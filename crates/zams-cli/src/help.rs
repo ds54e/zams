@@ -268,9 +268,9 @@ pub fn unknown(input: &str) -> String {
 }
 
 pub const INSTALL: &str =
-    "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
+    "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
-Use --offline with a digest to reuse the archive cache without downloading.";
+Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.";

@@ -191,7 +191,9 @@ pub(super) fn program(
             "COSIM-RUNNER-MISSING: cmd backend requires --digital-bin PATH or ZAMS_DIGITAL_BIN"
         }
     })?;
-    Ok(sibling(name).unwrap_or_else(|| env_compat::executable_path(name)))
+    Ok(sibling(name)
+        .or_else(|| companion(name).and_then(on_path))
+        .unwrap_or_else(|| env_compat::executable_path(name)))
 }
 
 fn executable(path: &Path) -> bool {
@@ -208,15 +210,18 @@ fn executable(path: &Path) -> bool {
     metadata.is_file()
 }
 
-fn sibling(name: &str) -> Option<PathBuf> {
-    let companion = match name {
+fn companion(name: &str) -> Option<&'static str> {
+    match name {
         "veryl-cosim" => Some("zams-veryl-cosim"),
         "celox-cosim" => Some("zams-celox-cosim"),
         "xezim" => Some("zams-xezim"),
         _ => None,
-    };
+    }
+}
+
+fn sibling(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    companion
+    companion(name)
         .into_iter()
         .chain((name != "xezim").then_some(name))
         .map(|candidate| exe.with_file_name(env_compat::executable_path(candidate)))
@@ -291,13 +296,23 @@ pub(super) fn auto_controller(
     backend: &str,
     name: &str,
 ) -> Result<PathBuf> {
-    let program=sibling(name).or_else(||on_path(name)).ok_or_else(||format!("COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put {name} on PATH",std::env::consts::OS))?;
+    let program = sibling(name)
+        .or_else(|| companion(name).and_then(on_path))
+        .or_else(|| on_path(name))
+        .ok_or_else(|| format!(
+            "COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put zams-{name} or {name} on PATH",
+            std::env::consts::OS
+        ))?;
     report_selection(flags, &format!("{backend} (protocol v3)"))?;
     Ok(program)
 }
 
 fn discover_xezim() -> Option<(DigitalBackend, String)> {
-    for bin in sibling("xezim").into_iter().chain(on_path("xezim")) {
+    for bin in sibling("xezim")
+        .into_iter()
+        .chain(on_path("zams-xezim"))
+        .chain(on_path("xezim"))
+    {
         if let Some((major, minor, patch)) = xezim_version(&bin).filter(|v| *v >= (0, 11, 8)) {
             return Some((
                 DigitalBackend::Xezim(bin),
