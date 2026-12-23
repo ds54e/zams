@@ -40,6 +40,28 @@ impl Boundary {
         })
     }
 
+    // A flat real RF termination acts as a differential conductance on
+    // perturbations. The open DC bias was already enforced by the HB solve.
+    // Individual harmonic reflections do not specify a broadband tangent.
+    pub(super) fn stamp_incremental(self, g: &mut Matrix, gamma: &[Z]) -> Result<()> {
+        let r = gamma[0];
+        if r.im != 0. || r.re == -1. || gamma.iter().any(|&v| v != r) {
+            return Err(error("load-pull tuner has no broadband conductance model"));
+        }
+        let y = (1. - r.re) / (1. + r.re) / self.z0;
+        if !y.is_finite() {
+            return Err(error("unrepresentable incremental load conductance"));
+        }
+        for (row, sign) in self.kcl.into_iter().zip([1., -1.]) {
+            for (col, polarity) in self.nodes.into_iter().zip([1., -1.]) {
+                if row != GROUND && col != GROUND {
+                    g.add(row.0, col.0, y * sign * polarity);
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The voltage and current coefficients never vanish together on the disk.
     // Scale the whole row by a positive real constant before stamping.
     fn stamp(self, terms: &mut Vec<WaveTerm>, gamma: Option<Z>) {
@@ -181,6 +203,9 @@ impl Circuit {
     ///
     /// At full drive, nonlinear solves continue radially from a matched load to
     /// the requested point on the closed Smith disk, warm-starting each step.
+    /// For stability, a flat real RF load is treated as a conductance. Complex
+    /// or harmonic-dependent loads have no unique time-domain realization and
+    /// leave stability unknown for circuits with storage.
     pub fn harmonic_balance_load_pull(
         &self,
         f0: f64,
@@ -230,12 +255,14 @@ impl Circuit {
         driven.restore_open_bias(&mut x[0]);
         driven.verify(&x)?;
         let load_current = x.iter_mut().map(|block| block.pop().unwrap()).collect();
+        let orbit = HarmonicBalance {
+            frequency_hz: f0,
+            harmonics: x,
+            fft_size: driven.system.n,
+        };
+        stability::loaded(self, &orbit, &driven.system.workers[0], load, gamma)?;
         Ok(LoadPullPoint {
-            orbit: HarmonicBalance {
-                frequency_hz: f0,
-                harmonics: x,
-                fft_size: driven.system.n,
-            },
+            orbit,
             load_current,
         })
     }

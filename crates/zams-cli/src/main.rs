@@ -207,9 +207,15 @@ fn dispatch(args: Vec<String>) -> Result<()> {
             )?;
             Ok(())
         }
-        Some("pdk") if args.as_slice() == ["--help"] => {
-            writeln!(io::stdout(),
-                "Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]\n{}",
+        Some("pdk") if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") => {
+            writeln!(
+                io::stdout(),
+                "Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
+       zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
+       zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
+       zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
+       zams pdk inspect --osdi FILE [--format csv|json | --json]
+{}",
                 help::INSTALL
             )?;
             Ok(())

@@ -83,6 +83,7 @@ pub fn usage() -> String {
 Usage: zams <deck.sp> [--json] [-o FILE]
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
+Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   -h, --help     Show help
   -V, --version  Print the Zams version
@@ -225,6 +226,8 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--noise-flicker"
                 | "--uic"
                 | "--autonomous"
+                | "--poincare"
+                | "--power-breakdown"
                 | "--cross-check"
                 | "--verify-ngspice"
                 | "--live"

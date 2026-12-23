@@ -248,14 +248,13 @@ fn periodic_stb_checks_the_mna_dimension_before_starting_the_orbit() {
         records(&success(bench.output(&deck, "stb", &flags)), MODE).count(),
         64
     );
-    // This 65th unknown would also prevent a consistent operating point.
-    deck.push_str("Vconflict p n 1\n");
+    deck.push_str("R61 extra61 0 1k\n");
     let out = bench.output(&deck, "stb", &flags);
-    assert!(!out.status.success() && out.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("at most 64 MNA unknowns"),
+        String::from_utf8_lossy(&out.stderr).contains("complete=false"),
         "{out:?}"
     );
+    assert_eq!(records(&success(out), MODE).count(), 8);
 }
 
 #[test]

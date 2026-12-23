@@ -10,10 +10,11 @@ pub(crate) use hb::continue_from;
 #[cfg(test)]
 pub(crate) use hb::fft;
 pub use hb::{
-    AutoHb, EnvelopeOptions, EnvelopeTrace, EnvelopeWork, HarmonicBalance, HbAdjoint,
-    HbCrossNoisePoint, HbInputDiagnostic, HbMismatch, HbMismatchParameter, HbMismatchPoint,
-    HbNewtonDiagnostic, HbNewtonFailure, HbNoisePoint, HbPhaseNoisePoint, HbSpBand, HbSpFullPoint,
-    HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint, QpHarmonicBalance, QpLattice, QpOptions,
+    qp_zero_drive_iip3, AutoHb, CertifiedQp, EnvelopeOptions, EnvelopeTrace, EnvelopeWork,
+    HarmonicBalance, HbAdjoint, HbCrossNoisePoint, HbInputDiagnostic, HbMismatch,
+    HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePoint,
+    HbPacPlan, HbPacStats, HbPhaseNoisePoint, HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint,
+    QpHarmonicBalance, QpLattice, QpOptions,
 };
 #[path = "lti.rs"]
 mod lti;
@@ -77,6 +78,7 @@ mod dc;
 #[path = "osdi.rs"]
 mod osdi;
 mod thermal;
+pub mod energy;
 pub use crate::tral::{TralArenaStats, TralConfig, TralStats};
 use crate::{
     api::{AmsValue, Coupling},
@@ -579,6 +581,7 @@ enum DiodeInstance {
 
 #[derive(Clone, Debug)]
 struct Diode {
+    charge_device: Option<usize>,
     kf: f64,
     af: f64,
     series_resistor: Option<usize>,
@@ -1863,6 +1866,14 @@ impl CircuitBuilder {
         self.q.push((b, b, -l));
         b
     }
+    /// Bind an elaborated linear flux law to an ordinary winding.
+    pub fn named_inductor(&mut self, name: &str, p: Node, n: Node, l: f64) -> Result<Node> {
+        let key = self.available_source_name(name)?;
+        let branch = self.inductor(p, n, l);
+        self.branches.insert(key, branch);
+        Ok(branch)
+    }
+
     /// Bind a K card to two inductor branches. Keep the existing flux
     /// callback and charge summation order for bit-exact transient replay.
     pub fn mutual_inductance(
@@ -2362,6 +2373,7 @@ impl CircuitBuilder {
             (p, None)
         };
         self.diode_gmin(p, n, cap.tt);
+        let charge_device = cap.enabled().then_some(self.devices.len());
         if cap.enabled() {
             self.register_diode_charge(DiodeCharge {
                 level_one,
@@ -2376,6 +2388,7 @@ impl CircuitBuilder {
         self.diode_instances
             .push(DiodeInstance::Standard(self.diodes.len()));
         self.diodes.push(Diode {
+            charge_device,
             kf,
             af: model.af,
             p,
@@ -10879,6 +10892,32 @@ impl Circuit {
         Some(nodes)
     }
 
+    // Row sums for the linear capacitor Laplacian. Summing the assembled
+    // matrix instead would lose a small ground return on a large plate.
+    pub(crate) fn capacitor_shunts(&self) -> Vec<Option<f64>> {
+        let core = &self.core;
+        let mut shunts = vec![None; core.init.len()];
+        if core.has_negative_capacitance || !core.shorts.is_empty() {
+            return shunts;
+        }
+        for &(a, b, cap) in &core.capacitors {
+            for (p, n) in [(a, b), (b, a)] {
+                if p != GROUND
+                    && core.q.kind[p.0] == StorageKind::Linear
+                    && !core.native_storage[p.0]
+                    && !core.q.diffusion_rows[p.0]
+                    && !core.current_rows[p.0]
+                {
+                    let shunt = shunts[p.0].get_or_insert(0.);
+                    if n == GROUND {
+                        *shunt += cap;
+                    }
+                }
+            }
+        }
+        shunts
+    }
+
     pub(crate) fn floating_charge_groups(&self) -> &[Vec<usize>] {
         &self.core.groups
     }
@@ -12652,23 +12691,6 @@ impl Circuit {
                 .any(|(_, _, s)| !matches!(s, Source::Dc(_)))
                 || self.core.devices.iter().any(|d| !d.0.is_time_invariant())
                 || self.next_drive_break(time).is_some())
-    }
-
-    // Independent piecewise-linear sources fix the terminal voltage at
-    // every corner. A behavioral source may also have a constant KVL offset,
-    // so only exempt DC rows registered as independent sources.
-    pub(crate) fn prescribed_voltage(&self, p: Node, n: Node) -> bool {
-        self.core.kvl.iter().any(|law| {
-            let Some(i) = law.source else { return false };
-            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
-            law.control_term.is_none()
-                && ((p, n) == (a, b) || (p, n) == (b, a))
-                && match self.core.sources[i].2 {
-                    Source::Dc(_) => self.core.named_sources.values().any(|s| s.index == i),
-                    Source::Pwl(_) | Source::RepeatingPwl(_) | Source::Pulse(_) => true,
-                    Source::Analytic(_) => false,
-                }
-        })
     }
 
     /// Absolute rail bound for a ground-referenced voltage starting from DC.

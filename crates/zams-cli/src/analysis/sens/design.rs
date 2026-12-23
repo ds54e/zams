@@ -622,22 +622,35 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
     if flags.get("--format").is_some_and(|s| s != "json") {
         return Err("design output requires json".into());
     }
-    let req = Request {
+    let mut req = Request {
         path,
         flags,
         workers: super::super::threads(flags)?,
         analysis: flags.get("--analysis").map_or("dc", String::as_str),
-        probes: flags
-            .get("--probe")
-            .ok_or("expected --probe")?
-            .split(';')
-            .map(str::trim)
-            .collect(),
+        probes: Vec::new(),
     };
     let values_only = flags.contains_key("--values");
 
     let start = Instant::now();
     let deck = req.load(None)?;
+    let inherited;
+    let probe = if let Some(probe) = flags.get("--probe") {
+        probe
+    } else if req.analysis == "noise" {
+        let (p, n) = &deck
+            .noise
+            .as_ref()
+            .ok_or("expected .noise or --probe")?
+            .output;
+        inherited = crate::rf::voltage_label([p.clone(), n.clone()]);
+        &inherited
+    } else {
+        return Err("expected --probe".into());
+    };
+    req.probes = probe.split(';').map(str::trim).collect();
+    if req.analysis == "tran" && deck.soa.iter().any(|m| m.assertion) {
+        eprintln!("warning: sens --design skips .assert checks. Run sim --soa to enforce limits.");
+    }
     work.nanos[0] = start.elapsed().as_nanos();
     let mut variables = Vec::new();
     let mut keys = BTreeSet::new();

@@ -1,8 +1,8 @@
 //! Two independent source phases on a rectangular collocation torus.
 use super::{
     add_waves, fft, is_fatal_osdi_error, phase, resize_rows, sample_grid, Blocks, Circuit, DcTerms,
-    HbDevices, HbInputDiagnostic, HbNewton, Jacobian, NewtonSample, PhaseGrid, SampleMode,
-    Simulator, Spectrum, TransformBuffers, WaveTerm, Z,
+    HbDevices, HbInputDiagnostic, Jacobian, NewtonSample, PhaseGrid, SampleMode, Simulator,
+    Spectrum, TransformBuffers, WaveTerm, Z,
 };
 use crate::circuit::{finite_sample, EvalMode, FlowRequest};
 #[cfg(test)]
@@ -10,6 +10,14 @@ use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Node, Result};
 use std::f64::consts::TAU;
 
+#[path = "qp_certificate.rs"]
+mod certificate;
+#[path = "qp_fft.rs"]
+mod mixed;
+pub use certificate::{qp_zero_drive_iip3, CertifiedQp};
+#[path = "qp_linear.rs"]
+mod linear;
+use linear::Stamps;
 #[path = "qp_conversion.rs"]
 mod conversion;
 #[path = "qp_limits.rs"]
@@ -102,8 +110,10 @@ impl QpHarmonicBalance {
 }
 
 #[derive(Clone)]
-struct Torus {
-    size: [usize; 2],
+pub(super) struct Torus {
+    workers: usize,
+    refined: bool,
+    pub(super) size: [usize; 2],
     indices: Vec<(i32, i32)>,
     omega: Vec<f64>,
 }
@@ -160,6 +170,8 @@ impl Torus {
         }
         Ok(Self {
             size,
+            workers: 1,
+            refined: false,
             indices,
             omega,
         })
@@ -167,11 +179,15 @@ impl Torus {
 
     fn verification_grid(&self) -> Self {
         let mut grid = self.clone();
-        grid.size = verification_size(self.size);
+        grid.size = if self.refined {
+            mixed::smooth_size(self.size)
+        } else {
+            verification_size(self.size)
+        };
         grid
     }
 
-    fn rotation(&self, (a, b): (i32, i32)) -> Z {
+    pub(super) fn rotation(&self, (a, b): (i32, i32)) -> Z {
         let [n1, n2] = self.size;
         phase(
             TAU * (f64::from(a) * std::f64::consts::FRAC_1_SQRT_2 / n1 as f64
@@ -181,33 +197,46 @@ impl Torus {
 
     // The second phase is contiguous. Transform complete rows followed by
     // complete columns in a fixed order for both synthesis and analysis.
-    fn transform(&self, bins: &mut [Z], synthesis: bool) {
+    pub(super) fn transform(&self, bins: &mut [Z], synthesis: bool) {
         self.transform_into(bins, synthesis, &mut Vec::new());
     }
 
     fn transform_into(&self, bins: &mut [Z], synthesis: bool, col: &mut Vec<Z>) {
         let [n1, n2] = self.size;
+        let odd = |n: usize| {
+            (self.refined && !n.is_power_of_two()).then(|| mixed::OddFft::new(n, synthesis))
+        };
+        let mut rows = odd(n2);
+        let mut cols = odd(n1);
         for row in bins.chunks_exact_mut(n2) {
-            fft(row, synthesis);
+            if let Some(plan) = &mut rows {
+                plan.apply(row);
+            } else {
+                fft(row, synthesis);
+            }
         }
         col.resize(n1, Z::default());
         for j in 0..n2 {
             for (v, row) in col.iter_mut().zip(bins.chunks_exact(n2)) {
                 *v = row[j];
             }
-            fft(col, synthesis);
+            if let Some(plan) = &mut cols {
+                plan.apply(col);
+            } else {
+                fft(col, synthesis);
+            }
             for (row, &v) in bins.chunks_exact_mut(n2).zip(col.iter()) {
                 row[j] = v;
             }
         }
     }
 
-    fn slot(&self, a: i32, b: i32) -> usize {
+    pub(super) fn slot(&self, a: i32, b: i32) -> usize {
         let [n1, n2] = self.size;
         a.rem_euclid(n1 as i32) as usize * n2 + b.rem_euclid(n2 as i32) as usize
     }
 
-    fn synthesize(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
+    pub(super) fn synthesize(&self, x: &[Vec<Z>]) -> Vec<Vec<f64>> {
         let mut states = self.synthesize_ac(x);
         Self::add_bias(&mut states, &x[0]);
         states
@@ -230,19 +259,26 @@ impl Torus {
     fn synthesize_ac_into(&self, x: &[Vec<Z>], grid: &mut PhaseGrid) {
         let count = self.size.iter().product();
         resize_rows(&mut grid.states, count, x[0].len());
-        let bins = &mut grid.bins.f;
-        bins.resize(count, Z::default());
-        for row in 0..x[0].len() {
-            bins.fill(Z::default());
-            for (&(a, b), block) in self.indices[1..].iter().zip(&x[1..]) {
-                bins[self.slot(a, b)] = block[row];
-                bins[self.slot(-a, -b)] = block[row].conj();
-            }
-            self.transform_into(bins, true, &mut grid.bins.column);
-            for (sample, v) in grid.states.iter_mut().zip(bins.iter()) {
-                sample[row] = v.re;
-            }
-        }
+        let mut tile = super::pac::GridTransform::new(self.workers);
+        tile.run(
+            x[0].len(),
+            count,
+            |row, bins| {
+                bins.fill(Z::default());
+                for (&(a, b), block) in self.indices[1..].iter().zip(&x[1..]) {
+                    bins[self.slot(a, b)] = block[row];
+                    bins[self.slot(-a, -b)] = block[row].conj();
+                }
+                self.transform_into(bins, true, &mut Vec::new());
+                Ok(())
+            },
+            |row, bins, ()| {
+                for (sample, v) in grid.states.iter_mut().zip(bins) {
+                    sample[row] = v.re;
+                }
+            },
+        )
+        .expect("bounded QP synthesis tile");
     }
 
     // Hold the other phase fixed. A mixed sideband is also a resolved
@@ -301,13 +337,42 @@ impl Torus {
         r: &mut Spectrum,
     ) {
         resize_rows(r, self.indices.len(), flow[0].len());
-        for row in 0..flow[0].len() {
-            self.row_spectra(row, flow, charge, bins);
-            for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
-                let slot = self.slot(a, b);
-                block[row] = bins.f[slot] + Z::new(0., w) * bins.q[slot];
+        if self.workers == 1 {
+            for row in 0..flow[0].len() {
+                self.row_spectra(row, flow, charge, bins);
+                for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
+                    let slot = self.slot(a, b);
+                    block[row] = bins.f[slot] + Z::new(0., w) * bins.q[slot];
+                }
             }
+            return;
         }
+        let count = flow.len();
+        let mut tile = super::pac::GridTransform::new(self.workers);
+        tile.run(
+            flow[0].len(),
+            2 * count,
+            |row, storage| {
+                let (f, q) = storage.split_at_mut(count);
+                for (z, s) in f.iter_mut().zip(flow) {
+                    *z = Z::new(s[row], 0.);
+                }
+                for (z, s) in q.iter_mut().zip(charge) {
+                    *z = Z::new(s[row] - charge[0][row], 0.);
+                }
+                self.transform(f, false);
+                self.transform(q, false);
+                Ok(())
+            },
+            |row, storage, ()| {
+                let (f, q) = storage.split_at(count);
+                for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
+                    let slot = self.slot(a, b);
+                    block[row] = f[slot] + Z::new(0., w) * q[slot];
+                }
+            },
+        )
+        .expect("bounded QP analysis tile");
     }
 }
 
@@ -378,18 +443,18 @@ struct QpSystem {
 struct Samples {
     flow: Vec<Vec<f64>>,
     charge: Vec<Vec<f64>>,
-    jacobians: Vec<Jacobian>,
+    jacobians: Stamps,
     peak_f: Vec<f64>,
     peak_q: Vec<f64>,
     ac_scale: Vec<f64>,
 }
 
 impl Samples {
-    fn new(dim: usize) -> Self {
+    fn new(dim: usize, jacobians: Stamps) -> Self {
         Self {
             flow: Vec::new(),
             charge: Vec::new(),
-            jacobians: Vec::new(),
+            jacobians,
             peak_f: vec![0.; dim],
             peak_q: vec![0.; dim],
             ac_scale: vec![0.; dim],
@@ -460,7 +525,7 @@ impl Samples {
                 }
             }
             if mode == SampleMode::Newton {
-                self.jacobians.push((g, c));
+                self.jacobians.push(&g, &c)?;
             }
         }
         self.flow.push(f);
@@ -471,7 +536,7 @@ impl Samples {
     fn append(&mut self, mut other: Self) {
         self.flow.append(&mut other.flow);
         self.charge.append(&mut other.charge);
-        self.jacobians.append(&mut other.jacobians);
+        self.jacobians.append(other.jacobians);
         for (a, b) in [
             (&mut self.peak_f, other.peak_f),
             (&mut self.peak_q, other.peak_q),
@@ -500,7 +565,14 @@ impl QpSystem {
         let batches = sample_grid(
             &self.workers,
             states,
-            Samples::new(states[0].len()),
+            Samples::new(
+                states[0].len(),
+                if mode == SampleMode::Newton {
+                    Stamps::new(&self.dc_jacobian)
+                } else {
+                    Stamps::default()
+                },
+            ),
             |circuit, state, batch| batch.push(circuit, state, &bias, mode, ac),
         )?;
         let mut batches = batches.into_iter();
@@ -695,16 +767,14 @@ impl QpSystem {
     }
 }
 
-impl HbNewton for QpSystem {
-    type Gain = [f64; 2];
-
+impl QpSystem {
     fn newton_sample(
         &self,
         x: &[Vec<Z>],
-        gain: Self::Gain,
+        gain: [f64; 2],
         mode: SampleMode,
         grid: &mut PhaseGrid,
-    ) -> Result<NewtonSample> {
+    ) -> Result<NewtonSample<Stamps>> {
         self.grid.synthesize_ac_into(x, grid);
         let samples = self.sample(&grid.states, &x[0], mode, None)?;
         let mut residual = Spectrum::new();
@@ -760,21 +830,16 @@ impl HbNewton for QpSystem {
         })
     }
 
-    fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
-        self.preconditioner
-            .factor(blocks, self.workers.len(), &self.grid, jacobians)
-    }
-
     fn product_into(
         &self,
         x: &[Vec<Z>],
-        jacobians: &[Jacobian],
+        jacobians: &Stamps,
         grid: &mut PhaseGrid,
         r: &mut Spectrum,
     ) {
         self.grid.synthesize_ac_into(x, grid);
         Torus::add_bias(&mut grid.states, &x[0]);
-        grid.multiply(jacobians);
+        jacobians.multiply(grid, self.workers.len());
         self.grid
             .balance_into(&grid.flow, &grid.charge, &mut grid.bins, r);
         for (i, block) in r.iter_mut().enumerate().skip(1) {
@@ -796,6 +861,36 @@ impl HbNewton for QpSystem {
 }
 
 impl Circuit {
+    fn check_qp_band(&self, grid: &Torus, [f1, f2]: [f64; 2]) -> Result<()> {
+        self.check_qp_bins(
+            grid.indices
+                .iter()
+                .map(|&(a, b)| ((a, b), f64::from(a).mul_add(f1, f64::from(b) * f2))),
+        )
+    }
+
+    pub(super) fn check_qp_bins(
+        &self,
+        bins: impl Iterator<Item = ((i32, i32), f64)>,
+    ) -> Result<()> {
+        if let Some(band) = self
+            .channels
+            .iter()
+            .filter_map(|channel| channel.measured_through())
+            .reduce(f64::min)
+        {
+            for ((a, b), frequency) in bins {
+                let hz = frequency.abs();
+                if hz > band {
+                    return Err(HbInputDiagnostic::OutsideFitBand.error(format!(
+                        "QP bin ({a},{b}) at {hz} Hz exceeds fitted Touchstone band {band} Hz"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Solve projected F + dQ/dt = 0 on two independent source phases.
     /// SIN and periodic PULSE sources may drive either axis. The pulse
     /// spectrum is projected through the retained order on that axis.
@@ -847,6 +942,19 @@ impl Circuit {
                 (grid, samples)
             }
         };
+        let orbit = self.solve_on_grid([f1, f2], lattice, grid, worker_limit)?;
+        super::stability::driven_qp(self, &orbit)?;
+        Ok(orbit)
+    }
+
+    fn solve_on_grid(
+        &self,
+        [f1, f2]: [f64; 2],
+        lattice: QpLattice,
+        mut grid: Torus,
+        worker_limit: usize,
+    ) -> Result<QpHarmonicBalance> {
+        self.check_qp_band(&grid, [f1, f2])?;
         let (bias, tones) = self.hb_drives([f1, f2], lattice.orders())?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let mut drive = vec![Vec::new(); grid.indices.len()];
@@ -880,11 +988,13 @@ impl Circuit {
         for &i in &devices.nonlinear_inputs {
             offset[i] = 0.;
         }
+        let workers = circuit.into_phase_workers(worker_limit)?;
+        grid.workers = workers.len();
         let system = QpSystem {
             offset,
             dc_jacobian: jacobian,
             devices,
-            workers: circuit.into_phase_workers(worker_limit)?,
+            workers,
             grid,
             drive,
             preconditioner,
@@ -892,7 +1002,12 @@ impl Circuit {
         if nonlinear {
             x = system.solve_nonlinear(x, &mut blocks)?;
         } else {
-            system.factor(&mut blocks, std::slice::from_ref(&system.dc_jacobian))?;
+            system.preconditioner.factor(
+                &mut blocks,
+                system.workers.len(),
+                &system.grid,
+                std::slice::from_ref(&system.dc_jacobian),
+            )?;
             // DC is already solved at bias. Leave its signed coordinates intact.
             x[1..].clone_from_slice(&system.drive[1..]);
             blocks.solve_bands(1, &mut x[1..], &mut Vec::new(), super::Operator::Forward);

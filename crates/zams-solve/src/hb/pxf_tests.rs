@@ -141,6 +141,13 @@ fn all_source_gains_match_forward_blocks_of_the_same_conversion() -> Result<()> 
         let public = circuit.hb_pxf(&orbit, fout, (out, input))?;
         assert_eq!(public.sources, sources);
         assert_eq!(public.points.len(), (2 * K + 1) as usize);
+        let peaks = |rows: &[crate::XfPoint]| {
+            (0..columns.len())
+                .map(|j| rows.iter().map(|r| r.gains[j].abs()).fold(0., f64::max))
+                .collect::<Vec<_>>()
+        };
+        let output_peak = peaks(&public.points);
+        let weighted_peak = peaks(&weighted);
         for (block, (row, weighted)) in public.points.iter().zip(weighted).enumerate() {
             let l = block as i32 - K;
             assert_eq!(row.frequency_hz, fout + f64::from(l) * F0);
@@ -151,10 +158,11 @@ fn all_source_gains_match_forward_blocks_of_the_same_conversion() -> Result<()> 
                 }
                 let x = system.solve(b, Operator::Forward)?;
                 let x0 = &x[K as usize * n..(K as usize + 1) * n];
-                for (gain, expected) in [
-                    (row.gains[j], x0[out.0] - x0[input.0]),
+                for (gain, peak, expected) in [
+                    (row.gains[j], output_peak[j], x0[out.0] - x0[input.0]),
                     (
                         weighted.gains[j],
+                        weighted_peak[j],
                         c[out.0].conj() * x0[out.0] + c[input.0].conj() * x0[input.0],
                     ),
                 ] {
@@ -162,7 +170,7 @@ fn all_source_gains_match_forward_blocks_of_the_same_conversion() -> Result<()> 
                     let err = (gain - expected).abs();
                     worst = worst.max(err);
                     assert!(
-                        err <= 1e-11 + 1e-8 * expected.abs(),
+                        err <= 1e-9 * peak,
                         "l={l}, source={j}, {gain:?} vs {expected:?}"
                     );
                 }

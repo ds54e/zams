@@ -257,6 +257,14 @@ impl Mos1 {
             builder.aux_unknown(),
             builder.aux_unknown(),
         ];
+        // Each auxiliary charge is Cox*W*L*(Vg - Vpin). Near a rail
+        // the difference may be tiny while both operands have volt-scale
+        // roundoff. Allow a few ulps for the Newton updates and the
+        // nonuniform divided differences, even at zero stored charge.
+        let roundoff = 32. * f64::EPSILON * model.cox * model.w * model.l * model.multiplier;
+        for &row in &nodes[4..] {
+            builder.charge_atol(row, roundoff);
+        }
         let gate = builder.register_meyer(MeyerGate {
             nodes,
             model,

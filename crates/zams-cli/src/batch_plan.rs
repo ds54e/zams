@@ -196,7 +196,11 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return report.failure(failure, &detail, json, &mut out);
     }
     if let Err(e) = publish(&mut plots, &opts, &report, &plan.inputs, &plan.text) {
-        return report.failure(Failure::Output, &e, json, &mut out);
+        let detail = match &opts.output {
+            Some((_, path)) => format!("failed to write '{}': {e}", path.display()),
+            None => e.to_string(),
+        };
+        return report.failure(Failure::Output, &detail, json, &mut out);
     }
     if json {
         writeln!(out, "{}", report.json())?;

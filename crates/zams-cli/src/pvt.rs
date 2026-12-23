@@ -14,7 +14,7 @@ const HELP: &str =
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
 {corner} in flag values and deck paths expands to the corner name.
-For sim and pss, --threads (1..20) controls solver workers per job.
+For sim and pss, --threads (1..256) controls solver workers per job.
 For mc, --threads controls independent trials. See zams pvt mc --help.
 For rare failures add --high-sigma and --spec. Use --scaled-sigma for extrapolation only.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source

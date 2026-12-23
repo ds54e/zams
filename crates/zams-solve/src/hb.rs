@@ -1,10 +1,10 @@
 //! Alternating frequency/time harmonic balance for F + dQ/dt = 0.
-use std::io::Write as _;
 use super::{is_fatal_osdi_error, Circuit, DcTerms, LineHistory, Source, GROUND};
 use crate::floquet::{gmres, GmresWorkspace};
 use crate::linear::{parallel, Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, PatternMap, SparseLuBackend};
 use crate::{error, Complex64 as Z, Config, Result, Simulator};
+use std::io::Write as _;
 use std::{f64::consts::TAU, sync::Arc};
 
 #[path = "hb/drive.rs"]
@@ -40,6 +40,7 @@ mod ppv;
 pub use ppv::HbAdjoint;
 #[path = "hb/pac.rs"]
 mod pac;
+pub use pac::{HbPacPlan, HbPacStats};
 #[path = "hb/pnoise.rs"]
 mod pnoise;
 #[path = "hb/qp.rs"]
@@ -53,7 +54,7 @@ mod stability;
 mod tangent;
 pub use pnoise::{HbCrossNoisePoint, HbNoisePoint, HbPhaseNoisePoint};
 pub(super) use ppv::AdjointCache;
-pub use qp::{QpHarmonicBalance, QpLattice, QpOptions};
+pub use qp::{qp_zero_drive_iip3, CertifiedQp, QpHarmonicBalance, QpLattice, QpOptions};
 pub(super) use stability::Certificate;
 
 const MAX_HARMONICS: usize = 31;
@@ -77,6 +78,13 @@ pub enum HbInputDiagnostic {
     InvalidOversampling,
     SampleLimit,
     EmptyExcitation,
+    NoiseSingularity,
+    ToneCount,
+    OutsideFitBand,
+    StabilityUndecidable,
+    InvalidCertificate,
+    Im3Drift,
+    UnresolvedIm3,
 }
 
 impl HbInputDiagnostic {
@@ -95,6 +103,13 @@ impl HbInputDiagnostic {
             "InvalidHarmonics" => Some(Self::InvalidHarmonics),
             "InvalidOversampling" => Some(Self::InvalidOversampling),
             "SampleLimit" => Some(Self::SampleLimit),
+            "UnresolvedIm3" => Some(Self::UnresolvedIm3),
+            "Im3Drift" => Some(Self::Im3Drift),
+            "InvalidCertificate" => Some(Self::InvalidCertificate),
+            "StabilityUndecidable" => Some(Self::StabilityUndecidable),
+            "OutsideFitBand" => Some(Self::OutsideFitBand),
+            "ToneCount" => Some(Self::ToneCount),
+            "NoiseSingularity" => Some(Self::NoiseSingularity),
             "EmptyExcitation" => Some(Self::EmptyExcitation),
             _ => None,
         }
@@ -588,6 +603,8 @@ impl Circuit {
     /// on a denser grid using the DC scale for DC and each row's largest
     /// retained AC scale for AC (relative tolerance 1e-6). Warn if a retained
     /// harmonic exceeds that tolerance on its own scale.
+    /// Reject demonstrated Floquet growth. An inconclusive stability check
+    /// leaves the spectrum available with a `stability: UNKNOWN` warning.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
         self.harmonic_balance_counted(f0, k).map(|v| v.0)
     }
@@ -618,14 +635,8 @@ impl Circuit {
     ) -> Result<(HarmonicBalance, usize)> {
         let (driven, seed) = self.driven_hb_with_oversampling(f0, k, oversampling, unsupported)?;
         let (harmonics, steps) = driven.stationary_counted(seed)?;
-        Ok((
-            HarmonicBalance {
-                frequency_hz: f0,
-                harmonics,
-                fft_size: driven.system.n,
-            },
-            steps,
-        ))
+        let orbit = driven.checked_orbit(self, f0, harmonics)?;
+        Ok((orbit, steps))
     }
 
     /// Injection-locked divider with a SIN pump at division * f0. Supply
@@ -666,14 +677,8 @@ impl Circuit {
         if swing <= VERIFY_RTOL * peak.max(harmonics[division][probe].abs()) {
             return Err(error("divider collapsed to the pump period"));
         }
-        Ok((
-            HarmonicBalance {
-                frequency_hz: f0,
-                harmonics,
-                fft_size: driven.system.n,
-            },
-            count,
-        ))
+        let orbit = driven.checked_orbit(self, f0, harmonics)?;
+        Ok((orbit, count))
     }
 
     fn driven_hb(
@@ -742,6 +747,21 @@ impl Circuit {
 }
 
 impl DrivenSystem {
+    fn checked_orbit(
+        &self,
+        c: &Circuit,
+        frequency_hz: f64,
+        harmonics: Spectrum,
+    ) -> Result<HarmonicBalance> {
+        let orbit = HarmonicBalance {
+            frequency_hz,
+            harmonics,
+            fft_size: self.system.n,
+        };
+        stability::driven(c, &orbit, &self.system.workers[0])?;
+        Ok(orbit)
+    }
+
     fn stationary_counted(&self, mut x: Spectrum) -> Result<(Spectrum, usize)> {
         let nonlinear = self.system.workers[0].traits().nonlinear();
         let mut blocks = Blocks::new(&self.jacobian.0, 2)?;
@@ -1315,9 +1335,9 @@ impl DrivenSystem {
     }
 }
 
-struct NewtonSample {
+struct NewtonSample<J = Vec<Jacobian>> {
     residual: Spectrum,
-    jacobians: Vec<Jacobian>,
+    jacobians: J,
     converged: bool,
 }
 

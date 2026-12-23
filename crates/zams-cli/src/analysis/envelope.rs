@@ -10,6 +10,8 @@ use zams_solve::{AnalyticWaveform, Complex64 as Z, EnvelopeOptions, EnvelopeWork
 
 pub(super) const FLAGS: &[&str] = &[
     "--fund",
+    "--tones",
+    "--fund2",
     "--f1",
     "--harmonics",
     "--dtau",
@@ -106,10 +108,15 @@ pub(super) fn run(
     rows: &mut impl Write,
 ) -> Result<()> {
     let card = deck.rf.envlp.as_ref();
+    if deck.rf.hb_autonomous
+        || deck.rf.fund2.is_some()
+        || flags.contains_key("--fund2")
+        || flags.contains_key("--tones")
+    {
+        return Err("envelopes require a single driven carrier [hb_input reason=ToneCount]".into());
+    }
     if let Some(card) = card {
         deck.rf.hb = Some(card.grid);
-    } else if deck.rf.hb_autonomous || deck.rf.fund2.is_some() {
-        return Err("envelopes require a single driven carrier".into());
     }
     let (fund, k) = hb::prepare(deck, flags)?;
     let mesh = Mesh::read(flags, fund, card)?;

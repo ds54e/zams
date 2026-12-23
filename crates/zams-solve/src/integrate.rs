@@ -5282,6 +5282,13 @@ impl Simulator {
         }
     }
 
+    pub(crate) fn prepare_event_shooting(&mut self, factor: f64) {
+        self.config.adaptive = false;
+        self.config.max_step *= factor;
+        self.config.initial_step = self.config.max_step;
+        self.controller.next_h = self.config.max_step;
+    }
+
     pub(crate) fn prepare_forced_shooting(&mut self, end: f64) {
         self.config.adaptive = false;
         let h = self.controller.next_h;

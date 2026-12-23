@@ -324,6 +324,7 @@ impl Circuit {
             *z = *z * gain;
         }
         let (initial, solves) = driven.stationary_counted(seed)?;
+        let initial = driven.checked_orbit(self, f0, initial)?.harmonics;
         driven.system.drive = carrier;
         Ok((driven, initial, solves))
     }

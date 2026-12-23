@@ -22,7 +22,7 @@ impl GridTransform {
     }
 
     // The two-tone solver budgets one pair of spectra at a time.
-    pub(super) fn single() -> Self {
+    pub(in super::super) fn single() -> Self {
         Self {
             max_rows: 1,
             ..Self::new(1)

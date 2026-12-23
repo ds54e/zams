@@ -3,6 +3,10 @@ use std::{cmp::Ordering, fmt};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum AmsError {
+    /// A growing or marginal internal loop remains with the probe grounded.
+    UnstableProbeRemainder,
+    /// Leading right and left multipliers could not be certified.
+    FloquetUnresolved(String),
     /// The forward jump needed a local charge group with no transpose yet.
     FloatingChargeGroupAdjoint,
     InvalidTime(&'static str),
@@ -23,6 +27,11 @@ pub enum AmsError {
 impl fmt::Display for AmsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnstableProbeRemainder => write!(
+                f,
+                "PSTB unstable probe remainder with both terminals grounded"
+            ),
+            Self::FloquetUnresolved(msg) => write!(f, "Floquet stability undecidable: {msg}"),
             Self::FloatingChargeGroupAdjoint => write!(
                 f,
                 "adjoint through a floating charge-group jump is not supported"

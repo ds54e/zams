@@ -112,7 +112,7 @@ pub struct XfPoint {
     pub gains: Vec<Z>,
 }
 
-pub(super) struct XfDrive {
+pub(crate) struct XfDrive {
     rows: (Node, Node),
     scale: f64,
 }
@@ -122,7 +122,18 @@ impl XfDrive {
         noise_weight(h, self.rows.0).difference(noise_weight(h, self.rows.1)) * self.scale
     }
 
-    pub(super) fn project(&self, x: &[Z]) -> Z {
+    pub(crate) fn project_parts(&self, re: &[f64], im: &[f64]) -> Z {
+        let at = |n: Node| {
+            if n == GROUND {
+                Z::default()
+            } else {
+                Z::new(re[n.0], im[n.0])
+            }
+        };
+        (at(self.rows.0) - at(self.rows.1)) * self.scale
+    }
+
+    pub(crate) fn project(&self, x: &[Z]) -> Z {
         (value(x, self.rows.0) - value(x, self.rows.1)) * self.scale
     }
 }
@@ -782,7 +793,7 @@ impl Circuit {
         Ok(XfTable { sources, points })
     }
 
-    pub(super) fn xf_drives(&self) -> (Vec<XfSource>, Vec<XfDrive>) {
+    pub(crate) fn xf_drives(&self) -> (Vec<XfSource>, Vec<XfDrive>) {
         let mut sources = Vec::new();
         let mut drives = Vec::new();
         for (name, source) in &self.core.named_sources {
@@ -1330,6 +1341,23 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<Vec<StabilityPoint>> {
         self.loop_gain(frequencies, probe, workers, backend, true)
+    }
+
+    pub(crate) fn pinned_supplies(&self, dim: usize) -> Vec<bool> {
+        // The small-signal voltage at an ideal grounded supply is zero.
+        // Its KCL only determines the supply current. Keep the connection
+        // if another element actually senses that current.
+        let mut pinned = vec![false; dim];
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+            let pins = [a, b].map(|node| self.residual_row(node));
+            if let [v, GROUND] | [GROUND, v] = pins {
+                if v != GROUND && !self.branch_used_by_other_element(law) {
+                    pinned[v.0] = true;
+                }
+            }
+        }
+        pinned
     }
 
     pub(crate) fn stability_probe(

@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "zams-cosim-runner-core"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Shared V3 Zams co-simulation runner and stdio protocol"

@@ -563,6 +563,9 @@ impl Params {
         let raw = self.raw(key)?;
         let expr = |s: &str| -> Result<String> { Ok(format!("{{{}}}", expression(s)?)) };
         if let Some(list) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if *key == "fundfreqs" && vector_fields(list)?.len() > 2 {
+                return Err("QP HB requires exactly two tones [hb_input reason=ToneCount]".into());
+            }
             match tokens(list)?.as_slice() {
                 [a, b] if !a.ends_with(['+', '-', '*', '/']) => Ok((expr(a)?, Some(expr(b)?))),
                 // Scalar expressions such as [fund * 2] can contain whitespace.
@@ -1562,7 +1565,9 @@ impl Declarations {
                 let (fund, second) = p.hb_operand(&["fund", "fundfreq", "fundfreqs"])?;
                 let (k, k2) = p.hb_operand(&["harms", "harmonics", "maxharms"])?;
                 if second.is_some() || k2.is_some() {
-                    return Err("envlp requires one driven carrier".into());
+                    return Err(
+                        "envlp requires one driven carrier [hb_input reason=ToneCount]".into(),
+                    );
                 }
                 let stop = p.expr("stop")?;
                 let tag = self.grid_name("envlp");
@@ -1596,7 +1601,9 @@ impl Declarations {
                 p.annotate()?;
                 p.finish()?;
                 if fund2.is_some() && pins.is_some() {
-                    return Err("autonomous HB requires one fundamental".into());
+                    return Err(
+                        "autonomous HB requires one fundamental [hb_input reason=ToneCount]".into(),
+                    );
                 }
                 let mut model = self.hb(crate::rf::HbCard {
                     grid: Some((&fund, &k)),

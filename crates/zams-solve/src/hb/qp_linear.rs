@@ -1,0 +1,254 @@
+//! One shared MNA stencil. A slot gets a phase trace only when it first
+//! differs from its bias value. A worker can discover variation late, so
+//! merging also fills the preceding or trailing constant phases.
+use super::super::{
+    continue_from, newton, pack, pack_into, unpack, unpack_into, GmresWorkspace, Matrix,
+    NewtonGuard, NEWTON_RESTART,
+};
+use super::{Blocks, Jacobian, PhaseGrid, QpSystem, SampleMode, Spectrum};
+use crate::{error, linear::parallel_jobs, Result};
+
+#[derive(Clone)]
+struct Entry {
+    col: usize,
+    bias: f64,
+    values: Vec<f64>,
+}
+
+impl Entry {
+    fn push(&mut self, count: usize, v: f64) {
+        if !self.values.is_empty() || self.bias.to_bits() != v.to_bits() {
+            self.values.resize(count, self.bias);
+            self.values.push(v);
+        }
+    }
+
+    fn at(&self, phase: usize) -> f64 {
+        if self.values.is_empty() {
+            self.bias
+        } else {
+            self.values[phase]
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Stamps {
+    matrices: [Vec<Vec<Entry>>; 2],
+    count: usize,
+}
+
+impl Stamps {
+    pub(super) fn new((g, c): &Jacobian) -> Self {
+        // The frozen assembly pattern includes the charge stencil, even
+        // when individual charge entries disappear at a particular bias.
+        let matrices = [g, c].map(|matrix| {
+            (0..g.dim())
+                .map(|i| {
+                    g.row(i)
+                        .iter()
+                        .map(|&(col, _)| Entry {
+                            col,
+                            bias: matrix.get(i, col),
+                            values: Vec::new(),
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+        Self { matrices, count: 0 }
+    }
+
+    pub(super) fn push(&mut self, g: &Matrix, c: &Matrix) -> Result<()> {
+        for (rows, matrix) in self.matrices.iter_mut().zip([g, c]) {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let mut entries = matrix.row(i);
+                for slot in row {
+                    let value = if let Some(&(j, v)) = entries.first().filter(|e| e.0 == slot.col) {
+                        debug_assert_eq!(j, slot.col);
+                        entries = &entries[1..];
+                        v
+                    } else {
+                        0.
+                    };
+                    slot.push(self.count, value);
+                }
+                if !entries.is_empty() {
+                    return Err(error("QP Jacobian outside assembly stencil"));
+                }
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, other: Self) {
+        for (a, mut b) in self
+            .matrices
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .zip(other.matrices.into_iter().flatten().flatten())
+        {
+            if !b.values.is_empty() {
+                a.values.resize(self.count, a.bias);
+                a.values.append(&mut b.values);
+            } else if !a.values.is_empty() {
+                a.values.resize(self.count + other.count, a.bias);
+            }
+        }
+        self.count += other.count;
+    }
+
+    pub(super) fn gather(&self, row: usize, col: usize, g: &mut [super::Z], c: &mut [super::Z]) {
+        for (out, rows) in [g, c].into_iter().zip(&self.matrices) {
+            let slot = rows[row].binary_search_by_key(&col, |e| e.col).unwrap();
+            let entry = &rows[row][slot];
+            for (i, z) in out.iter_mut().enumerate() {
+                *z = super::Z::new(entry.at(i), 0.);
+            }
+        }
+    }
+
+    fn mean(&self) -> Jacobian {
+        let [g, c] = self.matrices.each_ref().map(|rows| {
+            let mut matrix = Matrix::new(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                for e in row {
+                    let mean = if e.values.is_empty() {
+                        e.bias
+                    } else {
+                        e.values.iter().fold(0., |a, b| a + b) / self.count as f64
+                    };
+                    matrix.add(i, e.col, mean);
+                }
+            }
+            matrix
+        });
+        (g, c)
+    }
+
+    pub(super) fn multiply(&self, grid: &mut PhaseGrid, workers: usize) {
+        grid.flow.resize_with(self.count, Vec::new);
+        grid.charge.resize_with(self.count, Vec::new);
+        let chunk = self.count.div_ceil(workers);
+        let jobs = grid
+            .flow
+            .chunks_mut(chunk)
+            .zip(grid.charge.chunks_mut(chunk))
+            .enumerate();
+        parallel_jobs(jobs, workers, |(part, (flows, charges))| {
+            for (i, (flow, charge)) in flows.iter_mut().zip(charges).enumerate() {
+                let phase = part * chunk + i;
+                let x = &grid.states[phase];
+                for (out, rows) in [flow, charge].into_iter().zip(&self.matrices) {
+                    out.clear();
+                    out.extend(
+                        rows.iter()
+                            .map(|row| row.iter().map(|e| e.at(phase) * x[e.col]).sum::<f64>()),
+                    );
+                }
+            }
+            Ok(())
+        })
+        .expect("infallible QP sample products");
+    }
+}
+
+// D is the infinity norm of each row of each stamped diagonal block.
+// Solve (D⁻¹ A)(M⁻¹ D)y = D⁻¹ b, then test physical convergence separately.
+fn row_norms(blocks: &Blocks) -> Vec<f64> {
+    let n = blocks.pattern.n;
+    let mut scales = Vec::new();
+    for (h, block) in blocks.factors.iter().enumerate() {
+        let mut rows = vec![0_f64; n];
+        for (&i, z) in blocks.pattern.row_idx.iter().zip(&block.values) {
+            rows[i] = rows[i].max(z.abs());
+        }
+        scales.extend_from_slice(&rows);
+        if h != 0 {
+            scales.extend_from_slice(&rows);
+        }
+    }
+    scales
+}
+
+pub(super) const VARYING_INVERSE: bool = false;
+
+impl QpSystem {
+    pub(super) fn factor(&self, blocks: &mut Blocks, stamps: &Stamps) -> Result<()> {
+        self.preconditioner
+            .factor(blocks, self.workers.len(), &self.grid, &[stamps.mean()])
+    }
+
+    pub(super) fn continue_drive(
+        &self,
+        x: Spectrum,
+        blocks: &mut Blocks,
+        gain: impl Fn(f64) -> [f64; 2],
+    ) -> Result<Spectrum> {
+        let mut grid = PhaseGrid::default();
+        let mut krylov = GmresWorkspace::default();
+        let dim = x[0].len();
+        let (mut input, mut product, mut preconditioned, mut work) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        continue_from(x, "source amplitude", |mut x, target| {
+            let mut guard = NewtonGuard::default();
+            let gain = gain(target);
+            loop {
+                let sample = self.newton_sample(&x, gain, SampleMode::Newton, &mut grid)?;
+                if sample.converged {
+                    return Ok(x);
+                }
+                x = guard.fixed_frequency_step(sample.residual, |guard, residual, reuse| {
+                    if !reuse {
+                        self.factor(blocks, &sample.jacobians)?;
+                    }
+                    let scales = row_norms(blocks);
+                    let scale = |v: &mut [f64]| {
+                        for (v, d) in v.iter_mut().zip(&scales) {
+                            *v /= d;
+                        }
+                    };
+                    let mut rhs = pack(&residual);
+                    scale(&mut rhs);
+                    guard.begin(&rhs)?;
+                    blocks.linear_solves += 1;
+                    let dx = krylov
+                        .solve_flexible(
+                            &rhs,
+                            NEWTON_RESTART,
+                            VARYING_INVERSE,
+                            |v, out| {
+                                for ((o, v), d) in out.iter_mut().zip(v).zip(&scales) {
+                                    *o = v * d;
+                                }
+                                unpack_into(out, dim, &mut preconditioned);
+                                blocks.solve_into(&mut preconditioned, &mut work);
+                                pack_into(&preconditioned, out);
+                            },
+                            |v, out| {
+                                unpack_into(v, dim, &mut input);
+                                self.product_into(
+                                    &input,
+                                    &sample.jacobians,
+                                    &mut grid,
+                                    &mut product,
+                                );
+                                pack_into(&product, out);
+                                scale(out);
+                            },
+                        )
+                        .map_err(|e| guard.linear_failure(e))?;
+                    guard.backtrack(&x, &unpack(&dx, dim), |trial| {
+                        let trial =
+                            self.newton_sample(trial, gain, SampleMode::LineSearch, &mut grid)?;
+                        pack_into(&trial.residual, &mut rhs);
+                        scale(&mut rhs);
+                        Ok(newton::norm(&rhs))
+                    })
+                })?;
+            }
+        })
+    }
+}

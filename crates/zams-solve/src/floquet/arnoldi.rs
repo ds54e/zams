@@ -72,7 +72,42 @@ fn converged(h: &[Vec<Complex64>], mu: Complex64, beta: f64) -> bool {
     false
 }
 
-fn leading(h: Vec<Vec<Complex64>>) -> Result<Vec<Complex64>> {
+#[derive(Clone, Copy)]
+enum Selection {
+    Full,
+    TopEight,
+    CheckedTopEight,
+    TopEightWithConjugates,
+}
+
+// The event map is real. QR can reverse a pair's order between meshes,
+// or interleave other modes of the same modulus. Match each member once.
+fn keep_conjugates(values: &mut Vec<Complex64>) {
+    if values.len() <= 8 {
+        return;
+    }
+    let mut keep = vec![false; values.len()];
+    for i in 0..8 {
+        if keep[i] {
+            continue;
+        }
+        keep[i] = true;
+        let target = values[i].conj();
+        let distance = |j: usize| (values[j] - target).abs();
+        // Roundoff can give a real root a tiny imaginary part. Only pair
+        // roots closer to the conjugate than it is to the real axis.
+        if let Some(j) = (i + 1..values.len())
+            .filter(|&j| !keep[j] && distance(j) < target.im.abs())
+            .min_by(|&j, &k| distance(j).total_cmp(&distance(k)))
+        {
+            keep[j] = true;
+        }
+    }
+    let mut keep = keep.into_iter();
+    values.retain(|_| keep.next().unwrap());
+}
+
+fn leading(h: Vec<Vec<Complex64>>, spectrum: Selection) -> Result<Vec<Complex64>> {
     if h.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite Floquet Arnoldi projection").into());
     }
@@ -81,7 +116,11 @@ fn leading(h: Vec<Vec<Complex64>>) -> Result<Vec<Complex64>> {
         return Err(error("non-finite Floquet multiplier magnitude").into());
     }
     values.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
-    values.truncate(8);
+    match spectrum {
+        Selection::Full => (),
+        Selection::TopEight | Selection::CheckedTopEight => values.truncate(8),
+        Selection::TopEightWithConjugates => keep_conjugates(&mut values),
+    }
     Ok(values)
 }
 
@@ -92,19 +131,121 @@ impl Monodromy {
     /// chains of the initial dimension. A full projection gives
     /// the selected sector's spectrum with algebraic multiplicity.
     pub fn top_multipliers(&self, krylov_dim: usize) -> Result<Vec<Complex64>> {
-        leading_multipliers(self.cell_dimension(), self.dimension(), krylov_dim, |v| {
+        projected_values(self.cell_dimension(), self.dimension(), krylov_dim, |v| {
             self.apply(v)
         })
+    }
+
+    pub(super) fn event_multipliers(&self) -> Result<Vec<Complex64>> {
+        let n = self.dimension();
+        let (m, spectrum) = if n <= 256 {
+            (n, Selection::Full)
+        } else {
+            (64, Selection::TopEightWithConjugates)
+        };
+        Ok(arnoldi(n, n, m, spectrum, |v| self.apply(v))?.values)
     }
 }
 
 // Real section maps have dimension n. Bloch maps pack two n-vectors.
-pub(crate) fn leading_multipliers(
+pub(crate) fn projected_values(
     n: usize,
     dimension: usize,
     krylov_dim: usize,
-    mut apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+    apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
 ) -> Result<Vec<Complex64>> {
+    Ok(arnoldi(n, dimension, krylov_dim, Selection::TopEight, apply)?.values)
+}
+
+pub(crate) struct Spectrum {
+    pub values: Vec<Complex64>,
+    pub residuals: Vec<f64>,
+    pub products: usize,
+}
+
+// Inverse iteration on the small projection also handles split Hessenberg
+// blocks. Verify in full MNA coordinates using the saved products, so
+// roundoff in the Arnoldi relation and at restarts counts in the residual.
+fn ritz_residual(
+    h: &[Vec<Complex64>],
+    mu: Complex64,
+    basis: &[Vec<f64>],
+    images: &[Vec<f64>],
+) -> f64 {
+    let n = h.len();
+    let mut x: Vec<_> = (0..n)
+        .map(|i| Complex64::new(((i + 1) as f64).cos(), 0.))
+        .collect();
+    for _ in 0..3 {
+        let mut a = h.to_vec();
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] -= mu;
+            row[i].re += 1e-12 * mu.abs().max(1.);
+        }
+        for j in 0..n - 1 {
+            if a[j + 1][j].abs() > a[j][j].abs() {
+                a.swap(j, j + 1);
+                x.swap(j, j + 1);
+            }
+            let t = a[j + 1][j] / a[j][j];
+            let (top, bottom) = a.split_at_mut(j + 1);
+            for (v, &u) in bottom[0][j..].iter_mut().zip(&top[j][j..]) {
+                *v -= t * u;
+            }
+            x[j + 1] = x[j + 1] - t * x[j];
+        }
+        for i in (0..n).rev() {
+            let mut r = x[i];
+            for (&u, &v) in a[i][i + 1..].iter().zip(&x[i + 1..]) {
+                r -= u * v;
+            }
+            x[i] = r / a[i][i];
+        }
+        let length = x.iter().fold(0_f64, |r, v| r.hypot(v.abs()));
+        if !length.is_finite() || length == 0. {
+            return f64::INFINITY;
+        }
+        for v in &mut x {
+            *v = *v * (1. / length);
+        }
+    }
+    let mut residual = vec![Complex64::default(); basis[0].len()];
+    for ((&w, q), aq) in x.iter().zip(basis).zip(images) {
+        let scale = mu * w;
+        for ((r, &v), &a) in residual.iter_mut().zip(q).zip(aq) {
+            *r += w * a - scale * v;
+        }
+    }
+    residual.iter().fold(0_f64, |acc, z| acc.hypot(z.abs()))
+}
+
+fn arnoldi(
+    n: usize,
+    dimension: usize,
+    krylov_dim: usize,
+    spectrum: Selection,
+    mut apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+) -> Result<Spectrum> {
+    let checked = matches!(spectrum, Selection::CheckedTopEight);
+    let finish = |h: &[Vec<Complex64>],
+                  values: Vec<Complex64>,
+                  basis: &[Vec<f64>],
+                  images: &[Vec<f64>]|
+     -> Result<Spectrum> {
+        let residuals = if checked {
+            values
+                .iter()
+                .map(|&mu| ritz_residual(h, mu, basis, images))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Spectrum {
+            values,
+            residuals,
+            products: h.len(),
+        })
+    };
     let mut m = n.min(krylov_dim);
     if m < n.min(8) || m == 0 {
         return Err(error("Floquet Krylov dimension must cover the requested top eight").into());
@@ -114,11 +255,20 @@ pub(crate) fn leading_multipliers(
         .map(|i| ((i + 1) as f64 * std::f64::consts::SQRT_2).sin())
         .collect();
     let mut basis = Vec::with_capacity(m);
+    let mut images = Vec::new();
     let mut h = vec![vec![Complex64::default(); m]; m];
     let mut starts = 1;
     let mut axis = 0;
-    let mut limit = n.min(m.saturating_mul(4));
-    let restart_limit = n.min(m.saturating_mul(8));
+    // Tightly spaced, well damped modes may need a much larger space
+    // to separate the eighth root from its neighbors. The saved images
+    // and basis cost at most 16 * 384 * n bytes for checked real maps.
+    let extended = checked && n > super::shooting::DENSE_FALLBACK;
+    let mut limit = n.min(m.saturating_mul(if extended { 16 } else { 4 }));
+    let restart_limit = if checked {
+        limit
+    } else {
+        n.min(m.saturating_mul(8))
+    };
     for j in 0..restart_limit {
         let length = norm(&seed);
         for x in &mut seed {
@@ -126,13 +276,16 @@ pub(crate) fn leading_multipliers(
         }
         basis.push(seed);
         let mut v = apply(&basis[j])?;
+        if checked {
+            images.push(v.clone());
+        }
         let scale = norm(&v);
         if !scale.is_finite() {
             return Err(error("Arnoldi product norm overflow").into());
         }
         orthogonalize(&mut v, &basis, n, |i, a| h[i][j] += a);
         if j + 1 == n {
-            return leading(h);
+            return finish(&h, leading(h.clone(), spectrum)?, &basis, &images);
         }
         let residual = norm(&v);
         let breakdown = residual <= 64. * f64::EPSILON * scale;
@@ -144,9 +297,31 @@ pub(crate) fn leading_multipliers(
             // each semisimple eigenvalue. A zero tail alone does not
             // establish multiplicity. Allow up to eight independent starts.
             if (!breakdown && starts == 1) || starts >= 8 {
-                let values = leading(h.clone())?;
-                if values.iter().all(|&mu| converged(&h, mu, residual)) {
-                    return Ok(values);
+                let values = leading(h.clone(), spectrum)?;
+                if checked {
+                    // Back substitution from the last component is ill
+                    // conditioned for clustered Ritz values. Test the actual
+                    // residuals before deciding whether to expand the space.
+                    let trial = finish(&h, values, &basis, &images)?;
+                    let largest_unresolved = trial
+                        .values
+                        .iter()
+                        .zip(&trial.residuals)
+                        .filter_map(|(mu, &r)| {
+                            let radius = mu.abs();
+                            (!r.is_finite() || r > 1e-9 * radius.max(1.)).then_some(radius)
+                        })
+                        .max_by(f64::total_cmp);
+                    let Some(radius) = largest_unresolved else {
+                        return Ok(trial);
+                    };
+                    // A resolved leader does not limit the work available
+                    // to separate its well-damped neighbors.
+                    if extended && m >= 96 && radius >= 0.99 {
+                        limit = m;
+                    }
+                } else if values.iter().all(|&mu| converged(&h, mu, residual)) {
+                    return finish(&h, values, &basis, &images);
                 }
             }
             if m == limit {
@@ -189,10 +364,59 @@ pub(crate) fn leading_multipliers(
     .into())
 }
 
+/// Check independent right and transpose projections. Pair one-to-one
+/// (including conjugate pairs cut by the eighth-place tie).
+pub(crate) fn checked_multipliers(
+    n: usize,
+    mut product: impl FnMut(&[f64], bool) -> Vec<f64>,
+) -> crate::Result<Spectrum> {
+    use crate::api::AmsError::FloquetUnresolved;
+    let mut run = |transpose| {
+        arnoldi(n, n, 24, Selection::CheckedTopEight, |v| {
+            Ok(product(v, transpose))
+        })
+        .map_err(|e| FloquetUnresolved(e.to_string()))
+    };
+    let mut right = run(false)?;
+    let left = run(true)?;
+    right.products += left.products;
+    let mut remaining: Vec<_> = left.values.iter().zip(left.residuals).collect();
+    for (&mu, residual) in right.values.iter().zip(&mut right.residuals) {
+        let distance = |z: Complex64| (mu - z).abs().min((mu - z.conj()).abs());
+        let index = (0..remaining.len())
+            .min_by(|&i, &j| distance(*remaining[i].0).total_cmp(&distance(*remaining[j].0)))
+            .unwrap();
+        let (&other, r) = remaining.swap_remove(index);
+        let tol = 1e-9 * mu.abs().max(1.);
+        if !residual.is_finite()
+            || !r.is_finite()
+            || *residual > tol
+            || r > tol
+            || distance(other) > tol
+        {
+            return Err(FloquetUnresolved(format!(
+                "right/left Ritz mismatch {mu:?} vs {other:?}, residuals {residual} and {r}"
+            )));
+        }
+        *residual = residual.max(r);
+    }
+    Ok(right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, GROUND};
+
+    #[test]
+    fn event_cutoff_keeps_interleaved_conjugates() {
+        let a = Complex64::new(0.3, 0.4);
+        let b = Complex64::new(0.4, 0.3);
+        let mut values = vec![Complex64::new(0.9, 0.); 6];
+        values.extend([a, b, a.conj(), b.conj(), Complex64::default()]);
+        keep_conjugates(&mut values);
+        assert_eq!(&values[6..], &[a, b, a.conj(), b.conj()]);
+    }
 
     #[test]
     fn overflow_cannot_certify_a_ritz_pair() {
@@ -202,7 +426,7 @@ mod tests {
         let h = [[0., 1., 0.], [1., -1., 0.], [0., 1., -a]]
             .map(|row| row.map(|v| Complex64::new(v, 0.)).to_vec());
         assert!(!converged(&h, Complex64::default(), 0.));
-        assert!(leading(vec![vec![Complex64::new(f64::NAN, 0.)]]).is_err());
+        assert!(leading(vec![vec![Complex64::new(f64::NAN, 0.)]], Selection::Full).is_err());
     }
 
     #[test]

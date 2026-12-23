@@ -338,6 +338,13 @@ fn pumped_lossless_varactors_obey_manley_rowe() -> Result<()> {
     let hb = c.harmonic_balance(F0, 4)?;
     let indices = [-2, 0, 2];
     let point = c.hb_sp_full(&hb, offset, &indices)?;
+    let plan = c.hb_sp_plan(&hb)?;
+    let selected = plan.sweep_rows(&[offset], &indices, &[2, 0])?;
+    for (row, expected) in selected[0].s.iter().zip([&point.s[2], &point.s[0]]) {
+        for (&a, &b) in row.iter().zip(expected) {
+            close(a, b, 1e-9);
+        }
+    }
     assert!(point.s[0][1].abs() > 0.01 && point.s[2][1].abs() > 0.01);
     // S^H W S = W, with signed photon-flux weights W_mm = 1/(df + m*f0).
     let weights = indices.map(|m| 1. / (offset + f64::from(m) * F0));

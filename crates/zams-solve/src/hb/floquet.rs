@@ -52,7 +52,7 @@ impl StepScratch {
     ) -> Result<()> {
         let lu = self.pencil.factor(g, c, alpha).map_err(|err| {
             error(format!(
-                "HB PNoise Floquet stability undecidable for singular variational pencil: {err}"
+                "HB Floquet stability undecidable for singular variational pencil: {err}"
             ))
         })?;
         // Delays have unit gain and the passive channels are contractive.
@@ -64,7 +64,7 @@ impl StepScratch {
             lu.solve(rhs, &mut self.work);
             if c.product_rows(rhs).any(|q| q != 0.) {
                 return Err(error(
-                    "HB PNoise Floquet stability undecidable for dynamic wave feedback",
+                    "HB Floquet stability undecidable for dynamic wave feedback",
                 ));
             }
             for (i, output) in ports.iter().enumerate() {

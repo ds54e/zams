@@ -126,7 +126,7 @@ Transients start at DC by default. `.ic V(out)=1` clamps a node during initializ
 
 Sources accept `DC 5 AC 1` or `DC=5 AC=1`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
 
-Inductance must be finite and positive. At DC and 0 Hz each ideal winding that closes an inductor loop in assembly order carries zero current. Transient and nonzero-frequency solves retain all flux terms. Add winding resistances for a physical DC split.
+Inductance must be finite and positive. At DC and 0 Hz parallel windings divide current at zero flux difference. Uncoupled 1 mH and 2 mH windings carrying 3 A total take 2 A and 1 A respectively. For other inductor loops the winding that closes the loop in assembly order carries zero current. Transient and nonzero-frequency solves retain all flux terms. Add winding resistances for a physical DC split.
 
 Diode `IBV=0` uses unshifted `BV` onset and saturation current scaling. Omitted `IBV` defaults to 1 mA. Without `BV`, breakdown is inactive.
 

@@ -1,13 +1,14 @@
-# Zams v0.19.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.20.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.19.0
+zams 0.20.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
 Usage: zams <deck.sp> [--json] [-o FILE]
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
+Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   -h, --help     Show help
   -V, --version  Print the Zams version
@@ -290,7 +291,9 @@ Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count 
                        A scalar phase margin alone cannot establish LPTV stability.
                        Rows labeled tian_sideband_0 give the frequency sweep. Rows labeled
                        floquet_multiplier give complex multipliers in descending magnitude.
-                       Shooting requires --method trbdf2 (default) and at most 64 MNA unknowns.
+                       Shooting requires --method trbdf2 (default). Above 64 MNA unknowns,
+                       report eight leading multipliers with residuals. If Arnoldi fails,
+                       retry with the full spectrum through 512 unknowns.
                        --max-newton N sets the shooting iteration limit.
   --diff-probes Vp,Vn  Measure bidirectional Tian DM and CM gains (opposite mode closed).
                        Both zero-volt probes point from return to drive. For each mode,
@@ -421,11 +424,13 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   small-signal gain and per-tone IIP3/OIP3 in dBm. Shooting and HB
                   report the F1 side. QPHB reports both sides in ascending carrier
                   order. The default full report retains the QPHB power sweep.
+  --engine qphb --p1db [--fund2 F2]   Report single-tone compression and, with F2,
+                  equal two-tone compression per tone. --ip3 F2 also supplies F2.
   --engine qphb --ip3 F2   Sweep equal per-tone powers, reporting both fundamentals,
                   IM3 and IM5 products and intercepts on the lower and upper carrier sides.
                   --harmonics K selects total mixing order (default 5, RF IP3 needs 5..7).
                   --harmonics K1,K2 selects a box (IP3 needs both limits >= 3).
-                  QPHB defaults to a -50..-20 dBm sweep. Unresolved products are empty.
+                  QPHB defaults to a -50..-20 dBm sweep. Unresolved IM3 is refused. IM5 may be empty.
   --blocker [F2]  With qphb, sweep F2 power and report the gain loss of a fixed F1
                   relative to the same wanted tone alone. With --ip3, F2 may be omitted.
   --wanted-dbm P  Wanted-tone available power for --blocker (default -50 dBm).
@@ -517,7 +522,7 @@ Analog simulation and reporting
                  Use ISLAND.NAME for one island, NAME for all matching islands.
   --temp C[,C...]               Override SPICE temperature in degrees Celsius
   --sweep [--format csv|json]   Scalar results at each deck corner
-  --islands [report]  --profile  --threads N (1..20)
+  --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
@@ -590,7 +595,7 @@ Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs 
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
 {corner} in flag values and deck paths expands to the corner name.
-For sim and pss, --threads (1..20) controls solver workers per job.
+For sim and pss, --threads (1..256) controls solver workers per job.
 For mc, --threads controls independent trials. See zams pvt mc --help.
 For rare failures add --high-sigma and --spec. Use --scaled-sigma for extrapolation only.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
@@ -646,7 +651,7 @@ Example JSON manifest
   --golden-csv FILE        Match CSV by signal name on the selected analysis grid.
   --max-abs-v VOLTS        Maximum voltage error (default 0.002 V, zero allowed).
   --max-abs-a AMPS         Additional absolute current error cap.
-  --threads N              Solver workers per run (1..20, default 1).
+  --threads N              Solver workers per run (1..256, default 1).
   --determinism-threads    Run at 1 and each distinct additional worker count,
                            including --threads if supplied.
                            Require identical waveform CSV SHA-256 (0 ULP).
@@ -753,6 +758,10 @@ nonfinite samples.
 
 === zams pdk --help (exit=0) ===
 Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
+       zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
+       zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
+       zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
+       zams pdk inspect --osdi FILE [--format csv|json | --json]
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]

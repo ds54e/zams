@@ -1,0 +1,252 @@
+//! Fixed-path Newton solves on one isolated strobe snapshot per mesh.
+use super::*;
+use crate::{adjoint::GuardId, Logic};
+use std::sync::Arc;
+
+type Section = Option<(GuardId, Logic)>;
+
+/// Only constructed after both closed cycles pass the stability gate.
+pub struct EventOrbit {
+    pub coarse: PeriodicOrbit,
+    pub refined: PeriodicOrbit,
+    pub multipliers: Vec<Complex64>,
+    pub refined_multipliers: Vec<Complex64>,
+    /// Total corrections on both meshes, including stalled attempts.
+    pub newton_iterations: usize,
+}
+
+struct Trial {
+    orbit: PeriodicOrbit,
+    map: Monodromy,
+    closed: bool,
+    endpoint: Arc<[f64]>,
+}
+
+fn record(sim: &mut Simulator, period: f64, section: &Section) -> Result<CellTape> {
+    if let Some((id, level)) = section {
+        CellTape::record_to_section(sim, sim.time + 4. * period, id.clone(), *level)
+    } else {
+        CellTape::record(sim, sim.time + period, &[], |_, _| vec![])
+    }
+}
+
+impl PeriodicOrbit {
+    /// Solve on the configured fixed mesh and again at half the maximum step.
+    /// For an autonomous section, period is an estimate for the search horizon.
+    pub fn shoot_events(sim: &Simulator, cfg: Shooting, section: Section) -> Result<EventOrbit> {
+        if 0.5 * sim.config.max_step < sim.config.min_step
+            || !cfg.period.is_finite()
+            || cfg.period <= 0.
+            || !cfg.atol.is_finite()
+            || cfg.atol <= 0.
+            || !cfg.rtol.is_finite()
+            || cfg.rtol < 0.
+            || !matches!(sim.config.method, Method::BackwardEuler | Method::TrBdf2)
+            || sim.guards.iter().any(|g| g.tx != 0. || g.tx_x != 0.)
+        {
+            return Err(error("invalid event shooting configuration or delayed guard").into());
+        }
+        let mark = sim.snapshot()?;
+        let mut iterations = 0;
+        let mut solve = |factor: f64| -> Result<_> {
+            sim.with_isolated_replay(&mark, &mut None, |s| {
+                s.prepare_event_shooting(factor);
+                Ok(shoot_grid(s, cfg, &section, &mut iterations))
+            })?
+        };
+        let (coarse, multipliers) = solve(1.)?;
+        let (refined, refined_multipliers) = solve(0.5)?;
+        refined.tape.check_path(coarse.path())?;
+        stability(&multipliers, &refined_multipliers, coarse.tape.step_count())?;
+        Ok(EventOrbit {
+            coarse,
+            refined,
+            multipliers,
+            refined_multipliers,
+            newton_iterations: iterations,
+        })
+    }
+}
+
+fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<()> {
+    if coarse.is_empty() || coarse.len() != fine.len() {
+        return Err(error("incomplete Floquet spectrum").into());
+    }
+    let mut uncertain = None;
+    // Match in the complex plane so conjugate pairs may reverse sort order.
+    let mut remaining = fine.to_vec();
+    for &a in coarse {
+        let i = (0..remaining.len())
+            .min_by(|&i, &j| {
+                (remaining[i] - a)
+                    .abs()
+                    .total_cmp(&(remaining[j] - a).abs())
+            })
+            .ok_or_else(|| error("incomplete Floquet spectrum"))?;
+        let b = remaining.swap_remove(i);
+        let delta = (8. * f64::EPSILON * steps as f64).max((a - b).abs());
+        for v in [a, b] {
+            let report = || format!("lambda={:.10e}{:+.10e}i delta={delta:e}", v.re, v.im);
+            if v.abs() > 1. + delta {
+                return Err(error(format!("UNSTABLE {}", report())).into());
+            }
+            if v.abs() >= 1. - delta && uncertain.is_none() {
+                uncertain = Some(report())
+            }
+        }
+    }
+    if let Some(msg) = uncertain {
+        return Err(error(format!("UNDECIDABLE {msg}")).into());
+    }
+    Ok(())
+}
+
+fn shoot_grid(
+    sim: &mut Simulator,
+    cfg: Shooting,
+    section: &Section,
+    iterations: &mut usize,
+) -> Result<(PeriodicOrbit, Vec<Complex64>)> {
+    let tol = WarmStart {
+        period: cfg.period,
+        max_periods: 1,
+        atol: cfg.atol,
+        rtol: cfg.rtol,
+    };
+    let mut periods = 0;
+    if section.is_some() {
+        record(sim, cfg.period, section)?;
+        periods += 1;
+    } else {
+        if sim.time == 0. && sim.circuit.needs_pulse_startup() {
+            sim.advance(cfg.period)?;
+            periods += 1;
+        }
+        sim.circuit.check_periodic_forcing(sim.time, cfg.period)?;
+    }
+    let mut krylov = GmresWorkspace::default();
+    let mut corrections = 0;
+    let mut failure = CellError::PathChanged(0);
+    // Re-anchor a stalled solve on a physical trajectory, never on a failed trial.
+    for fallback in 0..=4 {
+        if fallback > 0 {
+            if section.is_some() {
+                record(sim, cfg.period, section)?;
+            } else {
+                sim.advance(sim.time + cfg.period)?;
+            }
+            periods += 1;
+        }
+        let mark = sim.snapshot()?;
+        let mut scratch = None;
+        let mut replay = |x: Arc<[f64]>, expected: Option<&CellPath>| -> Result<Trial> {
+            periods += 1;
+            sim.with_isolated_replay(&mark, &mut scratch, |s| {
+                s.x = x.clone();
+                Ok((|| -> Result<Trial> {
+                    let tape = record(s, cfg.period, section)?;
+                    if let Some(path) = expected {
+                        tape.check_path(path)?;
+                    }
+                    let closed = repeats(&sim.circuit, &sim.guards, sim.time, s);
+                    let map = tape.monodromy(Boundary::Periodic)?;
+                    let orbit = PeriodicOrbit {
+                        period: s.time - sim.time,
+                        periods,
+                        closure_error: tol.closure_error(&x, &s.x)?,
+                        tape,
+                    };
+                    Ok(Trial {
+                        orbit,
+                        map,
+                        closed,
+                        endpoint: s.x.clone(),
+                    })
+                })())
+            })?
+        };
+        let mut x = sim.x.clone();
+        let mut trial = match replay(x.clone(), None) {
+            Ok(t) if t.closed => t,
+            Ok(_) => continue,
+            Err(e @ (CellError::PathChanged(_) | CellError::Grazing(_))) => {
+                failure = e;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        loop {
+            let scale: Vec<_> = x
+                .iter()
+                .zip(trial.endpoint.iter())
+                .map(|(a, b)| cfg.atol + cfg.rtol * a.abs().max(b.abs()))
+                .collect();
+            let rhs: Vec<_> = x
+                .iter()
+                .zip(trial.endpoint.iter())
+                .zip(&scale)
+                .map(|((a, b), s)| (b - a) / s)
+                .collect();
+            let dx = krylov.solve(
+                &rhs,
+                8. * f64::EPSILON * trial.orbit.tape.step_count() as f64,
+                1e-9,
+                64,
+                |v, out| {
+                    for ((y, v), s) in out.iter_mut().zip(v).zip(&scale) {
+                        *y = v * s
+                    }
+                    match trial.map.apply(out) {
+                        Ok(m) => {
+                            for (((y, v), p), s) in out.iter_mut().zip(v).zip(m).zip(&scale) {
+                                *y = v - p / s
+                            }
+                        }
+                        Err(_) => out.fill(f64::NAN),
+                    }
+                },
+            )?;
+            if trial.orbit.closure_error <= 1. && dx.iter().all(|d| d.abs() <= 1.) {
+                let values = trial.map.event_multipliers()?;
+                return Ok((trial.orbit, values));
+            }
+            if corrections >= cfg.max_newton {
+                return Err(error(format!(
+                    "event shooting did not close (scaled residual {:e})",
+                    trial.orbit.closure_error
+                ))
+                .into());
+            }
+            corrections += 1;
+            *iterations += 1;
+            let mut accepted = None;
+            for k in 0..=8 {
+                let alpha = 0.5_f64.powi(k);
+                let next: Arc<[f64]> = x
+                    .iter()
+                    .zip(dx.iter())
+                    .zip(&scale)
+                    .map(|((a, d), s)| a + alpha * d * s)
+                    .collect();
+                match replay(next.clone(), Some(trial.orbit.path())) {
+                    Ok(t)
+                        if t.closed
+                            && (t.orbit.closure_error <= 1.
+                                || next.iter().zip(t.endpoint.iter()).zip(&scale).all(
+                                    |((a, b), s)| (a - b).abs() / s < trial.orbit.closure_error,
+                                )) =>
+                    {
+                        accepted = Some((next, t));
+                        break;
+                    }
+                    Ok(_) => failure = error("event Newton line search stalled").into(),
+                    Err(e @ (CellError::PathChanged(_) | CellError::Grazing(_))) => failure = e,
+                    Err(e) => return Err(e),
+                }
+            }
+            let Some(pair) = accepted else { break };
+            (x, trial) = pair;
+        }
+    }
+    Err(failure)
+}

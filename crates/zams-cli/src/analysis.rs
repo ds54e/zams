@@ -148,7 +148,9 @@ const STB_HELP: &str =
                        A scalar phase margin alone cannot establish LPTV stability.
                        Rows labeled tian_sideband_0 give the frequency sweep. Rows labeled
                        floquet_multiplier give complex multipliers in descending magnitude.
-                       Shooting requires --method trbdf2 (default) and at most 64 MNA unknowns.
+                       Shooting requires --method trbdf2 (default). Above 64 MNA unknowns,
+                       report eight leading multipliers with residuals. If Arnoldi fails,
+                       retry with the full spectrum through 512 unknowns.
                        --max-newton N sets the shooting iteration limit.
   --diff-probes Vp,Vn  Measure bidirectional Tian DM and CM gains (opposite mode closed).
                        Both zero-volt probes point from return to drive. For each mode,
@@ -221,6 +223,20 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
     } else {
         command
     };
+    if matches!(command, "hb" | "rf")
+        && args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--pll"
+                    | "--fractional-n"
+                    | "--fractional-spur"
+                    | "--fractional-spurs"
+                    | "--delta-sigma"
+            )
+        })
+    {
+        return Err("QPHB requires two driven phases and cannot model PLL, delta-sigma or fractional-N spurs [hb_input reason=ToneCount]".into());
+    }
     let envelope = match command {
         "rf" => args.windows(2).any(|a| a == ["--engine", "envlp"]),
         "hb" => args.iter().any(|a| a == "--envelope"),

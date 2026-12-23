@@ -17,6 +17,11 @@ use zams_solve::{
 };
 
 const HELP: &str = "zams pss --netlist FILE --period T --probe 'v(out)'
+zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakdown]
+  Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
+  For autonomous operation use --section INDEX,high or INDEX,low (zero-based
+  switch index). T estimates the period. Search up to 4T for each landing.
+  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
 zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
 zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
 HB returns one period starting at the positive cosine phase of the probe fundamental.
@@ -32,7 +37,7 @@ zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [-
 For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
 the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
-All three commands accept --format csv|json and --threads 1..20.
+All three commands accept --format csv|json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 
 zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
@@ -291,6 +296,9 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             "--initial-amplitude",
         ]);
     }
+    if cmd == "pss" {
+        allowed.extend(["--poincare", "--power-breakdown", "--section"]);
+    }
     if cmd != "pss" {
         allowed.push("--frequency");
     }
@@ -317,6 +325,12 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
+    if flags.contains_key("--poincare") || flags.contains_key("--power-breakdown") {
+        return event_pss(&flags);
+    }
+    if flags.contains_key("--section") {
+        return Err("--section requires --poincare".into());
+    }
     match flags.get("--engine").map(String::as_str) {
         Some("hb") if flags.contains_key("--autonomous") || cmd == "pnoise" => {
             if flags.contains_key("--readout")
@@ -592,6 +606,23 @@ pub(super) fn forced_config(
     Ok(config)
 }
 
+fn shooting_options(
+    sim: &Simulator,
+    period: f64,
+    flags: &BTreeMap<String, String>,
+) -> Result<Shooting> {
+    Ok(Shooting {
+        period,
+        max_newton: flags
+            .get("--max-newton")
+            .map_or(Ok(10), |s| crate::integer(s))?,
+        // Pass tighter deck tolerances through to shooting. The solver
+        // applies roundoff floors to closure without changing the replay.
+        atol: sim.config.atol.min(1e-9),
+        rtol: sim.config.rtol.min(1e-7),
+    })
+}
+
 pub(super) fn shoot(
     sim: &Simulator,
     period: f64,
@@ -600,20 +631,104 @@ pub(super) fn shoot(
 ) -> Result<ForcedOrbit> {
     let orbit = ForcedOrbit::shoot_with_harmonics(
         sim,
-        Shooting {
-            period,
-            max_newton: flags
-                .get("--max-newton")
-                .map_or(Ok(10), |s| crate::integer(s))?,
-            // Pass tighter deck tolerances through to shooting. The solver
-            // applies roundoff floors to closure without changing the replay.
-            atol: sim.config.atol.min(1e-9),
-            rtol: sim.config.rtol.min(1e-7),
-        },
+        shooting_options(sim, period, flags)?,
         flags
             .get("--harmonics")
             .map_or(Ok(9), |s| crate::integer(s))?,
     )?;
     resistances.check_orbit(orbit.samples())?;
     Ok(orbit)
+}
+
+fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
+    use zams_solve::{adjoint::GuardId, floquet::PeriodicOrbit, Logic};
+    if flags.get("--engine").is_some_and(|s| s != "shooting")
+        || [
+            "--harmonics",
+            "--fund",
+            "--initial-amplitude",
+            "--cross-check",
+        ]
+        .iter()
+        .any(|k| flags.contains_key(*k))
+    {
+        return Err("event shooting does not accept harmonic balance options".into());
+    }
+    let power = flags.contains_key("--power-breakdown");
+    if power && flags.get("--format").is_some_and(|s| s != "csv") {
+        return Err("--power-breakdown requires CSV".into());
+    }
+    let section = if let Some(spec) = flags.get("--section") {
+        let (index, level) = spec
+            .split_once(',')
+            .ok_or("expected --section INDEX,high|low")?;
+        Some((
+            GuardId::Switch(crate::integer(index)?),
+            match level {
+                "high" => Logic::High,
+                "low" => Logic::Low,
+                _ => return Err("expected high or low".into()),
+            },
+        ))
+    } else {
+        if flags.contains_key("--autonomous") {
+            return Err("autonomous event shooting requires --section INDEX,high|low".into());
+        }
+        None
+    };
+    let period = forced_period(flags.get("--period").ok_or("missing --period")?)?;
+    let deck = load_transient_deck(
+        Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
+        flags,
+    )?;
+    let mut config = forced_config(&deck, period, flags)?;
+    // A hysteretic converter may have no DC switch word. The first
+    // section landing establishes its post-jump state before shooting.
+    config.uic = deck.uic;
+    config.osdi_workers = shooting_workers(flags)?;
+    let circuit = deck.circuit()?;
+    let resistances = deck.resistances(&circuit)?;
+    let mut sim = resistances.start(circuit, config, vec![])?;
+    resistances.advance(&mut sim, autonomous::start(flags)?)?;
+    let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)?;
+    for o in [&orbit.coarse, &orbit.refined] {
+        resistances.check_orbit(o.samples())?;
+    }
+    let v = orbit.multipliers[0];
+    eprintln!(
+        "STABLE lambda={:.10e}{:+.10e}i period_s={:.15e} newton_iterations={} scaled_closure={:e}",
+        v.re, v.im, orbit.coarse.period, orbit.newton_iterations, orbit.coarse.closure_error
+    );
+    if power {
+        let (a, b) = orbit.power_breakdown()?;
+        eprintln!(
+            "residual={:e} refined_residual={:e}",
+            a.residual, b.residual
+        );
+        println!("# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s");
+        println!("instance,flow_j,charge_j,total_j,avg_w");
+        for row in a.rows {
+            let mut name = row.instance;
+            if name.contains([',', '"']) {
+                name = format!("\"{}\"", name.replace('"', "\"\""));
+            }
+            println!(
+                "{name},{:.15e},{:.15e},{:.15e},{:.15e}",
+                row.flow_j, row.charge_j, row.total_j, row.avg_w
+            );
+        }
+        Ok(())
+    } else {
+        let probe = flags.get("--probe").ok_or("missing --probe")?;
+        let pair = deck.resolve_pair(probe, &sim.circuit)?;
+        let start = orbit.coarse.samples().next().unwrap().0;
+        write_pss(
+            flags,
+            probe.clone(),
+            orbit
+                .coarse
+                .samples()
+                .map(|(t, x)| (t - start, voltage_difference(x, pair))),
+        )
+    }
 }

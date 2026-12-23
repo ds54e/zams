@@ -20,6 +20,18 @@ fn tone(dc: f64, peak: f64, degrees: f64) -> Result<Source> {
     )?))
 }
 
+// These rejection tests must reach PNoise's independent stability gate,
+// even when the ordinary driven solve already refuses the orbit.
+fn noise_orbit(c: &Circuit, frequency_hz: f64, k: usize) -> Result<HarmonicBalance> {
+    let (driven, seed) = c.driven_hb(frequency_hz, k, None)?;
+    let (harmonics, _) = driven.stationary_counted(seed)?;
+    Ok(HarmonicBalance {
+        frequency_hz,
+        harmonics,
+        fft_size: driven.system.n,
+    })
+}
+
 fn close(actual: f64, expected: f64, rel: f64) {
     assert!(
         (actual / expected - 1.).abs() <= rel,
@@ -409,7 +421,7 @@ fn driven_hundred_charge_rows_accept_decay_and_reject_one_growing_mode() -> Resu
             }
             let c = b.build()?;
             c.set_osdi_workers(workers);
-            let orbit = c.harmonic_balance(F0, 1)?;
+            let orbit = noise_orbit(&c, F0, 1)?;
             let result = c.hb_pnoise(&orbit, hz, rc[0], |_, _| {
                 assert!(!unstable, "integrated noise on an unstable orbit");
                 Ok(vec![NoiseSource::between(
@@ -965,7 +977,7 @@ fn conductance_pocket(load: PocketLoad, modulation: f64, workers: usize) -> Resu
         b.device(Box::new(Mixer([p, v, v])));
     }
     let c = b.build()?;
-    let orbit = c.harmonic_balance(F0, 1)?;
+    let orbit = noise_orbit(&c, F0, 1)?;
     c.set_osdi_workers(workers);
     let err = c
         .hb_pnoise(&orbit, F0 / 4., u, |_, _| {
@@ -999,7 +1011,14 @@ fn unstable_negative_conductance_has_no_stationary_psd() -> Result<()> {
         )?),
     );
     let c = b.build()?;
-    let orbit = c.harmonic_balance(1., 1)?;
+    let orbit = noise_orbit(&c, 1., 1)?;
+    // A caller can pass a spectrum constructed outside the public solver.
+    for err in [
+        c.hb_pac(&orbit, 0.1, &[Z::new(1., 0.)]).unwrap_err(),
+        c.hb_pxf(&orbit, 0.1, (out, GROUND)).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("unstable orbit"), "{err}");
+    }
     let err = c
         .hb_pnoise(&orbit, 0.1, out, |_, _| {
             panic!("unstable orbit reached noise integration")
@@ -1180,7 +1199,7 @@ fn lightly_growing_lc_poles_have_no_stationary_psd() -> Result<()> {
     let drive = AnalyticWaveform::parse("sin", &[0., 1., 1.], 1. / 1024., 1.)?;
     b.current(GROUND, out, Source::Analytic(drive));
     let c = b.build()?;
-    let orbit = c.harmonic_balance(1., 8)?;
+    let orbit = noise_orbit(&c, 1., 8)?;
     for hz in [0.1, 0.2] {
         let err = c
             .hb_pnoise(&orbit, hz, out, |_, _| panic!("integrated unstable noise"))
@@ -1689,7 +1708,7 @@ fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
         b.device(Box::new(Product([GROUND, branch, input, lo])));
         let c = b.build()?;
         c.set_osdi_workers(workers);
-        let orbit = c.harmonic_balance(F0, 2)?;
+        let orbit = noise_orbit(&c, F0, 2)?;
         let hz = 0.1 * F0;
         let point = c.hb_pnoise(&orbit, hz, out, |_, _| {
             assert!(!unstable);
@@ -1797,7 +1816,7 @@ fn noise_transfers_and_cross_psd_four_way_zero_ulp() -> Result<()> {
             for limit in [1, 0] {
                 let mut bins = [Vec::new(), Vec::new()];
                 for (trace, selector) in bins.iter_mut().zip(&selectors) {
-                    let lambda = system.readout_adjoint(selector)?;
+                    let lambda = system.readout_adjoint(selector, &mut Default::default())?;
                     *trace = scalar_envelope_row(&lambda, dim, input.0, m, limit, 0.);
                     for (i, value) in trace.iter_mut().enumerate() {
                         let t = (i as f64 / m as f64) / F0;

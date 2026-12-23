@@ -837,7 +837,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         [] => return Err("missing pdk command (see pdk --help)".into()),
-        ["--help" | "-h"] | ["install" | "doctor" | "inspect" | "rollback", "--help" | "-h"] => {
+        ["inspect", "--help" | "-h"] => writeln!(
+            std::io::stdout(),
+            "Usage: zams pdk inspect --osdi FILE [--format csv|json | --json]
+Repeat --osdi to list operating-point outputs from multiple trusted libraries."
+        )?,
+        ["--help" | "-h"] | ["install" | "doctor" | "rollback", "--help" | "-h"] => {
             writeln!(std::io::stdout(), "{HELP}")?
         }
         ["inspect", rest @ ..] => {

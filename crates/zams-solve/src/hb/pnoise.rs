@@ -32,6 +32,16 @@ pub struct HbCrossNoisePoint {
     pub half_band_psd: Psd,
 }
 
+impl HbCrossNoisePoint {
+    fn from_bands(bands: &[Band; 2], diagnostic: &str) -> Result<Self> {
+        let power = bands.each_ref().map(Band::total);
+        if power.iter().flatten().flatten().any(|z| !z.is_finite()) {
+            return Err(error(diagnostic));
+        }
+        Ok(Self { output_psd: power[0], half_band_psd: power[1] })
+    }
+}
+
 /// Linearized free-running phase spectrum at a positive offset.
 #[derive(Clone, Copy, Debug)]
 pub struct HbPhaseNoisePoint {
@@ -217,7 +227,9 @@ impl Circuit {
                 }
                 Ok(Adjoint::Constant(h))
             } else {
-                Ok(Adjoint::Sidebands(system.readout_adjoint(&selector)?))
+                Ok(Adjoint::Sidebands(
+                    system.readout_adjoint(&selector, &mut Default::default())?,
+                ))
             }
         };
         let mut adjoints = vec![readout(a)?];
@@ -228,41 +240,42 @@ impl Circuit {
         let dim = self.core.init.len();
         let mut bands = self.project_noise(orbit, hz, &adjoints, sources)?;
 
-        // Each Bosma mode is coherent across its wave rows. Negative
-        // frequency conjugates both the scattering matrix and noise amplitudes.
         for (j, fh) in system.frequencies().enumerate() {
-            for channel in self.channels.iter() {
-                let scattering = channel.scattering(fh.abs())?;
-                for mode in channel.noise_modes(&scattering, self.core.temperature)? {
-                    let gain = std::array::from_fn(|i| {
-                        let adjoint = &adjoints[i % adjoints.len()];
-                        let mut gain = ComplexSum::default();
-                        for (&row, &amplitude) in channel.waves.iter().zip(&mode) {
-                            let amplitude = if fh < 0. { amplitude.conj() } else { amplitude };
-                            let h = match adjoint {
-                                Adjoint::Constant(h) if j == k => h[row.0],
-                                Adjoint::Constant(_) => continue,
-                                Adjoint::Sidebands(bins) => bins[j * dim + row.0].into(),
-                            };
-                            gain.add_scaled(h.conj(), amplitude);
-                        }
-                        gain.value()
-                    });
-                    bands[0].white.add_mode(gain);
-                    if j.abs_diff(k) <= k / 2 {
-                        bands[1].white.add_mode(gain);
+            self.add_channel_noise(fh, j.abs_diff(k) <= k / 2, &mut bands, |gain, i, row, amplitude| {
+                let h = match &adjoints[i % adjoints.len()] {
+                    Adjoint::Constant(h) if j == k => h[row.0],
+                    Adjoint::Constant(_) => return,
+                    Adjoint::Sidebands(bins) => bins[j * dim + row.0].into(),
+                };
+                gain.add_scaled(h.conj(), amplitude);
+            })?;
+        }
+        HbCrossNoisePoint::from_bands(&bands, "non-finite HB PNoise spectrum")
+    }
+
+    // Each Bosma mode is coherent across wave rows. At negative frequency
+    // conjugate the noise amplitudes before applying the readout adjoint.
+    fn add_channel_noise(
+        &self, hz: f64, half: bool, bands: &mut [Band; 2],
+        mut project: impl FnMut(&mut ComplexSum, usize, Node, Z),
+    ) -> Result<()> {
+        for channel in self.channels.iter() {
+            let scattering = channel.scattering(hz.abs())?;
+            for mode in channel.noise_modes(&scattering, self.core.temperature)? {
+                let gains = std::array::from_fn(|i| {
+                    let mut gain = ComplexSum::default();
+                    for (&row, &v) in channel.waves.iter().zip(&mode) {
+                        project(&mut gain, i, row, if hz < 0. { v.conj() } else { v });
                     }
+                    gain.value()
+                });
+                bands[0].white.add_mode(gains);
+                if half {
+                    bands[1].white.add_mode(gains);
                 }
             }
         }
-        let power = bands.each_ref().map(Band::total);
-        if power.iter().flatten().flatten().any(|s| !s.is_finite()) {
-            return Err(error("non-finite HB PNoise spectrum"));
-        }
-        Ok(HbCrossNoisePoint {
-            output_psd: power[0],
-            half_band_psd: power[1],
-        })
+        Ok(())
     }
 
     /// PPV phase noise with all device sources. Integrating the fractional
@@ -769,3 +782,6 @@ fn envelope(
 #[cfg(test)]
 #[path = "pnoise_tests.rs"]
 mod tests;
+
+#[path = "qp_noise.rs"]
+mod qp_noise;

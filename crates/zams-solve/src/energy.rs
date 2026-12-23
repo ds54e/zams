@@ -1,0 +1,465 @@
+//! Signed electrical work on a recorded cycle. The assembled linear matrices
+//! also contain unnamed shunts. Remove only the explicitly itemized linear
+//! stamps from those matrices, independently of the conservation check.
+use super::*;
+use crate::{
+    floquet::{EventOrbit, PeriodicOrbit},
+    DenseStep,
+};
+use sens::Device as D;
+
+const OTHER: &str = "<unattributed>";
+const LIMIT: f64 = 1e-3;
+
+#[derive(Debug, Clone)]
+pub struct EnergyRow {
+    pub instance: String,
+    pub flow_j: f64,
+    pub charge_j: f64,
+    pub total_j: f64,
+    pub avg_w: f64,
+    pub source: bool,
+}
+
+#[derive(Debug)]
+pub struct CycleEnergy {
+    pub rows: Vec<EnergyRow>,
+    pub delivered_j: f64,
+    pub residual: f64,
+}
+
+#[derive(Default)]
+struct Work {
+    flow: f64,
+    charge: f64,
+    source: bool,
+}
+type Ledger = BTreeMap<String, Work>;
+
+// Every segment shares the immutable device layout. Resolve instance
+// identities once, retaining the segment-specific switch and driver states.
+struct Names<'a> {
+    sources: Vec<Option<String>>,
+    switches: Vec<Option<&'a str>>,
+    native: Vec<Option<&'a str>>,
+    builtin: Vec<Option<&'a str>>,
+    diodes: Vec<Option<&'a str>>,
+}
+impl<'a> Names<'a> {
+    fn new(c: &'a Circuit) -> Self {
+        let core = &c.core;
+        let mut sources = vec![None; core.sources.len()];
+        let mut switches = vec![None; c.switches.len()];
+        let mut native = vec![None; core.recipes.len()];
+        let mut builtin = vec![None; core.devices.len()];
+        let mut diodes = vec![None; core.diodes.len()];
+        for (name, d) in &core.sens_devices {
+            match *d {
+                D::Source { index, .. } => sources[index] = Some(name.as_str()),
+                D::Osdi(i) => native[i] = Some(name.as_str()),
+                D::Switch(i) => switches[i] = Some(name.as_str()),
+                D::Diode { index, .. } => {
+                    diodes[index] = Some(name.as_str());
+                    if let Some(i) = core.diodes[index].charge_device {
+                        builtin[i] = Some(name.as_str());
+                    }
+                }
+                D::Mos1(ref m, ref gate, _) => {
+                    for (i, d) in core.devices.iter().enumerate() {
+                        if std::ptr::addr_eq(d.0.as_ref(), m.as_ref())
+                            || gate
+                                .as_ref()
+                                .is_some_and(|g| std::ptr::addr_eq(d.0.as_ref(), g.as_ref()))
+                        {
+                            builtin[i] = Some(name.as_str());
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        let mut labels = vec![None; sources.len()];
+        for (i, (p, _, _)) in core.sources.iter().enumerate() {
+            // CCVS front ends reserve a zero RHS before binding the gain.
+            if *p != GROUND
+                && core.current_rows[p.0]
+                && core
+                    .sens_devices
+                    .iter()
+                    .any(|(_, d)| matches!(d,D::Gain{rows:(b,_),voltage:true,..} if b==p))
+            {
+                continue;
+            }
+            let label = sources[i]
+                .map(str::to_owned)
+                .or_else(|| {
+                    core.named_sources
+                        .iter()
+                        .find(|(_, s)| s.index == i)
+                        .map(|(k, _)| k.clone())
+                })
+                .or_else(|| {
+                    core.branches
+                        .iter()
+                        .find(|(_, b)| *b == p && core.current_rows[p.0])
+                        .map(|(name, _)| name.clone())
+                })
+                .unwrap_or_else(|| format!("source[{i}]"));
+
+            labels[i] = Some(label);
+        }
+        Self {
+            sources: labels,
+            switches,
+            native,
+            builtin,
+            diodes,
+        }
+    }
+}
+
+impl PeriodicOrbit {
+    /// Integrate one orbit, including independent sources, without rescaling.
+    pub fn cycle_energy(&self) -> Result<CycleEnergy> {
+        let mut ledger = Ledger::new();
+        let mut index = None;
+        for (c, s) in self.tape.dense_steps() {
+            let names = index.get_or_insert_with(|| Names::new(c));
+            if c.switches.iter().any(|s| s.ron == 0.) {
+                return Err(error(
+                    "power breakdown refuses ron=0 (impulsive charge sharing)",
+                ));
+            }
+            // Integration by parts: ∫ v dq = [v q] - ∫ q dv. In normalized
+            // time the Jacobian h cancels from the second integral. This is
+            // exact for quadratic v and q and avoids differencing small q.
+            let r = 0.5 * 0.6_f64.sqrt();
+            for (u, w, edge) in [
+                (0., 0., -1.),
+                (0.5 - r, 5. / 18., 0.),
+                (0.5, 4. / 9., 0.),
+                (0.5 + r, 5. / 18., 0.),
+                (1., 0., 1.),
+            ] {
+                let x: Vec<_> = (0..s.first.len()).map(|i| s.node_at(Node(i), u)).collect();
+                Point {
+                    s: &s,
+                    x: &x,
+                    u,
+                    w,
+                    edge,
+                }
+                .accumulate(c, names, &mut ledger)?;
+            }
+        }
+        let mut rows = vec![];
+        let mut delivered_j = 0.;
+        let mut sum = 0.;
+        for (instance, work) in ledger {
+            let total_j = work.flow + work.charge;
+            let avg_w = total_j / self.period;
+            if !avg_w.is_finite() {
+                return Err(error(format!("nonfinite energy for {instance}")));
+            }
+            if work.source {
+                delivered_j += (-total_j).max(0.);
+            }
+            sum += total_j;
+            rows.push(EnergyRow {
+                instance,
+                flow_j: work.flow,
+                charge_j: work.charge,
+                total_j,
+                avg_w,
+                source: work.source,
+            });
+        }
+        let residual = sum.abs() / delivered_j;
+        if !delivered_j.is_finite() || !residual.is_finite() || residual > LIMIT {
+            return Err(error(format!("cycle conservation residual={residual:e} absorbed_j={sum:e} delivered_j={delivered_j:e}")));
+        }
+        Ok(CycleEnergy {
+            rows,
+            residual,
+            delivered_j,
+        })
+    }
+}
+
+impl EventOrbit {
+    /// Require both balances and every flow, charge and total to agree
+    /// within 0.1% of the row scale, with a near-zero absolute floor.
+    pub fn power_breakdown(&self) -> Result<(CycleEnergy, CycleEnergy)> {
+        let a = self.coarse.cycle_energy()?;
+        let b = self.refined.cycle_energy()?;
+        if a.rows.len() != b.rows.len() {
+            return Err(error("power row count changed"));
+        }
+        for (x, y) in a.rows.iter().zip(&b.rows) {
+            let floor = 1e-6 * a.delivered_j;
+            let scale = x.flow_j.abs().max(x.charge_j.abs()).max(x.total_j.abs());
+            let drift = (x.flow_j - y.flow_j)
+                .abs()
+                .max((x.charge_j - y.charge_j).abs())
+                .max((x.total_j - y.total_j).abs())
+                .max((x.avg_w - y.avg_w).abs() * self.coarse.period);
+            if x.instance != y.instance || drift > floor + LIMIT * scale {
+                return Err(error(format!(
+                    "{} grid drift_j={drift:e} residual={:e} refined_residual={:e}",
+                    x.instance, a.residual, b.residual
+                )));
+            }
+        }
+        Ok((a, b))
+    }
+}
+
+struct Point<'a> {
+    s: &'a DenseStep,
+    x: &'a [f64],
+    u: f64,
+    w: f64,
+    edge: f64,
+}
+impl Point<'_> {
+    fn accumulate(&self, c: &Circuit, names: &Names<'_>, ledger: &mut Ledger) -> Result<()> {
+        let core = &c.core;
+        let t = self.s.time_at(self.u);
+        let x = self.x;
+        let v = |p| voltage(x, p);
+        let dv = |p| {
+            if p == GROUND {
+                0.
+            } else {
+                let poly = self.s.polynomial(p);
+                self.edge * v(p) - self.w * (2. * poly.a * self.u + poly.b)
+            }
+        };
+        let dt = (self.s.end - self.s.start) * self.w;
+        let electrical =
+            |p: Node| p != GROUND && !core.current_rows[p.0] && !core.die.nodes.contains(&p);
+        let mut linear = Work::default();
+        let mut winding_terminals = 0.;
+        let f = core.g.product(x);
+        let q = core.q.lin.product(x);
+        for i in 0..x.len() {
+            let p = Node(i);
+            if electrical(p) {
+                linear.flow += dt * v(p) * f[i];
+                linear.charge += dv(p) * q[i];
+            }
+        }
+        let mut add = |name: &str, flow: f64, charge: f64, source: bool, assembled: bool| {
+            let row = match ledger.get_mut(name) {
+                Some(row) => row,
+                None => ledger.entry(name.to_owned()).or_default(),
+            };
+            row.flow += dt * flow;
+            row.charge += charge;
+            row.source |= source;
+            if assembled {
+                linear.flow -= dt * flow;
+                linear.charge -= charge;
+            }
+        };
+        let branch = |row| -> Result<f64> {
+            let k = core
+                .kvl
+                .iter()
+                .find(|k| k.row == row)
+                .ok_or_else(|| error("missing voltage branch"))?;
+            let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
+            Ok((v(p) - v(n)) * v(row))
+        };
+        let Names {
+            sources,
+            switches,
+            native,
+            builtin,
+            diodes,
+        } = names;
+        for (name, d) in &core.sens_devices {
+            match *d {
+                D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } | D::Mos1(..) => (),
+                D::Resistor(i, ..) | D::DiodeSeries(i, _) => {
+                    let (p, n, r) = core.resistors[i];
+                    if core.die.nodes.contains(&p) || core.die.nodes.contains(&n) {
+                        continue;
+                    }
+                    let drop = v(p) - v(n);
+                    let current = core
+                        .resistor_branches
+                        .get(&i)
+                        .map_or_else(|| drop / r, |&b| v(b));
+                    add(name, drop * current, 0., false, true)
+                }
+                D::Capacitor(i) => {
+                    let (p, n, cap) = core.capacitors[i];
+                    if !core.die.nodes.contains(&p) && !core.die.nodes.contains(&n) {
+                        add(name, 0., (dv(p) - dv(n)) * cap * (v(p) - v(n)), false, true)
+                    }
+                }
+                D::Inductor(i) => {
+                    let (p, n, b, l) = core.inductors[i];
+                    // Remove the terminal KCL stamp exactly once. For an
+                    // uncoupled winding use v = L di/dt on the dense current
+                    // polynomial. Interpolating v independently breaks the
+                    // constitutive law between stages and creates false loss.
+                    let terminal = (v(p) - v(n)) * v(b);
+                    if core.mutual_count == 0 {
+                        let current = self.s.polynomial(b);
+                        winding_terminals += dt * terminal;
+                        let rate =
+                            (2. * current.a * self.u + current.b) / (self.s.end - self.s.start);
+                        add(name, l * v(b) * rate, 0., false, false)
+                    } else {
+                        add(name, terminal, 0., false, true)
+                    }
+                }
+                D::Gain {
+                    rows: (p, n),
+                    control: (a, b),
+                    gain,
+                    voltage,
+                } => {
+                    let power = if voltage {
+                        branch(p)?
+                    } else {
+                        (v(p) - v(n)) * gain * (v(a) - v(b))
+                    };
+                    add(name, power, 0., true, true)
+                }
+                D::Mutual { .. } => (), // included in winding terminal voltages
+            }
+        }
+        for (i, (p, n, src)) in core.sources.iter().enumerate() {
+            if core.die.nodes.contains(p) || core.die.nodes.contains(n) {
+                continue;
+            }
+            let Some(label) = &sources[i] else { continue };
+            if *p != GROUND && core.current_rows[p.0] {
+                add(label, branch(*p)?, 0., true, true)
+            } else {
+                // Independent sources are stored in RHS injection order.
+                add(label, (v(*n) - v(*p)) * src.value(t), 0., true, false)
+            }
+        }
+        for (i, tr) in c.transitions.iter().enumerate() {
+            add(
+                &format!("transition[{i}]"),
+                branch(tr.branch)?,
+                0.,
+                true,
+                true,
+            )
+        }
+        for (i, SmoothCurrent(p, n, law)) in core.smooth.iter().enumerate() {
+            add(
+                &format!("drive[{i}]"),
+                (v(*p) - v(*n)) * law(t, c.source_limit).0,
+                0.,
+                true,
+                false,
+            )
+        }
+        for (i, (port, drive)) in c
+            .norton_ports()
+            .iter()
+            .zip(c.norton_drives.iter())
+            .enumerate()
+        {
+            let (g, j) = drive.at(t);
+            let drop = port.terminal_voltage(x);
+            add(
+                &format!("norton[{i}]"),
+                drop * (g * drop - j),
+                0.,
+                true,
+                false,
+            )
+        }
+        for d in c.drivers.iter() {
+            let [gp, gn] = d.conductances(t);
+            add(
+                OTHER,
+                gp * (v(d.vdd) - v(d.pad)).powi(2) + gn * (v(d.vss) - v(d.pad)).powi(2),
+                0.,
+                false,
+                false,
+            );
+        }
+        for (i, sw) in c.switches.iter().enumerate() {
+            let drop = v(sw.p) - v(sw.n);
+            let current = core
+                .switch_branches
+                .get(&i)
+                .map_or_else(|| drop / sw.resistance(), |&b| v(b));
+            add(
+                switches[i].unwrap_or(OTHER),
+                drop * current,
+                0.,
+                false,
+                false,
+            )
+        }
+        for (i, d) in core.diodes.iter().enumerate() {
+            add(
+                diodes[i].unwrap_or(OTHER),
+                (v(d.p) - v(d.n)) * d.current(x),
+                0.,
+                false,
+                false,
+            )
+        }
+        let mut stamp = LocalStamp::default();
+        let mut local = vec![];
+        for (i, d) in core.devices.iter().enumerate() {
+            evaluate(d.0.as_ref(), t, x, EvalMode::SAMPLE, &mut local, &mut stamp);
+            let source =
+                d.0.behavioral_source()
+                    .map(|label| label.rsplit(": ").next().unwrap_or(label));
+            for (j, &p) in d.0.nodes().iter().enumerate() {
+                if electrical(p) {
+                    add(
+                        builtin[i].or(source).unwrap_or(OTHER),
+                        v(p) * stamp.f[j],
+                        dv(p) * stamp.q[j],
+                        source.is_some(),
+                        false,
+                    )
+                }
+            }
+        }
+        let w = c.workspace.lock().unwrap();
+        if let Some(pool) = &w.native {
+            for (i, a) in pool.pool.lock().unwrap().devices.iter_mut().enumerate() {
+                let name = native[i]
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("osdi[{i}]"));
+                let bias: Vec<_> = a
+                    .scatter()
+                    .local_to_external
+                    .iter()
+                    .map(|&j| x[j as usize])
+                    .collect();
+                let saved = a.snapshot();
+                let result = a
+                    .eval(&bias, t, zams_osdi::abi::ANALYSIS_TRAN)
+                    .map(|stamp| {
+                        for (j, &kind) in stamp.scatter.slot_class.iter().enumerate() {
+                            if kind == SlotClass::Terminal {
+                                let p = Node(stamp.scatter.local_to_external[j] as usize);
+                                add(&name, v(p) * stamp.f[j], dv(p) * stamp.q[j], false, false)
+                            }
+                        }
+                    });
+                a.restore(&saved).map_err(native_error)?;
+                result.map_err(native_error)?;
+            }
+        }
+        let row = ledger.entry(OTHER.into()).or_default();
+        row.flow += linear.flow - winding_terminals;
+        row.charge += linear.charge;
+        Ok(())
+    }
+}

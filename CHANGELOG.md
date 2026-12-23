@@ -2,6 +2,17 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.20.0] - 2026-12-23
+
+- **M39 · Periodic small-signal analysis.** Matrix-free LPTV PAC, PXF, PSP and PSTB matched bit for bit at one and 20 workers through 50,000 nodes. The [50k sweep](bench/m39.md) peaked at 1,224,056 KiB. On the 1k smooth pump, PAC ran 16.730× faster than signed sparse LU (16.7× rounded). Without declared smooth regions it ran at 0.603× the direct speed. PSTB uses dense QR through 64 unknowns, then checks the eight leading Arnoldi multipliers against the transpose projection, with dense fallback through 512. A marginal or growing mode coupled to the grounded probe blocks the report.
+- **M40 · Two-tone RF.** QPHB certifies both IM3 products by refining order and grid density, extrapolates IIP3 to zero drive and reports single-tone and equal-power two-tone P1dB. QPNOISE requires a stable common period and checks translated frequencies against measured channel bandwidth. The reported 22.3× speedup and 0.119× peak allocation ratio cleared the 3× minimum speedup and 0.35× maximum allocation gates. The [isolated 500-node rerun](bench/m40.md) measured 24.259× and 0.11927× against signed-complex sparse LU. The ratio measures live requested bytes. Using independent real coordinates for LU reduced the speedup to about 6×.
+- **M41 · Event-driven Poincaré shooting.** `pss --poincare` follows switch events on a fixed mesh. Use `--section` for an autonomous return. Both grids must follow the same event path and pass the Floquet stability check. Unstable or undecidable modes block output. The reported converter speedups were 41–43×. [Five-run release medians](bench/m41.md) gave 44.54× for buck, 41.89× for boost and 44.25× for inverting buck-boost against the faster of settling and transient stepping. Each exceeded the 8× target and 5× cutoff.
+- **Cycle energy.** `--power-breakdown` uses the same stability gate and emits signed per-instance electrical energy and average power as CSV. Both meshes must balance within 0.1% of delivered energy. Flow, charge and total energy must agree to 0.1% of the row scale plus one millionth of delivered energy. Ideal zero-resistance switches are unsupported.
+- **M41.1 · Structural Reset VII.** Shared Arnoldi projection, GMRES updates, channel noise accumulation, shooting tolerances and noise reporting across the RF analyses.
+
+- **Driven stability (P0-B).** Floquet checks guard driven HB and QPHB against unstable converged solutions.
+- **16 corrections after v0.19.0 (#830–#843, #845–#846).** Repaired reactive design derivatives, mixed Norton and logic checks, Gear at pulse corners, parallel flux laws, source-tree stress checks, passive fitting, compatibility diagnostics, sine peak detection and single-point DC comparisons. Updated output errors, probe guidance, PDK and runner help, and worker limits. See the [release notes](.github/release-notes/v0.20.0.md).
+
 ## [0.19.0] - 2026-12-23
 
 - **M36 · Parasitic extraction.** Flat and hierarchical SPICE decks can stream runs of resistors and capacitors with interned names. The CLI tries supernodal sparse LDLᵀ on eligible linear RC transients above 32 unknowns. It checks pivots and the full system residual, then falls back to LU if certification fails. Library callers can opt in with `Config::spd_ldlt`. See [qualification and limits](bench/m36.md).

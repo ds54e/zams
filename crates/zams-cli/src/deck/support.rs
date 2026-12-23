@@ -15,6 +15,7 @@ impl super::DeckPlan<'_> {
         deck: &SpiceDeck,
         rf: &rf::Deck,
         extra: &[LocatedExtra],
+        uic: bool,
     ) -> Result<()> {
         let flags = self.flags;
         let mut analyses = Vec::new();
@@ -82,6 +83,12 @@ impl super::DeckPlan<'_> {
             };
             let forced = matches!(analysis, "pss" | "pac" | "pnoise" | "pstb")
                 && !flags.contains_key("--autonomous");
+            // Event shooting with UIC never solves the singular DC loop.
+            // Integrate the winding flux and let the Floquet gate reject
+            // any conserved (unit multiplier) current mode.
+            let event_uic = analysis == "pss"
+                && uic
+                && (flags.contains_key("--poincare") || flags.contains_key("--power-breakdown"));
             for port in &rf.nports {
                 check(Kind::Nport, &port.name, Some(&port.origin))?;
                 if forced
@@ -151,9 +158,36 @@ impl super::DeckPlan<'_> {
                     check(Kind::Pwl, name, origin)
                 }
             };
-            if !winding.is_empty() || hb || shooting.is_some() {
+            let unsupported_line =
+                |kind| matches!((analysis, kind), ("pz", 't' | 'o') | ("sens", 't'));
+            let check_switches = matches!(analysis, "hb" | "hbmatch");
+            if analysis == "pz" {
+                for line in &rf.lines {
+                    check(Kind::TransmissionLine, &line.name, line.origin.as_ref())?;
+                }
+            }
+            if !winding.is_empty()
+                || hb
+                || shooting.is_some()
+                || check_switches
+                || (matches!(analysis, "pz" | "sens") && deck.element_kinds().any(unsupported_line))
+            {
                 for e in deck.elements() {
-                    if e.kind == 'l' && voltages.contains(&winding[&e.name]) {
+                    if unsupported_line(e.kind) {
+                        check(Kind::TransmissionLine, &e.name, e.location.as_ref())?;
+                    }
+                    // Negative hysteresis lowers to a smooth conductance.
+                    if check_switches
+                        && e.kind == 's'
+                        && deck
+                            .switch_model(e)?
+                            .numeric
+                            .iter()
+                            .any(|(k, v)| k == "vh" && *v >= 0.)
+                    {
+                        check(Kind::DiscreteSwitch, &e.name, e.location.as_ref())?;
+                    }
+                    if !event_uic && e.kind == 'l' && voltages.contains(&winding[&e.name]) {
                         check(Kind::VoltageLoop, &e.name, e.location.as_ref())?;
                     }
                     if hb || shooting.is_some() {
@@ -165,6 +199,11 @@ impl super::DeckPlan<'_> {
             }
             for (device, site) in extra {
                 match device {
+                    Extra::CurrentSwitch {
+                        name, hysteresis, ..
+                    } if check_switches && *hysteresis >= 0. => {
+                        check(Kind::DiscreteSwitch, name, site.as_ref())?
+                    }
                     Extra::Laplace { name, .. } => check(Kind::Laplace, name, site.as_ref())?,
                     Extra::Mutual(name, a, b, k)
                         if k.abs() == 1.

@@ -1729,7 +1729,7 @@ impl<'a> DeckPlan<'a> {
             grids.insert("ac".into(), grid);
         }
         rf.order_ports(self.use_sp_ports)?;
-        self.check_support(&deck, &rf, &extra)?;
+        self.check_support(&deck, &rf, &extra, uic)?;
         let mut router = router;
         let selected_cells = std::mem::take(&mut router.selected_cells);
         router.bind(&mut deck, &loaded_libraries)?;

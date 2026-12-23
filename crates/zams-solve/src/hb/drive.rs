@@ -195,7 +195,14 @@ impl Circuit {
             let (axis, dc, fundamental, hz) = match source {
                 Source::Dc(v) => (0, *v, Z::default(), 0.),
                 Source::Analytic(w) => {
-                    let (i, dc, tone) = w.hb_tone(&frequencies)?;
+                    let (i, dc, tone) = w.hb_tone(&frequencies).map_err(|e| {
+                        if N == 2 && e.to_string().contains("differs from requested") {
+                            HbInputDiagnostic::ToneCount
+                                .error(format!("QP HB requires exactly two tones: {e}"))
+                        } else {
+                            e
+                        }
+                    })?;
                     let tone = w.hb_sin_parameters(frequencies[i]).map_or(tone, |sin| {
                         self.hb_sin_quadratures((*p, *n), tone, sin.phase_degrees)
                     });

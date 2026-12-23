@@ -1066,6 +1066,9 @@ impl Channel {
     pub(crate) fn flight_time(&self) -> Option<f64> {
         self.state.model.delay_window().map(|(td, _)| td)
     }
+    pub(crate) fn measured_through(&self) -> Option<f64> {
+        self.state.model.sample_band
+    }
     pub(crate) fn fit_band_hz(&self) -> Option<f64> {
         self.state.model.fit_band_hz()
     }

@@ -1,7 +1,10 @@
 //! Matrix-free shooting and small-signal analyses for forced and autonomous periodic orbits.
 use crate::circuit::{continue_from, is_fatal_osdi_error};
 use crate::{
-    adjoint::step_linearize, error, linear::Matrix, sparse_lu::GpLu, sparse_lu::SparseLuBackend,
+    adjoint::LuTemplatePool,
+    error,
+    linear::Matrix,
+    sparse_lu::{SparseLuBackend, StoredLu},
     Complex64, DenseStep, Method, Node, Result, Simulator, GAMMA, GROUND,
 };
 use std::{f64::consts::TAU, sync::Arc};
@@ -10,8 +13,8 @@ use std::{f64::consts::TAU, sync::Arc};
 mod pstb;
 #[path = "shooting_noise.rs"]
 mod shooting_noise;
+use pstb::ConstantPencil;
 pub use pstb::PstbReport;
-use pstb::{ConstantPencil, MAX_PSTB_UNKNOWNS};
 use shooting_noise::Projection;
 
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +63,7 @@ struct ShootingMesh {
 }
 
 struct Stage {
-    lu: GpLu,
+    lu: StoredLu,
     left: Matrix,
 }
 
@@ -113,13 +116,31 @@ fn transpose_add(matrix: &Matrix, x: &[f64], out: &mut [f64]) {
     }
 }
 
+// Reserve room for two meshes (Newton trial or grounded probe), the
+// simulator, shared symbolics, and the Krylov basis below 32 GiB.
+const MESH_BUDGET: u128 = 14 << 30;
+
 impl Step {
+    fn storage(&self) -> u128 {
+        let n = self.state.len() as u128;
+        let stage = |s: &Stage| {
+            8 * n + 40 * n + 16 * (s.left.nnz() + s.lu.nnz() - 2 * s.left.dim()) as u128
+        };
+        2048 + 16 * n
+            + stage(&self.last)
+            + self
+                .middle
+                .as_ref()
+                .map_or(0, |m| stage(&m.stage) + 8 * n + 16 * m.to_end.nnz() as u128)
+    }
+
     fn factor(
-        sim: &Simulator,
+        c: &crate::Circuit,
         s: DenseStep,
+        pool: &mut LuTemplatePool,
+        clamps: &[Node],
         mut observe: impl FnMut(&Matrix, &Matrix),
     ) -> Result<Self> {
-        let c = &sim.circuit;
         let h = s.end - s.start;
         let (fl, ql) = c.transient_jacobians(s.start, &s.first)?;
         let (fe, qe) = c.transient_jacobians(s.end, &s.last)?;
@@ -139,11 +160,17 @@ impl Step {
             let mut to_end = Matrix::new(n);
             add_scaled(&mut to_end, &qm, k * w);
             add_scaled(&mut left, &ql, k * (1. - w));
+            for &node in clamps {
+                to_middle.replace_row(node.0, vec![]);
+                to_end.replace_row(node.0, vec![]);
+            }
+            to_middle.freeze();
+            to_end.freeze();
             (
                 k,
                 Some(Middle {
                     stage: Stage {
-                        lu: step_linearize(&fm, &qm, k, &[])?,
+                        lu: pool.linearize(&fm, &qm, k, clamps)?.into_stored(),
                         left: to_middle,
                     },
                     time,
@@ -154,12 +181,16 @@ impl Step {
             add_scaled(&mut left, &ql, 1. / h);
             (1. / h, None)
         };
+        for &node in clamps {
+            left.replace_row(node.0, vec![]);
+        }
+        left.freeze();
         Ok(Self {
             start: s.start,
             end: s.end,
             middle,
             last: Stage {
-                lu: step_linearize(&fe, &qe, alpha, &[])?,
+                lu: pool.linearize(&fe, &qe, alpha, clamps)?.into_stored(),
                 left,
             },
             bias: s.stage,
@@ -279,6 +310,24 @@ fn krylov_hypot(a: f64, b: f64) -> f64 {
     (root + ((-root).mul_add(root, sum) + low) / (2. * root)) * scale.recip()
 }
 
+// Fixed reduction boundaries preserve the accumulation order across pools.
+fn fixed_dot(x: &[f64], y: &[f64], workers: usize) -> f64 {
+    const CHUNK: usize = 8192;
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(v, q)| v * q).sum::<f64>();
+    if x.len() <= CHUNK {
+        return dot(x, y);
+    }
+    let mut parts = vec![0.; x.len().div_ceil(CHUNK)];
+    crate::linear::parallel(&mut parts, workers.max(1), 1, |i, p| {
+        let start = i * CHUNK;
+        let end = (start + CHUNK).min(x.len());
+        *p = dot(&x[start..end], &y[start..end]);
+        Ok(())
+    })
+    .expect("infallible GMRES dot");
+    parts.into_iter().sum()
+}
+
 fn norm(x: &[f64]) -> f64 {
     x.iter().copied().fold(0., krylov_hypot)
 }
@@ -292,6 +341,8 @@ pub(crate) struct GmresWorkspace {
     product: Vec<f64>,
     basis: Vec<f64>,
     columns: Vec<f64>,
+    pub(crate) iterations: usize,
+    pub(crate) workers: usize,
     rotations: Vec<(f64, f64)>,
     g: Vec<f64>,
 }
@@ -299,14 +350,123 @@ pub(crate) struct GmresWorkspace {
 pub(crate) fn gmres(
     b: &[f64],
     product_roundoff: f64,
+    rtol: f64,
     apply: impl FnMut(&[f64], &mut [f64]),
 ) -> Result<Vec<f64>> {
     let mut workspace = GmresWorkspace::default();
-    workspace.solve(b, product_roundoff, 1e-10, 32, apply)?;
+    workspace.solve(b, product_roundoff, rtol, 32, apply)?;
     Ok(workspace.x)
 }
 
+// Both GMRES variants use the same incremental QR. Flexible GMRES
+// updates x in the preconditioned basis, ordinary GMRES in the Krylov basis.
+fn rotate_column(h: &mut [f64], rotations: &[(f64, f64)]) {
+    for (i, &(c, s)) in rotations.iter().enumerate() {
+        (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], -s * h[i] + c * h[i + 1]);
+    }
+}
+
+fn update_solution(
+    x: &mut [f64],
+    g: &mut [f64],
+    columns: &[f64],
+    stride: usize,
+    basis: &[f64],
+    used: usize,
+) {
+    let n = x.len();
+    for j in (0..used).rev() {
+        let h = &columns[j * stride..];
+        let y = g[j] / h[j];
+        axpy(x, y, &basis[j * n..][..n]);
+        axpy(&mut g[..j], -y, &h[..j]);
+    }
+}
+
 impl GmresWorkspace {
+    /// Right-preconditioned GMRES. For a fixed inverse the Krylov unknown
+    /// is y and x = M⁻¹y. Only a changing inverse needs the separate Z basis.
+    pub(crate) fn solve_flexible(
+        &mut self,
+        b: &[f64],
+        restart: usize,
+        varying: bool,
+        mut inverse: impl FnMut(&[f64], &mut [f64]),
+        mut apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<Vec<f64>> {
+        let n = b.len();
+        let mut direction = vec![0.; n];
+        if !varying {
+            let y = self.solve(b, 1e-14, 1e-10, restart, |v, out| {
+                inverse(v, &mut direction);
+                apply(&direction, out);
+            })?;
+            inverse(y, &mut direction);
+            return Ok(direction);
+        }
+
+        let m = restart.min(n);
+        let mut z = vec![0.; m * n];
+        let mut x = vec![0.; n];
+        let mut residual = b.to_vec();
+        let target = 1e-10 * norm(b);
+        for _ in 0..16 {
+            let beta = norm(&residual);
+            if !beta.is_finite() {
+                return Err(error("non-finite FGMRES residual"));
+            }
+            if beta <= target {
+                return Ok(x);
+            }
+            self.basis.clear();
+            self.basis.extend(residual.iter().map(|v| v / beta));
+            self.columns.resize(m * (m + 1), 0.);
+            self.rotations.clear();
+            self.g.resize(m + 1, 0.);
+            self.g[0] = beta;
+            for (j, zj) in z.chunks_exact_mut(n).enumerate() {
+                inverse(&self.basis[j * n..], zj);
+                apply(zj, &mut direction);
+                let h = &mut self.columns[j * (m + 1)..][..j + 2];
+                h.fill(0.);
+                for _ in 0..2 {
+                    for (i, q) in self.basis.chunks_exact(n).enumerate() {
+                        let a = direction.iter().zip(q).map(|(v, q)| v * q).sum::<f64>();
+                        h[i] += a;
+                        axpy(&mut direction, -a, q);
+                    }
+                }
+                let next = norm(&direction);
+                rotate_column(h, &self.rotations);
+                let d = h[j].hypot(next);
+                if !d.is_finite() || d == 0. {
+                    return Err(error("singular FGMRES system"));
+                }
+                let (c, s) = (h[j] / d, next / d);
+                self.rotations.push((c, s));
+                h[j] = d;
+                self.g[j + 1] = -s * self.g[j];
+                self.g[j] *= c;
+                if self.g[j + 1].abs() <= target || j + 1 == m {
+                    break;
+                }
+                self.basis.extend(direction.iter().map(|v| v / next));
+            }
+            update_solution(
+                &mut x,
+                &mut self.g,
+                &self.columns,
+                m + 1,
+                &z,
+                self.rotations.len(),
+            );
+            apply(&x, &mut direction);
+            residual.copy_from_slice(b);
+            axpy(&mut residual, -1., &direction);
+        }
+        Err(error("FGMRES failed to converge"))
+    }
+
     // Restarted real GMRES with reorthogonalization and incremental Givens QR.
     // The operator overwrites the entire output, including on the fresh
     // product used to check each candidate.
@@ -318,7 +478,10 @@ impl GmresWorkspace {
         max_restart: usize,
         mut apply: impl FnMut(&[f64], &mut [f64]),
     ) -> Result<&mut [f64]> {
+        self.iterations = 0;
         let Self {
+            iterations,
+            workers,
             x,
             residual,
             product,
@@ -356,21 +519,20 @@ impl GmresWorkspace {
             for j in 0..m {
                 let source = if j == 0 { &*residual } else { &*product };
                 basis.extend(source.iter().map(|v| v / divisor));
+                *iterations += 1;
                 apply(&basis[j * b.len()..], product);
                 let h = &mut columns[j * stride..][..j + 2];
                 h.fill(0.);
                 for _ in 0..2 {
                     for (i, q) in basis.chunks_exact(b.len()).enumerate() {
-                        let a: f64 = product.iter().zip(q).map(|(v, q)| v * q).sum();
+                        let a = fixed_dot(product, q, *workers);
                         h[i] += a;
                         axpy(product, -a, q);
                     }
                 }
                 let next = norm(product);
                 h[j + 1] = next;
-                for (i, &(c, s)) in rotations.iter().enumerate() {
-                    (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], -s * h[i] + c * h[i + 1]);
-                }
+                rotate_column(h, rotations);
                 let diag = krylov_hypot(h[j], next);
                 if diag == 0. || !diag.is_finite() {
                     return Err(error("singular or non-finite periodic GMRES system"));
@@ -384,12 +546,7 @@ impl GmresWorkspace {
                 }
                 divisor = next;
             }
-            for j in (0..rotations.len()).rev() {
-                let h = &columns[j * stride..];
-                let y = g[j] / h[j];
-                axpy(x, y, &basis[j * b.len()..][..b.len()]);
-                axpy(&mut g[..j], -y, &h[..j]);
-            }
+            update_solution(x, g, columns, stride, basis, rotations.len());
             residual.copy_from_slice(b);
             apply(x, product);
             axpy(residual, -1., product);
@@ -494,6 +651,18 @@ impl ShootingMesh {
                 "forced shooting requires smooth deterministic memoryless BE or TR-BDF2 stages without Norton drives",
             ));
         }
+        let intervals = (config.period / sim.config.max_step).ceil();
+        let min_bytes = if sim.config.method == Method::TrBdf2 {
+            120.
+        } else {
+            64.
+        };
+        // Count even a diagonal stage's indices, state, bias and matrix
+        // offsets before allocating the first mesh. The replay below then
+        // accounts for actual nonzeros and any additional event landings.
+        if intervals * (2048. + sim.x.len() as f64 * min_bytes) > MESH_BUDGET as f64 {
+            return Err(error("shooting mesh exceeds memory budget"));
+        }
         sim.circuit
             .check_periodic_forcing(sim.time, config.period)?;
         with_native_entry(sim, || {
@@ -585,14 +754,25 @@ impl ShootingMesh {
             // law even when its tangent is constant along this orbit. For
             // noise, compare both Jacobians at every recorded stage.
             let mut constant = !(traits.smooth_src || traits.osdi);
+            let mut pool = LuTemplatePool::new();
+            let mut bytes = 0u128;
             while trial.time < end {
                 let (s, _) = trial.step(end)?;
-                steps.push(Step::factor(&trial, s, |g, c| {
+                steps.push(Step::factor(&trial.circuit, s, &mut pool, &[], |g, c| {
                     if constant {
                         let reference = pencil.get_or_insert_with(|| ConstantPencil::new(g, c));
                         constant = reference.matches(g, c);
                     }
                 })?);
+                let step = steps.last().unwrap();
+                bytes += step.storage();
+                let remaining = ((end - trial.time) / trial.config.max_step).ceil();
+                if bytes > MESH_BUDGET
+                    || (constant
+                        && bytes as f64 + remaining * step.storage() as f64 > MESH_BUDGET as f64)
+                {
+                    return Err(error("shooting mesh exceeds memory budget"));
+                }
             }
             if floors.is_empty() {
                 floors.extend(initial.iter().map(|x| x.abs()));
@@ -820,17 +1000,32 @@ impl ShootingMesh {
     }
 
     fn product_into(&self, x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
-        if transpose {
-            for step in self.steps.iter().rev() {
-                step.reverse(x, scratch);
-            }
-        } else {
-            for step in &self.steps {
-                step.forward(x, scratch, |_, _| {});
-            }
-        }
+        apply_steps(&self.steps, x, transpose, scratch);
     }
 
+    fn leading(&self) -> Result<crate::floquet::Spectrum> {
+        let mut scratch = StepWorkspace::default();
+        shooting_spectrum(self.initial.len(), |v, transpose| {
+            let mut x = v.to_vec();
+            self.product_into(&mut x, transpose, &mut scratch);
+            x
+        })
+    }
+}
+
+fn apply_steps(steps: &[Step], x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
+    if transpose {
+        for step in steps.iter().rev() {
+            step.reverse(x, scratch);
+        }
+    } else {
+        for step in steps {
+            step.forward(x, scratch, |_, _| {});
+        }
+    }
+}
+
+impl ShootingMesh {
     // Solve (exp(i*w*T) I - Phi) on packed real and imaginary components.
     // The transposed variant uses a bilinear complex output functional.
     fn boundary(&self, hz: f64, rhs: &[f64], transpose: bool) -> Result<Vec<f64>> {
@@ -842,17 +1037,42 @@ impl ShootingMesh {
             8. * f64::EPSILON * self.steps.len() as f64
         };
         let mut sweep = StepWorkspace::default();
-        gmres(rhs, roundoff, |v, out| {
+        let mut krylov = GmresWorkspace::default();
+        // Scale branch currents separately from voltages. Use the geometric
+        // mean of unit scaling and the Newton tolerance ratio to avoid
+        // over-weighting a quiet algebraic branch. Dual coordinates invert D.
+        let [_, amp, volt] = self.circuit.newton_tolerances();
+        let branch = (amp / volt).sqrt().clamp(1e-6, 1e6);
+        let scales: Vec<_> = (0..self.initial.len())
+            .map(|i| {
+                if !self.circuit.source_branch(i) {
+                    1.
+                } else if transpose {
+                    branch.recip()
+                } else {
+                    branch
+                }
+            })
+            .collect();
+        let diagonal = || scales.iter().copied().cycle();
+        let scaled: Vec<_> = rhs.iter().zip(diagonal()).map(|(&v, d)| v / d).collect();
+        krylov.solve(&scaled, roundoff, 1e-12, 32, |v, out| {
             let (r, i) = v.split_at(self.initial.len());
-            out.copy_from_slice(v);
+            for ((x, &v), d) in out.iter_mut().zip(v).zip(diagonal()) {
+                *x = v * d;
+            }
             let (real, imag) = out.split_at_mut(r.len());
             self.product_into(real, transpose, &mut sweep);
             self.product_into(imag, transpose, &mut sweep);
             for k in 0..r.len() {
-                real[k] = z.re * r[k] - z.im * i[k] - real[k];
-                imag[k] = z.im * r[k] + z.re * i[k] - imag[k];
+                real[k] = z.re * r[k] - z.im * i[k] - real[k] / scales[k];
+                imag[k] = z.im * r[k] + z.re * i[k] - imag[k] / scales[k];
             }
-        })
+        })?;
+        for (x, d) in krylov.x.iter_mut().zip(diagonal()) {
+            *x *= d;
+        }
+        Ok(krylov.x)
     }
 }
 
@@ -1016,11 +1236,12 @@ impl Shot {
         let mut column = vec![0.; n];
         let mut steps = Vec::new();
         let mut q0 = sim.circuit.charges_at(sim.time, &initial)?;
+        let mut pool = LuTemplatePool::new();
         march(sim, initial.clone(), period, cfg.intervals, |sim, dense| {
             let tm = dense.time_at(GAMMA);
             let qm = sim.circuit.charges_at(tm, &dense.stage)?;
             let qe = sim.circuit.charges_at(dense.end, &dense.last)?;
-            let step = Step::factor(sim, dense, |_, _| {})?;
+            let step = Step::factor(&sim.circuit, dense, &mut pool, &[], |_, _| {})?;
             // k = 2/(gamma*h), so T*dk/dT = -k. Differentiating the
             // two implicit residuals adds k*(qm-q0) and k*(qe-qhist)
             // to the respective tangent RHS, including nonlinear storage.
@@ -1207,7 +1428,7 @@ impl Shot {
         }
         let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
-        let values = crate::floquet::leading_multipliers(n - 1, n - 1, 24, |v| {
+        let values = crate::floquet::projected_values(n - 1, n - 1, 24, |v| {
             column[..p].copy_from_slice(&v[..p]);
             column[p] = 0.;
             column[p + 1..].copy_from_slice(&v[p..]);
@@ -1244,6 +1465,7 @@ impl Shot {
         let z = gmres(
             &rhs,
             8. * f64::EPSILON * self.steps.len() as f64,
+            1e-10,
             |v, out| {
                 let bar = &mut out[..n];
                 for ((b, x), s) in bar.iter_mut().zip(v).zip(&self.scale) {
@@ -1701,6 +1923,77 @@ impl ForcedOrbit {
         })
     }
 
+    /// Unit-source gains to one output at hz. Each signed input band is
+    /// relative to hz and uses the same endpoint quadrature as PAC.
+    pub fn pxf(
+        &self,
+        hz: f64,
+        probe: impl Into<(Node, Node)>,
+        bands: &[i32],
+    ) -> Result<crate::XfTable> {
+        let mesh = self.mesh()?;
+        let n = mesh.initial.len();
+        let probe = probe.into();
+        if !valid_probe(probe, n) || !hz.is_finite() {
+            return Err(error("invalid PXF readout"));
+        }
+        let (sources, drives) = mesh.circuit.xf_drives();
+        let mut points = Vec::with_capacity(bands.len());
+        for &l in bands {
+            let shift = f64::from(l) / mesh.period;
+            let frequency_hz = hz + shift;
+            let bandwidth = hz.abs().max(shift.abs()).max(frequency_hz.abs());
+            if !bandwidth.is_finite()
+                || mesh
+                    .steps
+                    .iter()
+                    .any(|s| bandwidth * (s.end - s.start) >= 0.5)
+            {
+                return Err(error("PXF sideband exceeds the orbit mesh Nyquist limit"));
+            }
+            points.push(crate::XfPoint {
+                frequency_hz,
+                gains: vec![Complex64::default(); sources.len()],
+            });
+        }
+        if let Some(pencil) = mesh.pac_pencil() {
+            let mut selector = vec![Complex64::default(); n];
+            seed_readout(&mut selector, probe, Complex64::new(1., 0.));
+            pencil.solve_transpose(hz, &mut selector)?;
+            for (&l, point) in bands.iter().zip(&mut points) {
+                if l == 0 {
+                    for (gain, d) in point.gains.iter_mut().zip(&drives) {
+                        *gain = d.project(&selector);
+                    }
+                }
+            }
+        } else {
+            let rhs = mesh.reverse_readout(hz, probe, None, &vec![0.; 2 * n], |_, _, _| Ok(()))?;
+            let terminal = mesh.boundary(hz, &rhs, true)?;
+            mesh.reverse_readout(hz, probe, None, &terminal, |step, _, w| {
+                for point in &mut points {
+                    let ph = |t| phase(point.frequency_hz, t - mesh.start);
+                    let end = ph(step.end);
+                    let tr = step.middle.as_ref().map(|m| ph(step.start) + ph(m.time));
+                    for (gain, d) in point.gains.iter_mut().zip(&drives) {
+                        *gain += d.project_parts(&w[0].end, &w[1].end) * end;
+                        if let Some(tr) = tr {
+                            *gain += d.project_parts(&w[0].tr, &w[1].tr) * tr;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if points
+            .iter()
+            .any(|p| p.gains.iter().any(|g| !g.is_finite()))
+        {
+            return Err(error("non-finite shooting PXF response"));
+        }
+        Ok(crate::XfTable { sources, points })
+    }
+
     /// The phasor of the additive MNA RHS is referenced to the initial strobe.
     /// A node reads a single unknown, while a pair reads the signed difference.
     pub fn pac(
@@ -1739,11 +2032,11 @@ impl ForcedOrbit {
 }
 
 impl ShootingMesh {
-    // Keep the PAC/PSTB shortcut restricted to small, structurally linear circuits.
+    // Keep the PAC/PSTB shortcut restricted to structurally linear circuits.
     fn pac_pencil(&self) -> Option<&ConstantPencil> {
-        self.constant_pencil.as_ref().filter(|_| {
-            self.initial.len() <= MAX_PSTB_UNKNOWNS && !self.circuit.traits().nonlinear()
-        })
+        self.constant_pencil
+            .as_ref()
+            .filter(|_| !self.circuit.traits().nonlinear())
     }
 
     // Each readout sees the same driven trajectory and boundary solve.
@@ -1968,19 +2261,16 @@ impl MonodromyColumns {
             .collect();
         crate::passive::eigen(phi)
     }
-}
 
-impl ShootingMesh {
-    fn monodromy_columns(&self) -> Result<MonodromyColumns> {
+    fn collect(n: usize, mut product: impl FnMut(&[f64]) -> Vec<f64>) -> Result<MonodromyColumns> {
         // Removing zero columns and the corresponding rows only drops zero
         // eigenvalues (algebraic unknowns can outnumber dynamic ones).
-        let n = self.initial.len();
         let mut columns = Vec::new();
         let mut basis = vec![0.; n];
         let mut one_norm = 0_f64;
         for j in 0..n {
             basis[j] = 1.;
-            let column = self.product(&basis, false);
+            let column = product(&basis);
             basis[j] = 0.;
             let sum: f64 = column.iter().map(|v| v.abs()).sum();
             if !sum.is_finite() {
@@ -1993,15 +2283,61 @@ impl ShootingMesh {
         }
         Ok(MonodromyColumns { columns, one_norm })
     }
+}
 
-    fn check_stability(&self) -> Result<()> {
-        let map = self.monodromy_columns()?;
-        // Leave room for accumulated stage-solve roundoff at the unit circle.
-        let tol = 8. * f64::EPSILON * self.steps.len() as f64;
-        if map.one_norm < 1. - tol {
-            return Ok(());
+// At 512 unknowns the real columns and dense QR workspace fit in
+// 32 MiB (128 bytes per matrix entry). Keep the common case matrix-free.
+pub(super) const DENSE_FALLBACK: usize = 512;
+const DENSE_LIMIT: usize = 64;
+
+fn stability_tolerance(n: usize, steps: usize) -> f64 {
+    // Allow for stage-solve roundoff and, above the dense threshold,
+    // the residual tolerance of the two Arnoldi projections.
+    let tol = 8. * f64::EPSILON * steps as f64;
+    if n > DENSE_LIMIT {
+        tol.max(1e-9)
+    } else {
+        tol
+    }
+}
+
+fn shooting_spectrum(
+    n: usize,
+    mut product: impl FnMut(&[f64], bool) -> Vec<f64>,
+) -> Result<crate::floquet::Spectrum> {
+    let mut products = n;
+    if n > DENSE_LIMIT {
+        match crate::floquet::checked_multipliers(n, |v, transpose| {
+            products += 1;
+            product(v, transpose)
+        }) {
+            Err(crate::api::AmsError::FloquetUnresolved(_)) if n <= DENSE_FALLBACK => (),
+            result => return result,
         }
-        let multipliers = map.spectrum()?;
+    }
+    let mut values = MonodromyColumns::collect(n, |v| product(v, false))?.spectrum()?;
+    values.resize(n, Complex64::default());
+    values.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+    Ok(crate::floquet::Spectrum {
+        values,
+        residuals: vec![],
+        products,
+    })
+}
+
+impl ShootingMesh {
+    fn check_stability(&self) -> Result<()> {
+        let n = self.initial.len();
+        let tol = stability_tolerance(n, self.steps.len());
+        let multipliers = if n > DENSE_FALLBACK {
+            self.leading()?.values
+        } else {
+            let map = MonodromyColumns::collect(n, |v| self.product(v, false))?;
+            if map.one_norm < 1. - tol {
+                return Ok(());
+            }
+            map.spectrum()?
+        };
         if multipliers
             .iter()
             .any(|mu| !mu.is_finite() || mu.abs() > 1. + tol)
@@ -2020,7 +2356,7 @@ impl ShootingMesh {
         &self,
         hz: f64,
         probe: (Node, Node),
-        readout: NoiseReadout,
+        readout: Option<NoiseReadout>,
         terminal: &[f64],
         mut visit: impl FnMut(&Step, &[f64], &[DriveWeights]) -> Result<()>,
     ) -> Result<Vec<f64>> {
@@ -2030,13 +2366,20 @@ impl ShootingMesh {
         let mut work = vec![0.; n];
         for (i, s) in self.steps.iter().enumerate().rev() {
             let weight = |t, w| {
-                if readout == NoiseReadout::Sampled {
+                if readout == Some(NoiseReadout::Sampled) {
                     return Complex64::default();
                 }
                 phase(-hz, t - self.start) * (w * (s.end - s.start) / self.period)
             };
             let w = DenseStep::TR_WEIGHT;
-            let (left, middle, right) = if let Some(m) = &s.middle {
+            let (left, middle, right) = if readout.is_none() {
+                // PAC integrates endpoint phasors with the trapezoidal rule.
+                (
+                    weight(s.start, 0.5),
+                    Complex64::default(),
+                    weight(s.end, 0.5),
+                )
+            } else if let Some(m) = &s.middle {
                 (
                     weight(s.start, w),
                     weight(m.time, w),
@@ -2272,7 +2615,7 @@ impl ShootingMesh {
             self.check_sampled_white(probe, &sources(self.start, &self.initial)?)?;
             seed_readout(&mut rhs, probe, 1.);
         } else {
-            rhs = self.reverse_readout(hz, probe, readout, &rhs, |_, _, _| Ok(()))?;
+            rhs = self.reverse_readout(hz, probe, Some(readout), &rhs, |_, _, _| Ok(()))?;
         }
         let terminal = self.boundary(hz, &rhs, true)?;
         // A time average observes each TR stage with its own demodulation
@@ -2281,7 +2624,7 @@ impl ShootingMesh {
         if readout == NoiseReadout::TimeAverage && self.steps[0].middle.is_some() {
             projection.share_endpoints(hz);
         }
-        self.reverse_readout(hz, probe, readout, &terminal, |s, first, weights| {
+        self.reverse_readout(hz, probe, Some(readout), &terminal, |s, first, weights| {
             projection.step(s, first, weights, &mut sources)
         })?;
         projection.output_power(hz)
@@ -2506,6 +2849,28 @@ mod tests {
     }
 
     #[test]
+    fn varying_right_inverse_uses_each_arnoldi_direction() -> Result<()> {
+        let mut calls = 0;
+        let x = GmresWorkspace::default().solve_flexible(
+            &[5., 5.],
+            2,
+            true,
+            |v, z| {
+                calls += 1;
+                z[0] = v[0] * calls as f64;
+                z[1] = v[1] / calls as f64;
+            },
+            |x, r| {
+                r[0] = 3. * x[0] + x[1];
+                r[1] = x[0] + 2. * x[1];
+            },
+        )?;
+        assert_eq!(calls, 2);
+        assert!((x[0] - 1.).abs() < 1e-12 && (x[1] - 2.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
     fn gmres_reuses_storage_across_restarts_errors_and_rhs_changes() -> Result<()> {
         fn buffers(w: &GmresWorkspace) -> [*const f64; 7] {
             [
@@ -2559,7 +2924,7 @@ mod tests {
     fn gmres_rejects_an_overflowing_correction() {
         // Both the fresh residual and roundoff bound overflow. Comparing
         // infinity <= infinity would otherwise certify an infinite state.
-        assert!(gmres(&[1.], 1e-14, |x, out| out[0] = 1e-310 * x[0]).is_err());
+        assert!(gmres(&[1.], 1e-14, 1e-10, |x, out| out[0] = 1e-310 * x[0]).is_err());
     }
 
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors

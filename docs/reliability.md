@@ -21,7 +21,7 @@ Resume requires the same proposal, method, specs and budget. Choose N before run
 
 ## Dynamic limits and aging
 
-Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens`.
+Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.
 
 `.assert` requires a `.tran` analysis. Co-simulation and its MC trials reject
 `.soa` and `.assert` because the SOA replay cannot reproduce digital feedback.

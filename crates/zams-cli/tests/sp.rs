@@ -2680,3 +2680,171 @@ fn sp_grid_errors_precede_noise_and_touchstone_output() {
     let rows = csv(&success(bench.run("bad.sp", &deck, &["--start", "1k"])));
     assert_eq!(rows[0][0], 1e3);
 }
+
+#[test]
+fn m40_qphb_noise_and_refusals() {
+    let bench = Bench::new();
+    let deck = "two current sources\nI1 0 out SIN(0 1u 1meg)\nI2 0 out SIN(0 1u 1.1meg)\nR1 out 0 100\n.end";
+    let out = success(bench.analysis(
+        "hb",
+        "qp.sp",
+        deck,
+        &[
+            "--tones",
+            "1meg,1.1meg",
+            "--probe",
+            "v(out)",
+            "--pnoise",
+            "1003,2003",
+        ],
+    ));
+    assert_eq!(out.lines().count(), 3);
+    for line in out.lines().skip(1) {
+        let psd = line.split(',').nth(1).unwrap().parse::<f64>().unwrap();
+        assert!((psd / (4. * 1.380649e-23 * 300.15 * 100.) - 1.).abs() < 1e-8);
+    }
+    let spectre = "simulator lang=spectre\nr (out 0) resistor r=1k\nh hb fundfreqs=[1M 1.1M 1.2M] harms=[3 3 3]";
+    let envelope = "simulator lang=spectre
+stim (in 0) vsource type=sine ampl=1 freq=1M
+load (in 0) resistor r=50
+stationary hb fundfreqs=[1M 1.1M] maxharms=[3 3]
+burst envlp fundfreqs=[1M] maxharms=[2] stop=40u step=2u minstep=100n maxstep=8u abstol=1f reltol=1m";
+    for (result, needle) in [
+        (
+            bench.analysis("rf", "burst.scs", envelope, &["--engine", "envlp"]),
+            "single driven carrier",
+        ),
+        (
+            bench.analysis(
+                "hb",
+                "qp.sp",
+                deck,
+                &["--tones", "1meg,1.1meg", "--fractional-n"],
+            ),
+            "fractional-N",
+        ),
+        (
+            bench.analysis("hb", "qp.sp", deck, &["--tones", "1meg,1.1meg,1.2meg"]),
+            "exactly two tones",
+        ),
+        (
+            bench.analysis("hb", "qp.scs", spectre, &["--probe", "v(out)"]),
+            "exactly two tones",
+        ),
+        (
+            bench.analysis(
+                "hb",
+                "qp.sp",
+                deck,
+                &["--tones", "1meg,1.1meg", "--autonomous"],
+            ),
+            "autonomous",
+        ),
+        (
+            bench.analysis(
+                "rf",
+                "qp.sp",
+                deck,
+                &["--engine", "envlp", "--fund2", "1.1meg"],
+            ),
+            "single driven carrier",
+        ),
+    ] {
+        assert!(
+            !result.status.success()
+                && result.stdout.is_empty()
+                && String::from_utf8_lossy(&result.stderr).contains(needle),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn m40_qphb_saturating_single_tone_matches_hb() {
+    let bench = Bench::new();
+    let deck = include_str!("sp/cubic.sp").replace("4*v(in)-12*v(in)*v(in)*v(in)", "tanh(4*v(in))");
+    let run = |engine, extra: &[&str]| {
+        let mut args = vec![
+            "--engine",
+            engine,
+            "--p1db",
+            "--f1",
+            "1meg",
+            "--rs",
+            "40",
+            "--rl",
+            "80",
+            "--start-dbm",
+            "-12",
+            "--stop-dbm",
+            "-3",
+            "--step-db",
+            "3",
+            "--threads",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        success(bench.analysis("rf", "amp.sp", &deck, &args))
+    };
+    let hb = run("hb", &[]);
+    // The box resolves the two-tone crossing, but the saturated single
+    // tone needs more than seven harmonics at its higher crossing.
+    let qp = run("qphb", &["--fund2", "1.025meg", "--harmonics", "7,7"]);
+    let last = qp.lines().count() - 2;
+    for column in ["input_p1db_dbm", "output_p1db_dbm"] {
+        let diff = cell(&qp, last, &format!("single_{column}")) - cell(&hb, 0, column);
+        // The standalone HB sweep bisects to a 0.02 dB bracket.
+        assert!(diff.abs() < 0.011, "{hb}\n{qp}");
+    }
+}
+
+#[test]
+fn m40_qphb_separate_compression_points() {
+    let bench = Bench::new();
+    let csv = success(bench.analysis(
+        "rf",
+        "amp.sp",
+        include_str!("sp/cubic.sp"),
+        &[
+            "--engine",
+            "qphb",
+            "--p1db",
+            "--f1",
+            "1meg",
+            "--fund2",
+            "1.025meg",
+            "--rs",
+            "40",
+            "--rl",
+            "80",
+            "--start-dbm",
+            "-12",
+            "--stop-dbm",
+            "2",
+            "--step-db",
+            "3",
+            "--threads",
+            "1",
+        ],
+    ));
+    let read = |name| {
+        let i = csv
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|s| s == name)
+            .unwrap();
+        csv.lines()
+            .last()
+            .unwrap()
+            .split(',')
+            .nth(i)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let single = read("single_input_p1db_dbm");
+    let pair = read("two_tone_input_p1db_dbm");
+    assert!((single - pair - 10. * 3_f64.log10()).abs() < 0.002, "{csv}");
+}

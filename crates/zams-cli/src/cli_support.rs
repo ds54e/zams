@@ -268,6 +268,8 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--noise-flicker"
                     | "--uic"
                     | "--autonomous"
+                    | "--poincare"
+                    | "--power-breakdown"
                     | "--cross-check"
                     | "--verify-ngspice"
                     | "--live"

@@ -78,8 +78,8 @@ impl DefectEvaluator {
             return Err(error("invalid ledger objective, support or replay"));
         }
         let result = (|| -> super::Result<ErrorLedger> {
-            let tape = CellTape::record_inner(nominal, until, clocks, &mut drive, true)?;
-            let path = CellTape::record_inner(replay, until, clocks, &mut drive, true)?.path;
+            let tape = CellTape::record_inner(nominal, until, clocks, &mut drive, true, None)?;
+            let path = CellTape::record_inner(replay, until, clocks, &mut drive, true, None)?.path;
             tape.check_path(&path)?;
             let value = dot(objective, &nominal.x);
             let checked = dot(objective, &replay.x);

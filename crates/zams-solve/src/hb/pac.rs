@@ -2,7 +2,7 @@
 //! device Jacobians have conjugate symmetry. The probe envelope is complex.
 use super::super::lti::XfDrive;
 use super::{fft, BandSolves, Circuit, HarmonicBalance, Jacobian, Operator, GROUND, Z};
-use crate::floquet::gmres;
+use crate::floquet::GmresWorkspace;
 use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{error, Node, Result, XfPoint, XfTable};
@@ -91,7 +91,69 @@ pub(super) fn conversion_grid(k: usize) -> usize {
     (4 * k + 1).next_power_of_two().max(16)
 }
 
+/// Fourier coefficients and symbolic analysis for repeated PAC/PXF solves.
+pub struct HbPacPlan<'a> {
+    circuit: &'a Circuit,
+    prepared: PreparedConversion,
+    f0: f64,
+    k: usize,
+}
+
+/// Work on a conversion grid. Iterations and mixing products accumulate
+/// over all solves. The diagonal LU entry count includes both diagonals once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HbPacStats {
+    pub iterations: usize,
+    pub products: usize,
+    pub factor_nnz: usize,
+}
+
+impl HbPacPlan<'_> {
+    fn at_center(&self, hz: f64) -> Result<Conversion> {
+        SidebandAnalysis::Probe.check_center(self.f0, hz, self.k)?;
+        self.prepared.at_center(self.circuit, self.f0, self.k, hz)
+    }
+    /// Evaluate offsets in order, discarding numeric factors between solves.
+    pub fn sweep(&self, centers: &[f64], rhs: &[Z]) -> Result<Vec<Vec<Vec<Z>>>> {
+        centers.iter().map(|&hz| self.pac(hz, rhs)).collect()
+    }
+    pub fn pac(&self, hz: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
+        self.pac_at_band(hz, 0, rhs).map(|p| p.0)
+    }
+    /// Excite a signed band without recentering the finite conversion grid.
+    pub fn pac_at_band(&self, hz: f64, l: i32, rhs: &[Z]) -> Result<(Vec<Vec<Z>>, HbPacStats)> {
+        if l.unsigned_abs() as usize > self.k
+            || rhs.len() != self.prepared.pattern.n
+            || rhs.iter().any(|z| !z.is_finite())
+        {
+            return Err(error("invalid HB PAC band or drive"));
+        }
+        let system = self.at_center(hz)?;
+        system.pac_band(self.circuit, (self.k as i32 + l) as usize, rhs)
+    }
+    pub fn pxf(&self, hz: f64, output: (Node, Node)) -> Result<XfTable> {
+        self.pxf_with_stats(hz, output).map(|p| p.0)
+    }
+    pub fn pxf_with_stats(&self, hz: f64, output: (Node, Node)) -> Result<(XfTable, HbPacStats)> {
+        let selector = self.circuit.output_selector(output)?;
+        let system = self.at_center(hz)?;
+        let (sources, drives) = self.circuit.xf_drives();
+        let mut stats = HbPacStats::default();
+        let points = system.pxf_counted(&selector, &drives, &mut stats)?;
+        Ok((XfTable { sources, points }, stats))
+    }
+}
+
 impl Circuit {
+    pub fn hb_pac_plan(&self, orbit: &HarmonicBalance) -> Result<HbPacPlan<'_>> {
+        Ok(HbPacPlan {
+            circuit: self,
+            prepared: self.prepare_hb_conversion(orbit, SidebandAnalysis::Probe)?,
+            f0: orbit.frequency_hz,
+            k: orbit.harmonics.len() - 1,
+        })
+    }
+
     /// Linearize about this circuit's single-tone HB solution. `rhs` gives the
     /// complex additive MNA drive at `f_in` in Hz, referred to time zero.
     /// Returns independent complex MNA vectors in increasing frequency order:
@@ -245,6 +307,10 @@ impl Circuit {
             return Err(error("HB conversion requires memoryless OSDI instances"));
         }
         local.hb_instantaneous();
+        if !matches!(analysis, SidebandAnalysis::Noise) {
+            // Callers can supply or edit Fourier coefficients directly.
+            super::stability::driven(self, orbit, &local)?;
+        }
         // Offset by an irrational fraction of the coarse spacing. Aliasing
         // a pump harmonic into DC now changes its sampled phase.
         let offset = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
@@ -352,33 +418,42 @@ fn checked_spectrum(
 }
 
 impl PreparedConversion {
-    pub(super) fn from_samples(
-        samples: Vec<Jacobian>,
-        check: Vec<Jacobian>,
-        layout: ConversionLayout,
-        check_tail: bool,
-        transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
-    ) -> Result<Self> {
-        Self::from_grid(
-            samples,
-            check,
-            layout,
-            check_tail,
-            GridTransform::single(),
-            transform,
-        )
-    }
-
     fn from_grid(
         samples: Vec<Jacobian>,
         check: Vec<Jacobian>,
         layout: ConversionLayout,
         check_tail: bool,
-        mut grid: GridTransform,
+        grid: GridTransform,
         transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
     ) -> Result<Self> {
-        // The stamped MNA pattern reserves all device and remote-wave slots.
         let pattern = CscPattern::from_matrix(&samples[0].0)?.pattern;
+        let mut plan = Self::from_slots(
+            pattern,
+            [samples.len(), check.len()],
+            layout,
+            grid,
+            |row, col, g, c| {
+                let mut slots = CsrToCscSlots::default();
+                for (i, sample) in samples.iter().chain(&check).enumerate() {
+                    (g[i], c[i]) = slots.gather(row, col, sample);
+                }
+            },
+            transform,
+        )?;
+        if check_tail {
+            Arc::get_mut(&mut plan.terms).unwrap().tail_samples = samples;
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn from_slots(
+        pattern: CscPattern,
+        [fine, coarse]: [usize; 2],
+        layout: ConversionLayout,
+        mut grid: GridTransform,
+        gather: impl Fn(usize, usize, &mut [Z], &mut [Z]) + Sync,
+        transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
+    ) -> Result<Self> {
         let mut means = Vec::with_capacity(pattern.row_idx.len());
         let mut constant = Some(Vec::with_capacity(pattern.row_idx.len()));
         let mut shifts: Vec<_> = layout
@@ -389,19 +464,15 @@ impl PreparedConversion {
                 terms: Vec::new(),
             })
             .collect();
-        let fine = samples.len();
-        let width = fine + check.len();
+        let width = fine + coarse;
         grid.run(
             pattern.row_idx.len(),
             2 * width,
             |slot, bins| {
                 let col = pattern.col_ptr.partition_point(|&start| start <= slot) - 1;
                 let row = pattern.row_idx[slot];
-                let mut slots = CsrToCscSlots::default();
                 let (g, c) = bins.split_at_mut(width);
-                for (i, sample) in samples.iter().chain(&check).enumerate() {
-                    (g[i], c[i]) = slots.gather(row, col, sample);
-                }
+                gather(row, col, g, c);
                 let exact = (g.iter().all(|&x| x == g[0]) && c.iter().all(|&x| x == c[0]))
                     .then_some((g[0].re, c[0].re));
                 // Separate transforms preserve the precision of small charges.
@@ -431,7 +502,7 @@ impl PreparedConversion {
                 }
             },
         )?;
-        let tail_samples = if check_tail { samples } else { Vec::new() };
+
         Ok(Self {
             pattern,
             prototype: OnceLock::new(),
@@ -439,7 +510,7 @@ impl PreparedConversion {
                 means,
                 constant,
                 shifts,
-                tail_samples,
+                tail_samples: Vec::new(),
             }),
         })
     }
@@ -604,16 +675,34 @@ impl Conversion {
         factor.needs_refinement().then_some(factor)
     }
 
-    pub(super) fn readout_adjoint(&self, selector: &[Z]) -> Result<Vec<Z>> {
-        let k = self.bands.len() / 2;
+    pub(super) fn readout_adjoint(&self, selector: &[Z], stats: &mut HbPacStats) -> Result<Vec<Z>> {
+        self.adjoint_at(self.bands.len() / 2, selector, stats)
+    }
+
+    pub(super) fn adjoint_at(
+        &self,
+        k: usize,
+        selector: &[Z],
+        stats: &mut HbPacStats,
+    ) -> Result<Vec<Z>> {
         let mut c = vec![Z::default(); self.bands.len() * self.dim];
         c[k * self.dim..(k + 1) * self.dim].copy_from_slice(selector);
-        self.solve(c, Operator::Adjoint)
+        self.solve_counted(c, Operator::Adjoint, stats)
     }
 
     pub(super) fn pac(&self, circuit: &Circuit, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
-        let k = self.bands.len() / 2;
-        let x = self.forward_at(k, |drive| {
+        self.pac_band(circuit, self.bands.len() / 2, rhs)
+            .map(|p| p.0)
+    }
+
+    fn pac_band(
+        &self,
+        circuit: &Circuit,
+        band: usize,
+        rhs: &[Z],
+    ) -> Result<(Vec<Vec<Z>>, HbPacStats)> {
+        let mut stats = HbPacStats::default();
+        let x = self.forward_at(band, &mut stats, |drive| {
             for (i, &v) in rhs.iter().enumerate() {
                 let row = circuit.residual_row(Node(i));
                 if row != GROUND {
@@ -621,18 +710,31 @@ impl Conversion {
                 }
             }
         })?;
-        Ok(x.chunks_exact(self.dim).map(<[_]>::to_vec).collect())
+        Ok((x.chunks_exact(self.dim).map(<[_]>::to_vec).collect(), stats))
     }
 
     /// Stamp one input band in residual coordinates and solve on this signed grid.
-    pub(super) fn forward_at(&self, band: usize, stamp: impl FnOnce(&mut [Z])) -> Result<Vec<Z>> {
+    pub(super) fn forward_at(
+        &self,
+        band: usize,
+        stats: &mut HbPacStats,
+        stamp: impl FnOnce(&mut [Z]),
+    ) -> Result<Vec<Z>> {
         let mut drive = vec![Z::default(); self.bands.len() * self.dim];
         stamp(&mut drive[band * self.dim..(band + 1) * self.dim]);
-        self.solve(drive, Operator::Forward)
+        self.solve_counted(drive, Operator::Forward, stats)
     }
 
     pub(super) fn pxf(&self, selector: &[Z], drives: &[XfDrive]) -> Result<Vec<XfPoint>> {
-        let lambda = self.readout_adjoint(selector)?;
+        self.pxf_counted(selector, drives, &mut HbPacStats::default())
+    }
+    fn pxf_counted(
+        &self,
+        selector: &[Z],
+        drives: &[XfDrive],
+        stats: &mut HbPacStats,
+    ) -> Result<Vec<XfPoint>> {
+        let lambda = self.readout_adjoint(selector, stats)?;
         let mut points = Vec::with_capacity(self.bands.len());
         for (band, weights) in self.bands.iter().zip(lambda.chunks_exact(self.dim)) {
             // The unit MNA source columns b are real, so λᴴ b = conj(bᵀ λ).
@@ -660,27 +762,45 @@ impl Conversion {
 
     fn mixing_into(&self, x: &[Z], op: Operator, y: &mut [Z]) {
         let n = self.dim;
-        y.fill(Z::default());
-        for shift in &self.terms.shifts {
-            for term in &shift.terms {
-                for &(lo, hi) in &shift.pairs {
-                    let up = term.g + self.bands[hi].jw * term.c;
-                    let down = term.g.conj() + self.bands[lo].jw * term.c.conj();
-                    match op {
-                        Operator::Forward => {
-                            y[hi * n + term.row] += up * x[lo * n + term.col];
-                            y[lo * n + term.row] += down * x[hi * n + term.col];
-                        }
-                        Operator::Adjoint => {
-                            // Aᴴ[l,h] = G[h-l]ᴴ - j ω_h C[h-l]ᴴ uses the
-                            // primal row frequency h even after swapping indices.
-                            y[lo * n + term.col] += up.conj() * x[hi * n + term.row];
-                            y[hi * n + term.col] += down.conj() * x[lo * n + term.row];
+        // A worker owns an entire destination. Filtering pairs before
+        // the term loop preserves the original sum order for every slot.
+        crate::linear::parallel_chunks(y, n, self.solves.workers, |start, dst| {
+            let band = start / n;
+            dst.fill(Z::default());
+            let mut pairs = Vec::with_capacity(2);
+            for shift in &self.terms.shifts {
+                pairs.clear();
+                pairs.extend(
+                    shift
+                        .pairs
+                        .iter()
+                        .copied()
+                        .filter(|&(lo, hi)| lo == band || hi == band),
+                );
+                if pairs.is_empty() {
+                    continue;
+                }
+                for term in &shift.terms {
+                    for &(lo, hi) in &pairs {
+                        let up = term.g + self.bands[hi].jw * term.c;
+                        let down = term.g.conj() + self.bands[lo].jw * term.c.conj();
+                        match op {
+                            Operator::Forward if band == hi => {
+                                dst[term.row] += up * x[lo * n + term.col]
+                            }
+                            Operator::Forward => dst[term.row] += down * x[hi * n + term.col],
+                            Operator::Adjoint if band == lo => {
+                                dst[term.col] += up.conj() * x[hi * n + term.row]
+                            }
+                            Operator::Adjoint => {
+                                dst[term.col] += down.conj() * x[lo * n + term.row]
+                            }
                         }
                     }
                 }
             }
-        }
+        })
+        .expect("independent sideband products");
     }
 
     #[cfg(test)]
@@ -694,7 +814,20 @@ impl Conversion {
         });
     }
 
-    fn solve(&self, mut x: Vec<Z>, op: Operator) -> Result<Vec<Z>> {
+    #[cfg(test)]
+    fn solve(&self, x: Vec<Z>, op: Operator) -> Result<Vec<Z>> {
+        self.solve_counted(x, op, &mut HbPacStats::default())
+    }
+    fn solve_counted(&self, mut x: Vec<Z>, op: Operator, stats: &mut HbPacStats) -> Result<Vec<Z>> {
+        stats.factor_nnz = self
+            .bands
+            .iter()
+            .map(|b| {
+                let s = b.lu.stats();
+                s.nnz_l + s.nnz_u
+            })
+            .sum();
+        stats.products += 1;
         // Write J = D + E. The diagonal solution x0 = D^-1 b leaves only
         // -E x0 as the residual. This resolves even weak conversion relative
         // to the sidebands themselves rather than the much larger carrier.
@@ -707,7 +840,10 @@ impl Conversion {
         // In real GMRES coordinates each unknown has both quadratures,
         // including h=0. Apply D^-1 J = I + D^-1 E without assembling J.
         let mut z = Vec::with_capacity(x.len());
-        let dx = gmres(&rhs, 1e-14, |v, out| {
+        let mut workspace = GmresWorkspace::default();
+        workspace.workers = self.solves.workers;
+        let dx = workspace.solve(&rhs, 1e-14, 1e-12, 32, |v, out| {
+            stats.products += 1;
             z.clear();
             z.extend(v.as_chunks::<2>().0.iter().map(|&[re, im]| Z::new(re, im)));
             self.mixing_into(&z, op, &mut mixed);
@@ -719,6 +855,7 @@ impl Conversion {
         for (v, &[re, im]) in x.iter_mut().zip(dx.as_chunks::<2>().0) {
             *v += Z::new(re, im);
         }
+        stats.iterations += workspace.iterations;
         if x.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite HB conversion solution"));
         }

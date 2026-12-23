@@ -38,6 +38,15 @@ impl Circuit {
     }
 }
 impl Simulator {
+    /// Land on sinusoidal drive extrema before interpolating wire
+    /// currents. The periodic step cap brackets at most one per source.
+    pub fn emir_step_limit(&self, stop: f64) -> f64 {
+        let end = stop.min(self.time + self.circuit.max_source_step());
+        self.circuit
+            .source_extrema(self.time, end)
+            .fold(stop, f64::min)
+    }
+
     /// Dense samples can miss a nonlinear current spike between steps.
     /// Even with DC sources, stored charge can drive a transient.
     pub fn emir_time_resolved(&self) -> bool {

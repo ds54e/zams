@@ -10,7 +10,7 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.19.0
+  tag=v0.20.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -24,11 +24,11 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
 )
 ```
 
-If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.19.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.19.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
+If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.20.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.20.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
 
 On Apple silicon, look for `zams-<tag>-macos-aarch64.tar.gz` in the release assets. Compare the output of `shasum -a 256` for the archive with its entry in `SHA256SUMS` before extracting `zams`. The native macOS release includes the CLI only.
 
-To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.19.0`.
+To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.20.0`.
 
 ## Do this first
 
@@ -40,7 +40,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.19.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+Expect `zams 0.20.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
 
 For `sim`, `--threads` sets the solver worker budget from 1 through 256. The default is 1. Use `--threads auto` for up to 8 available CPUs. With `--profile`, each run reports the selected budget as `sim threads=N`.
 

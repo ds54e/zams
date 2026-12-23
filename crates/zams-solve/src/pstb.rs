@@ -10,8 +10,6 @@ use crate::{
 use std::f64::consts::TAU;
 use std::sync::{Mutex, OnceLock};
 
-pub(super) const MAX_PSTB_UNKNOWNS: usize = 64;
-
 // For a structurally constant small-signal circuit the harmonic particular
 // solution obeys (G + jw C)x = b exactly.
 // This avoids time-integration dispersion in the LTI limit of PAC.
@@ -196,6 +194,13 @@ impl ConstantPencil {
         })
     }
 
+    pub(super) fn solve_transpose(&self, hz: f64, rhs: &mut [Z]) -> Result<()> {
+        self.pool()?.with_factor(hz, |ws| {
+            ws.lu.solve_transpose(rhs, &mut ws.work);
+            Ok(())
+        })
+    }
+
     pub(super) fn solve(&self, hz: f64, rhs: &mut [Z]) -> Result<()> {
         #[cfg(test)]
         if self.baseline {
@@ -212,26 +217,53 @@ impl ConstantPencil {
     }
 }
 
-/// Sideband-zero loop response and the full discrete closed-loop Floquet spectrum.
+/// Sideband-zero loop response and the discrete closed-loop Floquet spectrum.
 #[derive(Debug)]
 pub struct PstbReport {
     /// Bidirectional Tian return ratios T₀(j2πf), in the requested frequency order.
     pub points: Vec<StabilityPoint>,
-    /// All one-period multipliers of this orbit, in decreasing order of modulus.
-    /// Includes zero multipliers of the algebraic MNA variables.
+    /// Leading one-period multipliers of this orbit, in decreasing order of modulus.
+    /// Includes algebraic zeros when complete, otherwise the top eight.
     pub multipliers: Vec<Z>,
+    /// Whether all modes were computed.
+    pub complete: bool,
+    /// Maximum of right and left Arnoldi residuals per root (empty for dense QR).
+    pub residuals: Vec<f64>,
+    /// Total right and transpose products used for the closed-loop spectrum.
+    pub products: usize,
+    /// Total stored stage factor entries, counting both diagonals.
+    pub factor_nnz: usize,
     /// Largest phase advance (radians) at any requested frequency across an
     /// accepted mesh interval. Zero for an empty sweep or a DC-only sweep.
     pub max_omega_h: f64,
 }
 
 impl ForcedOrbit {
+    /// Compute up to eight leading multipliers from the shooting mesh.
+    pub fn leading_floquet(&self) -> Result<Vec<Z>> {
+        let mesh = self.mesh()?;
+        // Keep the independent stage-product projection available for
+        // comparison with the full small-system QR report.
+        if mesh.initial.len() <= super::DENSE_LIMIT {
+            return Ok(
+                crate::floquet::checked_multipliers(mesh.initial.len(), |v, transpose| {
+                    mesh.product(v, transpose)
+                })?
+                .values,
+            );
+        }
+        let mut values = mesh.leading()?.values;
+        values.truncate(8);
+        Ok(values)
+    }
+
     /// Measure T₀ at a named independent DC 0 V series probe on this forced orbit.
     /// The two experiments preserve the nominal bias and use PAC sideband zero.
     /// Scalar gain and phase margins describe this projection only. Assess LPTV
     /// stability using the co-reported closed-loop Floquet multipliers.
     ///
-    /// Requires a TR-BDF2 shooting mesh and supports up to 64 MNA unknowns.
+    /// Requires a TR-BDF2 shooting mesh and uses Arnoldi above 64 MNA unknowns,
+    /// with dense QR fallback through 512 if the projection is unresolved.
     /// Frequencies are in Hz and must lie below the PAC mesh Nyquist limit.
     /// A singular driven response returns an error.
     pub fn pstb(&self, frequencies: &[f64], probe: &str) -> Result<PstbReport> {
@@ -253,6 +285,83 @@ impl ForcedOrbit {
 }
 
 impl ShootingMesh {
+    // Drop the series branch equation too, since grounding both ends makes
+    // it redundant. Trace actual tangent entries, excluding reserved zeros
+    // and ground, so a separate oscillator remains in the closed spectrum.
+    fn check_remainder(&self, clamps: [Node; 3]) -> Result<()> {
+        let dim = self.initial.len();
+        let pinned = self.circuit.pinned_supplies(dim);
+        // An ideal grounded supply already holds its terminal at AC ground.
+        // Replacing its KCL would leave the supply current undetermined.
+        let grounded: Vec<_> = clamps.into_iter().filter(|v| !pinned[v.0]).collect();
+        let mut parent: Vec<_> = (0..dim).collect();
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let mut pool = super::LuTemplatePool::new();
+        let mut steps = Vec::new();
+        let mut bytes = 0;
+        let mut first = &self.initial;
+        for s in &self.steps {
+            let dense = crate::DenseStep {
+                start: s.start,
+                end: s.end,
+                middle: crate::GAMMA,
+                first: first.clone(),
+                stage: s.bias.clone(),
+                last: s.state.clone(),
+                method: crate::Method::TrBdf2,
+            };
+            let step = super::Step::factor(&self.circuit, dense, &mut pool, &grounded, |g, c| {
+                for i in 0..dim {
+                    for &(j, v) in g.row(i).iter().chain(c.row(i)) {
+                        if i != j && v != 0. && !pinned[i] && !pinned[j] {
+                            let a = root(&mut parent, i);
+                            let b = root(&mut parent, j);
+                            parent[a] = b;
+                        }
+                    }
+                }
+            })?;
+            bytes += step.storage();
+            if bytes > super::MESH_BUDGET {
+                return Err(error("grounded probe mesh exceeds memory budget"));
+            }
+            steps.push(step);
+            first = &s.state;
+        }
+        let component = root(&mut parent, grounded[0].0);
+        let rows: Vec<_> = (0..dim)
+            .filter(|&i| !clamps.contains(&Node(i)) && root(&mut parent, i) == component)
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = super::StepWorkspace::default();
+        let mut x = vec![0.; dim];
+        let product = |v: &[f64], transpose| {
+            x.fill(0.);
+            for (&i, &a) in rows.iter().zip(v) {
+                x[i] = a;
+            }
+            super::apply_steps(&steps, &mut x, transpose, &mut scratch);
+            rows.iter().map(|&i| x[i]).collect::<Vec<_>>()
+        };
+        let values = super::shooting_spectrum(rows.len(), product)?.values;
+        let tol = super::stability_tolerance(rows.len(), steps.len());
+        if values
+            .iter()
+            .any(|mu| !mu.is_finite() || mu.abs() >= 1. - tol)
+        {
+            return Err(crate::api::AmsError::UnstableProbeRemainder);
+        }
+        Ok(())
+    }
+
     fn pstb_with_workers(
         &self,
         frequencies: &[f64],
@@ -260,9 +369,6 @@ impl ShootingMesh {
         workers: usize,
     ) -> Result<PstbReport> {
         let dim = self.initial.len();
-        if dim > MAX_PSTB_UNKNOWNS {
-            return Err(error("PSTB supports at most 64 MNA unknowns"));
-        }
         if self.steps.iter().any(|s| s.middle.is_none()) {
             return Err(error(
                 "PSTB requires a TR-BDF2 mesh; Backward Euler is unsupported",
@@ -286,6 +392,7 @@ impl ShootingMesh {
         if !matches!(waveform, Source::Dc(v) if *v == 0.) {
             return Err(error("PSTB requires an independent DC zero-volt probe"));
         }
+        self.check_remainder([p, n, branch])?;
         let mut voltage = vec![Z::default(); dim];
         let one = Z::new(1., 0.);
         voltage[branch.0] = one;
@@ -335,12 +442,15 @@ impl ShootingMesh {
             Ok(())
         })?;
 
-        let mut multipliers = self.monodromy_columns()?.spectrum()?;
-        multipliers.resize(dim, Z::default());
+        let crate::floquet::Spectrum {
+            values: multipliers,
+            residuals,
+            products,
+        } = self.leading()?;
+        let complete = multipliers.len() == dim;
         if multipliers.iter().any(|mu| !mu.abs().is_finite()) {
             return Err(error("non-finite PSTB Floquet multiplier"));
         }
-        multipliers.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
         let max_h = self
             .steps
             .iter()
@@ -348,6 +458,14 @@ impl ShootingMesh {
             .fold(0., f64::max);
         let max_hz = frequencies.iter().copied().fold(0., f64::max);
         Ok(PstbReport {
+            complete,
+            residuals,
+            products,
+            factor_nnz: self
+                .steps
+                .iter()
+                .map(|s| s.last.lu.nnz() + s.middle.as_ref().map_or(0, |m| m.stage.lu.nnz()))
+                .sum(),
             max_omega_h: TAU * (max_hz * max_h),
             points,
             multipliers,

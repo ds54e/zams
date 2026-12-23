@@ -153,6 +153,45 @@ fn b_source(tail: &str) -> Result<(bool, &str)> {
 }
 
 impl Extra {
+    // Prove linearity structurally. Sampling the slope would mistake
+    // saturating and piecewise laws for ideal parallel windings.
+    fn linear_inductance(&self) -> Option<f64> {
+        let Self::Behavior {
+            kind: BehaviorKind::Flux,
+            expr,
+            name,
+            td: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        fn affine(expr: &Expr, name: &str) -> Option<(f64, f64)> {
+            match expr {
+                Expr::Current(id) if id == name => Some((1., 0.)),
+                Expr::Number(v) => Some((0., *v)),
+                Expr::Neg(arg) => {
+                    let (a, b) = affine(arg, name)?;
+                    Some((-a, -b))
+                }
+                Expr::Op(op, x, y) => {
+                    let (a, b) = affine(x, name)?;
+                    let (c, d) = affine(y, name)?;
+                    match op.as_str() {
+                        "+" => Some((a + c, b + d)),
+                        "-" => Some((a - c, b - d)),
+                        "*" if a == 0. || c == 0. => Some((a * d + b * c, b * d)),
+                        "/" if c == 0. && d != 0. => Some((a / d, b / d)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let (l, offset) = affine(expr, name)?;
+        (offset == 0. && l.is_finite() && l > 0.).then_some(l)
+    }
+
     fn constant_voltage(&self) -> Option<f64> {
         match self {
             Self::Behavior {
@@ -727,8 +766,11 @@ pub fn stamp(
             );
             // Preserve a constant law and its origin in the constraint
             // graph. A separate behavioral stamp would hide the KVL row.
-            let id =
-                b.dependent_voltage_with_offset(name, p, n, e.constant_voltage().unwrap_or(0.))?;
+            let id = if let Some(l) = e.linear_inductance() {
+                b.named_inductor(name, p, n, l)?
+            } else {
+                b.dependent_voltage_with_offset(name, p, n, e.constant_voltage().unwrap_or(0.))?
+            };
             if let Some(loc) = location {
                 b.record_source_line(id, loc.clone());
             }
@@ -860,7 +902,7 @@ pub fn stamp(
                 expr,
                 td,
             } => {
-                if e.constant_voltage().is_some() {
+                if e.constant_voltage().is_some() || e.linear_inductance().is_some() {
                     continue;
                 }
                 let voltage = matches!(
@@ -1208,17 +1250,36 @@ impl DeviceEval for Behavior {
         self.resistor.is_none().then_some(&self.label)
     }
 
-    fn behavioral_hessian(&self, bias: &[f64]) -> Option<Vec<f64>> {
+    fn ac_jacobian_partial(&self, bias: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
+        if self.resistor.is_some() {
+            return false;
+        }
         let n = bias.len();
-        let mut hessian = vec![0.; n * n];
-        for i in 0..n {
-            for j in 0..=i {
-                let d = self.expr.mixed_partial(bias, i, j)?;
-                hessian[i * n + j] = d;
-                hessian[j * n + i] = d;
+        out.clear(n);
+        // Q and flux stamp C, so the adjoint applies jω to their curvature.
+        // Each ddt adds z - arg = 0 and y - dz/dt = 0. Only the first
+        // equation has curvature, even when the outer law is linear.
+        let jac = if self.dynamic {
+            &mut out.jq
+        } else {
+            &mut out.jf
+        };
+        for j in 0..n {
+            let Some(d) = self.expr.mixed_partial(bias, axis, j) else {
+                return false;
+            };
+            jac[j] = d;
+            jac[n + j] = -d;
+        }
+        for (z, arg) in &self.derivatives {
+            for j in 0..n {
+                let Some(d) = arg.mixed_partial(bias, axis, j) else {
+                    return false;
+                };
+                out.jf[z * n + j] = -d;
             }
         }
-        Some(hessian)
+        true
     }
 
     fn allows_dc_prediction(&self) -> bool {

@@ -55,7 +55,7 @@ Example JSON manifest
   --golden-csv FILE        Match CSV by signal name on the selected analysis grid.
   --max-abs-v VOLTS        Maximum voltage error (default 0.002 V, zero allowed).
   --max-abs-a AMPS         Additional absolute current error cap.
-  --threads N              Solver workers per run (1..20, default 1).
+  --threads N              Solver workers per run (1..256, default 1).
   --determinism-threads    Run at 1 and each distinct additional worker count,
                            including --threads if supplied.
                            Require identical waveform CSV SHA-256 (0 ULP).
@@ -415,6 +415,8 @@ fn header_fields(line: &str) -> Result<Vec<String>> {
 
 // A sweep prefix (if present) identifies independent curves. Never form
 // a segment between points from different parameter values or outer biases.
+const OPERATING_POINT: &str = "#op";
+
 struct Header {
     axes: Vec<String>,
     signals: Vec<String>,
@@ -425,21 +427,29 @@ impl Header {
         let mut line = String::new();
         csv.read_line(&mut line)?;
         let mut axes = header_fields(&line)?;
-        let axis = axes
-            .iter()
-            .rposition(|s| match analysis {
-                Analysis::Tran => matches!(s.as_str(), "time_s" | "time"),
-                Analysis::Dc => matches!(
-                    s.as_str(),
-                    "source_value" | "inner_value" | "sweep" | "sweep_v"
-                ),
-                Analysis::Ac | Analysis::Noise => {
-                    matches!(s.as_str(), "frequency_hz" | "freq_hz" | "frequency")
-                }
-            })
-            .ok_or("missing analysis axis in CSV")?;
+        let axis = axes.iter().rposition(|s| match analysis {
+            Analysis::Tran => matches!(s.as_str(), "time_s" | "time"),
+            Analysis::Dc => matches!(
+                s.as_str(),
+                "source_value" | "inner_value" | "sweep" | "sweep_v"
+            ),
+            Analysis::Ac | Analysis::Noise => {
+                matches!(s.as_str(), "frequency_hz" | "freq_hz" | "frequency")
+            }
+        });
+        // An unswept DC operating point has no source column. Give
+        // both readers a single internal coordinate for comparison.
+        let axis = match axis {
+            Some(i) => i,
+            None if analysis == Analysis::Dc => {
+                axes.insert(0, OPERATING_POINT.into());
+                0
+            }
+            None => return Err("missing analysis axis in CSV".into()),
+        };
         axes[axis] = match analysis {
             Analysis::Tran => "time_s",
+            Analysis::Dc if axes[axis] == OPERATING_POINT => OPERATING_POINT,
             Analysis::Dc if axes[axis] == "inner_value" => "inner_value",
             Analysis::Dc => "source_value",
             _ => "frequency_hz",
@@ -640,6 +650,9 @@ impl<R: BufRead> CurveReader<R> {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        if self.analysis == Analysis::Dc && self.header.axes[0] == OPERATING_POINT {
+            row.insert(0, 0.);
+        }
         let n = self.header.axes.len();
         if row.len() != n + self.header.signals.len() {
             return Err("wrong CSV field count".into());
@@ -680,6 +693,12 @@ impl<R: BufRead> CurveReader<R> {
             if rows.last().is_some_and(|prev| prev[..axis] != row[..axis]) {
                 self.pending = Some(row);
                 break;
+            }
+            if self.analysis == Analysis::Dc
+                && self.header.axes[0] == OPERATING_POINT
+                && !rows.is_empty()
+            {
+                return Err("unswept DC CSV requires exactly one sample".into());
             }
             rows.push(row);
         }

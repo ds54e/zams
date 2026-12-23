@@ -3,6 +3,12 @@ use crate::{error, Complex64 as C, Result};
 
 pub(super) const GAIN_LIMIT: f64 = 1. + 64. * f64::EPSILON;
 
+// Reserve half the interval budget to resolve a near-lossless plateau
+// after a small DC-preserving correction. GAIN_LIMIT remains the sole
+// acceptance threshold, including on the corrected model.
+const INTERVAL_BUDGET: usize = 100_000;
+const FIT_HEADROOM: f64 = 1e-7;
+
 /// One-sided complex Jacobi SVD. Gershgorin on the final Gram matrix
 /// gives an upper bound even if a cluster did not fully diagonalize.
 pub(crate) fn sigma(h: &[C], n: usize) -> f64 {
@@ -632,7 +638,7 @@ impl PassiveModel {
                 let mut work = vec![(pair[0], pair[1], left, right, 0)];
                 while let Some((lo, hi, vl, vr, depth)) = work.pop() {
                     visits += 1;
-                    if visits > 100_000 {
+                    if visits > INTERVAL_BUDGET {
                         return Err(error("unresolved passivity interval bound"));
                     }
                     if verify && sampled.max(upper) > GAIN_LIMIT {
@@ -656,7 +662,13 @@ impl PassiveModel {
                         return Err(error("unrepresentable passivity bound"));
                     }
                     let target = upper.max(GAIN_LIMIT);
+                    // Nearly lossless fits can keep the largest singular
+                    // value within roundoff of unity over a whole band.
+                    // Continue with a conservative upper bound instead of
+                    // exhausting the subdivision budget on that plateau.
+                    // An excess still requires correction and recertification.
                     if bound <= target
+                        || (verify && visits > INTERVAL_BUDGET / 2 && bound <= 1. + FIT_HEADROOM)
                         || (!verify && bound - vl.max(vr) <= 2e-5 * target)
                         || depth == 48
                         || (hi + lo) * 0.5 == lo
@@ -902,8 +914,13 @@ impl PassiveModel {
                 continue;
             }
             let mut peak = 0.;
-            if self.gain_bound(unit, true, &mut peak)? <= GAIN_LIMIT {
+            let verified = self.gain_bound(unit, true, &mut peak)?;
+            if verified <= GAIN_LIMIT {
                 return Ok(());
+            }
+            if iteration == 0 && fitted_dc.is_some() && verified <= 1. + FIT_HEADROOM {
+                self.attenuate_fit(1. - 2. * FIT_HEADROOM);
+                continue;
             }
             let upper = self.gain_bound(unit, false, &mut peak)?;
             self.scale = self.scale.min(1. / upper);
@@ -930,6 +947,42 @@ impl PassiveModel {
 mod tests {
     use super::*;
     use crate::passive::Mode;
+
+    #[test]
+    fn asymmetric_rc_fit_preserves_dc_and_certifies_lossless_contact() -> Result<()> {
+        // Series R = Z0, shunt C. The dissipative resistor has a null
+        // direction at every frequency, so the top singular value is one.
+        let hz: Vec<_> = (0..=40).map(|k| 1e6 * 10f64.powf(k as f64 / 10.)).collect();
+        let response = |f: f64| {
+            let y = C::new(0., std::f64::consts::TAU * f * 1e-10);
+            let one = C::new(1., 0.);
+            let den = one * 3. + y * 2.;
+            [
+                one / den,
+                one * 2. / den,
+                one * 2. / den,
+                (one - y * 2.) / den,
+            ]
+        };
+        let samples: Vec<_> = hz.iter().copied().flat_map(response).collect();
+        let model = PassiveModel::fit(2, &hz, &samples, 1, Some(&[0., 0.]))?;
+        for (z, want) in model.scattering(0.).into_iter().zip(response(0.)) {
+            assert!((z - want).abs() < 1e-12);
+        }
+        for i in -20..=80 {
+            let f = 1e6 * 10f64.powf(i as f64 / 10.);
+            let fit = model.scattering(f);
+            assert!(sigma(&fit, 2) <= GAIN_LIMIT);
+            // The fast feedthrough correction is outside the measured
+            // band. Only passivity is required there.
+            if (hz[0]..=hz[40]).contains(&f) {
+                for (z, want) in fit.into_iter().zip(response(f)) {
+                    assert!((z - want).abs() < 1e-6, "{f} Hz: {z:?} vs {want:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn enforcing_a_multipole_three_port_keeps_dc_and_bounds_the_peak() -> Result<()> {

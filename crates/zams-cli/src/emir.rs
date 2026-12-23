@@ -205,7 +205,7 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
         resolved = stop > 0.;
         while sim.time < stop {
             resolved &= sim.emir_time_resolved();
-            let (step, _) = sim.step(stop)?;
+            let (step, _) = sim.step(sim.emir_step_limit(stop))?;
             resistances.check_endpoint(&sim, &step)?;
             gamma = gamma.max(sim.stats.last_linear.gamma_dim);
             for trace in &mut traces {

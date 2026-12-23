@@ -951,6 +951,39 @@ impl<T> Columns<T> {
     }
 }
 
+/// Immutable triangular solves. Retain the shared ordering and numeric
+/// factors, releasing all scatter, pivot-search and refactor storage.
+pub(crate) struct StoredLu(GpLu);
+
+impl GpLu {
+    pub(crate) fn into_stored(mut self) -> StoredLu {
+        self.values = Vec::new();
+        self.pivot_ratio = Vec::new();
+        self.check_pivot = Vec::new();
+        self.lower_changed = Vec::new();
+        self.x = Vec::new();
+        self.mark = Vec::new();
+        self.stack = Vec::new();
+        self.reach = Vec::new();
+        self.diagnostic = String::new();
+        self.l.entries.shrink_to_fit();
+        self.u.entries.shrink_to_fit();
+        StoredLu(self)
+    }
+}
+
+impl StoredLu {
+    pub(crate) fn nnz(&self) -> usize {
+        self.0.stats.nnz_l + self.0.stats.nnz_u
+    }
+    pub(crate) fn solve(&self, x: &mut [f64], work: &mut [f64]) {
+        self.0.solve(x, work);
+    }
+    pub(crate) fn solve_transpose(&self, x: &mut [f64], work: &mut [f64]) {
+        self.0.solve_transpose(x, work);
+    }
+}
+
 pub type GpLu = GilbertPeierls<f64>;
 pub type ComplexGpLu = GilbertPeierls<crate::Complex64>;
 

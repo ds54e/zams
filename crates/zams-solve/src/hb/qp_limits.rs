@@ -233,13 +233,43 @@ impl QpOptions {
             ));
         }
         let size = lattice.grid_size(self.max_samples)?;
+        self.check_size(circuit, lattice, size, false)
+    }
+
+    pub(super) fn check_size(
+        self,
+        circuit: &Circuit,
+        lattice: QpLattice,
+        size: [usize; 2],
+        refined: bool,
+    ) -> Result<([usize; 2], usize)> {
         let coarse = size[0] * size[1];
-        let [n1, n2] = verification_size(size);
+        if coarse > self.max_samples {
+            return Err(HbInputDiagnostic::SampleLimit.error("QP refinement exceeds sample budget"));
+        }
+        let [n1, n2] = if refined {
+            super::mixed::smooth_size(size)
+        } else {
+            verification_size(size)
+        };
         let fine = n1 * n2;
         let dim = circuit.core.init.len();
         // Each unknown needs one synthesis and two analyses (F and Q).
         // The direct separable DFT sums n1+n2 complex products per point.
-        let ops = [fine, n1 + n2, dim, 3]
+        let cost = |mut n: usize| {
+            if !refined {
+                return n;
+            }
+            let mut work = 0;
+            for r in [3, 5] {
+                while n.is_multiple_of(r) {
+                    work += r;
+                    n /= r;
+                }
+            }
+            work
+        };
+        let ops = [fine, cost(n1) + cost(n2), dim, 3]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
             .ok_or_else(|| error("QP HB odd-DFT operation count overflow"))?;
@@ -272,6 +302,8 @@ impl QpOptions {
         common.private_core(&circuit.core, 1)?;
         let mut verify = common;
         verify.samples(fine, dim)?;
+        verify.charge::<Z>(&[fine, dim.min(256)])?;
+        verify.charge::<Z>(&[workers, 6, n1.max(n2)])?;
         verify.charge::<Z>(&[3, fine])?; // F, Q and expected forcing
         verify.charge::<Z>(&[3, n1.max(n2)])?; // column, odd roots and input
         verify.charge::<Z>(&[bands])?; // rotations
@@ -284,7 +316,11 @@ impl QpOptions {
             verify.charge::<Vec<f64>>(&[coarse])?;
             let mut newton = common;
             newton.samples(coarse, dim)?;
-            newton.jacobians(coarse, dim, slots)?;
+            // Per-worker stencil, plus phase values (including merge slack).
+            newton.charge::<(usize, f64, Vec<f64>)>(&[2, workers, slots])?;
+            newton.charge::<Vec<usize>>(&[2, workers, dim])?;
+            newton.charge::<f64>(&[6, coarse, slots])?;
+            newton.charge::<Z>(&[2, coarse, dim.min(256)])?;
             newton.charge::<Z>(&[2, coarse])?;
             // Budget for the widest GMRES restart. Include packed vectors, continuation seeds,
             // trial/residual spectra and the small Hessenberg system.
@@ -292,7 +328,12 @@ impl QpOptions {
                 .checked_mul(dim)
                 .ok_or_else(|| error("QP HB coordinate count overflow"))?;
             let restart = coords.min(super::super::NEWTON_RESTART);
-            newton.charge::<f64>(&[restart + 6, coords])?;
+            let z = if super::linear::VARYING_INVERSE {
+                restart
+            } else {
+                0
+            };
+            newton.charge::<f64>(&[restart + z + 10, coords])?;
             newton.charge::<f64>(&[restart + 4, restart + 1])?;
             newton.charge::<Z>(&[10, bands, dim])?;
             newton.charge::<Vec<Z>>(&[10, bands])?;

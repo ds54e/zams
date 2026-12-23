@@ -377,12 +377,14 @@ fn ten_bit_switched_capacitor_memory_gate() {
 #[test]
 fn simultaneous_controlled_switches_have_no_ordered_derivative() {
     let mut b = CircuitBuilder::new();
-    let gate = b.node("gate");
     let out = b.node("out");
-    b.capacitor(gate, GROUND, 1e-12);
-    b.current(GROUND, gate, Source::Dc(1e-4));
     b.resistor(out, GROUND, 1000.);
-    for _ in 0..2 {
+    // Equal ramp trajectories on independent controls are distinct surfaces.
+    // Two contacts wired to one gate now share one landing derivative.
+    for name in ["gate_a", "gate_b"] {
+        let gate = b.node(name);
+        b.capacitor(gate, GROUND, 1e-12);
+        b.current(GROUND, gate, Source::Dc(1e-4));
         b.switch(switch(out, GROUND, Some((gate, GROUND)), 0.153));
     }
     let mut sim = Simulator::new(

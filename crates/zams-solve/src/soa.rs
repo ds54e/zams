@@ -112,13 +112,14 @@ impl Simulator {
                 .circuit
                 .has_driven_nonlinear_component(self.time, self.config.uic);
         let opaque = stop > self.time && self.circuit.has_opaque_time_law();
+        let prescribed = driven.then(|| self.circuit.prescribed_stresses());
         let mut monitors = Vec::with_capacity(probes.len());
         for &(p, n, signed) in probes {
             let stress = Stress(p, n, signed);
             let mut peak = SoaPeak {
                 time: self.time,
                 value: stress.value(&self.x),
-                time_resolved: !opaque && (!driven || self.circuit.prescribed_voltage(p, n)),
+                time_resolved: !opaque && prescribed.as_ref().is_none_or(|fixed| fixed(p, n)),
             };
             peak.observe(self.time, stress.value(&self.x), signed)?;
             monitors.push(Monitor { stress, peak });

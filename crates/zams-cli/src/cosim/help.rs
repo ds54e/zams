@@ -44,7 +44,7 @@ Analog simulation and reporting
                  Use ISLAND.NAME for one island, NAME for all matching islands.
   --temp C[,C...]               Override SPICE temperature in degrees Celsius
   --sweep [--format csv|json]   Scalar results at each deck corner
-  --islands [report]  --profile  --threads N (1..20)
+  --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch";

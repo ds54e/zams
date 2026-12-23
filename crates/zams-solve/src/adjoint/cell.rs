@@ -96,6 +96,7 @@ struct Step {
     older: Option<Point>,
     moving_older: bool,
     interpolation: Option<Point>,
+    fraction: f64,
     active: Vec<Node>,
     end: Point,
     method: Method,
@@ -222,7 +223,73 @@ impl CellTape {
         clocks: &[f64],
         mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
     ) -> Result<Self> {
-        Self::record_inner(sim, until, clocks, &mut drive, false)
+        Self::record_inner(sim, until, clocks, &mut drive, false, None)
+    }
+
+    /// Stop on the right side of the next specified autonomous landing.
+    /// The horizon is a strict upper bound, not a prescribed endpoint.
+    pub fn record_to_section(
+        sim: &mut Simulator,
+        until: f64,
+        id: GuardId,
+        level: Logic,
+    ) -> Result<Self> {
+        if !sim.circuit.autonomous_after(sim.time) || !matches!(level, Logic::High | Logic::Low) {
+            return Err(error("section requires autonomous forcing and a binary edge").into());
+        }
+        Self::record_inner(
+            sim,
+            until,
+            &[],
+            &mut |_, _| vec![],
+            false,
+            Some(Event::Guard { id, level }),
+        )
+    }
+
+    pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
+        self.segments
+            .iter()
+            .flat_map(|seg| std::iter::once(&seg.start).chain(seg.steps.iter().map(|s| &s.end)))
+            .map(|p| (p.t, p.x.as_ref()))
+    }
+
+    pub(crate) fn step_count(&self) -> usize {
+        self.segments.iter().map(|seg| seg.steps.len()).sum()
+    }
+
+    pub(crate) fn dense_steps(&self) -> impl Iterator<Item = (&Circuit, DenseStep)> {
+        self.segments.iter().flat_map(|seg| {
+            let mut start = &seg.start;
+            seg.steps.iter().map(move |s| {
+                let a = s.outgoing.as_ref().unwrap_or(start);
+                start = &s.end;
+                let (middle, stage) = s.middle().map_or_else(
+                    || {
+                        (
+                            0.5,
+                            a.x.iter()
+                                .zip(s.end.x.iter())
+                                .map(|(x, y)| 0.5 * (x + y))
+                                .collect(),
+                        )
+                    },
+                    |m| (s.fraction, m.x.to_vec()),
+                );
+                (
+                    &seg.circuit,
+                    DenseStep {
+                        start: a.t,
+                        end: s.end.t,
+                        first: a.x.clone(),
+                        last: s.end.x.clone(),
+                        method: s.method,
+                        middle,
+                        stage,
+                    },
+                )
+            })
+        })
     }
 
     fn record_inner(
@@ -231,6 +298,7 @@ impl CellTape {
         clocks: &[f64],
         drive: &mut impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
         ledger: bool,
+        section: Option<Event>,
     ) -> Result<Self> {
         if !until.is_finite()
             || until <= sim.time
@@ -269,12 +337,28 @@ impl CellTape {
         let mut moving_start = false;
         for (tick, end) in clocks.iter().copied().chain([until]).enumerate() {
             while sim.time < end {
+                let index = tape.path.events.len();
                 moving_start = tape.record_step(sim, end, moving_start, ledger)?;
+                if let Some(target) = &section {
+                    if tape.path.events[index..].contains(target) {
+                        if !tape.segments.iter().rev().take(2).any(|seg| {
+                            seg.steps
+                                .last()
+                                .is_some_and(|s| s.end.t == sim.time && s.guard.is_some())
+                        }) {
+                            return Err(CellError::PathChanged(index));
+                        }
+                        return Ok(tape);
+                    }
+                }
             }
             if tick < clocks.len() {
                 let switches = drive(tick, sim);
                 tape.clock(sim, switches)?;
             }
+        }
+        if section.is_some() {
+            return Err(CellError::PathChanged(tape.path.events.len()));
         }
         Ok(tape)
     }
@@ -377,6 +461,7 @@ impl CellTape {
                 vec![]
             },
             interpolation,
+            fraction: middle,
             end: Point { t, x: last },
         });
         if jumped {
@@ -704,6 +789,7 @@ fn landing(
         });
     }
 
+    let mut surface = None;
     for (i, sw) in c.switches.iter().enumerate() {
         let Some((p, n)) = sw.discrete_control() else {
             continue;
@@ -720,16 +806,33 @@ fn landing(
         }
         let on = sim.circuit.switches[i].on;
         if sw.on != on {
-            if guard.is_some()
-                || poly.at(1.).abs() > sim.config.atol.max(1e-12 * (1. + level.abs()))
+            // One bordered equation for complementary contacts on exactly
+            // the same affine surface. Retain both decisions in the path.
+            // The transient root finder stops within eight absolute-time
+            // ulps. On a long run the corresponding voltage can exceed atol.
+            let rounding =
+                8. * f64::EPSILON * s.end.abs() * (2. * poly.a + poly.b).abs() / (s.end - s.start);
+            if poly.at(1.).abs()
+                > sim
+                    .config
+                    .atol
+                    .max(1e-12 * (1. + level.abs()))
+                    .max(rounding)
             {
                 return Err(CellError::PathChanged(index + observed.len()));
             }
-            guard = Some(Guard {
-                event: index + observed.len(),
-                normal: vec![(p, 1.), (n, -1.)],
-                resolution: sim.config.atol,
-            });
+            if guard.is_some() {
+                if surface != Some((p, n, level)) && surface != Some((n, p, -level)) {
+                    return Err(CellError::PathChanged(index + observed.len()));
+                }
+            } else {
+                surface = Some((p, n, level));
+                guard = Some(Guard {
+                    event: index + observed.len(),
+                    normal: vec![(p, 1.), (n, -1.)],
+                    resolution: sim.config.atol,
+                });
+            }
             observed.push(Event::Guard {
                 id: GuardId::Switch(i),
                 level: if on { Logic::High } else { Logic::Low },

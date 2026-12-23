@@ -334,6 +334,24 @@ fn nf_rows(
     Ok((rows, total))
 }
 
+fn truncation_tolerance(flags: &Flags) -> Result<f64> {
+    let tolerance = flags
+        .get("--noise-truncation-tol")
+        .map_or(Ok(0.01), |s| scalar(s))?;
+    if tolerance < 0. {
+        return Err("--noise-truncation-tol must be nonnegative".into());
+    }
+    Ok(tolerance)
+}
+
+fn psd_units(label: &str) -> &'static str {
+    if label.starts_with("i(") {
+        "A^2/Hz"
+    } else {
+        "V^2/Hz"
+    }
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -343,12 +361,7 @@ pub(super) fn run(
     rf: bool,
 ) -> Result<()> {
     let flicker = devices::flicker(deck, flags, "hbnoise")?;
-    let tolerance = flags
-        .get("--noise-truncation-tol")
-        .map_or(Ok(0.01), |s| scalar(s))?;
-    if tolerance < 0. {
-        return Err("--noise-truncation-tol must be nonnegative".into());
-    }
+    let tolerance = truncation_tolerance(flags)?;
     let (fund, k) = prepare(deck, flags)?;
     let card = deck.rf.hb_readouts.get("hbnoise");
     let source = flags
@@ -428,11 +441,7 @@ pub(super) fn run(
     circuit.set_osdi_workers(workers);
     let hb = circuit.harmonic_balance(fund, k)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
-    let units = if label.starts_with("i(") {
-        "A^2/Hz"
-    } else {
-        "V^2/Hz"
-    };
+    let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
     if source.is_some() {
         columns.extend(["source", "reference_sideband", "input_psd", "input_units"])
@@ -624,6 +633,50 @@ fn ranking(
             )
         })
         .collect()
+}
+
+pub(super) fn qp(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    workers: usize,
+    label: &str,
+) -> Result<()> {
+    let (f1, f2) = tones(deck, flags)?;
+    let shape = qp_lattice(deck, flags)?;
+    let k = match shape {
+        zams_solve::QpLattice::Diamond { order } => order,
+        zams_solve::QpLattice::Box { k1_max, k2_max } => k1_max.max(k2_max),
+    };
+    devices::flicker(deck, flags, "hbnoise")?;
+    if flags.contains_key("--source")
+        || flags.contains_key("--sideband")
+        || flags.get("--top-k").is_some_and(|s| s != "0")
+        || deck
+            .rf
+            .hb_readouts
+            .get("hbnoise")
+            .is_some_and(|c| c.source.is_some() || c.reference.is_some() || c.limit.is_some())
+    {
+        return Err("QP noise supports total output PSD only".into());
+    }
+    let tolerance = truncation_tolerance(flags)?;
+    let grid = frequencies(deck, flags, "--pnoise", "hbnoise")?;
+    let circuit = deck.circuit()?;
+    let probe = parse_signal(deck, label)?.nodes(&circuit)?;
+    circuit.set_osdi_workers(workers);
+    let cert = circuit.certify_qp(f1, f2, shape)?;
+    deck.resistances(&circuit)?.check_qp(cert.orbit())?;
+    let points = circuit.hb_qpnoise_sweep(&cert, &grid, [probe; 2])?;
+    table.columns(["frequency_hz", "output_psd", "units", "half_band_psd"].map(str::to_owned))?;
+    let unit = psd_units(label);
+    for (hz, point) in grid.into_iter().zip(points) {
+        let full = point.output_psd[0][0].re;
+        let half = point.half_band_psd[0][0].re;
+        check_truncation(hz, k, full, half, tolerance)?;
+        table.row(&format!("{hz},{full},\"{unit}\",{half}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

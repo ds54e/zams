@@ -327,12 +327,11 @@ fn cap_counts_algebraic_unknowns_and_includes_64() -> Result<()> {
             assert_eq!(report.multipliers, vec![Z::default(); dim]);
             assert_eq!(report.points[0].return_ratio, Z::default());
         } else {
-            // Dimension preflight precedes probe lookup and all solves.
-            assert!(orbit
-                .pstb(&[0.25], "missing")
-                .unwrap_err()
-                .to_string()
-                .contains("64 MNA"));
+            assert!(orbit.pstb(&[0.25], "missing").is_err());
+            let report = orbit.pstb(&[0.25], "probe")?;
+            assert!(!report.complete);
+            assert_eq!(report.multipliers, vec![Z::default(); 8]);
+            assert_eq!(report.residuals.len(), 8);
         }
     }
     Ok(())

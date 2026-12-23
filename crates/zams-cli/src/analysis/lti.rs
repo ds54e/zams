@@ -420,7 +420,12 @@ pub(super) fn run(
                     .chain(STB_COLUMNS)
                     .map(str::to_owned),
             )?;
+            let mut first = true;
             StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
+                if first && row[0].is_some_and(|re| re < 0.) {
+                    eprintln!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins.");
+                }
+                first = false;
                 if output_file.is_some() {
                     // Only margin fields are optional. Skip internal refinement points.
                     samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
@@ -634,9 +639,6 @@ fn periodic_stb(
         return Err("stb --periodic requires --method trbdf2".into());
     }
     let circuit = circuit(deck)?;
-    if circuit.initial().len() > 64 {
-        return Err("PSTB supports at most 64 MNA unknowns".into());
-    }
     let resistances = deck.resistances(&circuit)?;
     let sim = resistances.start(circuit, config, vec![])?;
     let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
@@ -686,6 +688,13 @@ fn periodic_stb(
     // Include algebraic (zero) modes, even for a sweep without any crossings.
     let missing = table.missing();
     let margin_fields = [missing; 5].join(",");
+    if !report.complete {
+        writeln!(
+            table.diagnostics,
+            "Floquet complete=false, leading eight only, right/left residuals {:?}",
+            report.residuals
+        )?;
+    }
     for mu in &report.multipliers {
         table.row(&format!(
             "\"floquet_multiplier\",{missing},{},{},{},{margin_fields}",

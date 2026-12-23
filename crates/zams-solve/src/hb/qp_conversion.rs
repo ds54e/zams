@@ -3,7 +3,7 @@
 //! stamp W(f_h) when h = l. The shared conversion solver factors those
 //! diagonal blocks and applies each retained mixing coefficient to its pairs.
 use super::super::pac::{Conversion, ConversionLayout, FourierBin, PreparedConversion};
-use super::{sample_grid, Circuit, Jacobian, QpHarmonicBalance, QpLattice, Torus, Z};
+use super::{sample_grid, Circuit, QpHarmonicBalance, QpLattice, Stamps, Torus, Z};
 use crate::{error, Node, Result, XfTable};
 use std::{collections::BTreeMap, f64::consts::TAU};
 
@@ -26,7 +26,7 @@ impl QpHarmonicBalance {
             .chain(valid)
     }
 
-    fn conversion_grid(&self, dim: usize) -> Result<Torus> {
+    pub(in super::super) fn conversion_grid(&self, dim: usize) -> Result<Torus> {
         // Generated boxes end at (+K1,+K2), diamonds at (+K,0).
         let lattice = match self.indices.last() {
             Some(&(k, 0)) if k > 0 => QpLattice::Diamond { order: k as usize },
@@ -94,35 +94,55 @@ impl Circuit {
         center: f64,
         xf_sources: usize,
     ) -> Result<Conversion> {
+        let plan = self.prepare_qp_conversion(orbit, Some(center), xf_sources)?;
+        let [f1, f2] = orbit.frequencies_hz;
+        plan.factor(
+            self,
+            orbit
+                .signed_indices()
+                .map(|(a, b)| center + f64::from(a).mul_add(f1, f64::from(b) * f2)),
+        )
+    }
+
+    // Conjugate overlap is legal for a noise covariance. PAC and PXF
+    // retain the disjoint deterministic probe requirement.
+    pub(in super::super) fn prepare_qp_conversion(
+        &self,
+        orbit: &QpHarmonicBalance,
+        probe: Option<f64>,
+        xf_sources: usize,
+    ) -> Result<PreparedConversion> {
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!(
                 "QP HB conversion does not support {control}"
             )));
         }
-        if !center.is_finite() {
+        if probe.is_some_and(|center| !center.is_finite()) {
             return Err(error("non-finite QP conversion center frequency"));
         }
         let coarse = orbit.conversion_grid(self.core.init.len())?;
+        self.check_qp_band(&coarse, orbit.frequencies_hz)?;
         let worker_limit =
             super::limits::check_conversion(self, coarse.size, coarse.indices.len(), xf_sources)?;
         let fine = coarse.verification_grid();
         let keys: Vec<_> = orbit.signed_indices().collect();
         let [f1, f2] = orbit.frequencies_hz;
         let offset_hz = |(a, b): (i32, i32)| f64::from(a).mul_add(f1, f64::from(b) * f2);
-        let frequencies: Vec<_> = keys.iter().map(|&key| center + offset_hz(key)).collect();
-        if frequencies.iter().any(|f| !(TAU * f).is_finite()) {
-            return Err(error("QP conversion sideband frequency overflow"));
-        }
+        if let Some(center) = probe {
+            let frequencies: Vec<_> = keys.iter().map(|&key| center + offset_hz(key)).collect();
+            if frequencies.iter().any(|f| !(TAU * f).is_finite()) {
+                return Err(error("QP conversion sideband frequency overflow"));
+            }
 
-        // Equal absolute frequencies also catch a rounded collision with a conjugate.
-        let mut sorted: Vec<_> = frequencies.iter().map(|f| f.abs()).collect();
-        sorted.sort_unstable_by(f64::total_cmp);
-        if sorted[0] == 0. || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(error(
-                "overlapping QP conversion sideband frequencies after adding the center",
-            ));
+            // Equal absolute frequencies also catch a rounded collision with a conjugate.
+            let mut sorted: Vec<_> = frequencies.iter().map(|f| f.abs()).collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            if sorted[0] == 0. || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(error(
+                    "overlapping QP conversion sideband frequencies after adding the center",
+                ));
+            }
         }
-
         // Build L-L from actual pairs. A diamond omits differences that
         // would be inside its bounding rectangle. Lexicographic order picks
         // one of each +/- difference regardless of physical frequency.
@@ -143,7 +163,9 @@ impl Circuit {
                 .max((f64::from(b) * f2).abs())
                 .max(f1)
                 .max(f2);
-            if (2. * center.abs() - beat.abs()).abs() <= 64. * f64::EPSILON * scale {
+            if probe.is_some_and(|center| {
+                (2. * center.abs() - beat.abs()).abs() <= 64. * f64::EPSILON * scale
+            }) {
                 return Err(error(format!(
                     "overlapping QP conversion probe grids at difference ({a},{b})"
                 )));
@@ -159,19 +181,36 @@ impl Circuit {
             [a.max(i as usize), b.max(j.unsigned_abs() as usize)]
         });
         self.hb_drives(orbit.frequencies_hz, orders)?;
+        if probe.is_some() {
+            // Conversion callers can supply or edit the coefficients directly.
+            super::super::stability::driven_qp(self, orbit)?;
+        }
         let mut local = self.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
             return Err(error("QP conversion requires memoryless OSDI instances"));
         }
         local.hb_instantaneous();
+        let bias = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
+        let tangent = local.transient_jacobians(0., &bias)?;
+        let pattern = super::super::CscPattern::from_matrix(&tangent.0)?.pattern;
         let workers = local.into_phase_workers(worker_limit)?;
-        let sample = |grid: &Torus, harmonics: &[Vec<Z>]| -> Result<Vec<Jacobian>> {
+        let sample = |grid: &Torus, harmonics: &[Vec<Z>]| -> Result<Stamps> {
             let states = grid.synthesize(harmonics);
-            let batches = sample_grid(&workers, &states, Vec::new(), |worker, x, batch| {
-                batch.push(worker.transient_jacobians(0., x)?);
-                Ok(())
-            })?;
-            Ok(batches.into_iter().flatten().collect())
+            let batches = sample_grid(
+                &workers,
+                &states,
+                Stamps::new(&tangent),
+                |worker, x, batch| {
+                    let (g, c) = worker.transient_jacobians(0., x)?;
+                    batch.push(&g, &c)
+                },
+            )?;
+            let mut batches = batches.into_iter();
+            let mut samples = batches.next().unwrap();
+            for batch in batches {
+                samples.append(batch);
+            }
+            Ok(samples)
         };
         let mut shifted = orbit.harmonics.clone();
         for (&key, block) in coarse.indices.iter().zip(&mut shifted).skip(1) {
@@ -186,10 +225,20 @@ impl Circuit {
             bins,
             pairs: differences.into_values().collect(),
         };
-        PreparedConversion::from_samples(samples, check, layout, false, |f, c| {
-            fine.transform(f, false);
-            coarse.transform(c, false);
-        })?
-        .factor(self, frequencies.into_iter())
+        let n = fine.size.iter().product();
+        PreparedConversion::from_slots(
+            pattern,
+            [n, coarse.size.iter().product()],
+            layout,
+            super::super::pac::GridTransform::single(),
+            |row, col, g, c| {
+                samples.gather(row, col, &mut g[..n], &mut c[..n]);
+                check.gather(row, col, &mut g[n..], &mut c[n..]);
+            },
+            |f, c| {
+                fine.transform(f, false);
+                coarse.transform(c, false);
+            },
+        )
     }
 }

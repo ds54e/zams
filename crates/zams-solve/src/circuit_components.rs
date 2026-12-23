@@ -80,6 +80,71 @@ impl Stamp {
 }
 
 impl Circuit {
+    // Independent piecewise-linear sources fix the terminal voltage at
+    // every corner. A behavioral source may also have a constant KVL offset,
+    // so only exempt DC rows registered as independent sources.
+    pub(crate) fn prescribed_stresses(&self) -> impl Fn(Node, Node) -> bool {
+        // Voltage differences within a component are signed sums of
+        // piecewise-linear drives. Track the DC-only subgraph separately.
+        let c = &self.core;
+        let ground = c.init.len();
+        let mut fixed = Components::new(ground + 1);
+        let mut dc = Components::new(ground + 1);
+        let independent: BTreeSet<_> = c.named_sources.values().map(|s| s.index).collect();
+        let index = move |v: Node| v.0.min(ground);
+        let mut meters = BTreeMap::new();
+        for law in &c.kvl {
+            let Some(i) = law.source else { continue };
+            if law.control_term.is_some() {
+                continue;
+            }
+            let (_, _, a, b, _) = c.linear_branches[law.voltage_term];
+            match c.sources[i].2 {
+                Source::Dc(v) if independent.contains(&i) => {
+                    dc.join(index(a), index(b));
+                    if v == 0. {
+                        meters.insert(a, law);
+                        meters.insert(b, law);
+                    }
+                }
+                Source::Pwl(_) | Source::RepeatingPwl(_) | Source::Pulse(_) => (),
+                _ => continue,
+            }
+            fixed.join(index(a), index(b));
+        }
+        let roots: Vec<_> = (0..=ground).map(|i| fixed.root(i)).collect();
+        let prescribed = move |a: Node, b: Node| roots[index(a)] == roots[index(b)];
+        // For an isolated, charge-free MOS1 drain at fixed Vds and
+        // Vbs, Id is monotone in Vgs on each ramp. A zero-volt meter
+        // carries exactly that current only if nothing else taps the drain.
+        let mut resolved = BTreeSet::new();
+        if !meters.is_empty() && !c.mos1_group.is_empty() {
+            let mut taps = vec![0usize; ground];
+            self.visit_connections(|stamp, pins| {
+                for &pin in pins {
+                    if pin != GROUND && meters.get(&pin).is_some_and(|law| !stamp.belongs_to(law)) {
+                        taps[pin.0] += 1;
+                    }
+                }
+            });
+            for (id, m) in &c.mos1_group {
+                let [d, g, s, b] = m.terminals;
+                if d != GROUND
+                    && taps[d.0] == 1
+                    && !c.devices[*id].0.has_nonlinear_charge()
+                    && prescribed(g, s)
+                    && dc.root(index(d)) == dc.root(index(s))
+                    && dc.root(index(b)) == dc.root(index(s))
+                {
+                    resolved.insert(meters[&d].row);
+                }
+            }
+        }
+        move |p, n| {
+            prescribed(p, n) || grounded_rail(p, n).is_some_and(|(i, _)| resolved.contains(&i))
+        }
+    }
+
     /// Find electrically decoupled groups using structural device connections.
     /// Pass every externally probed voltage or branch current. Ground always
     /// separates groups. A directly grounded independent DC voltage source

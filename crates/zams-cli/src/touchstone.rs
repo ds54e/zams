@@ -272,7 +272,10 @@ impl Cache {
             Entry::Vacant(entry) => {
                 let mut data = parse::read(&entry.key().1, n)?;
                 let network = Network {
-                    model: Arc::new(data.fit(instance)?),
+                    model: Arc::new(
+                        data.fit(instance)?
+                            .with_measured_band(*data.hz.last().unwrap())?,
+                    ),
                     references: data.references,
                 };
                 entry.insert(network)

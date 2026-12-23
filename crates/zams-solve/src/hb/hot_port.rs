@@ -1,6 +1,6 @@
 //! Phase-sensitive power-wave scattering about a driven orbit.
 use super::super::RfPort;
-use super::pac::{Conversion, PreparedConversion, SidebandAnalysis};
+use super::pac::{Conversion, HbPacStats, PreparedConversion, SidebandAnalysis};
 use super::{phase, tangent::Tangent, Circuit, HarmonicBalance, Z};
 use crate::{error, Node, Result, GROUND};
 
@@ -45,6 +45,7 @@ pub struct HbSpBand {
 /// Power-wave conversion between selected sidebands of a driven HB orbit.
 #[derive(Clone, Debug)]
 pub struct HbSpFullPoint {
+    pub stats: HbPacStats,
     /// Block order on both matrix axes, as requested by the caller.
     pub bands: Vec<HbSpBand>,
     /// Maps incident to outgoing waves in the orbit's time coordinates.
@@ -112,11 +113,21 @@ impl HotPortPoint {
 
 // Account for each output point and its separately allocated matrix rows.
 fn check_output<T>(k: usize, ports: usize, matrices: usize, bands: usize) -> Result<()> {
+    check_rectangular::<T>(k, ports, ports, matrices, bands)
+}
+
+fn check_rectangular<T>(
+    k: usize,
+    ports: usize,
+    rows: usize,
+    matrices: usize,
+    bands: usize,
+) -> Result<()> {
     const LIMIT: usize = 128 * 1024 * 1024;
     let bytes = ports
         .checked_mul(size_of::<Z>())
         .and_then(|n| n.checked_add(size_of::<Vec<Z>>()))
-        .and_then(|n| n.checked_mul(ports))
+        .and_then(|n| n.checked_mul(rows))
         .and_then(|n| n.checked_mul(matrices))
         .and_then(|n| n.checked_add(size_of::<T>()))
         .and_then(|n| n.checked_add(bands.checked_mul(size_of::<HbSpBand>())?))
@@ -157,7 +168,7 @@ impl Circuit {
         sidebands: &[i32],
     ) -> Result<HbSpFullPoint> {
         check_offset(orbit.frequency_hz, offset_hz)?;
-        let bands = self.hb_sp_bands(sidebands, orbit.harmonics.len(), 1)?;
+        let bands = self.hb_sp_bands(sidebands, orbit.harmonics.len(), 1, None)?;
         let system = self.hb_sideband_system(orbit, offset_hz, SidebandAnalysis::Scattering)?;
         self.hb_sp_readout(&system, orbit.frequency_hz, sidebands, &bands)
     }
@@ -182,6 +193,7 @@ impl Circuit {
         sidebands: &[i32],
         harmonics: usize,
         points: usize,
+        rows: Option<usize>,
     ) -> Result<Vec<usize>> {
         let ports = self.core.rf_ports.len();
         if ports == 0 {
@@ -191,7 +203,7 @@ impl Circuit {
             .len()
             .checked_mul(ports)
             .ok_or_else(|| error("HB hot port output exceeds memory limit"))?;
-        check_output::<HbSpFullPoint>(points, size, 1, sidebands.len())?;
+        check_rectangular::<HbSpFullPoint>(points, size, rows.unwrap_or(size), 1, sidebands.len())?;
         if sidebands.is_empty() {
             return Err(error("HBSP requires at least one sideband"));
         }
@@ -219,11 +231,12 @@ impl Circuit {
         let ports = &self.core.rf_ports;
         let size = bands.len() * ports.len();
         let dim = self.core.init.len();
+        let mut stats = HbPacStats::default();
         let mut s = vec![vec![Z::default(); size]; size];
         for (input_side, &input_band) in bands.iter().enumerate() {
             for (q, port) in ports.iter().enumerate() {
                 let col = input_side * ports.len() + q;
-                let x = system.forward_at(input_band, |rhs| {
+                let x = system.forward_at(input_band, &mut stats, |rhs| {
                     port.hb_excite(self, rhs, Z::new(1., 0.));
                 })?;
                 system.check_tail(&x, f0)?;
@@ -243,6 +256,7 @@ impl Circuit {
         }
         let frequencies: Vec<_> = system.frequencies().collect();
         Ok(HbSpFullPoint {
+            stats,
             bands: sidebands
                 .iter()
                 .zip(bands)
@@ -346,6 +360,84 @@ impl HbSpPlan<'_> {
         self.sweep_points(offsets, sidebands, std::convert::identity)
     }
 
+    /// Select band-major output row indices of sweep_full. Sparse readouts
+    /// use one adjoint each. Full columns retain the omitted-band tail test.
+    pub fn sweep_rows(
+        &self,
+        offsets: &[f64],
+        sidebands: &[i32],
+        rows: &[usize],
+    ) -> Result<Vec<HbSpFullPoint>> {
+        let ports = &self.circuit.core.rf_ports;
+        let bands =
+            self.circuit
+                .hb_sp_bands(sidebands, self.k + 1, offsets.len(), Some(rows.len()))?;
+        let size = bands.len() * ports.len();
+        if rows
+            .iter()
+            .enumerate()
+            .any(|(i, &r)| r >= size || rows[..i].contains(&r))
+        {
+            return Err(error("invalid HBSP output rows"));
+        }
+        if rows.len() == size {
+            let mut points = self.sweep_full(offsets, sidebands)?;
+            for p in &mut points {
+                p.s = rows.iter().map(|&r| std::mem::take(&mut p.s[r])).collect();
+            }
+            return Ok(points);
+        }
+        offsets
+            .iter()
+            .map(|&hz| {
+                check_offset(self.f0, hz)?;
+                SidebandAnalysis::Scattering.check_center(self.f0, hz, self.k)?;
+                let system = self.prepared.at_center(self.circuit, self.f0, self.k, hz)?;
+                let mut stats = HbPacStats::default();
+                let mut s = vec![vec![Z::default(); size]; rows.len()];
+                for (&row, out) in rows.iter().zip(&mut s) {
+                    let port = ports[row % ports.len()];
+                    let selector = self.circuit.output_selector((port.p, port.n))?;
+                    let lambda =
+                        system.adjoint_at(bands[row / ports.len()], &selector, &mut stats)?;
+                    for (col, wave) in out.iter_mut().enumerate() {
+                        let input = ports[col % ports.len()];
+                        let start = bands[col / ports.len()] * selector.len();
+                        let at = |node| {
+                            let r = self.circuit.residual_row(node);
+                            if r == GROUND {
+                                Z::default()
+                            } else {
+                                lambda[start + r.0]
+                            }
+                        };
+                        *wave = (at(input.p) - at(input.n)).conj()
+                            * input.inv_root()
+                            * port.inv_root()
+                            * 2.;
+                        wave.re -= f64::from(row == col);
+                        if !wave.is_finite() {
+                            return Err(error("non-finite HBSP response"));
+                        }
+                    }
+                }
+                let frequencies: Vec<_> = system.frequencies().collect();
+                Ok(HbSpFullPoint {
+                    stats,
+                    s,
+                    bands: sidebands
+                        .iter()
+                        .zip(&bands)
+                        .map(|(&m, &i)| HbSpBand {
+                            m,
+                            signed_hz: frequencies[i],
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
     fn sweep_points<T>(
         &self,
         offsets: &[f64],
@@ -354,7 +446,7 @@ impl HbSpPlan<'_> {
     ) -> Result<Vec<T>> {
         let bands = self
             .circuit
-            .hb_sp_bands(sidebands, self.k + 1, offsets.len())?;
+            .hb_sp_bands(sidebands, self.k + 1, offsets.len(), None)?;
         for &hz in offsets {
             check_offset(self.f0, hz)?;
             SidebandAnalysis::Scattering.check_center(self.f0, hz, self.k)?;

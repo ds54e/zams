@@ -124,6 +124,7 @@ phases are cosine-referenced to source time zero, and THD is in percent.
                   The default full report lists every retained harmonic.
   --source NAME   Apply a unit probe to this independent voltage or current source.
                   Without it, use Spectre pacmag/pacphase if present, else the AC phasors.
+  --tones F1,F2 --pnoise HZ  Certified total output noise on a stable common period.
   --tones F1,F2 --pac FC | --pxf FC  Convert between FC and FC+k1*F1+k2*F2.
                   Spectre qpac and qpxf cards supply the center frequency grid.
                   Use --sideband K1,K2 to select a signed lattice point.
@@ -235,6 +236,12 @@ pub(super) fn run(
     } else {
         mode
     };
+    if flags
+        .get("--tones")
+        .is_some_and(|s| s.split(',').count() != 2)
+    {
+        return Err("--tones requires exactly two tones F1,F2 [hb_input reason=ToneCount]".into());
+    }
     let qp =
         flags.contains_key("--tones") || flags.contains_key("--fund2") || deck.rf.fund2.is_some();
     let summary = summary::requested(flags)?;
@@ -319,7 +326,7 @@ pub(super) fn run(
         }
     }
     if auto && qp {
-        return Err("two-tone HB is incompatible with autonomous single-tone HB".into());
+        return Err("two-tone HB is incompatible with autonomous single-tone HB [hb_input reason=ToneCount]".into());
     }
     if auto {
         if matches!(mode, "--pnoise" | "--sens") {
@@ -365,7 +372,7 @@ pub(super) fn run(
         .ok_or("missing --probe")?
         .to_ascii_lowercase();
     if qp && mode == "--pnoise" {
-        return Err("two-tone HB supports --spectrum, --pac and --pxf".into());
+        return noise::qp(deck, flags, table, workers, &label);
     }
     if mode == "--pnoise" {
         return noise::run(deck, flags, table, workers, &label, false);
@@ -734,9 +741,13 @@ fn pac_table(
             "phase_deg",
         ],
     )?;
+    let plan = match &orbit {
+        Orbit::One(hb) => Some(circuit.hb_pac_plan(hb)?),
+        Orbit::Two(_) => None,
+    };
     for hz in frequencies {
         let blocks = match &orbit {
-            Orbit::One(hb) => circuit.hb_pac(hb, hz, &drive.rhs)?,
+            Orbit::One(_) => plan.as_ref().unwrap().pac(hz, &drive.rhs)?,
             Orbit::Two(hb) => circuit.hb_qpac(hb, hz, &drive.rhs)?,
         };
         for &(index, a, b) in &bands {
@@ -853,9 +864,13 @@ fn pxf_table(
             "phase_deg",
         ],
     )?;
+    let plan = match &orbit {
+        Orbit::One(hb) => Some(circuit.hb_pac_plan(hb)?),
+        Orbit::Two(_) => None,
+    };
     for hz in frequencies(deck, flags, "--pxf", analysis)? {
         let xf = match &orbit {
-            Orbit::One(hb) => circuit.hb_pxf(hb, hz, output)?,
+            Orbit::One(_) => plan.as_ref().unwrap().pxf(hz, output)?,
             Orbit::Two(hb) => circuit.hb_qpxf(hb, hz, output)?,
         };
         let mut labels: Vec<_> = xf

@@ -90,9 +90,15 @@ fn driven_spectrum_four_way_zero_ulp() -> Result<()> {
             let matrix = (0..n)
                 .map(|i| phi.iter().map(|col| Z::new(col[i], 0.)).collect())
                 .collect();
-            (eigen(matrix)?, blocks.resolved(&rows, None)?)
+            (
+                eigen(matrix)?,
+                blocks
+                    .resolved(&rows, None)
+                    .map_err(super::super::Failure::into_error)?,
+            )
         } else {
-            multipliers(&samples, &rows, 1., &[], None, false, workers)?
+            multipliers(&samples, &rows, 1., &[], None, false, workers)
+                .map_err(super::super::Failure::into_error)?
         };
         assert!(resolved && roots.len() == n);
         assert!(roots.iter().any(|z| z.im != 0.));
@@ -145,7 +151,7 @@ fn autonomous_spectrum_four_way_zero_ulp() -> Result<()> {
                     .unwrap();
                 (roots.swap_remove(neutral), roots)
             } else {
-                autonomous_multipliers(&rows, 3, count, f0, &sample)?
+                autonomous_multipliers(&rows, &[None; 3], count, f0, &sample)?
             };
             words.extend(bits(phase));
             words.extend(roots.into_iter().flat_map(bits));

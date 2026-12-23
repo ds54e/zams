@@ -278,7 +278,7 @@ impl Jump {
 }
 
 impl CellTape {
-    pub(crate) fn monodromy(&self, boundary: Boundary<'_>) -> Result<Monodromy> {
+    pub fn monodromy(&self, boundary: Boundary<'_>) -> Result<Monodromy> {
         let n = self.segments[0].start.x.len();
         let phases = match boundary {
             Boundary::Periodic => None,
@@ -326,6 +326,11 @@ impl Monodromy {
 
     /// Apply the signed forward one-period derivative to a single direction.
     pub fn apply(&self, v: &[f64]) -> Result<Vec<f64>> {
+        Ok(self.apply_with_time(v)?.0)
+    }
+
+    /// Return the state tangent and directional return-time derivative dT/dx · v.
+    pub fn apply_with_time(&self, v: &[f64]) -> Result<(Vec<f64>, f64)> {
         if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
             return Err(error("invalid monodromy perturbation").into());
         }
@@ -347,9 +352,9 @@ impl Monodromy {
                 }
             };
         }
-        if x.iter().any(|a| !a.is_finite()) {
+        if !time.is_finite() || x.iter().any(|a| !a.is_finite()) {
             return Err(error("non-finite Floquet tangent").into());
         }
-        Ok(x)
+        Ok((x, time))
     }
 }

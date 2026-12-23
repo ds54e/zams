@@ -482,3 +482,31 @@ fn qp_conversion_rejects_overflowing_bias_and_invalid_signed_index() -> Result<(
     assert!(!orbit.signed_indices().any(|(_, b)| b == i32::MIN));
     Ok(())
 }
+
+#[test]
+fn qp_conversion_rechecks_a_supplied_orbit_on_the_receiving_circuit() -> Result<()> {
+    // At zero bias the independent RC branch has identical coefficients
+    // for both signs of its pole. Only the first circuit is stable.
+    let circuit = |gain| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let pump = b.node("pump");
+        let x = b.node("x");
+        let tone = AnalyticWaveform::parse("sin", &[0., 1., F1], 1e-3, 1.)?;
+        b.current(GROUND, pump, Source::Analytic(tone));
+        b.resistor(pump, GROUND, 1.);
+        b.resistor(x, GROUND, 1.);
+        b.capacitor(x, GROUND, 1.);
+        b.vccs(GROUND, x, x, GROUND, gain);
+        Ok((b.build()?, pump))
+    };
+    let (stable, _) = circuit(0.)?;
+    let orbit = stable.harmonic_balance_qp(F1, F2, DIAMOND)?;
+    let (unstable, pump) = circuit(2.)?;
+    let pac = unstable.hb_qpac(&orbit, CENTER, &[ONE, Z::default()]);
+    let pxf = unstable.hb_qpxf(&orbit, CENTER, (pump, GROUND));
+    for err in [pac.err(), pxf.err()] {
+        let err = err.expect("conversion accepted an unstable pump");
+        assert!(err.to_string().contains("unstable orbit"), "{err}");
+    }
+    Ok(())
+}

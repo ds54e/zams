@@ -1388,7 +1388,7 @@ pub(super) fn validate(
                 reject_struct_conditionals(words, native_xezim)?;
             }
             let validated = validate_ports(inputs, words, confirm_scales, top, map)?;
-            if matches!(backend, Backend::Verilator(_)) && map.v2 && map.udn == 0 {
+            if matches!(backend, Backend::Verilator(_)) && map.v2 {
                 // A two-state pin carries only aval. The explicit DPI adapter
                 // assigns the matching mask in the selected, preprocessed top.
                 let modules = hierarchy::modules(words);

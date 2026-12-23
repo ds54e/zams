@@ -18,7 +18,7 @@ network stays fixed as parameters change.
 * DC is the default. Use `--analysis ac --start 1meg` for magnitude.
 * Use `--analysis stb --probe 'ugbw;pm'` with a .stb sweep for unity gain in
   Hz and phase margin in degrees, including crossing movement.
-* Use `--analysis noise --start 1meg --source Vin` for one output PSD.
+* Use `--analysis noise --start 1meg --source Vin` for one output PSD. Set `--probe 'v(out)'` or use the output from the deck’s `.noise` card.
 * Use `--analysis tran --probe 'v(out);rise(out,0.5)'` with .tran for a
   terminal value and first rising crossing in seconds. Use `fall` for a
   falling crossing. The reverse sweeps share one tape and hold the accepted

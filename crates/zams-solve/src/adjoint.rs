@@ -483,20 +483,20 @@ impl PencilLu {
 
 // One pool per recording or reverse sweep. Templates never hold a numeric
 // factorization. Each returned stage owns its pivots and numeric workspace.
-struct LuTemplatePool {
+pub(crate) struct LuTemplatePool {
     templates: VecDeque<(CscPattern, GpLu)>,
     stage: StageCsc,
 }
 
 impl LuTemplatePool {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             templates: VecDeque::new(),
             stage: StageCsc::new(),
         }
     }
 
-    fn linearize(
+    pub(crate) fn linearize(
         &mut self,
         flow: &Matrix,
         charge: &Matrix,

@@ -123,7 +123,7 @@ impl Tangent {
         precondition(&mut rhs);
         let mut x = Spectrum::new();
         let mut grid = PhaseGrid::default();
-        let dx = gmres(&pack(&rhs), 1e-14, |v, out| {
+        let dx = gmres(&pack(&rhs), 1e-14, 1e-10, |v, out| {
             unpack_into(v, dim, &mut x);
             Self::adjoint_spectrum(
                 self.system.omega,

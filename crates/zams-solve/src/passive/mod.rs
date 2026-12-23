@@ -207,6 +207,15 @@ impl PassiveModel {
         Ok(model)
     }
 
+    /// Record the measured upper frequency for a static Touchstone model.
+    pub fn with_measured_band(mut self, hz: f64) -> Result<Self> {
+        if !hz.is_finite() || hz < 0. {
+            return Err(error("invalid Touchstone band"));
+        }
+        self.sample_band = Some(self.sample_band.map_or(hz, |f| f.min(hz)));
+        Ok(self)
+    }
+
     /// Like [Self::fit], with a relative mean squared error function for
     /// comparing sparse fits after passivity enforcement. The score may
     /// include held-out samples, which never enter the pole or residue solve.

@@ -288,16 +288,21 @@ impl Circuit {
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
         }
-        stability::check_autonomous(&e.jacobians, orbit.frequency_hz, |theta| {
-            let mut state: Vec<_> = x[0].iter().map(|z| z.re).collect();
-            for (h, band) in x.iter().enumerate().skip(1) {
-                let rotation = phase(h as f64 * theta);
-                for (value, z) in state.iter_mut().zip(band) {
-                    *value += 2. * (rotation * *z).re;
+        stability::check_autonomous(
+            &e.jacobians,
+            &self.capacitor_shunts(),
+            orbit.frequency_hz,
+            |theta| {
+                let mut state: Vec<_> = x[0].iter().map(|z| z.re).collect();
+                for (h, band) in x.iter().enumerate().skip(1) {
+                    let rotation = phase(h as f64 * theta);
+                    for (value, z) in state.iter_mut().zip(band) {
+                        *value += 2. * (rotation * *z).re;
+                    }
                 }
-            }
-            system.workers[0].transient_jacobians(0., &state)
-        })?;
+                system.workers[0].transient_jacobians(0., &state)
+            },
+        )?;
         // Preserve the established rounding of small high-Q reference
         // problems. Larger systems never assemble the coupled matrix.
         let (v1, mu) = if bordered_order(k, dim)? <= 128 {

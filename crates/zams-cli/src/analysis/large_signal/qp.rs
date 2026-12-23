@@ -92,6 +92,7 @@ impl Sweep<'_> {
         pin: f64,
         second: Option<f64>,
         lattice: QpLattice,
+        certify: bool,
     ) -> Result<[Option<f64>; 6]> {
         let second = second.map(|p| self.drive_peak(p)).transpose()?;
         let tone = self.tone_with_builder(
@@ -100,9 +101,16 @@ impl Sweep<'_> {
             self.deck.builder_from(base)?,
         )?;
         tone.circuit.set_osdi_workers(self.workers);
-        let hb = tone.circuit.harmonic_balance_qp(self.f1, f2, lattice)?;
-        tone.resistances.check_qp(&hb)?;
         let [p, n] = tone.output;
+        let (certificate, raw);
+        let hb = if certify {
+            certificate = tone.circuit.certify_qp_im3(self.f1, f2, lattice, (p, n))?;
+            certificate.orbit()
+        } else {
+            raw = tone.circuit.harmonic_balance_qp(self.f1, f2, lattice)?;
+            &raw
+        };
+        tone.resistances.check_qp(hb)?;
         let amplitudes = PRODUCTS.map(|(a, b)| {
             let at = |node| {
                 if node == GROUND {
@@ -146,7 +154,12 @@ impl EqualPoint {
         let last_im3 = last.powers[side + 2]?;
         // Intersect the cubic IM3 line with the small-signal gain line.
         // Even a pure cubic compresses the measured two-tone fundamental.
-        let intercept = self.pin + (self.pin + gain - im3) / 2.;
+        let estimate = |pin: f64, power: f64| pin + (pin + gain - power) / 2.;
+        let intercept = zams_solve::qp_zero_drive_iip3(
+            [last.pin, self.pin],
+            [estimate(last.pin, last_im3), estimate(self.pin, im3)],
+        )
+        .ok()?;
         ((fund - self.pin - gain).abs() <= 0.05
             && (last.powers[side]? - last.pin - gain).abs() <= 0.05
             && cubic_slope(self.pin, last.pin, im3, last_im3)
@@ -156,7 +169,7 @@ impl EqualPoint {
 }
 
 pub(super) fn run(
-    sweep: &Sweep<'_>,
+    mut sweep: Sweep<'_>,
     flags: &Flags,
     table: &mut Table,
     ip3: Option<f64>,
@@ -174,9 +187,22 @@ pub(super) fn run(
     {
         return Err("--ip3 and --blocker must use the same F2".into());
     }
+    let compression = flags.contains_key("--p1db");
+    let second = flags
+        .get("--fund2")
+        .map(|v| crate::expr::scalar(v))
+        .transpose()?;
+    if second.zip(ip3.or(blocker_hz)).is_some_and(|(a, b)| a != b) {
+        return Err("specify the same F2 for QPHB compression and mixing".into());
+    }
     let f2 = ip3
         .or(blocker_hz)
+        .or(second)
+        .or(sweep.deck.rf.fund2.filter(|_| compression))
         .ok_or("--blocker requires F2 or --ip3 F2")?;
+    if f2 <= 0. || !f2.is_finite() {
+        return Err("positive F2 required".into());
+    }
     let wanted = blocker
         .map(|_| {
             flags
@@ -186,6 +212,14 @@ pub(super) fn run(
         .transpose()?;
     let equal = ip3.is_some();
     let lattice = super::super::hb::qp_lattice(sweep.deck, flags)?;
+    if compression {
+        // A two-tone box limits mixing products. With F2 off, give the
+        // single-tone solver at least its usual harmonic order.
+        sweep.hb_harmonics = Some(match lattice {
+            QpLattice::Box { k1_max, .. } => k1_max.max(crate::four::DEFAULT_HARMONICS),
+            QpLattice::Diamond { .. } => super::super::hb::prepare(sweep.deck, flags)?.1,
+        });
+    }
     if equal
         && match lattice {
             QpLattice::Diamond { order } => order < 5,
@@ -208,7 +242,7 @@ pub(super) fn run(
     let base = centered.as_ref().unwrap_or(&sweep.deck.base);
     let baseline = wanted
         .map(|p| -> Result<f64> {
-            sweep.qp_output(base, f2, p, None, lattice)?[0]
+            sweep.qp_output(base, f2, p, None, lattice, false)?[0]
                 .ok_or_else(|| "unresolved wanted tone".into())
         })
         .transpose()?;
@@ -235,18 +269,28 @@ pub(super) fn run(
             "blocker_compression_db",
         ]);
     }
+    if compression {
+        columns.extend([
+            "single_input_p1db_dbm",
+            "single_output_p1db_dbm",
+            "two_tone_input_p1db_dbm",
+            "two_tone_output_p1db_dbm",
+        ]);
+    }
     let mut fields = Vec::with_capacity(columns.len());
     if !summary {
         table.columns(columns.into_iter().map(str::to_owned))?;
     }
     let mut previous: Option<EqualPoint> = None;
     let mut intercepts = [None; 2];
+    let mut crossings = [None; 2];
+    let mut previous_pin = None;
     for pin in powers {
         let pin = pin?;
         fields.clear();
         fields.extend([Some(sweep.f1), Some(f2), Some(pin), Some(gain)]);
         if equal {
-            let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice)?;
+            let powers = sweep.qp_output(base, f2, pin, Some(pin), lattice, true)?;
             let current = EqualPoint { pin, powers };
             for side in sides {
                 let result = &mut intercepts[side];
@@ -270,11 +314,52 @@ pub(super) fn run(
             }
         }
         if let (Some(wanted), Some(baseline)) = (wanted, baseline) {
-            let output = sweep.qp_output(base, f2, wanted, Some(pin), lattice)?[0]
+            let output = sweep.qp_output(base, f2, wanted, Some(pin), lattice, false)?[0]
                 .ok_or("unresolved wanted tone under blocker")?;
             fields.extend([wanted, output, output - wanted, baseline - output].map(Some));
         }
+        if compression {
+            for (i, crossing) in crossings.iter_mut().enumerate() {
+                if crossing.is_none() {
+                    let mut output = |p| -> Result<f64> {
+                        if i == 0 {
+                            return Ok(sweep.measure(p, None)?.0);
+                        }
+                        sweep.qp_output(base, f2, p, Some(p), lattice, false)?[0]
+                            .ok_or_else(|| "unresolved compression fundamental".into())
+                    };
+                    if output(pin)? <= gain + pin - 1. {
+                        let mut lo = previous_pin
+                            .ok_or("P1dB below first sweep point; lower --start-dbm")?;
+                        let mut hi = pin;
+                        while hi - lo > 0.001 {
+                            let mid = f64::midpoint(lo, hi);
+                            if mid == lo || mid == hi {
+                                break;
+                            }
+                            if output(mid)? <= gain + mid - 1. {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        let at = f64::midpoint(lo, hi);
+                        *crossing = Some((at, output(at)?));
+                    }
+                }
+                fields.extend([crossing.map(|v| v.0), crossing.map(|v| v.1)]);
+            }
+            previous_pin = Some(pin);
+        }
         table.numeric_row(fields.iter().copied());
+        if compression && crossings.iter().all(Option::is_some) && wanted.is_none() {
+            break;
+        }
+    }
+    if compression && crossings.iter().any(Option::is_none) {
+        return Err(
+            "power sweep did not bracket both single-tone and two-tone 1 dB compression".into(),
+        );
     }
     if equal {
         for side in sides {

@@ -21,6 +21,17 @@ mod filelist;
 pub const PROTOCOL: &str = crate::layout::VERSION;
 pub(super) const HELP: &str =
     "Usage: runner --protocol | --top TOP [--stdio | --standalone | --emit-ports] [SOURCE ...]
+  -h, --help        Show usage
+  -V, --version     Show runner version
+  -s, --top TOP     Select the top module
+  -I, --include-dir DIR   Add an SV include path
+  -D, --define NAME[=VALUE]   Define an SV macro
+  -f, -F FILE       Read an SV file list
+  --lang sv|veryl|mixed   Select source language (backend dependent)
+  --sv-source FILE  Add an SV source in mixed mode
+  --engine interp|jit|auto   Select execution engine
+  --no-a2d          Disable inputs
+  --no-d2a          Disable outputs
   --quantum-fs N    Tick size (default 1000)
   --a2d SPEC        Bind input in Sense order (repeatable)
   --d2a SPEC        Bind output in Drive order (repeatable)
@@ -240,6 +251,10 @@ pub fn run_stdio<B: crate::TypedBackend>(load: impl Fn(&Design) -> Result<B>) ->
         return Err("zero quantum".into());
     }
     if let [arg] = rest.as_slice() {
+        if arg == "--version" || arg == "-V" {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         if arg == "--protocol" {
             println!("{PROTOCOL}");
             return Ok(());

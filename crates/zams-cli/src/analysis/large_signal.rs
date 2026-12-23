@@ -36,6 +36,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--blocker",
     "--wanted-dbm",
     "--f1",
+    "--fund2",
     "--fund",
     "--engine",
     "--harmonics",
@@ -89,11 +90,13 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   small-signal gain and per-tone IIP3/OIP3 in dBm. Shooting and HB
                   report the F1 side. QPHB reports both sides in ascending carrier
                   order. The default full report retains the QPHB power sweep.
+  --engine qphb --p1db [--fund2 F2]   Report single-tone compression and, with F2,
+                  equal two-tone compression per tone. --ip3 F2 also supplies F2.
   --engine qphb --ip3 F2   Sweep equal per-tone powers, reporting both fundamentals,
                   IM3 and IM5 products and intercepts on the lower and upper carrier sides.
                   --harmonics K selects total mixing order (default 5, RF IP3 needs 5..7).
                   --harmonics K1,K2 selects a box (IP3 needs both limits >= 3).
-                  QPHB defaults to a -50..-20 dBm sweep. Unresolved products are empty.
+                  QPHB defaults to a -50..-20 dBm sweep. Unresolved IM3 is refused. IM5 may be empty.
   --blocker [F2]  With qphb, sweep F2 power and report the gain loss of a fixed F1
                   relative to the same wanted tone alone. With --ip3, F2 may be omitted.
   --wanted-dbm P  Wanted-tone available power for --blocker (default -50 dBm).
@@ -498,6 +501,9 @@ pub(super) fn run(
         return Err("RF noise options require --nf".into());
     }
     let compression = flags.contains_key("--p1db");
+    if flags.contains_key("--fund2") && !(compression && qphb) {
+        return Err("--fund2 requires --engine qphb --p1db".into());
+    }
     let positive = |key| -> Result<f64> {
         let v = scalar(required(flags, key)?)?;
         if v <= 0. {
@@ -536,10 +542,21 @@ pub(super) fn run(
             (positive("--f1")?, None)
         }
         "qphb" => {
-            if compression || flags.contains_key("--samples") {
-                return Err("qphb supports --ip3 and --blocker power sweeps".into());
+            if flags.contains_key("--samples") {
+                return Err("--samples requires the shooting engine".into());
             }
-            (super::hb::fundamental(deck, flags)?, None)
+            if compression
+                && f2.is_none()
+                && blocker.is_none()
+                && !flags.contains_key("--fund2")
+                && deck.rf.fund2.is_none()
+            {
+                // With only one specified carrier the second source is off.
+                let (f, k) = super::hb::prepare(deck, flags)?;
+                (f, Some(k))
+            } else {
+                (super::hb::fundamental(deck, flags)?, None)
+            }
         }
         "hb" => {
             if flags.contains_key("--samples") {
@@ -567,7 +584,7 @@ pub(super) fn run(
     }
     let opt = |k, default| flags.get(k).map_or(Ok(default), |s| crate::number(k, s));
     let start = opt("--start-dbm", -50.)?;
-    let stop = opt("--stop-dbm", if qphb { -20. } else { 20. })?;
+    let stop = opt("--stop-dbm", if qphb && !compression { -20. } else { 20. })?;
     let step = opt("--step-db", 3.)?;
     let samples = flags
         .get("--samples")
@@ -614,8 +631,8 @@ pub(super) fn run(
         return load_pull::run(&sweep, flags, table);
     }
     let powers = power_sweep(start, stop, step);
-    if qphb {
-        return qp::run(&sweep, flags, table, f2, powers, summary);
+    if qphb && hb_harmonics.is_none() {
+        return qp::run(sweep, flags, table, f2, powers, summary);
     }
     let gain = sweep.reference_gain(f1)?;
     let mut p1db = None;

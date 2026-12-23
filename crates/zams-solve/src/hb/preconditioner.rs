@@ -132,7 +132,7 @@ impl Operator {
 // Neither pivot order nor any sum within a band depends on the worker count.
 pub(super) struct BandSolves {
     dim: usize,
-    workers: usize,
+    pub(super) workers: usize,
 }
 
 impl BandSolves {

@@ -177,7 +177,7 @@ impl WarmStart {
 
 /// A settled cell trajectory can be reused across the entire wave-number sweep.
 pub struct PeriodicOrbit {
-    tape: CellTape,
+    pub(crate) tape: CellTape,
     pub period: f64,
     /// Number of transient periods advanced, including the recorded period.
     pub periods: usize,
@@ -272,24 +272,7 @@ impl PeriodicOrbit {
             let guards = sim.guards.clone();
             let tape = CellTape::record(sim, end, &ticks, &mut drive)?;
             closure_error = config.closure_error(&x, &sim.x)?;
-            let closed = circuit
-                .switches
-                .iter()
-                .zip(sim.circuit.switches.iter())
-                .all(|(a, b)| a.on == b.on)
-                && guards
-                    .iter()
-                    .zip(sim.guards.iter())
-                    .all(|(a, b)| a.memory() == b.memory())
-                && circuit
-                    .transitions
-                    .iter()
-                    .zip(sim.circuit.transitions.iter())
-                    .all(|(a, b)| {
-                        a.next_break(start).is_none()
-                            && b.next_break(end).is_none()
-                            && a.value(start) == b.value(end)
-                    });
+            let closed = repeats(&circuit, &guards, start, sim);
             if closed && closure_error <= 1. {
                 return Ok(Self {
                     tape,
@@ -300,6 +283,11 @@ impl PeriodicOrbit {
             }
         }
         Err(error(format!("Floquet orbit did not close in {max_periods} periods (scaled state discrepancy {closure_error:e})")).into())
+    }
+
+    /// Accepted endpoints, including both sides of each jump.
+    pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
+        self.tape.samples()
     }
 
     /// Ordered clock decisions and switch/monitor crossings in the recorded period.
@@ -316,7 +304,9 @@ impl PeriodicOrbit {
 }
 
 mod arnoldi;
-pub(crate) use arnoldi::leading_multipliers;
+pub(crate) use arnoldi::{checked_multipliers, projected_values, Spectrum};
+mod events;
+pub use events::EventOrbit;
 
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]
@@ -326,6 +316,28 @@ pub use shooting::{
     AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
     PacPoint, PhaseDiffusion, PstbReport, Shooting,
 };
+
+fn repeats(circuit: &crate::Circuit, guards: &[crate::SsE2l], start: f64, sim: &Simulator) -> bool {
+    let end = sim.time;
+    circuit
+        .switches
+        .iter()
+        .zip(sim.circuit.switches.iter())
+        .all(|(a, b)| a.on == b.on)
+        && guards
+            .iter()
+            .zip(sim.guards.iter())
+            .all(|(a, b)| a.memory() == b.memory())
+        && circuit
+            .transitions
+            .iter()
+            .zip(sim.circuit.transitions.iter())
+            .all(|(a, b)| {
+                a.next_break(start).is_none()
+                    && b.next_break(end).is_none()
+                    && a.value(start) == b.value(end)
+            })
+}
 
 #[cfg(test)]
 mod tests {

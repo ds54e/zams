@@ -10,7 +10,7 @@ zams dc --netlist divider.sp --probe 'v(out)' --format json
 zams ac --netlist laplace_filter.sp --probe 'v(out)'
 ```
 
-Run examples here. See [CLI contracts](cli.md) and [flags](cli-help.txt).
+See [CLI contracts](cli.md) and [flags](cli-help.txt).
 
 ## Cell characterization
 
@@ -41,37 +41,54 @@ For PSP103 the gm/Id table uses total drain current `ide` and saturation voltage
 | `ac` | Deck phasors and `.ac` or unit excitation `--source Vin`. Choose `--start HZ` alone or add `--stop HZ --points N --scale log` | Complex voltage or current. `--xf` selects transfer functions and `--pz` poles and zeros |
 | `noise` | `.noise V(out) Vin dec 10 1 1meg` or override `--probe 'v(out)' --source Vin` and frequency grid | Output PSD in V²/Hz. Input PSD in V²/Hz or A²/Hz according to source |
 | `stb` | Insert zero-volt series source Vprobe and `.stb Vprobe DEC 20 1 1meg` | Directed double injection. Missing crossing leaves the corresponding margin empty |
-| `stb --periodic --period T` | Forced transient orbit, TR-BDF2, at most 64 MNA unknowns | Read both Tian sideband-zero margins and closed-loop Floquet multipliers |
+| `stb --periodic --period T` | Forced TR-BDF2 orbit. Full spectrum through 64 MNA unknowns, then eight leading roots with Arnoldi residuals. Dense fallback through 512 | Check Tian sideband-zero margins and closed-loop Floquet multipliers. Marginal or growing modes coupled to the grounded probe invalidate it |
 
 All `.meas ac` operations use continuous `vp()` and `ip()` in degrees, including `FIND`, extrema and `WHEN` or `TRIG`/`TARG` thresholds. Phase starts at the principal angle, follows shortest arcs and restarts after zero phasors. Keep adjacent phase changes below 180°.
 
 Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, divided by effective area in m² when length is given. AF and EF default to 1. Zero bias gives zero flicker. R3_CMC signs body flicker by direction, so Zams uses its magnitude.
 
+For directed `stb`, put the positive terminal of `Vprobe` on the return side and the negative terminal on the drive side. Positive DC loop gain denotes negative feedback. If the real part of the low-frequency gain is negative, check the probe orientation and feedback sign before using the reported margins.
+
 AC and noise multiply intrinsic BJT forward transport gain by `exp(-j * omega * TF * PTF * pi / 180)`. DC is unchanged. Transient and HB reject nonzero delay. AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb` reject nonzero BJT `PTF`.
 
-For differential stability use `--diff-probes Vp,Vn` with both probes pointing from return toward drive. Compare common and differential mode with the other mode closed.
+Point both `--diff-probes Vp,Vn` from return to drive. Each mode is measured with the other closed.
 
 ## RF
 
-For an HB mixer with a 1 MHz LO, run the advanced analysis `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k`. In the [example](../crates/zams-cli/examples/rf_mixer.sp), sidebands −1 and +1 have magnitude 0.5 V/V at signed frequencies −900 kHz and 1.1 MHz. Use `zams hb --help` for this interface. The primary `rf` command handles two-port power tests and envelopes.
+With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` gives 0.5 V/V at −900 kHz and 1.1 MHz in the [mixer example](../crates/zams-cli/examples/rf_mixer.sp). See `zams hb --help` for advanced analyses.
 
 | Task | Invocation pattern and interpretation |
 | --- | --- |
-| HB | Set `.hb FUND K` or `--fund HZ --harmonics K`. Increase K to check convergence. For a shooting run double `--samples` from 64 |
-| P1dB | `rf --netlist amp.sp --f1 1e9 --rs 50 --rl 50 --p1db`. Drive port 1, measure port 2. Specify `--start-dbm`, `--stop-dbm` and `--step-db` to bracket compression |
-| IP3 | Use `--ip3 1.01e9` with the same port settings. Input is available dBm per tone. Shooting (default) and `--engine hb` report the F1 side. `--engine qphb` reports both sides. `--report summary` with IP3 alone includes IIP3 and OIP3 |
-| Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` with a two-port netlist and HB grid. Specify a DC bias path because the tuner is open at DC. Distinguish accepted and available power for efficiency |
-| SP | Advanced `zams sp --netlist ports.sp` for small-signal power waves. Use ports like `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
-| PSS | `zams pss --netlist osc.sp --autonomous --probe 'v(out)' --period 1e-9` uses a period guess. Omit `--autonomous` for a known driven period |
-| PAC | `zams pac --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --sideband 1` selects a translated response |
-| PNOISE | `zams pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average`. Use `sampled` for sampled readout. Driven totals default to white noise and warn when omitting model flicker. Include it with `--flicker` or `flicker=yes` on `.pnoise` or `.hbnoise` |
-| Envelope | `rf --engine envlp` with a carrier grid and one of `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` of at least two periods for uniform samples, or `--adaptive --stop SEC`. Rows contain slow time, DC and peak cosine phasors |
+| HB | Set `.hb FUND K` or `--fund HZ --harmonics K`. Increase K to check convergence. For shooting double `--samples` from 64 |
+| P1dB | `rf --netlist amp.sp --f1 1e9 --rs 50 --rl 50 --p1db`. Bracket port 2 compression with `--start-dbm`, `--stop-dbm` and `--step-db`. Add `--engine qphb --fund2 1.01e9` to compare single-tone and equal-power two-tone drive |
+| IP3 | Use `--ip3 1.01e9` with the same ports. Shooting (default) and HB report F1. QPHB checks both IM3 sides to 0.1 dB at K+2 and double grid density, then extrapolates IIP3 to zero drive. IP3 alone supports `--report summary` |
+| QPNOISE | `hb --tones 1e6,1.1e6 --probe 'v(out)' --pnoise 1003,2003` reports total output PSD. Requires a stable common period within the mesh budget. Avoid DC translations with `--flicker` |
+| Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` needs a DC bias path (tuner open at DC). Distinguish accepted and available power |
+| SP | `zams sp --netlist ports.sp` with `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
+| PSS | `pss --netlist osc.sp --autonomous --probe 'v(out)' --period 1e-9` guesses the period. Omit `--autonomous` for a known period |
+| PAC | `pac --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --sideband 1` |
+| PNOISE | `pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average` or `sampled`. Driven totals default to white noise. Add `--flicker` or set `flicker=yes` on `.pnoise` or `.hbnoise` |
+| Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
 
-For each advanced entry point consult its own `--help`. For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1. Unresolved intercepts should stay missing.
+Driven HB and QPHB reject growing Floquet modes. If the check exceeds its budget (`stability: UNKNOWN`), compare with a settled transient.
+
+For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
+
+### Event shooting and cycle energy
+
+Run `zams pss --poincare --netlist buck.sp --period 10u --probe 'v(out)'`
+on a fixed BE or TR-BDF2 mesh. For autonomous operation use `--section 0,high`
+for switch zero turning on or `0,low` for off. Land within four estimated
+periods. Both grids must pass Floquet stability.
+
+Use `--power-breakdown` for signed energy CSV (positive into devices).
+Both grids must balance to 0.1% of delivered energy. Rows must agree to
+0.1% of their largest component plus one millionth of delivered energy.
+Reduce the maximum step on failure. Zero on-resistance is unsupported.
 
 ## Sensitivity
 
-Use `sens` to differentiate a voltage or branch current. See the [sensitivity guide](sensitivity.md) for DC and AC objectives and parameter selection.
+See [DC and AC sensitivities](sensitivity.md) for voltage and branch current objectives.
 
 Use [`sens --design`](design-sensitivity.md) for shared SPICE parameters and adaptive transient metrics.
 
@@ -112,19 +129,16 @@ Use `--threshold` to change the middle decision level independently.
 PAM4 assumes equally spaced rails. Check that centers half a UI after
 each boundary decode correctly before interpreting the result.
 
-The analyzer samples 128 phases per UI and learns separate transitions
-for each four-symbol history. It combines the older symbols' voltage
-shifts with the residual distribution for each ordered pair. Optional
-`--dj` gives the peak-to-peak separation of two equally weighted jitter
-components and `--rj` their Gaussian RMS spread, both in seconds.
-These add jitter to what the recording already contains.
+At 128 phases per UI, the analyzer combines four-symbol histories, older
+voltage shifts and residuals for each ordered pair. Add equal-weight
+peak-to-peak jitter with `--dj` and Gaussian RMS jitter with `--rj` in
+seconds. Both add to recorded jitter.
 
-The JSON `eyes` array reports `eye_height` in volts between the two
-conditional tail quantiles at the center and `eye_width` in seconds
-around that center at the decision threshold. The tail probability
-defaults to 0.001. The `peak_distortion_height` and
-`peak_distortion_width` bounds combine extreme history shifts and
-residuals. Use a long pattern containing both transitions and long runs.
+JSON `eyes` gives `eye_height` (V) between conditional tails at center
+and `eye_width` (s) around center at the threshold. Default tail
+probability is 0.001. The `peak_distortion_height` and
+`peak_distortion_width` bounds combine extreme shifts and residuals.
+Include transitions and long runs.
 
 ## EM and IR drop
 
