@@ -193,6 +193,7 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--incremental"
                 | "--raw-ascii"
                 | "--json"
+                | "--spef"
                 | "--p1db"
                 | "--poles-only"
                 | "--hot-s"

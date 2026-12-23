@@ -978,6 +978,7 @@ impl LoadedDeck {
             return Ok(b);
         }
         b.set_resistor_nominals(&self.rf.resistor_nominals);
+        b.set_resistor_noise(&self.rf.resistor_noise)?;
         self.rf.stamp(&mut b)?;
         for line in &self.rf.lines {
             line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
@@ -1133,7 +1134,13 @@ fn load_single_deck(
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
     }
-    plan.point(0, &plan.models)
+    let mut deck = plan.point(0, &plan.models)?;
+    if flags.contains_key("--spef") && cards.control.radians {
+        for measure in &mut deck.measures {
+            measure.phase_radians();
+        }
+    }
+    Ok(deck)
 }
 
 pub(super) struct DeckPlan<'a> {
@@ -1191,7 +1198,9 @@ fn load_inputs_with(
         let path = Path::new(file)
             .canonicalize()
             .map_err(|e| format!("--parasitics {file}: {e}"))?;
-        let mut rc = if analysis == Some("sens") {
+        let mut rc = if flags.contains_key("--spef") {
+            crate::rc::Network::load_wires(&path)
+        } else if analysis == Some("sens") {
             crate::rc::Network::load_for_sens(&path)
         } else {
             crate::rc::Network::load(&path)
@@ -1605,6 +1614,9 @@ impl<'a> DeckPlan<'a> {
         if let (Some(_), Some(rc)) = (spectre, &self.sens_rc) {
             rc.spectre_aliases(&deck, &mut aliases);
         }
+        if let Some(template) = spectre {
+            template.restore_locations(&mut deck);
+        }
         deck.bind_current_controls(&aliases);
         for (hz, output) in std::mem::take(&mut deck.four) {
             use zams_solve::SensOutput;
@@ -1662,6 +1674,7 @@ impl<'a> DeckPlan<'a> {
         }
         deck.meyer_mos1 = true;
         deck.capacitor_ic = startup.capacitors;
+        deck.frequency_lines = self.line_domain == crate::mtline::Domain::Frequency;
         let mut loaded = LoadedDeck {
             saves: {
                 let mut saves = self.saves.clone();

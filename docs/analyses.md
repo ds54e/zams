@@ -33,6 +33,12 @@ For PSP103 the gm/Id table uses total drain current `ide` and saturation voltage
 | `stb` | Insert zero-volt series source Vprobe and `.stb Vprobe DEC 20 1 1meg` | Directed double injection. Missing crossing leaves the corresponding margin empty |
 | `stb --periodic --period T` | Forced transient orbit, TR-BDF2, at most 64 MNA unknowns | Read both Tian sideband-zero margins and closed-loop Floquet multipliers |
 
+All `.meas ac` operations use continuous `vp()` and `ip()` in degrees, including `FIND`, extrema and `WHEN` or `TRIG`/`TARG` thresholds. Phase starts at the principal angle, follows shortest arcs and restarts after zero phasors. Keep adjacent phase changes below 180°.
+
+Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, divided by effective area in m² when length is given. AF and EF default to 1. Zero bias gives zero flicker. R3_CMC signs body flicker by direction, so Zams uses its magnitude.
+
+AC and noise multiply intrinsic BJT forward transport gain by `exp(-j * omega * TF * PTF * pi / 180)`. DC is unchanged. Transient and HB reject nonzero delay. AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb` reject nonzero BJT `PTF`.
+
 For differential stability use `--diff-probes Vp,Vn` with both probes pointing from return toward drive. Compare common and differential mode with the other mode closed.
 
 ## RF
@@ -48,48 +54,26 @@ For an HB mixer with a 1 MHz LO, run the advanced analysis `zams hb --netlist rf
 | SP | Advanced `zams sp --netlist ports.sp` for small-signal power waves. Use ports like `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
 | PSS | `zams pss --netlist osc.sp --autonomous --probe 'v(out)' --period 1e-9` uses a period guess. Omit `--autonomous` for a known driven period |
 | PAC | `zams pac --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --sideband 1` selects a translated response |
-| PNOISE | `zams pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average`. Use `sampled` for sampled readout. Enable flicker explicitly with `flicker=yes` on `.pnoise` or `.hbnoise` |
+| PNOISE | `zams pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average`. Use `sampled` for sampled readout. Driven totals default to white noise and warn when omitting model flicker. Include it with `--flicker` or `flicker=yes` on `.pnoise` or `.hbnoise` |
 | Envelope | `rf --engine envlp` with a carrier grid and one of `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` of at least two periods for uniform samples, or `--adaptive --stop SEC`. Rows contain slow time, DC and peak cosine phasors |
 
 For each advanced entry point consult its own `--help`. For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1. Unresolved intercepts should stay missing.
 
 ## Sensitivity
 
-`sens` reads `.sens V(out)` or `.sens I(branch)`. Append `AC DEC 10 1 1meg` for phasors. `--probe` overrides the objective. DC/AC axes include passive values, controlled gains, diode Is/Vt, source parameters and OSDI instance W/L in metres. `--top-k K` orders by absolute derivative and preserves signs.
+Use `sens` to differentiate a voltage or branch current. See the [sensitivity guide](sensitivity.md) for DC and AC objectives and parameter selection.
+
+### Rank extracted wires
+
+[Rank SPEF or DSPF segments](sensitivity.md#rank-extracted-wires) by their impact on a specification.
 
 ### Checkpointed transient sensitivity
 
-Save as `ladder.sp` and run either command below.
+[Set a checkpoint budget](sensitivity.md#checkpointed-transient-sensitivity) to trade replay time for memory.
 
-```spice
-RC ladder with ramp current
-Vbias in 0 0.75
-Iin 0 mid PWL(0 0 2n 0.6m)
-R1 in mid 700
-C1 mid 0 0.4p
-R2 mid out 1200
-C2 out 0 0.6p
-.tran 62.5p 2n
-.options method=trbdf2 reltol=1e-10 vntol=1e-13
-.sens V(out)
-.end
-```
+### Rust solver adjoints
 
-```sh
-zams sens --netlist ladder.sp --checkpoints 4 --format json
-zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
-```
-
-A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage on a fixed grid including DC initialization. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
-
-For SPICE level 1 MOS devices with `tox`, the CLI includes Meyer gate
-storage in the `.w`, `.l` and `.tox` derivatives for transient and AC
-analysis. Each row applies to one instance. The `.tox` derivative includes
-changes in process-derived channel parameters. To check a transient
-derivative by finite differences, keep the time grid fixed and refine
-the step near transitions between operating regions.
-
-For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src/checkpoint_sens.rs) uses positive finite real instance coordinates supported by the descriptor. Candidates are `w`, `l`, `m`, `$mfactor`, `mult` and explicitly set `nf`, `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, `sd`. Aliases share a column. Integer-only BSIM4 `nf` is excluded. This covers continuous geometry and multipliers on replayable devices. Check the reported rows before assuming an axis exists. Use cx/ax without UIC or startup clamps. See [checkpoint limits](limits.md#incremental-simulation-and-checkpoint-limits).
+[Choose an objective and verify its gradient](sensitivity.md#rust-solver-adjoints) on the accepted grid.
 
 ## Variation and yield
 
@@ -103,3 +87,26 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - `mc` samples trials. Choose op (default), dc, tran, ac, stb, hb or cosim. `--variation all|process|mismatch` controls Spectre statistics. `--seed` fixes trial draws. `--param-seed` overrides the deck seed. Use `--jobs` within the thread budget.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
 - `pvt sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `pvt pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
+
+## Statistical eyes
+
+Use `zams wave eye link.zwf --probe out --ui 40p --mode statistical --target-ber 0.001`
+for an NRZ recording. Add `--modulation pam4` for three adjacent eyes.
+Select a single run and set `--phase` to the symbol boundary in seconds.
+The middle threshold defaults to mid-swing or zero for differential data.
+PAM4 assumes equally spaced rails. Check that centers half a UI after
+each boundary decode correctly before interpreting the result.
+
+The analyzer samples 128 phases per UI and learns separate transitions
+for each four-symbol history. It combines the older symbols' voltage
+shifts with the residual distribution for each ordered pair. Optional
+`--dj` gives the peak-to-peak separation of two equally weighted jitter
+components and `--rj` their Gaussian RMS spread, both in seconds.
+These add jitter to what the recording already contains.
+
+The JSON `eyes` array reports `eye_height` in volts between the two
+conditional tail quantiles at the center and `eye_width` in seconds
+around that center at the decision threshold. The tail probability
+defaults to 0.001. The `peak_distortion_height` and
+`peak_distortion_width` bounds combine extreme history shifts and
+residuals. Use a long pattern containing both transitions and long runs.

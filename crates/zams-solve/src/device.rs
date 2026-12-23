@@ -198,6 +198,69 @@ pub struct PowerLaw {
     pub exp: f64,
 }
 
+/// Resistor noise after geometry scaling. Each parallel copy has its
+/// own independent source and carries one share of total current.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResistorNoise {
+    pub enabled: bool,
+    pub kf: f64,
+    pub af: f64,
+    pub ef: f64,
+    pub copies: f64,
+}
+
+impl ResistorNoise {
+    pub fn from_model(
+        get: impl Fn(&str) -> Option<f64>,
+        length: f64,
+        width: f64,
+        copies: f64,
+    ) -> crate::Result<Option<Self>> {
+        if get("sw_et").unwrap_or(0.) != 0. {
+            return Err(crate::error(
+                "resistor sw_et must be zero (self-heating is unsupported)",
+            ));
+        }
+        let enabled = get("isnoisy").or_else(|| get("noise")).unwrap_or(1.) != 0.;
+        let kf = get("kf").unwrap_or(0.);
+        if enabled && kf == 0. {
+            return Ok(None);
+        }
+        let af = get("af").unwrap_or(1.);
+        let ef = get("ef").unwrap_or(1.);
+        let area = length * width;
+        if ![kf, af, ef].iter().all(|&x| x.is_finite() && x >= 0.)
+            || ![length, width, area, copies]
+                .iter()
+                .all(|&x| x.is_finite() && x > 0.)
+            || !(kf / area).is_finite()
+        {
+            return Err(crate::error(
+                "invalid resistor noise KF, AF, EF, geometry or multiplicity",
+            ));
+        }
+        Ok(Some(Self {
+            enabled,
+            kf: if enabled { kf / area } else { 0. },
+            af,
+            ef,
+            copies,
+        }))
+    }
+
+    pub fn flicker(self, current: f64) -> PowerLaw {
+        if !self.enabled || self.kf == 0. {
+            return PowerLaw::default();
+        }
+        let pwr = if current == 0. {
+            0.
+        } else {
+            self.copies * self.kf * (current.abs() / self.copies).powf(self.af)
+        };
+        PowerLaw { pwr, exp: self.ef }
+    }
+}
+
 impl PowerLaw {
     pub(crate) fn density(self, hz: f64) -> crate::Result<f64> {
         crate::complex::ScaledPower::from(self.pwr).density(hz, self.exp)
@@ -284,6 +347,11 @@ pub trait DeviceEval: Send + Sync {
     fn check_sensitivity(&self) -> crate::Result<()> {
         Ok(())
     }
+    /// Validate the small-signal stamp for AC, noise and STB derivatives,
+    /// even when the device's own parameters are fixed.
+    fn check_ac_sensitivity(&self) -> crate::Result<()> {
+        Ok(())
+    }
     /// Independent white current sources (positive terminal, negative terminal,
     /// one-sided A²/Hz) at the supplied terminal voltages.
     fn white_noise_sources(&self, _bias: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
@@ -324,6 +392,11 @@ pub trait DeviceEval: Send + Sync {
     fn nodes(&self) -> &[Node];
     fn has_nonlinear_resist(&self) -> bool;
     fn has_nonlinear_charge(&self) -> bool;
+    /// Exact derivatives of local G and C with respect to a terminal bias,
+    /// when the model supplies them.
+    fn ac_jacobian_partial(&self, _x: &[f64], _axis: usize, _out: &mut LocalStamp) -> bool {
+        false
+    }
     /// Whether the AC capacitance matrix is the derivative of terminal
     /// charges, so mixed bias derivatives commute in the AC adjoint.
     fn ac_charge_integrable(&self) -> bool {

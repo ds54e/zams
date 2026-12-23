@@ -17,3 +17,4 @@ docs/pdk.md
 docs/provenance.md
 docs/roadmap.md
 docs/schemas.md
+docs/sensitivity.md

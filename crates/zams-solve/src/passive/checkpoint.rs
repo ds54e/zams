@@ -101,6 +101,10 @@ impl Channel {
             params.bytes(b"dispersive RLGC through delay");
             params.numbers(&[line.td, line.mismatch, line.dc]);
         }
+        if m.delayed_nport() {
+            // Older histories held point samples on both delay planes.
+            params.bytes(b"conservative nport waves");
+        }
         params.numbers(&m.delays);
         params.numbers(&m.direct);
         params.word(m.modes.len() as u64);
@@ -130,7 +134,7 @@ impl Channel {
         }
         s.input.encode(w);
         s.core.encode(w);
-        if s.model.delay_window().is_some() {
+        if s.model.delay_window().is_some() || !self.arrivals.is_empty() {
             for launches in [&self.corners, &self.jumps] {
                 w.word(launches.len() as u64);
                 for &t in launches.iter() {
@@ -172,8 +176,12 @@ impl Channel {
             return Err(invalid());
         }
         s.core = History::decode(r, ports, time)?;
-        if let Some((td, tail)) = s.model.delay_window() {
-            if !launch_events {
+        if let Some((td, tail)) = s
+            .model
+            .delay_window()
+            .or_else(|| self.arrivals.last().map(|&d| (d, d)))
+        {
+            if !launch_events && self.arrivals.is_empty() {
                 // Legacy records saved end-left and start-right waves, but no event
                 // queues. Rebuild jumps at their exact launches. Retain each
                 // in-flight endpoint as a potential continuous corner.
@@ -309,11 +317,11 @@ mod tests {
             bytes[offset..offset + 8].copy_from_slice(&bad.to_le_bytes());
             assert!(History::decode(&mut Decoder(&bytes), 2, 1.).is_err());
         }
-        for width in [0, 17, usize::MAX] {
+        for width in [0, 33, usize::MAX] {
             assert!(History::decode(&mut Decoder(&[0; 8]), width, 0.).is_err());
         }
         assert!(FlatLog::with_capacity(16, usize::MAX).is_none());
-        assert!(History::new(17).push(0., 1., &[0.; 17]).is_err());
+        assert!(History::new(33).push(0., 1., &[0.; 33]).is_err());
         assert!(History::new(2).push(0., 1., &[0.]).is_err());
         let log = History::decode(&mut Decoder(&w.0), 2, 1.)?;
         let mut saved = Encoder(Vec::new());

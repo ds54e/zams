@@ -2,7 +2,7 @@
 
 ## Do this first
 
-Without a checkout, skip to the [standalone RC example](#standalone-rc-example) below. From a checkout, simulate the [divider](../crates/zams-cli/examples/divider.sp) and inspect the last 250 mV crossing at 3.5 ns.
+Without a checkout, use the [standalone RC example](#standalone-rc-example). Otherwise find the [divider](../crates/zams-cli/examples/divider.sp)'s last 250 mV crossing at 3.5 ns.
 
 ```sh
 cd crates/zams-cli/examples
@@ -60,26 +60,14 @@ lower (out 0) resistor r=r
 
 ### Deck compatibility
 
-Run `zams compat DECK [--json]` before solving a trusted SPICE or Spectre deck.
-The command reads includes, elaborates sweep points and builds circuits. This
-can load native OSDI libraries. It does not run the numerical analysis or
-guarantee convergence.
+Run `zams compat DECK [--json]` on trusted decks. It reads includes, expands sweeps and builds circuits, which can load native OSDI libraries. It skips numerical analysis, so convergence remains untested.
 
 ```sh
 zams compat amplifier.scs
 zams compat filter.net --json
 ```
 
-Exit status 0 means the deck passed validation. Unsupported input returns 1
-and still produces a report. JSON includes `dialect`, `status`, `supported_idioms`,
-`unsupported_count`, `silent_ignores` and `cards`. Each card has a file, one-based
-line, text, status, diagnostic and suggestion. The report uses the opening
-line of a continued statement. It checks device and model names in inactive
-SPICE and Spectre branches and unused subcircuits. It resolves output and
-measurement probes against each circuit it builds. An unreadable or encrypted
-block can stop validation at its first error. Correct it and rerun the check.
-Dialect detection uses the language header, characteristic syntax and
-filename hints. Shared syntax falls back to `spice`.
+Validation returns 0 on success or 1 with a report for unsupported input. JSON includes `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards`. Each card lists its file, one-based opening line, text, status, diagnostic and suggestion. Zams checks device and model names even in inactive branches and unused subcircuits, and resolves output and measurement probes in each built circuit. Unreadable or encrypted blocks may halt validation. Fix the first error and retry. Dialect detection uses the language header, syntax and filename, defaulting to `spice` for shared syntax.
 
 * **Spectre** supports design-parameter DC scans, scalar `ic` and `nodeset`,
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
@@ -98,9 +86,23 @@ filename hints. Shared syntax falls back to `spice`.
   XOR and Zams uses exponentiation. It also flags ambiguous `if(x,a,b)`
   conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
   threshold when running with Zams, which tests for a nonzero condition.
-* **Touchstone** samples allow a maximum scattering gain of one plus
-  `1e-5` for rounding. A `NPORT_NON_PASSIVE` report identifies the
-  instance, data file, frequency in Hz and maximum singular value.
+* **Touchstone** accepts 1 through 32 ports. Supply one terminal pair per
+  port, in file order. For example, `Y1 a 0 b 0 nport file="link.s2p"`
+  rejects any measured maximum singular value above `1 + 5e-4` before
+  fitting. The `NPORT_NON_PASSIVE` report identifies the instance, data
+  file, frequency in Hz and maximum singular value. Add `passivity=clip`
+  to project each measured matrix onto the unit spectral-norm ball.
+  The same option works on Spectre nport instances. Strict fits must
+  reach −60 dB relative RMS error. Clipped fits must reach −50 dB against
+  the projected samples. Both the total and the worst entry must pass
+  on the training grid and on every fifth interior sample reserved for
+  validation in captures of six or more frequencies.
+* **W and MTL lines** support one to four conductors. Give symmetric
+  positive-definite L and C and positive-semidefinite loss matrices.
+  The skin coefficient Rs multiplies `(1+j) sqrt(f)`. For Gd, Zams uses
+  a causal Djordjevic–Sarkar dielectric with C at infinite frequency,
+  corners 1 kHz and 1 THz, and `delta C = Gd ln(fhi/flo) / pi²`.
+  To choose explicit MTL corners, use FLO, FHI and DCij in place of Gd.
 
 ### Numeric suffixes
 
@@ -115,39 +117,51 @@ SPICE ignores case. Use `meg` for 10⁶, `k` for 10³, `m` or `M` for 10⁻³, `
 
 ### Source and model behavior
 
-By default, transient analysis starts from a DC operating point. Use `.ic V(out)=1` to hold a node at 1 V during initialization or `.nodeset V(out)=1` to steer a nonlinear circuit toward one of several operating points. Zams holds the hinted voltages during a preliminary solve, then releases them before solving for the reported bias. A hint that makes the preliminary solve singular still serves as a starting guess.
+Transients start at DC by default. `.ic V(out)=1` clamps a node during initialization. `.nodeset V(out)=1` guides nonlinear bias selection. Zams releases hints after a preliminary solve, retaining them as guesses even if that solve is singular.
 
-The `.option` and `.options` directives and option names are case-insensitive. Separate settings with spaces or commas. If a name repeats within a card or across cards, the last active setting wins. A scalar `.temp` takes precedence over `.options temp=` in either order. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker noise and a later `.OPTIONS trannoise_flicker=off` disables it.
+`.option`, `.options` and their keys ignore case. Separate settings with spaces or commas. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
 
-Independent sources accept both `DC 5 AC 1` and `DC=5 AC=1`. A hierarchical voltage source current can be written as `i(x1.v9)` or `i(v.x1.v9)`.
+Sources accept `DC 5 AC 1` or `DC=5 AC=1`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
 
-SPICE `nmos` and `pmos` models default to level 1. MOS1 noise includes channel thermal noise and, for nonzero `KF`, flicker noise. ZAMS defaults to `NLEV=0`, using `KF * |Id|^AF / (Cox * Leff² * f)`. `NLEV=1` replaces `Leff²` with channel area. Use `NLEV=2` for the ngspice-47 default, which uses `KF * gm² / (Cox * W * Leff * f^AF)`.
+Inductance must be finite and positive. At DC and 0 Hz each ideal winding that closes an inductor loop in assembly order carries zero current. Transient and nonzero-frequency solves retain all flux terms. Add winding resistances for a physical DC split.
 
-A voltage switch accepts an optional `ON` or `OFF` after the model name to select the initial state inside the hysteresis band. Negative `VH` or `IH` selects a continuous tanh transition in conductance. The absolute value sets the half-width around the threshold. Outside the band the switch uses `ROFF` or `RON`.
+Diode `IBV=0` uses unshifted `BV` onset and saturation current scaling. Omitted `IBV` defaults to 1 mA. Without `BV`, breakdown is inactive.
 
-Zams rejects unknown `.options` names and invalid values with an error. It warns and ignores recognized compatibility settings such as `acct` and `klu`. The `post` and `probe` options leave the selected output format unchanged. Use `itl1` to set the Newton iteration limit for a standard DC solve. The `rshunt` and `cshunt` options add a resistance or capacitance from each named voltage node to ground. The `defw` option supplies the default channel width for SPICE level 1 MOSFETs. To model winding resistance, place a resistor in series with each inductor. Zams does not support ngspice’s `rseries` option.
+Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
 
-A terminal such as `x1.b` connects to internal node `b` when `x1` names a subcircuit instance in the current scope. Nested calls inherit parameters from their caller. Local parameters and explicit arguments take precedence. In a formal default such as `r={r*2}`, the right-hand `r` reads the caller's value.
+Magic PEX shunts such as `C65 top_c0.n1 VSUBS -1.04934f` retain their sign if the linear capacitance matrix on free nodes is positive semidefinite within roundoff. Ground paths through ideal independent voltage sources or zero-ohm jumpers fix nodes. MOS bias charge and diode `TT * GMIN` charge cannot offset negative shunts.
 
-A SPICE pulse needs only two levels. In `PULSE(V1 V2 TD TR TF PW PER)`, omitted trailing arguments default to zero delay, the transient print step for each edge and the transient stop time for both width and period. An omitted period allows a one-shot pulse to remain high through the end of the run. A negative delay advances the phase. An explicit period starts the next cycle even if the previous pulse has yet to finish.
+Only shunts store energy under common-mode motion. Per connected component their sum may be negative by at most `1e-12` times the sum of absolute shunts before cancellation. Elimination keeps shunts separate and applies coupling tolerance `1e-12` only to voltage differences. Thus `Cbig x a 1m` alone cannot offset `Cneg a 0 -0.9f`. Adding `Cpos x 0 1f` restores passivity. Check units and substrate connections on failure.
 
-Inline `PWL` takes finite time/value pairs in nondecreasing order with nonnegative times. Consecutive pairs at the same time form a vertical step to the last specified level. The source interpolates linearly between points and holds the first and last levels outside the list.
+SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal noise for nonzero `KF`. Default `NLEV=0` uses `KF * |Id|^AF / (Cox * Leff² * f)`. `NLEV=1` substitutes channel area for `Leff²`. For the ngspice-47 default, use `NLEV=2`, giving `KF * gm² / (Cox * W * Leff * f^AF)`.
 
-B-source functions include `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `log10`, `sgn`, `nint`, `pwr`, `u` and `uramp`. Use `pwl(x,x0,y0,x1,y1,...)` for piecewise-linear interpolation with strictly increasing input coordinates. The first and last segments extend beyond the supplied range. Use `ddt(expr)` for the time derivative. It gives zero at DC and multiplies the small-signal response of its argument by jω in AC.
+Append `ON` or `OFF` to a voltage switch model name on the instance to initialize inside the hysteresis band. Negative `VH` or `IH` selects a tanh conductance transition with that absolute half-width and `ROFF` or `RON` outside.
 
-From highest to lowest precedence, expressions use powers (`^`, `**`), unary signs and logical NOT (`!`), multiplication, division and remainder (`%`), addition and subtraction, comparisons, `&&`, `||`, then the conditional operator (`?:`). Powers associate left to right. The `nint` function rounds exact halves to the nearest even integer. All six comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) share one level and associate left to right. With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` evaluates as `(v(cmd)==v(sense))>0.5` and returns 0. Write `v(cmd)==(v(sense)>0.5)` to compare against the threshold result and get 1.
+Unknown or invalid options fail. Compatibility options such as `acct` and `klu` warn and have no effect. `post` and `probe` preserve output format. Use `itl1` for the DC Newton iteration limit, `rshunt` or `cshunt` for resistance or capacitance from each named node to ground and `defw` for default MOS1 width. Replace unsupported ngspice `rseries` with explicit series resistors.
 
-E/G use a pair of control nodes and a gain. The pair can be written as `a 0`, `(a 0)` or `(a,0)`. F/H use a named controlling branch and a gain. The `m=` multiplier scales the output current of F, B with `I=`, and linear, TABLE or VALUE forms of G. All four accept `POLY(n)` followed by n controlling node pairs for E/G or n branch names for F/H, then the coefficients in ascending total degree.
+`x1.b` reaches node `b` inside local instance `x1`. Nested calls inherit caller parameters. Local parameters and arguments override them. In a formal default `r={r*2}` the right-hand `r` reads the caller.
+
+`PULSE(V1 V2 TD TR TF PW PER)` requires only V1 and V2. Defaults are zero delay, print step for edges and stop time for width and period. Negative delay advances phase. Omit period for a one-shot or specify it to restart even an unfinished pulse.
+
+Inline `PWL` linearly interpolates finite pairs at nondecreasing nonnegative times and holds the endpoint levels. Repeated times step to the last level.
+
+B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `log10`, `sgn`, `nint`, `pwr`, `u` and `uramp`. `pwl(x,x0,y0,x1,y1,...)` interpolates linearly on strictly increasing coordinates and extrapolates end segments. `ddt(expr)` differentiates in time, yielding zero at DC and multiplying by jω in AC.
+
+Precedence falls from powers (`^`, `**`) through unary signs and `!`, products/division/remainder (`%`), sums/differences, comparisons, `&&`, `||`, then `?:`. Powers associate left to right, as do all comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`). With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` compares equality first and gives 0. `v(cmd)==(v(sense)>0.5)` gives 1. `nint` rounds ties to even.
+
+E/G take a node pair (`a 0`, `(a 0)` or `(a,0)`) and gain. F/H take a controlling branch and gain. For `POLY(n)`, supply n pairs or branches, then coefficients in ascending total degree. `m=` scales output currents for F, B with `I=`, and linear, TABLE or VALUE G.
 
 ## Element and temperature sweeps
 
-Use `.step R1 1k 3k 1k` to run the selected analysis at 1, 2 and 3 kΩ. A bare name can select a top-level independent source, scalar R/C/L instance or parameter. Use `.step param R1 ...` to select a parameter that shares its name with an element. Unknown targets stop the run.
+`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source, scalar R/C/L instance or parameter. Use `.step param R1 ...` for a parameter sharing an element name. Unknown targets stop the run.
 
-For a single DC axis, `.dc R1 1k 3k 1k` changes the nominal resistance and `.dc temp 27 127 50` sets the operating temperature in degrees Celsius. Zams rebuilds the circuit at each point to apply temperature coefficients.
+Transient analyses reject direct steps like `.step V1` or `.step I1` on `PULSE`, `SIN`, `PWL` (including `PWL FILE=`), `EXP`, `SFFM` and `AM` sources. To sweep an amplitude, use `.param amp=1`, `V1 in 0 PULSE(0 {amp} 0 1n 1n 5n 10n)` and `.step param amp list 1 3`. In DC analyses a direct source step sets the bias.
 
-On a waveform source, `dc` sets the operating point used for DC and AC. For `type=sine`, the transient and harmonic-balance offset defaults to `dc`. Set `sinedc` to choose a different offset. In direct execution, analyses inside a `sweep` block run at the selected coordinates. Analyses outside the braces retain their nominal values. Interleaved `alter` cards change the circuit for subsequent analyses.
+`.dc R1 1k 3k 1k` sweeps nominal resistance and `.dc temp 27 127 50` sweeps temperature in °C. Zams rebuilds each point to apply temperature coefficients. Measurements use the full curve, so `.meas dc mid find v(out) at=77` reads the 77 °C point.
 
-A scalar SPICE R card with zero resistance acts as a 1 pΩ jumper. Smaller nonzero magnitudes also use a 1 pΩ magnitude floor. Negative values model active conductance without passive thermal noise.
+Spectre waveform sources use `dc` for DC and AC bias. For `type=sine`, `sinedc` sets the transient and harmonic-balance offset, defaulting to `dc`. Direct execution sweeps only analyses inside the `sweep` braces. Others retain nominal values. Interleaved `alter` cards affect subsequent analyses.
+
+Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 pΩ. Negative R gives active conductance without Johnson noise.
 
 The SPICE fields `short` and `narrow` specify offsets per side, giving `rsh * (l - 2*short) / (w - 2*narrow)`. For SKY130 HSA models that specify `dl` and `dw` per side, add `.options res2dw=1` to the deck. These fields then give `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract `dl` and `dw` once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
 
@@ -155,7 +169,7 @@ Restating `.tran`, `.dc` or `.ac` replaces that analysis for the case. An altern
 
 ## Control blocks and batch output
 
-For `zams -b circuit.sp`, use a deck analysis and `run` or issue the analysis inside `.control`. Put solver options before the first analysis. The block below assumes a `.tran` card and an output node.
+For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.control` or use `run` with deck analyses. This example assumes `.tran` and node `out`.
 
 ```spice
 .save v(out)
@@ -169,7 +183,9 @@ For `zams -b circuit.sp`, use a deck analysis and `run` or issue the analysis in
 .endc
 ```
 
-`write` creates a RAW plot and `wrdata` writes text vectors. Use distinct working directories for independent runs. Batch `-r FILE.raw` overrides deck writes. Without another destination batch defaults to the deck stem plus `.raw`. Use `.save all` or explicit signals, and `.option savecurrents` for branch currents. For `sim` without `--probe`, `.print`, `.save` and `.probe` select signals in deck order. Move loops, conditionals, `let` and `alterparam` to a host script.
+Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot.
+
+Use separate directories for independent runs. Batch `-r FILE.raw` overrides deck writes. Batch defaults to the deck stem plus `.raw`. Use `.save all` or explicit signals, and `.option savecurrents` for branch currents. Without `--probe`, `sim` uses `.print`, `.save` and `.probe` in deck order. Move loops, conditionals, `let` and `alterparam` to a host script.
 
 A constant signal produces an undefined THD error. For a varying signal with an unresolved fundamental, deck `.four` retains the other harmonics and reports THD as `NaN` in text and `null` in JSON.
 
@@ -194,13 +210,9 @@ Use `RISE`, `FALL` or `CROSS` to disambiguate repeated crossings. Direct `--json
 
 ### Transient verification with ngspice
 
-A standalone transient `WHEN` can also compare two probes. For example,
-`WHEN V(a)=V(b) RISE=1` measures the first rising zero crossing of
-`V(a)-V(b)`. The right side can be an expression such as `'2*V(b)'`
-using up to two distinct probes across both sides. Both direct measurements
-and `wave meas` evaluate the difference at each sample before interpolation.
+Transient `WHEN V(a)=V(b) RISE=1` finds the first rising zero crossing of `V(a)-V(b)`. The right side accepts expressions like `'2*V(b)'` with two distinct probes maximum across both sides. Direct measurements and `wave meas` subtract before interpolating.
 
-Standalone transient queries use print times and the stop time. Recordings include the initial state for zero `TSTART`. For a fresh UIC run, verify on the print grid starting at the first positive time because ngspice omits the zero-time row.
+Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
 
 With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](cli.md#check-manifest-v2).
 

@@ -196,6 +196,7 @@ pub(crate) fn parse_flags_with_inputs(
                 flag.as_str(),
                 "--raw-ascii"
                     | "--json"
+                    | "--spef"
                     | "--p1db"
                     | "--poles-only"
                     | "--hot-s"

@@ -250,9 +250,9 @@ fn manifest(path: &Path) -> Result<Vec<Case>> {
     let mut interpolate = None;
     json.object(|key, j| {
         match key {
-            "schema_version" => match j.number()? {
-                "1" => return Err("legacy v1 check manifest: migrate to schema_version 2 and use unit-specific tolerances".into()),
-                "2" => v2 = true,
+            "schema_version" => match j.number() {
+                Ok("1") => return Err("legacy v1 check manifest: migrate to schema_version 2 and use unit-specific tolerances".into()),
+                Ok("2") => v2 = true,
                 _ => return Err("unsupported manifest schema_version (expected 2)".into()),
             },
             "grid_mode" => interpolate = Some(grid_mode(&j.string()?)?),
@@ -620,7 +620,20 @@ impl<R: BufRead> CurveReader<R> {
             .line
             .trim_end()
             .split(',')
-            .map(|s| sample_number("CSV", s.trim()))
+            .enumerate()
+            .map(|(i, s)| {
+                // Only optional sweep coordinates may be absent in an
+                // alternate. Infinity is reserved here, never parsed from CSV.
+                if s.is_empty()
+                    && i + 1 < self.header.axes.len()
+                    && self.header.axes[0] == "alter"
+                    && i != 0
+                {
+                    Ok(f64::INFINITY)
+                } else {
+                    sample_number("CSV", s.trim())
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let n = self.header.axes.len();
         if row.len() != n + self.header.signals.len() {
@@ -953,29 +966,14 @@ impl Measurements {
 
     // Read sim --json-out so scalar results are independent of the selected
     // waveform probes, print grid and diagnostic text.
-    fn transient(&mut self, json: &mut Json<'_>) -> Result<()> {
-        fn metadata(j: &mut Json<'_>) -> Result<()> {
-            match j.rest().as_bytes().first() {
-                Some(b'{') => j.object(|_, j| metadata(j)),
-                Some(b'[') => j.array(metadata).map(drop),
-                Some(b'"') => j.string().map(drop),
-                Some(b't' | b'f') => j.boolean().map(drop),
-                _ => j.number().map(drop),
-            }
-        }
-        let mut sweep = false;
-        json.object(|key, j| match key {
-            "runs" => {
-                sweep = true;
-                j.array(|j| self.transient(j)).map(drop)
-            }
-            "measurements" => j.object(|name, j| {
+    fn transient(&mut self, text: &str) -> Result<()> {
+        let summary = sim::summary::read(text, |j| {
+            j.object(|name, j| {
                 self.record(name, j.finite()?);
                 Ok(())
-            }),
-            _ => metadata(j),
+            })
         })?;
-        self.points += usize::from(!sweep);
+        self.points += summary.points;
         Ok(())
     }
 
@@ -1520,7 +1518,7 @@ fn simulate(
         let status = sim.arg("--json-out").arg(&summary).status()?;
         if status.success() {
             let text = fs::read_to_string(summary)?;
-            results.transient(&mut Json::new(&text, "sim summary"))?;
+            results.transient(&text)?;
         }
         status
     } else {
@@ -1549,12 +1547,14 @@ enum Status {
 
 impl Status {
     fn label(self) -> &'static str {
+        use zams_cli::json_envelope::Status as Outcome;
         match self {
-            Self::Completed => "COMPLETED",
-            Self::Pass => "PASS",
-            Self::Inconclusive => "INCONCLUSIVE",
-            Self::Fail => "FAIL",
+            Self::Completed => return "COMPLETED",
+            Self::Pass => Outcome::Pass,
+            Self::Inconclusive => Outcome::Inconclusive,
+            Self::Fail => Outcome::Fail,
         }
+        .label()
     }
 }
 

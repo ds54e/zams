@@ -276,32 +276,43 @@ pub(super) enum RunnerProtocol {
 }
 
 impl RunnerProtocol {
-    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
-        match bytes.trim_ascii() {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let version = match bytes.trim_ascii() {
             b"ZAMS_COSIM_RUNNER_V2" => Some(Self::V2),
             b"ZAMS_COSIM_RUNNER_V1" => Some(Self::V1),
             _ => None,
-        }
+        };
+        version.ok_or_else(|| {
+            format!(
+                "runner protocol mismatch: expected protocol_version 1 or 2, got {:?}",
+                String::from_utf8_lossy(bytes.trim_ascii())
+            )
+            .into()
+        })
     }
 }
 
-pub(super) fn runner_default(program: &Path) -> Result<Option<RunnerProtocol>> {
+pub(super) fn runner_probe(program: &Path, probe: &str) -> Result<Option<RunnerProtocol>> {
     let out = Command::new(program)
-        .arg("--protocol")
+        .arg(probe)
         .output()
         .map_err(|e| start_error(program, e))?;
-    if !out.status.success() || out.stdout.trim_ascii().is_empty() {
-        // Pre-protocol command wrappers only implement --event.
+    // Legacy wrappers may have no probe. A nonempty reply is always an
+    // advertisement, even if the child also returned a failing exit status.
+    if out.stdout.trim_ascii().is_empty() {
         return Ok(None);
     }
-    RunnerProtocol::parse(&out.stdout).map(Some).ok_or_else(|| {
-        format!(
-            "runner protocol mismatch from {}: {:?}",
+    let version = RunnerProtocol::parse(&out.stdout)
+        .map_err(|e| format!("{} {probe}: {e}", program.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "runner protocol mismatch: {} {probe} returned a protocol_version but exited with {}",
             program.display(),
-            String::from_utf8_lossy(&out.stdout).trim()
+            out.status
         )
-        .into()
-    })
+        .into());
+    }
+    Ok(Some(version))
 }
 
 pub(super) fn auto_controller(
@@ -317,7 +328,7 @@ pub(super) fn auto_controller(
         report_selection(flags, format_args!("{backend}"));
         return Ok((program, None));
     }
-    let default = runner_default(&program)?;
+    let default = runner_probe(&program, "--protocol")?;
     let version = match default {
         Some(RunnerProtocol::V2) => "protocol v2",
         Some(RunnerProtocol::V1) => "protocol v1",
@@ -733,7 +744,7 @@ impl PeerOutput<'_> {
         }
         Ok(line
             .strip_prefix("ZAMS_COSIM ")
-            .ok_or("invalid controller frame header")?)
+            .ok_or("invalid controller frame header: protocol mismatch (expected V1)")?)
     }
 }
 

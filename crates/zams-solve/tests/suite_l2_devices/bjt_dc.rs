@@ -184,7 +184,8 @@ fn q_cards_match_gummel_poon_terminal_currents() -> Result<()> {
 fn strict_q_model_cards_and_scoped_models() -> Result<()> {
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
         build("* supported\n.model q PNP(KF=1p AF=1.2 XCJC=.5 ITF=1m VTF=3 XTF=2 PTF=0)\nQ1 c b e 0 q")?;
-        for (key, value) in [("RCO", 0), ("VO", 0), ("PTF", 1), ("TYPO", 0)] {
+        build("* supported\n.model q PNP(TF=20p PTF=30)\nQ1 c b e 0 q")?;
+        for (key, value) in [("RCO", 0), ("VO", 0), ("CBEP", 1), ("TYPO", 0)] {
             let e = build(&format!(
                 "* bad\n.model bad PNP({key}={value})\nQ1 c b e 0 bad"
             ))
@@ -212,6 +213,7 @@ fn strict_q_model_cards_and_scoped_models() -> Result<()> {
             "MJS=-.1",
             "FC=1",
             "TF=-2n",
+            "PTF=-1",
             "TR=-1n",
         ] {
             assert!(build(&format!("* bad\n.model bad NPN({params})\nQ1 c b e 0 bad")).is_err());

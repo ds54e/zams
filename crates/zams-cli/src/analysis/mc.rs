@@ -464,7 +464,13 @@ pub(super) fn run(
     spool: &Spool,
 ) -> Result<Vec<PathBuf>> {
     let output = raw_output(&deck, flags)?;
-    if output.is_some() && plan.template.point_count() != 1 {
+    if output.is_some()
+        && plan.template.point_count() != 1
+        && plan
+            .template
+            .dc_curve(point)?
+            .is_none_or(|(_, r)| r.len() != plan.template.point_count())
+    {
         return Err("MC --raw-out requires a single deck point".into());
     }
     let analysis = flags.get("--analysis").map_or("op", String::as_str);
@@ -490,7 +496,7 @@ pub(super) fn run(
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
     }
-    let axes = plan.template.axes();
+    let axes = plan.template.scalar_axes();
     let runs = count(flags, "--runs")?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
@@ -499,7 +505,7 @@ pub(super) fn run(
     let sampled = |i| source.as_deref().zip(distribution.draw(i));
     let mut request = ScalarRequest::new(analysis, &deck, flags)?;
     if analysis == "dc" {
-        request.dc_row = plan.template.dc_row(point)?;
+        request.dc_grid(plan, point)?;
     }
     // Preserve the compact probe-only OP rows for both spellings of OP.
     if analysis != "op" || request.has_measures(&deck) {
@@ -573,23 +579,28 @@ pub(super) fn run(
                     }
                     let mut die = match reusable.take() {
                         Some(die) => die,
-                        None => plan.point_for_run(point, i, &cache).inspect_err(|_| {
-                            if !axes.is_empty() {
-                                batch.trial_prefix = plan
-                                    .template
-                                    .trial_coordinates(point, i, plan.variation)
-                                    .ok()
-                                    .map(|coords| batch.table.coordinate_prefix(&axes, &coords));
-                            }
-                        })?,
+                        None => plan
+                            .point_for_run(point, i, &cache)
+                            .inspect_err(|_| {
+                                if !axes.is_empty() {
+                                    batch.trial_prefix = plan
+                                        .template
+                                        .trial_coordinates(point, i, plan.variation)
+                                        .ok()
+                                        .map(|coords| {
+                                            batch.table.coordinate_prefix(&axes, &coords)
+                                        });
+                                }
+                            })
+                            .map_err(TrialInputError)?,
                     };
                     batch.trial_prefix =
                         Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
-                        set_sample(&mut die, name, value)?;
+                        set_sample(&mut die, name, value).map_err(TrialInputError)?;
                     }
                     if analysis == "dc" {
-                        die.set_dc_start()?;
+                        die.set_dc_start().map_err(TrialInputError)?;
                     }
                     let (c, bias) = template.build(&die, unswept(&die))?;
                     Ok((Some(die), c, bias))
@@ -605,6 +616,11 @@ pub(super) fn run(
                         let result = match request.bind(die, &c) {
                             Ok(bound) => {
                                 batch.bound = true;
+                                let bias = if request.rebuilt.is_some() {
+                                    draw
+                                } else {
+                                    bias
+                                };
                                 request.solve(die, c, bound, i, bias, &mut batch.counters)
                             }
                             Err(e) if plan.resample_params => {
@@ -618,7 +634,9 @@ pub(super) fn run(
                         }
                         result
                     }
-                    Err(e) => Err(TrialInputError(e).into()),
+                    // Circuit construction includes numerical device initialization.
+                    // Only input elaboration and binding are invalid draws.
+                    Err(e) => Err(e),
                 };
                 batch.scalar_row(i, draw.map(|(_, v)| v), result, None)?;
             }

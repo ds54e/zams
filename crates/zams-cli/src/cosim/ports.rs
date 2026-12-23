@@ -1126,6 +1126,41 @@ fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(version)
 }
 
+// Native UDN elaboration can discard extra positional arguments. Count
+// top-level arguments on the preprocessed tokens before backend dispatch.
+fn check_norton_calls(words: &[&str]) -> Result<()> {
+    for (i, &name) in words.iter().enumerate() {
+        let expected = match name {
+            "norton_isrc" => 2,
+            "norton_thv" => 3,
+            _ => continue,
+        };
+        let Some(args) = words[i + 1..].strip_prefix(&["("]) else {
+            continue;
+        };
+        let end = boundary(args, &[")"]);
+        let mut rest = &args[..end];
+        let mut count = 0;
+        while !rest.is_empty() {
+            let n = boundary(rest, &[","]);
+            if n == 0 || n + 1 == rest.len() {
+                return Err(
+                    format!("COSIM-UDN-DRIVER: {name} requires {expected} arguments").into(),
+                );
+            }
+            count += 1;
+            rest = rest.get(n + 1..).unwrap_or_default();
+        }
+        if count != expected {
+            return Err(format!(
+                "COSIM-UDN-DRIVER: {name} expects {expected} arguments, got {count}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 // Before Xezim 0.11.8 (#1861), a struct conditional could silently
 // collapse to all-zero (a legal HIZ). Portable lowering needs direct calls.
 fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Result<()> {
@@ -1308,6 +1343,7 @@ pub(super) fn validate(
                     }
                     _ => None,
                 };
+                check_norton_calls(words)?;
                 reject_struct_conditionals(words, native_xezim)?;
             }
             let validated = validate_ports(inputs, words, confirm_scales, top, map)?;

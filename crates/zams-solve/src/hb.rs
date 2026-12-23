@@ -51,6 +51,7 @@ mod stability;
 #[path = "hb/tangent.rs"]
 mod tangent;
 pub use pnoise::{HbCrossNoisePoint, HbNoisePoint, HbPhaseNoisePoint};
+pub(super) use ppv::AdjointCache;
 pub use qp::{QpHarmonicBalance, QpLattice, QpOptions};
 pub(super) use stability::Certificate;
 
@@ -464,6 +465,7 @@ impl Circuit {
     }
 
     fn hb_validate_devices(&self) -> Result<()> {
+        self.reject_bjt_delay()?;
         if self.core.osdi_absdelay {
             return Err(error("OSDI absdelay is unsupported in harmonic balance"));
         }
@@ -799,9 +801,13 @@ impl DrivenSystem {
             for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
                 if linear {
                     block[row] = linear_harmonic_balance(
-                        &self.jacobian, row, self.system.omega * bin as f64, tone,
+                        &self.jacobian,
+                        row,
+                        self.system.omega * bin as f64,
+                        tone,
                         (Z::default(), 0.),
-                    ).0;
+                    )
+                    .0;
                 }
             }
             for &(row, col, gain) in &self.system.waves[bin] {

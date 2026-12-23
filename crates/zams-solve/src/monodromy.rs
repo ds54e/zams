@@ -244,8 +244,42 @@ fn axpy(out: &mut [f64], a: f64, x: &[f64]) {
     }
 }
 
+// A one-ulp change in an Arnoldi divisor changes the next Krylov vector
+// and can be amplified by a high-Q timing adjoint. Recover the rounding
+// errors of both squares and their sum before correcting the square root.
+fn krylov_hypot(a: f64, b: f64) -> f64 {
+    let (x, y) = if a.abs() >= b.abs() {
+        (a.abs(), b.abs())
+    } else {
+        (b.abs(), a.abs())
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return x.hypot(y);
+    }
+    // Below 2^-27 the smaller term cannot affect rounding.
+    if y <= x * 2_f64.powi(-27) {
+        return x;
+    }
+    // Scale both terms exactly so the squared terms and their rounding
+    // errors stay in range even for subnormals and near-overflow inputs.
+    let scale = if x < 2_f64.powi(-450) {
+        2_f64.powi(650)
+    } else if x > 2_f64.powi(450) {
+        2_f64.powi(-650)
+    } else {
+        1.
+    };
+    let (x, y) = (x * scale, y * scale);
+    let xx = x * x;
+    let yy = y * y;
+    let sum = xx + yy;
+    let low = ((xx - sum) + yy) + (x.mul_add(x, -xx) + y.mul_add(y, -yy));
+    let root = sum.sqrt();
+    (root + ((-root).mul_add(root, sum) + low) / (2. * root)) * scale.recip()
+}
+
 fn norm(x: &[f64]) -> f64 {
-    x.iter().fold(0., |n, &v| n.hypot(v))
+    x.iter().copied().fold(0., krylov_hypot)
 }
 
 // Reserve a contiguous basis for each restart width, writing only the
@@ -336,7 +370,7 @@ impl GmresWorkspace {
                 for (i, &(c, s)) in rotations.iter().enumerate() {
                     (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], -s * h[i] + c * h[i + 1]);
                 }
-                let diag = h[j].hypot(next);
+                let diag = krylov_hypot(h[j], next);
                 if diag == 0. || !diag.is_finite() {
                     return Err(error("singular or non-finite periodic GMRES system"));
                 }
@@ -390,6 +424,7 @@ impl ForcedOrbit {
     /// harmonics and HB convergence checks instead of shooting tolerances.
     /// That representation supports samples and time-average PNoise.
     pub fn shoot(sim: &Simulator, config: Shooting) -> Result<Self> {
+        sim.circuit.reject_osdi_delay()?;
         let end = sim.time + config.period;
         if !end.is_finite()
             || end <= sim.time
@@ -529,6 +564,7 @@ impl ShootingMesh {
         // Freeze these floors across Newton corrections and backtracking.
         let record = |initial: Arc<[f64]>, iterations, floors: &mut Vec<f64>| -> Result<Self> {
             let mut trial = sim.replay(&mark)?;
+            trial.circuit.tighten_shooting_stages();
             trial.prepare_forced_shooting(end);
             trial.x = initial.clone();
             let mut steps = Vec::new();
@@ -867,8 +903,14 @@ pub struct AutonomousOrbit {
     pub closure_error: f64,
     samples: Vec<(f64, Arc<[f64]>)>,
     fine: Shot,
+    weights: std::sync::OnceLock<Result<PhaseWeights>>,
     probe: Node,
     circuit: crate::Circuit,
+}
+
+struct PhaseWeights {
+    stages: Vec<DriveWeights>,
+    normalization_error: f64,
 }
 
 struct Shot {
@@ -1149,27 +1191,27 @@ impl Shot {
                 "singular phase section in transverse Floquet analysis",
             ));
         }
-        let transverse: Vec<_> = (0..n).filter(|&i| i != p).collect();
-        let mut phi = vec![vec![Complex64::default(); n - 1]; n - 1];
+        if n == 1 {
+            return Ok(());
+        }
         let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
-        for (j, &input) in transverse.iter().enumerate() {
-            column.fill(0.);
-            column[input] = 1.;
+        let values = crate::floquet::leading_multipliers(n - 1, n - 1, 24, |v| {
+            column[..p].copy_from_slice(&v[..p]);
+            column[p] = 0.;
+            column[p + 1..].copy_from_slice(&v[p..]);
             for step in &self.steps {
                 step.forward(&mut column, &mut work, |_, _| {});
             }
             let dt = column[p] / speed;
-            for (row, &i) in phi.iter_mut().zip(&transverse) {
-                let value = (-dt).mul_add(self.period_column[i], column[i]);
-                if !value.is_finite() {
-                    return Err(error("non-finite transverse Floquet map"));
-                }
-                row[j] = Complex64::new(value, 0.);
-            }
-        }
+            Ok((0..n)
+                .filter(|&i| i != p)
+                .map(|i| (-dt).mul_add(self.period_column[i], column[i]))
+                .collect())
+        })
+        .map_err(|e| error(e.to_string()))?;
         let tol = 8. * f64::EPSILON * self.steps.len() as f64;
-        if crate::passive::eigen(phi)?
+        if values
             .iter()
             .any(|mu| !mu.is_finite() || mu.abs() >= 1. - tol)
         {
@@ -1300,6 +1342,7 @@ impl AutonomousOrbit {
     /// Both meshes must close and contain one resolved crossing. The returned
     /// samples come from a fresh one-period integration on the 2N mesh.
     pub fn shoot(sim: &Simulator, cfg: AutonomousShooting) -> Result<Self> {
+        sim.circuit.reject_osdi_delay()?;
         let tol = cfg.shooting;
         if cfg.probe.0 >= sim.x.len()
             || sim.x.len() != sim.circuit.initial().len()
@@ -1430,9 +1473,71 @@ impl AutonomousOrbit {
             closure_error,
             samples,
             fine,
+            weights: Default::default(),
             probe: cfg.probe,
             circuit,
         })
+    }
+
+    // Reverse chronological order matches the quadrature sweep. The cache
+    // belongs to the immutable verified mesh, including its stability result.
+    fn phase_weights(&self) -> Result<&[DriveWeights]> {
+        Ok(&self.phase_solution()?.stages)
+    }
+
+    /// Maximum sampled timing normalization defect on the fine mesh.
+    /// The state adjoint already includes C^T. Differentiate the periodic
+    /// waveform independently using fourth-order centered differences.
+    pub fn phase_normalization_error(&self) -> Result<f64> {
+        Ok(self.phase_solution()?.normalization_error)
+    }
+
+    fn phase_solution(&self) -> Result<&PhaseWeights> {
+        self.weights
+            .get_or_init(|| {
+                let shot = &self.fine;
+                shot.check_transverse_stability(self.probe)?;
+                let mut bar = shot.phase_adjoint(self.probe)?;
+                let normalization = bar
+                    .iter()
+                    .zip(&shot.period_column)
+                    .map(|(p, d)| p * d)
+                    .sum::<f64>()
+                    / shot.period;
+                if !normalization.is_finite() || (normalization - 1.).abs() > 1e-6 {
+                    return Err(error("unresolved shooting phase normalization"));
+                }
+                let mut work = vec![0.; bar.len()];
+                let mut weights = Vec::with_capacity(shot.steps.len());
+                let mut normalization_error = 0_f64;
+                let n = shot.steps.len();
+                let h = shot.period / n as f64;
+                for (i, step) in shot.steps.iter().enumerate().rev() {
+                    let (left, w) = step.reverse_stages(bar, &mut work, None);
+                    let x = |k: usize| &self.samples[k % n].1;
+                    let norm = left
+                        .iter()
+                        .enumerate()
+                        .map(|(j, p)| {
+                            let dx = 8. * (x(i + 1)[j] - x(i + n - 1)[j])
+                                - (x(i + 2)[j] - x(i + n - 2)[j]);
+                            p * (dx / (12. * h))
+                        })
+                        .sum::<f64>();
+                    if !norm.is_finite() {
+                        return Err(error("non-finite shooting phase normalization"));
+                    }
+                    normalization_error = normalization_error.max((norm - 1.).abs());
+                    weights.push(w);
+                    bar = left;
+                }
+                Ok(PhaseWeights {
+                    stages: weights,
+                    normalization_error,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// White timing diffusion on the refined shooting mesh. Each independent
@@ -1440,23 +1545,11 @@ impl AutonomousOrbit {
     /// For a spectrum including flicker use [Self::phase_noise_at].
     pub fn phase_diffusion(&self) -> Result<PhaseDiffusion> {
         let shot = &self.fine;
-        shot.check_transverse_stability(self.probe)?;
-        let mut bar = shot.phase_adjoint(self.probe)?;
-        let mut sweep = StepWorkspace::default();
-        sweep.work.resize(bar.len(), 0.);
-        let mut current = vec![0.; bar.len()];
+        let mut current = vec![0.; shot.initial.len()];
         let mut variance = 0.;
-        for step in shot.steps.iter().rev() {
-            step.reverse_into(
-                &mut bar,
-                &mut sweep.work,
-                None,
-                &mut sweep.next,
-                &mut sweep.tr,
-            );
-            current.copy_from_slice(&bar);
-            axpy(&mut current, 2., &sweep.tr);
-            std::mem::swap(&mut bar, &mut sweep.next);
+        for (step, weights) in shot.steps.iter().rev().zip(self.phase_weights()?) {
+            current.copy_from_slice(&weights.end);
+            axpy(&mut current, 2., &weights.tr);
             let t = step.middle.as_ref().expect("autonomous TR-BDF2 stage").time;
             let power = self.circuit.phase_noise_power(t, &step.bias, &current)?;
             // reverse already integrated a constant current through both stages.
@@ -1985,13 +2078,24 @@ impl ForcedOrbit {
         probe: impl Into<(Node, Node)>,
         readout: NoiseReadout,
     ) -> Result<f64> {
-        let probe = probe.into();
+        self.model_noise(hz, probe.into(), readout, true)
+    }
+
+    /// Driven device spectrum with explicit selection of model flicker.
+    pub fn model_noise(
+        &self,
+        hz: f64,
+        probe: (Node, Node),
+        readout: NoiseReadout,
+        flicker: bool,
+    ) -> Result<f64> {
         match &self.0 {
             ForcedSolution::Mesh(m) => m.project_noise(hz, probe, readout, true, |t, x| {
-                m.circuit.periodic_device_noise(t, x)
+                m.circuit.periodic_model_noise(t, x, flicker)
             }),
             ForcedSolution::Channels(h) => h.noise(probe, readout, |pair| {
-                h.circuit.hb_pnoise_devices(&h.spectrum, hz, [pair; 2])
+                h.circuit
+                    .hb_model_noise(&h.spectrum, hz, [pair; 2], flicker)
             }),
         }
     }
@@ -2345,6 +2449,19 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn krylov_norm_rounds_the_arnoldi_divisor_and_handles_extreme_scales() {
+        // Pair from the high-Q LC orbit, rounded from the exact sum of squares.
+        let x = 4.247917040967113e-7;
+        let y = 2.709975930124873e-10;
+        assert_eq!(norm(&[x, y]), 4.2479179053871006e-7);
+        assert_eq!(norm(&[-y, x]), norm(&[x, y]));
+        for scale in [1e-300, 1., 1e300] {
+            assert_eq!(norm(&[3. * scale, 4. * scale]), 5. * scale);
+        }
+        assert!(norm(&[f64::NAN, 1.]).is_nan());
     }
 
     #[test]

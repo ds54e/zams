@@ -1,6 +1,7 @@
 mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod noise;
+pub(crate) mod summary;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::measure::{Peaks, Projection};
 use crate::probe_core::{voltage_difference, waveform_labels, PrintGrid, PrintSample};
@@ -103,7 +104,8 @@ Transient solver options (omit on|off to enable a switch)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
                            (default off, ax/mx on)
-  --step-ladder [on|off]   Round adaptive steps to eight levels per octave (defaults to --reduced-newton)
+  --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
+                           on uses eight levels per octave, sqrt2 uses two with delayed growth.
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
   --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
@@ -410,7 +412,14 @@ fn newton_and_step_ladder(
     flags: &std::collections::BTreeMap<String, String>,
 ) -> Result<(bool, bool)> {
     let reduced_newton = crate::on_off(flags, "--reduced-newton")?.unwrap_or(false);
-    let step_ladder = crate::on_off(flags, "--step-ladder")?.unwrap_or(reduced_newton);
+    let step_ladder = match flags.get("--step-ladder").map(String::as_str) {
+        None => reduced_newton,
+        Some("" | "on" | "sqrt2") => true,
+        Some("off") => false,
+        Some(value) => {
+            return Err(format!("--step-ladder requires on or off, or sqrt2, got {value:?}").into())
+        }
+    };
     Ok((reduced_newton, step_ladder))
 }
 
@@ -1160,6 +1169,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .transpose()?;
         config.condense = condense.unwrap_or(config.condense);
         config.step_ladder = step_ladder;
+        if flags.get("--step-ladder").is_some_and(|v| v == "sqrt2") {
+            config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
+        }
         // Resolve MX per sweep point from assembled instances. Older Berkeley
         // adapters support native bypass even without a checkpointable layout.
         let native_mx = preset == Preset::Mx
@@ -1765,7 +1777,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 eprintln!(
                     "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
                     sim.config.condense,
-                    sim.config.step_ladder,
+                    if sim.config.step_ladder_policy == zams_solve::StepLadder::Sqrt2 {
+                        "sqrt2"
+                    } else if sim.config.step_ladder { "true" } else { "false" },
                     sim.config.chord_depth,
                     sim.config.tral.is_some_and(|t| t.certify),
                     stats.condensed_rows,
@@ -2933,6 +2947,7 @@ mod tests {
             (false, true)
         );
         assert_eq!(parse(&["--step-ladder"])?, (false, true));
+        assert_eq!(parse(&["--step-ladder", "sqrt2"])?, (false, true));
         assert!(parse(&["--reduced-newton", "--step-ladder", "yes"]).is_err());
         Ok(())
     }

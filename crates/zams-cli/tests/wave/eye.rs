@@ -284,9 +284,16 @@ fn default_threshold_counts_non_ground_terminals_in_each_spelling() {
         ("P,0", 0.9),
         ("P,N", 0.),
         ("v(p),v(n)", 0.),
-        ("v(p,n)", 0.),
+        ("v(p,n)", 0.1),
     ] {
         let r = f.post(&["eye", "eye", "--probe", probe, "--ui", "1"]);
         assert_eq!(r["threshold"].number(), threshold, "{probe}");
     }
+    let mut w = f.writer("terminals", &["time_s", "v(p)", "v(n)"]);
+    for (t, p) in [(0.5, 0.), (1.5, 0.6), (2.5, 0.)] {
+        w.row(&[t, p, 0.2]).unwrap();
+    }
+    w.finish().unwrap();
+    let r = f.post(&["eye", "terminals", "--probe", "v(p,n)", "--ui", "1"]);
+    assert_eq!(r["threshold"].number(), 0.);
 }

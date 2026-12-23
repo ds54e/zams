@@ -583,14 +583,15 @@ impl AutonomousOrbit {
             return Err(error("expected positive phase noise offset"));
         }
         let shot = &self.fine;
-        shot.check_transverse_stability(self.probe)?;
-        let mut bar = shot.phase_adjoint(self.probe)?;
-        let mut work = vec![0.; bar.len()];
         let mut projection = Projection::new(&self.circuit, shot.period, shot.steps[0].start);
-        for (step, (_, first)) in shot.steps.iter().zip(&self.samples).rev() {
-            let (left, weights) = step.reverse_stages(bar, &mut work, None);
-            bar = left;
-            projection.step(step, first, &[weights], &mut |t, x| {
+        for ((step, (_, first)), weights) in shot
+            .steps
+            .iter()
+            .zip(&self.samples)
+            .rev()
+            .zip(self.phase_weights()?)
+        {
+            projection.step(step, first, std::slice::from_ref(weights), &mut |t, x| {
                 self.circuit.periodic_device_noise(t, x)
             })?;
         }

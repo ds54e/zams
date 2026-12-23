@@ -289,7 +289,17 @@ fn psp103_auto_hb_lc_against_shooting() -> Result<()> {
     let spice = parse_spice_str(&format!("{deck}.endc\n.end\n"), None)?;
     let (sim, mut shooting) = seeded_after(&spice, true, 18e-9)?;
     shooting.min_swing = 0.05;
+    shooting.intervals = 1024;
+    shooting.shooting.rtol = 1e-9;
+    shooting.shooting.atol = 1e-11;
     let orbit = AutonomousOrbit::shoot(&sim, shooting)?;
+    let defect = orbit.phase_normalization_error()?;
+    assert!(defect <= 1e-6, "PSP LC normalization {defect:e}");
+    for hz in [1e3, 1e4, 1e5, 1e6] {
+        let a = circuit.hb_auto_pnoise_at(&hb, hz)?;
+        let b = orbit.phase_noise_at(hz)?;
+        assert!((a.l_dbc_per_hz - b.l_dbc_per_hz).abs() <= 1.);
+    }
     let err = (hb.frequency_hz * orbit.period - 1.).abs();
     eprintln!(
         "PSP103 autonomous HB {} Hz, shooting {} Hz, relative error {err:e}",
@@ -366,11 +376,19 @@ fn psp103_ring_hb_flicker() -> Result<()> {
                 probe,
                 v_cross: hb.harmonics[0][probe.0].re,
                 min_swing: 0.02,
-                intervals: 128,
+                intervals: 1024,
                 mesh_rtol: 1e-3,
             },
         )?;
+        let defect = shot.phase_normalization_error()?;
+        assert!(defect <= 1e-6, "PSP ring normalization {defect:e}");
         assert!(shot.closure_error <= 1. && (shot.period * hb.frequency_hz - 1.).abs() < 1e-3);
+        assert!(c.hb_auto_adjoint(&hb)?.normalization_error <= 1e-6);
+        for hz in [1e3, 1e4, 1e5, 1e6] {
+            let a = c.hb_auto_pnoise_at(&hb, hz)?;
+            let b = shot.phase_noise_at(hz)?;
+            assert!((a.l_dbc_per_hz - b.l_dbc_per_hz).abs() <= 1.);
+        }
         let pn = shot.phase_noise_at(1.)?;
         eprintln!(
             "ring shooting {} vs HB {} dBc/Hz",

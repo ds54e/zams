@@ -14,12 +14,21 @@ pub(crate) fn normal(key: u64) -> f64 {
     (-2. * uniform(0).ln()).sqrt() * (std::f64::consts::TAU * uniform(0x49a7_7bd3_4910_c863)).cos()
 }
 
+// Exact integer charges until the injection boundary. The 48-bit time
+// bound leaves headroom for the bounded Box-Muller draw and octave sum.
+const UNITS: f64 = (1_u128 << 96) as f64;
+
+pub(crate) fn sqrt_seconds(units: i128) -> f64 {
+    units as f64 / UNITS
+}
+
 // Given the parent increment, its left half is N(parent/2, width/4).
 // Descend to the exact binary endpoint. Right halves reuse the parent's remainder.
-fn prefix(mut key: u64, mut width: f64, mut increment: f64, mut offset: f64) -> f64 {
-    let mut sum = 0.;
+fn prefix(mut key: u64, mut width: f64, mut increment: i128, mut offset: f64) -> i128 {
+    let mut sum = 0;
     while offset > 0. && offset < width {
-        let left = 0.5 * (increment + width.sqrt() * normal(key));
+        let z = (0.5 * UNITS * width.sqrt() * normal(key)).round() as i128;
+        let left = (increment >> 1) + z;
         width *= 0.5;
         if offset <= width {
             increment = left;
@@ -38,9 +47,9 @@ fn prefix(mut key: u64, mut width: f64, mut increment: f64, mut offset: f64) -> 
     }
 }
 
-pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> f64 {
+pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
     let stream = mix(seed ^ mix(source.wrapping_add(0x9e37_79b9_7f4a_7c15)));
-    let mut sum = 0.;
+    let mut sum = 0;
     while start < end {
         let (base, width) = if start < FIRST_BLOCK {
             (0., FIRST_BLOCK)
@@ -50,10 +59,10 @@ pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> f64 {
         };
         let stop = end.min(base + width);
         let key = mix(stream ^ mix(base.to_bits()));
-        let whole = width.sqrt() * normal(key);
+        let whole = (UNITS * width.sqrt() * normal(key)).round() as i128;
         let bridge = mix(key ^ 0x44cb_d12e_f462_b913);
-        sum +=
-            prefix(bridge, width, whole, stop - base) - prefix(bridge, width, whole, start - base);
+        let at = |t| prefix(bridge, width, whole, t - base);
+        sum += at(stop) - at(start);
         start = stop;
     }
     sum
@@ -87,14 +96,14 @@ impl Bank {
         // A unit OU at corner c has one-sided density 2c / (pi (c²+f²)).
         // Integrating with variance sin(pi e/2) c^(1-e) d ln c gives f^-e.
         // Sum the omitted slow tail geometrically into the slowest pole.
-        let mut weights = [0.; POLES];
+        let mut bank = Self {
+            state: [0.; POLES],
+            weights: [0.; POLES],
+            exp,
+        };
         if exp == 0. {
-            weights[0] = fmax.sqrt();
-            return Ok(Self {
-                state: [0.; POLES],
-                weights,
-                exp,
-            });
+            bank.weights[0] = fmax.sqrt();
+            return Ok(bank);
         }
         let gain = fmax.powf(0.5 * (1. - exp));
         let variance = LOG_STEP * (std::f64::consts::FRAC_PI_2 * exp.min(2. - exp)).sin();
@@ -115,13 +124,9 @@ impl Bank {
                 v = v.min(remaining / density);
             }
             remaining = (remaining - v * density).max(0.);
-            weights[j] = gain * v.sqrt();
+            bank.weights[j] = gain * v.sqrt();
         }
-        Ok(Self {
-            state: [0.; POLES],
-            weights,
-            exp,
-        })
+        Ok(bank)
     }
 
     fn sample(&mut self, stream: u64, index: u64, previous: Option<u64>) -> f64 {
@@ -786,9 +791,33 @@ mod tests {
     }
 
     #[test]
+    fn bridge_is_exactly_additive() {
+        for seed in 0..1024 {
+            let u = |k| (mix(seed ^ k) >> 11) as f64 / (1_u64 << 53) as f64;
+            let a = u(1) * 2f64.powi((seed % 80) as i32 - 60);
+            let b = a + u(2) * FIRST_BLOCK;
+            let dw = |x, y| wiener(seed, 19, x, y);
+            let cut = a + u(3) * (b - a);
+            assert_eq!(dw(a, b), dw(a, cut) + dw(cut, b));
+            let mut last = a;
+            let mut sum = 0;
+            for k in 1..=10 {
+                let t = if k == 10 {
+                    b
+                } else {
+                    a + (b - a) * k as f64 / 10.
+                };
+                sum += dw(last, t);
+                last = t;
+            }
+            assert_eq!(sum, dw(a, b));
+        }
+    }
+
+    #[test]
     fn retries_partition_the_original_draw() {
         for seed in 0..20 {
-            let dw = |a, b| wiener(seed, 19, a, b);
+            let dw = |a, b| sqrt_seconds(wiener(seed, 19, a, b));
             for (lo, hi) in [(0., FIRST_BLOCK), (3.25e-10, 24.1e-9), (0., 1.1e-15)] {
                 for frac in [0.25, 0.5, 0.77] {
                     let cut = lo + frac * (hi - lo);

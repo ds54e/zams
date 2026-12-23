@@ -1,7 +1,7 @@
-# Zams v0.16.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.17.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.16.0
+zams 0.17.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -134,7 +134,8 @@ Transient solver options (omit on|off to enable a switch)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
                            (default off, ax/mx on)
-  --step-ladder [on|off]   Round adaptive steps to eight levels per octave (defaults to --reduced-newton)
+  --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
+                           on uses eight levels per octave, sqrt2 uses two with delayed growth.
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
   --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
@@ -313,6 +314,10 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
 Usage: zams sens --netlist FILE [OPTIONS]
 Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
+  zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.
+  Use --probe v(out), vm(out), vp(out) (degrees) or vdb(out). AC defaults to magnitude.
+  --reduction none|schur|ticer selects wire reduction. --rc-fmax HZ selects TICER.
+  Without --parasitics, use the matching .spef or .dspf beside DECK.
   --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
@@ -630,6 +635,9 @@ Exit 0 for supported decks, 1 for unsupported input.
 
 === zams why --help (exit=0) ===
 Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+       zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
+  --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
+              a limit such as 'vm(out) >= 0.9'. Uses the same wire options as sens --spef.
 Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
@@ -665,6 +673,8 @@ Indexed recordings may use .zwf or .xwf2.
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
          [--cdr pll [--cdr-bw HZ] [--cdr-damping ZETA] [--cdr-lock-ui N]] [--target-ber BER]
                                                    Report NRZ eye width, height and TIE as JSON
+         [--mode statistical [--modulation nrz|pam4] [--rj SEC] [--dj SEC]]
+                                                   Conditional ISI and jitter PDFs, default BER 1e-3
   meas   FILE --meas '.meas tran NAME OP ...'      Evaluate a transient measurement
   four   FILE --probe LABEL --fundamental HZ [--harmonics N]
                                                    Project the last complete period

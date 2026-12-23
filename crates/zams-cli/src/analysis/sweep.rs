@@ -62,6 +62,7 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
 // Keep the formatted rows in their point buffers until all points succeed.
 #[derive(Default)]
 struct Output {
+    dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
     measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
     osdi_warnings: BTreeSet<String>,
@@ -137,7 +138,19 @@ impl Output {
     }
 
     fn commit(&mut self, point: Point) -> Result<()> {
-        let table = point.table;
+        let mut table = point.table;
+        if let Some(sample) = table.dc_sample.take().filter(|_| point.error.is_none()) {
+            if self.dc_samples.len() != sample.offset {
+                return Err("DC measurement set changed during sweep".into());
+            }
+            self.dc_samples.push((sample.at, sample.values));
+            if sample.last {
+                table.measure(&crate::measure::replay_dc(&sample.specs, &self.dc_samples)?)?;
+                self.dc_samples.clear();
+            }
+        } else if point.error.is_none() && !self.dc_samples.is_empty() {
+            return Err("DC measurement set changed during sweep".into());
+        }
         self.measurements.extend(table.measurements);
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
@@ -349,7 +362,12 @@ pub(super) fn run(
         None
     };
     let writer = crate::result_output()?;
-    let count = plan.template.point_count();
+    let trials = (command == "mc")
+        .then(|| plan.template.scalar_points())
+        .transpose()?;
+    let count = trials
+        .as_ref()
+        .map_or_else(|| plan.template.point_count(), Vec::len);
     if command == "mc" {
         crate::limits::trials(count, super::count(flags, "--runs")?)?;
     }
@@ -381,7 +399,11 @@ pub(super) fn run(
         }
         output.raw.push(raw::Destination::new(path)?);
     }
-    let axes = plan.template.axes();
+    let axes = if command == "mc" {
+        plan.template.scalar_axes()
+    } else {
+        plan.template.axes()
+    };
     let default_waveform =
         count > 1 && !flags.contains_key("--probe") && requests.iter().any(raw::Request::all);
     let point = |i, cache: &ModelCache| {
@@ -397,6 +419,7 @@ pub(super) fn run(
                 .then(PhaseCounters::default),
             ..Default::default()
         };
+        let i = trials.as_ref().map_or(i, |points| points[i]);
         let ledger = crate::front::DrawLedger::default();
         let deck = if mismatch {
             plan.frozen_point(i, &ledger, cache)
@@ -458,6 +481,20 @@ pub(super) fn run(
                 super::envelope::run(&mut deck, flags, &mut table, inner, &mut rows)?;
                 Ok(rows.flush()?)
             } else {
+                if command == "dc"
+                    && !flags.contains_key("--source")
+                    && deck.measures.iter().any(|m| m.analysis == "dc")
+                {
+                    if let Some((axis, range)) = plan.template.dc_curve(i)? {
+                        table.dc_sample = Some(Box::new(super::DcSample {
+                            specs: std::mem::take(&mut deck.measures),
+                            at: deck.coordinates[axis],
+                            values: Vec::new(),
+                            offset: i - range.start,
+                            last: i + 1 == range.end,
+                        }));
+                    }
+                }
                 run_point(command, deck, flags, &mut table, inner)
             }
         });

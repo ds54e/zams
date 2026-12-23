@@ -203,6 +203,22 @@ impl OsdiArena {
         }
     }
 
+    /// Return global (output, input, seconds) for the last evaluated bias.
+    pub fn ac_delays(&self) -> Result<Vec<(usize, usize, f64)>> {
+        self.model()
+            .events
+            .delays
+            .iter()
+            .map(|d| {
+                Ok((
+                    self.scatter.external_node(d.z_node as usize)? as usize,
+                    self.scatter.external_node(d.y_node as usize)? as usize,
+                    self.storage.delay(d)?.0,
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn stamp_delays(&mut self, time: f64, flags: u32, mode: EvalMode) -> Result<()> {
         let m = &self.lib.models[self.id];
         let Transient::Osdi05(runtime) = &self.transient else {
@@ -216,8 +232,8 @@ impl OsdiArena {
             let y = self.scatter.node_mapping[d.y_node as usize] as usize;
             let z = self.scatter.node_mapping[d.z_node as usize] as usize;
             let v = self.storage.values(self.prev_solve());
-            // DC uses the equilibrium value. Small-signal calls are rejected
-            // before native evaluation because they require a complex phase.
+            // Keep the equilibrium residual. The complex sweep supplies the
+            // entire input derivative, including at zero delay.
             let (target, weight) = match curve.0.back() {
                 _ if flags & ANALYSIS_TRAN == 0 || td == 0. => (v[y], 1.),
                 None => (v[y], 1.),
@@ -231,7 +247,14 @@ impl OsdiArena {
             self.storage.values_mut(m.layout.residual[0])[z] += residual;
             if !mode.residual_only() {
                 let j = m.jac.len() - 2 * (history.delays.len() - i);
-                self.storage.values_mut(m.layout.jac[0])[j..j + 2].copy_from_slice(&[1., -weight]);
+                self.storage.values_mut(m.layout.jac[0])[j..j + 2].copy_from_slice(&[
+                    1.,
+                    if flags & (ANALYSIS_AC | ANALYSIS_NOISE) != 0 {
+                        0.
+                    } else {
+                        -weight
+                    },
+                ]);
             }
         }
         Ok(())

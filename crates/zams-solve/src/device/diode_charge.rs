@@ -64,16 +64,16 @@ pub(crate) const AVALANCHE_LIMIT: f64 = 80.;
 
 impl Breakdown {
     pub fn new(bv: f64, ibv: f64, isat: f64, vt: f64) -> crate::Result<Self> {
-        if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv <= 0. {
+        if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
             return Err(crate::error(
-                "diode breakdown requires finite BV > 0 and IBV > 0",
+                "diode breakdown requires finite BV > 0 and IBV >= 0",
             ));
         }
         let u = -bv / vt;
         let normalization = -u.exp_m1();
         // Below the resolvable test current, use BV itself as the
         // onset and IS as the scale, as for the foundry junction.
-        let unshifted = isat > 0. && ibv <= isat * bv / vt && bv > 3. * vt;
+        let unshifted = ibv == 0. || (isat > 0. && ibv <= isat * bv / vt && bv > 3. * vt);
         let amplitude = if unshifted {
             isat
         } else {
@@ -1093,7 +1093,7 @@ mod tests {
     fn low_ibv_uses_unshifted_onset_and_the_is_continuation() {
         let (bv, vt, isat) = (4., 0.03125, 1e-12);
         let threshold = isat * bv / vt;
-        for ibv in [0.1 * isat, threshold] {
+        for ibv in [0., 0.1 * isat, threshold] {
             let b = Breakdown::new(bv, ibv, isat, vt).unwrap();
             let tangent = |v| junction_tangent(v, isat, vt, Some(b), false);
             for v in [-0., -bv + vt, -bv] {

@@ -1,0 +1,91 @@
+# Sensitivity
+
+`sens` reads `.sens V(out)` or `.sens I(branch)`. Append `AC DEC 10 1 1meg` for phasors. `--probe` overrides the objective. DC/AC axes include passive values, controlled gains, diode Is/Vt, source parameters and OSDI instance W/L in metres. `--top-k K` orders by absolute derivative and preserves signs.
+
+## Rank extracted wires
+
+Run `zams sens route.sp --spef --probe 'i(vsrc)' --top 10 --json` in the example directory. Both `sens` and `why` use one deck point and either `--parasitics FILE` or a single matching `.spef` or `.dspf` beside the deck.
+
+Select the output with `.sens` or `--probe`. For AC use `--start 1meg` or the deck's sensitivity sweep. A bare voltage gives magnitude (gain for unit AC input). Use `vr(out)`, `vi(out)`, `vp(out)` or `vdb(out)` for real part, imaginary part, degrees or dB.
+
+`zams why filter.sp --spec 'vm(out) >= 0.9' --start 1meg --json` checks the limit and ranks contributors. CSV adds a `verdict` column (`PASS` or `FAIL`) for limits. Named `.meas ac ... FIND ... AT=...` uses its own frequency. Phase measurements, limits and sensitivities use degrees unless `.control` sets `set units=radians`. Unsupported measures and undefined derivatives (such as magnitude at zero) stop the report.
+
+JSON `culprits` give the extraction file, line, net, segment, layer and coupling partner. Same-net capacitors have null `aggressor_net`. Layers come from annotations, comments like `// layer=M4` or segment IDs like `R_M4_12`. Otherwise the layer is `unknown`, even for metal names on nodes or nets.
+
+Signed `fractional_impact` equals `sensitivity` times nominal ohms or farads. A 1% increase predicts 0.01 times that impact. Rank by absolute impact, breaking ties in file order. Sweeps give one ranking per frequency in `points`.
+
+`--reduction schur` eliminates passive nodes exactly and recovers internal solutions and adjoints. `--rc-fmax 1meg` selects TICER at a 1 MHz band edge. Its derivative holds pivots and clamps fixed, so perturbations that change topology can give different results.
+
+Keep the `*%wire` comments in reduced DSPF from `zams pdk rc --reduce`. They add size but preserve original identities, values and reduction settings for ranking without the extraction. The report names the export source. For an unchanged subcircuit with a named return and every node exposed as a formal, the report cites the matching card in the portable DSPF. Moving the ground declaration or renaming the input leaves this export unchanged.
+
+## Checkpointed transient sensitivity
+
+Save as `ladder.sp` and run either command below.
+
+```spice
+RC ladder with ramp current
+Vbias in 0 0.75
+Iin 0 mid PWL(0 0 2n 0.6m)
+R1 in mid 700
+C1 mid 0 0.4p
+R2 mid out 1200
+C2 out 0 0.6p
+.tran 62.5p 2n
+.options method=trbdf2 reltol=1e-10 vntol=1e-13
+.sens V(out)
+.end
+```
+
+```sh
+zams sens --netlist ladder.sp --checkpoints 4 --format json
+zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
+```
+
+A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage on a fixed grid including DC initialization. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
+
+For SPICE level 1 MOS devices with `tox`, the CLI includes Meyer gate
+storage in the `.w`, `.l` and `.tox` derivatives for transient and AC
+analysis. Each row applies to one instance. The `.tox` derivative includes
+changes in process-derived channel parameters. To check a transient
+derivative by finite differences, keep the time grid fixed and refine
+the step near transitions between operating regions.
+
+For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src/checkpoint_sens.rs) uses positive finite real instance coordinates supported by the descriptor. Candidates are `w`, `l`, `m`, `$mfactor`, `mult` and explicitly set `nf`, `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, `sd`. Aliases share a column. Integer-only BSIM4 `nf` is excluded. This covers continuous geometry and multipliers on replayable devices. Check the reported rows before assuming an axis exists. Use cx/ax without UIC or startup clamps. See [checkpoint limits](limits.md#incremental-simulation-and-checkpoint-limits).
+
+## Rust solver adjoints
+
+Call `checkpoint_sens::checkpointed_objective_sensitivity` with
+`CheckpointSchedule::single_sweep(budget)` for fixed or adaptive runs.
+`TransientObjective` supports terminal and differential voltages, samples,
+window integrals and averages, and the first simple threshold crossing.
+Samples and windows interpolate accepted endpoints linearly. Crossings
+use dense output for time and slope. Missing, grazing or ambiguous
+crossings fail. Refine the step if either endpoint slope differs from
+the secant by at least 50%. Linear dense output checks adjacent steps
+for turns. Full tape and checkpoints reject UIC at time zero because
+parameters can affect initial charge projection.
+
+Gradients freeze the accepted grid and events. Metadata grows with steps
+and events, recording times, step lengths, methods, orders, breakpoints
+and guard events. The budget caps snapshots and buffered steps separately.
+For one sweep use at least `ceil(sqrt(N))` for N accepted steps (100 for
+10,000). Smaller budgets can repeat replay. Check central differences
+with `replay_objective` on rebuilt simulators matching topology, method,
+adaptive setting and source corners. It reuses recorded stencils without
+rerunning the controller or guards. Taping disables native bypass and
+Newton chord reuse on that simulator. Switches, hidden state, projected
+jumps, TRAL and stochastic transient noise are unsupported.
+
+`Circuit::dc_sensitivity`, `ac_sensitivity` and `noise_sensitivity` return
+signed derivatives in flattened parameter order. MOS1 `.w` and `.l` use
+meters and `.vth0` is signed. AC and noise reject threshold, the linear
+to saturation boundary and discontinuous body-effect or gate-charge
+derivatives. At zero drain bias, tie drain and source (MOS capacitor)
+or keep both in cutoff outside gate-charge kinks. For separate nodes
+source overdrive must satisfy `u <= -phi - margin` (Meyer) or
+`u < -6.25 mV - margin` (Ward–Dutton), including rounding margin.
+Model parameters apply per temperature-adjusted stamp. Combine local
+derivatives for shared process draws with DC and AC mismatch projections.
+Scoped OSDI parameters use local descriptor stencils. Noise supports
+independent built-in resistor, diode and MOS1 spectra. Pass `None` for
+output PSD or a source name for input referral. Both include DC bias shift.

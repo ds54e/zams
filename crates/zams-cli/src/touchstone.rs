@@ -68,6 +68,7 @@ impl Encoding {
 }
 
 pub(super) struct Instance {
+    pub clip: bool,
     pub name: String,
     pub pins: Vec<String>,
     pub multiplier: f64,
@@ -76,6 +77,7 @@ pub(super) struct Instance {
 }
 
 pub(super) struct SpiceArgs<'a> {
+    pub clip: bool,
     pub pins: Vec<String>,
     pub file: &'a str,
     pub multiplier: Option<&'a str>,
@@ -107,7 +109,7 @@ pub(super) fn spice_args(args: &str) -> Result<SpiceArgs<'_>> {
         )
         .into());
     }
-    let (mut file, mut multiplier) = (None, None);
+    let (mut file, mut multiplier, mut policy) = (None, None, None);
     crate::front::visit_assignments(params, |key, values| {
         let [value] = values else {
             return Err(format!("expected nport {key}=value").into());
@@ -118,6 +120,7 @@ pub(super) fn spice_args(args: &str) -> Result<SpiceArgs<'_>> {
         let slot = match key.to_ascii_lowercase().as_str() {
             "file" => &mut file,
             "m" => &mut multiplier,
+            "passivity" => &mut policy,
             _ => return Err(format!("unsupported nport parameter {key}").into()),
         };
         if slot.replace(*value).is_some() {
@@ -127,6 +130,7 @@ pub(super) fn spice_args(args: &str) -> Result<SpiceArgs<'_>> {
     })
     .map_err(|e| format!("nport: {e}"))?;
     Ok(SpiceArgs {
+        clip: clip_policy(policy)?,
         pins,
         file: file.ok_or("missing nport file")?,
         multiplier,
@@ -172,8 +176,9 @@ struct Network {
 
 // The extension supplies the port count in v1. Hash the decoded source within
 // that namespace, so aliases share a fit and same-path edits invalidate it.
+type FitKey = (usize, Arc<String>, bool);
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<(usize, Arc<String>), Network>>);
+pub(super) struct Cache(Mutex<HashMap<FitKey, Network>>);
 
 pub(super) struct Bound {
     name: String,
@@ -245,9 +250,9 @@ impl Cache {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let n = (1..=16)
+        let n = (1..=zams_solve::passive::MAX_PORTS)
             .find(|n| ext == format!("s{n}p"))
-            .ok_or("expected .s1p through .s16p")?;
+            .ok_or("expected .s1p through .s32p")?;
         if terminals != 2 * n {
             return Err(format!("expected {n} terminal pairs, got {} terminals", terminals).into());
         }
@@ -256,7 +261,7 @@ impl Cache {
             None => Arc::new(crate::source_text::SourceText::load(canonical)?.text()?),
         };
         let mut entries = self.0.lock().unwrap();
-        let network = match entries.entry((n, text)) {
+        let network = match entries.entry((n, text, instance.clip)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut data = parse::read(&entry.key().1, n)?;
@@ -392,7 +397,7 @@ impl Samples<'_> {
         let n = self.references.len();
         for (&hz, matrix) in self.hz.iter().zip(self.scattering.chunks_exact(n * n)) {
             let sigma = zams_solve::passive::scattering_sigma_max(n, matrix)?;
-            if sigma > 1. + PASSIVITY_TOL {
+            if !instance.clip && sigma > 1. + PASSIVITY_TOL {
                 return Err(NonPassive {
                     origin: instance.origin.clone(),
                     path: instance.file.clone(),
@@ -417,18 +422,37 @@ impl Samples<'_> {
     fn fit(&mut self, instance: &Instance) -> Result<PassiveModel> {
         self.check_samples(instance)?;
         let n = self.references.len();
+        let raw = self.scattering.clone();
         // Remove tolerated DC roundoff before it can bias the delay estimate.
         if self.hz[0] == 0. {
             for z in &mut self.scattering[..n * n] {
                 z.im = 0.;
             }
         }
-        let zero = vec![0.; n];
-        let peak = self.scattering.iter().map(|s| s.abs()).fold(0., f64::max);
-        if peak == 0. {
-            return Ok(PassiveModel::from_modes(zero, vec![0.; n * n], vec![])?);
+
+        let mut distance = 0_f64;
+        if instance.clip {
+            for (matrix, before) in self
+                .scattering
+                .chunks_exact_mut(n * n)
+                .zip(raw.chunks_exact(n * n))
+            {
+                zams_solve::passive::clip_scattering(matrix, n)?;
+                distance = distance.max(
+                    matrix
+                        .iter()
+                        .zip(before)
+                        .map(|(&a, &b)| (a - b).abs().powi(2))
+                        .sum::<f64>()
+                        .sqrt(),
+                );
+            }
         }
+        let limit = if instance.clip { -50. } else { -60. };
+        let gate = 10_f64.powf(limit / 10.);
+        let zero = vec![0.; n];
         if self.hz.len() == 1 {
+            let peak = self.scattering.iter().map(|s| s.abs()).fold(0., f64::max);
             if self.scattering.iter().any(|s| s.im.abs() > 1e-14 * peak) {
                 return Err(
                     "a complex response needs multiple frequencies for a causal fit".into(),
@@ -438,52 +462,116 @@ impl Samples<'_> {
                 zero,
                 self.scattering.iter().map(|s| s.re).collect(),
                 vec![],
-            )?);
+            )?
+            .with_sample_band(self.hz[0])?);
         }
-
-        // Start with a pure delay and increase the common-pole order only
-        // when needed. A finite-band pole can mimic delay, so also try an
-        // undelayed core before increasing the order.
-        let energy = self
+        // Keep both band endpoints. Every fifth interior frequency is
+        // unseen by the estimator, including automatic delay extraction.
+        let hold = |i: usize| self.hz.len() >= 6 && i % 5 == 3 && i + 1 < self.hz.len();
+        let mut hz = vec![];
+        let mut train = vec![];
+        for (i, &f) in self.hz.iter().enumerate() {
+            if !hold(i) {
+                hz.push(f);
+                train.extend_from_slice(&self.scattering[i * n * n..(i + 1) * n * n]);
+            }
+        }
+        let peak = self
             .scattering
             .iter()
-            .map(|s| (s.abs() / peak).powi(2))
-            .sum::<f64>();
+            .map(|s| s.abs())
+            .fold(0., f64::max)
+            .max(f64::MIN_POSITIVE);
+        let score = |model: &PassiveModel| {
+            let mut sums = vec![[0., 0.]; 2 * n * n];
+            for (i, &f) in self.hz.iter().enumerate() {
+                for (k, a) in model.scattering(f).into_iter().enumerate() {
+                    let b = self.scattering[i * n * n + k];
+                    let pair = &mut sums[usize::from(hold(i)) * n * n + k];
+                    pair[0] += ((a - b).abs() / peak).powi(2);
+                    pair[1] += (b.abs() / peak).powi(2);
+                }
+            }
+            sums.chunks_exact(n * n)
+                .map(|rows| {
+                    let mut total = [0., 0.];
+                    let mut worst = 0_f64;
+                    for &[e, y] in rows {
+                        total[0] += e;
+                        total[1] += y;
+                        worst = worst.max(e / y.max(1e-20));
+                    }
+                    worst.max(total[0] / total[1].max(1e-24))
+                })
+                .fold(0., f64::max)
+        };
+        let causal = zams_solve::passive::check_sample_causality(&self.hz, &raw, n).map_err(|e| {
+            if instance.clip {
+                format!("{e}, clip_distance={distance}")
+            } else {
+                e.to_string()
+            }
+        });
+        // When the fit also fails, give phase inconsistency precedence
+        // only if it survives an independent check at half resolution.
+        // On sparse grids or after clipping keep the quantitative fit diagnostic.
+        if let Err(cause) = &causal {
+            let coarse: Vec<_> = self.hz.iter().step_by(2).copied().collect();
+            let samples: Vec<_> = raw
+                .chunks_exact(n * n)
+                .step_by(2)
+                .flatten()
+                .copied()
+                .collect();
+            if !instance.clip
+                && zams_solve::passive::check_sample_causality(&coarse, &samples, n).is_err()
+            {
+                return Err(cause.clone().into());
+            }
+        }
         let mut least = f64::INFINITY;
         let mut last_error = None;
-        for order in [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
-            if order > 2 * (self.hz.len() - 1) {
+        for order in [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, 64] {
+            if order > 2 * (hz.len() - 1) {
                 break;
             }
             for delays in [None, Some(zero.as_slice())] {
-                match PassiveModel::fit(n, &self.hz, &self.scattering, order, delays) {
+                match PassiveModel::fit(n, &hz, &train, order, delays) {
                     Ok(model) => {
-                        let residual = self
-                            .hz
-                            .iter()
-                            .flat_map(|&f| model.scattering(f))
-                            .zip(&self.scattering)
-                            .map(|(a, &b)| ((a - b).abs() / peak).powi(2))
-                            .sum::<f64>()
-                            / energy;
-                        if residual <= 1e-6 {
+                        let residual = score(&model);
+                        if residual <= gate {
+                            causal?;
                             return Ok(model);
                         }
                         least = least.min(residual);
+                        if model.delays() == zero {
+                            break;
+                        }
                     }
                     Err(e) => last_error = Some(e),
                 }
             }
         }
         if least.is_finite() {
-            // A finite band alone cannot establish noncausality. Report the
-            // residual of the best causal passive realization we could fit.
             let db = 10. * least.log10();
-            return Err(format!(
-                r#"causal passive fit relative RMS {db:.2} dB exceeds -60 dB: {{"code":"nport_fit_residual","relative_rms_db":{db},"limit_db":-60}}"#
-            ).into());
+            return Err(format!(r#"causal passive fit relative RMS {db:.2} dB exceeds {limit} dB: {{"code":"nport_fit_residual","relative_rms_db":{db},"limit_db":{limit},"clip_distance":{distance}}}"#).into());
         }
-        Err(last_error.map_or_else(|| "no finite passive fit".into(), |e| e.to_string().into()))
+        let reason =
+            last_error.map_or_else(|| "no finite passive fit".to_owned(), |e| e.to_string());
+        Err(if instance.clip {
+            format!("{reason}, clip_distance={distance}").into()
+        } else {
+            reason.into()
+        })
+    }
+}
+
+pub(super) fn clip_policy(policy: Option<&str>) -> Result<bool> {
+    match policy {
+        None => Ok(false),
+        Some(p) if p.eq_ignore_ascii_case("clip") => Ok(true),
+        Some(p) if p.eq_ignore_ascii_case("strict") => Ok(false),
+        _ => Err("expected passivity=strict or passivity=clip".into()),
     }
 }
 

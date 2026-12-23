@@ -248,7 +248,7 @@ impl Network {
                 .or_else(|| {
                     let divider = self.divider.unwrap_or('/');
                     let literal = if key.contains('\\') {
-                        super::dspf_record(&key, &mut None, 0, divider).into_owned()
+                        super::dspf_record(&key, &mut None, 0, divider, None).into_owned()
                     } else {
                         key.chars()
                             .map(|c| super::protected(c, divider).unwrap_or(c))
@@ -330,6 +330,16 @@ impl Network {
         fmax: f64,
         workers: usize,
     ) -> Result<Option<(Self, usize)>> {
+        let count = self.apply_reduction(protected, fmax, workers)?;
+        Ok((count > 0).then_some((self, count)))
+    }
+
+    pub(super) fn apply_reduction(
+        &mut self,
+        protected: &BTreeSet<String>,
+        fmax: f64,
+        workers: usize,
+    ) -> Result<usize> {
         let mut fixed = std::mem::take(&mut self.ports);
         let mut sum_g = vec![0.; self.names.len()];
         let mut edges = Vec::with_capacity(self.resistors.len() + self.capacitors.len());
@@ -361,20 +371,36 @@ impl Network {
             fixed.remove(&id);
         }
         if fixed.is_empty() || fixed.len() + usize::from(ground.is_some()) == self.names.len() {
-            return Ok(None);
+            return Ok(0);
         }
         let ports: Vec<_> = fixed.into_iter().collect();
-        let result = reduce(
-            self.names.len(),
-            &edges,
-            &ports,
-            ground,
-            fmax,
-            INLINE_REDUCTION_RTOL,
-            workers,
-        )?;
+        let (result, pullback) = if self.wires.is_some() {
+            let (result, tape) = zams_solve::ticer::reduce_with_pullback(
+                self.names.len(),
+                &edges,
+                &ports,
+                ground,
+                fmax,
+                INLINE_REDUCTION_RTOL,
+                workers,
+            )?;
+            (result, Some(tape))
+        } else {
+            (
+                reduce(
+                    self.names.len(),
+                    &edges,
+                    &ports,
+                    ground,
+                    fmax,
+                    INLINE_REDUCTION_RTOL,
+                    workers,
+                )?,
+                None,
+            )
+        };
         if result.eliminated == 0 {
-            return Ok(None);
+            return Ok(0);
         }
         // A fixed port can lose its last incident edge when an entire
         // dangling star disappears. Network::stamp allocates only live
@@ -392,10 +418,26 @@ impl Network {
             .iter()
             .any(|&(a, b, _)| lost[a as usize] || lost[b as usize])
         {
-            return Ok(None);
+            return Ok(0);
+        }
+        if let (Some(map), Some(tape)) = (&mut self.wires, pullback) {
+            // Zero capacitors do not enter TICER. Their endpoints were
+            // protected, so seed the missing tangent directly.
+            let pairs = result
+                .edges
+                .iter()
+                .map(|&(i, j, _)| (i, j))
+                .chain(
+                    self.capacitors
+                        .iter()
+                        .filter(|b| b.2 == 0.)
+                        .map(|&(i, j, _)| (i, j)),
+                )
+                .collect();
+            map.reduction = Some((tape, pairs));
         }
         self.install_reduction(result.edges, &[])?;
-        Ok(Some((self, result.eliminated)))
+        Ok(result.eliminated)
     }
 
     // Install in reducer order. Only exact DSPF export supplies a sorted
@@ -423,6 +465,27 @@ impl Network {
         }
         Ok(())
     }
+}
+
+pub(super) fn merge_parallel(edges: &mut Vec<Edge>) {
+    // TICER can return its input unchanged when no approximation passes
+    // the port checks. Give that exact fallback the same undirected edges
+    // as a successful reduction. Stable sorting preserves summation order.
+    edges.retain(|&(i, j, b)| i != j && b != Branch::default());
+    for (i, j, _) in edges.iter_mut() {
+        if i > j {
+            std::mem::swap(i, j);
+        }
+    }
+    edges.sort_by_key(|&(i, j, _)| (i, j));
+    edges.dedup_by(|(i, j, b), (p, q, sum)| {
+        if i != p || j != q {
+            return false;
+        }
+        sum.g += b.g;
+        sum.c += b.c;
+        true
+    });
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
@@ -548,24 +611,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     for (i, j, c) in std::mem::take(&mut n.capacitors) {
         edges.push((i, j, Branch { g: 0., c }));
     }
-    // TICER can return its input unchanged when no approximation passes
-    // the port checks. Give that exact fallback the same undirected edges
-    // as a successful reduction. Stable sorting preserves summation order.
-    edges.retain(|&(i, j, b)| i != j && b != Branch::default());
-    for (i, j, _) in &mut edges {
-        if i > j {
-            std::mem::swap(i, j);
-        }
-    }
-    edges.sort_by_key(|&(i, j, _)| (i, j));
-    edges.dedup_by(|(i, j, b), (p, q, sum)| {
-        if i != p || j != q {
-            return false;
-        }
-        sum.g += b.g;
-        sum.c += b.c;
-        true
-    });
+    merge_parallel(&mut edges);
     let ports: Vec<_> = n.ports.iter().copied().collect();
     // A hierarchical owner can also connect to a device left in the host
     // deck. Fix that node during elimination without exporting an extra port.
@@ -632,6 +678,9 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     layout.write(&n, &mut out, &names)?;
     if layout.indices.is_empty() {
         n.write_branches(&mut out, &names, super::BOUNDARY_SHORT)?;
+    }
+    if let Some(map) = &n.wires {
+        map.write_archive(&mut out, &n, &fixed, fmax, rtol)?;
     }
     writeln!(out, ".ends")?;
     out.flush()?;
@@ -704,7 +753,10 @@ fn dspf_names_round_trip_before_comments() {
     for name in [r"a$b", r"$top$1", r"x\$pin", r"n;1", r"n\\2"] {
         for comment in [" $ trailing", "; trailing"] {
             let line = format!("{}{comment}", escape(name, '/'));
-            assert_eq!(super::dspf_record(&line, &mut None, 1, '/').trim(), name);
+            assert_eq!(
+                super::dspf_record(&line, &mut None, 1, '/', None).trim(),
+                name
+            );
         }
     }
 }

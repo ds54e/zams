@@ -152,12 +152,14 @@ fn average_white_spectrum_matches_lti_resistor_transfer() {
 #[test]
 fn rejects_nonwhite_model_and_unsupported_integrator() {
     let out = run("pnoise", "pnoise_flicker.sp", &["--frequency", "0.1"]);
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("1/f"),
-        "{:?}",
-        out
-    );
+    let (log, white) = rows(out);
+    assert!(log.contains("1/f") && log.contains("--flicker"));
+    let (_, total) = rows(run(
+        "pnoise",
+        "pnoise_flicker.sp",
+        &["--frequency", "0.1", "--flicker"],
+    ));
+    assert!(total[0][1] > white[0][1] && white[0][1] > 0.);
     let out = run("pss", "forced_tank.sp", &["--method", "gear"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("be or trbdf2"));

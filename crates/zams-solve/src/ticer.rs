@@ -6,7 +6,10 @@ use crate::{error, Result};
 use std::collections::BTreeMap;
 
 mod check;
+mod pullback;
 use check::star::{Diagonals, Limit, Star};
+use pullback::Pivot;
+pub use pullback::{Pullback, WireGradients};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Branch {
@@ -368,7 +371,8 @@ fn eliminate(
     spare_edges: &mut usize,
     star: &[(u32, Branch)],
     guard: Option<&mut Star<'_>>,
-) -> Option<f64> {
+) -> Option<(f64, u32)> {
+    let mut clamped = 0;
     let star_len = star.len();
     let (g, c) = star_totals(star);
     if g == 0. || !g.is_finite() || !c.is_finite() {
@@ -443,6 +447,7 @@ fn eliminate(
                 PivotRule::MaxTau(_) => old.c + wi * b.c + wj * a.c - (wi * wj) * c,
             };
             if through && next_c < 0. && next_c.is_finite() {
+                clamped |= 1 << used;
                 next_c = 0.;
             }
             if !next_g.is_finite()
@@ -501,11 +506,12 @@ fn eliminate(
             graph.links[slot as usize].edge.2 = edge.2;
         }
     }
-    Some(c / g)
+    Some((c / g, clamped))
 }
 
 #[derive(Default)]
 struct Sweep {
+    pivots: Vec<Pivot>,
     rejected_star: bool,
     max_pivot_error: f64,
     count: usize,
@@ -514,6 +520,7 @@ struct Sweep {
 
 impl Sweep {
     fn merge(&mut self, other: Self) {
+        self.pivots.extend(other.pivots);
         self.count += other.count;
         self.rejected_star |= other.rejected_star;
         self.max_tau = self.max_tau.max(other.max_tau);
@@ -521,7 +528,7 @@ impl Sweep {
     }
 }
 
-fn sweep(
+fn sweep<const TRACE: bool>(
     graph: &mut Graph,
     protected: &[bool],
     rule: PivotRule,
@@ -567,7 +574,7 @@ fn sweep(
         }
         let len = graph.star(k, &mut spokes);
         let star = &spokes[..len];
-        if let Some(tau) = eliminate(
+        if let Some((tau, clamped)) = eliminate(
             graph,
             k,
             rule,
@@ -576,6 +583,13 @@ fn sweep(
             star,
             guard.as_mut(),
         ) {
+            if TRACE {
+                result.pivots.push(Pivot {
+                    k,
+                    star: star.into(),
+                    clamped,
+                });
+            }
             result.count += 1;
             result.max_tau = result.max_tau.max(tau);
             for &(i, _) in star {
@@ -622,6 +636,32 @@ pub fn reduce(
     rtol: f64,
     threads: usize,
 ) -> Result<Reduction> {
+    Ok(reduce_impl::<false>(nodes, input, ports, ground, fmax, rtol, threads)?.0)
+}
+
+/// Retain the accepted elimination path for reverse-mode differentiation.
+/// Verification and rejected attempts have no effect on the returned tape.
+pub fn reduce_with_pullback(
+    nodes: usize,
+    input: &[Edge],
+    ports: &[u32],
+    ground: Option<u32>,
+    fmax: f64,
+    rtol: f64,
+    threads: usize,
+) -> Result<(Reduction, Pullback)> {
+    reduce_impl::<true>(nodes, input, ports, ground, fmax, rtol, threads)
+}
+
+fn reduce_impl<const TRACE: bool>(
+    nodes: usize,
+    input: &[Edge],
+    ports: &[u32],
+    ground: Option<u32>,
+    fmax: f64,
+    rtol: f64,
+    threads: usize,
+) -> Result<(Reduction, Pullback)> {
     let omega = std::f64::consts::TAU * fmax;
     if !(omega.is_finite()
         && fmax * 0.001 > 0.
@@ -665,7 +705,7 @@ pub fn reduce(
     'retry: while attempts > 0 {
         attempts -= 1;
         let (edges, block_eliminated, total) =
-            candidate(&blocks, &boundary, &fixed, rule, ground, threads, limit)?;
+            candidate::<TRACE>(&blocks, &boundary, &fixed, rule, ground, threads, limit)?;
         let eliminated = total.count;
         // Keep the input verbatim and skip verification of an unchanged network.
         if eliminated == 0 && !total.rejected_star && matches!(rule, PivotRule::MaxTau(_)) {
@@ -714,27 +754,37 @@ pub fn reduce(
                 break;
             }
         }
-        return Ok(Reduction {
-            verification,
-            max_pivot_error: total.max_pivot_error,
-            original: original_order.stats,
-            reduced: reduced_order.stats,
-            block_eliminated,
-            edges,
-            eliminated,
-            delta_y,
-        });
+        return Ok((
+            Reduction {
+                verification,
+                max_pivot_error: total.max_pivot_error,
+                original: original_order.stats,
+                reduced: reduced_order.stats,
+                block_eliminated,
+                edges,
+                eliminated,
+                delta_y,
+            },
+            Pullback {
+                pivots: total.pivots,
+                local: block_eliminated,
+                fixed,
+            },
+        ));
     }
-    Ok(Reduction {
-        verification,
-        max_pivot_error: 0.,
-        original: original_order.stats,
-        reduced: original_order.stats,
-        block_eliminated: 0,
-        edges: input.to_vec(),
-        eliminated: 0,
-        delta_y: factors.map(|factor| (fmax * factor, 0., 0.)),
-    })
+    Ok((
+        Reduction {
+            verification,
+            max_pivot_error: 0.,
+            original: original_order.stats,
+            reduced: original_order.stats,
+            block_eliminated: 0,
+            edges: input.to_vec(),
+            eliminated: 0,
+            delta_y: factors.map(|factor| (fmax * factor, 0., 0.)),
+        },
+        Pullback::default(),
+    ))
 }
 
 struct Block {
@@ -791,7 +841,7 @@ fn partition(input: &[Edge], fixed: &[bool]) -> Result<(Vec<Block>, Vec<bool>)> 
     Ok((blocks, boundary))
 }
 
-fn candidate(
+fn candidate<const TRACE: bool>(
     blocks: &[Block],
     boundary: &[bool],
     fixed: &[bool],
@@ -823,7 +873,7 @@ fn candidate(
         for &edge in &block.input {
             graph.accumulate(edge)?;
         }
-        *result = sweep(
+        *result = sweep::<TRACE>(
             graph,
             boundary,
             rule,
@@ -847,7 +897,14 @@ fn candidate(
     }
     let merged = limit.map(|l| l.diagonals(fixed.len(), graph.edges()));
     let local = total.count;
-    total.merge(sweep(&mut graph, fixed, rule, ground, 0, merged.as_ref()));
+    total.merge(sweep::<TRACE>(
+        &mut graph,
+        fixed,
+        rule,
+        ground,
+        0,
+        merged.as_ref(),
+    ));
     Ok((edges(graph), local, total))
 }
 

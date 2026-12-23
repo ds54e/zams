@@ -71,7 +71,7 @@ impl Resistances {
                 expr,
                 p,
                 n,
-                kind: BehaviorKind::Resistance { kelvin },
+                kind: BehaviorKind::Resistance { kelvin, noise },
                 ..
             } = device
             else {
@@ -94,7 +94,11 @@ impl Resistances {
                 name: name.clone(),
                 pins: [voltage(p)?, voltage(n)?],
                 expr,
-                kelvin: *kelvin,
+                kelvin: if noise.is_some_and(|m| !m.enabled) {
+                    0.
+                } else {
+                    *kelvin
+                },
             });
         }
         Ok(Self {

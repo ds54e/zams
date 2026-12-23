@@ -3,7 +3,7 @@
 
 #[allow(dead_code)]
 #[path = "../../zams-solve/tests/support/json.rs"]
-mod json;
+pub(crate) mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -212,7 +212,7 @@ const FAULTS: [(&str, &str, usize, &str); 40] = [
         "lshort",
     ),
     ("V1 a 0 2\nVcopy a 0 2", "singular_matrix", 3, "vcopy"),
-    ("L1 x 0 1u\nL2 x 0 2u", "singular_matrix", 3, "l2"),
+    ("Vshort x 0 0\nL2 x 0 2u", "singular_matrix", 3, "l2"),
     (
         "V1 a 0 1\nV2 b 0 2\nVloop b a 1",
         "singular_matrix",
@@ -318,9 +318,32 @@ fn forty_seeded_faults_zero_false_pass_and_located_top_three() {
 }
 
 #[test]
+fn why_locates_indefinite_capacitance_alongside_passive_magic_pex() {
+    let f = Fixture::new();
+    let cards = "Magic PEX\n.subckt cell a VSUBS\nC65 a VSUBS -1.04934f\nC66 a 0 2f\n.ends\nX1 a 0 cell\nR1 a 0 1k\nR2 b 0 1k";
+    let args = ["why", "dut.sp", "--live", "--json"];
+    fs::write(f.0.join("dut.sp"), format!("{cards}\n.end\n")).unwrap();
+    assert_eq!(json::parse(&f.run(&args, 0))["status"].string(), "pass");
+    fs::write(f.0.join("dut.sp"), format!("{cards}\nCbad b 0 -1p\n.end\n")).unwrap();
+    let j = json::parse(&f.run(&args, 1));
+    let cause = &j["causes"].array()[0];
+    assert_eq!(cause["category"].string(), "invalid_passive");
+    assert_eq!(cause["node_or_device"].string(), "cbad");
+    assert_eq!(cause["location"]["line"].number(), 9.);
+    assert!(cause["summary"].string().contains("net capacitance"));
+}
+
+#[test]
 fn why_json_requires_a_successful_live_solve() {
     let f = Fixture::new();
-    for analysis in ["", ".tran 1n 3n", ".dc V1 0 2 0.5", ".dc temp list 25 85"] {
+    for analysis in [
+        "",
+        ".tran 1n 3n",
+        ".dc V1 0 2 0.5",
+        ".dc temp list 25 85",
+        // Redundant windings alone have a defined DC current split (#771).
+        "L1 x 0 1u\nL2 x 0 2u",
+    ] {
         fs::write(
             f.0.join("dut.sp"),
             format!("healthy\nV1 in 0 1\nR1 in 0 1k\n{analysis}\n.end\n"),

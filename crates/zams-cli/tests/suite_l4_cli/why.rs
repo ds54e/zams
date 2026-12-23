@@ -458,14 +458,16 @@ Vhot in 0 2
             "{err}"
         );
         f.write("test.sp", &format!("{deck}\n.dc {sweep}\n.dc V1 0 1 1"));
-        assert!(f
-            .run(&["why", "--live"], true)
-            .contains("Live Dc solve completed"));
+        let err = f.run(&["why", "--live"], false);
+        assert!(
+            err.contains("temp=85") && err.contains("ideal constraint conflict"),
+            "{err}"
+        );
     }
-    // The replacement sweep must actually reach its second source bias.
+    // After a successful temperature sweep, reach the second source bias.
     f.write(
         "test.sp",
-        &format!("{deck}\nRbad in in r='1k*v(in)'\n.dc temp 25 85 30\n.if enabled\n.dc V1 1 -1 -2\n.endif"),
+        &format!("{deck}\nRbad in in r='1k*v(in)'\n.dc temp 25 75 25\n.if enabled\n.dc V1 1 -1 -2\n.endif"),
     );
     let err = f.run(&["why", "--live", "--analysis", "dc"], false);
     assert!(

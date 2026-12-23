@@ -254,11 +254,7 @@ pub(super) fn heat_capacities(arenas: &mut [OsdiArena], initial: &[f64]) -> Resu
 
 // Sum duplicate descriptor entries after node collapse. The transient
 // diagonal already includes the native geometry and multiplicity scaling.
-fn thermal_capacities(
-    arena: &mut OsdiArena,
-    initial: &[f64],
-    capacity: &mut [f64],
-) -> Result<()> {
+fn thermal_capacities(arena: &mut OsdiArena, initial: &[f64], capacity: &mut [f64]) -> Result<()> {
     use ParamScope::{Instance, Model};
     let bias: Vec<_> = arena
         .scatter()
@@ -1365,6 +1361,11 @@ impl Circuit {
     pub(crate) fn hash_noise_sources(&self, hash: &mut crate::fingerprint::Digest) {
         hash.numbers(&[self.core.temperature]);
         hash.word(self.core.resistors.len() as u64);
+        for (&i, m) in &self.core.resistor_models {
+            hash.bytes(b"resistor noise");
+            hash.words(&[i as u64, m.enabled as u64]);
+            hash.numbers(&[m.kf, m.af, m.ef, m.copies]);
+        }
         if !self.core.resistor_temperatures.is_empty() {
             hash.bytes(b"local resistor temperatures");
             hash.word(self.core.resistor_temperatures.len() as u64);
@@ -1441,6 +1442,7 @@ impl Circuit {
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
                     && !arena.supports_bsim4_noise()
                     && !Self::supports_psp_flicker(recipe, arena)?
+                    && !arena.supports_power_laws()
                 {
                     arena
                         .require_white_noise_declarations()
@@ -1464,6 +1466,11 @@ impl Circuit {
         analysis: &str,
         autonomous: bool,
     ) -> Result<()> {
+        if self.core.resistor_models.values().any(|m| m.kf != 0.) {
+            return Err(error(format!(
+                "{analysis} requires white sources, resistor KF declares 1/f noise"
+            )));
+        }
         if self.has_diode_flicker() {
             return Err(error(format!(
                 "{analysis} does not support diode 1/f flicker noise"
@@ -1527,10 +1534,43 @@ impl Circuit {
         Ok(())
     }
 
+    /// True when the default driven spectrum needs to omit model 1/f terms.
+    pub fn has_model_flicker(&self) -> bool {
+        self.has_diode_flicker()
+            || self.core.resistor_models.values().any(|m| m.kf != 0.)
+            || self.core.devices.iter().any(|d| {
+                d.0.model_flicker() && d.0.noise_capability() == crate::NoiseCapability::Colored
+            })
+            || self
+                .workspace
+                .lock()
+                .unwrap()
+                .native
+                .as_ref()
+                .is_some_and(|native| {
+                    native
+                        .pool
+                        .lock()
+                        .unwrap()
+                        .devices
+                        .iter_mut()
+                        .any(|a| a.noise_capability() == zams_osdi::NoiseCapability::Colored)
+                })
+    }
+
     pub(crate) fn periodic_device_noise(
         &self,
         t: f64,
         bias: &[f64],
+    ) -> Result<Vec<crate::floquet::NoiseSource>> {
+        self.periodic_model_noise(t, bias, true)
+    }
+
+    pub(crate) fn periodic_model_noise(
+        &self,
+        t: f64,
+        bias: &[f64],
+        flicker: bool,
     ) -> Result<Vec<crate::floquet::NoiseSource>> {
         use crate::floquet::{NoiseSource, NoiseSpectrum};
         if self
@@ -1541,7 +1581,16 @@ impl Circuit {
         {
             return Err(error("unknown device noise capability"));
         }
-        let mut sources = self.hb_local_noise(bias)?;
+        if !flicker
+            && self.core.devices.iter().any(|d| {
+                !d.0.model_flicker() && d.0.noise_capability() == crate::NoiseCapability::Colored
+            })
+        {
+            return Err(error(
+                "explicit flicker sources require --flicker or flicker=yes",
+            ));
+        }
+        let mut sources = self.hb_local_noise(bias, flicker)?;
         let workspace = self.workspace.lock().unwrap();
         let Some(native) = &workspace.native else {
             return Ok(sources);
@@ -1581,19 +1630,38 @@ impl Circuit {
                 }
                 continue;
             }
+            if !flicker && arena.noise_capability() == zams_osdi::NoiseCapability::Colored {
+                continue;
+            }
             if let Some(channel) = sample.bsim4_channel {
                 let (p, n, law) = Self::bsim4_flicker(channel);
                 sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
                 continue;
             }
-            if !Self::supports_psp_flicker(recipe, arena)? {
+            let laws = if Self::supports_psp_flicker(recipe, arena)? {
+                Self::psp_flicker(arena, &local)?
+            } else if arena.supports_power_laws() {
+                Self::generic_flicker(sample.power_laws).collect()
+            } else {
                 return Err(error("unsupported colored HB OSDI noise"));
-            }
-            for (p, n, law) in Self::psp_flicker(arena, &local)? {
+            };
+            for (p, n, law) in laws {
                 sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
             }
         }
         Ok(sources)
+    }
+
+    fn generic_flicker(
+        laws: Vec<(u32, u32, f64, f64)>,
+    ) -> impl Iterator<Item = (Node, Node, PowerLaw)> {
+        laws.into_iter().map(|(p, n, pwr, exp)| {
+            (
+                Self::noise_node(p),
+                Self::noise_node(n),
+                PowerLaw { pwr, exp },
+            )
+        })
     }
 
     fn bsim4_flicker(channel: zams_osdi::Bsim4ChannelNoise) -> (Node, Node, PowerLaw) {
@@ -1666,6 +1734,12 @@ impl Circuit {
     ) -> Result<Vec<(Node, Node, f64)>> {
         let mut sources = Vec::new();
         if let Some(laws) = &mut flicker {
+            for (&i, model) in &self.core.resistor_models {
+                if model.kf != 0. {
+                    let (p, n, _) = self.resistor_noise(i);
+                    laws.push((p, n, self.resistor_flicker(i, bias)));
+                }
+            }
             for d in &self.core.diodes {
                 if d.kf != 0. {
                     laws.push((
@@ -1705,13 +1779,17 @@ impl Circuit {
         k: f64,
         history: &mut [f64],
     ) -> Result<f64> {
-        use crate::noise::wiener;
+        use crate::noise::{sqrt_seconds, wiener};
         let Some(seed) = config.noise_seed() else {
             return Ok(0.);
         };
         let (t, end) = (interval.start, interval.end);
-        let charge =
-            |source, density: f64| k * ((0.5 * density).sqrt() * wiener(seed, source, t, end));
+        if !(t >= 0. && end <= (1_u64 << 48) as f64) {
+            return Err(error("Wiener interval outside fixed-point time range"));
+        }
+        let charge = |source, density: f64| {
+            k * ((0.5 * density).sqrt() * sqrt_seconds(wiener(seed, source, t, end)))
+        };
         self.scatter_white_noise(t, x, device_sources, None, history, |i, p| {
             charge(i, p) * config.noise_scale
         })
@@ -1791,6 +1869,8 @@ impl Circuit {
                 {
                     if let Some(channel) = sample.bsim4_channel {
                         laws.push(Self::bsim4_flicker(channel));
+                    } else if !sample.power_laws.is_empty() {
+                        laws.extend(Self::generic_flicker(sample.power_laws));
                     } else {
                         let local: Vec<_> = arena
                             .scatter()
@@ -5815,6 +5895,35 @@ impl Circuit {
             return None;
         }
         Some(f(native, &arenas))
+    }
+
+    // A taped run must see fresh device stamps. Build a private arena so
+    // changing adapter policy cannot alter a sibling simulation.
+    pub(crate) fn disable_adjoint_bypass(&mut self) -> Result<()> {
+        if self.core.recipes.is_empty()
+            || (!self
+                .core
+                .recipes
+                .iter()
+                .any(|(r, _)| r.bypass || r.experimental_anchor)
+                && !self.has_adapter_bypass()
+                && !self.core.large_limiter_bank())
+        {
+            return Ok(());
+        }
+        let mut exact = self.clone();
+        let core = Arc::make_mut(&mut exact.core);
+        core.affine_probe_limits = Some((0., 0.));
+        for (recipe, _) in Arc::make_mut(&mut core.recipes) {
+            recipe.bypass = false;
+            recipe.experimental_anchor = false;
+        }
+        exact = exact.worker_without_probes(&[])?;
+        if let Some(native) = &exact.workspace.lock().unwrap().native {
+            native.pool.lock().unwrap().bsim4_preset = 0;
+        }
+        *self = exact;
+        Ok(())
     }
 
     pub(crate) fn has_adapter_bypass(&self) -> bool {
@@ -10236,7 +10345,10 @@ mod tests {
         c.add_white_noise(&config, 0.0..end, &c.initial(), &sources, 1., &mut history)?;
         // Adding and subtracting the shorted source would round away the 1.
         assert_eq!(history[p.0], 1.);
-        assert_eq!(history[out.0], crate::noise::wiener(7, 2, 0., end));
+        assert_eq!(
+            history[out.0],
+            crate::noise::sqrt_seconds(crate::noise::wiener(7, 2, 0., end))
+        );
         Ok(())
     }
 
@@ -10259,7 +10371,8 @@ mod tests {
         let density = c.switch_noise(1, &c.switches[1]).2;
         assert_eq!(
             history[out.0],
-            (0.5 * density).sqrt() * crate::noise::wiener(7, 2, 0., end)
+            (0.5 * density).sqrt()
+                * crate::noise::sqrt_seconds(crate::noise::wiener(7, 2, 0., end))
         );
         Ok(())
     }

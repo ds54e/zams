@@ -37,6 +37,7 @@ pub enum BehaviorKind {
     Charge,
     Flux,
     Resistance {
+        noise: Option<zams_solve::ResistorNoise>,
         kelvin: f64,
     },
 }
@@ -887,7 +888,7 @@ pub fn stamp(
                 })?;
                 let mut fingerprint =
                     zams_solve::fnv1a(zams_solve::FNV_OFFSET, format!("B:{expr:?}").as_bytes());
-                let resistor = if let BehaviorKind::Resistance { kelvin } = kind {
+                let resistor = if let BehaviorKind::Resistance { kelvin, noise } = kind {
                     fingerprint = zams_solve::fnv1a(fingerprint, b"resistor");
                     fingerprint = zams_solve::fnv1a(fingerprint, &kelvin.to_le_bytes());
                     // The solver's device noise callback receives only the local
@@ -897,7 +898,11 @@ pub fn stamp(
                         nodes.push(b.aux_unknown());
                         nodes.len() - 1
                     });
+                    if let Some(m) = noise {
+                        fingerprint = zams_solve::fnv1a(fingerprint, format!("{m:?}").as_bytes());
+                    }
                     Some(PhysicalResistor {
+                        noise: *noise,
                         resistance_row,
                         kelvin: *kelvin,
                     })
@@ -1024,6 +1029,7 @@ impl DeviceEval for PeriodicContact {
 }
 
 struct PhysicalResistor {
+    noise: Option<zams_solve::ResistorNoise>,
     resistance_row: Option<usize>,
     kelvin: f64,
 }
@@ -1188,13 +1194,49 @@ impl DeviceEval for Behavior {
     }
 
     fn noise_capability(&self) -> zams_solve::NoiseCapability {
-        zams_solve::NoiseCapability::WhiteOnly
+        if self
+            .resistor
+            .as_ref()
+            .and_then(|r| r.noise)
+            .is_some_and(|m| m.kf != 0.)
+        {
+            zams_solve::NoiseCapability::Colored
+        } else {
+            zams_solve::NoiseCapability::WhiteOnly
+        }
+    }
+
+    fn model_flicker(&self) -> bool {
+        self.resistor.is_some()
+    }
+
+    fn flicker_noise_sources(
+        &self,
+        bias: &[f64],
+    ) -> zams_solve::Result<Vec<(Node, Node, zams_solve::PowerLaw)>> {
+        let Some(r) = &self.resistor else {
+            return Ok(Vec::new());
+        };
+        let Some(model) = r.noise.filter(|m| m.kf != 0.) else {
+            return Ok(Vec::new());
+        };
+        let resistance = r
+            .resistance_row
+            .map_or_else(|| self.expr.value(bias, 0.), |row| bias[row]);
+        Ok(vec![(
+            self.nodes[0],
+            self.nodes[1],
+            model.flicker((bias[0] - bias[1]) / resistance),
+        )])
     }
 
     fn white_noise_sources(&self, bias: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
         let Some(resistor) = &self.resistor else {
             return Ok(Vec::new());
         };
+        if resistor.noise.is_some_and(|m| !m.enabled) {
+            return Ok(Vec::new());
+        }
         let r = match resistor.resistance_row {
             Some(row) => bias[row],
             None => self.expr.value(bias, 0.), // time-invariant law

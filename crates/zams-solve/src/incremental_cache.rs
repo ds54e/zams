@@ -235,6 +235,12 @@ fn encode_config(c: &Config, w: &mut Encoder) {
     ] {
         w.flag(flag);
     }
+    if c.reduced_newton {
+        w.word(crate::circuit::PASSIVE_BORDER_TAG);
+    }
+    if c.sqrt2_ladder() {
+        w.word(u64::from_le_bytes(*b"SQRT2GR1"));
+    }
     w.floats(&[
         c.max_step,
         c.min_step,

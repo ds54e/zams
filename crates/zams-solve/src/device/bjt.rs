@@ -88,6 +88,7 @@ pub struct BjtModel {
     mjs: f64,
     fc: f64,
     tf: f64,
+    ptf: f64,
     tr: f64,
 }
 
@@ -154,6 +155,7 @@ impl Default for BjtModel {
             mjs: 0.,
             fc: 0.5,
             tf: 0.,
+            ptf: 0.,
             tr: 0.,
         }
     }
@@ -258,7 +260,8 @@ impl BjtModel {
             "tbf2" => &mut self.tbf.get_or_insert([0.; 2])[1],
             "tbr1" => &mut self.tbr.get_or_insert([0.; 2])[0],
             "tbr2" => &mut self.tbr.get_or_insert([0.; 2])[1],
-            "ptf" | "cbep" | "cbcp" | "ccsp" if value == 0. => return Ok(()),
+            "ptf" => &mut self.ptf,
+            "cbep" | "cbcp" | "ccsp" if value == 0. => return Ok(()),
             "nkf" => &mut self.nkf,
             "iss" => &mut self.iss,
             "ns" => &mut self.ns,
@@ -305,7 +308,7 @@ impl BjtModel {
             "fc" if value >= 1. => return Err(error("BJT fc must be less than one")),
             _ if signed => value,
             "rb" | "rc" | "re" | "irb" | "eg" | "ise" | "isc" | "cje" | "cjc" | "cjs" | "mje"
-            | "mjc" | "mjs" | "fc" | "tf" | "tr" => value,
+            | "mjc" | "mjs" | "fc" | "tf" | "ptf" | "tr" => value,
             _ if value == 0. => return Err(error(format!("BJT {name} must be positive"))),
             _ => value,
         };
@@ -362,6 +365,9 @@ impl Bjt {
         mut allocate: impl FnMut() -> Node,
     ) -> Result<Self> {
         model.check_base_resistance()?;
+        if !(model.tf * model.ptf.to_radians()).is_finite() {
+            return Err(error("non-finite BJT TF * PTF excess delay"));
+        }
         super::positive_parameter("BJT", "area", area)?;
         let vt = kelvin * (1.380649e-23 / 1.602176634e-19);
         if [model.nf, model.nr, model.ne, model.nc].iter().any(|n| {
@@ -702,6 +708,20 @@ impl Bjt {
         )
     }
 
+    pub(crate) fn excess_delay(&self) -> f64 {
+        self.model.tf * self.model.ptf.to_radians()
+    }
+
+    // SPICE delays gm + go, the intrinsic collector derivative with
+    // respect to Vbe at fixed Vbc. Exclude all series and base currents.
+    pub(crate) fn excess_stamp(&self, bias: &[f64]) -> [(Node, Node, f64); 4] {
+        let mut stamp = LocalStamp::default();
+        self.stamp_intrinsic(bias, &mut stamp);
+        let gain = -stamp.jf[2] * self.multiplier;
+        let (c, b, e) = (self.nodes[0], self.nodes[1], self.nodes[2]);
+        [(c, b, gain), (c, e, -gain), (e, b, -gain), (e, e, gain)]
+    }
+
     pub(crate) fn white_noise(&self, bias: &[f64]) -> Vec<(Node, Node, f64)> {
         let mut stamp = LocalStamp::default();
         let (rb, _, _) = self.stamp_intrinsic(bias, &mut stamp);
@@ -852,6 +872,10 @@ impl DeviceEval for Bjt {
             m.isc,
             m.nc,
         ]);
+        if self.excess_delay() != 0. {
+            h.bytes(b"PTF");
+            h.numbers(&[m.ptf]);
+        }
         if self.multiplier != 1. {
             h.bytes(b"parallel");
             h.numbers(&[self.multiplier]);
@@ -883,6 +907,17 @@ impl DeviceEval for Bjt {
 
     fn check_sensitivity(&self) -> Result<()> {
         Err(error("BJT parameter sensitivity is unsupported"))
+    }
+
+    fn check_ac_sensitivity(&self) -> Result<()> {
+        // The bias gradient omits the excess-phase stamp, and the STB
+        // frequency derivative omits its delay.
+        if self.model.ptf != 0. {
+            return Err(error(
+                "AC, noise and STB sensitivity and mismatch do not support nonzero BJT PTF",
+            ));
+        }
+        Ok(())
     }
 
     fn white_noise_sources(&self, bias: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
@@ -1008,6 +1043,32 @@ mod tests {
         let scale: f64 = out.q.iter().map(|q| q.abs()).sum();
         assert!(out.q.iter().sum::<f64>().abs() <= 4. * f64::EPSILON * scale);
         Ok(out)
+    }
+
+    #[test]
+    fn excess_phase_delays_transport_only() -> Result<()> {
+        let model = BjtModel {
+            tf: 20e-12,
+            ptf: 30.,
+            bf: 5.,
+            ..Default::default()
+        };
+        let bjt = Bjt::new(
+            BjtType::Npn,
+            [Node(0), Node(1), Node(2), Node(3)],
+            model,
+            300.15,
+        )?
+        .parallel(3.)?;
+        let [(c, b, g), (_, e, neg), (_, _, neg2), (_, _, g2)] =
+            bjt.excess_stamp(&[1., 0.6, 0., 0.]);
+        assert_eq!((c, b, e), (Node(0), Node(1), Node(2)));
+        let (isat, vt) = bjt.transport_parameters()[0];
+        let expected = 3. * isat * (0.6 / vt).exp() / vt;
+        assert!((g / expected - 1.).abs() < 1e-13);
+        assert_eq!([neg, neg2, g2], [-g, -g, g]);
+        assert!((bjt.excess_delay() - 20e-12 * std::f64::consts::PI / 6.).abs() < 1e-26);
+        Ok(())
     }
 
     #[test]

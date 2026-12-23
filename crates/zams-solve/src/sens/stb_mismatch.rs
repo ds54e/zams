@@ -51,6 +51,7 @@ impl Circuit {
         correlation: Option<&[Vec<f64>]>,
         backend: &Backend,
     ) -> Result<StbMismatch> {
+        self.check_ac_sensitivity_devices()?;
         if frequencies.is_empty() || frequencies.windows(2).any(|w| w[0] >= w[1]) {
             return Err(error("STB mismatch requires an increasing frequency grid"));
         }

@@ -913,6 +913,10 @@ pub(super) fn run(
         return hbmatch::report(deck, &c, readout.probe, grid, draws, table);
     }
     if let Some(grid) = frequencies {
+        // With no analytic axes the CLI uses ordinary sweeps directly.
+        if draws.parameters.is_empty() {
+            c.check_ac_sensitivity_devices()?;
+        }
         c.set_osdi_workers(workers);
         if command == "stbmatch" {
             return acmatch::stability(&c, readout.probe, &grid, draws, workers, table);

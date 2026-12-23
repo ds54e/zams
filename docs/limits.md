@@ -18,7 +18,7 @@
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
-Zams v0.16.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
+Zams v0.17.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
 The [startup tests](../crates/zams-solve/tests/v0160_ic_osdi_jump.rs) cover
 loaded and capless rings, coupled nodes and latches. If a jump needs local
@@ -38,6 +38,25 @@ The CLI checks sweep sizes before allocating the corresponding grids.
 - The `.tran` limit is `100_000_000` points, measured as stop time divided
   by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
   The CLI rejects `.tran 1p 200u` before simulation.
+
+## Large real LU solves
+
+At 100,000 unknowns, `linear::Backend::Auto` begins looking for independent
+blocks and shared rails. It uses the declared pattern, including zero slots.
+The worker count changes which blocks run together. Schur updates always
+follow block order. Smaller systems keep their previous ordering.
+
+Automatic partitioning allows up to 32 stored entries per unknown on average,
+1,024 border unknowns, 256 MiB of response values and 2,097,152 potential
+interface entries across blocks. A failed interior pivot or an oversized
+partition routes the solve to the ordinary direct path. Large sparse direct
+factors cap fill at 64 entries per unknown through 250,000 unknowns and
+96 above that. Exceeding the cap returns a storage budget error.
+
+For repeated right hand sides, `linear::LinearLu::factor` binds a factor to
+an immutable matrix. Its `solve` and `solve_transpose` methods accept vectors
+in the original order. `PassiveSchur::solve_transpose` takes the integration
+coefficient and the full boundary-first right hand side.
 
 ## TICER verification
 
@@ -85,10 +104,9 @@ charge projection fails after biasing, Zams retries once from the original
 state and names the affected instances. Four-terminal VBIC can require this
 fallback. Errors on the retry propagate. A restart retains the saved state.
 
-The API's transient adjoint treats the `uic` starting bias as fixed. It does
-not differentiate through the C-3 local bias solve, so sensitivities can
-omit a model parameter's effect on the initial state. The CLI rejects
-`uic` with transient sensitivity.
+Both full-tape and checkpointed transient adjoints reject `uic` startup
+at time zero. The initial charge projection can depend on the parameters
+being differentiated. The CLI also rejects `uic` with transient sensitivity.
 
 - **Backward Euler with switches.** Some voltage-controlled switch decks
   still fail to converge with `--method be`, with TRAL enabled or disabled.
@@ -158,7 +176,7 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 
 - [Analog checkpoints](netlists.md#incremental-ams) bind solver settings and startup history. Regenerate older MX checkpoints for exact continuation. Keep charge tolerance fixed.
 - [Coupled reuse](cosim.md#reuse-a-coupled-boundary) restores one prefix and replays digital exchanges from zero. Edits to sources or pins invalidate reuse. Use `--verify-cold` to compare with a fresh run.
-- [Transient sensitivities](analyses.md#checkpointed-transient-sensitivity) require a smooth fixed grid and a terminal voltage referenced to ground. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
+- CLI [transient sensitivities](sensitivity.md#checkpointed-transient-sensitivity) require a smooth fixed grid and a terminal voltage referenced to ground. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
 
 ## Choosing a model or analysis
 
@@ -181,19 +199,34 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
   Transient `absdelay` uses linear interpolation of accepted samples and
   schedules their delayed arrivals. Time-dependent inputs still need a
   suitable step bound or an explicit source edge to resolve changes.
-  DC uses the steady-state value. AC, noise sweeps, XF, PZ and harmonic
-  balance reject OSDI models that declare `absdelay` because their delay
-  phase is unsupported.
+  DC uses the steady-state value. AC and noise sweeps use the exact
+  `exp(-jωτ)` phase for each delay evaluated at the operating point.
+  XF, PZ, STB, SP, sensitivities, harmonic balance and PSS reject OSDI
+  models that declare `absdelay`.
   Some compilers omit lifecycle flags. Zams records source scan results in
   a digest-bound `.osdi.lifecycle` sidecar for compiled VA. The scan cannot
   resolve arbitrary macros or includes. `pdk inspect` reports `lifecycle unknown`
   for inconclusive scans and prebuilt libraries without provenance. These
   libraries can load and may execute unreported hooks during qualification
   or Newton trials. Use only trusted models with independently verified behavior.
-- Periodic noise defaults to white sources. Enable flicker noise with
-  `flicker=yes` on `.pnoise` or `.hbnoise`. For a LAPLACE pole at the
-  origin, provide feedback that yields a regular DC operating point. Lossy
-  coupled lines need a common modal basis for transient analysis.
+- With `flicker=yes`, clocked transient noise and periodic spectra accept
+  generic OSDI instances whose sources all declare KCL flicker currents
+  with finite power and `0 <= exponent < 2` through `load_noise_params`.
+  Mixed and table descriptors need model-specific support. The pinned
+  PSP103 and BSIM4 paths retain their existing source order.
+- Driven periodic noise totals default to white sources. Zams warns when
+  excluding model flicker. Use `--flicker` or `flicker=yes` on `.pnoise` or
+  `.hbnoise` to include it. With model flicker, HB supports totals only.
+  Explicit typed flicker sources and autonomous phase spectra with flicker
+  require opt-in. Noise gradients with resistor flicker are unsupported.
+- For a LAPLACE pole at the origin, provide feedback for a regular DC
+  operating point. Lossy coupled lines need a common modal basis for
+  transient analysis.
+- Autonomous PSS shooting verifies the orbit on a second mesh with twice
+  as many intervals. The separate autonomous HB Floquet check limits storage
+  for sparse charge maps on each refined mesh to 256 MiB. If it reports
+  `autonomous Floquet refined mesh memory limit`, simplify the circuit
+  before retrying the phase-noise analysis.
 - For periodic RF, OSDI 0.5, or checkpointed sensitivity workflows, check convergence
   against a simpler reference. Halve the maximum time step or increase the
   harmonic count and compare the quantity you intend to report.
@@ -242,3 +275,39 @@ dependencies.
   checkout on Windows, check out with LF line endings
   (`git config --global core.autocrlf false`) so SHA-256 digests match the
   published Unix files byte for byte.
+
+## Measured channels and statistical eyes
+
+- Nport transient source bandwidth must fit inside the measured band.
+  A smaller integration step cannot supply missing high-frequency data.
+  Resolve flight times with less than half a cycle between adjacent
+  samples and include DC or enough low-frequency data to extrapolate it.
+- For delayed rational nports and unequal reflection paths the simulator
+  lands on source arrivals and limits the step to one sixteenth of the
+  shortest positive PULSE or PWL interval. The delay history stores cell
+  waves weighted one third at the start and two thirds at the end.
+  Supplied energy uses those same weights before squaring each wave.
+  Regenerate checkpoints made with the earlier endpoint history.
+- A finite-band test can reject inconsistent data but cannot establish
+  causality outside the file. A subtracted Kramers–Kronig check on the
+  original samples accounts for both missing tails. It needs at least
+  six samples. `nport_noncausal` indicates inconsistent phase.
+  `nport_fit_residual` indicates excessive fit error. If both checks
+  fail on unclipped samples, phase takes precedence when the inconsistency
+  persists on every other frequency sample.
+  For clipped data, `clip_distance` gives the largest Frobenius distance
+  from a raw matrix to its projection. Broad clipping can make a causal
+  fit impossible.
+- Dispersive scalar line fits start at two cycles per flight and are
+  refitted and verified for faster sources. Nonmodal coupled transients
+  use 32 lumped loss blocks separated by lossless modal flights.
+  To limit interpolation error across the cascade, the solver caps the
+  step at 1/128 of the shortest source transition. For sampled PWL data
+  it estimates the transition time from the signal swing divided by
+  the maximum slew rate. Check convergence against the distributed AC
+  response for electrically long traces.
+- Statistical eyes use a fixed clock, 2048 voltage intervals and at least
+  68 complete UIs in a single run. The phase grid holds up to 32 million
+  samples. Added jitter must satisfy `6 RJ + DJ/2 <= UI/2`. Gaussian
+  tails are truncated at six standard deviations. The estimated tails
+  depend on the transitions present in the input recording.

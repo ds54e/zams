@@ -121,6 +121,7 @@ fn touchstone_networks() {
         reject(i, &s, || {
             touchstone::Cache::default().bind(
                 touchstone::Instance {
+                    clip: false,
                     name: "y1".into(),
                     pins: vec!["p".into(); 2 * n],
                     file: path.clone(),

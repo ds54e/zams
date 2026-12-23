@@ -378,26 +378,22 @@ impl Controller {
             return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
+        // A legacy declaration has no banner. Never downgrade an explicit
+        // but unsupported protocol advertisement to that legacy default.
+        let prefix = super::io::PROTOCOL_V2.trim_end_matches(char::is_numeric);
+        let advertised = declaration
+            .trim_start()
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("//"))
+            .map(str::trim)
+            .filter(|line| line.starts_with(prefix))
+            .map(|line| digital::RunnerProtocol::parse(line.as_bytes()))
+            .transpose()
+            .map_err(|e| format!("{} --emit-ports: {e}", self.program.display()))?;
         if discover {
-            // Legacy runners omit the banner. An explicit unknown version
-            // must fail just as it would on the standalone protocol probe.
-            let prefix = super::io::PROTOCOL_V2.trim_end_matches(char::is_numeric);
-            let banner = declaration
-                .lines()
-                .next()
-                .and_then(|line| line.trim_start().strip_prefix("//"))
-                .map(str::trim)
-                .filter(|line| line.starts_with(prefix));
-            let version = match banner {
-                Some(v) => digital::RunnerProtocol::parse(v.as_bytes()).ok_or_else(|| {
-                    format!(
-                        "runner protocol mismatch from {}: {v:?}",
-                        self.program.display()
-                    )
-                })?,
-                None => digital::RunnerProtocol::V1,
-            };
-            self.default.get_or_init(|| version);
+            self.default
+                .get_or_init(|| advertised.unwrap_or(digital::RunnerProtocol::V1));
         }
         Ok(declaration)
     }

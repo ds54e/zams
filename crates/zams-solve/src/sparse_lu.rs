@@ -17,7 +17,7 @@ mod panel;
 mod solve_plan;
 mod triplets;
 pub use helix::HelixLu;
-pub(crate) use helix::{JacobianChanges, PackedPlan, Symbolic};
+pub(crate) use helix::{storage_slots, JacobianChanges, PackedPlan, Symbolic};
 pub(crate) use solve_plan::Reach;
 use std::fmt::Write;
 use std::ops::Range;
@@ -966,6 +966,7 @@ struct GpSymbolic {
 }
 
 pub struct GilbertPeierls<T> {
+    fill_limit: usize,
     symbolic: Arc<GpSymbolic>,
     values: Vec<T>,
     // row_perm[pivot column] -> matched row coordinate
@@ -1216,6 +1217,11 @@ impl<T: Scalar> GilbertPeierls<T> {
                     write!(message, "{reason} at ordered column {k}").unwrap();
                     return Err(error(message));
                 }
+            }
+            if self.l.entries.len() + self.u.entries.len() + self.symbolic.ordered.n
+                > self.fill_limit
+            {
+                return Err(error("pivoted LU fill exceeds storage budget"));
             }
         }
         self.finish_factor(ratio);
@@ -1899,6 +1905,7 @@ impl<T: Scalar> GilbertPeierls<T> {
     fn from_symbolic(symbolic: Arc<GpSymbolic>) -> Result<Self> {
         let n = symbolic.ordered.n;
         Ok(Self {
+            fill_limit: usize::MAX,
             values: vec![T::default(); symbolic.scatter.len()],
             l: Columns::new(n, symbolic.l_capacity)?,
             u: Columns::new(n, symbolic.u_capacity)?,

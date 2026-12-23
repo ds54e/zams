@@ -678,7 +678,11 @@ impl BatchPlan {
         mut vm: Option<&mut control_vm::State>,
     ) -> Result<()> {
         self.failure = Failure::Deck;
+        if let Some(state) = &mut vm {
+            state.begin_step();
+        }
         let scoped = self.steps[i].spectre.take();
+        let spice = scoped.is_none() && self.cards.spectre.is_empty();
         let step = &self.steps[i];
         let kind = step.analysis;
         let analysis = if kind == Analysis::Op {
@@ -707,6 +711,9 @@ impl BatchPlan {
                 .map(|(_, l)| l.clone())
                 .collect();
         }
+        if spice {
+            self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
+        }
         if let Some(state) = &vm {
             state.configure(&mut self.cards)?;
         }
@@ -718,6 +725,17 @@ impl BatchPlan {
             crate::analysis::rebuild_grid(&mut self.cards)?
         } else {
             None
+        };
+        let kind = if kind == Analysis::Dc
+            && self
+                .cards
+                .rows
+                .as_ref()
+                .is_some_and(|rows| rows.standalone_dc_table)
+        {
+            Analysis::Op
+        } else {
+            kind
         };
         let mut plan = DeckPlan::new(&self.cards, &self.flags, None)?;
         plan.saves = self.cards.saves_for(kind.name());
@@ -1402,7 +1420,7 @@ impl Plot {
     fn axes(&self) -> &'static [&'static str] {
         match self.analysis {
             RawAnalysis::Op | RawAnalysis::Tf | RawAnalysis::Sens(false) => &[],
-            RawAnalysis::Dc(_, Some(_)) => &["source_value", "outer_value"],
+            RawAnalysis::Dc(_, Some(_)) => &["outer_value", "inner_value"],
             RawAnalysis::Dc(_, None) => &["source_value"],
             RawAnalysis::Ac
             | RawAnalysis::Sp(_)
@@ -1442,6 +1460,10 @@ impl Plot {
                     Sample::Real(v) => values.push(v),
                     Sample::Complex(re, im) => values.extend([re, im]),
                 }
+            }
+            // RAW and control vectors keep the fast axis as their scale.
+            if matches!(self.analysis, RawAnalysis::Dc(_, Some(_))) && self.kind != FileKind::Data {
+                values.swap(0, 1);
             }
             emit(&values)?;
         }

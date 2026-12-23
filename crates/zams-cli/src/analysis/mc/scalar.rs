@@ -9,7 +9,8 @@ pub(in crate::analysis) struct ScalarRequest<'a> {
     probes: Vec<Probe>,
     stb_field: usize,
     hb: Option<hbmatch::Grid>,
-    pub(in crate::analysis) dc_row: Option<crate::front::DcRow<'a>>,
+    pub(super) dc_row: Option<crate::front::DcRow<'a>>,
+    pub(super) rebuilt: Option<(&'a DeckPlan<'a>, &'a str, std::ops::Range<usize>)>,
 }
 
 impl<'a> ScalarRequest<'a> {
@@ -94,6 +95,7 @@ impl<'a> ScalarRequest<'a> {
             stb_field,
             hb,
             dc_row: None,
+            rebuilt: None,
         })
     }
 
@@ -121,6 +123,18 @@ impl<'a> ScalarRequest<'a> {
                     .map(|m| m.name.clone()),
             )
             .collect()
+    }
+
+    pub(in crate::analysis) fn dc_grid(
+        &mut self,
+        plan: &'a DeckPlan<'a>,
+        index: usize,
+    ) -> Result<()> {
+        self.dc_row = plan.template.dc_row(index)?;
+        if let Some((axis, range)) = plan.template.dc_curve(index)? {
+            self.rebuilt = Some((plan, axis, range));
+        }
+        Ok(())
     }
 
     pub(in crate::analysis) fn bind<'d>(
@@ -155,8 +169,40 @@ impl<'a> ScalarRequest<'a> {
             c.set_osdi_workers(1);
             return grid.sample(deck, &c, &nodes, counters.as_mut());
         }
-        let resistances = deck.resistances(&c)?;
         let mut probes = vec![None; nodes.len()];
+        if let Some((plan, axis, range)) = &self.rebuilt {
+            let cache = crate::deck::ModelCache::default();
+            // Keep one draw across the curve. Rebind node indices at each
+            // point because temperature guards can change device order.
+            let mut sample = |point: &LoadedDeck, c: &mut Circuit, nodes: &[Node]| -> Result<()> {
+                let bias = bias.map(|(name, value)| point.source_bias(name, value));
+                let x = counted_dc(c, counters, |c| {
+                    point.resistances(c)?.operating_point(c, 0., None, bias)
+                })?;
+                let at = point.coordinates[*axis];
+                for m in &mut measures {
+                    m.sample_rebuilt(c, at, &x)?;
+                }
+                for (v, &node) in probes.iter_mut().zip(nodes) {
+                    *v = Some(voltage(&x, node));
+                }
+                Ok(())
+            };
+            sample(deck, &mut c, &nodes)?;
+            for index in range.clone().skip(1) {
+                let point = plan.point_for_run(index, run, &cache)?;
+                if point.inputs != deck.inputs || point.libraries != deck.libraries {
+                    return Err("DC sweep changed input dependencies".into());
+                }
+                let mut circuit = point.circuit()?;
+                circuit.set_osdi_workers(1);
+                let nodes = point.resolve_probes(&self.probes, &circuit)?;
+                sample(&point, &mut circuit, &nodes)?;
+            }
+            probes.extend(measures.iter().map(Reading::value));
+            return Ok(probes);
+        }
+        let resistances = deck.resistances(&c)?;
         match self.analysis {
             "tran" => {
                 let (_, stop) = deck.tran.ok_or("missing .tran")?;

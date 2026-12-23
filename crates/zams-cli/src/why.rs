@@ -12,6 +12,9 @@ type Flags = std::collections::BTreeMap<String, String>;
 type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
 
 const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+       zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
+  --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
+              a limit such as 'vm(out) >= 0.9'. Uses the same wire options as sens --spef.
 Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
@@ -34,6 +37,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| crate::help::is_help(a)) {
         println!("{HELP}");
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--spec") {
+        return crate::analysis::wire::run(args);
     }
     if args.iter().any(|a| a == "--json") || args.windows(2).any(|p| p == ["--format", "json"]) {
         return report::run(args);
@@ -238,13 +244,10 @@ Vhot in 0 2
     Ok(())
 }
 
-// Temperature changes device stamps and parameter bindings. Schedule a fresh
-// deck point for each temperature, leaving any source axis for the DC solver.
-fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result<Option<usize>> {
+// Re-attach each selected sweep separately so a later card cannot mask
+// an earlier failure. Deferred includes still supply their device cards.
+fn remove_dc(cards: &mut crate::cards::Cards) {
     use crate::cards::split;
-    let Some(mut line) = crate::front::selected_dc_for_temperature(cards, seed)? else {
-        return Ok(None);
-    };
     // Replace only top-level analyses, including those inside guards. Keep
     // the original guards and declarations in place for point elaboration.
     let mut depth = 0usize;
@@ -258,16 +261,31 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
         }
         depth != 0 || !cmd.eq_ignore_ascii_case(".dc")
     });
-    let original_len = cards.lines.len();
+}
+
+// Temperature and resistance change device stamps. Rebuild each point,
+// keeping any independent source axis on the solver.
+fn lower_dc(
+    cards: &mut crate::cards::Cards,
+    mut line: zams_solve::SpiceLine,
+) -> Result<Option<String>> {
+    use crate::cards::split;
     let args = split(&line.text).1;
     let (source, rest) = split(args);
     let list = split(rest).0.eq_ignore_ascii_case("list");
     let fields = crate::front::tokens(args)?;
+    if source.starts_with(['r', 'R']) && (list || fields.len() == 4) {
+        let name = source.to_ascii_lowercase();
+        cards.dc_resistor = Some(name.clone());
+        line.text = format!(".step {args}");
+        cards.lines.push(line);
+        return Ok(Some(name));
+    }
     let (temp, other) = if source.eq_ignore_ascii_case("temp") {
         if list || fields.len() != 8 {
             line.text = format!(".step {args}");
             cards.lines.push(line);
-            return Ok(Some(original_len));
+            return Ok(Some("temp".into()));
         }
         if fields[4].eq_ignore_ascii_case("temp") {
             return Err(crate::front::located(&line, "duplicate .dc temperature axis").into());
@@ -285,7 +303,7 @@ fn lower_temperature_sweep(cards: &mut crate::cards::Cards, seed: u64) -> Result
     });
     line.text = format!(".dc {}", other.join(" "));
     cards.lines.push(line);
-    Ok(Some(original_len))
+    Ok(Some("temp".into()))
 }
 
 #[derive(Clone, Copy)]

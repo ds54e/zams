@@ -68,7 +68,7 @@ fn settings_and_mid_cell_resume_are_bit_exact() {
 fn replay(bench: &Bench, deck: &str, flags: &[&str]) {
     let run = |args: &[&str]| bench.output(deck, "sim", &[flags, args].concat());
     let mut reference = None;
-    for workers in ["1", "20"] {
+    for workers in ["1", "4", "20"] {
         let cold = run(&[
             "--threads",
             workers,
@@ -611,4 +611,208 @@ fn one_resistor_draw_per_print_interval_at_the_noise_clock() {
         let suffix = run("{50*1n}", workers, &["--restore", "state"]);
         assert!(suffix.lines().skip(1).eq(reference.lines().skip(1025)));
     }
+}
+
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+use zams_solve::{CircuitBuilder, Config, Method, Simulator, GROUND};
+
+// Binary cell edges keep the comparison independent of decimal print rounding.
+const CELL: f64 = 1. / (1_u64 << 32) as f64;
+const RES: f64 = 1024.;
+const CAP: f64 = 4. * CELL / RES;
+const KT: f64 = 1.380649e-23 * 300.15;
+
+fn clock_trace(
+    alpha: Option<f64>,
+    cells: usize,
+    cuts: usize,
+    workers: usize,
+) -> zams_solve::Result<Vec<f64>> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    if let Some(alpha) = alpha {
+        let path = native::build_dir().join("law.osdi");
+        native::compile(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../zams-solve/tests/support/clock_noise.c"),
+            &path,
+            &["-DVERSION_04", &format!("-DPOWER_ALPHA={alpha}")],
+        );
+        // SAFETY: the test just compiled the checked-in analytic resistor.
+        unsafe {
+            b.load_osdi_library(&path)?;
+        }
+        b.add_osdi_instance("clock_resistor", &[], &[], &[], &[out, GROUND], 27.)?;
+    } else {
+        b.resistor(out, GROUND, RES);
+        b.capacitor(out, GROUND, CAP);
+    }
+    let h = CELL / cuts as f64;
+    let mut sim = Simulator::new(
+        b.build()?,
+        Config {
+            initial_step: h,
+            max_step: h,
+            adaptive: false,
+            method: Method::TrBdf2,
+            white_noise_seed: Some(5461),
+            noise_fmax: Some(0.5 / CELL),
+            osdi_workers: workers,
+            ..Config::default()
+        },
+        vec![],
+        true,
+    )?;
+    sim.advance(CELL / 2.)?;
+    let snapshot = sim.snapshot()?;
+    sim.advance(2. * CELL)?;
+    let expected = sim.voltage(out).to_bits();
+    sim.restore(&snapshot)?;
+    sim.advance(2. * CELL)?;
+    assert_eq!(expected, sim.voltage(out).to_bits());
+    let mut rows = Vec::with_capacity(cells);
+    for i in 0..cells + 128 {
+        sim.advance((i + 3) as f64 * CELL)?;
+        if i >= 128 {
+            rows.push(sim.voltage(out));
+        }
+    }
+    Ok(rows)
+}
+
+fn replay_workers(alpha: Option<f64>, cuts: usize, serial: &[f64]) {
+    for threads in [4, 20] {
+        let other = clock_trace(alpha, serial.len(), cuts, threads).unwrap();
+        assert!(serial
+            .iter()
+            .zip(other)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+fn white_samples() -> &'static [f64] {
+    static DATA: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| clock_trace(None, 512 * 1024, 1, 1).unwrap())
+}
+
+#[test]
+fn ktc_2pct() {
+    let v = white_samples();
+    replay_workers(None, 1, v);
+    let variance = v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64;
+    let ratio = variance * CAP / KT;
+    assert!((ratio - 1.).abs() <= 0.02, "kT/C ratio {ratio}");
+}
+
+// Mean of individually normalized Hann periodograms, sampled across a band.
+fn spectral_ratio(
+    v: &[f64],
+    n: usize,
+    bins: impl Iterator<Item = usize>,
+    reference: impl Fn(f64) -> f64,
+) -> f64 {
+    let mut sum = 0.;
+    let mut count = 0;
+    for k in bins {
+        let kernel: Vec<_> = (0..n)
+            .map(|i| {
+                let angle = 2. * PI * i as f64 / n as f64;
+                let (s, c) = (angle * k as f64).sin_cos();
+                super::Z::new(c, -s) * (0.5 - 0.5 * angle.cos())
+            })
+            .collect();
+        let hz = k as f64 / (n as f64 * CELL);
+        for window in v.chunks_exact(n) {
+            let mut z = super::Z::default();
+            for (&x, &w) in window.iter().zip(&kernel) {
+                z += w * x;
+            }
+            sum += z.abs().powi(2) * 2. * CELL / (0.375 * n as f64 * reference(hz));
+            count += 1;
+        }
+    }
+    assert!(count >= 1600);
+    sum / count as f64
+}
+
+fn white_ratio(v: &[f64]) -> f64 {
+    spectral_ratio(v, 1024, 3..35, |hz| {
+        4. * KT * RES / (1. + (2. * PI * hz * RES * CAP).powi(2))
+    })
+}
+#[test]
+fn psd_half_db() {
+    let db = 10. * white_ratio(white_samples()).log10();
+    assert!(db.abs() <= 0.5, "{db} dB");
+}
+#[test]
+fn forced_10x_cuts_below_0p1_db() {
+    let paired = &white_samples()[..64 * 1024];
+    let fine = clock_trace(None, paired.len(), 10, 1).unwrap();
+    replay_workers(None, 10, &fine);
+    let db = 10. * (white_ratio(&fine) / white_ratio(paired)).log10();
+    assert!(db.abs() < 0.1, "{db} dB");
+}
+fn power_law(alpha: f64) {
+    let n = 16384;
+    let v = clock_trace(Some(alpha), n * 96, 1, 1).unwrap();
+    replay_workers(Some(alpha), 1, &v);
+    // The resistor is algebraic. Subdivision cannot change even the
+    // last bit of the held flicker voltage at a common endpoint.
+    let cut = clock_trace(Some(alpha), 4096, 10, 1).unwrap();
+    assert!(v.iter().zip(cut).all(|(a, b)| a.to_bits() == b.to_bits()));
+    for decade in [1, 10, 100] {
+        let bins = (2..=20).map(|i| i * decade);
+        let db = 10. * spectral_ratio(&v, n, bins, |f| 1e-18 * RES * RES / f.powf(alpha)).log10();
+        assert!(db.abs() <= 0.5, "alpha={alpha}, decade={decade}, {db} dB");
+    }
+}
+#[test]
+fn osdi_power_law_alpha_0p8() {
+    power_law(0.8);
+}
+#[test]
+fn osdi_power_law_alpha_1p0() {
+    power_law(1.0);
+}
+#[test]
+fn osdi_power_law_alpha_1p3() {
+    power_law(1.3);
+}
+#[test]
+fn osdi_power_law_rejects_bad_exponent() {
+    for alpha in [-0.1, 2., 2.1] {
+        let e = clock_trace(Some(alpha), 1, 1, 1).unwrap_err();
+        assert!(e.to_string().contains("exponent"), "{e}");
+    }
+}
+
+#[test]
+fn osdi_power_law_cli_parallel_restore_and_mixed_rejection() {
+    let bench = Bench::new("trannoise-native-law");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-solve/tests/support/clock_noise.c");
+    let mut deck = String::from("Native power laws\n.model flick clock_resistor\nC1 out 0 1p\n");
+    for i in 0..512 {
+        deck.push_str(&format!("N{i} out 0 flick\n"));
+    }
+    deck.push_str(".trannoise fmax=500meg seed=5461 flicker=yes\n.tran 0.1n 8n 0 0.1n\n");
+    native::compile(
+        &source,
+        &bench.0.join("power.osdi"),
+        &["-DVERSION_04", "-DPOWER_ALPHA=1.3"],
+    );
+    replay(&bench, &deck, &[PROBE, &["--osdi", "power.osdi"]].concat());
+    native::compile(
+        &source,
+        &bench.0.join("mixed.osdi"),
+        &["-DVERSION_04", "-DBIAS_FLICKER"],
+    );
+    let bad = bench.output(&deck, "sim", &[PROBE, &["--osdi", "mixed.osdi"]].concat());
+    assert!(
+        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("1/f"),
+        "{bad:?}"
+    );
 }

@@ -334,15 +334,16 @@ fn mixed_event_and_delay_traces_one_vs_eight_threads_zero_ulp() -> Result<()> {
 #[test]
 fn absdelay_rejects_real_small_signal_stamps() -> Result<()> {
     let mut a = delay()?;
+    // A frequency sweep can apply the delay phase. The periodic noise
+    // path still needs a time-local stamp and must reject this model.
+    assert!(a.spectral_noise(&[0.; 4], 1e9)?.is_empty());
     assert!(matches!(
-        a.spectral_noise(&[0.; 4], 1e9),
+        a.periodic_noise(&[0.; 4], 1e9),
         Err(OsdiError::UnsupportedFeature(detail)) if detail.contains("absdelay")
     ));
     for analysis in [ANALYSIS_AC, ANALYSIS_NOISE | CALC_NOISE] {
-        assert!(matches!(
-            a.eval(&[0.; 4], 0., analysis),
-            Err(OsdiError::UnsupportedFeature(detail)) if detail.contains("absdelay")
-        ));
+        assert_eq!(&a.eval(&[0.; 4], 0., analysis)?.jr[16..], &[1., 0.]);
+        assert_eq!(a.ac_delays()?, [(3, 2, 0.25)]);
     }
     Ok(())
 }

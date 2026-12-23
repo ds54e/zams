@@ -293,6 +293,14 @@ pub struct ModalLine {
 }
 
 impl ModalLine {
+    pub(super) fn double_flight(&mut self) {
+        for (_, model) in &mut self.modes {
+            let RlgcModel::Branin { td, .. } = model else {
+                unreachable!()
+            };
+            *td *= 2.;
+        }
+    }
     /// Transformer turns and passive scalar model for each mode.
     pub fn modes(&self) -> &[(Vec<f64>, RlgcModel)] {
         &self.modes

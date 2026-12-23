@@ -5,13 +5,14 @@ use crate::{
     cards::{physical_card, split},
     deck, front, quoted,
     source_text::SourceText,
-    Result, JSON_V1_PREFIX,
+    Result,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     process::ExitCode,
 };
+use zams_cli::json_envelope::v1_header;
 use zams_solve::{SourceLine, SpiceLine};
 
 const HELP: &str = "Usage: zams compat DECK [--json]
@@ -615,8 +616,9 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
             .map(|s| quoted(s))
             .collect::<Vec<_>>()
             .join(",");
+        let header = v1_header(None, status);
         print!(
-            r#"{{{JSON_V1_PREFIX}"dialect":"{dialect}","status":"{status}","silent_ignores":{silent},"unsupported_count":{count},"supported_idioms":[{list}],"cards":["#
+            r#"{{{header},"dialect":"{dialect}","silent_ignores":{silent},"unsupported_count":{count},"supported_idioms":[{list}],"cards":["#
         );
     } else {
         println!(

@@ -101,6 +101,7 @@ impl JacobianChanges {
 
 pub struct HelixLu {
     pub(super) symbolic: Arc<Symbolic>,
+    fill_limit: usize,
     pub(super) row_scale: Vec<f64>,
     pub(super) col_scale: Vec<f64>,
     levels: Vec<Vec<Panel>>,
@@ -262,6 +263,24 @@ impl Branches {
     }
 }
 
+// Conservative simultaneous storage estimate on 64-bit hosts. Reserve space
+// for permutations, panels, solve schedules and scratch per column, plus CSC,
+// scatter maps, scales and input copies per structural slot. Each additional
+// factor slot can retain row/source indices, up to 32 bytes of product offsets,
+// successor and triangular schedules, numeric values and pivoted fallback
+// storage. Count the diagonal only once, as in static_sizes and GpLu.
+pub(crate) const LU_BYTES: u64 = 16 << 30;
+pub(crate) fn storage_slots(bytes: u64, n: usize, nnz: usize) -> usize {
+    let fixed = (n as u64)
+        .saturating_mul(1024)
+        .saturating_add((nnz as u64).saturating_mul(128));
+    (bytes.saturating_sub(fixed) / 128) as usize
+}
+
+fn hard_limit(a: &CscPattern) -> usize {
+    storage_slots(LU_BYTES, a.n, a.row_idx.len())
+}
+
 impl Symbolic {
     fn matches_rows(&self, matched: &[usize]) -> bool {
         self.perm
@@ -283,7 +302,7 @@ impl Symbolic {
             && self.pattern.row_idx == a.row_idx
     }
 
-    fn cached(a: &CscPattern, matched: &[usize]) -> Arc<Self> {
+    fn cached(a: &CscPattern, matched: &[usize], limit: usize) -> Result<Arc<Self>> {
         PLANS.with_borrow_mut(|plans| {
             // Compare the entire ordered CSC representation. Even a row
             // reorder within one column changes the source slot mapping.
@@ -292,27 +311,36 @@ impl Symbolic {
                 .position(|p| p.matches_pattern(a) && p.matches_rows(matched))
             {
                 plans.swap(0, i);
-                return Arc::clone(&plans[0]);
+                let (l, u) = plans[0].static_sizes;
+                if l + u - a.n > limit {
+                    return Err(error("sparse LU fill exceeds storage budget"));
+                }
+                return Ok(Arc::clone(&plans[0]));
             }
             plans.truncate(1);
-            let plan = Arc::new(Self::build(a, matched));
+            let plan = Arc::new(Self::build_limited(a, matched, limit)?);
             plans.insert(0, Arc::clone(&plan));
-            plan
+            Ok(plan)
         })
     }
 
-    fn build_reduced(a: &CscPattern, matched: &[usize]) -> Arc<Self> {
-        let mut plan = Self::build(a, matched);
+    fn build_reduced(a: &CscPattern, matched: &[usize]) -> Result<Arc<Self>> {
+        let mut plan = Self::build_limited(a, matched, hard_limit(a))?;
         plan.reduced = true;
         // Only serial compact factors benefit from a wider dirty set.
         // Leave broad panel updates to the parallel refactor.
         if plan.compact.is_some() {
             plan.partial_limit = a.n / 2;
         }
-        Arc::new(plan)
+        Ok(Arc::new(plan))
     }
 
+    #[cfg(test)]
     fn build(a: &CscPattern, matched: &[usize]) -> Self {
+        Self::build_limited(a, matched, usize::MAX).expect("unlimited symbolic fill")
+    }
+
+    fn build_limited(a: &CscPattern, matched: &[usize], limit: usize) -> Result<Self> {
         let n = a.n;
         let (perm, block_ends) = ordering::btf_amd(a, matched);
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
@@ -394,6 +422,11 @@ impl Symbolic {
                 }
                 sizes.0 += rows.len() - diagonal - 1;
                 sizes.1 += diagonal;
+                // Check before publishing this column. The rest of the
+                // pattern can be dense even when the input is sparse.
+                if sizes.0 + sizes.1 - n > limit {
+                    return Err(error("sparse LU fill exceeds storage budget"));
+                }
                 if level == levels.len() {
                     levels.push(Vec::new());
                     level_work.push(0);
@@ -458,7 +491,7 @@ impl Symbolic {
             .filter(|_| compact.is_none() && n >= SPARSE_MIN)
             .and_then(|size| FlatSolvePlan::new(&position, &levels, size));
 
-        Self {
+        Ok(Self {
             flat,
             pattern: a.clone(),
             reduced: false,
@@ -483,7 +516,7 @@ impl Symbolic {
             leaf,
             gp: OnceLock::new(),
             packed: OnceLock::new(),
-        }
+        })
     }
 }
 
@@ -560,6 +593,52 @@ impl PackedPlan {
             + size_of_val(&*self.rows)
             + size_of_val(&*self.ends)
             + size_of_val(&*self.incoming)
+    }
+
+    pub(crate) fn solve_transpose(&self, data: &[f64], b: &[f64], x: &mut [f64], work: &mut [f64]) {
+        let n = b.len();
+        let (values, rest) = data.split_at(self.rows.len());
+        let (scales, off) = rest.split_at(if self.gp { 0 } else { 2 * n });
+        for (c, v) in self.columns.iter().zip(work.iter_mut()) {
+            *v = if self.gp {
+                b[c.out]
+            } else {
+                b[c.out] * scales[n + c.out]
+            };
+        }
+        // Incoming is grouped by destination row in the forward system.
+        // Scatter its transpose once that BTF block has finished Lᵀ.
+        let mut slot = 0;
+        let mut first = 0;
+        for &end in &self.ends {
+            for k in first..end {
+                let c = &self.columns[k];
+                let mut v = work[k];
+                for s in c.start..c.diag {
+                    v -= values[s] * work[self.rows[s]];
+                }
+                work[k] = v / values[c.diag];
+            }
+            for k in (first..end).rev() {
+                let c = &self.columns[k];
+                let limit = self
+                    .columns
+                    .get(k + 1)
+                    .map_or(values.len(), |next| next.start);
+                let mut v = work[k];
+                for s in c.diag + 1..limit {
+                    v -= values[s] * work[self.rows[s]];
+                }
+                work[k] = v;
+                x[c.rhs] = if self.gp { v } else { v * scales[c.rhs] };
+            }
+            while slot < self.incoming.len() && self.incoming[slot].0 < end {
+                let (i, j, _) = self.incoming[slot];
+                work[j] -= off[slot] * work[i];
+                slot += 1;
+            }
+            first = end;
+        }
     }
 
     pub(crate) fn solve(&self, data: &[f64], b: &[f64], x: &mut [f64], work: &mut [f64]) {
@@ -674,7 +753,21 @@ impl HelixLu {
         workers: usize,
         slot: Option<&mut Option<Arc<Symbolic>>>,
     ) -> Result<Self> {
+        Self::analyze_limited(a, values, workers, slot, usize::MAX)
+    }
+
+    pub(crate) fn analyze_limited(
+        a: &CscPattern,
+        values: Option<&[f64]>,
+        workers: usize,
+        slot: Option<&mut Option<Arc<Symbolic>>>,
+        limit: usize,
+    ) -> Result<Self> {
         check_offsets(a.n, &a.col_ptr, a.row_idx.len())?;
+        let limit = limit.min(hard_limit(a));
+        if limit < a.n {
+            return Err(error("sparse LU exceeds storage budget"));
+        }
         let n = a.n;
         if values.is_some_and(|v| v.len() != a.row_idx.len() || !v.iter().all(|x| x.is_finite())) {
             return Err(error("invalid HELIX-LU input values"));
@@ -706,25 +799,31 @@ impl HelixLu {
                 .as_ref()
                 .is_some_and(|plan| plan.matches_pattern(a) && plan.matches_rows(&assignment.rows))
             {
-                *slot = Some(Arc::new(Symbolic::build(a, &assignment.rows)));
+                *slot = Some(Arc::new(Symbolic::build_limited(
+                    a,
+                    &assignment.rows,
+                    limit,
+                )?));
             }
             slot.as_ref().unwrap().clone()
         } else {
-            Symbolic::cached(a, &assignment.rows)
+            Symbolic::cached(a, &assignment.rows, limit)?
         };
-        Ok(Self::from_plan(
+        let mut lu = Self::from_plan(
             symbolic,
             assignment.row_scale,
             assignment.col_scale,
             values.is_none(),
             workers,
-        ))
+        );
+        lu.fill_limit = limit;
+        Ok(lu)
     }
 
     // CscPattern::from_matrix has already validated the coordinates and
     // emits each column in ascending row order, as matching requires.
     pub(crate) fn newton_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
-        Ok(Symbolic::cached(a, &super::matching(a)?))
+        Symbolic::cached(a, &super::matching(a)?, hard_limit(a))
     }
 
     // Initial reduced matching is structural, so an ordered CSC hit
@@ -736,7 +835,7 @@ impl HelixLu {
                 plans.swap(0, i);
                 return Ok(Arc::clone(&plans[0]));
             }
-            let plan = Symbolic::build_reduced(a, &super::matching(a)?);
+            let plan = Symbolic::build_reduced(a, &super::matching(a)?)?;
             plans.truncate(1);
             plans.insert(0, Arc::clone(&plan));
             Ok(plan)
@@ -780,6 +879,7 @@ impl HelixLu {
             symbolic.new_panels()
         };
         Self {
+            fill_limit: hard_limit(a),
             static_compact: compact.is_some(),
             compact,
             segment_sums: std::sync::Mutex::new(vec![0.; symbolic.solve_plan.segment_count()]),
@@ -823,37 +923,57 @@ impl HelixLu {
         columns: impl Iterator<Item = usize>,
     ) -> bool {
         for j in columns {
-            let row = self.symbolic.row_perm[self.symbolic.col_order[j]];
-            let mut matched = 0.;
-            let mut other = 0_f64;
-            for s in self.symbolic.pattern.column(j) {
-                let x = values[s].abs();
-                if !x.is_finite() {
-                    return false;
-                }
-                if self.symbolic.pattern.row_idx[s] == row {
-                    matched = x;
-                } else {
-                    other = other.max(x);
-                }
-            }
-            if matched == 0. || matched < other {
+            let Some(col) = self.maximum_scale(values, j) else {
                 return false;
-            }
-            let log = matched.ln();
-            if row != j && other.ln() >= log {
-                return false;
-            }
-            let col = ordering::dual_scale(-log);
-            if !col.is_normal() {
-                return false;
-            }
+            };
             self.col_scale[j] = col;
             // All row duals are zero. Fill contiguous CSC slots while
             // the column is hot, without another gather by row index.
             self.scale[self.symbolic.pattern.column(j)].fill(col);
         }
         true
+    }
+
+    fn maximum_scale(&self, values: &[f64], j: usize) -> Option<f64> {
+        let row = self.symbolic.row_perm[self.symbolic.col_order[j]];
+        let mut matched = 0.;
+        let mut other = 0_f64;
+        for s in self.symbolic.pattern.column(j) {
+            let x = values[s].abs();
+            if !x.is_finite() {
+                return None;
+            }
+            if self.symbolic.pattern.row_idx[s] == row {
+                matched = x;
+            } else {
+                other = other.max(x);
+            }
+        }
+        if matched == 0. || matched < other {
+            return None;
+        }
+        let log = matched.ln();
+        if row != j && other.ln() >= log {
+            return None;
+        }
+        let col = ordering::dual_scale(-log);
+        if !col.is_normal() {
+            return None;
+        }
+        Some(col)
+    }
+
+    // A fresh numeric match has not passed through refresh_scales yet.
+    // Certify its existing scales without modifying a factored matrix.
+    pub(crate) fn certify_column_maxima(&mut self, values: &[f64]) {
+        if self.valid && !self.fallback && !self.column_maxima {
+            self.column_maxima = self.row_scale.iter().all(|&r| r == 1.)
+                && self
+                    .col_scale
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &scale)| self.maximum_scale(values, j) == Some(scale));
+        }
     }
 
     pub(crate) fn is_compact(&self) -> bool {
@@ -1144,7 +1264,7 @@ impl HelixLu {
         let plan = if self.symbolic.matches_rows(&m.rows) {
             self.symbolic.clone()
         } else {
-            Symbolic::build_reduced(a, &m.rows)
+            Symbolic::build_reduced(a, &m.rows)?
         };
         let mut next = Self::from_plan(plan, m.row_scale, m.col_scale, false, self.workers);
         next.stats = self.stats;
@@ -1240,6 +1360,7 @@ impl HelixLu {
                 self.pivoted = Some((lu, src));
             }
             let (lu, src) = self.pivoted.as_mut().unwrap();
+            lu.fill_limit = self.fill_limit;
             let before = lu.stats;
             // At stage entry GP rechecks locked pivots against the fresh
             // choice and repivots only if the cached order no longer agrees.
@@ -2081,6 +2202,12 @@ mod tests {
             .iter()
             .zip(expected)
             .all(|(v, w)| v.to_bits() == w.to_bits()));
+        let mut expected = b.to_vec();
+        lu.solve_transpose(&mut expected, &mut work);
+        plan.solve_transpose(&data, b, &mut x, &mut work);
+        for (v, w) in x.into_iter().zip(expected) {
+            assert!((v - w).abs() <= 1e-14 * w.abs().max(1.));
+        }
     }
 
     fn dense_blocks(widths: impl Iterator<Item = usize>) -> CscPattern {

@@ -21,6 +21,23 @@ pub(crate) struct Report {
     pub diagnostics: Vec<String>,
 }
 
+fn write_numbers<'a>(out: &mut String, fields: impl IntoIterator<Item = (&'a String, &'a f64)>) {
+    out.push('{');
+    for (i, (key, value)) in fields.into_iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        zams_cli::append_json_string(out, key);
+        out.push(':');
+        if value.is_finite() {
+            write!(out, "{value}").unwrap();
+        } else {
+            out.push_str("null");
+        }
+    }
+    out.push('}');
+}
+
 impl Report {
     pub fn new(command: &'static str) -> Self {
         Self {
@@ -35,7 +52,7 @@ impl Report {
     pub fn json(&self) -> String {
         let mut out = format!(
             r#"{{"schema":"zams.result/1","zams_version":"{}","command":{},"inputs":[{}],"effective":{{"batch":{}}},"runs":["#,
-            env!("CARGO_PKG_VERSION"),
+            zams_cli::json_envelope::PACKAGE_VERSION,
             quoted(self.command),
             self.input.as_deref().map(quoted).unwrap_or_default(),
             self.batch
@@ -52,28 +69,11 @@ impl Report {
             )
             .unwrap();
             out.push_str(&run.measurements.json());
-            out.push_str(r#"},"coordinates":{"#);
-            for (i, (key, value)) in run.coordinates.iter().enumerate() {
-                if i != 0 {
-                    out.push(',');
-                }
-                write!(out, "{}:{value}", quoted(key)).unwrap();
-            }
-            out.push('}');
+            out.push_str(r#"},"coordinates":"#);
+            write_numbers(&mut out, &run.coordinates);
             if !run.results.is_empty() {
-                out.push_str(r#","results":{"#);
-                for (i, (key, value)) in run.results.iter().enumerate() {
-                    if i != 0 {
-                        out.push(',');
-                    }
-                    let number = if value.is_finite() {
-                        value.to_string()
-                    } else {
-                        "null".into()
-                    };
-                    write!(out, "{}:{number}", quoted(key)).unwrap();
-                }
-                out.push('}');
+                out.push_str(r#","results":"#);
+                write_numbers(&mut out, run.results.iter().map(|(k, v)| (k, v)));
             }
             out.push('}');
         }

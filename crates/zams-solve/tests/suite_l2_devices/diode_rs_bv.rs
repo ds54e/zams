@@ -176,7 +176,7 @@ fn series_resistance_matches_explicit_resistor_in_dc_ac_and_noise() -> Result<()
 #[test]
 fn invalid_parasitics_are_rejected() {
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
-        for bad in ["RS=-1", "BV=0", "BV=-5", "BV=5 IBV=0", "IBV=-1u"] {
+        for bad in ["RS=-1", "BV=0", "BV=-5", "BV=5 IBV=-1p", "IBV=-1u"] {
             assert!(
                 build(&format!("* bad model\nD1 a 0 z\n.model z D({bad})")).is_err(),
                 "{bad}"

@@ -32,20 +32,15 @@ fn issue_408_stepped_modulation_records_both_limits_at_td() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    for (source, step) in [
-        (
-            "V1 x b AM(0 1 0.5 10k 100k 505n 0 90)\nR1 x 0 1k",
-            ".step V1 list 0 1",
-        ),
-        (
-            "I1 b x SFFM(0 1m 100k 0.5 10k 505n 0 90)\nR1 x b 1k",
-            ".step I1 list 0 1m",
-        ),
+    for source in [
+        "V1 x b AM(0 {amp} 0.5 10k 100k 505n 0 90)\nR1 x 0 1k",
+        "I1 b x SFFM(0 {amp*1m} 100k 0.5 10k 505n 0 90)\nR1 x b 1k",
     ] {
-        for (sweep, runs) in [("", 1), (step, 2)] {
+        for (sweep, runs) in [("", 1), (".step param amp list 1 2", 2)] {
             let deck = format!(
                 "simulator lang=spice
 * delayed carrier measurement
+.param amp=1
 Vbias b 0 1
 {source}
 .tran 10n 1u 0 100n
@@ -77,7 +72,11 @@ Vbias b 0 1
                     "5.06e-7",
                 ]);
                 assert_eq!(
-                    csv, "time_s,v(x)\n0.0000005,1\n0.000000505,1\n0.000000505,2\n",
+                    csv,
+                    format!(
+                        "time_s,v(x)\n0.0000005,1\n0.000000505,1\n0.000000505,{}\n",
+                        2 + run
+                    ),
                     "{deck} run {run}"
                 );
             }

@@ -90,6 +90,8 @@ pub struct Cards {
     pub(crate) alter_analysis: Option<Analysis>,
     // A lowered sweep already supplies the selected top-level DC analysis.
     pub dc_replaced: bool,
+    // MC reduces an entire DC curve to one set of metrics per draw.
+    pub(crate) scalar_dc: bool,
     // Preserve the element namespace when a batch .dc becomes a grid axis.
     pub(crate) dc_resistor: Option<String>,
     pub periodic_stb: bool,
@@ -1349,7 +1351,9 @@ impl Cards {
             normalize_spice_header(&mut line.text);
             normalize_dc_voltage_unit(&mut line.text);
         }
-        if cards.spectre.is_empty() && cards.rows.is_none() {
+        // Batch selects rows after isolating each analysis. The initial
+        // transient reader must retain data references on other analyses.
+        if !cards.invocation.sequential && cards.spectre.is_empty() && cards.rows.is_none() {
             let spice_analysis = analysis.map(|k| match k {
                 "sens" | "dcmatch" => "dc",
                 "acmatch" => "ac",

@@ -141,6 +141,14 @@ impl Model {
         Ok(())
     }
 
+    pub(crate) fn pure_power_laws(&self) -> bool {
+        self.load_noise_params.is_some()
+            && self.noise.iter().all(|s| {
+                matches!(s.transfer, NoiseTransfer::Flicker)
+                    && matches!(self.white_transfer(&s.name, s.nodes), NoiseTransfer::Kcl)
+            })
+    }
+
     fn white_transfer(&self, label: &str, nodes: OsdiNodePair) -> NoiseTransfer {
         if label == "igig"
             && self.name.starts_with("PSP103")
@@ -192,6 +200,9 @@ pub struct WhiteNoiseSample {
     pub has_nonzero_colored: bool,
     pub drain_gate: Option<DrainGate>,
     pub sources: Vec<WhiteNoiseSource>,
+    /// Pure typed KCL flicker descriptors, in declaration order. Entries
+    /// contain external positive and negative rows, 1 Hz power and exponent.
+    pub power_laws: Vec<(u32, u32, f64, f64)>,
     /// Both BSIM4 channel laws from this same frozen operating point.
     pub bsim4_channel: Option<Bsim4ChannelNoise>,
     /// Fraction of channel power carried by the projected NOII source.
@@ -207,6 +218,7 @@ impl WhiteNoiseSample {
         flicker_params: Option<(&[f64], &[f64])>,
     ) -> Result<Self> {
         let mut sample = Self::default();
+        let pure = desc.pure_power_laws();
         let mut direct = 0.;
         let mut correlated = None;
         for src in &desc.noise {
@@ -233,6 +245,33 @@ impl WhiteNoiseSample {
             };
             match transfer {
                 NoiseTransfer::Flicker => {
+                    if pure {
+                        let (p, e) =
+                            flicker_params.ok_or_else(|| invalid("missing OSDI 1/f parameters"))?;
+                        let (p, e) = (p[src.index], e[src.index]);
+                        if !p.is_finite()
+                            || p < 0.
+                            || !(0.0..2.0).contains(&e)
+                            || (p - power).abs() > 1e-12 * p.max(power)
+                        {
+                            return Err(invalid(
+                                "invalid OSDI 1/f power or exponent (requires 0 <= exponent < 2)",
+                            ));
+                        }
+                        let row = |i| {
+                            if i == GROUND {
+                                Ok(GROUND)
+                            } else {
+                                scatter.external_node(i as usize)
+                            }
+                        };
+                        sample.power_laws.push((
+                            row(src.nodes.node_1)?,
+                            row(src.nodes.node_2)?,
+                            p,
+                            e,
+                        ));
+                    }
                     let zero_law = flicker_params
                         .is_some_and(|(p, e)| p[src.index] == 0. && e[src.index].is_finite());
                     sample.has_nonzero_colored |= power != 0. || !zero_law;

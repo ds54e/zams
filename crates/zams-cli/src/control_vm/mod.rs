@@ -79,6 +79,8 @@ pub(super) struct State {
     raw_budget: Budget,
     resets: u64,
     group_start: usize,
+    // One group per analysis invocation, in deck point order.
+    sweeps: Vec<Vec<String>>,
     edits: flow::Edits,
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
@@ -311,6 +313,7 @@ impl State {
             raw_budget: Default::default(),
             resets: 0,
             group_start: 0,
+            sweeps: Vec::new(),
             edits: Default::default(),
             strings: Default::default(),
             plots: BTreeMap::from([(
@@ -416,6 +419,25 @@ impl State {
         };
         Plot::new(&dest, kind, deck, c, run, 0)
     }
+    pub(super) fn begin_step(&mut self) {
+        self.sweeps.push(Vec::new());
+    }
+
+    fn sweep_plots(&self, selected: &str) -> Vec<String> {
+        self.sweeps
+            .iter()
+            .rev()
+            .find(|group| group.last().is_some_and(|name| name == selected))
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|name| self.plots.contains_key(*name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![selected.to_owned()])
+    }
+
     pub(super) fn store(
         &mut self,
         plot: Plot,
@@ -453,10 +475,39 @@ impl State {
             self.plots.insert(name.clone(), totals);
             self.plots.insert(self.current.clone(), data);
             self.current = name;
-            return;
+        } else {
+            self.plots.insert(self.current.clone(), data);
         }
-        self.plots.insert(self.current.clone(), data);
+        self.sweeps.last_mut().unwrap().push(self.current.clone());
     }
+
+    fn let_binding(&mut self, args: &str) -> Result<()> {
+        let (name, rhs) = args
+            .split_once('=')
+            .ok_or("expected let NAME = expression")?;
+        let name = self.expand(name)?;
+        let key = name.split_once('[').map_or(name.as_str(), |(key, _)| key);
+        let current = self.current.clone();
+        // Qualified assignments and existing const variables have a single
+        // destination, including loop counters updated after a stepped run.
+        let plots = if key.contains('.')
+            || self.plots["const"]
+                .vars
+                .contains_key(&key.trim().to_ascii_lowercase())
+        {
+            vec![current.clone()]
+        } else {
+            self.sweep_plots(&current)
+        };
+        for plot in plots {
+            self.current = plot;
+            let value = self.eval(&self.expand(rhs)?)?;
+            self.assign(&name, value)?;
+        }
+        self.current = current;
+        Ok(())
+    }
+
     fn assign(&mut self, name: &str, v: Vector) -> Result<()> {
         let name = name.trim().to_ascii_lowercase();
         let (name, index) = match name.split_once('[') {
@@ -586,6 +637,7 @@ impl State {
                     if !self.plots.contains_key(&name) {
                         return Err(format!("unknown plot {name}").into());
                     }
+                    self.sweeps.clear();
                     self.current = name;
                 }
                 _ if !value.is_empty() => {
@@ -625,7 +677,21 @@ impl State {
                 })?
                 .clone()
         };
-        let saved = std::mem::replace(&mut self.current, selected);
+        let saved = self.current.clone();
+        for name in self.sweep_plots(&selected) {
+            self.current = name;
+            let (key, x) = self.measure_current(body, report)?;
+            self.assign(&key, Vector::scalar(x))?;
+            if self.current == selected && selected != saved {
+                self.current.clone_from(&saved);
+                self.assign(&key, Vector::scalar(x))?;
+            }
+        }
+        self.current = saved;
+        Ok(())
+    }
+
+    fn measure_current(&mut self, body: &str, report: &mut Report) -> Result<(String, f64)> {
         let p = &self.plots[&self.current];
         let kind = report.runs[p.run].analysis;
         let mode = if matches!(kind, "op" | "noise") {
@@ -652,8 +718,7 @@ impl State {
                 .collect())
         })?;
         report.runs[p.run].measurements.add(spec.name.clone(), x);
-        self.current = saved;
-        self.assign(&spec.name, Vector::scalar(x))
+        Ok((spec.name, x))
     }
 
     fn set_plot(&mut self, args: &str) -> Result<()> {
@@ -661,6 +726,7 @@ impl State {
         if !self.plots.contains_key(&name) {
             return Err(format!("unknown plot {name}").into());
         }
+        self.sweeps.clear();
         self.current = name;
         Ok(())
     }
@@ -759,12 +825,6 @@ impl State {
                 plan.flags
                     .insert("--param-seed".into(), self.resets.to_string());
             }
-            "let" => {
-                let (name, rhs) = args
-                    .split_once('=')
-                    .ok_or("expected let NAME = expression")?;
-                self.assign(name, self.eval(rhs)?)?;
-            }
             "set" => self.set(args)?,
             "option" | "options" => {
                 if let Some(temp) = crate::front::operating_temperature(".option", args)? {
@@ -816,9 +876,18 @@ impl State {
                 }
             }
             "meas" | "measure" => self.measure(args, report, self.group_start)?,
-            "echo" | "print" | "wrdata" | "write" => {
-                self.output(&cmd.to_ascii_lowercase(), args, plan, plots)?
+            "wrdata" | "write" => {
+                let append = self.append;
+                let current = self.current.clone();
+                for name in self.sweep_plots(&current) {
+                    self.current = name;
+                    self.output(&cmd.to_ascii_lowercase(), args, plan, plots)?;
+                    self.append = true;
+                }
+                self.current = current;
+                self.append = append;
             }
+            "echo" | "print" => self.output(&cmd.to_ascii_lowercase(), args, plan, plots)?,
             _ => {}
         }
         Ok(())
@@ -857,10 +926,14 @@ pub(super) fn execute(
             break;
         }
         let mut execute = || -> Result<()> {
+            if cmd.eq_ignore_ascii_case("let") {
+                return vm.let_binding(args);
+            }
             let expanded = vm.expand(args)?;
             let args = expanded.as_str();
             let site = (origin.file.clone(), origin.line);
             if let Some(range) = plan.dispatch.get(&site).cloned() {
+                vm.sweeps.clear();
                 vm.group_start = report.runs.len();
                 for i in range {
                     plan.execute_step(i, lines, report, plots, Some(&mut vm))?;

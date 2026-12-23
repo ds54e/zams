@@ -100,6 +100,9 @@ impl PhaseCounters {
         let versioned = record
             .strip_prefix('{')
             .and_then(|s| s.strip_prefix(JSON_V1_PREFIX));
+        if versioned.is_none() && record.starts_with(r#"{"schema_version":"#) {
+            return Err("unsupported phase counters schema_version (expected 1)");
+        }
         let mut fields = versioned.unwrap_or(record).split(',');
         let mut next = || {
             fields

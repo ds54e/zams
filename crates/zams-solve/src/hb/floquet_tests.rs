@@ -242,7 +242,7 @@ fn matching_pattern_reuses_numeric_storage_and_recovers_after_singularity() -> R
     scratch.autonomous(&pencil, &[0], 2.)?;
     assert!(scratch.autonomous(&pencil, &[0], 1.).is_err());
     scratch.autonomous(&pencil, &[0], 4.)?;
-    let stats = scratch.pencil.cached.as_ref().unwrap().1.stats();
+    let stats = scratch.pencil.last().unwrap().stats();
     assert_eq!(stats.factor_calls, 2);
     assert_eq!(stats.refactor_calls, 0);
     assert_eq!(scratch.charge[0][0].re.to_bits(), (4.0_f64 / 3.).to_bits());

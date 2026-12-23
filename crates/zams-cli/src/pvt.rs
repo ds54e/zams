@@ -205,17 +205,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             for (corner, run) in batch.iter().zip(runs) {
                 let name = &corner.name;
                 let output = run.join().map_err(|_| "corner worker panicked")??;
+                let report = (json && output.status.success())
+                    .then(|| std::str::from_utf8(&output.stdout))
+                    .transpose()?
+                    .map(str::trim);
+                let summary = report
+                    .map(|text| crate::sim::summary::read(text, |j| j.skip_value(8)))
+                    .transpose()
+                    .map_err(|e| format!("corner {name}: {e}"))?;
                 if grouped {
                     if name != &corners[0].name {
                         print!(",");
                     }
-                    let report = output
-                        .status
-                        .success()
-                        .then(|| std::str::from_utf8(&output.stdout))
-                        .transpose()?
-                        .map(str::trim);
-                    print_corner(name, report);
+                    print_corner(name, report, summary.and_then(|s| s.runs));
                     // Profile consumers also look up timings by corner name.
                     if profile && !matches!(name.as_str(), "corners" | "schema_version") {
                         legacy.push(format!(
@@ -262,18 +264,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 
 // sim emits either a single report or a schema-v1 wrapper around a step
 // array. Forward the array verbatim so a sweep is never nested as one run.
-fn print_corner(name: &str, report: Option<&str>) {
+fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) {
     print!("{{\"name\":{},\"runs\":", crate::quoted(name));
     let Some(text) = report else {
         print!("[],\"failed\":true}}");
         return;
     };
-    if let Some(runs) = text
-        .strip_prefix('{')
-        .and_then(|s| s.strip_prefix(crate::JSON_V1_PREFIX))
-        .and_then(|s| s.strip_prefix("\"runs\":"))
-        .and_then(|s| s.strip_suffix('}'))
-    {
+    if let Some(runs) = runs {
         print!("{runs}}}");
     } else {
         print!("[{text}]}}");

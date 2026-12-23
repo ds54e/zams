@@ -175,7 +175,20 @@ impl Circuit {
         hz: f64,
         probes: [(Node, Node); 2],
     ) -> Result<HbCrossNoisePoint> {
-        self.forced_noise(orbit, hz, probes, |t, x| self.periodic_device_noise(t, x))
+        self.hb_model_noise(orbit, hz, probes, true)
+    }
+
+    /// Driven device spectrum with explicit selection of model flicker.
+    pub fn hb_model_noise(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        probes: [(Node, Node); 2],
+        flicker: bool,
+    ) -> Result<HbCrossNoisePoint> {
+        self.forced_noise(orbit, hz, probes, |t, x| {
+            self.periodic_model_noise(t, x, flicker)
+        })
     }
 
     fn forced_noise(
@@ -263,7 +276,7 @@ impl Circuit {
         if !offset_hz.is_finite() || offset_hz <= 0. {
             return Err(error("expected positive HB phase noise offset"));
         }
-        let ppv = self.hb_auto_adjoint(orbit)?;
+        let ppv = self.cached_adjoint(orbit)?;
         let h = &ppv.harmonics;
         let lambda = h[1..]
             .iter()

@@ -144,12 +144,14 @@ impl State {
         {
             return Err("invalid output filename".into());
         }
+        let prior = std::mem::replace(&mut plan.failure, Failure::Output);
         let path = control::destination(
             &env::current_dir()?.canonicalize()?,
             file,
             &plan.inputs,
             cmd == "write" && plan.options.output.is_some(),
         )?;
+        plan.failure = prior;
         if cmd == "write" {
             self.write_raw(args, path, append, plan, plots)?;
         } else {

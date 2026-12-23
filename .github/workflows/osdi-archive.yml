@@ -10,7 +10,7 @@ on:
         description: Release version for the archive and manifest
         required: true
         type: string
-        default: v0.16.0
+        default: v0.17.0
       run_macos:
         description: Also package trusted prebuilt macOS ARM64 models
         type: boolean

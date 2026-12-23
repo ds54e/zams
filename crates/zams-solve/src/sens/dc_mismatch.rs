@@ -8,7 +8,8 @@ use crate::{adjoint::ScopedParam, error, linear::two_sum, Result};
 #[derive(Clone, Debug)]
 pub enum DcMismatchParameter {
     Osdi(ScopedParam),
-    /// Case-insensitive flattened resistor or controlled gain name, diode
+    /// Case-insensitive flattened R, L or controlled gain name, MOS1
+    /// .w, .l, .vth0 (signed), .kp, .lambda, .tox, diode
     /// .rs, .is or .vt, switch .ron or .roff, or source .dc.
     /// An independent DC source also accepts its bare element name.
     Primitive(String),
@@ -302,6 +303,10 @@ impl Circuit {
                 Device::Resistor(..) | Device::DiodeSeries(..) | Device::Gain { .. } => {
                     names.contains(&name)
                 }
+                Device::Inductor(_) => names.contains(&name),
+                Device::Mos1(..) => ["w", "l", "kp", "lambda", "vth0", "tox"]
+                    .iter()
+                    .any(|axis| names.contains(&format!("{name}.{axis}"))),
                 Device::Switch(_) => {
                     names.contains(&format!("{name}.ron"))
                         || names.contains(&format!("{name}.roff"))

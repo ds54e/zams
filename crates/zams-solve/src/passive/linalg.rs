@@ -1,5 +1,126 @@
 //! Small dense systems used only during model construction.
 use crate::{error, Complex64 as C, Result};
+// Orthogonal similarity by I - 2vv'. The left update starts at the
+// bulge column, the right one stops at the last possible nonzero row.
+fn reflect(a: &mut [Vec<f64>], mut v: Vec<f64>, k: usize, col: usize, end: usize) {
+    let len = v.len();
+    let norm = v.iter().fold(0_f64, |s, t| s.hypot(*t));
+    if norm == 0. {
+        return;
+    }
+    v[0] += norm.copysign(v[0]);
+    let scale = v.iter().fold(0_f64, |s, t| s.hypot(*t));
+    for x in &mut v {
+        *x /= scale;
+    }
+    let mut w = vec![0.; end - col];
+    for (row, &x) in a[k..k + len].iter().zip(&v) {
+        if x != 0. {
+            subtract(&mut w, &row[col..end], -x);
+        }
+    }
+    for (row, &x) in a[k..k + len].iter_mut().zip(&v) {
+        if x != 0. {
+            subtract(&mut row[col..end], &w, 2. * x);
+        }
+    }
+    for row in &mut a[..end.min(k + len + 1)] {
+        let r = &mut row[k..k + len];
+        let t = dot(r, &v);
+        subtract(r, &v, 2. * t);
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub(super) fn real_eigen(mut a: Vec<Vec<f64>>, budget: usize) -> Result<Vec<C>> {
+    let mut n = a.len();
+    let mut roots = Vec::with_capacity(n);
+    if a.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(error("nonfinite real eigenproblem"));
+    }
+    for k in 1..n.saturating_sub(1) {
+        if a[k + 1..].iter().all(|r| r[k - 1] == 0.) {
+            continue;
+        }
+        let v = a[k..].iter().map(|r| r[k - 1]).collect();
+        reflect(&mut a, v, k, k - 1, n);
+        for row in &mut a[k + 1..] {
+            row[k - 1] = 0.;
+        }
+    }
+    let mut steps = 0;
+    while n > 0 {
+        let i = n - 1;
+        let mut l = i;
+        while l > 0 {
+            if a[l][l - 1].abs() <= f64::EPSILON * (a[l][l].abs() + a[l - 1][l - 1].abs()) {
+                a[l][l - 1] = 0.;
+                break;
+            }
+            l -= 1;
+        }
+        if i == l {
+            roots.push(C::new(a[i][i], 0.));
+            n -= 1;
+            steps = 0;
+            continue;
+        }
+        let (x, y, z, t) = (a[i - 1][i - 1], a[i - 1][i], a[i][i - 1], a[i][i]);
+        if l == i - 1 {
+            let center = (x + t) * 0.5;
+            let d = ((x - t) * 0.5).powi(2) + y * z;
+            if d >= 0. {
+                let big = center + d.sqrt().copysign(center);
+                roots.push(C::new(big, 0.));
+                roots.push(C::new(
+                    if big == 0. { 0. } else { (x * t - y * z) / big },
+                    0.,
+                ));
+            } else {
+                roots.push(C::new(center, (-d).sqrt()));
+                roots.push(C::new(center, -(-d).sqrt()));
+            }
+            n -= 2;
+            steps = 0;
+            continue;
+        }
+        if steps >= budget {
+            return Err(error("Francis double-shift QR did not converge"));
+        }
+        steps += 1;
+        // First column of H² - trace(T) H + det(T) I. Occasionally
+        // dislodge a stalled trailing pair with an exceptional shift.
+        let (s1, s2, cross) = if steps % 16 == 0 {
+            let shift = t + 0.75 * (z.abs() + a[i - 1][i - 2].abs());
+            (shift, shift, 0.)
+        } else {
+            (x, t, y * z)
+        };
+        for k in l..i {
+            let v = if k == l {
+                let p = a[l][l];
+                vec![
+                    (p - s1) * (p - s2) - cross + a[l][l + 1] * a[l + 1][l],
+                    a[l + 1][l] * ((p - s1) + (a[l + 1][l + 1] - s2)),
+                    a[l + 1][l] * a[l + 2][l + 1],
+                ]
+            } else {
+                a[k..n.min(k + 3)].iter().map(|r| r[k - 1]).collect()
+            };
+            reflect(&mut a, v, k, l.max(k.saturating_sub(1)), n);
+            if k > l {
+                for j in k + 1..n.min(k + 3) {
+                    a[j][k - 1] = 0.;
+                }
+            }
+        }
+    }
+    if roots.iter().all(|z| z.is_finite()) {
+        Ok(roots)
+    } else {
+        Err(error("nonfinite Francis QR roots"))
+    }
+}
 
 /// Column-pivoted, column-equilibrated modified Gram-Schmidt with a second
 /// orthogonalization pass. The same factors serve every matrix element.
@@ -18,6 +139,15 @@ fn subtract(a: &mut [f64], b: &[f64], x: f64) {
     }
 }
 impl Qr {
+    // R in original column order and units. For tall systems only these
+    // rows participate in the common denominator least squares problem.
+    pub fn stack(&self, columns: &mut [Vec<f64>]) {
+        for row in &self.r[..self.q.len()] {
+            for (&j, &r) in self.perm.iter().zip(row) {
+                columns[j].push(r * self.scale[j]);
+            }
+        }
+    }
     pub fn new(mut cols: Vec<Vec<f64>>) -> Self {
         let n = cols.len();
         let scale: Vec<_> = cols

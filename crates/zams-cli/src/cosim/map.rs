@@ -968,18 +968,8 @@ impl Map {
         let mut json = Json::new(src, "connect map");
         json.object(|key, j| {
             match key {
-                // v0.2.0 maps omitted this field. Match the integer token
-                // exactly so a rounded decimal cannot select a schema.
-                "schema_version" => match j.number() {
-                    Ok("1") => (),
-                    Ok("2") => map.v2 = true,
-                    _ => {
-                        return Err(
-                            "unsupported connect map schema_version (expected integer 1 or 2)"
-                                .into(),
-                        )
-                    }
-                },
+                // Maps without a version retain legacy v1 semantics.
+                "schema_version" => map.v2 = j.schema_version(&[1, 2])? == 2,
                 "auto_connect" => auto_connect = Some(j.boolean()?),
                 "instance" => instance = Some(acmi::instance(j)?),
                 "acmi" => automatic = j.array(acmi::Pin::parse)?,

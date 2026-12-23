@@ -1,4 +1,4 @@
-# Zams 0.16.0
+# Zams 0.17.0
 
 Read the linked task guide. Before invoking any command, verify every flag with `zams COMMAND --help` or [docs/cli-help.txt](docs/cli-help.txt). For nested modes, check mode-specific help. Never invent flags.
 

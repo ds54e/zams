@@ -31,6 +31,8 @@ Indexed recordings may use .zwf or .xwf2.
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
          [--cdr pll [--cdr-bw HZ] [--cdr-damping ZETA] [--cdr-lock-ui N]] [--target-ber BER]
                                                    Report NRZ eye width, height and TIE as JSON
+         [--mode statistical [--modulation nrz|pam4] [--rj SEC] [--dj SEC]]
+                                                   Conditional ISI and jitter PDFs, default BER 1e-3
   meas   FILE --meas '.meas tran NAME OP ...'      Evaluate a transient measurement
   four   FILE --probe LABEL --fundamental HZ [--harmonics N]
                                                    Project the last complete period
@@ -216,6 +218,10 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
             "--threshold",
             "--no-prune",
             "--cdr",
+            "--mode",
+            "--modulation",
+            "--rj",
+            "--dj",
             "--cdr-bw",
             "--cdr-damping",
             "--cdr-lock-ui",
@@ -498,6 +504,15 @@ fn export(
             drop(file);
         }
         fs::rename(temp, dest)?;
+    } else if !raw && !is_vcd {
+        // Publish CSV and JSON only after all selected blocks pass validation.
+        // Spool to disk to bound memory for large recordings.
+        let stage = Scratch::new()?;
+        let path = stage.0.join("rows");
+        write(&mut File::create(&path)?)?;
+        let mut stdout = BufWriter::with_capacity(WRITE_BUFFER_BYTES, out);
+        io::copy(&mut File::open(path)?, &mut stdout)?;
+        stdout.flush()?;
     } else {
         write(out)?;
     }

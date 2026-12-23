@@ -30,12 +30,17 @@ pub use screening::{
     RareEventBoundary, RareEventGradient, RareEventScreen, YieldEstimate, YieldLimit,
 };
 
-/// Scalar objectives on the piecewise-linear interpolant of accepted endpoints.
-/// Internal TR-BDF2 stages participate in the dynamics, not the measurement.
+/// Samples and windows use linear interpolation of accepted endpoints.
+/// Threshold crossings use the integrator's dense output.
 /// Times are absolute seconds. Windows must be contained in the recorded interval.
 #[derive(Clone, Copy, Debug)]
 pub enum TransientObjective {
     Terminal(Node),
+    /// Voltage at an absolute time on the accepted endpoint interpolant.
+    Sample {
+        node: Node,
+        time: f64,
+    },
     Differential {
         p: Node,
         n: Node,
@@ -52,7 +57,7 @@ pub enum TransientObjective {
         t1: f64,
         t2: f64,
     },
-    /// First matching edge in (start, stop], using the incoming slope at a knot.
+    /// First simple edge inside the interval. A kink at the threshold is ambiguous.
     Crossing {
         node: Node,
         threshold: f64,
@@ -60,12 +65,55 @@ pub enum TransientObjective {
     },
 }
 
+// How the simulator obtained the interior sample of a DenseStep.
+#[derive(Clone, Copy)]
+pub(crate) enum Midpoint {
+    TrBdf2,
+    Half { alpha: f64, flow: f64 },
+    History(f64),
+    Chord,
+}
+
+impl Midpoint {
+    fn new(sim: &Simulator, step: &crate::DenseStep, prior: Option<f64>) -> Result<Self> {
+        let h = step.end - step.start;
+        Ok(if sim.linear_midpoint(step) {
+            Self::Chord
+        } else {
+            match step.method {
+                Method::TrBdf2 => Self::TrBdf2,
+                Method::BackwardEuler => Self::Half {
+                    alpha: 2. / h,
+                    flow: 0.,
+                },
+                Method::Trapezoidal => Self::Half {
+                    alpha: 4. / h,
+                    flow: 1.,
+                },
+                Method::Gear2 | Method::SpiceTrap => {
+                    Self::History(prior.ok_or_else(|| error("missing dense midpoint history"))?)
+                }
+            }
+        })
+    }
+}
+
+struct CrossingSeed {
+    start: f64,
+    end: f64,
+    older: Option<(f64, f64)>,
+    weights: [f64; 3],
+    midpoint: Midpoint,
+}
+
 /// Streaming value and linearization. Only the first matching bracket needs
 /// to survive the forward pass. Window weights are local to adjacent steps.
 pub(crate) struct Measurement {
     objective: TransientObjective,
     value: f64,
-    crossing: Option<(f64, f64, [f64; 2])>,
+    crossing: Option<CrossingSeed>,
+    knot_slope: Option<f64>,
+    previous_secant: Option<(f64, f64)>,
 }
 
 impl Measurement {
@@ -79,6 +127,7 @@ impl Measurement {
         let valid = |node: Node| node.0 < size;
         let ok = match objective {
             Terminal(node) => valid(node),
+            Sample { node, time } => valid(node) && start <= time && time <= stop,
             Differential { p, n } => valid(p) && (valid(n) || n == crate::GROUND),
             Integral { node, t1, t2 } | Average { node, t1, t2 } => {
                 valid(node) && start <= t1 && t1 < t2 && t2 <= stop && (t2 - t1).is_finite()
@@ -96,6 +145,8 @@ impl Measurement {
             objective,
             value: 0.,
             crossing: None,
+            knot_slope: None,
+            previous_secant: None,
         })
     }
 
@@ -119,17 +170,24 @@ impl Measurement {
         ]
     }
 
-    pub(crate) fn observe(
+    fn observe(
         &mut self,
         a: f64,
         x: &[f64],
         b: f64,
         y: &[f64],
+        interior: (&[f64], Midpoint),
         atol: f64,
     ) -> Result<()> {
         use TransientObjective::*;
         match self.objective {
             Terminal(node) => self.value = y[node.0],
+            Sample { node, time } => {
+                if a <= time && time <= b {
+                    self.value =
+                        ((b - time) / (b - a)) * x[node.0] + ((time - a) / (b - a)) * y[node.0];
+                }
+            }
             Differential { p, n } => self.value = y[p.0] - crate::voltage(y, n),
             Integral { node, .. } | Average { node, .. } => {
                 let [left, right] = self.quadrature(a, b);
@@ -139,30 +197,50 @@ impl Measurement {
                 node,
                 threshold,
                 direction,
-            } if self.crossing.is_none() => {
-                let (v, w) = (x[node.0], y[node.0]);
-                let rising = v < threshold && threshold <= w;
-                let falling = v > threshold && threshold >= w;
-                if (rising && direction != CrossingDirection::Falling)
-                    || (falling && direction != CrossingDirection::Rising)
-                {
-                    let dv = w - v;
-                    let inverse = -(b - a) / dv;
-                    if !dv.is_finite() || dv.abs() <= 16. * atol || !inverse.is_finite() {
-                        return Err(error("grazing or non-finite threshold crossing"));
-                    }
-                    let u = (threshold - v) / dv;
-                    self.value = if w == threshold { b } else { a + u * (b - a) };
-                    // Implicit function theorem at fixed interpolated time.
-                    self.crossing = Some((a, b, [inverse * (1. - u), inverse * u]));
-                }
+            } => {
+                let (stage, midpoint) = interior;
+                let values = [x, stage, y].map(|s| s[node.0] - threshold);
+                self.observe_crossing(a, b, values, midpoint, direction, atol)?;
             }
-            Crossing { .. } => {}
         }
         Ok(())
     }
 
+    pub(crate) fn observe_step(
+        &mut self,
+        sim: &Simulator,
+        step: &crate::DenseStep,
+        prior: Option<f64>,
+    ) -> Result<()> {
+        let mid = Midpoint::new(sim, step, prior)?;
+        self.observe(
+            step.start,
+            &step.first,
+            step.end,
+            &step.last,
+            (&step.stage, mid),
+            sim.config.atol,
+        )
+    }
+
+    pub(crate) fn stage_seed(&self, start: f64) -> Option<(Node, f64, Midpoint)> {
+        let seed = self.crossing.as_ref()?;
+        let TransientObjective::Crossing { node, .. } = self.objective else {
+            unreachable!()
+        };
+        (start == seed.start && seed.weights[1] != 0.).then_some((
+            node,
+            seed.weights[1],
+            seed.midpoint,
+        ))
+    }
+
     pub(crate) fn value(&self) -> Result<f64> {
+        if self.knot_slope.is_some() {
+            return Err(error(
+                "non-differentiable crossing at the end of the observation interval",
+            ));
+        }
         if matches!(self.objective, TransientObjective::Crossing { .. }) && self.crossing.is_none()
         {
             return Err(error(
@@ -180,6 +258,17 @@ impl Measurement {
         use TransientObjective::*;
         match self.objective {
             Terminal(node) if next.is_none() => rhs[node.0] = 1.,
+            Sample { node, time } => {
+                rhs[node.0] = if t == time {
+                    1.
+                } else if t < time {
+                    next.filter(|&b| time < b)
+                        .map_or(0., |b| (b - time) / (b - t))
+                } else {
+                    prev.filter(|&a| a < time)
+                        .map_or(0., |a| (time - a) / (t - a))
+                };
+            }
             Differential { p, n } if next.is_none() => {
                 rhs[p.0] = 1.;
                 if n != crate::GROUND {
@@ -191,11 +280,13 @@ impl Measurement {
                     + next.map_or(0., |b| self.quadrature(t, b)[0]);
             }
             Crossing { node, .. } => {
-                if let Some((a, b, [left, right])) = self.crossing {
-                    if t == a {
-                        rhs[node.0] = left;
-                    } else if t == b {
-                        rhs[node.0] = right;
+                if let Some(seed) = &self.crossing {
+                    if t == seed.start {
+                        rhs[node.0] = seed.weights[0];
+                    } else if t == seed.end {
+                        rhs[node.0] = seed.weights[2];
+                    } else if let Some((_, w)) = seed.older.filter(|&(time, _)| t == time) {
+                        rhs[node.0] = w;
                     }
                 }
             }
@@ -353,6 +444,42 @@ impl StageCsc {
     }
 }
 
+// A streaming sweep only needs the most recent numeric factors.
+pub(crate) struct PencilLu {
+    stage: StageCsc,
+    cached: Option<(CscPattern, GpLu)>,
+}
+
+impl PencilLu {
+    pub(crate) fn new() -> Self {
+        Self {
+            stage: StageCsc::new(),
+            cached: None,
+        }
+    }
+
+    pub(crate) fn last(&self) -> Option<&GpLu> {
+        self.cached.as_ref().map(|(_, lu)| lu)
+    }
+
+    pub(crate) fn factor(&mut self, g: &Matrix, c: &Matrix, alpha: f64) -> Result<&GpLu> {
+        let (pattern, values) = self.stage.pencil(g, c, alpha)?;
+        // Zero crossings (including underflow in alpha*C) can change the
+        // actual pattern even if the Jacobian stencils are frozen.
+        if self.cached.as_ref().is_none_or(|(p, _)| {
+            p.n != pattern.n || p.col_ptr != pattern.col_ptr || p.row_idx != pattern.row_idx
+        }) {
+            // Release the previous fill storage before allocating its replacement.
+            self.cached = None;
+            self.cached = Some((pattern.clone(), GpLu::analyze(pattern)?));
+        }
+        let (_, lu) = self.cached.as_mut().unwrap();
+        // Reuse the numeric buffers, but search for fresh pivots at every phase.
+        lu.factor(values)?;
+        Ok(lu)
+    }
+}
+
 // One pool per recording or reverse sweep. Templates never hold a numeric
 // factorization. Each returned stage owns its pivots and numeric workspace.
 struct LuTemplatePool {
@@ -450,6 +577,21 @@ struct History {
     parent: usize,
     charge: f64,
     flow: f64,
+}
+
+impl History {
+    fn pullback(&self, parent: &Bias, lambda: &[f64], rhs: &mut [f64]) {
+        for (i, &l) in lambda.iter().enumerate() {
+            for &(j, v) in parent.q.row(i) {
+                rhs[j] += self.charge * v * l;
+            }
+            if self.flow != 0. {
+                for &(j, v) in parent.f.row(i) {
+                    rhs[j] -= self.flow * v * l;
+                }
+            }
+        }
+    }
 }
 
 // Gear indexes [older, left, end]. Other methods index [left, (TR stage), end].
@@ -618,6 +760,15 @@ impl StartupSample {
     }
 }
 
+// The independent Euler or trapezoidal half-step contributes a direct
+// residual sample and a history term at the left endpoint.
+struct HalfStep<'a> {
+    history: History,
+    time: f64,
+    x: &'a [f64],
+    lambda: Vec<f64>,
+}
+
 /// Reusable factors for linear stage and terminal objectives on the recorded interval.
 pub struct AdjointTape {
     circuit: Circuit,
@@ -626,6 +777,9 @@ pub struct AdjointTape {
     biases: Vec<Bias>,
     stages: Vec<Stage>,
     steps: Vec<AdjointStep>,
+    // TR-BDF2 already stores the stage in biases. Keep other dense samples
+    // separate so they do not change the public stage or heatmap indexing.
+    dense: Vec<(Midpoint, Vec<f64>)>,
     injectable: Vec<bool>,
 }
 
@@ -638,12 +792,22 @@ fn check_jump(circuit: &Circuit, since: f64) -> Result<()> {
     Ok(())
 }
 
+// The UIC charge projection can depend on the differentiated parameters.
+// Neither reverse pass differentiates that projection at startup.
+pub(crate) fn check_adjoint_start(sim: &Simulator) -> Result<()> {
+    if sim.time == 0. && sim.config.uic {
+        return Err(error("adjoint does not support UIC startup at t=0"));
+    }
+    Ok(())
+}
+
 impl AdjointTape {
     /// Advance from the simulator's current time to an exact strobe endpoint.
     /// Each accepted implicit stage is factored once at its converged state.
     /// A switch jump ends the smooth interval and yields an error.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
         check_jump(&sim.circuit, sim.time)?;
+        check_adjoint_start(sim)?;
         if !sim.circuit.supports_adjoint() {
             return Err(error("device does not support ADJOINT recording"));
         }
@@ -699,11 +863,13 @@ impl AdjointTape {
             biases: vec![start],
             stages: vec![],
             steps: vec![],
+            dense: vec![],
             injectable,
         };
         while sim.time < strobe {
             let circuit = sim.circuit.clone();
-            let previous_h = sim.previous_charge_sample().map(|s| sim.time - s.time);
+            let prior = sim.previous_charge_sample().map(|s| s.time);
+            let previous_h = prior.map(|t| sim.time - t);
             let (step, _) = sim.step(strobe)?;
             check_jump(&sim.circuit, step.start)?;
             if !sim.circuit.same_devices(&circuit) {
@@ -711,8 +877,14 @@ impl AdjointTape {
             }
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
-            let middle = (step.method == Method::TrBdf2)
-                .then(|| (step.start + GAMMA * h, step.stage.into()));
+            let kind = Midpoint::new(sim, &step, prior)?;
+            let middle = if step.method == Method::TrBdf2 {
+                tape.dense.push((kind, Vec::new()));
+                Some((step.start + GAMMA * h, step.stage.into()))
+            } else {
+                tape.dense.push((kind, step.stage));
+                None
+            };
             for (i, (t, x)) in middle
                 .into_iter()
                 .chain([(step.end, step.last)])
@@ -756,9 +928,8 @@ impl AdjointTape {
         self.biases.iter().map(|b| (b.t, b.x.as_ref()))
     }
 
-    /// Value and parameter derivatives on accepted endpoints. Unlike
-    /// [Self::crossing_gradient], crossings here use linear interpolation
-    /// for all integration methods.
+    /// Value and parameter derivatives on the recorded grid. Crossings
+    /// use the dense output of each accepted integration method.
     pub fn objective_gradient(
         &self,
         objective: TransientObjective,
@@ -773,14 +944,20 @@ impl AdjointTape {
             n,
         )?;
         let mut left = &self.biases[0];
-        for step in &self.steps {
+        for (step, (kind, stage)) in self.steps.iter().zip(&self.dense) {
             let right = &self.biases[step.endpoint];
-            measurement.observe(left.t, &left.x, right.t, &right.x, self.atol)?;
+            let mid: &[f64] = if step.method == Method::TrBdf2 {
+                &self.biases[step.endpoint - 1].x
+            } else {
+                stage
+            };
+            measurement.observe(left.t, &left.x, right.t, &right.x, (mid, *kind), self.atol)?;
             left = right;
         }
         let value = measurement.value()?;
         let mut rhs = vec![vec![0.; n]; self.biases.len()];
         let mut prev = None;
+        let mut half = None;
         for (i, k) in std::iter::once(0)
             .chain(self.steps.iter().map(|s| s.endpoint))
             .enumerate()
@@ -788,9 +965,42 @@ impl AdjointTape {
             let t = self.biases[k].t;
             let next = self.steps.get(i).map(|s| self.biases[s.endpoint].t);
             measurement.seed(prev, t, next, &mut rhs[k]);
+            if let Some((node, weight, kind)) = measurement.stage_seed(t) {
+                match kind {
+                    Midpoint::TrBdf2 => rhs[k + 1][node.0] = weight,
+                    Midpoint::Half { alpha, flow } => {
+                        let time = t + 0.5 * self.steps[i].h;
+                        let x = self.dense[i].1.as_slice();
+                        let (f, q) = self.circuit.transient_jacobians(time, x)?;
+                        let mut lambda = vec![0.; n];
+                        lambda[node.0] = weight;
+                        step_linearize(&f, &q, alpha, &[])?
+                            .solve_transpose(&mut lambda, &mut vec![0.; n]);
+                        if lambda.iter().any(|v| !v.is_finite()) {
+                            return Err(error("non-finite dense half-step adjoint"));
+                        }
+                        let history = History {
+                            parent: k,
+                            charge: alpha,
+                            flow,
+                        };
+                        history.pullback(&self.biases[k], &lambda, &mut rhs[k]);
+                        half = Some(HalfStep {
+                            history,
+                            time,
+                            x,
+                            lambda,
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+            }
             prev = Some(t);
         }
-        Ok((value, self.derivatives(rhs, params, workers)?))
+        Ok((
+            value,
+            self.derivatives_with_half(rhs, params, workers, half)?,
+        ))
     }
 
     fn terminal_weights(&self, objective: &[f64]) -> Result<Vec<Vec<f64>>> {
@@ -818,17 +1028,7 @@ impl AdjointTape {
             }
             visit(k + 1, stage, lambda);
             for hist in &stage.history {
-                let parent = &self.biases[hist.parent];
-                for (i, &l) in lambda.iter().enumerate() {
-                    for &(j, v) in parent.q.row(i) {
-                        parents[hist.parent][j] += hist.charge * v * l;
-                    }
-                    if hist.flow != 0. {
-                        for &(j, v) in parent.f.row(i) {
-                            parents[hist.parent][j] -= hist.flow * v * l;
-                        }
-                    }
-                }
+                hist.pullback(&self.biases[hist.parent], lambda, &mut parents[hist.parent]);
             }
         }
         Ok(rhs.swap_remove(0))
@@ -1049,12 +1249,32 @@ impl AdjointTape {
         params: &[TransientParameter],
         workers: usize,
     ) -> Result<Vec<DcMismatchDerivative>> {
+        self.derivatives_with_half(objective, params, workers, None)
+    }
+
+    fn derivatives_with_half(
+        &self,
+        objective: Vec<Vec<f64>>,
+        params: &[TransientParameter],
+        workers: usize,
+        half: Option<HalfStep<'_>>,
+    ) -> Result<Vec<DcMismatchDerivative>> {
         use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN};
         if workers == 0 {
             return Err(error("parameter gradient needs at least one worker"));
         }
         let n = self.injectable.len();
         let mut weights = vec![vec![(0., 0.); n]; self.biases.len()];
+        let auxiliary = half.as_ref().map(|s| {
+            for (w, &l) in weights[s.history.parent].iter_mut().zip(&s.lambda) {
+                w.0 -= s.history.flow * l;
+                w.1 += s.history.charge * l;
+            }
+            s.lambda
+                .iter()
+                .map(|&l| (-l, -s.history.charge * l))
+                .collect::<Vec<_>>()
+        });
         let mut initial = self.reverse(objective, |k, stage, lambda| {
             for (i, &l) in lambda.iter().enumerate() {
                 weights[k][i].0 -= l;
@@ -1116,7 +1336,15 @@ impl AdjointTape {
             let tran = self
                 .samples()
                 .zip(&weights)
-                .map(|((t, x), w)| (t, x, ANALYSIS_TRAN, w.as_slice()));
+                .enumerate()
+                .flat_map(|(i, ((t, x), w))| {
+                    let extra = half
+                        .as_ref()
+                        .zip(auxiliary.as_ref())
+                        .filter(|(s, _)| s.history.parent == i)
+                        .map(|(s, a)| (s.time, s.x, ANALYSIS_TRAN, a.as_slice()));
+                    std::iter::once((t, x, ANALYSIS_TRAN, w.as_slice())).chain(extra)
+                });
             *value = self
                 .circuit
                 .transient_derivative(param, slopes.chain(dc).chain(pre).chain(tran))?;

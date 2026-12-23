@@ -92,92 +92,101 @@ impl Monodromy {
     /// chains of the initial dimension. A full projection gives
     /// the selected sector's spectrum with algebraic multiplicity.
     pub fn top_multipliers(&self, krylov_dim: usize) -> Result<Vec<Complex64>> {
-        let n = self.cell_dimension();
-        let mut m = n.min(krylov_dim);
-        if m < n.min(8) || m == 0 {
-            return Err(
-                error("Floquet Krylov dimension must cover the requested top eight").into(),
-            );
-        }
-        // A deterministic dense start also excites antisymmetric modes.
-        let mut seed: Vec<_> = (0..self.dimension())
-            .map(|i| ((i + 1) as f64 * std::f64::consts::SQRT_2).sin())
-            .collect();
-        let mut basis = Vec::with_capacity(m);
-        let mut h = vec![vec![Complex64::default(); m]; m];
-        let mut starts = 1;
-        let mut axis = 0;
-        let mut limit = n.min(m.saturating_mul(4));
-        let restart_limit = n.min(m.saturating_mul(8));
-        for j in 0..restart_limit {
-            let length = norm(&seed);
-            for x in &mut seed {
-                *x /= length;
-            }
-            basis.push(seed);
-            let mut v = self.apply(&basis[j])?;
-            let scale = norm(&v);
-            if !scale.is_finite() {
-                return Err(error("Arnoldi product norm overflow").into());
-            }
-            orthogonalize(&mut v, &basis, n, |i, a| h[i][j] += a);
-            if j + 1 == n {
-                return leading(h);
-            }
-            let residual = norm(&v);
-            let breakdown = residual <= 64. * f64::EPSILON * scale;
-            if breakdown {
-                limit = restart_limit;
-            }
-            if j + 1 == m {
-                // One invariant Krylov chain can supply only one copy of
-                // each semisimple eigenvalue. A zero tail alone does not
-                // establish multiplicity. Allow up to eight independent starts.
-                if (!breakdown && starts == 1) || starts >= 8 {
-                    let values = leading(h.clone())?;
-                    if values.iter().all(|&mu| converged(&h, mu, residual)) {
-                        return Ok(values);
-                    }
-                }
-                if m == limit {
-                    break;
-                }
-                m = limit.min(m.saturating_mul(2));
-                h.resize_with(m, Vec::new);
-                for row in &mut h {
-                    row.resize(m, Complex64::default());
-                }
-            }
-            if !breakdown {
-                h[j + 1][j].re = residual;
-            } else {
-                // Coordinate vectors can repeatedly sample the same eigenspace
-                // when equal modes occupy contiguous rows. Use a reproducible
-                // dense start across the whole complement, with axes as a
-                // rank fallback. Leave the Hessenberg subdiagonal zero.
-                let key = crate::noise::mix(starts);
-                starts += 1;
-                for (i, x) in v.iter_mut().enumerate() {
-                    *x = crate::noise::normal(key ^ i as u64);
-                }
-                orthogonalize(&mut v, &basis, n, |_, _| {});
-                while norm(&v) <= f64::EPSILON.sqrt() {
-                    if axis == n {
-                        return Err(error("Arnoldi basis lost rank").into());
-                    }
-                    v.fill(0.);
-                    v[axis] = 1.;
-                    axis += 1;
-                    orthogonalize(&mut v, &basis, n, |_, _| {});
-                }
-            }
-            seed = v;
-        }
-        Err(error(format!(
-            "Floquet Arnoldi did not converge in {limit} products"
-        ))
-        .into())
+        leading_multipliers(self.cell_dimension(), self.dimension(), krylov_dim, |v| {
+            self.apply(v)
+        })
     }
+}
+
+// Real section maps have dimension n. Bloch maps pack two n-vectors.
+pub(crate) fn leading_multipliers(
+    n: usize,
+    dimension: usize,
+    krylov_dim: usize,
+    mut apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+) -> Result<Vec<Complex64>> {
+    let mut m = n.min(krylov_dim);
+    if m < n.min(8) || m == 0 {
+        return Err(error("Floquet Krylov dimension must cover the requested top eight").into());
+    }
+    // A deterministic dense start also excites antisymmetric modes.
+    let mut seed: Vec<_> = (0..dimension)
+        .map(|i| ((i + 1) as f64 * std::f64::consts::SQRT_2).sin())
+        .collect();
+    let mut basis = Vec::with_capacity(m);
+    let mut h = vec![vec![Complex64::default(); m]; m];
+    let mut starts = 1;
+    let mut axis = 0;
+    let mut limit = n.min(m.saturating_mul(4));
+    let restart_limit = n.min(m.saturating_mul(8));
+    for j in 0..restart_limit {
+        let length = norm(&seed);
+        for x in &mut seed {
+            *x /= length;
+        }
+        basis.push(seed);
+        let mut v = apply(&basis[j])?;
+        let scale = norm(&v);
+        if !scale.is_finite() {
+            return Err(error("Arnoldi product norm overflow").into());
+        }
+        orthogonalize(&mut v, &basis, n, |i, a| h[i][j] += a);
+        if j + 1 == n {
+            return leading(h);
+        }
+        let residual = norm(&v);
+        let breakdown = residual <= 64. * f64::EPSILON * scale;
+        if breakdown {
+            limit = restart_limit;
+        }
+        if j + 1 == m {
+            // One invariant Krylov chain can supply only one copy of
+            // each semisimple eigenvalue. A zero tail alone does not
+            // establish multiplicity. Allow up to eight independent starts.
+            if (!breakdown && starts == 1) || starts >= 8 {
+                let values = leading(h.clone())?;
+                if values.iter().all(|&mu| converged(&h, mu, residual)) {
+                    return Ok(values);
+                }
+            }
+            if m == limit {
+                break;
+            }
+            m = limit.min(m.saturating_mul(2));
+            h.resize_with(m, Vec::new);
+            for row in &mut h {
+                row.resize(m, Complex64::default());
+            }
+        }
+        if !breakdown {
+            h[j + 1][j].re = residual;
+        } else {
+            // Coordinate vectors can repeatedly sample the same eigenspace
+            // when equal modes occupy contiguous rows. Use a reproducible
+            // dense start across the whole complement, with axes as a
+            // rank fallback. Leave the Hessenberg subdiagonal zero.
+            let key = crate::noise::mix(starts);
+            starts += 1;
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = crate::noise::normal(key ^ i as u64);
+            }
+            orthogonalize(&mut v, &basis, n, |_, _| {});
+            while norm(&v) <= f64::EPSILON.sqrt() {
+                if axis == n {
+                    return Err(error("Arnoldi basis lost rank").into());
+                }
+                v.fill(0.);
+                v[axis] = 1.;
+                axis += 1;
+                orthogonalize(&mut v, &basis, n, |_, _| {});
+            }
+        }
+        seed = v;
+    }
+    Err(error(format!(
+        "Floquet Arnoldi did not converge in {limit} products"
+    ))
+    .into())
 }
 
 #[cfg(test)]

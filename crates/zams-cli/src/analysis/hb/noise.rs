@@ -413,7 +413,14 @@ pub(super) fn run(
         Vec::new()
     };
     let typed_name = typed.as_ref().map(|t| t.name.clone());
-    let mut models = if flicker {
+    let use_models = devices::use_model_noise(&circuit, flicker);
+    if use_models && (ranked || rf) {
+        return Err(
+            "PNoise with model flicker supports totals only, without ranking or sideband filters"
+                .into(),
+        );
+    }
+    let mut models = if use_models {
         Vec::new()
     } else {
         devices::load(deck, &mut circuit, typed)?
@@ -476,10 +483,10 @@ pub(super) fn run(
             .map(|xf| Attribution::new(xf, &row_names, k, models.len()))
             .transpose()?;
         let mut sample = 0;
-        let point = if flicker {
+        let point = if use_models {
             // The device path includes intrinsic power laws and passive channels.
             // Each diagonal entry is the one-sided PSD of its probe.
-            let p = circuit.hb_pnoise_devices(&hb, hz, [(output, GROUND); 2])?;
+            let p = circuit.hb_model_noise(&hb, hz, [(output, GROUND); 2], flicker)?;
             zams_solve::HbNoisePoint {
                 output_psd: p.output_psd[0][0].re,
                 half_band_psd: p.half_band_psd[0][0].re,

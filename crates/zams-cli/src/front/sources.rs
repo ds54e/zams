@@ -537,8 +537,16 @@ impl Sources {
         !self.steps.is_empty()
     }
 
+    fn check_waveform_step(&self, name: &str) -> Result<()> {
+        if self.use_waveform && self.is_stepped(&name.to_ascii_lowercase()) {
+            return Err(format!(
+                "cannot .step waveform source {name} directly, use .step param with a parameterized waveform"
+            ).into());
+        }
+        Ok(())
+    }
+
     // File-backed sources are extracted before lower() sees the rendered deck.
-    // Select their bias in the same scope, leaving the samples active in tran.
     pub(super) fn file_bias(
         &self,
         name: &str,
@@ -546,7 +554,8 @@ impl Sources {
         scope: &Scope,
         key: DrawKey,
     ) -> Result<Option<f64>> {
-        if scope.path.is_empty() && !self.use_waveform {
+        if scope.path.is_empty() {
+            self.check_waveform_step(name)?;
             if let Some(bias) = self.steps.get(name) {
                 return Ok(Some(scope.value(bias, key)?));
             }
@@ -620,6 +629,9 @@ impl Sources {
             pwl_options,
             modifiers,
         } = Clauses::parse(name, args)?;
+        if stepped && !transient.is_empty() {
+            self.check_waveform_step(name)?;
+        }
         let voltage_source = name.starts_with(['V', 'v']);
         let normalized = transient
             .first()

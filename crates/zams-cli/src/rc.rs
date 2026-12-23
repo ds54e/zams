@@ -4,7 +4,9 @@
 mod pex;
 mod pins;
 pub(crate) use pins::PinBindings;
+mod provenance;
 mod reduction;
+pub(crate) use provenance::WireMap;
 
 use crate::{expr::scalar, Result};
 use std::{
@@ -45,6 +47,7 @@ fn literal(name: &str, divider: char) -> Cow<'_, str> {
 enum Import<'a> {
     Parasitics,
     Sensitivity,
+    Wire,
     Inspect,
     Reduce(Option<&'a str>),
 }
@@ -98,6 +101,7 @@ impl DefinedNets {
 pub struct Network {
     defined: DefinedNets,
     labels: Option<DspfLabels>,
+    pub(crate) wires: Option<WireMap>,
     names: HashMap<String, u32>,
     ports: BTreeSet<u32>,
     hierarchical_owners: BTreeSet<String>,
@@ -369,6 +373,7 @@ impl Network {
             .is_some_and(|s| s.eq_ignore_ascii_case("spef"));
         let mut reader = crate::source_text::SourceText::load(path)?;
         let mut net = Self {
+            wires: matches!(import, Import::Wire | Import::Reduce(_)).then(|| WireMap::new(path)),
             labels: matches!(import, Import::Sensitivity).then(DspfLabels::default),
             // Only export needs to retain the input record layout.
             dspf: reduction.then(reduction::Dspf::new),
@@ -428,6 +433,16 @@ impl Network {
                 .into());
             }
             let s = line.trim();
+            if let Some(wires) = &mut net.wires {
+                if let Some(record) = s.strip_prefix("*%wire ") {
+                    wires.archive.push_str(record);
+                    wires.archive.push('\n');
+                    continue;
+                }
+                if let Some(comment) = s.strip_prefix("* ") {
+                    wires.annotate(count + 1, comment);
+                }
+            }
             // A SPICE file may have a free-text title. Keep headerless
             // cards, directives and DSPF annotations on the first line.
             if count == 1
@@ -461,7 +476,7 @@ impl Network {
             // including on the same line as *SPEF.
             let mut rest = s;
             if !spef {
-                rest = lexer.skip_comments(rest, count);
+                rest = lexer.skip_comments(rest, count, net.wires.as_mut());
                 if rest.is_empty() {
                     continue;
                 }
@@ -479,7 +494,9 @@ impl Network {
                 return Err(format!("{}:{count}: {reason}", path.display()).into());
             }
             if spef {
-                while let Some((token, start)) = lexer.next(&mut rest, count, &spef_state) {
+                while let Some((token, start)) =
+                    lexer.next(&mut rest, count, &spef_state, net.wires.as_mut())
+                {
                     record.push(&token, start, &mut spef_state, &mut net, path)?;
                 }
                 if lexer
@@ -504,7 +521,13 @@ impl Network {
                 }
                 continue;
             }
-            let record = dspf_record(rest, &mut lexer.block, count, net.divider.unwrap_or('/'));
+            let record = dspf_record(
+                rest,
+                &mut lexer.block,
+                count,
+                net.divider.unwrap_or('/'),
+                net.wires.as_mut(),
+            );
             lexer.escaped |= record.contains([LITERAL_SLASH, LITERAL_DIVIDER]);
             let s = record.as_ref();
             let cmd = s.split_whitespace().next().unwrap_or("");
@@ -602,7 +625,7 @@ impl Network {
             && net.boundary_shorts.is_empty()
             && spef_state.shorts.is_empty()
             // A host deck can still bind the formals of a fully reduced subcircuit.
-            && (formals.is_empty() || !matches!(import, Import::Parasitics | Import::Sensitivity))
+            && (formals.is_empty() || !matches!(import, Import::Parasitics | Import::Sensitivity | Import::Wire))
         {
             return Err(format!("{}:{}: no RC records", path.display(), count.max(1)).into());
         }
@@ -662,6 +685,14 @@ impl Network {
         if !reduction && !net.pins.is_empty() {
             net.index_detached_roots();
         }
+        if let Some(mut map) = net.wires.take() {
+            map.finish(&net, spef_state.delimiter.unwrap_or(':'));
+            if !reduction {
+                map.restore()
+                    .map_err(|e| format!("{}: invalid wire provenance: {e}", path.display()))?;
+            }
+            net.wires = Some(map);
+        }
         Ok(net)
     }
 
@@ -678,7 +709,9 @@ impl Network {
             return Ok(());
         };
         if !crate::front::is_spice_ground(ground) && self.driven_return(ground, cards, source)? {
-            let import = if cards.sens_rc.is_some() {
+            let import = if self.wires.is_some() {
+                Import::Wire
+            } else if cards.sens_rc.is_some() {
                 Import::Sensitivity
             } else {
                 Import::Parasitics
@@ -978,7 +1011,13 @@ fn dspf_name_field(prefix: &str, field: usize) -> bool {
 }
 
 // Decode names and strip comments in one pass for headers, annotations and RC cards.
-fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64, divider: char) -> Cow<'a, str> {
+fn dspf_record<'a>(
+    s: &'a str,
+    block: &mut Option<u64>,
+    line: u64,
+    divider: char,
+    mut wires: Option<&mut WireMap>,
+) -> Cow<'a, str> {
     let mut decoded = String::new();
     let mut start = 0;
     let mut end = s.len();
@@ -1000,6 +1039,9 @@ fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64, divider: char
             '/' if rest.starts_with('*') => {
                 decoded.push_str(&s[start..i]);
                 decoded.push(' ');
+                if let Some(map) = &mut wires {
+                    map.annotate(line, rest[1..].split("*/").next().unwrap());
+                }
                 let Some((_, tail)) = rest[1..].split_once("*/") else {
                     *block = Some(line);
                     return Cow::Owned(decoded);
@@ -1036,6 +1078,13 @@ fn dspf_record<'a>(s: &'a str, block: &mut Option<u64>, line: u64, divider: char
             in_field = true;
         }
     }
+    if let Some(map) = wires.filter(|_| end < s.len()) {
+        let comment = &s[end..];
+        map.annotate(
+            line + u64::from(end == 0),
+            comment.strip_prefix("//").unwrap_or(&comment[1..]),
+        );
+    }
     if start == 0 {
         Cow::Borrowed(&s[..end])
     } else {
@@ -1060,10 +1109,11 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Re
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|NET") {
-        let name = w
-            .next()
-            .ok_or("missing DSPF net name")?
-            .to_ascii_lowercase();
+        let owner_name = w.next().ok_or("missing DSPF net name")?;
+        if let Some(map) = &mut net.wires {
+            map.owner = owner_name.into();
+        }
+        let name = owner_name.to_ascii_lowercase();
         net.defined.define("*|NET", &name, line)?;
         if let Some(divider) = net.divider {
             net.record_owner(&name, divider);
@@ -1183,6 +1233,12 @@ fn dspf_rc<'a>(
         let Some((key, value)) = field.split_once('=') else {
             return Err("unexpected RC fields".into());
         };
+        if key.eq_ignore_ascii_case("layer") && !value.is_empty() {
+            if let Some(map) = &mut net.wires {
+                map.annotate(line, field);
+            }
+            continue;
+        }
         if !key.eq_ignore_ascii_case("w") && !key.eq_ignore_ascii_case("l") {
             return Err(format!("unexpected RC field {field}").into());
         }
@@ -1205,6 +1261,9 @@ fn dspf_rc<'a>(
         return Ok(());
     }
     net.add(r, p, n, x)?;
+    if let Some(map) = &mut net.wires {
+        map.record(r, (p, n, x), name, line);
+    }
     if let Some(labels) = &mut net.labels {
         let branches = if r {
             &mut labels.resistors
@@ -1218,13 +1277,19 @@ fn dspf_rc<'a>(
 
 #[derive(Default)]
 struct SpefLexer {
+    token_line: u64,
     escaped: bool,
     block: Option<u64>,
     quoted: Option<(u64, String)>,
 }
 
 impl SpefLexer {
-    fn skip_comments<'a>(&mut self, mut rest: &'a str, line: u64) -> &'a str {
+    fn skip_comments<'a>(
+        &mut self,
+        mut rest: &'a str,
+        line: u64,
+        mut wires: Option<&mut WireMap>,
+    ) -> &'a str {
         loop {
             if self.block.is_some() {
                 let Some((_, tail)) = rest.split_once("*/") else {
@@ -1234,12 +1299,19 @@ impl SpefLexer {
                 self.block = None;
             }
             rest = rest.trim_start();
-            if rest.starts_with("//") {
+            let target = line + u64::from(self.token_line != line);
+            if let Some(comment) = rest.strip_prefix("//") {
+                if let Some(map) = wires {
+                    map.annotate(target, comment);
+                }
                 return "";
             }
             let Some(tail) = rest.strip_prefix("/*") else {
                 return rest;
             };
+            if let Some(map) = &mut wires {
+                map.annotate(target, tail.split("*/").next().unwrap());
+            }
             self.block = Some(line);
             rest = tail;
         }
@@ -1252,13 +1324,15 @@ impl SpefLexer {
         rest: &mut &'a str,
         line: u64,
         spef: &Spef,
+        wires: Option<&mut WireMap>,
     ) -> Option<(Cow<'a, str>, u64)> {
         if self.quoted.is_none() {
-            *rest = self.skip_comments(rest, line);
+            *rest = self.skip_comments(rest, line, wires);
             if rest.is_empty() {
                 return None;
             }
         }
+        self.token_line = line;
         let mut quoted = self.quoted.is_some();
         let mut chars = rest.char_indices();
         let mut end = rest.len();
@@ -1842,9 +1916,11 @@ impl Spef {
                 if self.inside_net {
                     return Err("invalid *D_NET or missing *END".into());
                 }
-                self.owner = self
-                    .name(w.next().ok_or("missing *D_NET name")?, scratch)?
-                    .to_ascii_lowercase();
+                let owner = self.name(w.next().ok_or("missing *D_NET name")?, scratch)?;
+                if let Some(map) = &mut net.wires {
+                    map.owner = owner.into();
+                }
+                self.owner = owner.to_ascii_lowercase();
                 net.defined.define("*D_NET", &self.owner, fields[0].1)?;
                 self.cap_total = spef_value(
                     w.next().ok_or("missing *D_NET total capacitance")?,
@@ -1975,6 +2051,9 @@ impl Spef {
                 if !r {
                     self.cap_sum += value;
                 }
+                if let Some(map) = &mut net.wires {
+                    map.record(r, (p, n, value), cmd, fields[0].1);
+                }
                 if r && value == 0. {
                     self.shorts.push((p, n));
                     return Ok(());
@@ -2023,6 +2102,9 @@ impl Spef {
             }
             *ordinal += 1;
             if *ordinal <= *kept {
+                if let Some(map) = &mut net.wires {
+                    map.mirror(index - 1);
+                }
                 return false;
             }
             *kept = *ordinal;

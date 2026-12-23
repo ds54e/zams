@@ -2682,7 +2682,15 @@ impl OsdiArena {
 
     fn load_densities(&self, hz: f64, psd: &mut [f64], log_density: &mut Vec<f64>) -> Result<()> {
         self.load_native_densities(hz, psd, log_density)?;
-        for (source, p) in psd.iter().enumerate() {
+        for (source, p) in psd.iter_mut().enumerate() {
+            // R3_CMC signs its independent body flicker power with Irb.
+            // Only this named source encodes orientation in the density.
+            let desc = self.model();
+            if desc.name.eq_ignore_ascii_case("r3_cmc")
+                && desc.noise_sources[source].0 == "body 1/f noise"
+            {
+                *p = p.abs();
+            }
             if !p.is_finite() || *p < 0. {
                 return Err(invalid(format!(
                     "noise source {source} at {hz} Hz has PSD {p}"
@@ -2705,7 +2713,6 @@ impl OsdiArena {
         bias: &[f64],
         grid: &'g [f64],
     ) -> Result<crate::NoiseTape<'g>> {
-        self.check_small_signal()?;
         crate::noise::validate_frequency_grid(grid)?;
         let row = |n| {
             if n == GROUND {
@@ -2782,6 +2789,11 @@ impl OsdiArena {
             .zip(tape.densities(0).unwrap())
             .map(|((_, p, n), &psd)| (*p, *n, psd))
             .collect())
+    }
+
+    /// A complete set of typed flicker laws with KCL terminals.
+    pub fn supports_power_laws(&self) -> bool {
+        self.model().pure_power_laws()
     }
 
     /// Verify from the descriptor that every noise law is white at every bias.
@@ -3923,9 +3935,6 @@ impl OsdiArena {
     ) -> Result<InstanceEvalOutput<'_>> {
         let bias = bias.into();
         let gmin = bias.gmin;
-        if flags & (ANALYSIS_AC | ANALYSIS_NOISE) != 0 && mode != EvalMode::NoiseSources {
-            self.check_small_signal()?;
-        }
         let (inst, model) = self.data();
         let mut dt = 0.;
         if let Transient::Osdi05(runtime) = &mut self.transient {

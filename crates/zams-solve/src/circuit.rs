@@ -29,6 +29,8 @@ pub use sens::{
 mod sweep;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
+#[path = "circuit/capacitance.rs"]
+mod capacitance;
 #[path = "circuit_components.rs"]
 mod circuit_components;
 pub use circuit_components::{
@@ -47,6 +49,7 @@ pub(crate) use circuit_probe::ProbeBiases;
 mod condense;
 #[doc(hidden)]
 pub use condense::reduced::PassiveSchur;
+pub(crate) use condense::reduced::PASSIVE_BORDER_TAG;
 #[path = "tline.rs"]
 mod tline;
 use tline::Line;
@@ -1166,8 +1169,10 @@ pub struct CircuitBuilder {
     stiff_links: Vec<(usize, usize, usize)>,
     resistor_branches: BTreeMap<usize, Node>,
     resistor_temperatures: BTreeMap<usize, f64>,
+    resistor_models: BTreeMap<usize, crate::ResistorNoise>,
     inductors: Vec<(Node, Node, Node, f64)>,
     capacitors: Vec<(Node, Node, f64)>,
+    has_negative_capacitance: bool,
     linear_branches: Vec<(Node, Node, Node, Node, f64)>,
     q: Vec<(Node, Node, f64)>,
     named_sources: BTreeMap<String, NamedSource>,
@@ -1612,6 +1617,8 @@ impl CircuitBuilder {
         Ok(index)
     }
     /// Zero capacitance and shorted terminals contribute no charge or storage.
+    /// Signed capacitors on distinct terminals require a positive semidefinite
+    /// linear capacitance matrix at build time.
     pub fn capacitor(&mut self, p: Node, n: Node, c: f64) {
         self.stamp_capacitor(p, n, c);
     }
@@ -1625,7 +1632,7 @@ impl CircuitBuilder {
         c: f64,
         ic: impl Into<Option<f64>>,
     ) -> Result<()> {
-        if !self.allocated_terminals(p, n) || !c.is_finite() || c < 0. {
+        if !self.allocated_terminals(p, n) || !c.is_finite() || (p == n && c < 0.) {
             return Err(error("invalid capacitor terminals or capacitance"));
         }
         let ic = ic.into();
@@ -1685,11 +1692,22 @@ impl CircuitBuilder {
     }
     // Netlist sensitivity registration needs to know whether a slot was added.
     pub(crate) fn stamp_capacitor(&mut self, p: Node, n: Node, c: f64) -> bool {
-        if !c.is_finite() || c < 0. {
+        if !c.is_finite() {
             // Preserve signed infinities for the matrix entry diagnostic.
-            let value = if c.is_finite() { f64::NAN } else { c };
-            self.q.push((p, p, value));
+            self.q.push((p, p, c));
             return false;
+        }
+        if c < 0. {
+            if p == n {
+                let node = capacitance::node_name(&self.names, p);
+                self.invalid_device.get_or_insert_with(|| {
+                    error(format!(
+                        "invalid device parameter: negative capacitance {c:e} F on shorted node {node}"
+                    ))
+                });
+                return false;
+            }
+            self.has_negative_capacitance = true;
         }
         if c == 0. || p == n {
             // Retain only unresolved terminals for the final dimension check.
@@ -1768,7 +1786,7 @@ impl CircuitBuilder {
     pub fn inductor(&mut self, p: Node, n: Node, l: f64) -> Node {
         let b = self.branch_kvl(p, n, None, None);
         self.inductors.push((p, n, b, l));
-        self.q.push((b, b, if l > 0. { -l } else { f64::NAN }));
+        self.q.push((b, b, -l));
         b
     }
     /// Bind a K card to two inductor branches. Keep the existing flux
@@ -2020,7 +2038,7 @@ impl CircuitBuilder {
         a
     }
 
-    fn add_channel(
+    pub(crate) fn add_channel(
         &mut self,
         waves: Vec<Node>,
         energy_divisor: f64,
@@ -2113,6 +2131,32 @@ impl CircuitBuilder {
         }
         self.gmin = Some(gmin);
         Ok(())
+    }
+
+    /// Restore noise parameters after front-end reduction to ohms.
+    pub fn set_resistor_noise(
+        &mut self,
+        values: &BTreeMap<String, crate::ResistorNoise>,
+    ) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let mut pending: std::collections::BTreeSet<_> = values.keys().collect();
+        for (name, device) in &self.sens_devices {
+            if let sens::Device::Resistor(i, ..) = device {
+                if pending.remove(name) {
+                    self.resistor_models.insert(*i, values[name]);
+                }
+            }
+        }
+        if let Some(name) = pending.first() {
+            return Err(error(format!("unbound resistor noise model on {name}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_last_resistor_noise(&mut self, model: crate::ResistorNoise) {
+        self.resistor_models.insert(self.resistors.len() - 1, model);
     }
 
     // Temperature is independent of the resistance law. Store only overrides
@@ -2611,6 +2655,27 @@ impl CircuitBuilder {
     }
 
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
+        // A forest of DC shorts already enforces KVL on each chord.
+        // Set the free chord currents to zero only in the DC solve.
+        let mut dc_chords = Vec::new();
+        if !self.inductors.is_empty() {
+            let ground = self.init.len();
+            let mut forest = circuit_components::Components::new(ground + 1);
+            for &(p, n, branch, l) in &self.inductors {
+                if !l.is_finite() || l <= 0. {
+                    return Err(error(format!(
+                        "inductor branch {}: inductance must be finite and positive, got {l:e} H",
+                        branch.0
+                    )));
+                }
+                let (a, b) = (p.0.min(ground), n.0.min(ground));
+                if forest.root(a) == forest.root(b) {
+                    dc_chords.push(branch);
+                } else {
+                    forest.join(a, b);
+                }
+            }
+        }
         // W controls may refer to a branch declared later in the deck.
         // Once bound, continuous switches need no discrete state changes.
         for i in 0..self.switches.len() {
@@ -2760,6 +2825,7 @@ impl CircuitBuilder {
         }
         let mut breaks = Vec::new();
         let mut source_jumps = self.current_jumps;
+        let mut pulse_resets = Vec::new();
         breaks.extend_from_slice(&source_jumps);
         let mut exp_edges = Vec::new();
         for (index, (_, _, src)) in self.sources.iter().enumerate() {
@@ -2783,6 +2849,9 @@ impl CircuitBuilder {
                     if let Some(edges) = w.exp_edges() {
                         exp_edges.extend(edges);
                     }
+                }
+                Source::Pulse(p) if p.lo != p.hi && p.period < p.rise + p.width + p.fall => {
+                    pulse_resets.push(index);
                 }
                 _ => (),
             }
@@ -3100,8 +3169,11 @@ impl CircuitBuilder {
             resistors: self.resistors,
             resistor_branches: self.resistor_branches,
             resistor_temperatures: self.resistor_temperatures,
+            resistor_models: self.resistor_models,
+            dc_chords,
             inductors: self.inductors,
             capacitors: self.capacitors,
+            has_negative_capacitance: self.has_negative_capacitance,
             temperature: self.temp_c.unwrap_or(27.) + 273.15,
             linear_branches: self.linear_branches,
             named_sources: self.named_sources,
@@ -3116,6 +3188,7 @@ impl CircuitBuilder {
             bjts: self.bjts,
             breaks,
             source_jumps,
+            pulse_resets,
             periodic_current_jumps: self.periodic_current_jumps,
             rate_guards: self.rate_guards,
             exp_edges,
@@ -3332,7 +3405,8 @@ impl CircuitBuilder {
             source_limit: SourceLimit::Normal,
             floating_jump: None,
             sparse_lu_mode: Default::default(),
-            alternating_linear_stages: false,
+            linear_capacity: 1,
+            linear_landing: false,
             chord_depth: 1,
             condense: false,
             reduced_newton: false,
@@ -3348,6 +3422,9 @@ impl CircuitBuilder {
 
 impl Circuit {
     fn validate_assembly(self, behavioral_sources: Vec<usize>) -> Result<Self> {
+        if self.core.has_negative_capacitance {
+            self.validate_capacitance()?;
+        }
         if !behavioral_sources.is_empty() {
             let terms = DcTerms {
                 cold_init: true,
@@ -3518,11 +3595,14 @@ struct DeviceLaws {
     recipes: Arc<[(osdi::ArenaRecipe, zams_osdi::PurityReport)]>,
     init: Vec<f64>,
     sens_devices: Vec<(String, sens::Device)>,
+    dc_chords: Vec<Node>,
     resistors: Vec<(Node, Node, f64)>,
     resistor_branches: BTreeMap<usize, Node>,
     resistor_temperatures: BTreeMap<usize, f64>,
+    resistor_models: BTreeMap<usize, crate::ResistorNoise>,
     inductors: Vec<(Node, Node, Node, f64)>,
     capacitors: Vec<(Node, Node, f64)>,
+    has_negative_capacitance: bool,
     linear_branches: Vec<(Node, Node, Node, Node, f64)>,
     named_sources: BTreeMap<String, NamedSource>,
     sources: Vec<(Node, Node, Source)>,
@@ -3535,6 +3615,7 @@ struct DeviceLaws {
     damping_devices: Vec<usize>,
     breaks: Vec<f64>,
     source_jumps: Vec<f64>,
+    pulse_resets: Vec<usize>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
     exp_edges: Vec<(f64, f64)>,
@@ -3742,7 +3823,8 @@ pub struct Circuit {
     pub(crate) floating_jump: Option<f64>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
-    pub(crate) alternating_linear_stages: bool,
+    pub(crate) linear_capacity: usize,
+    linear_landing: bool,
     pub(crate) chord_depth: u8,
     pub(crate) condense: bool,
     pub(crate) reduced_newton: bool,
@@ -4782,7 +4864,7 @@ impl ReducedNewton {
             }
         }
         let split = circuit.passive_linear_decomposition();
-        let mut cliques = Self::passive_cliques(&split, &index, &mut interior, &mut kept);
+        let mut cliques = Self::passive_cliques(&split, &index, &mut interior, &mut kept)?;
         let boundary: Vec<_> = (0..n).filter(|&i| kept[i]).collect();
         let m = boundary.len();
         if m == 0 || m > u32::MAX as usize {
@@ -5207,10 +5289,10 @@ impl ReducedNewton {
         index: &[usize],
         interior: &mut Vec<usize>,
         kept: &mut [bool],
-    ) -> Vec<Vec<usize>> {
+    ) -> std::result::Result<Vec<Vec<usize>>, &'static str> {
         const CAP: usize = 256;
         if interior.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut sets = circuit_components::Components::new(interior.len());
         let stamps = split.g_lin.iter().chain(&split.c_lin);
@@ -5225,10 +5307,19 @@ impl ReducedNewton {
                 terminals[sets.root(index[j])].push(i);
             }
         }
+        let mut sizes = vec![0; interior.len()];
+        for i in 0..interior.len() {
+            sizes[sets.root(i)] += 1;
+        }
         let mut pairs = 0u128;
-        for block in &mut terminals {
+        for (block, n) in terminals.iter_mut().zip(sizes) {
             block.sort_unstable();
             block.dedup();
+            // Check before pattern() materializes the dense clique. The
+            // existing width cap below keeps oversized nets as sparse rows.
+            if block.len() <= CAP && !condense::reduced::border_fits(n, block.len(), block.len()) {
+                return Err("passive_border_budget");
+            }
             pairs += (block.len() as u128).pow(2);
         }
         // The total bounds every individual clique. Never apply the cap to
@@ -5240,7 +5331,7 @@ impl ReducedNewton {
             });
         }
         terminals.retain(|block| !block.is_empty() && block.len() <= CAP);
-        terminals
+        Ok(terminals)
     }
 
     fn pattern(
@@ -7687,7 +7778,8 @@ impl PreparedDevice {
     }
 }
 fn requires_numeric_dispatch(plan: &Backend, a: &Matrix) -> bool {
-    matches!(plan, Backend::Schur { .. })
+    crate::linear::partition_candidate(plan, a)
+        || matches!(plan, Backend::Schur { .. })
         || ((a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
             && a.dim() >= 3
             && a.nnz() == 3 * a.dim() - 2
@@ -7961,6 +8053,7 @@ struct Workspace {
     chord_anchors: Option<TralImage>,
     empty_transient_row: Option<usize>,
     hb_stability: Option<hb::Certificate>,
+    hb_adjoint: Option<hb::AdjointCache>,
     tap_upstream: Vec<Vec<usize>>,
     native: Option<WorkspaceNative>,
     workers: usize,
@@ -8399,6 +8492,7 @@ impl Workspace {
         Self {
             empty_transient_row,
             hb_stability: None,
+            hb_adjoint: None,
             tap_upstream: core.tap_upstream(&pattern),
             shorts,
             projection,
@@ -8641,7 +8735,13 @@ impl Workspace {
             .norton_drives
             .iter()
             .all(|r| r.from.0 == r.target.0 || t >= r.end);
-        let reusable = fixed_norton_g && self.same_constant_devices(circuit);
+        // The extra DC current constraints must never enter a cached G
+        // image or a direct CSC stamp shared with dynamic analyses.
+        let constrain_currents = matches!(eq, Equation::Dc(_))
+            && form != StampForm::Raw
+            && !circuit.core.dc_chords.is_empty();
+        let cacheable = fixed_norton_g && !constrain_currents;
+        let reusable = cacheable && self.same_constant_devices(circuit);
         if !reusable {
             self.invalidate_probe_jr();
         }
@@ -8755,7 +8855,7 @@ impl Workspace {
                     slot.drive(entries, g, perturb.alpha);
                 }
             }
-            let linear_frozen = fixed_norton_g
+            let linear_frozen = cacheable
                 && !circuit.has_delay_history()
                 && self.shorts.is_empty()
                 && perturb.clean()
@@ -8911,6 +9011,17 @@ impl Workspace {
         }
         match eq {
             Equation::Dc(terms) => {
+                // Raw G also feeds AC, charge linearization and shooting.
+                // Keep it physical. Only DC Newton needs a current constraint.
+                if constrain_currents {
+                    for &Node(i) in &circuit.core.dc_chords {
+                        let slot = self.matrix.slot(i, i);
+                        self.matrix.entries_mut()[slot].1 = -1.;
+                        if delta {
+                            self.rhs[i] += x[i];
+                        }
+                    }
+                }
                 for (i, value) in terms.clamps(circuit) {
                     let diag = self.matrix.slot(i.0, i.0);
                     let n = self.matrix.row(i.0).len();
@@ -9543,6 +9654,7 @@ impl Workspace {
             && (a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
             && !requires_numeric_dispatch(plan, a);
         let sparse = self.use_cached_sparse(a, plan, nonlinear, jump);
+        let refresh_linear = linear_sparse && self.sparse.take_linear_refresh();
         let cache = &mut self.sparse.sparse[usize::from(jump)];
         // On the first iteration re-run dispatch for patterns where the star
         // or Schur decision depends on numerical values. A speculative solve
@@ -9561,7 +9673,7 @@ impl Workspace {
                 let factor = cached.factorization.sparse_numeric().unwrap();
                 factor.set_workers(self.workers);
                 // A switch change or rollback can change G even at fixed k.
-                let reused = !std::mem::take(&mut self.sparse.refresh_linear) && factor.same_values(a);
+                let reused = !refresh_linear && factor.same_values(a);
                 let before = factor.stats();
                 let ready = reused || {
                     let start = Instant::now();
@@ -9685,17 +9797,17 @@ impl Workspace {
                 return result;
             }
         }
-        // Small linear transients and source sweeps can share the exact
+        // Dense and partitioned linear transients and source sweeps share the exact
         // stamp cache. Exclude floating projections (different pattern),
         // driven bridge replay and all RHS-dependent sparse retries.
-        let dense_tran = matches!(eq, Equation::Transient(k, _) if k > 0.)
+        let cached_tran = matches!(eq, Equation::Transient(k, _) if k > 0.)
             && matches!(plan, Backend::Auto)
-            && a.dim() <= DENSE_MAX
+            && (a.dim() <= DENSE_MAX || crate::linear::partition_candidate(plan, a))
             && self.floating.is_none()
             && lu_mode == crate::SparseLuMode::CrossStageRefactor;
         let cache_linear = !nonlinear
             && self.drivers.is_empty()
-            && (dense_tran
+            && (cached_tran
                 || matches!(eq, Equation::Dc(terms) if terms.swept.is_some() && terms.clean()));
         if let Some(mut previous) = self.sparse.linear_lu.take() {
             if cache_linear && previous.matches(a, plan, self.workers) {
@@ -9713,6 +9825,13 @@ impl Workspace {
                     return Ok((x, metrics));
                 }
                 // Repeat ordinary dispatch, including its sparse retry.
+            } else if cache_linear && &previous.lu.backend == plan
+                && crate::linear::partition_candidate(plan, a)
+            {
+                let start = Instant::now();
+                let _stage = crate::profiling::Stage::Refactor.enter();
+                *factors = previous.lu.factorization.refactor_auto(a, 0, self.workers);
+                self.timing.lu_refactor_time += start.elapsed();
             }
         }
         // A nonlinear DC stage owns its factors for just this Newton loop.
@@ -9723,6 +9842,21 @@ impl Workspace {
                 let _stage = crate::profiling::Stage::Refactor.enter();
                 *factors = previous.refactor_dense_dc(a, self.native.is_some());
                 self.timing.lu_refactor_time += start.elapsed();
+            }
+        }
+        // A frozen normal stamp can reuse the same cuts and local CSC
+        // schedules even when the coefficients and history both change.
+        let cache_partition = nonlinear && crate::linear::partition_candidate(plan, a)
+            && matches!(eq, Equation::Dc(_) | Equation::Transient(..))
+            && self.floating.is_none();
+        if cache_partition && factors.is_none() {
+            if let Some(previous) = self.sparse.partition_lu.take() {
+                if iter != 0 || lu_mode == crate::SparseLuMode::CrossStageRefactor {
+                    let start = Instant::now();
+                    let _stage = crate::profiling::Stage::Refactor.enter();
+                    *factors = previous.factorization.refactor_auto(a, iter, self.workers);
+                    self.timing.lu_refactor_time += start.elapsed();
+                }
             }
         }
         let fresh = factors.is_none();
@@ -9811,7 +9945,18 @@ impl Workspace {
         }
         // A solve-time fallback may depend on this RHS. Never make it
         // the starting factorization for another source value.
-        if cache_linear && !solution.1.sparse_fallback {
+        if cache_partition && fact.cacheable_auto() && !solution.1.sparse_fallback {
+            if !fresh {
+                self.lu_calls.1 += 1;
+            } else if fact.sparse_numeric().is_none() {
+                self.lu_calls.0 += 1;
+            }
+            self.sparse.partition_lu = Some(Box::new(CachedNewtonLu {
+                factorization: factors.take().unwrap(),
+                backend: plan.clone(),
+                frozen_pattern: true,
+            }));
+        } else if cache_linear && !solution.1.sparse_fallback {
             self.sparse.linear_lu = Some(Box::new(CachedLinearLu {
                 values: fact
                     .sparse_numeric()
@@ -9921,6 +10066,20 @@ impl Circuit {
         }
     }
 
+    fn resistor_flicker(&self, i: usize, bias: &[f64]) -> PowerLaw {
+        let Some(model) = self.core.resistor_models.get(&i) else {
+            return PowerLaw::default();
+        };
+        let (p, n, r) = self.core.resistors[i];
+        if let Some(&row) = self.core.resistor_branches.get(&i) {
+            let mut law = model.flicker(bias[row.0]);
+            law.pwr *= r * r;
+            law
+        } else {
+            model.flicker((voltage(bias, p) - voltage(bias, n)) / r)
+        }
+    }
+
     fn resistor_noise(&self, i: usize) -> (Node, Node, f64) {
         let (p, n, r) = self.core.resistors[i];
         let kelvin = self
@@ -9930,7 +10089,13 @@ impl Circuit {
             .copied()
             .unwrap_or(self.core.temperature);
         // An active one-port has no passive Johnson noise contribution.
-        if r <= 0. {
+        if r <= 0.
+            || self
+                .core
+                .resistor_models
+                .get(&i)
+                .is_some_and(|m| !m.enabled)
+        {
             return (p, n, 0.);
         }
         let thermal = |r| crate::device::thermal_noise(kelvin, r);
@@ -10200,6 +10365,18 @@ impl Circuit {
             rtol * magnitude
         }
     }
+    // Shooting integrates stage currents to recover slow-mode charge drift.
+    // Native device residuals at ordinary transient accuracy can dominate
+    // this integral even when the strobe voltages already repeat.
+    pub(crate) fn tighten_shooting_stages(&mut self) {
+        if self.core.traits.osdi {
+            let tol = &mut Arc::make_mut(&mut self.core).tolerances;
+            for (v, limit) in tol.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
+                *v = v.min(limit);
+            }
+        }
+    }
+
     /// Effective Newton tolerances in RELTOL, ABSTOL, VNTOL order.
     pub fn newton_tolerances(&self) -> [f64; 3] {
         self.core.tolerances
@@ -10282,20 +10459,35 @@ impl Circuit {
 
     /// Raw MNA residual and charge Jacobians at an unlimited bias point.
     pub fn jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Dc, None)
+        self.bias_jacobians(t, x, Analysis::Dc, None, None)
     }
 
     /// Small-signal Jacobians with native models evaluated in OSDI AC mode.
     pub fn ac_jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        if self.core.osdi_absdelay {
-            return Err(error("OSDI absdelay is unsupported in small-signal analysis (AC, noise, XF, PZ)"));
+        self.reject_bjt_delay()?;
+        self.reject_osdi_delay()?;
+        self.bias_jacobians(t, x, Analysis::Ac, None, None)
+    }
+
+    pub(crate) fn reject_bjt_delay(&self) -> Result<()> {
+        if self.core.bjts.iter().any(|b| b.excess_delay() != 0.) {
+            return Err(error(
+                "BJT PTF excess phase is supported only in DC and small-signal frequency sweeps",
+            ));
         }
-        self.bias_jacobians(t, x, Analysis::Ac, None)
+        Ok(())
+    }
+
+    pub(crate) fn reject_osdi_delay(&self) -> Result<()> {
+        if self.core.osdi_absdelay {
+            return Err(error("OSDI absdelay is unsupported in this analysis"));
+        }
+        Ok(())
     }
 
     /// Unlimited flow and charge Jacobians with transient device laws.
     pub fn transient_jacobians(&self, t: f64, x: &[f64]) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Tran, None)
+        self.bias_jacobians(t, x, Analysis::Tran, None, None)
     }
 
     // The periodic LTE worker evaluates both endpoints without bypass.
@@ -10305,7 +10497,7 @@ impl Circuit {
         x: &[f64],
         private_scale: &mut [Option<f64>],
     ) -> Result<(Matrix, Matrix)> {
-        self.bias_jacobians(t, x, Analysis::Tran, Some(private_scale))
+        self.bias_jacobians(t, x, Analysis::Tran, Some(private_scale), None)
     }
 
     // Restamp the same unlimited post-jump equations used by jump_with_charge.
@@ -10354,7 +10546,12 @@ impl Circuit {
     // source branches in G so their KVL equations still constrain this basis.
     pub(crate) fn high_frequency_nodes(&self) -> Option<Vec<Node>> {
         let core = &self.core;
-        if core.traits.nl_charge || core.q.has_diffusion || !core.shorts.is_empty() {
+        // Signed stamps can cancel or leave null modes invisible to connectivity.
+        if core.has_negative_capacitance
+            || core.traits.nl_charge
+            || core.q.has_diffusion
+            || !core.shorts.is_empty()
+        {
             return None;
         }
         let n = core.init.len();
@@ -10390,6 +10587,7 @@ impl Circuit {
         x: &[f64],
         analysis: Analysis,
         private_scale: Option<&mut [Option<f64>]>,
+        ac_delays: Option<&mut Vec<(usize, usize, f64)>>,
     ) -> Result<(Matrix, Matrix)> {
         if x.len() != self.core.init.len() {
             return Err(error("invalid bias dimension"));
@@ -10426,6 +10624,13 @@ impl Circuit {
         w.stamp(self, t, x, Equation::Dc(DcTerms::CLEAN));
         if let Some(e) = w.native_error.take() {
             return Err(e);
+        }
+        // Capture instance-local delays under the same workspace lock as
+        // the AC stamp. A later evaluation can overwrite native storage.
+        if let (Some(delays), Some(native)) = (ac_delays, &w.native) {
+            for arena in &native.pool.lock().unwrap().devices {
+                delays.extend(arena.ac_delays().map_err(|e| error(e.to_string()))?);
+            }
         }
         // Read each arena's unassembled residual while this bias still owns
         // the stamp. Shared terminals already contain other devices in native.f.
@@ -12377,14 +12582,7 @@ impl Circuit {
     // Algebraic constraints (including voltage-source currents) must still
     // see the instantaneous endpoint drive.
     // Report whether the step needs an independent charge error estimate.
-    pub(crate) fn euler_ramp_history(&self, t: f64, end: f64, history: &mut [f64]) -> bool {
-        if !self.core.passive_rlc
-            || !self.core.shorts.is_empty()
-            || !self.switches.is_empty()
-            || self.core.q.pat.nnz() == 0
-        {
-            return false;
-        }
+    fn euler_ramp_plate(&self, p: Node, n: Node) -> bool {
         let free_plate = |node: Node| {
             if node == GROUND {
                 return true;
@@ -12399,14 +12597,27 @@ impl Circuit {
                     .iter()
                     .any(|&(j, _)| self.source_branch(j))
         };
+        self.core.passive_rlc
+            && self.core.shorts.is_empty()
+            && self.switches.is_empty()
+            && p != n
+            && free_plate(p)
+            && free_plate(n)
+    }
+    pub(crate) fn euler_ramp_history(&self, t: f64, end: f64, history: &mut [f64]) -> bool {
+        if !self.core.passive_rlc
+            || !self.core.shorts.is_empty()
+            || !self.switches.is_empty()
+            || self.core.q.pat.nnz() == 0
+        {
+            return false;
+        }
         let mut corrected = false;
         for (p, n, source) in &self.core.sources {
             if !matches!(
                 source,
                 Source::Pwl(_) | Source::Pulse(_) | Source::RepeatingPwl(_)
-            ) || p == n
-                || !free_plate(*p)
-                || !free_plate(*n)
+            ) || !self.euler_ramp_plate(*p, *n)
             {
                 continue;
             }
@@ -12634,8 +12845,17 @@ impl Circuit {
     }
 
     pub(crate) fn max_source_step(&self) -> f64 {
+        // The channel substeps resolve all incoming boundaries. Also
+        // resolve the shortest driven pulse at the external ports, on
+        // every subsequent reflection and on fixed as well as adaptive grids.
+        let delay_limit = if self.channels.iter().any(|c| c.needs_delay_resolution()) {
+            self.min_source_interval() / 16.
+        } else {
+            f64::INFINITY
+        };
         self.analytic_sources()
             .map(crate::AnalyticWaveform::max_step)
+            .chain([delay_limit])
             .fold((20. * self.device_tone_frequency()).recip(), f64::min)
     }
 
@@ -12666,6 +12886,26 @@ impl Circuit {
         self.core.source_jumps.first() == Some(&0.)
     }
 
+    // Only the restart jumps. Ordinary pulse corners change slope only.
+    fn pulse_resets_after(&self, start: f64) -> impl Iterator<Item = f64> + '_ {
+        self.core.pulse_resets.iter().filter_map(move |&i| {
+            let Source::Pulse(p) = &self.core.sources[i].2 else { return None };
+            let next = p.points(start)[4].0;
+            (next > start).then_some(next)
+        })
+    }
+
+    /// First truncated PULSE restart strictly after the given time.
+    pub fn next_pulse_reset(&self, start: f64) -> Option<f64> {
+        self.pulse_resets_after(start).min_by(f64::total_cmp)
+    }
+
+    /// A truncated PULSE owns its new cycle's value at the exact restart.
+    /// The dense step ending there still carries the incoming limit.
+    pub fn is_pulse_reset(&self, time: f64) -> bool {
+        self.pulse_resets_after(time.next_down()).any(|t| t == time)
+    }
+
     // Only the incoming trial sees the left limit. Keep the actual time for
     // all other sources, device evaluations and coincident events.
     pub(crate) fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
@@ -12684,6 +12924,7 @@ impl Circuit {
             .then_some(end);
         let td = fixed
             .into_iter()
+            .chain(self.next_pulse_reset(start))
             .chain(periodic)
             .chain(crossing)
             .min_by(f64::total_cmp)?;
@@ -12711,6 +12952,15 @@ impl Circuit {
                 // evaluation selects the last knot for the outgoing state.
                 match &self.core.sources[index].2 {
                     Source::Analytic(w) if w.onset_jump() == Some(td) => return 0.,
+                    Source::Pulse(p) => {
+                        // The first coincident knot retains the incoming level
+                        // even if the period truncates the rise or fall.
+                        let points = p.points(td.next_down());
+                        if points[4].0 == td {
+                            let i = points.partition_point(|&(time, _)| time < td);
+                            return points[i].1 * terms.alpha;
+                        }
+                    }
                     Source::Pwl(points) => {
                         let i = points.partition_point(|&(time, _)| time < td);
                         if let Some(&(_, level)) = points.get(i).filter(|p| p.0 == td) {
@@ -12813,10 +13063,10 @@ impl Circuit {
         let first = knots.partition_point(|&v| v < corner);
         if let Some(&knot) = knots.get(first).filter(|&&t| t <= latest) {
             // Only adaptive steps can combine a pulse and a continuous fixed
-            // corner. Require adjacent times in either order, with no second
+            // corner. Both latest edges can be one ULP after an earlier
+            // pulse. Require adjacent times with no second
             // fixed knot or repeating seam hidden in the rounding window.
             if adaptive
-                && knot.min(end) == corner
                 && knot.max(end) == corner.next_up()
                 && knots.get(first + 1).is_none_or(|&t| t > latest)
                 && self
@@ -14043,7 +14293,7 @@ impl Circuit {
                     analysis: Analysis::from_tran(!matches!(eq, Equation::Dc(_))),
                 };
                 let start = Instant::now();
-                if w.sparse.linear_stamp.is_some() {
+                if w.sparse.has_linear_stamp() {
                     if let Some(solution) = w.solve_linear_stage(self, t, eq) {
                         return Ok(Break(solution));
                     }
@@ -15061,8 +15311,8 @@ impl Circuit {
         if let (Some(key), Ok((_, metrics))) = (linear_key, &result) {
             if nonlinear && direct && !self.condense && w.sparse.full_direct_solved {
                 w.sparse.mutual_key = Some(key);
-            } else if !nonlinear && w.sparse.linear_stamp.is_none() && !metrics.sparse_fallback {
-                w.remember_linear_stage(key, eq);
+            } else if !nonlinear && !w.sparse.has_linear_stamp() && !metrics.sparse_fallback {
+                w.remember_linear_stage(key, eq, self.linear_capacity);
             }
         }
         #[cfg(test)]
@@ -21566,6 +21816,48 @@ R out 0 1",
     }
 
     #[test]
+    fn coincident_pulse_end_merges_three_source_rc_corner() -> Result<()> {
+        let early = 3e-9_f64;
+        let late = early.next_up();
+        // SPICE suffix scaling places the PWL knot and computed falling
+        // edge on the later value. Give the first pulse its exact delay.
+        let c = crate::parse_netlist(
+            "V1 a 0 PULSE(0 1 3e-9 100p 100p 1n 8n)
+             V2 b 0 PULSE(0 1 1n 100p 100p 1.9n 8n)
+             V3 c 0 PWL(0 0 3n 1 4n 0)
+             R1 a out 1k
+             R2 b out 1k
+             R3 c out 1k
+             C1 out 0 1p",
+        )?;
+        assert_eq!(c.next_break(early.next_down()), Some(early));
+        assert_eq!(c.next_break(early), Some(late));
+        assert!(c.core.breaks.contains(&late));
+        assert_eq!(c.coincident_pulse_end(early, late, false), early);
+        assert_eq!(c.coincident_pulse_end(early, late, true), late);
+        let mut sim = crate::Simulator::new(
+            c,
+            crate::Config {
+                method: crate::Method::SpiceTrap,
+                max_step: 50e-12,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let mut landed = false;
+        while sim.time < 4e-9 {
+            let end = sim.step(4e-9)?.0.end;
+            assert_ne!(end, early);
+            landed |= end == late;
+        }
+        assert!(landed);
+        assert_eq!(sim.stats.rejection_reasons.newton, 0);
+        assert!(sim.stats.min_accepted >= 1e-15);
+        Ok(())
+    }
+
+    #[test]
     fn coincident_clocks_preserve_short_pulses_and_pwl_knots() -> Result<()> {
         let first = 1_f64;
         let last = first.next_up().next_up();
@@ -21618,6 +21910,24 @@ R out 0 1",
                 assert_eq!(source.value(end), -1.);
                 assert_eq!(source.slope(peak), -2. / (end - peak));
                 assert_eq!(source.slope(end), 2. / ((k + 1.).mul_add(0.1, 3.04) - end));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pulse_restart_preserves_both_limits_on_rise_hold_and_fall() -> Result<()> {
+        for (rise, width, fall, left) in [(4., 1., 1., 0.5), (1., 4., 1., 1.), (1., 0., 4., 0.75)] {
+            let pulse = PulseWaveform::from_spice(&[0., 1., 0., rise, fall, width, 2.], 0.5, 5.)?;
+            let mut builder = CircuitBuilder::new();
+            let x = builder.node("x");
+            builder.voltage(x, GROUND, Source::Pulse(pulse));
+            let c = builder.build()?;
+            for t in [2., 4.] {
+                assert!(c.before_source_jump(t - 1., t - 0.1).is_none());
+                let incoming = c.before_source_jump(t - 0.1, t).unwrap();
+                assert_eq!(incoming.dc(t, &Backend::Auto)?[x.0], left);
+                assert_eq!(c.dc(t, &Backend::Auto)?[x.0], 0.);
             }
         }
         Ok(())

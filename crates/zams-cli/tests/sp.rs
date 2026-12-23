@@ -1427,10 +1427,7 @@ Vprobe sense a 0
         assert!(rows.last().unwrap()[1] > 0.);
     }
     let nonmodal = format!("Nonmodal loss\n{PAIR} Ro=1 0 2\n{passive}\n.tran 10p 2n");
-    let err = b.analysis("sim", "nonmodal.sp", &nonmodal, &["--probe", "v(c)"]);
-    assert!(
-        !err.status.success() && String::from_utf8_lossy(&err.stderr).contains("RLGC-NONMODAL")
-    );
+    success(b.analysis("sim", "nonmodal.sp", &nonmodal, &["--probe", "v(c)"]));
     let deck = format!(
         "W switch and transmission line
 {PAIR}

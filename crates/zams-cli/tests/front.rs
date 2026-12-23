@@ -10597,21 +10597,16 @@ R1 out 0 1
 .tran 1n 2n"
             ),
         );
-        let run = |cmd| {
-            output(
-                Command::new(env!("CARGO_BIN_EXE_zams"))
-                    .current_dir(&d.0)
-                    .args([cmd, "--netlist", "test.scs", "--probe", "v(out)"])
-                    .output()
-                    .unwrap(),
-            )
+        let run = |cmd| d.run_netlist("test.scs", cmd, &["--probe", "v(out)"]);
+        let dc = output(run("dc"))
             .lines()
             .skip(1)
             .map(|line| line.rsplit(',').next().unwrap().parse::<f64>().unwrap())
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(run("dc"), [0., 2. * scale]);
-        assert_eq!(run("sim"), [2., 3., 2., 3.].map(|x| x * scale));
+            .collect::<Vec<_>>();
+        assert_eq!(dc, [0., 2. * scale]);
+        let sim = run("sim");
+        assert!(!sim.status.success() && sim.stdout.is_empty(), "{sim:?}");
+        assert!(String::from_utf8_lossy(&sim.stderr).contains("cannot .step waveform"));
     }
 }
 

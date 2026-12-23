@@ -16,6 +16,17 @@ pub struct Measure {
     tran_start: f64,
     radians: bool,
 }
+impl Measure {
+    pub(crate) fn wire_objective(&self) -> Result<(Signal, f64, bool)> {
+        if let Kind::Find(signal, hz) = &self.kind {
+            if self.analysis == "ac" {
+                return Ok((signal.clone(), *hz, self.radians));
+            }
+        }
+        Err(format!("non-differentiable or unsupported wire measure {} (expected AC FIND at a fixed frequency)",self.name).into())
+    }
+}
+
 #[derive(Debug)]
 enum Kind {
     Param(Expr, Vec<String>),
@@ -908,18 +919,22 @@ fn sample_readings(
     };
     let mut peaks = false;
     for reading in &mut *readings {
-        if !matches!(grid, Projection::Accepted) {
-            if reading.needs_extrema(step) {
-                peaks = true;
-                continue;
-            }
-            if let Kind::Find(_, at) = reading.accumulator.spec.kind {
-                if at >= reading.accumulator.spec.tran_start && step.start < at && at < step.end {
+        // FIND is a point query. Keep both limits for crossings and windows.
+        if let Kind::Find(_, at) = reading.accumulator.spec.kind {
+            if at >= reading.accumulator.spec.tran_start && step.start < at && at <= step.end {
+                if let Some(state) = crate::probe_core::pulse_reset_sample(sim, step, at)? {
+                    reading.sample(at, |n| zams_solve::voltage(&state, n));
+                    continue;
+                }
+                if !matches!(grid, Projection::Accepted) && at < step.end {
                     let state = project(at)?;
                     reading.sample(at, |n| zams_solve::voltage(&state, n));
                     continue;
                 }
             }
+        } else if !matches!(grid, Projection::Accepted) && reading.needs_extrema(step) {
+            peaks = true;
+            continue;
         }
         reading.sample_step(step, sim, settled, jump);
     }
@@ -1197,7 +1212,13 @@ impl Reading<'_> {
     pub fn sample(&mut self, t: f64, read: impl Fn(Node) -> f64) {
         self.record(t, self.values(read));
     }
-    fn values(&self, read: impl Fn(Node) -> f64) -> [f64; 2] {
+    pub(crate) fn sample_rebuilt(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<()> {
+        self.nodes = self.accumulator.spec.start(c)?.nodes;
+        self.sample(t, |node| zams_solve::voltage(x, node));
+        Ok(())
+    }
+
+    pub(crate) fn values(&self, read: impl Fn(Node) -> f64) -> [f64; 2] {
         self.nodes.map(|(p, n, _)| read(p) - read(n))
     }
     pub fn ac_values(&self, read: impl Fn(Node) -> (f64, f64)) -> [Option<f64>; 2] {
@@ -1352,18 +1373,16 @@ impl Accumulator<'_> {
             if self.spec.analysis == "dc" {
                 arc.kind = ArcKind::Dc;
             } else if arc.defined() && signals[i].is_some_and(|s| s.component == Component::Phase) {
-                if matches!(self.spec.kind, Kind::Window(..)) {
-                    // Window endpoints, including clipped extrema, use the
-                    // unwrapped values directly instead of principal angles.
-                    // Carry the same phase branch across successive chords.
-                    // A zero phasor breaks the chain and starts a fresh turn.
-                    let turns = (arc.x / 360.).trunc();
-                    arc.y = phase_near(arc.y + turns * 360., arc.x);
-                    next[i] = arc.y;
+                // Carry the short arc across the entire trace, including
+                // edge thresholds. An undefined phasor starts a new chain.
+                let turns = (arc.x / 360.).trunc();
+                let angle = if turns == 0. {
+                    arc.y
                 } else {
-                    arc.kind = ArcKind::Phase { sampled_end: arc.y };
-                    arc.y = phase_near(arc.y, arc.x);
-                }
+                    arc.y + turns * 360.
+                };
+                arc.y = phase_near(angle, arc.x);
+                next[i] = arc.y;
             }
             arc
         }));
@@ -1673,9 +1692,42 @@ impl Accumulator<'_> {
 }
 
 pub fn start<'a>(specs: &'a [Measure], analysis: &str, c: &Circuit) -> Result<Vec<Reading<'a>>> {
+    start_readings(specs, analysis, Some(c))
+}
+
+// Rebuilt DC points bind their signals on different circuits. Ordered
+// replay receives the two signal values directly, so needs no node IDs.
+pub(crate) fn replay_dc<'a>(
+    specs: &'a [Measure],
+    samples: &[(f64, Vec<[f64; 2]>)],
+) -> Result<Vec<Reading<'a>>> {
+    let mut readings = start_readings(specs, "dc", None)?;
+    for (at, values) in samples {
+        if values.len() != readings.len() {
+            return Err("DC measurement set changed during sweep".into());
+        }
+        for (reading, &value) in readings.iter_mut().zip(values) {
+            reading.record(*at, value);
+        }
+    }
+    Ok(readings)
+}
+
+fn start_readings<'a>(
+    specs: &'a [Measure],
+    analysis: &str,
+    circuit: Option<&Circuit>,
+) -> Result<Vec<Reading<'a>>> {
     let mut readings: Vec<Reading<'a>> = Vec::new();
     for spec in specs.iter().filter(|s| s.analysis == analysis) {
-        let mut reading = spec.start(c)?;
+        let mut reading = match circuit {
+            Some(c) => spec.start(c)?,
+            None => Reading {
+                nodes: [(GROUND, GROUND, Component::Real); 2],
+                prev_defined: [true; 2],
+                accumulator: spec.accumulator(),
+            },
+        };
         if let Kind::Param(_, names) = &spec.kind {
             let scope = spec.name.rsplit_once('.').map(|(scope, _)| scope);
             for name in names {
@@ -1799,6 +1851,42 @@ pub(crate) fn status(unresolved: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::probe_core::{crossing_coordinate, dc_equal};
+
+    #[test]
+    fn pulse_restart_point_samples_use_the_new_cycle_even_at_stop() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("pulse.sp");
+        std::fs::write(
+            &file,
+            format!(
+                "Pulse restart
+V1 x 0 PULSE(0 1 0 1n 1n 4n 2n)
+R1 x 0 1k
+.tran 0.5n 4n
+.meas tran before FIND v(x) AT={}
+.meas tran restart FIND v(x) AT=2n
+.meas tran last FIND v(x) AT=4n
+.end",
+                2e-9 - 16. * f64::EPSILON * 2e-9
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&file, &Default::default())?;
+        let circuit = deck.circuit()?;
+        let x = circuit.node("x").unwrap();
+        let mut readings = start(&deck.measures, "tran", &circuit)?;
+        let mut resets = Vec::new();
+        crate::sim::control::transient(&deck, circuit, &mut readings, |time, _, read| {
+            if time == 2e-9 || time == 4e-9 {
+                resets.push(read(x));
+            }
+            Ok(())
+        })?;
+        assert_eq!(resets, [0., 0.]);
+        assert_eq!(readings[0].finish()?.1, 1.);
+        assert_eq!(readings[1].finish()?.1, 0.);
+        assert_eq!(readings[2].finish()?.1, 0.);
+        Ok(())
+    }
 
     #[test]
     fn measurement_probes_resolve_spice_node_names() -> Result<()> {
@@ -2515,25 +2603,25 @@ mod tests {
     fn ac_phase_uses_the_short_arc_for_find_slope_and_edges() -> Result<()> {
         for (op, expected) in [
             // The window follows 170 -> 190 -> 170 through the cut.
-            // FIND and crossings still use the principal sample angles.
             ("min vp(a) from=1 to=4", Some(175.)),
             ("max vp(a) from=1 to=4", Some(190.)),
             ("min vp(a) from=3 to=5", Some(185.)),
             ("max vp(a) from=5 to=7", Some(185.)),
             ("min vp(a) from=5 to=7", Some(175.)),
             ("find vp(a) at=1", Some(175.)),
-            ("find ip(v1) at=3", Some(-175.)),
-            ("find vp(a) when ip(v1)=-175 rise=1", Some(-175.)),
+            ("find ip(v1) at=3", Some(185.)),
+            ("find vp(a) when ip(v1)=185 rise=1", Some(185.)),
             ("when vp(a)=0 cross=1", None),
-            ("when ip(v1)=-180 rise=1", Some(2.)),
+            ("when ip(v1)=-180 rise=1", None),
+            ("when ip(v1)=180 rise=1", Some(2.)),
             ("when vp(a)=180 fall=1", Some(6.)),
             ("when vp(a)=185 cross=last", Some(5.)),
             (
-                "trig vp(a) val=175 rise=1 targ ip(v1) val=-175 rise=1",
+                "trig vp(a) val=175 rise=1 targ ip(v1) val=185 rise=1",
                 Some(2.),
             ),
             ("deriv vp(a) at=1", Some(5.)),
-            ("deriv ip(v1) when vp(a)=-175 fall=1", Some(-5.)),
+            ("deriv ip(v1) when vp(a)=185 fall=1", Some(-5.)),
         ] {
             let spec = Measure::parse(
                 &format!("ac m {op}"),
@@ -2557,7 +2645,7 @@ mod tests {
             let mut acc = spec.accumulator();
             acc.record(0., [170.; 2]);
             acc.record(1., [end; 2]);
-            assert_eq!(acc.finish()?.1.to_bits(), end.to_bits());
+            assert_eq!(acc.finish()?.1.to_bits(), phase_near(end, 170.).to_bits());
         }
         Ok(())
     }
@@ -2954,7 +3042,7 @@ mod tests {
     fn rounded_interior_crossing_retains_local_value_and_slope() -> Result<()> {
         let base = 2_f64.powi(52);
         for (op, expected) in [
-            ("ac m find vp(a) when vm(b)=0.75", -175.),
+            ("ac m find vp(a) when vm(b)=0.75", 185.),
             ("ac m find vr(a) when vm(b)=0.75", -85.),
             ("tran m deriv v(a) when v(b)=0.75", -340.),
         ] {

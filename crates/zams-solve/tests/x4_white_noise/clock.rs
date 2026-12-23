@@ -400,6 +400,60 @@ fn rc_cell_edge_variance_matches_analytic_kt_over_c() -> Result<()> {
 }
 
 #[test]
+fn dyadic_wiener_spice_trap_kt_over_c_and_10x_step_cuts() -> Result<()> {
+    // Both meshes land exactly on the same binary64 observation times.
+    // A common seed partitions each coarse Wiener increment into ten pieces.
+    const DT: f64 = 10. * H;
+    const CAP: f64 = 4. * DT / R;
+    const N: usize = 131072;
+    const WARMUP: usize = 128;
+    let mut b = CircuitBuilder::new();
+    let v = b.node("v");
+    b.resistor(v, GROUND, R);
+    b.capacitor(v, GROUND, CAP);
+    let circuit = b.build()?;
+    let variance = |cuts: usize| -> Result<f64> {
+        let step = DT / cuts as f64;
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            white_noise_seed: Some(5461),
+            noise_fmax: None,
+            initial_step: step,
+            max_step: step,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, cfg, vec![], true)?;
+        let (mut sum, mut squares) = (0., 0.);
+        for i in 1..=WARMUP + N {
+            sim.advance(i as f64 * DT)?;
+            if i > WARMUP {
+                let x = sim.voltage(v);
+                sum += x;
+                squares += x * x;
+            }
+        }
+        assert_eq!(sim.stats.accepted, ((WARMUP + N) * cuts) as u64);
+        let power = squares / N as f64 - (sum / N as f64).powi(2);
+        let ratio = power / (1.380649e-23 * 300.15 / CAP);
+        println!("{cuts} steps per sample, variance/(kT/C) = {ratio:.7}");
+        assert!(
+            (ratio - 1.).abs() <= 0.02,
+            "{cuts} steps, kT/C ratio {ratio}"
+        );
+        Ok(power)
+    };
+    let coarse = variance(1)?;
+    let fine = variance(10)?;
+    let db = 10. * (fine / coarse).log10();
+    assert!(
+        db.abs() < 0.1,
+        "10× step cuts changed RC noise power by {db} dB"
+    );
+    Ok(())
+}
+
+#[test]
 fn held_resistor_current_has_sinc_squared_spectrum_and_parseval_power() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let v = b.node("v");
@@ -472,8 +526,7 @@ fn held_resistor_current_has_sinc_squared_spectrum_and_parseval_power() -> Resul
 
 #[test]
 fn disabled_clock_matches_pre_clock_trajectories_bit_for_bit() -> Result<()> {
-    // Accepted trajectory hashes and final IEEE-754 voltages from 7684ef173ab7.
-    // The last case exercises the original seeded SpiceTrap Wiener path.
+    // Pre-clock reference (7684ef173ab7), with the same Wiener bridge as the solver.
     let cases = [
         (
             Method::BackwardEuler,
@@ -495,11 +548,14 @@ fn disabled_clock_matches_pre_clock_trajectories_bit_for_bit() -> Result<()> {
             0xbe5cc467810b3961,
             0x3eef525251494e77,
         ),
+        // Replaying the pre-clock solver with the exact i128 dyadic Wiener
+        // bridge (2^-96 √s, 8995d5cf) intentionally shifts the float Wiener
+        // endpoint (0xbee4c18cee20715e) by 4 ULP. Require 0 ULP against that replay.
         (
             Method::SpiceTrap,
             Some(173),
-            0x069d6c3605e26b59,
-            0xbee4c18cee20715e,
+            0xe93f102d803c3dc1,
+            0xbee4c18cee207162,
         ),
     ];
     for (method, seed, hash, voltage) in cases {
@@ -511,6 +567,7 @@ fn disabled_clock_matches_pre_clock_trajectories_bit_for_bit() -> Result<()> {
         let cfg = Config {
             method,
             white_noise_seed: seed,
+            noise_fmax: None,
             adaptive: false,
             initial_step: H,
             max_step: H,

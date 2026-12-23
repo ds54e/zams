@@ -13,9 +13,10 @@ pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 pub(super) struct Models {
-    pub(super) flicker: resistor::Flicker,
+    pub(super) noise: BTreeMap<String, resistor::Noise>,
     pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
+    warned_models: HashSet<String>,
     pub(super) resistor_offsets_per_side: bool,
 }
 
@@ -84,8 +85,14 @@ impl Models {
         // Model expressions and statistical draws belong to the declaration.
         let mut model = Env::new();
         let key = seed.named(&frame.scope.path).named(name);
+        let mut ignored = Vec::new();
         visit_model_params(fields, |field, expr| {
             let field = field.to_ascii_lowercase();
+            if resistor && resistor::VOLTAGE_COEFFICIENTS.contains(&field.as_str()) {
+                // ngspice does not evaluate these SKY130 model extensions.
+                ignored.push(field);
+                return Ok(());
+            }
             let field = if resistor {
                 resistor::model_field(&field)?
             } else {
@@ -96,6 +103,18 @@ impl Models {
             Ok(())
         })
         .map_err(|e| located(line, e))?;
+        if !ignored.is_empty() {
+            let warning = located(
+                line,
+                format!(
+                    ".model {name} ignoring unsupported resistor voltage coefficients {}",
+                    ignored.join(", ")
+                ),
+            );
+            if self.warned_models.insert(warning.clone()) {
+                eprintln!("warning: {warning}");
+            }
+        }
 
         let scope = frames.last().unwrap().scope;
         let mut instance = Env::new();
@@ -136,7 +155,11 @@ impl Models {
             if m <= 0. {
                 return Err(format!("{cmd}: m must be positive").into());
             }
-            self.flicker.record(&model, device);
+            if let Some(noise) =
+                resistor::Noise::bind(&model, &instance, m * scope.multiplier, device)
+            {
+                self.noise.insert(scope.name(cmd), noise);
+            }
             if let Some(law) = law {
                 return Ok(Some(Binding::Resistance {
                     law,

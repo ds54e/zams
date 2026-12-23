@@ -1,5 +1,6 @@
 //! Uniform single and coupled transmission lines. Each end has one differential
 //! terminal pair per conductor. Port order is near conductors, then far conductors.
+mod cascade;
 mod minors;
 mod modal;
 pub use modal::ModalLine;
@@ -193,12 +194,35 @@ impl RlgcLine {
         Ok((z0, td))
     }
 
+    // A linear loss slope requires a dispersive capacitance. Interpret C as
+    // C_inf with the same fixed corners in AC and transient synthesis.
+    fn dielectric(&self) -> Option<DjordjevicSarkar> {
+        let gd = self.gd.as_ref().filter(|v| v.iter().any(|&v| v != 0.))?;
+        let (f_low, f_high) = (1e3_f64, 1e12_f64);
+        Some(DjordjevicSarkar {
+            f_low,
+            f_high,
+            delta_c: gd
+                .iter()
+                .map(|g| g * (f_high / f_low).ln() / std::f64::consts::PI.powi(2))
+                .collect(),
+        })
+    }
+
     /// Realize a transient line at native modal impedances. Each scalar
     /// rational fit uses the LTRA automatic band of two cycles of flight phase.
     pub fn transient_model(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
         let m = self.validate_dielectric(ds)?;
         if m > 1 {
-            return ModalLine::synthesize(self, ds, m, Self::automatic_scalar);
+            return match ModalLine::synthesize(self, ds, m, Self::automatic_scalar) {
+                Err(e) if e.to_string().contains("RLGC-NONMODAL") => {
+                    let implicit = self.dielectric();
+                    let mut line = self.clone();
+                    line.gd = None;
+                    cascade::Cascade::model(&line, ds.or(implicit.as_ref()), m, 50.)
+                }
+                result => result,
+            };
         }
         self.automatic_scalar(ds)
     }
@@ -258,6 +282,8 @@ impl RlgcLine {
         }
         let negative = hz < 0.;
         let hz = hz.abs();
+        let implicit = self.dielectric();
+        let ds = ds.or(implicit.as_ref());
         let dispersion = ds.map(|d| d.dispersion(hz));
         let n = 2 * m;
         if hz == 0. && m > 1 && self.g.iter().all(|&g| g == 0.) {
@@ -272,9 +298,9 @@ impl RlgcLine {
             for j in 0..m {
                 let idx = i * m + j;
                 let skin = self.rs.as_ref().map_or(0., |a| a[idx] * hz.sqrt());
-                let diel = self.gd.as_ref().map_or(0., |a| a[idx] * hz);
+
                 let z = C::new(self.r[idx] + skin, TAU * hz * self.l[idx] + skin);
-                let mut y = C::new(self.g[idx] + diel, TAU * hz * self.c[idx]);
+                let mut y = C::new(self.g[idx], TAU * hz * self.c[idx]);
                 if let Some((d, weight)) = ds.zip(dispersion) {
                     y += C::new(-weight.im, weight.re) * (TAU * hz * d.delta_c[idx]);
                 }
@@ -575,6 +601,7 @@ enum Transient {
     PureDelay { tap: [WaveTap; 1] },
     Segmented(Segmented),
     Rational { band_hz: f64 },
+    Nonmodal(Box<cascade::Cascade>),
 }
 
 /// Circuit realization of a physical line. A lossy wave model carries its
@@ -615,6 +642,12 @@ impl RlgcModel {
                 .map(Some)
             }
             Self::Fitted { z0, model } => {
+                if let Some(p) = model.rlgc.as_deref() {
+                    if let Transient::Nonmodal(line) = &p.transient {
+                        line.stamp(b, ports, p)?;
+                        return Ok(None);
+                    }
+                }
                 let ports: Vec<_> = ports.iter().map(|&(p, n)| (p, n, *z0)).collect();
                 b.passive_nport(&ports, model.clone())?;
                 Ok(None)
@@ -641,6 +674,7 @@ impl PassiveModel {
             scale: 1.,
             delay_tap: None,
             through: None,
+            sample_band: None,
             rlgc: Some(Box::new(Distributed {
                 line: line.clone(),
                 reference: z0,
@@ -651,6 +685,12 @@ impl PassiveModel {
     }
 
     pub(super) fn require_transient(&self) -> Result<()> {
+        if matches!(
+            self.rlgc.as_deref().map(|p| &p.transient),
+            Some(Transient::Nonmodal(_))
+        ) {
+            return Err(error("nonmodal RLGC sections require RlgcModel::stamp"));
+        }
         if let Some(Transient::FrequencyOnly(reason)) = self.rlgc.as_deref().map(|p| &p.transient) {
             if let Some(reason) = reason {
                 return Err(error(format!("MTL transient realization: {reason}")));
@@ -671,7 +711,7 @@ impl PassiveModel {
     pub(super) fn frequency_only(&self) -> bool {
         matches!(
             self.rlgc.as_deref().map(|p| &p.transient),
-            Some(Transient::FrequencyOnly(_))
+            Some(Transient::FrequencyOnly(_) | Transient::Nonmodal(_))
         )
     }
 
@@ -732,6 +772,42 @@ impl PassiveModel {
     }
 
     pub(super) fn refine_band(&self, hz: f64, pulse_band: f64) -> Result<Option<Arc<Self>>> {
+        if let Some(p) = self.rlgc.as_deref() {
+            if let Transient::Rational { band_hz } = p.transient {
+                let band = hz.max(pulse_band);
+                if band <= band_hz {
+                    return Ok(None);
+                }
+                let (_, td) = p.line.scalar_impedance_delay()?;
+                if !band.is_finite() || band * td > 256. {
+                    return Err(error(
+                        "out-of-band RLGC transient: rational grid budget exceeded",
+                    ));
+                }
+                let count = (8. * band * td).ceil().max(128.) as usize;
+                let mut grid: Vec<_> = (0..=count)
+                    .map(|i| band * (i as f64 / count as f64))
+                    .collect();
+                let first = grid[1];
+                grid.splice(1..1, (1..=16).rev().map(|k| first * 2_f64.powi(-k)));
+                let fit = p
+                    .line
+                    .synthesize_scalar(
+                        p.reference,
+                        &grid,
+                        [16, 24, 32, 40, 48, 56, 64].into_iter(),
+                        p.dielectric.as_ref(),
+                    )
+                    .map_err(|e| {
+                        error(format!(
+                            "out-of-band RLGC transient: cannot verify {band:e} Hz: {e}"
+                        ))
+                    })?;
+                if let RlgcModel::Fitted { model, .. } = fit {
+                    return Ok(Some(model));
+                }
+            }
+        }
         let Some(line) = self.segmented() else {
             return Ok(None);
         };
@@ -780,12 +856,16 @@ impl PassiveModel {
             _ => None,
         }
     }
-    pub(super) fn fit_band_hz(&self) -> Option<f64> {
+    pub fn fit_band_hz(&self) -> Option<f64> {
+        if self.rlgc.is_none() {
+            return self.sample_band;
+        }
         match self.rlgc.as_ref()?.transient {
             Transient::Rational { band_hz } => Some(band_hz),
             Transient::Segmented(ref s) => Some(s.band_hz),
             Transient::PureDelay { .. }
             | Transient::LegacyPureDelay
+            | Transient::Nonmodal(_)
             | Transient::FrequencyOnly(_) => None,
         }
     }
@@ -875,13 +955,21 @@ impl RlgcLine {
             return Err(error("invalid RLGC synthesis grid"));
         }
         if m > 1 {
-            return ModalLine::synthesize(self, None, m, |mode, _| {
+            let modal = ModalLine::synthesize(self, None, m, |mode, _| {
                 let (_, td) = mode.scalar_impedance_delay()?;
                 if hz.windows(2).any(|p| (p[1] - p[0]) * td >= 0.5) {
                     return Err(error("frequency grid does not resolve RLGC flight times"));
                 }
                 mode.synthesize_scalar(z0, hz, orders.clone(), None)
             });
+            return match modal {
+                Err(e) if e.to_string().contains("RLGC-NONMODAL") => {
+                    let mut line = self.clone();
+                    line.gd = None;
+                    cascade::Cascade::model(&line, self.dielectric().as_ref(), m, z0)
+                }
+                result => result,
+            };
         }
         self.synthesize_scalar(z0, hz, orders, None)
     }

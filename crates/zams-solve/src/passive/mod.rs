@@ -21,11 +21,13 @@
 //! Simulator snapshots share delay cells. Each branch prunes its history at
 //! the longest reference-plane delay behind its accepted time.
 mod fit;
+pub const MAX_PORTS: usize = 32;
 mod linalg;
 mod modal_bound;
 pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
 mod noise;
 mod passivity;
+pub use passivity::clip_scattering;
 pub(crate) use passivity::sigma;
 
 /// Upper bound on the largest singular value of a square power-wave sample.
@@ -48,9 +50,9 @@ use std::f64::consts::TAU;
 /// Largest singular value of one row-major power-wave scattering sample.
 /// Check the measured sample before fitting, which can scale away excess gain.
 pub fn scattering_sigma_max(ports: usize, sample: &[C]) -> Result<f64> {
-    if !(1..=16).contains(&ports) || sample.len() != ports * ports {
+    if !(1..=MAX_PORTS).contains(&ports) || sample.len() != ports * ports {
         return Err(error(
-            "expected a square scattering matrix for 1..=16 ports",
+            "expected a square scattering matrix for 1..=32 ports",
         ));
     }
     let gain = sigma(sample, ports);
@@ -74,6 +76,7 @@ pub struct Mode {
 
 #[derive(Clone, Debug)]
 pub struct PassiveModel {
+    sample_band: Option<f64>,
     delays: Vec<f64>,
     direct: Vec<f64>,
     modes: Vec<Mode>,
@@ -108,8 +111,50 @@ impl PassiveModel {
         through: Option<Through>,
         fitted_dc: Option<&[f64]>,
     ) -> Result<Self> {
+        let mut model = Self::validated(delays, direct, modes, through)?;
+        if let Some(line) = through {
+            model.enforce_delayed(line.td)?;
+        } else {
+            model.enforce(fitted_dc)?;
+            // Collapse the two reference planes only when neither can
+            // reflect. Use the enforced gain, including any passivity scaling.
+            if let [0., forward, reverse, 0.] = model.direct[..] {
+                let td = model.delays[0] + model.delays[1];
+                if model.modes.is_empty() && forward == reverse && td.is_finite() && td > 0. {
+                    model.delay_tap = Some((td, 0., forward));
+                }
+            }
+        }
+        Ok(model)
+    }
+
+    /// Candidate unit-gain contacts of a raw stable realization, in rad/s.
+    /// The QR iteration limit is per deflation. This diagnostic does not
+    /// replace the interval certificate used by from_modes.
+    pub fn unit_gain_crossings(
+        ports: usize,
+        direct: Vec<f64>,
+        modes: Vec<Mode>,
+        iterations: usize,
+    ) -> Result<Vec<f64>> {
+        if !(1..=MAX_PORTS).contains(&ports) {
+            return Err(error("invalid port count"));
+        }
+        let model = Self::validated(vec![0.; ports], direct, modes, None)?;
+        let unit = model.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
+        model
+            .crossings_with_budget(unit, iterations)
+            .map(|roots| roots.into_iter().map(|u| unit * u / (1. - u)).collect())
+    }
+
+    fn validated(
+        delays: Vec<f64>,
+        direct: Vec<f64>,
+        modes: Vec<Mode>,
+        through: Option<Through>,
+    ) -> Result<Self> {
         let n = delays.len();
-        if !(1..=16).contains(&n)
+        if !(1..=MAX_PORTS).contains(&n)
             || direct.len() != n * n
             || delays.iter().any(|t| !t.is_finite() || *t < 0.)
             || direct.iter().any(|v| !v.is_finite())
@@ -127,7 +172,7 @@ impl PassiveModel {
                 "invalid passive channel dimensions, delay, pole or residue",
             ));
         }
-        let mut model = Self {
+        Ok(Self {
             delays,
             direct,
             modes,
@@ -135,23 +180,9 @@ impl PassiveModel {
             delay_tap: None,
             through,
             rlgc: None,
-        };
-        if let Some(line) = through {
-            model.enforce_delayed(line.td)?;
-        } else {
-            model.enforce(fitted_dc)?;
-            // Collapse the two reference planes only when neither can
-            // reflect. Use the enforced gain, including any passivity scaling.
-            if let [0., forward, reverse, 0.] = model.direct[..] {
-                let td = model.delays[0] + model.delays[1];
-                if model.modes.is_empty() && forward == reverse && td.is_finite() && td > 0. {
-                    model.delay_tap = Some((td, 0., forward));
-                }
-            }
-        }
-        Ok(model)
+            sample_band: None,
+        })
     }
-
     /// Common-pole vector fit. Supply calibrated reference-plane flight times,
     /// or estimate them from high-frequency unwrapped phase increments.
     /// Automatic fitting also tries zero delays for unresolved reflections
@@ -159,7 +190,7 @@ impl PassiveModel {
     /// Extraction assumes the tail resolves the asymptotic group delay and
     /// adjacent phase increments are less than pi. A through-only pair
     /// identifies a total delay, split equally between its reference planes.
-    /// Supply 1..=16 ports and contiguous matrices in strictly increasing
+    /// Supply 1..=32 ports and contiguous matrices in strictly increasing
     /// frequency order. Without a DC sample, the lowest positive frequencies
     /// must resolve the real-even and imaginary-odd response near zero.
     /// The residue fit and full-band passivity enforcement preserve the
@@ -171,9 +202,19 @@ impl PassiveModel {
         poles: usize,
         delays: Option<&[f64]>,
     ) -> Result<Self> {
-        fit::fit(ports, hz, samples, poles, delays, None)
+        let mut model = fit::fit(ports, hz, samples, poles, delays, None)?;
+        model.sample_band = hz.last().copied();
+        Ok(model)
     }
 
+    /// Mark a static measured model with its last sampled frequency.
+    pub fn with_sample_band(mut self, hz: f64) -> Result<Self> {
+        if !hz.is_finite() || hz < 0. || self.rlgc.is_some() || self.sample_band.is_some() {
+            return Err(error("invalid measured bandwidth"));
+        }
+        self.sample_band = Some(hz);
+        Ok(self)
+    }
     /// Reference-plane delays. For dispersive RLGC lines these split the
     /// through flight time equally, while same-end reflections remain local.
     pub fn delays(&self) -> &[f64] {
@@ -188,7 +229,7 @@ impl PassiveModel {
             .map(|m| if m.pole.im == 0. { 1 } else { 2 })
             .sum()
     }
-    /// Gain applied to the original core before any DC correction.
+    /// Ratio of the target gain to the largest offending gain (one if unchanged).
     pub fn passivity_scale(&self) -> f64 {
         self.scale
     }
@@ -252,4 +293,63 @@ impl PassiveModel {
         }
         h
     }
+}
+
+// Subtracted Kramers-Kronig: Im H(w) = 2w/pi integral
+// (Re H(f)-Re H(w))/(f²-w²) df. Remove the principal-value singularity
+// before quadrature. Bound both missing tails by integrating the kernel
+// analytically with |Re H| <= max(1, observed gain).
+pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
+    if !(1..=MAX_PORTS).contains(&n)
+        || hz.len().checked_mul(n * n) != Some(raw.len())
+        || hz.iter().any(|f| !f.is_finite() || *f < 0.)
+        || hz.windows(2).any(|p| p[0] >= p[1])
+        || raw.iter().any(|z| !z.is_finite())
+    {
+        return Err(error("invalid raw scattering grid"));
+    }
+    let count = hz.len();
+    if count < 6 {
+        return Ok(());
+    }
+    let end = hz[count - 1];
+    let x: Vec<_> = hz.iter().map(|f| f / end).collect();
+    let bound = raw.iter().map(|z| z.abs()).fold(1., f64::max);
+    for k in 0..n * n {
+        let at = |i: usize| raw[i * n * n + k];
+        for i in (2..count - 2).step_by((count / 128).max(1)) {
+            let w = x[i];
+            let z = at(i);
+            let integral = |step: usize| {
+                let val = |j: usize| {
+                    if i == j {
+                        (at(i + 1).re - at(i - 1).re) / (x[i + 1] - x[i - 1])
+                    } else {
+                        (at(j).re - z.re) / (x[j] - w) * (2. * w / (x[j] + w))
+                    }
+                };
+                (0..count - 1)
+                    .step_by(step)
+                    .map(|j| {
+                        let l = (j + step).min(count - 1);
+                        (x[l] - x[j]) * (val(j) + val(l)) / 2.
+                    })
+                    .sum::<f64>()
+            };
+            let fine = integral(1);
+            let low = 2. * (x[0] / w).atanh();
+            let high = 2. * w.atanh();
+            let residual = std::f64::consts::PI * z.im - fine + z.re * (high - low);
+            let allowance = bound * (low + high) + 2. * (fine - integral(2)).abs() + 0.01;
+            if residual.abs() > allowance {
+                return Err(error(format!(
+                    r#"nport_noncausal: {{"code":"nport_noncausal","frequency_hz":{},"output_port":{},"input_port":{}}}"#,
+                    hz[i],
+                    k / n + 1,
+                    k % n + 1
+                )));
+            }
+        }
+    }
+    Ok(())
 }

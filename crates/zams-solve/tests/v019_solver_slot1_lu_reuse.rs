@@ -3,7 +3,7 @@
 
 use zams_solve::{
     linear::Backend, parse_netlist, Circuit, CircuitBuilder, Config, Method, Result, Simulator,
-    Source, SparseLuMode, GROUND,
+    Source, SparseLuMode, StepLadder, GROUND,
 };
 use Method::{BackwardEuler, Gear2, SpiceTrap, TrBdf2, Trapezoidal};
 use SparseLuMode::{CrossStageRefactor, FullFactorPerStage};
@@ -120,6 +120,73 @@ fn every_linear_stage_matches_fresh_lu_across_workers() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn fixed_step_rlc_vcvs_and_floating_voltage_reuse_exact_lu() -> Result<()> {
+    for (name, deck) in [
+        (
+            "RLC",
+            "I1 0 a PWL(0 0 1n 1m)\nR1 a 0 50\nR2 a x 10\nL1 x b 2n\nC1 b 0 1p",
+        ),
+        (
+            "VCVS",
+            "V1 in 0 PWL(0 0 1n 1)\nE1 a 0 in 0 2\nR1 a b 50\nC1 b 0 1p",
+        ),
+        (
+            "floating V",
+            "V1 a b PWL(0 0 1n 1)\nR1 a 0 50\nR2 b x 100\nR3 x 0 100\nC1 x 0 1p",
+        ),
+    ] {
+        let c = parse_netlist(deck)?;
+        for method in [TrBdf2, Gear2] {
+            let (cold, _, _) = trace(c.worker_clone()?, config(method, 1, FullFactorPerStage), 64)?;
+            for ladder in [false, true] {
+                let mut cfg = config(method, 1, CrossStageRefactor);
+                cfg.step_ladder = ladder;
+                let (warm, calls, hits) = trace(c.worker_clone()?, cfg, 64)?;
+                assert_eq!(warm, cold, "{name} {method:?}");
+                // TR-BDF2 shares one k across both stages. Gear2 starts with Euler.
+                let stages = if method == TrBdf2 { 128 } else { 64 };
+                assert!(calls <= 2, "{name} {method:?} used {calls} factors");
+                assert_eq!(hits + calls, stages, "{name} {method:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sqrt2_rlc_reduces_sparse_factors_with_zero_ulp_error() -> Result<()> {
+    let c = parse_netlist("I1 0 a SIN(0 1m 1G)\nR1 a 0 50\nR2 a x 10\nL1 x b 2n\nC1 b 0 1p")?;
+    let run = |mode, step_ladder| -> Result<_> {
+        let cfg = Config {
+            adaptive: true,
+            step_ladder,
+            step_ladder_policy: StepLadder::Sqrt2,
+            max_step: 50e-12,
+            ..config(Gear2, 1, mode)
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, cfg, vec![], false)?;
+        let mut bits = Vec::new();
+        while sim.time < 3e-9 {
+            let step = sim.step(3e-9)?.0;
+            bits.extend([step.end.to_bits(), sim.stats.last_lte.to_bits()]);
+            bits.extend(step.last.iter().map(|x| x.to_bits()));
+        }
+        let (f, r) = sim.circuit.sparse_calls();
+        Ok((bits, f + r, sim.circuit.linear_lu_hits()))
+    };
+    let (cold, full, _) = run(FullFactorPerStage, true)?;
+    let (warm, calls, hits) = run(CrossStageRefactor, true)?;
+    let (_, base, _) = run(CrossStageRefactor, false)?;
+    assert!(cold == warm, "cached RLC trajectory differs from fresh LU");
+    assert!(
+        calls < full && calls < base,
+        "sqrt2 {calls}, cold {full}, off {base}"
+    );
+    assert_eq!(calls + hits, full);
     Ok(())
 }
 

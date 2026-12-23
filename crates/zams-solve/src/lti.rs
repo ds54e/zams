@@ -15,15 +15,15 @@ pub use port::PortPoint;
 mod pole_zero;
 pub use pole_zero::PoleZero;
 
-struct BiasNoise {
-    p: Node,
-    n: Node,
+pub(super) struct BiasNoise {
+    pub(super) p: Node,
+    pub(super) n: Node,
     white: f64,
     flicker: PowerLaw,
 }
 
 impl BiasNoise {
-    fn density(&self, hz: f64) -> Result<f64> {
+    pub(super) fn density(&self, hz: f64) -> Result<f64> {
         // Even a zero-power law validates hz. Keep the addition for signed zero.
         Ok(self.white + self.flicker.density(hz)?)
     }
@@ -127,6 +127,30 @@ impl XfDrive {
     }
 }
 
+struct DelayStamp {
+    delay: f64,
+    slots: Vec<(usize, f64)>,
+    // BJT transport is already in G. Propagation stamps are purely additive.
+    in_static_jacobian: bool,
+}
+
+impl DelayStamp {
+    fn apply(&self, hz: f64, values: &mut [Z]) {
+        let (sin, cos) = (-(hz * self.delay) * std::f64::consts::TAU).sin_cos();
+        let phase = Z::new(
+            if self.in_static_jacobian {
+                cos - 1.
+            } else {
+                cos
+            },
+            sin,
+        );
+        for &(k, g) in &self.slots {
+            values[k] += phase * g;
+        }
+    }
+}
+
 pub(super) struct FrozenMatrix {
     pattern: CscPattern,
     conductance: Vec<f64>,
@@ -134,7 +158,8 @@ pub(super) struct FrozenMatrix {
     cap_entries: Vec<usize>,
     channels: std::sync::Arc<[Channel]>,
     channel_slots: Vec<Vec<usize>>,
-    line_delays: Vec<(f64, Vec<(usize, f64)>)>,
+    dc_chords: Vec<usize>,
+    line_delays: Vec<DelayStamp>,
 }
 
 // Merge the CSC columns with the sorted charge rows. Each cursor moves
@@ -167,7 +192,14 @@ fn align_capacitance(pattern: &CscPattern, c: &crate::linear::Matrix) -> (Vec<f6
 
 impl FrozenMatrix {
     fn new(circuit: &Circuit, bias: &[f64]) -> Result<Self> {
-        let (g, c) = circuit.ac_jacobians(0., bias)?;
+        let mut ac_delays = Vec::new();
+        let (g, c) = circuit.bias_jacobians(
+            0.,
+            bias,
+            super::Analysis::Ac,
+            None,
+            circuit.core.osdi_absdelay.then_some(&mut ac_delays),
+        )?;
         let csc = Csc::from(&g);
         let pattern = CscPattern {
             n: g.dim(),
@@ -179,22 +211,55 @@ impl FrozenMatrix {
         // The AC Jacobian contains the instantaneous branch law. Stamp the
         // opposite port at each frequency using the exact propagation phase.
         let mut line_delays = Vec::new();
-        circuit.core.for_each_delay_stamp(|td, stamp| {
-            let mut slots = Vec::new();
-            for &(row, col, g) in stamp {
-                if col == GROUND {
-                    continue;
+        let mut add_delay =
+            |delay, stamp: &[(Node, Node, f64)], in_static_jacobian| -> Result<()> {
+                let mut slots = Vec::new();
+                for &(row, col, g) in stamp {
+                    if row == GROUND || col == GROUND {
+                        continue;
+                    }
+                    let range = pattern.col_ptr[col.0]..pattern.col_ptr[col.0 + 1];
+                    let k = range.start
+                        + pattern.row_idx[range]
+                            .binary_search(&row.0)
+                            .map_err(|_| error("missing propagation AC slot"))?;
+                    slots.push((k, g));
                 }
-                let range = pattern.col_ptr[col.0]..pattern.col_ptr[col.0 + 1];
-                let k = range.start
-                    + pattern.row_idx[range]
-                        .binary_search(&row.0)
-                        .map_err(|_| error("missing propagation AC slot"))?;
-                slots.push((k, g));
+                line_delays.push(DelayStamp {
+                    delay,
+                    slots,
+                    in_static_jacobian,
+                });
+                Ok(())
+            };
+        circuit
+            .core
+            .for_each_delay_stamp(&mut |td, stamp: &[(Node, Node, f64)]| {
+                add_delay(td, stamp, false)
+            })?;
+        for (z, y, td) in ac_delays {
+            add_delay(td, &[(Node(z), Node(y), -1.)], false)?;
+        }
+        for bjt in &circuit.core.bjts {
+            if bjt.excess_delay() != 0. {
+                let local = terminal_bias(bjt.as_ref(), bias);
+                let mut stamp = bjt.excess_stamp(&local);
+                for (row, _, _) in &mut stamp {
+                    *row = circuit.residual_row(*row);
+                }
+                add_delay(bjt.excess_delay(), &stamp, true)?;
             }
-            line_delays.push((td, slots));
-            Ok(())
-        })?;
+        }
+        let mut dc_chords = Vec::new();
+        for &Node(i) in &circuit.core.dc_chords {
+            let range = pattern.col_ptr[i]..pattern.col_ptr[i + 1];
+            dc_chords.push(
+                range.start
+                    + pattern.row_idx[range]
+                        .binary_search(&i)
+                        .map_err(|_| error("missing DC inductor slot"))?,
+            );
+        }
         let mut channel_slots = Vec::new();
         for channel in circuit.channels.iter() {
             let mut slots = Vec::new();
@@ -219,6 +284,7 @@ impl FrozenMatrix {
             cap_entries,
             channels: circuit.channels.clone(),
             channel_slots,
+            dc_chords,
             line_delays,
         })
     }
@@ -270,7 +336,7 @@ impl FrozenMatrix {
         for &k in self.channel_slots.iter().flatten().chain(
             self.line_delays
                 .iter()
-                .flat_map(|(_, slots)| slots.iter().map(|(k, _)| k)),
+                .flat_map(|delay| delay.slots.iter().map(|(k, _)| k)),
         ) {
             values[k] = Z::new(self.conductance[k], 0.);
         }
@@ -286,11 +352,11 @@ impl FrozenMatrix {
             }
         }
         *negative_zero = hz.is_sign_negative();
-        for (td, slots) in &self.line_delays {
-            let (sin, cos) = (-(hz * td) * std::f64::consts::TAU).sin_cos();
-            for &(k, g) in slots {
-                values[k] += Z::new(cos, sin) * g;
-            }
+        for &k in &self.dc_chords {
+            values[k].re = if hz == 0. { -1. } else { self.conductance[k] };
+        }
+        for delay in &self.line_delays {
+            delay.apply(hz, values);
         }
         scattering.clear();
         for (channel, slots) in self.channels.iter().zip(&self.channel_slots) {
@@ -461,6 +527,15 @@ impl Circuit {
         backend: &Backend,
         run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
     ) -> Result<T> {
+        self.reject_osdi_delay()?;
+        self.with_phase_sweep(backend, run)
+    }
+
+    fn with_phase_sweep<T>(
+        &self,
+        backend: &Backend,
+        run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
+    ) -> Result<T> {
         self.with_sweep_state(|circuit| {
             let bias = circuit.operating_point(None, None, backend)?;
             run(circuit, &bias, FrozenMatrix::new(circuit, &bias)?)
@@ -475,7 +550,7 @@ impl Circuit {
             .ok_or_else(|| error(format!("unknown independent source {source}")))
     }
 
-    fn drive_rows(&self, source: &str) -> Result<(Node, Node)> {
+    pub(super) fn drive_rows(&self, source: &str) -> Result<(Node, Node)> {
         let (_, index) = self.named_drive(source)?;
         Ok(self.source_rows(index))
     }
@@ -642,7 +717,7 @@ impl Circuit {
         if rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite sum of AC excitations"));
         }
-        let matrix = self.with_lti(backend, |_, _, matrix| Ok(matrix))?;
+        let matrix = self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?;
         matrix.sweep_with_workers(
             frequencies,
             workers,
@@ -787,7 +862,7 @@ impl Circuit {
         if output.0 == output.1 {
             return Err(error("noise output and reference nodes must be distinct"));
         }
-        self.with_lti(backend, |circuit, bias, matrix| {
+        self.with_phase_sweep(backend, |circuit, bias, matrix| {
             let mut labels = Vec::new();
             let sources = circuit.noise_at_bias(bias, (top_k != 0).then_some(&mut labels))?;
 
@@ -953,7 +1028,7 @@ impl Circuit {
         }
     }
 
-    fn validate_noise_sweep(&self, frequencies: &[f64], workers: usize) -> Result<()> {
+    pub(super) fn validate_noise_sweep(&self, frequencies: &[f64], workers: usize) -> Result<()> {
         if !(1..=SWEEP_CHUNKS).contains(&workers) {
             return Err(error("noise sweep requires 1..=20 workers"));
         }
@@ -1002,7 +1077,7 @@ impl Circuit {
             .clamp(1, 256)
     }
 
-    fn noise_at_bias(
+    pub(super) fn noise_at_bias(
         &self,
         bias: &[f64],
         labels: Option<&mut Vec<Arc<str>>>,
@@ -1048,7 +1123,11 @@ impl Circuit {
                 p,
                 n,
                 density,
-                PowerLaw::default(),
+                if model_flicker {
+                    self.resistor_flicker(i, bias)
+                } else {
+                    PowerLaw::default()
+                },
                 format_args!("resistor[{i}]"),
             )?;
         }
@@ -1075,7 +1154,7 @@ impl Circuit {
                 crate::device::shot_noise(current),
                 PowerLaw {
                     pwr: flicker,
-                    exp: if d.kf == 0. { 0. } else { 1. },
+                    exp: if !model_flicker || d.kf == 0. { 0. } else { 1. },
                 },
                 format_args!("diode[{i}]"),
             )?;
@@ -1121,10 +1200,14 @@ impl Circuit {
         Ok(sources)
     }
 
-    pub(super) fn hb_local_noise(&self, bias: &[f64]) -> Result<Vec<crate::floquet::NoiseSource>> {
+    pub(super) fn hb_local_noise(
+        &self,
+        bias: &[f64],
+        model_flicker: bool,
+    ) -> Result<Vec<crate::floquet::NoiseSource>> {
         use crate::floquet::{NoiseSource, NoiseSpectrum};
         let mut sources = Vec::new();
-        for s in self.noise_at_bias(bias, None)? {
+        for s in self.bias_sources(bias, None, model_flicker)? {
             let white = if s.flicker.exp == 0. {
                 s.density(1.)?
             } else {
@@ -1279,6 +1362,7 @@ impl Circuit {
         backend: &Backend,
         directed: bool,
     ) -> Result<Vec<StabilityPoint>> {
+        self.reject_osdi_delay()?;
         let (branch, p, n, waveform) = self.stability_probe(probe)?;
         if waveform.value(0.) != 0. {
             return Err(error(
@@ -1396,10 +1480,12 @@ mod tests {
                 {
                     *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
                 }
-                for (td, slots) in &matrix.line_delays {
-                    let (sin, cos) = (-(hz * td) * std::f64::consts::TAU).sin_cos();
-                    for &(k, g) in slots {
-                        lane.values[k] += Z::new(cos, sin) * g;
+                for delay in &matrix.line_delays {
+                    delay.apply(hz, &mut lane.values);
+                }
+                if hz == 0. {
+                    for &k in &matrix.dc_chords {
+                        lane.values[k].re = -1.;
                     }
                 }
                 lane.scattering.clear();

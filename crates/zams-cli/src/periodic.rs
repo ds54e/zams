@@ -392,6 +392,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
         crate::analysis::promote_pnoise_card(&mut deck);
         deck.line_domain = crate::mtline::Domain::Frequency;
+        deck.base.frequency_lines = true;
         return crate::analysis::line_pnoise(&deck, flags, period);
     }
     if flags.contains_key("--top-k") && !flicker {
@@ -478,15 +479,16 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             Some("sampled") => NoiseReadout::Sampled,
             _ => return Err("PNoise readout must be average or sampled".into()),
         };
-        let mut models = if flicker {
+        let use_models = noise::use_model_noise(&sim.circuit, flicker);
+        let mut models = if use_models {
             Vec::new()
         } else {
             noise::load(&deck, &mut sim.circuit, typed_noise)?
         };
         table.columns(["frequency_hz", "output_psd"].map(String::from))?;
         for hz in noise_grid(&deck, &flags)? {
-            let psd = if flicker {
-                orbit.pnoise_devices(hz, output, readout)?
+            let psd = if use_models {
+                orbit.model_noise(hz, output, readout, flicker)?
             } else {
                 orbit.pnoise(hz, output, readout, |t, x| {
                     noise::at(&mut models, &sim.circuit, t, x)

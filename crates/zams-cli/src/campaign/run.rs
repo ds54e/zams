@@ -324,7 +324,12 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     // --set axes as a Cartesian product, also honoring native deck sweeps.
     let cards = sources
         .iter()
-        .map(|src| crate::deck::load_inputs(path, &src.flags, false, Some(&analysis)))
+        .map(|src| {
+            let (mut cards, rc) =
+                crate::deck::load_inputs(path, &src.flags, false, Some(&analysis))?;
+            cards.scalar_dc = analysis == "dc";
+            Ok((cards, rc))
+        })
         .collect::<Result<Vec<_>>>()?;
     let plans = sources
         .iter()
@@ -334,8 +339,10 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut points = Vec::new();
     let mut metrics = Vec::<String>::new();
     for ((corner, plan), (source, _)) in sources.iter().zip(&plans).zip(&cards) {
-        crate::limits::trials(points.len() + plan.template.point_count(), runs)?;
-        for index in 0..plan.template.point_count() {
+        let indices = plan.template.scalar_points()?;
+        crate::limits::trials(points.len() + indices.len(), runs)?;
+        for index in indices {
+            let curve = plan.template.dc_curve(index)?;
             let deck = plan.nominal_point(index, &plan.models)?;
             let temperature = deck
                 .options
@@ -349,13 +356,13 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 .map(|set| (set.name.clone(), set.initial.to_string()))
                 .collect();
             for (key, value) in &deck.coordinates {
-                if key != "temp" {
+                if key != "temp" && !curve.as_ref().is_some_and(|(axis, _)| key == axis) {
                     overrides.insert(key.clone(), value.to_string());
                 }
             }
             let mut request = ScalarRequest::new(&analysis, &deck, &corner.flags)?;
             if analysis == "dc" {
-                request.dc_row = plan.template.dc_row(index)?;
+                request.dc_grid(plan, index)?;
             }
             request.bind(&deck, &deck.circuit()?)?;
             let labels = request.labels(&deck);

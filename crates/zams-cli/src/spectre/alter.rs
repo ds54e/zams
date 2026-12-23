@@ -349,7 +349,13 @@ pub(super) fn epochs(
             }
         } else if scope.take_analysis(line)? {
             step.analyses.append(&mut chunk.lines);
-        } else if steps.is_empty() {
+        } else if steps.is_empty()
+            || (!line.spice && scope.depth.is_top() && {
+                let (name, tail) = split(&line.text);
+                matches!(name, "save" | "ic" | "nodeset" | "options") || split(tail).0 == "options"
+            })
+        {
+            // Netlist-wide directives apply to the base and every overlay.
             state.push(chunk);
         } else if line.spice && split(&line.text).0.eq_ignore_ascii_case(".step") {
             return Err(format!("{}: .step must precede Spectre alter statements, use a sweep block for an individual epoch", line.origin).into());

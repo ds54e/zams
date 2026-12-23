@@ -1,6 +1,10 @@
-//! Fixed-grid scalar adjoints for smooth cx/ax transients.
+//! Accepted-grid scalar adjoints for smooth cx/ax transients.
 //!
-//! Revolve operates on windows of at most B accepted steps. A binomial
+//! Adaptive runs contract all requested columns in one reverse sweep.
+//! The tape retains scalar grid metadata, periodic checkpoints and a window
+//! of at most B steps. After B windows, binomial replay refills free slots.
+//! For fixed grids [CheckpointSchedule::new] preserves the original
+//! accumulation order for bitwise compatibility with AdjointTape. A binomial
 //! reverse sweep saves adjoint boundaries, then a chronological sweep
 //! contracts stamps in exactly the full tape's addition order. Larger
 //! intervals regenerate groups of boundaries with the same snapshot slots.
@@ -8,19 +12,23 @@
 
 use super::sens::{diode_partials, Device};
 use super::{Source, GROUND};
-use crate::adjoint::{step_linearize, Measurement, ScopedParam, TransientParameter};
+use crate::adjoint::{
+    step_linearize, Measurement, Midpoint, PencilLu, ScopedParam, TransientParameter,
+};
 pub use crate::adjoint::{CrossingDirection, TransientObjective};
 use crate::{
     error, voltage, Circuit, DcMismatchDerivative, DenseStep, DeviceEval, EvalPoint, LocalStamp,
     Method, Mos1, MosType, Node, ReducedPreset, Result, SimSnapshot, Simulator, GAMMA,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::{mem::size_of, ops::Range, sync::Arc};
 use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN};
 use zams_osdi::{OsdiError, ParamScope};
 
 /// Griewank's binomial schedule over replay windows. The entry snapshot
-/// counts towards the budget. One slot works, but requires quadratic work
+/// counts towards the budget. For N accepted steps, aim for B >= ceil(sqrt(N))
+/// so B checkpoints can cover all B-step windows without nested replay.
+/// One slot works, but requires quadratic work
 /// even for a single reverse sweep. For a known grid of W > B windows
 /// and B slots, the reverse sweep replays t W - C(B+t,t-1) full windows,
 /// with t the smallest integer satisfying C(B+t,B) >= W. Chronological
@@ -28,6 +36,7 @@ use zams_osdi::{OsdiError, ParamScope};
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointSchedule {
     max_checkpoints: usize,
+    single_pass: bool,
 }
 
 // beta(s,t) = C(s+t,s). Stop as soon as any representable horizon fits.
@@ -78,7 +87,19 @@ impl CheckpointSchedule {
         if max_checkpoints == 0 {
             return Err(error("at least one checkpoint is required"));
         }
-        Ok(Self { max_checkpoints })
+        Ok(Self {
+            max_checkpoints,
+            single_pass: false,
+        })
+    }
+
+    /// Contract in reverse order even for fixed-step simulations. Adaptive
+    /// runs always use this algorithm, including every-step recordings.
+    pub fn single_sweep(max_checkpoints: usize) -> Result<Self> {
+        Ok(Self {
+            single_pass: true,
+            ..Self::new(max_checkpoints)?
+        })
     }
 
     pub fn max_checkpoints(self) -> usize {
@@ -97,15 +118,22 @@ impl CheckpointSchedule {
         // Always schedule replay against the actual accepted count.
         let h = sim.config.initial_step.min(sim.config.max_step);
         let hint = (((stop - sim.time) / h).ceil() as usize).max(1);
-        let width = hint.div_ceil(budget).clamp(1, budget);
+        let width = if self.single_pass {
+            budget
+        } else {
+            hint.div_ceil(budget).clamp(1, budget)
+        };
         let mut marks: Vec<Mark> = Vec::new();
         let mut peak = 0;
         let mut frames = Vec::new();
+        let mut grid = Vec::new();
         let mut prior = [None; 2];
-        let mut index = 0;
         let mut next = 0;
         while sim.time < stop {
-            if index == budget {
+            let index = grid.len();
+            if self.single_pass && index == budget {
+                marks.truncate(1);
+            } else if index == budget {
                 // The full tape no longer fits. Keep only the planned path.
                 let mut slots = budget;
                 marks.retain(|m| {
@@ -117,14 +145,19 @@ impl CheckpointSchedule {
                     true
                 });
             }
-            if index < budget || (index == next && index < hint && marks.len() < budget) {
+            let periodic = if self.single_pass {
+                index.is_multiple_of(budget)
+            } else {
+                index == next && index < hint
+            };
+            if index < budget || (periodic && marks.len() < budget) {
                 marks.push(Mark {
                     index,
                     state: sim.snapshot()?,
                     prior,
                 });
                 peak = peak.max(marks.len());
-                if index >= budget {
+                if index >= budget && !self.single_pass {
                     next = next_mark(index, hint, width, budget + 1 - marks.len());
                 }
             }
@@ -132,24 +165,22 @@ impl CheckpointSchedule {
             if index.is_multiple_of(budget) {
                 frames.clear();
             }
-            let frame = Frame::advance(sim, stop, &mut prior)?;
-            let step = &frame.step;
-            objective.observe(
-                step.start,
-                &step.first,
-                step.end,
-                &step.last,
-                sim.config.atol,
-            )?;
+            let (frame, record) = Frame::advance(sim, stop, &mut prior)?;
+            grid.push(record);
+            objective.observe_step(sim, &frame.step, frame.previous.as_ref().map(|p| p.0))?;
             // Keep the final window for a binomial sweep, even if a
             // source breakpoint changes the predicted last step.
             frames.push(frame);
             if !circuit.same_devices(&sim.circuit) {
                 return Err(error("switch jump inside checkpointed adjoint interval"));
             }
-            index += 1;
         }
-        if index > budget {
+        let index = grid.len();
+        if self.single_pass && index.div_ceil(budget) > budget {
+            // Periodic marks cover only a prefix. Reclaim their slots for
+            // binomial splits over the actual horizon.
+            marks.truncate(1);
+        } else if index > budget && !self.single_pass {
             let actual_width = index.div_ceil(budget).min(budget);
             // A partial last window has the same tree as a full one.
             if width != actual_width || index.div_ceil(width) != hint.div_ceil(width) {
@@ -162,9 +193,9 @@ impl CheckpointSchedule {
             }
         }
         Ok(Forward {
+            grid,
             peak,
             marks,
-            steps: index,
             frames,
             prior,
         })
@@ -172,9 +203,9 @@ impl CheckpointSchedule {
 }
 
 struct Forward {
+    grid: Vec<AcceptedStep>,
     peak: usize,
     marks: Vec<Mark>,
-    steps: usize,
     frames: Vec<Frame>,
     prior: [Option<f64>; 2],
 }
@@ -187,6 +218,41 @@ struct Mark {
     prior: [Option<f64>; 2],
 }
 
+/// Scalar replay metadata. No state vectors or numeric factors are stored here.
+#[derive(Debug)]
+pub struct AcceptedStep {
+    pub start: f64,
+    pub end: f64,
+    pub dt: f64,
+    pub method: Method,
+    pub order: u8,
+    pub breakpoint: bool,
+    pub events: Vec<crate::Crossing>,
+    digest: u64,
+}
+
+impl AcceptedStep {
+    fn verify(&self, other: &Self) -> Result<()> {
+        if self.start != other.start
+            || self.end != other.end
+            || self.method != other.method
+            || self.breakpoint != other.breakpoint
+            || self.digest != other.digest
+            || self.events.len() != other.events.len()
+            || self.events.iter().zip(&other.events).any(|(a, b)| {
+                (a.time.to_bits(), a.part, a.slot, a.driver, a.value)
+                    != (b.time.to_bits(), b.part, b.slot, b.driver, b.value)
+            })
+        {
+            return Err(error(format!(
+                "checkpoint replay diverged at t={}",
+                self.end
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Scalar result and high-water marks for this invocation.
 #[derive(Debug)]
 pub struct CheckpointSensitivity {
@@ -195,6 +261,12 @@ pub struct CheckpointSensitivity {
     /// Nominal values and signed objective derivatives in request order.
     pub gradients: Vec<DcMismatchDerivative>,
     pub forward_steps: usize,
+    configured_method: Method,
+    adaptive: bool,
+    /// Chronological schedule, including any method changes on retries.
+    pub grid: Vec<AcceptedStep>,
+    /// Implicit transient stages visited by the backward sweep.
+    pub reverse_stages: usize,
     pub replayed_steps: usize,
     pub peak_checkpoints: usize,
     /// Maximum steps retained in a single forward or replay window.
@@ -216,6 +288,40 @@ pub struct CheckpointSensitivity {
 }
 
 impl CheckpointSensitivity {
+    /// Evaluate a perturbed circuit on the recorded mesh without adaptive
+    /// decisions. Consumes the simulator because this is an objective-only
+    /// replay, without controller, probe or guard updates.
+    pub fn replay_objective(
+        &self,
+        mut sim: Simulator,
+        objective: TransientObjective,
+    ) -> Result<f64> {
+        let stop = self
+            .grid
+            .last()
+            .ok_or_else(|| error("empty frozen grid"))?
+            .end;
+        let mut measurement = Measurement::new(objective, sim.time, stop, sim.x.len())?;
+        if sim.config.method != self.configured_method || sim.config.adaptive != self.adaptive {
+            return Err(error("incompatible frozen-grid integration configuration"));
+        }
+        sim.circuit.check_checkpointed_adjoint()?;
+        sim.prepare_adjoint_replay()?;
+        for record in &self.grid {
+            if sim.time != record.start
+                || record.end <= record.start
+                || record.dt != record.end - record.start
+                || record.breakpoint != sim.circuit.is_corner(record.end)
+            {
+                return Err(error("incompatible frozen grid or source breakpoint"));
+            }
+            let prior = sim.previous_charge_sample().map(|s| s.time);
+            let step = sim.frozen_adjoint_step(record.end, record.method)?;
+            measurement.observe_step(&sim, &step, prior)?;
+        }
+        measurement.value()
+    }
+
     /// Measured scalar in the units of [TransientObjective].
     pub fn value(&self) -> f64 {
         self.voltage
@@ -228,6 +334,60 @@ struct Pullback {
     weights: Vec<(f64, f64)>,
 }
 
+type Jacobians = (crate::linear::Matrix, crate::linear::Matrix);
+
+// Reuse symbolic analysis for every topology. Numeric reuse is valid only
+// when both Jacobians are constant and the integration coefficient matches
+// exactly (in particular, the two stages of one passive TR-BDF2 step).
+struct StageSolver {
+    pool: PencilLu,
+    constant: Option<Arc<Jacobians>>,
+    last_alpha: Option<f64>,
+    work: Vec<f64>,
+}
+impl StageSolver {
+    fn new(sim: &Simulator) -> Result<Self> {
+        let c = &sim.circuit;
+        Ok(Self {
+            pool: PencilLu::new(),
+            constant: c
+                .core
+                .passive_rlc
+                .then(|| c.transient_jacobians(sim.time, &sim.x))
+                .transpose()?
+                .map(Arc::new),
+            last_alpha: None,
+            work: vec![0.; sim.x.len()],
+        })
+    }
+
+    fn solve(
+        &mut self,
+        circuit: &Circuit,
+        t: f64,
+        x: &[f64],
+        alpha: f64,
+        rhs: &mut [f64],
+    ) -> Result<()> {
+        let lu = if let Some((f, q)) = self.constant.as_deref() {
+            if self.last_alpha == Some(alpha) {
+                self.pool
+                    .last()
+                    .expect("a matching coefficient has a factorization")
+            } else {
+                let lu = self.pool.factor(f, q, alpha)?;
+                self.last_alpha = Some(alpha);
+                lu
+            }
+        } else {
+            let (f, q) = circuit.transient_jacobians(t, x)?;
+            self.pool.factor(&f, &q, alpha)?
+        };
+        lu.solve_transpose(rhs, &mut self.work);
+        Ok(())
+    }
+}
+
 impl Pullback {
     fn zero(n: usize) -> Self {
         Self {
@@ -237,10 +397,15 @@ impl Pullback {
     }
 
     // Keep the operation order of AdjointTape::reverse and ::derivatives.
-    fn solve(&mut self, circuit: &Circuit, t: f64, x: &[f64], alpha: f64) -> Result<()> {
-        let (f, q) = circuit.transient_jacobians(t, x)?;
-        let lu = step_linearize(&f, &q, alpha, &[])?;
-        lu.solve_transpose(&mut self.rhs, &mut vec![0.; x.len()]);
+    fn solve(
+        &mut self,
+        solver: &mut StageSolver,
+        circuit: &Circuit,
+        t: f64,
+        x: &[f64],
+        alpha: f64,
+    ) -> Result<()> {
+        solver.solve(circuit, t, x, alpha, &mut self.rhs)?;
         for (&l, w) in self.rhs.iter().zip(&mut self.weights) {
             if !l.is_finite() {
                 return Err(error("non-finite checkpointed adjoint"));
@@ -251,16 +416,7 @@ impl Pullback {
         Ok(())
     }
 
-    fn history(
-        &mut self,
-        circuit: &Circuit,
-        t: f64,
-        x: &[f64],
-        lambda: &[f64],
-        charge: f64,
-        flow: f64,
-    ) -> Result<()> {
-        let (f, q) = circuit.transient_jacobians(t, x)?;
+    fn history(&mut self, (f, q): &Jacobians, lambda: &[f64], charge: f64, flow: f64) {
         for (i, &l) in lambda.iter().enumerate() {
             self.weights[i].0 -= flow * l;
             self.weights[i].1 += charge * l;
@@ -273,7 +429,6 @@ impl Pullback {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -288,6 +443,7 @@ struct Sample {
     t: f64,
     x: Arc<[f64]>,
     flags: u32,
+    ramp_start: Option<f64>,
     weights: Vec<(f64, f64)>,
 }
 
@@ -315,6 +471,55 @@ type Contraction = dyn FnMut(&Sample, &mut f64) -> Result<()> + Send;
 struct Column {
     value: DcMismatchDerivative,
     add: Box<Contraction>,
+}
+
+// Group routed linear stamps once. Coupled windings can own several
+// stamps, and repeated requests for a parameter share the same slice.
+type LinearColumn = (f64, Arc<[super::sens::Stamp]>);
+struct Catalog<'a> {
+    linear: HashMap<String, Option<LinearColumn>>,
+    nonlinear: HashMap<String, Option<(&'a str, &'a Device)>>,
+}
+impl<'a> Catalog<'a> {
+    fn new(c: &'a Circuit, params: &[TransientParameter]) -> Result<Self> {
+        let requested: HashSet<_> = params
+            .iter()
+            .filter_map(|p| match p {
+                TransientParameter::Primitive(name) => Some(name.to_ascii_lowercase()),
+                TransientParameter::Osdi(_) => None,
+            })
+            .collect();
+        let mut nonlinear = HashMap::new();
+        let devices = c.core.sens_devices.iter().filter(|(name, d)| {
+            if matches!(d, Device::Mos1(..) | Device::Diode { .. }) {
+                nonlinear
+                    .entry(name.to_ascii_lowercase())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((name.as_str(), d)));
+            }
+            match d {
+                Device::Inductor(_) | Device::Mutual { .. } => true,
+                Device::Resistor(..)
+                | Device::DiodeSeries(..)
+                | Device::Capacitor(_)
+                | Device::Gain { .. } => requested.contains(&name.to_ascii_lowercase()),
+                _ => false,
+            }
+        });
+        let parts = c.hb_linear_partials(devices)?;
+        let mut groups: Vec<Vec<_>> = parts.labels.iter().map(|_| Vec::new()).collect();
+        for stamp in parts.stamps {
+            groups[stamp.param].push(stamp);
+        }
+        let mut linear = HashMap::new();
+        for ((key, value), stamps) in parts.labels.into_iter().zip(groups) {
+            linear
+                .entry(key.to_ascii_lowercase())
+                .and_modify(|v| *v = None)
+                .or_insert(Some((value, stamps.into())));
+        }
+        Ok(Self { linear, nonlinear })
+    }
 }
 
 impl Column {
@@ -422,6 +627,7 @@ impl Column {
 
     fn prepare(
         c: &Circuit,
+        catalog: &Catalog,
         param: &TransientParameter,
         mos1: &BTreeMap<String, Mos1Instance>,
     ) -> Result<Self> {
@@ -460,6 +666,7 @@ impl Column {
         let unknown = || error(format!("unknown or unsupported transient parameter {name}"));
         let ambiguous = || error(format!("ambiguous transient parameter {name}"));
         let (base, axis) = key.rsplit_once('.').unwrap_or(("", ""));
+        let axis = if axis == "vth0" { "vto" } else { axis };
         let sources = &c.core.named_sources;
         let exact = sources.get(&key);
         let bare = matches!(axis, "dc" | "offset" | "lo" | "hi")
@@ -478,8 +685,13 @@ impl Column {
                 unit.hi = 1. - unit.lo;
                 let nominal = if axis == "lo" { pulse.lo } else { pulse.hi };
                 let unit = Source::Pulse(unit);
+                let corrected = c.euler_ramp_plate(p, n);
                 return Ok(Self::new(nominal, move |s, sum| {
-                    *sum += s.pair(rows, -unit.value(s.t), 0.);
+                    let correction = s
+                        .ramp_start
+                        .filter(|_| corrected)
+                        .map_or(0., |t| -0.5 * unit.slope(t) * (s.t - t));
+                    *sum += s.pair(rows, -unit.value(s.t), 0.) - s.pair(rows, correction, 0.);
                     Ok(())
                 }));
             }
@@ -491,13 +703,8 @@ impl Column {
             }));
         }
 
-        let mut nonlinear = c.core.sens_devices.iter().filter(|(n, d)| {
-            n.eq_ignore_ascii_case(base) && matches!(d, Device::Mos1(..) | Device::Diode { .. })
-        });
-        if let Some((name, device)) = nonlinear.next().filter(|_| axis != "rs") {
-            if nonlinear.next().is_some() {
-                return Err(ambiguous());
-            }
+        if let Some(entry) = catalog.nonlinear.get(base).filter(|_| axis != "rs") {
+            let (name, device) = entry.ok_or_else(ambiguous)?;
             match device {
                 Device::Mos1(mos, gate) => {
                     let instance = mos1.get(name).copied().unwrap_or_default();
@@ -523,33 +730,15 @@ impl Column {
             }
         }
 
-        // Use the same routed G/C stamps as the full tape. Coupled inductor
-        // axes can contribute more than one stamp per sample.
-        let devices = c.core.sens_devices.iter().filter(|(n, d)| match d {
-            Device::Inductor(_) | Device::Mutual { .. } => true,
-            Device::Resistor(..)
-            | Device::Capacitor(_)
-            | Device::DiodeSeries(..)
-            | Device::Gain { .. } => n.eq_ignore_ascii_case(&key),
-            _ => false,
-        });
-        let parts = c.hb_linear_partials(devices)?;
-        let mut matches = parts
-            .labels
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.0.eq_ignore_ascii_case(&key));
-        let (index, &(_, nominal)) = matches.next().ok_or_else(unknown)?;
-        if matches.next().is_some() {
-            return Err(ambiguous());
-        }
-        let stamps: Vec<_> = parts
-            .stamps
-            .into_iter()
-            .filter(|s| s.param == index)
-            .collect();
+        let &(nominal, ref stamps) = catalog
+            .linear
+            .get(&key)
+            .ok_or_else(unknown)?
+            .as_ref()
+            .ok_or_else(ambiguous)?;
+        let stamps = stamps.clone();
         Ok(Self::new(nominal, move |s, sum| {
-            for stamp in &stamps {
+            for stamp in stamps.iter() {
                 let v = voltage(&s.x, stamp.control.0) - voltage(&s.x, stamp.control.1);
                 *sum += s.pair(stamp.rows, stamp.g * v, stamp.c * v);
             }
@@ -690,25 +879,58 @@ struct Frame {
     prior: [Option<f64>; 2],
     step: DenseStep,
     previous: Option<(f64, Arc<[f64]>)>,
+    ramp: bool,
 }
 
 impl Frame {
-    fn advance(sim: &mut Simulator, stop: f64, times: &mut [Option<f64>; 2]) -> Result<Self> {
+    fn advance(
+        sim: &mut Simulator,
+        stop: f64,
+        times: &mut [Option<f64>; 2],
+    ) -> Result<(Self, AcceptedStep)> {
         let previous = sim.previous_charge_sample().map(|s| (s.time, s.x.clone()));
-        let (step, _) = sim.step(stop)?;
+        let (step, events) = sim.step(stop)?;
+        if !Arc::ptr_eq(&sim.x, &step.last) && sim.x != step.last {
+            return Err(error(
+                "non-differentiable event projection inside transient adjoint",
+            ));
+        }
+        let record = AcceptedStep {
+            start: step.start,
+            end: step.end,
+            dt: step.end - step.start,
+            method: step.method,
+            order: if step.method == Method::BackwardEuler {
+                1
+            } else {
+                2
+            },
+            breakpoint: sim.circuit.is_corner(step.end),
+            events,
+            digest: sim.trajectory_digest().unwrap_or_else(|| {
+                crate::integrate::hash_state(crate::FNV_OFFSET, step.end, &step.last)
+            }),
+        };
         let prior = *times;
         *times = [Some(step.start), prior[0]];
-        Ok(Self {
-            step,
-            previous,
-            prior,
-        })
+        Ok((
+            Self {
+                ramp: sim.config.method == Method::BackwardEuler
+                    && sim.config.adaptive
+                    && sim.circuit.drivers.is_empty(),
+                step,
+                previous,
+                prior,
+            },
+            record,
+        ))
     }
 }
 
 impl Boundary {
     fn reverse_step(
         &mut self,
+        solver: &mut StageSolver,
         circuit: &Circuit,
         frame: Frame,
         index: usize,
@@ -733,30 +955,60 @@ impl Boundary {
         if let Some(t) = frame.prior[0] {
             objective.seed(frame.prior[1], t, Some(step.start), &mut self.older.rhs);
         }
-        end.solve(circuit, step.end, &step.last, alpha)?;
+        end.solve(solver, circuit, step.end, &step.last, alpha)?;
         samples.push(Sample {
             t: step.end,
             x: step.last,
             flags: ANALYSIS_TRAN,
+            ramp_start: frame.ramp.then_some(step.start),
             weights: end.weights,
         });
-        let mut add_left = |lambda: &[f64], charge, flow| {
-            self.current
-                .history(circuit, step.start, &step.first, lambda, charge, flow)
+        let left = match &solver.constant {
+            Some(m) => m.clone(),
+            None => Arc::new(circuit.transient_jacobians(step.start, &step.first)?),
         };
+        let seed = objective.stage_seed(step.start);
+        // Trap and adaptive Euler have a separate half-step from the left
+        // endpoint. Only the crossing step needs this extra transpose solve.
+        if let Some((node, weight, Midpoint::Half { alpha, flow })) = seed {
+            let t = step.start + 0.5 * h;
+            let mut half = blank();
+            half.rhs[node.0] = weight;
+            half.solve(solver, circuit, t, &step.stage, alpha)?;
+            self.current.history(&left, &half.rhs, alpha, flow);
+            samples.push(Sample {
+                t,
+                x: step.stage.clone().into(),
+                flags: ANALYSIS_TRAN,
+                ramp_start: frame.ramp.then_some(step.start),
+                weights: half.weights,
+            });
+        }
         match step.method {
             Method::TrBdf2 => {
                 let weight = 1. / (GAMMA * (2. - GAMMA));
-                add_left(&end.rhs, alpha * (1. - weight), 0.)?;
+                self.current
+                    .history(&left, &end.rhs, alpha * (1. - weight), 0.);
                 let t = step.start + GAMMA * h;
                 let mut middle = blank();
-                middle.history(circuit, t, &step.stage, &end.rhs, alpha * weight, 0.)?;
-                middle.solve(circuit, t, &step.stage, alpha)?;
-                add_left(&middle.rhs, alpha, 1.)?;
+                if let Some((node, weight, _)) = seed {
+                    middle.rhs[node.0] = weight;
+                }
+                let mid;
+                let matrices = if let Some(m) = solver.constant.as_deref() {
+                    m
+                } else {
+                    mid = circuit.transient_jacobians(t, &step.stage)?;
+                    &mid
+                };
+                middle.history(matrices, &end.rhs, alpha * weight, 0.);
+                middle.solve(solver, circuit, t, &step.stage, alpha)?;
+                self.current.history(&left, &middle.rhs, alpha, 1.);
                 samples.push(Sample {
                     t,
                     x: step.stage.into(),
                     flags: ANALYSIS_TRAN,
+                    ramp_start: None,
                     weights: middle.weights,
                 });
             }
@@ -766,18 +1018,29 @@ impl Boundary {
                     let (t, x) = frame
                         .previous
                         .ok_or_else(|| error("missing Gear history"))?;
-                    self.older.history(circuit, t, &x, &end.rhs, -back, 0.)?;
+                    let old;
+                    let matrices = if let Some(m) = solver.constant.as_deref() {
+                        m
+                    } else {
+                        old = circuit.transient_jacobians(t, &x)?;
+                        &old
+                    };
+                    self.older.history(matrices, &end.rhs, -back, 0.);
                 }
-                add_left(&end.rhs, alpha + back, 0.)?;
+                self.current.history(&left, &end.rhs, alpha + back, 0.);
             }
-            Method::BackwardEuler => add_left(&end.rhs, alpha, 0.)?,
-            Method::Trapezoidal | Method::SpiceTrap => add_left(&end.rhs, alpha, 1.)?,
+            Method::BackwardEuler => self.current.history(&left, &end.rhs, alpha, 0.),
+            Method::Trapezoidal | Method::SpiceTrap => {
+                self.current.history(&left, &end.rhs, alpha, 1.)
+            }
         }
         Ok(())
     }
 }
 
 struct Sweep<'a> {
+    solver: StageSolver,
+    single_pass: bool,
     sim: &'a mut Simulator,
     stop: f64,
     budget: usize,
@@ -811,6 +1074,7 @@ impl Sweep<'_> {
                 t,
                 x: x.clone(),
                 flags: ANALYSIS_DC | ANALYSIS_STATIC,
+                ramp_start: None,
                 weights: initial.rhs.into_iter().map(|l| (-l, 0.)).collect(),
             }])?;
         }
@@ -818,6 +1082,7 @@ impl Sweep<'_> {
             t,
             x,
             flags: ANALYSIS_TRAN,
+            ramp_start: None,
             weights: initial.weights,
         }])
     }
@@ -826,9 +1091,15 @@ impl Sweep<'_> {
         debug_assert!(range.len() <= self.budget);
         self.result.peak_replay_window = self.result.peak_replay_window.max(range.len());
         self.result.replayed_steps += range.len();
-        range
-            .map(|_| Frame::advance(self.sim, self.stop, prior))
-            .collect()
+        range.map(|i| self.recompute(i, prior)).collect()
+    }
+
+    fn recompute(&mut self, i: usize, prior: &mut [Option<f64>; 2]) -> Result<Frame> {
+        // Restore the entire controller to reproduce Newton seeds and retries.
+        // Never allow a newly selected grid or event path into the sweep.
+        let (frame, record) = Frame::advance(self.sim, self.stop, prior)?;
+        self.result.grid[i].verify(&record)?;
+        Ok(frame)
     }
 
     // Check the state itself even when the host disabled trajectory hashing.
@@ -860,7 +1131,7 @@ impl Sweep<'_> {
         let width = pass.width;
         let mut end = pass.end;
         let windows = (end - start).div_ceil(width);
-        let available = 2 * self.budget - pending.len();
+        let available = self.budget.saturating_mul(2) - pending.len();
         debug_assert!(available >= 2);
         let group = if windows <= available {
             1
@@ -871,7 +1142,7 @@ impl Sweep<'_> {
         };
         let mut samples = Vec::new();
         for i in (0..windows).rev() {
-            if (windows - 1 - i).is_multiple_of(group) {
+            if !self.single_pass && (windows - 1 - i).is_multiple_of(group) {
                 pending.push((end, seed.clone()));
                 self.result.peak_boundaries = self.result.peak_boundaries.max(pending.len());
                 // On subdivision we already have the initial adjoint.
@@ -896,9 +1167,8 @@ impl Sweep<'_> {
                     let next =
                         next_mark(cursor, end, width, self.budget + 1 - pass.marks.len()).min(left);
                     self.result.replayed_steps += next - cursor;
-                    for _ in cursor..next {
-                        prior = [Some(self.sim.time), prior[0]];
-                        self.sim.step(self.stop)?;
+                    for k in cursor..next {
+                        self.recompute(k, &mut prior)?;
                     }
                     if pass.marks.len() < self.budget {
                         pass.marks.push(Mark {
@@ -918,13 +1188,47 @@ impl Sweep<'_> {
             }
             debug_assert_eq!(pass.frames.len(), end - left);
             for (k, frame) in (left..end).rev().zip(pass.frames.drain(..).rev()) {
-                seed.reverse_step(&self.sim.circuit, frame, k, &mut samples, &self.objective)?;
+                seed.reverse_step(
+                    &mut self.solver,
+                    &self.sim.circuit,
+                    frame,
+                    k,
+                    &mut samples,
+                    &self.objective,
+                )?;
+                self.result.reverse_stages += samples.len();
+                if self.single_pass {
+                    self.contract(&samples)?;
+                }
                 samples.clear();
             }
             end = left;
         }
         self.sim.restore(&pass.marks[0].state)?;
         Ok(seed)
+    }
+
+    // Two-pass schedules contract each window in chronological order.
+    fn window_samples(
+        &mut self,
+        seed: &mut Boundary,
+        start: usize,
+        frames: Vec<Frame>,
+    ) -> Result<Vec<Sample>> {
+        let mut samples = Vec::new();
+        for (i, frame) in frames.into_iter().enumerate().rev() {
+            seed.reverse_step(
+                &mut self.solver,
+                &self.sim.circuit,
+                frame,
+                start + i,
+                &mut samples,
+                &self.objective,
+            )?;
+        }
+        self.result.reverse_stages += samples.len();
+        samples.reverse();
+        Ok(samples)
     }
 
     fn segmented(&mut self, pass: Pass, boundary: Boundary, dc: bool) -> Result<()> {
@@ -954,11 +1258,7 @@ impl Sweep<'_> {
                 continue;
             }
             let frames = self.replay(start..end, &mut prior)?;
-            let mut samples = Vec::new();
-            for (i, frame) in (start..end).rev().zip(frames.into_iter().rev()) {
-                seed.reverse_step(&self.sim.circuit, frame, i, &mut samples, &self.objective)?;
-            }
-            samples.reverse();
+            let samples = self.window_samples(&mut seed, start, frames)?;
             self.contract(&samples)?;
             start = end;
         }
@@ -975,15 +1275,16 @@ struct Pass {
 }
 
 /// Advance `sim` to `stop` and differentiate the terminal voltage on the
-/// fixed grid. Uses `sim.config.osdi_workers` for independent parameter
-/// columns. The entry DC solve is differentiated. Adaptive stepping and
-/// startup with active `.ic` clamps are rejected before advancing. A
+/// accepted grid. Uses `sim.config.osdi_workers` for independent parameter
+/// columns. The entry DC solve is differentiated. Taping disables native
+/// bypass and Newton chord reuse. Adaptive runs freeze the accepted path. DC
+/// startup with active `.ic` clamps is rejected before advancing. A
 /// mid-trajectory entry holds its state and pre-interval history fixed.
 ///
 /// Parameters follow [TransientParameter], including named R, C, V.dc, I.dc,
 /// SIN .offset, PULSE .lo and .hi, diode axes, scoped memoryless OSDI
 /// parameters and MOS1 .w, .l, .m, .kp, .lambda, .cox, .cgso, .cgdo, .cgbo,
-/// .vto (signed) and .vth (polarity normalized). MOS model axes refer to
+/// .vto or .vth0 (signed) and .vth (polarity normalized). MOS model axes refer to
 /// the individual device's temperature-adjusted values. Here .m scales the
 /// assembled MOS1 stamp from unity. Use [checkpointed_transient_sensitivity_with_mos1]
 /// for per-copy derivatives of cards with multipliers or separate junctions.
@@ -1024,7 +1325,7 @@ pub fn checkpointed_transient_sensitivity_with_mos1(
     )
 }
 
-/// As [checkpointed_transient_sensitivity], for any scalar endpoint objective.
+/// As [checkpointed_transient_sensitivity], for any scalar transient objective.
 /// [CheckpointSensitivity::voltage] holds the value in the objective's units.
 pub fn checkpointed_objective_sensitivity(
     sim: &mut Simulator,
@@ -1062,11 +1363,8 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     if sim.config.osdi_workers == 0 {
         return Err(error("invalid checkpointed output or worker count"));
     }
-    if sim.config.adaptive {
-        return Err(error(
-            "checkpointed adjoint does not support adaptive stepping",
-        ));
-    }
+
+    crate::adjoint::check_adjoint_start(sim)?;
     let dc = sim.at_initial_dc();
     // The reverse pass has no derivative for the projection at clamp release.
     if dc && !sim.circuit.dc_clamps().is_empty() {
@@ -1078,40 +1376,44 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     if sim.config.white_noise_seed.is_some() || sim.config.tral.is_some() {
         return Err(error("checkpointed adjoint does not support noise or TRAL"));
     }
-    if sim.config.chord_depth > 1
-        && (matches!(sim.config.method, Method::SpiceTrap | Method::Gear2)
-            || (sim.config.method == Method::TrBdf2 && sim.config.step_ladder))
-    {
-        return Err(error(
-            "checkpointed adjoint cannot retain cross-step Newton tangents",
-        ));
-    }
     if !dc && sim.adjoint_dc_bias().is_some() {
         return Err(error(
             "checkpointed adjoint does not support projected startup",
         ));
     }
 
+    let catalog = Catalog::new(&sim.circuit, params)?;
     let columns = params
         .iter()
-        .map(|p| Column::prepare(&sim.circuit, p, mos1))
+        .map(|p| Column::prepare(&sim.circuit, &catalog, p, mos1))
         .collect::<Result<_>>()?;
+    drop(catalog);
+    sim.prepare_adjoint_replay()?;
+    let schedule = CheckpointSchedule {
+        single_pass: schedule.single_pass || sim.config.adaptive,
+        ..schedule
+    };
     let Forward {
+        grid,
         peak,
         marks,
         prior,
-        steps,
         frames,
     } = schedule.forward(sim, stop, &mut objective)?;
+    let steps = grid.len();
     if marks.is_empty() {
         return Err(error("missing initial checkpoint for transient adjoint"));
     }
-    let terminal = sim.x.clone();
+    let state_bytes = size_of_val(sim.x.as_ref());
     let budget = schedule.max_checkpoints;
     let result = CheckpointSensitivity {
         voltage: objective.value()?,
         gradients: Vec::new(),
         forward_steps: steps,
+        configured_method: sim.config.method,
+        adaptive: sim.config.adaptive,
+        grid,
+        reverse_stages: 0,
         replayed_steps: 0,
         peak_checkpoints: peak,
         // The first window fills in lockstep with the initial snapshot grid.
@@ -1120,17 +1422,27 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         // hold its state plus two weights per unknown.
         peak_buffered_steps: peak,
         peak_replay_window: 0,
-        window_bytes: peak
-            * (size_of::<Frame>() + 2 * size_of::<Sample>() + 10 * size_of_val(terminal.as_ref())),
+        window_bytes: peak * (size_of::<Frame>() + 2 * size_of::<Sample>() + 10 * state_bytes),
         checkpoint_bytes: peak
             * (size_of::<SimSnapshot>()
-                + size_of_val(sim.x.as_ref())
+                + state_bytes
                 + size_of_val(sim.accepted_charge())
                 + size_of_val(sim.accepted_qdot())),
         peak_boundaries: 0,
         boundary_bytes: 0,
     };
+    // Keep the accepted caller state in place. The reverse workspace
+    // starts from the entry mark and uses the same B snapshot slots.
+    let mut replay;
+    let sim = if schedule.single_pass {
+        replay = sim.replay(&marks[0].state)?;
+        &mut replay
+    } else {
+        sim
+    };
     let mut sweep = Sweep {
+        single_pass: schedule.single_pass,
+        solver: StageSolver::new(sim)?,
         sim,
         stop,
         budget,
@@ -1150,7 +1462,22 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
             .objective
             .seed(prior[1], t, Some(stop), &mut boundary.older.rhs);
     }
-    if steps > budget {
+    if sweep.single_pass {
+        // Contract immediately in reverse order, independent of the window
+        // width, including when every step fits in the first window.
+        let initial = sweep.reverse(
+            Pass {
+                marks,
+                end: steps,
+                width: budget.min(steps),
+                frames,
+                subdivide: false,
+            },
+            boundary,
+            &mut Vec::new(),
+        )?;
+        sweep.initial(sweep.sim.time, sweep.sim.x.clone(), initial.current, dc)?;
+    } else if steps > budget {
         let width = steps.div_ceil(budget).min(budget);
         sweep.segmented(
             Pass {
@@ -1164,20 +1491,16 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
             dc,
         )?;
     } else {
-        let mut samples = Vec::new();
-        for (i, frame) in frames.into_iter().enumerate().rev() {
-            boundary.reverse_step(&sweep.sim.circuit, frame, i, &mut samples, &sweep.objective)?;
-        }
+        let samples = sweep.window_samples(&mut boundary, 0, frames)?;
         sweep.initial(
             marks[0].state.time,
             marks[0].state.x.clone(),
             boundary.current,
             dc,
         )?;
-        samples.reverse();
         sweep.contract(&samples)?;
     }
-    sweep.result.boundary_bytes = sweep.result.peak_boundaries * 6 * size_of_val(terminal.as_ref());
+    sweep.result.boundary_bytes = sweep.result.peak_boundaries * 6 * state_bytes;
     sweep.result.gradients = sweep
         .columns
         .into_iter()

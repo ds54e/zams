@@ -35,7 +35,8 @@ pub(super) fn hb_branch(
     })
 }
 
-const NOISE_FIELDS: [&str; 3] = ["af", "kf", "noise"];
+pub(super) const VOLTAGE_COEFFICIENTS: [&str; 4] = ["p2", "q2", "p3", "q3"];
+const NOISE_FIELDS: [&str; 6] = ["af", "kf", "ef", "noise", "sw_et", "isnoisy"];
 
 pub(super) fn model_field(field: &str) -> Result<&str> {
     Ok(match field {
@@ -47,34 +48,49 @@ pub(super) fn model_field(field: &str) -> Result<&str> {
         "w" => "defw",
         "r" => "res",
         "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
-        _ if NOISE_FIELDS.contains(&field) => field,
+        _ if NOISE_FIELDS.contains(&field) || VOLTAGE_COEFFICIENTS.contains(&field) => field,
         _ => return Err(format!("unsupported resistor model parameter {field}").into()),
     })
 }
 
-// Keep the first affected instance until the selected analysis and its
-// options are known. AF and the model noise flag alone add no flicker.
-#[derive(Default)]
-pub(super) struct Flicker(Option<(f64, Option<SourceLine>)>);
+// Retain the drawn dimensions until the final scale and offset convention
+// are known, including for a behavioral R with explicit L and W.
+pub(super) struct Noise {
+    model: Env,
+    length: Option<f64>,
+    width: Option<f64>,
+    copies: f64,
+    origin: Option<SourceLine>,
+}
 
-impl Flicker {
-    pub fn record(&mut self, model: &Env, device: &SpiceLine) {
-        if self.0.is_none() {
-            if let Some(&kf) = model.get("kf").filter(|&&x| x != 0.) {
-                self.0 = Some((kf, device.source.clone()));
-            }
-        }
+impl Noise {
+    pub fn bind(model: &Env, instance: &Env, copies: f64, device: &SpiceLine) -> Option<Self> {
+        NOISE_FIELDS
+            .iter()
+            .any(|k| model.contains_key(*k))
+            .then(|| Self {
+                model: model.clone(),
+                length: instance.get("l").copied(),
+                width: instance.get("w").copied(),
+                copies,
+                origin: device.source.clone(),
+            })
     }
 
-    pub fn check(&self) -> Result<()> {
-        if let Some((kf, origin)) = &self.0 {
-            return Err(located_at(
-                origin.as_ref(),
-                format!("unsupported resistor model kf={kf:e} for noise analysis"),
+    pub fn resolve(&self, scale: f64, per_side: bool) -> Result<Option<zams_solve::ResistorNoise>> {
+        let model = &self.model;
+        let (l, w) = if let Some(length) = self.length {
+            (
+                length * scale - Offset::bind(model, "short", "dl").total(per_side),
+                self.width
+                    .map_or(*model.get("defw").unwrap_or(&10e-6), |x| x * scale)
+                    - Offset::bind(model, "narrow", "dw").total(per_side),
             )
-            .into());
-        }
-        Ok(())
+        } else {
+            (1., 1.)
+        };
+        zams_solve::ResistorNoise::from_model(|k| model.get(k).copied(), l, w, self.copies)
+            .map_err(|e| located_at(self.origin.as_ref(), e).into())
     }
 }
 
@@ -197,12 +213,8 @@ mod tests {
             for analysis in ["dc", "tran", "noise", "pnoise"] {
                 let cards = Cards::load_for_analysis(&path, false, Some(analysis), false, None)?;
                 let result = Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new());
-                if matches!(analysis, "dc" | "tran") {
-                    let deck = result?.0;
-                    assert_eq!(crate::expr::scalar(&deck.elements()[1].args[0])?, 100.);
-                } else {
-                    assert!(result.err().unwrap().to_string().contains("kf="));
-                }
+                let deck = result?.0;
+                assert_eq!(crate::expr::scalar(&deck.elements()[1].args[0])?, 100.);
             }
         }
         Ok(())
@@ -236,9 +248,10 @@ mod tests {
             for params in ["AF={1+z}", "Noise=-1", "AF=1.79 noise=1 kf=0"] {
                 load(params)?;
             }
-            let err = load("KF=1e-25").unwrap_err().to_string();
+            load("KF=1e-25")?;
+            let err = load("KF=-1e-25").unwrap_err().to_string();
             assert!(
-                err.contains("resistor.sp:5:") && err.contains("kf=") && err.contains("noise"),
+                err.contains("resistor.sp:5:") && err.contains("KF") && err.contains("noise"),
                 "{err}"
             );
         }

@@ -32,6 +32,7 @@ zams wave summary out.zwf --json
 zams wave summary out.zwf --signals 'v(in),v(out)' --from 1u --to 4u --max-signals 2 --json
 ```
 
+The report includes `schema_version: 1` and `status` (`PASS` on success or `ERROR` on failure).
 The input is an indexed Zams recording (`.zwf` or `.xwf2`). RAW is an export
 format. Summary emits JSON by default. Use `--json` to receive JSON on errors
 too. Exit 1 returns `error` and `schema` for invalid files, unknown signals,
@@ -71,7 +72,8 @@ zams why deck.sp --live --json
 zams why --netlist deck.sp --analysis tran --time 2u --live --format json
 ```
 
-The two JSON flags are equivalent. By default a live run executes every
+Both JSON flags emit `schema_version: 1` alongside `schema: zams.why/1`.
+By default a live run executes every
 active `.op`, `.dc`, `.tran`, `.ac` and `.noise` analysis. With none of these
 cards, it solves the DC operating point. Use `--analysis` to select one
 solve or `--time` to inspect a specific time. Live checks validate output

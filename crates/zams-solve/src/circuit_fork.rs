@@ -249,6 +249,10 @@ impl Circuit {
     }
 
     pub(crate) fn reset_replay_caches(&self) {
+        self.reset_trial_caches(false);
+    }
+
+    pub(crate) fn reset_trial_caches(&self, preserve_untouched: bool) {
         // A different probe's pivot history must not choose the arithmetic
         // for this replay. Keep the workspace's assembly buffers allocated.
         let mut w = self.workspace.lock().unwrap();
@@ -263,9 +267,13 @@ impl Circuit {
         if let Some(state) = &mut w.condense {
             state.reset();
         }
-        w.sparse.reset_replay_caches();
         w.constant_devices = None;
-        w.sparse.drop_linear_factors();
+        if preserve_untouched && self.is_purely_linear_for_lu_reuse() {
+            w.sparse.reset_failed_linear_trial();
+        } else {
+            w.sparse.reset_replay_caches();
+            w.sparse.drop_linear_factors();
+        }
         if let Some(native) = &mut w.native {
             native.discard_trial();
             native.pool.lock().unwrap().reset_bypass();

@@ -9,6 +9,7 @@ use std::{fs::File, ops::Range, path::Path};
 
 mod bathtub;
 mod cdr;
+mod statistical;
 use cdr::Timing;
 
 struct Clock {
@@ -488,16 +489,36 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         None => 0..r.run_count(),
     };
     let prune = !flags.contains_key("--no-prune");
-    let pair = n
-        .as_ref()
-        .map(|n| [&p.label, n])
-        .or_else(|| p.terminals.as_ref().map(|pair| pair.each_ref()));
-    let differential = pair.is_some_and(|pins| pins.iter().all(|pin| !is_ground(pin)));
+    // A directly recorded v(p,n) resolves to one column, even if the
+    // recording also contains both terminals.
+    let differential = matches!(signal, Input(Some(a), Some(b))
+        if !is_ground(&r.labels()[a]) && !is_ground(&r.labels()[b]));
     let threshold = match flags.get("--threshold") {
         Some(s) => number("--threshold", s)?,
         None if differential => 0.,
         None => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
     };
+    match flags.get("--mode").map(String::as_str) {
+        Some("statistical") => {
+            return statistical::run(
+                flags,
+                &mut r,
+                signal,
+                window,
+                runs,
+                Clock::new(ui, phase),
+                threshold,
+            )
+        }
+        Some(_) => return Err("--mode requires statistical".into()),
+        None if ["--modulation", "--rj", "--dj"]
+            .iter()
+            .any(|k| flags.contains_key(*k)) =>
+        {
+            return Err("statistical options require --mode statistical".into())
+        }
+        None => {}
+    }
     let mut timing = Timing::new(flags, ui, threshold)?;
     let mut eye = Eye::new(Clock::new(ui, phase), threshold);
     if !flags.contains_key("--cdr") {

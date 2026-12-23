@@ -222,6 +222,10 @@ pub(crate) fn waveform_labels(axes: &[String]) -> Vec<String> {
     labels
 }
 
+fn sample_time_roundoff(time: f64) -> f64 {
+    8. * f64::EPSILON * time
+}
+
 // Both the dense writer and the reference breakpoints must use the same
 // multiply/add, edge snapping and final partial interval.
 pub(crate) struct PrintGrid {
@@ -292,12 +296,46 @@ impl PrintGrid {
         jumps: &[f64],
     ) -> (f64, f64) {
         let time = self.time(index, config, jumps);
-        if self.stop - time <= 8. * f64::EPSILON * self.stop {
+        if self.stop - time <= sample_time_roundoff(self.stop) {
             (self.end(config), self.stop)
         } else {
             (time, time)
         }
     }
+}
+
+// A decimal AT, a print-grid time and delay + k * period can round to
+// different floats. Point queries on either side use the settled limit.
+pub(super) fn pulse_reset_sample<'a>(
+    sim: &'a Simulator,
+    step: &'a DenseStep,
+    time: f64,
+) -> Result<Option<Cow<'a, [f64]>>> {
+    let tolerance = sample_time_roundoff(time);
+    if time - step.start <= tolerance && sim.circuit.is_pulse_reset(step.start) {
+        return Ok(Some(Cow::Borrowed(&step.first)));
+    }
+    if step.end - time > tolerance {
+        return Ok(None);
+    }
+    let Some(reset) = sim.circuit.next_pulse_reset(step.start) else {
+        return Ok(None);
+    };
+    if (reset - time).abs() > tolerance {
+        return Ok(None);
+    }
+    if reset <= step.end {
+        return Ok(Some(Cow::Borrowed(&sim.x)));
+    }
+    // TSTOP can round just below the reset. Project the right limit
+    // without stepping past the stop or skipping another breakpoint.
+    if sim.circuit.next_break(step.end) != Some(reset) {
+        return Ok(None);
+    }
+    let state =
+        sim.circuit
+            .jump_with_charge(reset, &sim.x, sim.accepted_charge(), &sim.config.backend)?;
+    Ok(Some(Cow::Owned(state)))
 }
 
 // A jump prints the settled right limit. In static circuits charge LTE
@@ -318,13 +356,16 @@ impl<'a> PrintSample<'a> {
         if time <= step.start {
             return Err("unrepresentable sample interval".into());
         }
+        if let Some(state) = pulse_reset_sample(sim, step, time)? {
+            return Ok(Self::State(state));
+        }
         if time == step.end && (jump || project.is_some()) {
             return Ok(Self::State(Cow::Borrowed(&sim.x)));
         }
         if let Some(resistances) = project {
             // An edge assembled from delay, cycle and width can round a few ulps
             // above index * dt. At a coincident jump publish the outgoing solution.
-            if step.end - time <= 8. * f64::EPSILON * step.end
+            if step.end - time <= sample_time_roundoff(step.end)
                 && step.last != sim.x
                 && sim.circuit.next_break(time) == Some(step.end)
             {
@@ -760,8 +801,6 @@ fn weighted_interpolation(x: f64, y: f64, left: f64, right: f64) -> f64 {
 pub(crate) enum ArcKind {
     Ordinary,
     Dc,
-    // The chord uses a local unwrapped angle. Keep the sampled end for FIND.
-    Phase { sampled_end: f64 },
 }
 
 // Allow a few rounding steps in a solved DC point. An absolute tolerance
@@ -860,10 +899,6 @@ impl SignalArc {
                     level
                 })
             }
-            ArcKind::Phase { .. } => {
-                let principal = phase_near(level % 360., 0.);
-                Some(phase_near(principal, self.x.midpoint(self.y)))
-            }
             ArcKind::Ordinary => Some(level),
         }
     }
@@ -912,17 +947,7 @@ impl SignalArc {
         if let Some((zero, other, db)) = self.zero_magnitude(component) {
             return Some(db + 20. * fraction(zero, other, time).log10());
         }
-        Some(self.endpoint(time))
-    }
-
-    // Interpolate on the short arc, then report the principal phase. At
-    // the recorded endpoint preserve the sample's sign at the branch cut.
-    fn endpoint(self, time: f64) -> f64 {
-        match self.kind {
-            ArcKind::Phase { sampled_end } if time == self.t => sampled_end,
-            ArcKind::Phase { .. } => phase_near(self.at(time), 0.),
-            _ => self.at(time),
-        }
+        Some(self.at(time))
     }
 
     fn window(self, a: f64, b: f64, component: Component) -> Option<Self> {

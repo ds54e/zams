@@ -22,10 +22,13 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     let (mut udn, mut acmi, mut portable) = (false, false, false);
     Json::new(&text, "connect map").object(|key, j| {
         match key {
+            "schema_version" => {
+                j.schema_version(&[1, 2])?;
+            }
             "portable_udn" => portable = j.boolean()?,
-            "io_udn" => udn = !j.array(|j| skip_value(j, 8))?.is_empty(),
-            "acmi" => acmi = !j.array(|j| skip_value(j, 8))?.is_empty(),
-            _ => skip_value(j, 8)?,
+            "io_udn" => udn = !j.array(|j| j.skip_value(8))?.is_empty(),
+            "acmi" => acmi = !j.array(|j| j.skip_value(8))?.is_empty(),
+            _ => j.skip_value(8)?,
         }
         Ok(())
     })?;
@@ -50,18 +53,6 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-// Bound nesting just as the schema-directed map reader does.
-fn skip_value(j: &mut Json<'_>, depth: usize) -> Result<()> {
-    let next = depth.checked_sub(1).ok_or("connect map nesting too deep")?;
-    match j.rest().as_bytes().first() {
-        Some(b'{') => j.object(|_, j| skip_value(j, next)),
-        Some(b'[') => j.array(|j| skip_value(j, next)).map(drop),
-        Some(b'"') => j.string().map(drop),
-        Some(b't' | b'f') => j.boolean().map(drop),
-        _ => j.number().map(drop),
-    }
 }
 
 impl Backend {
@@ -133,29 +124,18 @@ pub(super) fn stream(
     let require_v2 = protocol == Some("v2");
     let force_v1 = protocol == Some("v1") || (!require_v2 && legacy_features);
     if !force_v1 && protocol.is_some() {
-        let out = std::process::Command::new(program)
-            .arg("--protocol-v2")
-            .output()
-            .map_err(|e| digital::start_error(program, e))?;
-        if out.status.success() && !out.stdout.trim_ascii().is_empty() {
-            match digital::RunnerProtocol::parse(&out.stdout) {
-                Some(V2) => return Ok(Stream::V2 { alias: true }),
-                Some(V1) if !require_v2 => return Ok(Stream::V1 { explicit: false }),
-                _ => {
-                    return Err(format!(
-                        "runner protocol mismatch: expected {} from {}, got {:?}",
-                        super::io::PROTOCOL_V2,
-                        program.display(),
-                        String::from_utf8_lossy(&out.stdout).trim()
-                    )
-                    .into())
-                }
-            }
+        match digital::runner_probe(program, "--protocol-v2")? {
+            Some(V2) => return Ok(Stream::V2 { alias: true }),
+            Some(V1) => return Err(format!(
+                "runner protocol mismatch: {} --protocol-v2 advertised protocol_version 1, expected 2",
+                program.display()
+            ).into()),
+            None => (),
         }
     }
     let version = match default {
         Some(version) => Some(version),
-        None => digital::runner_default(program)?,
+        None => digital::runner_probe(program, "--protocol")?,
     };
     match version {
         Some(V2) if !force_v1 => Ok(Stream::V2 { alias: false }),

@@ -422,8 +422,8 @@ fn diode_parameter(name: &str) -> Result<&str> {
 
 fn diode_model(isat: f64, vt: f64, get: impl Fn(&str) -> Option<f64>) -> Result<DiodeModel> {
     let ibv = get("ibv").unwrap_or(1e-3);
-    if !ibv.is_finite() || ibv <= 0. {
-        return Err(error("diode IBV must be finite and positive"));
+    if !ibv.is_finite() || ibv < 0. {
+        return Err(error("diode IBV must be finite and positive or zero"));
     }
     Ok(DiodeModel {
         isat,
@@ -545,6 +545,12 @@ fn stamp_resistor<'a>(
         fields,
         &["r", "m", "tc1", "tc2", "temp", "dtemp", "scale", "l", "w"],
     )?;
+    let dimensions = model.zip(v.get("l")).map(|(card, length)| {
+        let l = length * scale - card.value("short").map_or(card.get("dl", 0.), |x| 2. * x);
+        let w = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale)
+            - card.value("narrow").map_or(card.get("dw", 0.), |x| 2. * x);
+        (l, w)
+    });
     let nominal = match (model, pos, v.get("r")) {
         (None, [r], None) => stamp_number(r)?,
         (None, [_], Some(_)) => return Err(error("duplicate resistance")),
@@ -559,13 +565,8 @@ fn stamp_resistor<'a>(
                 let sheet = card
                     .value("rsh")
                     .ok_or_else(|| error("expected RES or RSH"))?;
-                let length = v
-                    .get("l")
-                    .ok_or_else(|| error("sheet resistance requires L"))?
-                    * scale
-                    - card.value("short").map_or(card.get("dl", 0.), |x| 2. * x);
-                let width = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale)
-                    - card.value("narrow").map_or(card.get("dw", 0.), |x| 2. * x);
+                let (length, width) =
+                    dimensions.ok_or_else(|| error("sheet resistance requires L"))?;
                 crate::device::positive_parameter("resistor", "effective length", length)?;
                 crate::device::positive_parameter("resistor", "effective width", width)?;
                 sheet * (length / width)
@@ -581,6 +582,17 @@ fn stamp_resistor<'a>(
         builder.tnom.unwrap_or(27.),
     )?;
     builder.resistor_at(nodes.0, nodes.1, r, kelvin);
+    if let Some(card) = model {
+        let (length, width) = dimensions.unwrap_or((1., 1.));
+        if let Some(noise) = crate::ResistorNoise::from_model(
+            |k| card.value(k),
+            length,
+            width,
+            v.get("m").copied().unwrap_or(1.),
+        )? {
+            builder.set_last_resistor_noise(noise);
+        }
+    }
     builder.record_sens_resistor(name, nominal, derivative);
     Ok(())
 }
@@ -676,6 +688,11 @@ fn stamp_inductor(
     let (l, ic) = hierarchy::inductor_args(args);
     // Keep the historical rounding of raw stamps for literal inductances.
     let inductance = stamp_number(&l).or_else(|_| eval(&l))?;
+    if !inductance.is_finite() || inductance <= 0. {
+        return Err(error(format!(
+            "inductor {name}: inductance must be finite and positive, got {inductance:e} H"
+        )));
+    }
     let ic = ic.as_deref().map(eval).transpose()?;
     let branch = builder.inductor(p, n, inductance);
     builder.branches.insert(name.to_owned(), branch);
@@ -1316,7 +1333,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     }
                     let mut nodes = vec![p, n];
                     nodes.extend(rest.iter().map(|s| b.node_at(s, Some(&location))));
-                    add_line(&mut b, &nodes, models.get(model), 1., w[0], Some(&location))?;
+                    add_line(
+                        &mut b,
+                        &nodes,
+                        models.get(model),
+                        1.,
+                        w[0],
+                        Some(&location),
+                        false,
+                    )?;
                 }
                 (b't', [p2, n2, opts @ ..]) => {
                     let q = b.node_at(p2, Some(&location));
@@ -1697,7 +1722,8 @@ impl ModelCard {
                 "resistor",
                 match key {
                     "r" | "res" => "res",
-                    "rsh" | "dl" | "dw" | "defw" => key,
+                    "rsh" | "dl" | "dw" | "defw" | "sw_et" | "isnoisy" | "noise" | "kf" | "af"
+                    | "ef" => key,
                     "w" => "defw",
                     "short" | "narrow" => key,
                     "dlr" => "dl",
@@ -1875,6 +1901,7 @@ pub struct SpiceDeck {
     /// Select before building a circuit. Source phasors and analysis cards
     /// alone do not identify the solve that will use it.
     pub series_branch_mode: crate::SeriesBranchMode,
+    pub frequency_lines: bool,
     /// Select SPICE differential gate capacitances for level-one MOS cards.
     /// Library callers retain conservative charges unless they opt in.
     pub meyer_mos1: bool,
@@ -2031,7 +2058,12 @@ fn pairs<'a>(tokens: &'a [&'a str]) -> Result<impl Iterator<Item = (&'a str, &'a
     Ok(tokens.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])))
 }
 
-fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard) -> Result<()> {
+fn add_mtl(
+    builder: &mut CircuitBuilder,
+    nodes: &[crate::Node],
+    card: &ModelCard,
+    frequency: bool,
+) -> Result<()> {
     use crate::passive::{DjordjevicSarkar, PassiveModel, RlgcLine};
     let m = nodes.len() / 4;
     if !(1..=4).contains(&m) || nodes.len() != 4 * m {
@@ -2095,6 +2127,12 @@ fn add_mtl(builder: &mut CircuitBuilder, nodes: &[crate::Node], card: &ModelCard
         .iter()
         .map(|&[p, n]| (p, n))
         .collect();
+    if frequency {
+        let model = PassiveModel::from_rlgc_frequency(&line, z0, ds)?;
+        let ports: Vec<_> = ports.into_iter().map(|(p, n)| (p, n, z0)).collect();
+        builder.passive_nport(&ports, model.into())?;
+        return Ok(());
+    }
     match line.transient_model(ds.as_ref()) {
         Ok(model) => {
             model.stamp(builder, &ports)?;
@@ -2118,13 +2156,14 @@ fn add_line(
     copies: f64,
     name: &str,
     loc: Option<&SourceLine>,
+    frequency: bool,
 ) -> Result<()> {
     use crate::passive::RlgcLine;
     if let Some(card) = card.filter(|c| c.model_type == "mtl") {
         if copies != 1. {
             return Err(error("MTL does not support an instance multiplier m != 1"));
         }
-        return add_mtl(builder, nodes, card);
+        return add_mtl(builder, nodes, card, frequency);
     }
     let &[p, n, q, m] = nodes else {
         return Err(error("LTRA requires four terminals"));
@@ -2265,6 +2304,7 @@ impl SpiceDeck {
         let mut local = Self {
             options: self.options.clone(),
             series_branch_mode: self.series_branch_mode,
+            frequency_lines: self.frequency_lines,
             meyer_mos1: self.meyer_mos1,
             tran: self.tran,
             elements: vec![element.clone()],
@@ -2299,6 +2339,24 @@ impl SpiceDeck {
 
     fn flatten(&self) -> Vec<SpiceElement> {
         self.expansion.flatten(&self.elements)
+    }
+
+    /// Restore source locations after a front end has bound translated names.
+    pub fn remap_locations(&mut self, mut remap: impl FnMut(&mut SourceLine)) {
+        for origin in self
+            .option_origins
+            .values_mut()
+            .chain(self.model_origins.values_mut())
+            .chain(self.ic_lines.values_mut())
+            .chain(&mut self.dc_origin)
+        {
+            remap(origin);
+        }
+        for element in self.elements_mut() {
+            if let Some(origin) = &mut element.location {
+                remap(origin);
+            }
+        }
     }
 
     fn elements_mut(&mut self) -> &mut [SpiceElement] {
@@ -2663,6 +2721,7 @@ impl SpiceDeck {
                             element.multiplier,
                             name,
                             loc,
+                            self.frequency_lines,
                         )
                         .map_err(|e| located(loc, e))?;
                     }
@@ -3589,6 +3648,73 @@ C3 a 0 plate 4p",
             assert!(parse_netlist(card).is_err(), "{card}");
             assert!(build_deck(card).is_err(), "{card}");
         }
+    }
+
+    #[test]
+    fn negative_capacitor_rejects_bad_diagonal_and_common_mode() {
+        for (cards, reason) in [
+            ("C1 a 0 -1p", "net capacitance"),
+            ("Cab a b 10f\nC1 a 0 -1f\nC2 b 0 -1f", "LDL"),
+        ] {
+            for result in [parse_netlist(cards), build_deck(cards)] {
+                let msg = result.expect_err("indefinite capacitance").to_string();
+                for detail in [
+                    "c1",
+                    "node ",
+                    "between a and 0",
+                    "positive semidefinite",
+                    reason,
+                ] {
+                    assert!(msg.contains(detail), "{msg}");
+                }
+                assert!(!msg.contains("NaN"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn magic_capacitors_match_analytic_rc_voltages_1t_through_8t() -> Result<()> {
+        let cards = "Vin src 0 AC 1
+                     Rp src par 1k
+                     Cpos par 0 10f
+                     Cneg par 0 -1f
+                     Ra src a 1k
+                     Rb b 0 1k
+                     Ca a VSUBS -1f
+                     Cab a b 10f
+                     Cb b 0 5f
+                     Vsub VSUBS 0 0";
+        let frequencies: Vec<_> = (1..=64).map(|i| f64::from(i) * 1e9).collect();
+        for circuit in [parse_netlist(cards)?, build_deck(cards)?] {
+            let outputs = ["par", "a", "b"].map(|name| circuit.node(name).unwrap().0);
+            let mut reference = None;
+            for workers in 1..=8 {
+                let trace = circuit.map_ac_frequencies(
+                    &frequencies,
+                    None,
+                    workers,
+                    &crate::linear::Backend::Auto,
+                    |point| {
+                        // Divide KCL by 1 mS. The coupled block has diagonal
+                        // 1+j9x, 1+j15x and off-diagonal -j10x, x = ω R·1 fF.
+                        let x = std::f64::consts::TAU * point.frequency_hz * 1e-12;
+                        let det = Complex64::new(1. - 35. * x * x, 24. * x);
+                        let expected = [
+                            Complex64::new(1., 0.) / Complex64::new(1., 9. * x),
+                            Complex64::new(1., 15. * x) / det,
+                            Complex64::new(0., 10. * x) / det,
+                        ];
+                        let actual = outputs.map(|i| point.x[i]);
+                        for (v, target) in actual.into_iter().zip(expected) {
+                            assert!((v - target).abs() <= 1e-12, "{v:?} vs {target:?}");
+                        }
+                        actual.map(|v| [v.re.to_bits(), v.im.to_bits()])
+                    },
+                )?;
+                assert_eq!(&trace, reference.get_or_insert_with(|| trace.clone()));
+            }
+        }
+        Ok(())
     }
 
     #[test]

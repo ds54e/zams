@@ -2,25 +2,11 @@
 
 <a id="v0150-b01-profiler-decision"></a>
 
-## v0.16.1 First-week stabilization
+## Ongoing qualification
 
-Validate TRAL charge targets at source jumps and OSDI internal-node
-initialization with node `.ic` and `uic`. Investigate [inverter startup](limits.md#transient-startup-and-thermal-limits)
-after a tiny first step. Require numerical regressions
-against independent references and no open critical defects. Reserve about
-30% of capacity for user feedback. Keep a reproducer for each confirmed
-user defect under `tests/user_issues/` and expedite critical fixes.
+Check TRAL charge targets at source jumps and [OSDI startup](limits.md#transient-startup-and-thermal-limits) with node `.ic` and `uic`. Keep reproducers under `tests/user_issues/` and compare against independent references. Reserve about 30% of capacity for feedback and prioritize critical fixes.
 
-## v0.17.0 Drop-in workflows and three-PDK corpus
-
-From a clean install, demonstrate Xschem operating-point back-annotation,
-CACE pass/fail checks and waveform viewing with `.raw`, `.zwf` and existing
-viewers such as Surfer. There are no plans for a standalone GUI.
-Require real circuits with live SKY130, GF180MCU and SG13G2 models to
-match references with zero skips.
-
-**v0.17.1 Reset I** preserves public contracts and requires 0 ULP
-regression parity. All three structural resets are feature-free.
+Verify Xschem back-annotation, CACE checks and `.raw` and `.zwf` viewing from a clean install. Require live SKY130, GF180MCU and SG13G2 circuits to match references with zero skips.
 
 ## v0.18.0 Real-silicon parasitic extraction
 

@@ -50,10 +50,14 @@ mod hb_sensitivity;
 mod k14_sens;
 #[path = "suite_l2_rf_adjoint/kt8_adjoint.rs"]
 mod kt8_adjoint;
+#[path = "suite_l2_rf_adjoint/oscillator_matrix.rs"]
+mod oscillator_matrix;
 #[path = "suite_l2_rf_adjoint/periodic_osdi.rs"]
 mod periodic_osdi;
 #[path = "suite_l2_rf_adjoint/pole_zero.rs"]
 mod pole_zero;
+#[path = "suite_l2_rf_adjoint/ppv_vs_trannoise.rs"]
+mod ppv_vs_trannoise;
 #[path = "suite_l2_rf_adjoint/scoped_adjoint.rs"]
 mod scoped_adjoint;
 #[path = "suite_l2_rf_adjoint/shooting_pstb.rs"]

@@ -182,7 +182,7 @@ impl Files {
         Ok(())
     }
 
-    fn file_card(line: &SpiceLine) -> Result<Option<(PathBuf, String)>> {
+    pub(super) fn file_card(line: &SpiceLine) -> Result<Option<(PathBuf, String)>> {
         let (name, args) = split(&line.text);
         if !name.starts_with(['V', 'v', 'I', 'i'])
             || !args

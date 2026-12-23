@@ -1260,3 +1260,153 @@ fn mx_proactive_damping_skips_one_trap_retry_and_replays() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sqrt2_ladder_hits_breaks_and_does_not_chatter() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let config = Config {
+        step_ladder: true,
+        step_ladder_policy: StepLadder::Sqrt2,
+        backend: Backend::Sparse,
+        initial_step: 1.,
+        max_step: 4.,
+        ..Default::default()
+    };
+    assert_eq!(config.retry_step(1.4), 1.);
+    assert_eq!(config.retry_step(1.9), STEP_RUNGS[4]);
+    for rung in [1., STEP_RUNGS[4], 2.] {
+        for first in [rung.next_down(), rung.next_up()] {
+            let knots = [first, 32_f64.next_down(), 64_f64.next_up()];
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            b.current(
+                GROUND,
+                a,
+                Source::Pwl(vec![
+                    (0., 0.),
+                    (knots[0], 1e-6),
+                    (knots[1], 0.),
+                    (knots[2], 1e-6),
+                ]),
+            );
+            b.resistor(a, GROUND, 1.);
+            b.capacitor(a, GROUND, 1000.);
+            let mut sim = Simulator::new(b.build()?, config.clone(), vec![], true)?;
+            let mut keys = std::collections::BTreeSet::new();
+            let mut landed = Vec::new();
+            while sim.time < 256. {
+                let step = sim.step(256.)?.0;
+                let h = step.end - step.start;
+                keys.insert((2. / (GAMMA * h)).to_bits());
+                if knots.contains(&step.end) {
+                    landed.push(step.end);
+                }
+                assert!(sim.stats.last_lte <= 1.);
+                assert!(sim.stats.accepted < 200);
+            }
+            assert_eq!(landed, knots);
+            assert!(keys.len() <= 24, "{} distinct coefficients", keys.len());
+        }
+    }
+
+    // Save with two accepts in hand. A cold restart must take one more
+    // step at this size and promote at exactly the same endpoint.
+    let mut sim = simulator(config.clone())?;
+    for _ in 0..2 {
+        sim.step(16.)?;
+    }
+    assert_eq!(sim.controller.ladder_dwell, 2);
+    let mark = sim.snapshot()?;
+    let mut bytes = vec![];
+    sim.save_analog(&mut bytes)?;
+    let mut grid = simulator(Config {
+        step_ladder_policy: StepLadder::EighthOctave,
+        ..config
+    })?;
+    assert!(grid.restart_analog(&bytes[..]).is_err());
+    use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+    let inputs = PrefixInputs::default();
+    assert_ne!(
+        PrefixCacheKey::compute(&grid, 0., &inputs)?,
+        PrefixCacheKey::compute(&sim, 0., &inputs)?
+    );
+    for replay in 0..3 {
+        match replay {
+            1 => sim.restore(&mark)?,
+            2 => sim.restart_analog(&bytes[..])?,
+            _ => {}
+        }
+        assert_eq!(sim.controller.ladder_dwell, 2);
+        assert_eq!(sim.step(16.)?.0.end, 3.);
+        assert_eq!(sim.step(16.)?.0.end, 3. + STEP_RUNGS[4]);
+    }
+    Ok(())
+}
+
+#[test]
+fn sqrt2_linear_rc_transient_reduces_sparse_factors() -> Result<()> {
+    use crate::{CircuitBuilder, Source, SparseLuMode, GROUND};
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let h = 2_f64.powi(-38);
+    // A changing slope keeps the ordinary adaptive controller away
+    // from a fixed maximum-step mesh.
+    let stop = 320. * h;
+    let wave = crate::AnalyticWaveform::parse("sin", &[0., 1., 1. / (60. * h)], h, stop)?;
+    b.voltage(input, GROUND, Source::Analytic(wave));
+    let mut prev = input;
+    for _ in 0..320 {
+        let node = b.private_node();
+        b.resistor(prev, node, 500.);
+        b.capacitor(node, GROUND, 1e-13);
+        prev = node;
+    }
+    let circuit = b.build()?;
+    let run = |sparse_lu_mode, step_ladder| -> Result<_> {
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            step_ladder,
+            step_ladder_policy: StepLadder::Sqrt2,
+            sparse_lu_mode,
+            initial_step: h / 8.,
+            max_step: 4. * h,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.worker_clone()?, cfg, vec![], true)?;
+        let mut trace = Vec::new();
+        while sim.time < stop {
+            let step = sim.step(stop)?.0;
+            // SpiceTrap uses the existing 0.9 safety factor in its
+            // acceptance boundary. Compare every LTE estimate as well.
+            assert!(sim.stats.last_lte <= 1. / 0.9_f64.powi(2));
+            trace.extend([step.end.to_bits(), sim.stats.last_lte.to_bits()]);
+            trace.extend(step.last.iter().map(|x| x.to_bits()));
+        }
+        Ok((
+            trace,
+            sim.circuit.sparse_calls(),
+            sim.circuit.linear_lu_hits(),
+        ))
+    };
+    // Hold the entire adaptive mesh fixed to isolate the factor work.
+    let (cold, (full, _), _) = run(SparseLuMode::FullFactorPerStage, true)?;
+    let (warm, (factors, refactors), hits) = run(SparseLuMode::CrossStageRefactor, true)?;
+    assert!(
+        cold == warm,
+        "cached stages must be bit-identical to full LU"
+    );
+    assert!(full >= 320 && hits > 0);
+    assert!(3 * factors <= full);
+    assert!(
+        3 * (factors + refactors) <= full,
+        "{full} vs {factors}+{refactors}"
+    );
+    // Also compare against normal cross-stage refactoring with the
+    // ladder off. This baseline typically needs just one full factor.
+    let (_, (base, updates), _) = run(SparseLuMode::CrossStageRefactor, false)?;
+    assert!(3 * (factors + refactors) <= base + updates);
+    eprintln!(
+        "RC ladder off {base}+{updates}, sqrt2 cold {full}, cached {factors}+{refactors}, {hits} hits"
+    );
+    Ok(())
+}

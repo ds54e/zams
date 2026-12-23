@@ -11,7 +11,8 @@ pub enum AcMismatchParameter {
     Osdi(ScopedParam),
     /// Case-insensitive flattened R, C, L, K or controlled gain name, switch
     /// .ron or .roff, source .dc, .acmag or .acphase (degrees), or diode
-    /// .rs, .is, .vt, .cjo, .vj or .m. A bare
+    /// .rs, .is, .vt, .cjo, .vj or .m. MOS1 accepts .w, .l, .vth0
+    /// (signed), .kp, .lambda and .tox where present. A bare
     /// source name selects its DC value. Depletion axes require nonzero CJO.
     Primitive(String),
 }
@@ -178,7 +179,8 @@ impl Circuit {
                     | Device::Inductor(_)
                     | Device::Gain { .. } => names.contains(&name),
                     Device::Diode { .. } | Device::Switch(_) => owners.contains(name.as_str()),
-                    Device::Mos1(..) | Device::Osdi(_) => false,
+                    Device::Mos1(..) => owners.contains(name.as_str()),
+                    Device::Osdi(_) => false,
                 }
             })
             .collect::<Vec<_>>();

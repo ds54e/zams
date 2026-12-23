@@ -66,6 +66,62 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn sim_checks_signed_capacitance_at_each_node() {
+    let f = Fixture::new();
+    let args = ["sim", "--netlist", "bench.sp", "--probe", "v(a)"];
+    let write = |caps: &str| {
+        let deck = format!(
+            "Signed capacitors\nV1 in 0 1\nR1 in a 1k\nR2 x 0 1k\n{caps}\n.tran 1n 2n\n.end\n"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+    };
+    for caps in [
+        "Cbig x 0 1\nCc x a 1f\nCneg a 0 -0.9p",
+        "Cbig x 0 1m\nCc x a 0.1f\nCneg a 0 -0.9f",
+    ] {
+        write(caps);
+        let run = f.run(&args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "{caps}");
+        assert!(
+            err.contains("cneg") && err.contains("node a (net capacitance"),
+            "{err}"
+        );
+    }
+    for caps in [
+        "Cbig x a 1m\nCneg a 0 -0.9f",
+        "Cbig x a 1\nCneg a 0 -0.9p",
+        "C1 x y 1\nC2 y a 1\nCneg a 0 -0.9p\nR3 y 0 1k",
+        "Cbig x a 1m\nCpos x 0 0.8f\nCneg a 0 -0.9f",
+        "C1 x a 1\nC2 y b 1\nCneg a b -0.9p\nR3 y 0 1k\nR4 b 0 1k",
+    ] {
+        // The first deck previously exited successfully with v(a) ≈ -7.9e95 V.
+        let deck = format!(
+            "Series capacitors\nV1 in 0 PULSE(0 1 0 1p 1p 200p 400p)\n\
+             R1 in a 1k\nR2 x 0 1k\n{caps}\n.tran 0.05p 100p\n.end\n"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let run = f.run(&args);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{caps}: {err}");
+        assert!(run.stdout.is_empty(), "{caps}");
+        assert!(
+            err.contains("cneg") && err.contains("positive semidefinite"),
+            "{err}"
+        );
+    }
+    write("Cbig x a 1m\nCpos x 0 1f\nCneg a 0 -0.9f");
+    assert_eq!(f.success(&args).lines().count(), 3);
+    write("C1 a 0 0.1f\nC2 a 0 0.7f\nC3 a 0 -0.8f");
+    let samples = f.success(&args);
+    assert_eq!(samples.lines().count(), 3);
+    for row in samples.lines().skip(1) {
+        let v = row.split_once(',').unwrap().1.parse::<f64>().unwrap();
+        assert!((v - 1.).abs() < 1e-12, "{row}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn osdi_source_warning_precedes_cached_descriptor_rejection() {

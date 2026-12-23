@@ -26,7 +26,7 @@ static uint32_t contract_eval(void *h, void *i, void *m, OsdiSimInfo *s) {
     Instance *a = i;
 #ifdef AC_DELAY
     // Drive the delay with terminal voltage for the 1 GHz CLI sweep.
-    a->rd=0.25e-9;
+    a->rd=(((Model *)m)->r - 500.) * 0.5e-12;
     a->f[2]=s->prev_solve[a->mapping[2]]-s->prev_solve[a->mapping[0]];
     a->g[2*N]=-1.;
 #else

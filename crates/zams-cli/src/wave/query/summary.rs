@@ -2,6 +2,7 @@
 use super::{find_column, number, File, Recording, Result, Window};
 use crate::{integer, parse_flags_with_inputs, quoted};
 use std::ops::Range;
+use zams_cli::json_envelope::{v1_header, Status};
 
 const SCHEMA: &str = "zams.wave_summary/1";
 
@@ -12,10 +13,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Ok(None) => println!("{}", super::HELP),
         Err(e) => {
             if json {
-                println!(
-                    r#"{{"error":{},"schema":"{SCHEMA}"}}"#,
-                    quoted(&e.to_string())
-                );
+                let header = v1_header(Some(SCHEMA), Status::Error.label());
+                println!(r#"{{{header},"error":{}}}"#, quoted(&e.to_string()));
             }
             return Err(e);
         }
@@ -133,10 +132,11 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
         let changes = stats.transitions(&mut r, col, rows.clone())?;
         items.push(stats.json(&r.labels()[col], changes));
     }
+    let header = v1_header(Some(SCHEMA), Status::Pass.label());
     loop {
         let omitted = total - items.len();
         let report = format!(
-            r#"{{"analysis":"{analysis}","omitted_signals":{omitted},"points":{},"schema":"{SCHEMA}","signals":[{}],"t_end":{end:?},"t_start":{start:?},"truncated":{}}}"#,
+            r#"{{{header},"analysis":"{analysis}","omitted_signals":{omitted},"points":{},"signals":[{}],"t_end":{end:?},"t_start":{start:?},"truncated":{}}}"#,
             rows.end - rows.start,
             items.join(","),
             omitted != 0

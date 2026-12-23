@@ -237,6 +237,7 @@ impl Circuit {
         backend: &Backend,
         project: impl Fn(PortPoint, [f64; 2]) -> T + Sync,
     ) -> Result<Vec<T>> {
+        self.reject_osdi_delay()?;
         if self.core.rf_ports.is_empty() || frequencies.is_empty() {
             return Err(error("RF sweep requires ports and frequencies"));
         }

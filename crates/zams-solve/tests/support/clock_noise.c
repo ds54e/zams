@@ -31,6 +31,9 @@ static void noise_params(void *inst, void *model, double *power, double *exp) {
     power[0] *= 1. + v * v;
 #endif
     exp[0] = 0.;
+#ifdef POWER_ALPHA
+    exp[0] = POWER_ALPHA;
+#endif
 #ifdef BIAS_FLICKER
     double current = ((Instance *)inst)->op;
     power[1] = current * current;
@@ -40,6 +43,9 @@ static void noise_params(void *inst, void *model, double *power, double *exp) {
 static void noise(void *inst, void *model, double hz, double *psd) {
     double exp[2];
     noise_params(inst, model, psd, exp);
+#ifdef POWER_ALPHA
+    psd[0] /= pow(hz, exp[0]);
+#endif
 #ifdef BIAS_FLICKER
     psd[1] /= hz;
 #endif
@@ -48,6 +54,9 @@ static void set_noise(OsdiDescriptor *d) {
     static OsdiNoiseSource src[] = {{"thermal", {0, 1}}, {"flicker", {0, 1}}};
     static uint32_t types[] = {NOISE_TYPE_WHITE, NOISE_TYPE_FLICKER};
     d->num_noise_src = 1;
+#ifdef POWER_ALPHA
+    types[0] = NOISE_TYPE_FLICKER;
+#endif
 #ifdef BIAS_FLICKER
     d->num_noise_src = 2;
 #endif

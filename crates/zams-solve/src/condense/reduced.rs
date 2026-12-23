@@ -17,6 +17,20 @@ const CACHE_SLOTS: usize = 512;
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
 const PAR_MIN_BLOCKS: usize = 2_048;
 
+// Bump when border_fits changes which systems fall back to full Newton.
+pub(crate) const PASSIVE_BORDER_TAG: u64 = u64::from_le_bytes(*b"PBORDER1");
+
+// A coupling capacitor can join many short nets. Budget the dense
+// correction and three n-vector passes per incident column before doing
+// symbolic analysis or building a single inverse action. Bound each block
+// separately so independent narrow nets can still share a large boundary.
+pub(in crate::circuit) fn border_fits(n: usize, rows: usize, cols: usize) -> bool {
+    const BORDER_BYTES: usize = CACHE_BYTES / 8;
+    let correction = rows.saturating_mul(cols).saturating_mul(size_of::<Entry>());
+    let traffic = n.saturating_mul(cols).saturating_mul(3 * size_of::<f64>());
+    rows.max(cols) <= 256 && correction.saturating_add(traffic) <= BORDER_BYTES
+}
+
 /// Fixed passive RC partition, with boundary rows/columns first. Each
 /// connected interior component is factored independently. A change to
 /// either stamp or to the partition requires a new workspace.
@@ -260,7 +274,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         }
     }
 
-    fn solve(&mut self) -> Result<()> {
+    fn solve(&mut self, transpose: bool) -> Result<()> {
         let system = &self.cache.last().unwrap().1;
         let workers = phase_workers(self.blocks.len(), PAR_MIN_BLOCKS, self.workers);
         // Each job owns whole packed interiors and a separate solve buffer.
@@ -287,10 +301,16 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                     take_prefix(&mut work, scratch),
                 )
             });
+        let solve = if transpose {
+            InteriorFactor::solve_transpose
+        } else {
+            InteriorFactor::solve
+        };
         parallel_jobs(jobs, workers, |(plans, factors, mut x, work)| {
             for (plan, block) in plans.iter().zip(factors) {
                 let n = plan.range.len();
-                block.factor.solve(
+                solve(
+                    &block.factor,
                     plan,
                     &system.arena[block.range.clone()],
                     &self.rhs[plan.range.clone()],
@@ -300,6 +320,46 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             }
             Ok(())
         })
+    }
+
+    /// Solve (G + k C)ᵀ x = b in boundary-first order. Reuse the cached
+    /// interior LU and the forward Schur matrix, even for directed stamps.
+    pub fn solve_transpose(&mut self, k: f64, b: &[f64]) -> Result<Vec<f64>> {
+        if b.len() != self.boundary + self.order.len() {
+            return Err(error("wrong passive Schur vector length"));
+        }
+        finite_solution(b)?;
+        self.prepare_for_k(k)?;
+        let (bb, bi) = b.split_at(self.boundary);
+        self.gather(bi);
+        self.solve(true)?;
+        let system = &self.cache.last().unwrap().1;
+        let mut reduced = bb.to_vec();
+        for (plan, block) in self.blocks.iter().zip(&system.blocks) {
+            let data = &system.arena[block.range.clone()];
+            for (i, row) in groups(&plan.ib, &data[plan.ib_slots.clone()]) {
+                reduced[i] -= dot(row, &self.x[plan.range.clone()]);
+            }
+        }
+        let mut factor = crate::linear::LinearLu::factor(
+            &system.h,
+            &crate::linear::Backend::Auto,
+            self.workers,
+        )?;
+        let mut x = factor.solve_transpose(&reduced)?;
+        for (plan, block) in self.blocks.iter().zip(&system.blocks) {
+            let data = &system.arena[block.range.clone()];
+            let rhs = &mut self.rhs[plan.range.clone()];
+            for (edge, &a) in plan.bi.iter().zip(&data[plan.bi_slots.clone()]) {
+                rhs[edge.j] -= a * x[edge.i];
+            }
+        }
+        self.solve(true)?;
+        x.resize(b.len(), 0.);
+        for (&i, &v) in self.order.iter().zip(&self.x) {
+            x[self.boundary + i] = v;
+        }
+        Ok(x)
     }
 
     /// Overwrite b_red_out with the passive interior contribution
@@ -322,7 +382,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         let mut timer = PhaseTimer::<TIMED>::start();
         self.gather(b);
         timer.record(&mut self.stats.gather_b_ns);
-        self.solve()?;
+        self.solve(false)?;
         timer.record(&mut self.stats.rhs_solve_ns);
         if clear {
             out.fill(0.);
@@ -395,7 +455,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             }
         }
         finite_solution(&self.rhs)?;
-        self.solve()?;
+        self.solve(false)?;
         for (&i, &x) in full_rows.unwrap_or(&self.order).iter().zip(&self.x) {
             scatter(i, x);
         }
@@ -882,6 +942,10 @@ impl Block {
         for edges in [&mut self.ii, &mut self.bi, &mut self.ib] {
             edges.sort_unstable_by_key(|e| (e.i, e.j));
         }
+        let width = |edges: &[Stamp]| edges.chunk_by(|a, b| a.i == b.i).count();
+        if !border_fits(self.range.len(), width(&self.bi), width(&self.ib)) {
+            return Err(error("passive Schur border exceeds budget"));
+        }
         self.bi_slots = self.ii.len()..self.ii.len() + self.bi.len();
         self.ib_slots = self.bi_slots.end..self.bi_slots.end + self.ib.len();
         let n = self.range.len();
@@ -947,6 +1011,44 @@ enum InteriorFactor {
     Sparse(Arc<PackedPlan>),
 }
 
+// The inverse norm of a grounded ladder grows quadratically with length.
+// A Schur cancellation warning alone need not mean the original interior
+// lost rank. Certify the symmetric part after multiplying each row by the
+// sign of its diagonal. For split AC [G -wC; -wC -G] the cross terms cancel,
+// leaving two copies of G. Each strongly connected resistive component
+// must be diagonally dominant with a resolved path to a strict row.
+fn grounded_interior(a: &Matrix) -> bool {
+    let n = a.dim();
+    let diagonal: Vec<_> = (0..n).map(|i| a.get(i, i)).collect();
+    let mut sets = Components::new(n + 1);
+    let limit = crate::linear::schur_warning_threshold(n);
+    for (i, &d) in diagonal.iter().enumerate() {
+        let mut branches = 0.;
+        for &(j, v) in a.row(i) {
+            if i == j {
+                continue;
+            }
+            if v != a.get(j, i) {
+                return false;
+            }
+            if d.is_sign_positive() == diagonal[j].is_sign_positive() {
+                branches += v.abs();
+                if j < i && v.abs() > limit * d.abs().max(diagonal[j].abs()) {
+                    sets.join(j, i);
+                }
+            }
+        }
+        if d.abs() < branches || d == 0. {
+            return false;
+        }
+        if d.abs() - branches > limit * d.abs() {
+            sets.join(n, i);
+        }
+    }
+    let ground = sets.root(n);
+    (0..n).all(|i| sets.root(i) == ground)
+}
+
 impl InteriorFactor {
     fn new(block: &mut Block, values: &mut Vec<f64>) -> Result<Self> {
         let n = block.range.len();
@@ -988,15 +1090,44 @@ impl InteriorFactor {
                 lu.factor(matrix)?;
                 // Check before any RHS solve. Even zero sources and zero
                 // coupling columns can hide a floating interior island.
-                let scales: Vec<f64> = (0..n)
-                    .map(|i| matrix.row(i).iter().map(|&(_, a)| a.abs()).sum())
-                    .collect();
-                if lu.schur_rank_warning(&scales, n) {
+                let warning = if grounded_interior(matrix) {
+                    // The grounding proof replaces only the inverse norm
+                    // estimate. Keep the LU pivot and solve residual guards.
+                    lu.pivot_warning(n)
+                } else {
+                    let scales: Vec<f64> = (0..n)
+                        .map(|i| matrix.row(i).iter().map(|&(_, a)| a.abs()).sum())
+                        .collect();
+                    lu.schur_rank_warning(&scales, n)
+                };
+                if warning {
                     return Err(error("unresolved passive interior rank"));
                 }
                 Ok(Self::Sparse(lu.pack(values)))
             }
         }
+    }
+
+    fn solve_transpose(
+        &self,
+        block: &Block,
+        values: &[f64],
+        b: &[f64],
+        x: &mut [f64],
+        work: &mut [f64],
+    ) -> Result<()> {
+        let lu = &values[block.ib_slots.end..];
+        match self {
+            Self::Scalar => x[0] = b[0] / values[0],
+            Self::Pair(rook) => {
+                let first = b[rook.q[0] as usize] / lu[0];
+                let second = (b[rook.q[1] as usize] - lu[1] * first) / lu[3];
+                x[rook.p[1] as usize] = second;
+                x[rook.p[0] as usize] = first - lu[2] * second;
+            }
+            Self::Sparse(plan) => plan.solve_transpose(lu, b, x, work),
+        }
+        finite_solution(x)
     }
 
     fn solve(
@@ -1068,6 +1199,57 @@ mod tests {
     }
 
     #[test]
+    fn coupled_giant_interior_declines_dense_border() -> Result<()> {
+        // Every interior DC net is independent. Coupling C joins all of
+        // them into a single component just inside the old 256-port cap.
+        const PORTS: usize = 192;
+        const N: usize = 8192;
+        assert!(border_fits(N, 2, 2));
+        assert!(!border_fits(N, PORTS, PORTS));
+        let mut b = CircuitBuilder::new();
+        let ports: Vec<_> = (0..PORTS).map(|_| b.private_node()).collect();
+        for &p in &ports {
+            b.current(GROUND, p, crate::Source::Dc(1e-4));
+            b.resistor(p, GROUND, 1000.);
+        }
+        let mut prev = GROUND;
+        for i in 0..N {
+            let node = b.private_node();
+            b.resistor(node, ports[i * PORTS / N], 100.);
+            b.capacitor(node, prev, 1e-13);
+            b.capacitor(node, GROUND, 2e-13);
+            prev = node;
+        }
+        let circuit = b.build()?;
+        let run = |workers, reduced| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.reduced_newton = reduced;
+            let zero = vec![0.; N + PORTS];
+            let (x, metrics) = c.stage(1e-10, &zero, 1e10, &zero, &Backend::Sparse)?;
+            assert!(metrics.structural_nnz < 7 * zero.len());
+            assert_eq!(c.sparse_calls().0, 1);
+            if reduced {
+                let w = c.workspace.lock().unwrap();
+                assert_eq!(w.reduced_ineligible, Some("passive_border_budget"));
+                assert!(w.reduced.is_none());
+            }
+            Ok(x)
+        };
+        let full = run(1, false)?;
+        let one = run(1, true)?;
+        for (&x, y) in one.iter().zip(full) {
+            assert!((x - y).abs() <= 1e-13);
+        }
+        for workers in [12, 20] {
+            for (&x, y) in one.iter().zip(run(workers, true)?) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn passive_schur_rhs_and_endpoint_match_full_gaussian_elimination() -> Result<()> {
         for n in [1, 2, 4, 16] {
             let (g, c) = rc(n);
@@ -1129,6 +1311,24 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn grounding_requires_a_strong_anchor_in_each_signed_component() {
+        let mut a = Matrix::new(4);
+        branch(&mut a, 0, 1, 1.);
+        branch(&mut a, 2, 3, -1.);
+        // The symmetric cross term drops out of the signed quadratic form.
+        a.add(1, 3, -0.5);
+        a.add(3, 1, -0.5);
+        a.add(0, 0, 1.);
+        assert!(!grounded_interior(&a));
+        a.add(2, 2, -1e-12);
+        assert!(!grounded_interior(&a));
+        a.add(2, 2, -1.);
+        assert!(grounded_interior(&a));
+        a.add(3, 1, 0.1);
+        assert!(!grounded_interior(&a));
     }
 
     #[test]

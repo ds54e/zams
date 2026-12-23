@@ -316,6 +316,7 @@ impl PeriodicOrbit {
 }
 
 mod arnoldi;
+pub(crate) use arnoldi::leading_multipliers;
 
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]

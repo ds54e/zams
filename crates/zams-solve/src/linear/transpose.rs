@@ -1,0 +1,239 @@
+//! Reusable forward and adjoint actions in the original matrix coordinates.
+use super::{
+    all_finite, parallel, Backend, Factorization, Factors, Lu, Matrix, Metrics, RowScale, DENSE_MAX,
+};
+use crate::{error, Result};
+
+/// An LU bound to the exact stamp used to factor it. Only the RHS may change.
+pub struct LinearLu<'a> {
+    matrix: &'a Matrix,
+    lu: Factorization,
+}
+
+impl<'a> LinearLu<'a> {
+    /// Explicit Schur plans use their own worker count.
+    pub fn factor(matrix: &'a Matrix, backend: &Backend, workers: usize) -> Result<Self> {
+        if workers == 0 {
+            return Err(error("empty LU worker set"));
+        }
+        Ok(Self {
+            matrix,
+            lu: Factorization::with_workers(matrix, backend, workers)?,
+        })
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.lu.metrics
+    }
+
+    pub fn solve(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.check(b)?;
+        self.lu.solve(self.matrix, b).map(|(x, _)| x)
+    }
+
+    fn check(&self, b: &[f64]) -> Result<()> {
+        if b.len() != self.matrix.dim() || !all_finite(b) {
+            return Err(error("invalid LU right hand side"));
+        }
+        Ok(())
+    }
+
+    /// Solve Aᵀ x = b with the same pivots as the forward factorization.
+    pub fn solve_transpose(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.check(b)?;
+        // A consistent RHS can have zero residual on a floating island.
+        // Confirm suspect pivots and weak references in original units.
+        let n = b.len();
+        if self.lu.rank_warning(n)
+            || super::weak_reference_warning(
+                |i| self.matrix.row(i).iter().copied(),
+                &mut vec![0.; n],
+                &mut vec![0.; n],
+            )
+        {
+            super::check_live_rank(&super::live_matrix(self.matrix, |_, v| v))?;
+        }
+        let mut x = self.lu.apply_transpose(self.matrix, b)?;
+        // Correct cancellation on long supply columns in original units.
+        let mut residual = vec![0.; b.len()];
+        let norm = |v: &[f64]| v.iter().fold(0_f64, |m, x| m.max(x.abs()));
+        let target = 1e-12 * norm(b);
+        for attempt in 0..=2 {
+            residual.fill(0.);
+            for (row, &v) in self.matrix.rows().zip(&x) {
+                for &(j, a) in row {
+                    residual[j] += a * v;
+                }
+            }
+            for (r, &v) in residual.iter_mut().zip(b) {
+                *r = v - *r;
+            }
+            if !all_finite(&residual) || !all_finite(&x) {
+                return Err(error("nonfinite transpose solution"));
+            }
+            if norm(&residual) <= target {
+                return Ok(x);
+            }
+            if attempt < 2 {
+                let correction = self.lu.apply_transpose(self.matrix, &residual)?;
+                for (v, d) in x.iter_mut().zip(correction) {
+                    *v += d;
+                }
+            }
+        }
+        Err(error("transpose solve failed residual check"))
+    }
+}
+
+/// One-shot transpose solve. Use LinearLu for repeated right hand sides.
+pub fn solve_transpose(a: &Matrix, b: &[f64], backend: &Backend) -> Result<Vec<f64>> {
+    LinearLu::factor(a, backend, 1)?.solve_transpose(b)
+}
+
+impl Lu {
+    fn transpose_in_place(&mut self, x: &mut [f64]) {
+        match self {
+            Self::Dense(f) => {
+                f.solve_scaled(x, true, &mut [0.; DENSE_MAX][..f.n]);
+                for (v, &divisor) in x.iter_mut().zip(&f.row_divisors) {
+                    *v = RowScale::new(divisor).apply(*v);
+                }
+            }
+            Self::Chain(c) => c.solve(x, true),
+            Self::Sparse(f) => f.backend.solve_transpose(x, &mut f.work),
+            Self::Star(f) => {
+                let mut rhs = x[f.rail];
+                for (i, &(diag, _, upper)) in f.leaves.iter().enumerate() {
+                    if i != f.rail {
+                        x[i] /= diag;
+                        rhs -= upper * x[i];
+                    }
+                }
+                x[f.rail] = rhs / f.pivot;
+                for (i, &(_, lower, _)) in f.leaves.iter().enumerate() {
+                    if i != f.rail {
+                        x[i] -= lower * x[f.rail];
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Factorization {
+    fn apply_transpose(&mut self, a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+        let mut x = b.to_vec();
+        match &mut self.factors {
+            Factors::Direct(lu) => lu.transpose_in_place(&mut x),
+            Factors::Star(f) => {
+                let mut rhs = b[f.rail];
+                for (i, &(_, response)) in f.local.iter().enumerate() {
+                    rhs -= response * b[i];
+                }
+                x[f.rail] = rhs / f.pivot;
+                for &(i, c) in &f.coupling {
+                    x[i] -= c * x[f.rail];
+                }
+                // Port equations follow leaves in the forward triangle.
+                for port in &f.aggregates {
+                    let i = port.index;
+                    let v = x[i] / f.local[i].0;
+                    for &(j, c) in a.row(i) {
+                        if j != i && j != f.rail {
+                            x[j] -= c * v;
+                        }
+                    }
+                }
+                for (i, &(d, _)) in f.local.iter().enumerate() {
+                    if i != f.rail {
+                        x[i] /= d;
+                    }
+                }
+            }
+            Factors::Bordered(f) => {
+                // A = [D B; C E], W = D^-1 B. Reduce with Wᵀ and recover
+                // with Cᵀ. The two couplings need no common sparsity.
+                let rail = &mut f.rail;
+                rail.clear();
+                rail.extend(f.border.iter().map(|&i| b[i]));
+                for block in &f.blocks {
+                    for (&j, w) in &block.response {
+                        rail[j] -= block
+                            .ids
+                            .iter()
+                            .zip(w)
+                            .map(|(&i, &v)| b[i] * v)
+                            .sum::<f64>();
+                    }
+                }
+                f.interface.transpose_in_place(rail);
+                for (&i, &v) in f.border.iter().zip(rail.iter()) {
+                    x[i] = v;
+                }
+                parallel(&mut f.blocks, self.workers, 1, |_, block| {
+                    block.solution.clear();
+                    block.solution.extend(block.ids.iter().map(|&i| b[i]));
+                    for &(k, l, c) in &block.coupling {
+                        block.solution[l] -= c * rail[k];
+                    }
+                    block.lu.transpose_in_place(&mut block.solution);
+                    Ok(())
+                })?;
+                for block in &f.blocks {
+                    for (&i, &v) in block.ids.iter().zip(&block.solution) {
+                        x[i] = v;
+                    }
+                }
+            }
+        }
+        Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asymmetric_rail_with_aggregate_ports_and_direct_star() -> Result<()> {
+        for aggregate in [false, true] {
+            let mut a = Matrix::new(7);
+            a.add(0, 0, 9.);
+            for i in 1..7 {
+                a.add(i, i, 4.);
+                a.add(i, 0, -0.5);
+                a.add(0, i, 0.125);
+                if aggregate && i > 4 {
+                    a.add(i, i - 3, 0.375);
+                }
+            }
+            let expected = [1., 2., 3., 4., 5., 6., 7.];
+            let mut b = [0.; 7];
+            for (row, v) in a.rows().zip(expected) {
+                for &(j, c) in row {
+                    b[j] += c * v;
+                }
+            }
+            for backend in [
+                Backend::Auto,
+                Backend::Sparse,
+                Backend::Schur {
+                    border: vec![0],
+                    num_workers: 8,
+                },
+            ] {
+                let mut lu = LinearLu::factor(&a, &backend, 8)?;
+                if matches!(backend, Backend::Schur { .. }) {
+                    assert!(matches!(lu.lu.factors, Factors::Star(_)));
+                }
+                let actual = lu.solve_transpose(&b)?;
+                assert!(actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(&x, y)| (x - y).abs() < 1e-13));
+                assert!(lu.solve_transpose(&b[..6]).is_err());
+            }
+        }
+        Ok(())
+    }
+}

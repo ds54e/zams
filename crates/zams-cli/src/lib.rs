@@ -4,6 +4,7 @@ pub mod connect;
 pub mod cosim_config;
 pub mod env_compat;
 pub mod fst;
+pub mod json_envelope;
 pub mod numeric;
 mod paths;
 pub mod pdk_install;
@@ -16,8 +17,7 @@ pub mod xwf2;
 #[path = "../tests/support/test_dir.rs"]
 mod test_dir;
 
-/// First field of a version-one JSON report or standalone telemetry object.
-pub const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
+pub use json_envelope::JSON_V1_PREFIX;
 
 /// Quote a UTF-8 string for the JSON reports emitted by both CLI binaries.
 pub fn quote_json(s: &str) -> String {

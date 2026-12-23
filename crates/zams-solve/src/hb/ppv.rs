@@ -47,16 +47,12 @@ impl HbAdjoint {
     }
 }
 
-// LU fill can be dense across all real harmonic coordinates. Limit the
-// complete bordered order before allocating sampling or factor workspaces.
 fn bordered_order(k: usize, dim: usize) -> Result<usize> {
-    const MAX_ORDER: usize = 2048;
     k.checked_mul(2)
         .and_then(|n| n.checked_add(1))
         .and_then(|n| n.checked_mul(dim))
         .and_then(|n| n.checked_add(1))
-        .filter(|&n| n <= MAX_ORDER)
-        .ok_or_else(|| error("autonomous HB bordered adjoint exceeds the dense dimension limit"))
+        .ok_or_else(|| error("autonomous HB bordered adjoint order overflow"))
 }
 
 // Assemble the transpose in real, independent Fourier coordinates. For l>0
@@ -106,6 +102,16 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64)
             }
         }
     }
+    let (slot, tangent) = phase_border(x)?;
+    matrix.add(slot, size, tangent.recip());
+    for (i, v) in pack(b).into_iter().enumerate() {
+        matrix.add(size, i, v);
+    }
+    Ok(matrix)
+}
+
+fn phase_border(x: &[Vec<Z>]) -> Result<(usize, f64)> {
+    let dim = x[0].len();
     // g fixes one quadrature of the strongest fundamental component.
     // Scale the phase condition so g^T dX/dtheta = 1.
     let (i, &z) = x[1]
@@ -121,24 +127,129 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64)
     if !tangent.recip().is_finite() {
         return Err(error("autonomous HB requires a nonzero fundamental"));
     }
-    matrix.add(slot, size, tangent.recip());
-    for (i, v) in pack(b).into_iter().enumerate() {
-        matrix.add(size, i, v);
+    Ok((slot, tangent))
+}
+
+// In real waveform coordinates the transpose is G^T v - C^T dv/dt.
+// Parseval doubles the nonzero bands of b and halves the phase row g.
+// Equilibrate both borders before iteration, then undo the change of
+// variables. No normalization is inferred from the computed waveform.
+fn iterative_adjoint(
+    system: &System,
+    mut jacs: Vec<Jacobian>,
+    b: &[Vec<Z>],
+    x: &[Vec<Z>],
+) -> Result<(Spectrum, f64)> {
+    let dim = x[0].len();
+    let mut blocks = Blocks::new(&jacs[0].0, x.len())?;
+    system.factor(&mut blocks, &jacs)?;
+    // Form I + P*(J - mean J) so large constant LC terms cancel
+    // before transforms instead of after an ill-conditioned band solve.
+    for (g, c) in &mut jacs {
+        for col in 0..dim {
+            for i in blocks.pattern.col_ptr[col]..blocks.pattern.col_ptr[col + 1] {
+                let row = blocks.pattern.row_idx[i];
+                let (dg, dc) = blocks.mean[i];
+                g.add(row, col, -dg);
+                c.add(row, col, -dc);
+            }
+        }
     }
-    Ok(matrix)
+    let mut work = Vec::new();
+    let mut precondition =
+        |v: &mut Spectrum| blocks.solve_bands(0, v, &mut work, Operator::Adjoint);
+    let mut row = pack(b);
+    let n = row.len();
+    for a in &mut row[dim..] {
+        *a *= 2.;
+    }
+    let norm = |v: &[f64]| v.iter().fold(0_f64, |r, a| r.hypot(*a));
+    let r = norm(&row);
+    let (slot, tangent) = phase_border(x)?;
+    let mut g = vec![0.; n];
+    g[slot] = 0.5 / tangent;
+    let mut col = unpack(&g, dim);
+    precondition(&mut col);
+    let col = pack(&col);
+    let c = norm(&col);
+    if !(r > 0. && c > 0. && r.is_finite() && c.is_finite()) {
+        return Err(error("singular HB adjoint border"));
+    }
+    let mut input = Spectrum::new();
+    let mut result = vec![vec![Z::default(); dim]; x.len()];
+    let mut grid = PhaseGrid::default();
+    let mut rhs = vec![0.; n + 1];
+    rhs[n] = 1.;
+    let mut workspace = GmresWorkspace::default();
+    let solution = workspace.solve(&rhs, 1e-14, 1e-12, 96, |v, out| {
+        unpack_into(&v[..n], dim, &mut input);
+        tangent::Tangent::adjoint_spectrum(
+            system.omega,
+            &input,
+            &jacs,
+            None,
+            &mut grid,
+            &mut result,
+        );
+        precondition(&mut result);
+        pack_into(&result, &mut out[..n]);
+        for ((z, a), w) in out.iter_mut().zip(&col).zip(v) {
+            *z += w + v[n] * (a / c);
+        }
+        out[n] = row.iter().zip(v).map(|(a, w)| (a / r) * w).sum();
+    })?;
+    let mut ppv = unpack(&solution[..n], dim);
+    for a in ppv.iter_mut().flatten() {
+        *a = *a * r.recip();
+    }
+    Ok((ppv, solution[n] / r / c))
+}
+
+#[derive(Debug)]
+pub(in crate::circuit) struct AdjointCache {
+    core: std::sync::Weak<crate::circuit::Core>,
+    orbit: HarmonicBalance,
+    result: Arc<std::sync::OnceLock<Result<Arc<HbAdjoint>>>>,
 }
 
 impl Circuit {
     /// Solve `[J^T g; b^T 0] [w; mu] = [0; 1]`, with `b = dR/d(log f0)`.
     /// Returns the timing PPV and all independent DC-source sensitivities after
     /// verifying the physical orbit and a single neutral Floquet multiplier.
-    /// The complete bordered solve is limited to 2048 real coordinates.
     pub fn hb_auto_adjoint(&self, orbit: &HarmonicBalance) -> Result<HbAdjoint> {
+        self.cached_adjoint(orbit).map(|p| (*p).clone())
+    }
+
+    pub(super) fn cached_adjoint(&self, orbit: &HarmonicBalance) -> Result<Arc<HbAdjoint>> {
+        let bias = self.autonomous_bias()?;
+        // Public coefficients are editable. Never reuse a result across
+        // changes to the spectrum or to the model behind a COW clone.
+        let result = {
+            let mut workspace = self.workspace.lock().unwrap();
+            let core = Arc::downgrade(&self.core);
+            let cache = &mut workspace.hb_adjoint;
+            if cache
+                .as_ref()
+                .is_none_or(|v| !v.core.ptr_eq(&core) || !stability::same_orbit(&v.orbit, orbit))
+            {
+                *cache = Some(AdjointCache {
+                    core,
+                    orbit: orbit.clone(),
+                    result: Default::default(),
+                });
+            }
+            cache.as_ref().unwrap().result.clone()
+        };
+        result
+            .get_or_init(|| self.compute_adjoint(orbit, bias).map(Arc::new))
+            .clone()
+    }
+
+    fn compute_adjoint(&self, orbit: &HarmonicBalance, bias: Vec<f64>) -> Result<HbAdjoint> {
         let x = &orbit.harmonics;
         let k = x.len().saturating_sub(1);
         let omega = TAU * orbit.frequency_hz;
         let dim = self.core.init.len();
-        let bias = self.autonomous_bias()?;
         if !(1..=MAX_HARMONICS).contains(&k)
             || dim == 0
             || omega <= 0.
@@ -187,21 +298,28 @@ impl Circuit {
             }
             system.workers[0].transient_jacobians(0., &state)
         })?;
-        let matrix = bordered_transpose(&e.jacobians, &b[..=k], x, omega)?;
-        let mut rhs = vec![0.; matrix.dim()];
-        *rhs.last_mut().unwrap() = 1.;
-        let (mut w, _) = crate::linear::solve(&matrix, &rhs, &Backend::Sparse)?;
-        let mu = w.pop().unwrap();
+        // Preserve the established rounding of small high-Q reference
+        // problems. Larger systems never assemble the coupled matrix.
+        let (v1, mu) = if bordered_order(k, dim)? <= 128 {
+            let matrix = bordered_transpose(&e.jacobians, &b[..=k], x, omega)?;
+            let mut rhs = vec![0.; matrix.dim()];
+            *rhs.last_mut().unwrap() = 1.;
+            let (mut w, _) = crate::linear::solve(&matrix, &rhs, &Backend::Sparse)?;
+            let mu = w.pop().unwrap();
+            let mut v1 = unpack(&w, dim);
+            // Packed transpose weights multiply Re/Im once. Parseval counts each
+            // non-DC bin twice when reconstructing the physical periodic adjoint.
+            for z in v1.iter_mut().skip(1).flatten() {
+                *z = *z * 0.5;
+            }
+            (v1, mu)
+        } else {
+            iterative_adjoint(&system, e.jacobians, &b[..=k], x)?
+        };
         if !mu.is_finite() || mu.abs() > 1e-9 {
             return Err(error(format!(
                 "unresolved autonomous HB phase multiplier {mu:e}"
             )));
-        }
-        let mut v1 = unpack(&w, dim);
-        // Packed transpose weights multiply Re/Im once. Parseval counts each
-        // non-DC bin twice when reconstructing the physical periodic adjoint.
-        for z in v1.iter_mut().skip(1).flatten() {
-            *z = *z * 0.5;
         }
         let xdot = time_derivative(x, omega);
         let states = synthesize(x, ncheck);
@@ -250,7 +368,7 @@ impl Circuit {
     /// Use [Self::hb_auto_pnoise_at] for the linearized spectrum including flicker.
     pub fn hb_auto_pnoise(&self, orbit: &HarmonicBalance) -> Result<PhaseDiffusion> {
         self.require_white_declarations("autonomous HB PNoise", true)?;
-        let ppv = self.hb_auto_adjoint(orbit)?;
+        let ppv = self.cached_adjoint(orbit)?;
         let average = |n, shift| -> Result<f64> {
             let states = synthesize(&shifted_harmonics(&orbit.harmonics, shift), n);
             let weights = synthesize(&shifted_harmonics(&ppv.harmonics, shift), n);
@@ -293,7 +411,7 @@ mod tests {
     #[test]
     fn limits_coupled_order_including_border() {
         assert_eq!(bordered_order(31, 32).unwrap(), 2017);
-        assert!(bordered_order(31, 33).is_err());
+        assert_eq!(bordered_order(31, 33).unwrap(), 2080);
         assert!(bordered_order(1, usize::MAX).is_err());
         assert!(bordered_order(usize::MAX, 1).is_err());
     }

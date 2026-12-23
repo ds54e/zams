@@ -251,6 +251,34 @@ impl<'a> Json<'a> {
         }
         Ok(v)
     }
+    /// Match an exact integer token, without rounding via floating point.
+    pub fn schema_version(&mut self, supported: &[u32]) -> Result<u32> {
+        let version = self.number().ok().and_then(|v| v.parse::<u32>().ok());
+        version.filter(|v| supported.contains(v)).ok_or_else(|| {
+            format!(
+                "unsupported {} schema_version (expected integer in {supported:?})",
+                self.context
+            )
+            .into()
+        })
+    }
+
+    /// Consume one JSON value, bounding recursion even for unknown metadata.
+    pub fn skip_value(&mut self, depth: usize) -> Result<()> {
+        let next = depth.checked_sub(1).ok_or("JSON nesting too deep")?;
+        match self.rest().as_bytes().first() {
+            Some(b'{') => self.object(|_, j| j.skip_value(next)),
+            Some(b'[') => self.array(|j| j.skip_value(next)).map(drop),
+            Some(b'"') => self.string().map(drop),
+            Some(b't' | b'f') => self.boolean().map(drop),
+            Some(b'n') if self.input.starts_with("null") => {
+                self.input = &self.input[4..];
+                Ok(())
+            }
+            _ => self.number().map(drop),
+        }
+    }
+
     pub fn number(&mut self) -> Result<&'a str> {
         let start = self.rest();
         let mut rest = start.strip_prefix('-').unwrap_or(start);

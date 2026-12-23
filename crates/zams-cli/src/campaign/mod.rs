@@ -172,7 +172,9 @@ fn check_manifest(src: &str, fp: &CampaignFingerprint, point_count: usize) -> Re
     let mut points = Vec::new();
     j.object(|key, j| {
         match key {
-            "schema_version" if j.number()?.parse::<u32>()? == SCHEMA_VERSION => (),
+            "schema_version" => {
+                j.schema_version(&[SCHEMA_VERSION])?;
+            }
             "chunk_trials" if j.number()?.parse::<usize>()? == CHUNK_TRIALS => (),
             "points" => {
                 points = j.array(|j| {

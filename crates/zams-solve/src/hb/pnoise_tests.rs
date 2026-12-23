@@ -1403,6 +1403,30 @@ fn shoot_noise(c: Circuit, workers: usize, steps: f64) -> Result<ForcedOrbit> {
 }
 
 #[test]
+fn sampled_white_noise_detects_singular_signed_capacitance() -> Result<()> {
+    for caps in ["Ca a 0 1p\nCn a 0 -1p", "Cab a b -1p\nCa a 0 2p\nCb b 0 2p"] {
+        let circuit = crate::parse_netlist(&format!("Ra a 0 1k\nRb b 0 1k\n{caps}"))?;
+        let a = circuit.node("a").unwrap();
+        let orbit = shoot_noise(circuit, 1, 32.)?;
+        // A current at a excites the zero-capacitance mode in both circuits.
+        let err = orbit
+            .pnoise(0.25 * F0, a, NoiseReadout::Sampled, |_, _| {
+                Ok(vec![NoiseSource::between(
+                    a,
+                    GROUND,
+                    NoiseSpectrum::White(1.),
+                )])
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("nonzero high-frequency transfer"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sampled_drain_gate_checks_each_white_quadrature() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let out = b.node("out");

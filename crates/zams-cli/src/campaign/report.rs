@@ -36,7 +36,13 @@ fn ranking(
         return Ok(Ranking::unranked("no matching measurement adjoint"));
     }
     let ledger = DrawLedger::default();
-    let elaborate = |side: &DrawLedger| point.plan.frozen_trial(point.index, side);
+    // Probes report the last bias, including axes rebuilt by the front end.
+    let index = point
+        .plan
+        .template
+        .dc_curve(point.index)?
+        .map_or(point.index, |(_, range)| range.end - 1);
+    let elaborate = |side: &DrawLedger| point.plan.frozen_trial(index, side);
     let mut deck = elaborate(&ledger)?;
     let spec = RankSpec {
         spec_name: name.into(),

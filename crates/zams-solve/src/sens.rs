@@ -26,8 +26,13 @@ mod mutual;
 mod stb_mismatch;
 pub use stb_mismatch::*;
 
+#[path = "sens/noise.rs"]
+mod noise;
 #[path = "sens/transient.rs"]
 mod transient;
+
+#[path = "sens/wire.rs"]
+mod wire;
 
 type Pair = (Node, Node);
 
@@ -950,6 +955,10 @@ impl Circuit {
         for (name, device) in devices {
             match *device {
                 Device::Mos1(ref mos, ref gate) => {
+                    let x = mos.terminals.map(|node| voltage(bias, node));
+                    if ac {
+                        mos.check_ac_bias(&x)?;
+                    }
                     let mut local = Vec::new();
                     let mut stamp = crate::LocalStamp::default();
                     let mode = EvalMode {
@@ -962,6 +971,24 @@ impl Circuit {
                         parts.device_stamp(j, &mos.terminals, &stamp, ac);
                         if let Some(gate) = gate {
                             gate.partial(axis, bias, &mut stamp);
+                            parts.device_stamp(j, &gate.nodes, &stamp, ac);
+                        }
+                    }
+                    let sign = if mos.kind == crate::MosType::Nmos {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    for (axis, nominal) in [
+                        ("vth0", sign * mos.vth),
+                        ("kp", mos.kp),
+                        ("lambda", mos.lambda),
+                    ] {
+                        let j = parts.label(&format!("{name}.{axis}"), nominal);
+                        mos.process_stamp(&x, axis, &mut stamp);
+                        parts.device_stamp(j, &mos.terminals, &stamp, ac);
+                        if let Some(gate) = gate.as_ref().filter(|_| axis == "vth0") {
+                            gate.partial("vto", bias, &mut stamp);
                             parts.device_stamp(j, &gate.nodes, &stamp, ac);
                         }
                     }
@@ -1143,10 +1170,20 @@ impl Circuit {
         self.sens_output(output)
     }
 
+    /// Check device support for small-signal derivatives. Mismatch callers
+    /// that use ordinary sweeps for some draws must apply this check too.
+    pub fn check_ac_sensitivity_devices(&self) -> Result<()> {
+        for device in &self.core.devices {
+            device.0.check_ac_sensitivity()?;
+        }
+        Ok(())
+    }
+
     // A full table must not silently omit unsupported device parameters.
     // Mismatch validates its explicit axes separately and still uses every
     // fixed device's Jacobian and bias dependence.
     pub(super) fn check_full_sensitivity(&self) -> Result<()> {
+        self.reject_osdi_delay()?;
         for device in &self.core.devices {
             device.0.check_sensitivity()?;
         }
@@ -1167,6 +1204,15 @@ impl Circuit {
     // Factor the unlimited, full-strength DC stamp at the settled switch state.
     // A linear circuit uses these same factors for its forward solve.
     fn dc_adjoint(&mut self, output: Pair, backend: &Backend) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.dc_adjoint_with(output, backend, dc_solve)
+    }
+
+    fn dc_adjoint_with(
+        &mut self,
+        output: Pair,
+        backend: &Backend,
+        solve: impl FnOnce(&Matrix, &[f64], Option<Vec<f64>>, Vec<f64>) -> Result<(Vec<f64>, Vec<f64>)>,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let lambda = self.sens_selector(output)?;
         let bias = if self.traits().nonlinear() || !self.switches.is_empty() {
             Some(
@@ -1190,7 +1236,7 @@ impl Circuit {
         if let Some(e) = w.native_error.take() {
             return Err(e);
         }
-        let result = dc_solve(&w.matrix, &w.rhs, bias, lambda);
+        let result = solve(&w.matrix, &w.rhs, bias, lambda);
         drop(w);
         result.map_err(|e| {
             let cause = self.diagnose_dc_failure(0., DcTerms::CLEAN, e);
@@ -1250,8 +1296,8 @@ impl Circuit {
         output: Pair,
         backend: &Backend,
     ) -> Result<SensitivityTable> {
-        self.check_full_sensitivity()?;
         let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
+        self.check_full_sensitivity()?;
         let result = self.ac_experiments(
             frequencies,
             backend,
@@ -1289,6 +1335,7 @@ impl Circuit {
     }
 
     fn ac_experiment(&self, output: Pair, rhs: Vec<Z>) -> Result<AcExperiment> {
+        self.check_ac_sensitivity_devices()?;
         let selector = self
             .sens_selector(output)?
             .into_iter()
@@ -1375,6 +1422,23 @@ impl Circuit {
     // models instead difference each bias coordinate and contract with x.
     fn sens_bias_dual(&self, bias: &[f64], dc: &GpLu, x: &[Z], h: &[Z], hz: f64) -> Result<Vec<Z>> {
         let mut gradient = vec![Z::default(); bias.len()];
+        self.ac_bias_gradient(bias, x, h, hz, &mut gradient)?;
+        let mut re = gradient.iter().map(|z| z.re).collect::<Vec<_>>();
+        let mut im = gradient.iter().map(|z| z.im).collect::<Vec<_>>();
+        let mut work = vec![0.; bias.len()];
+        dc.solve_transpose(&mut re, &mut work);
+        dc.solve_transpose(&mut im, &mut work);
+        Ok(re.into_iter().zip(im).map(|(r, i)| Z::new(r, i)).collect())
+    }
+
+    fn ac_bias_gradient(
+        &self,
+        bias: &[f64],
+        x: &[Z],
+        h: &[Z],
+        hz: f64,
+        gradient: &mut [Z],
+    ) -> Result<()> {
         let pair = |gradient: &mut [Z], p: Node, n: Node, curvature: Z| {
             if curvature == Z::default() {
                 return;
@@ -1397,7 +1461,7 @@ impl Circuit {
             let v = voltage(bias, d.p) - voltage(bias, d.n);
             let curvature =
                 crate::device::junction_curvature(v, d.unit_isat, d.vt, d.breakdown, d.level_one);
-            pair(&mut gradient, d.p, d.n, Z::new(d.copies * curvature, 0.));
+            pair(gradient, d.p, d.n, Z::new(d.copies * curvature, 0.));
         }
 
         // Normalize and difference each device before scattering. An unrelated
@@ -1603,12 +1667,36 @@ impl Circuit {
                 continue;
             }
             let nodes = dev.nodes();
+            let local: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
+            let mut partial = crate::LocalStamp::default();
+            if dev.ac_jacobian_partial(&local, 0, &mut partial) {
+                for (i, &node) in nodes.iter().enumerate() {
+                    if node == GROUND {
+                        continue;
+                    }
+                    if i != 0 && !dev.ac_jacobian_partial(&local, i, &mut partial) {
+                        return Err(error("incomplete AC bias derivative"));
+                    }
+                    for (r, &row) in nodes.iter().enumerate() {
+                        let adj = value(h, self.residual_row(row));
+                        for (k, &col) in nodes.iter().enumerate() {
+                            let j = r * nodes.len() + k;
+                            gradient[node.0] -= adj
+                                * value(x, col)
+                                * Z::new(partial.jf[j], reactive(hz, partial.jq[j]));
+                        }
+                    }
+                }
+                continue;
+            }
             if dev.behavioral_source().is_some() {
                 // Differencing a rounded Jacobian loses weak curvature
                 // completely when a large linear term shares the column.
-                let local: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
                 if let Some(hessian) = dev.behavioral_hessian(&local) {
-                    let dual = difference(h, (self.residual_row(nodes[0]), self.residual_row(nodes[1])));
+                    let dual = difference(
+                        h,
+                        (self.residual_row(nodes[0]), self.residual_row(nodes[1])),
+                    );
                     for (&node, row) in nodes.iter().zip(hessian.chunks_exact(nodes.len())) {
                         if node != GROUND {
                             for (&other, &d) in nodes.iter().zip(row) {
@@ -1623,7 +1711,7 @@ impl Circuit {
                 if !dev.has_nonlinear_resist() {
                     let v = voltage(bias, p) - voltage(bias, n);
                     if let Some(dc) = dev.ac_charge_curvature(v) {
-                        pair(&mut gradient, p, n, Z::new(0., reactive(hz, dc)));
+                        pair(gradient, p, n, Z::new(0., reactive(hz, dc)));
                         continue;
                     }
                 }
@@ -1631,7 +1719,7 @@ impl Circuit {
             let n = nodes.len();
             let entries: Vec<_> = (0..n).flat_map(|r| (0..n).map(move |c| (r, c))).collect();
             accumulate(
-                &mut gradient,
+                gradient,
                 nodes,
                 &entries,
                 dev.ac_charge_integrable(),
@@ -1672,7 +1760,7 @@ impl Circuit {
                     .collect();
                 let history = super::osdi::needs_snapshot(arena).then(|| arena.snapshot());
                 let result = accumulate(
-                    &mut gradient,
+                    gradient,
                     &nodes,
                     &entries,
                     true,
@@ -1693,12 +1781,7 @@ impl Circuit {
                 result?;
             }
         }
-        let mut re = gradient.iter().map(|z| z.re).collect::<Vec<_>>();
-        let mut im = gradient.iter().map(|z| z.im).collect::<Vec<_>>();
-        let mut work = vec![0.; bias.len()];
-        dc.solve_transpose(&mut re, &mut work);
-        dc.solve_transpose(&mut im, &mut work);
-        Ok(re.into_iter().zip(im).map(|(r, i)| Z::new(r, i)).collect())
+        Ok(())
     }
 }
 

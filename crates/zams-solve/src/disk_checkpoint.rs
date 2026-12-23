@@ -154,6 +154,9 @@ impl Simulator {
         }
         w.float(c.next_h);
         w.float(c.previous_error);
+        if self.config.sqrt2_ladder() {
+            w.word(c.ladder_dwell.into());
+        }
         w.floats(&c.delta);
         for &a in c.alternating.iter() {
             w.word(a as u64);
@@ -476,6 +479,12 @@ impl Simulator {
         }
         c.next_h = r.float()?;
         c.previous_error = r.float()?;
+        if self.config.sqrt2_ladder() {
+            c.ladder_dwell = match r.word()? {
+                n @ 0..=2 => n as u8,
+                _ => return Err(invalid()),
+            };
+        }
         c.delta = r.floats(n)?;
         c.alternating = (0..n).map(|_| r.size()).collect::<Result<_>>()?;
         c.damp = r.size()?;

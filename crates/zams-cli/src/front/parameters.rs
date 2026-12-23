@@ -226,7 +226,12 @@ pub(super) fn needs_expansion(lines: &[SpiceLine]) -> bool {
             }
         } else if cmd.eq_ignore_ascii_case(".param") {
             if let Ok(defs) = param_defs(args) {
-                scopes.last_mut().unwrap().extend(defs);
+                let scope = scopes.last_mut().unwrap();
+                if scope.is_empty() {
+                    *scope = defs;
+                } else {
+                    scope.extend(defs);
+                }
             }
         }
     }
@@ -238,7 +243,7 @@ pub(super) fn needs_expansion(lines: &[SpiceLine]) -> bool {
 pub(super) fn check_cycles(defs: &Defs, overrides: &Env) -> Result<()> {
     dependency_order(
         defs,
-        defs.keys().filter(|k| !overrides.contains_key(*k)),
+        defs.iter().filter(|(k, _)| !overrides.contains_key(*k)),
         |_, rhs| Ok(Expr::parse_with_seed(rhs, Some(DrawKey::default())).ok()),
         |key| Ok(overrides.get(key).copied()),
         &mut None,
@@ -251,26 +256,28 @@ pub(super) fn check_cycles(defs: &Defs, overrides: &Env) -> Result<()> {
 // definitions, so a shared dependency never looks like a back edge.
 fn dependency_order<'a>(
     defs: &'a Defs,
-    roots: impl IntoIterator<Item = &'a String>,
+    roots: impl IntoIterator<Item = (&'a String, &'a String)>,
     mut parse: impl FnMut(&str, &str) -> Result<Option<Expr>>,
     mut binding: impl FnMut(&str) -> Result<Option<f64>>,
     failed: &mut Option<&'a str>,
 ) -> Result<Vec<(&'a str, Expr)>> {
     enum Work<'a> {
-        Visit(&'a str),
+        Visit(&'a str, &'a str),
         Finish(&'a str, Expr),
     }
 
     let mut work = Vec::new();
     let mut path = Vec::new();
-    let mut active = BTreeMap::new();
+    // Only the path and work stack determine order. Membership checks
+    // must stay cheap on long chains of aliases.
+    let mut active = HashMap::new();
     let mut done = BTreeSet::new();
     let mut order = Vec::new();
-    for root in roots {
-        work.push(Work::Visit(root));
+    for (root, rhs) in roots {
+        work.push(Work::Visit(root, rhs));
         while let Some(item) = work.pop() {
-            let name = match item {
-                Work::Visit(name) => name,
+            let (name, rhs) = match item {
+                Work::Visit(name, rhs) => (name, rhs),
                 Work::Finish(name, expr) => {
                     path.pop();
                     active.remove(name);
@@ -290,7 +297,25 @@ fn dependency_order<'a>(
                 );
             }
             *failed = Some(name);
-            let Some(mut expr) = parse(name, &defs[name])? else {
+            // An unquoted alias is already a single name. Avoid parsing,
+            // caching and cloning an expression for each link. The parser
+            // treats time specially, even in a constant expression.
+            if identifier(rhs) && !rhs.eq_ignore_ascii_case("time") {
+                active.insert(name, path.len());
+                path.push(name);
+                let key = rhs.to_ascii_lowercase();
+                if let Some(value) = binding(&key)? {
+                    work.push(Work::Finish(name, Expr::Number(value)));
+                } else {
+                    let child = defs.get_key_value(&key);
+                    work.push(Work::Finish(name, Expr::Name(key)));
+                    if let Some((key, rhs)) = child {
+                        work.push(Work::Visit(key, rhs));
+                    }
+                }
+                continue;
+            }
+            let Some(mut expr) = parse(name, rhs)? else {
                 done.insert(name);
                 continue;
             };
@@ -302,8 +327,8 @@ fn dependency_order<'a>(
                     if let Some(x) = binding(key)? {
                         return Ok(Expr::Number(x));
                     }
-                    if let Some((key, _)) = defs.get_key_value(key) {
-                        children.push(Work::Visit(key));
+                    if let Some((key, rhs)) = defs.get_key_value(key) {
+                        children.push(Work::Visit(key, rhs));
                     }
                 }
                 Ok(node.clone())
@@ -326,7 +351,7 @@ pub(super) fn resolve_inner<'a>(
     if let Some(x) = binding(k)?.or_else(|| env.get(k).copied()) {
         return Ok(x);
     }
-    let Some((root, _)) = defs.get_key_value(k) else {
+    let Some(root) = defs.get_key_value(k) else {
         return lookup(env, k);
     };
     let order = dependency_order(

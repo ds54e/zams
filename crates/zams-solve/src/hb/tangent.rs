@@ -125,7 +125,14 @@ impl Tangent {
         let mut grid = PhaseGrid::default();
         let dx = gmres(&pack(&rhs), 1e-14, |v, out| {
             unpack_into(v, dim, &mut x);
-            self.adjoint_spectrum(&x, &self.samples, None, &mut grid, &mut rhs);
+            Self::adjoint_spectrum(
+                self.system.omega,
+                &x,
+                &self.samples,
+                None,
+                &mut grid,
+                &mut rhs,
+            );
             for ((block, weights), terms) in rhs.iter_mut().zip(&x).zip(&self.system.waves) {
                 for &(i, j, gain) in terms {
                     block[j] += gain.conj() * weights[i];
@@ -141,8 +148,8 @@ impl Tangent {
 
     // J* lambda = G^T lambda - C^T lambda_dot. Differentiate before
     // multiplying by the time-varying charge Jacobian.
-    fn adjoint_spectrum(
-        &self,
+    pub(super) fn adjoint_spectrum(
+        omega: f64,
         x: &Spectrum,
         jacobians: &[Jacobian],
         mut scale: Option<&mut [f64]>,
@@ -150,7 +157,7 @@ impl Tangent {
         result: &mut Spectrum,
     ) {
         let n = jacobians.len();
-        let dim = self.blocks.pattern.n;
+        let dim = x[0].len();
         grid.synthesize(x, n, dim);
         let lambda = &grid.states;
         let rate = &mut grid.charge;
@@ -158,9 +165,9 @@ impl Tangent {
         resize_rows(rate, n, dim);
         resize_rows(samples, n, dim);
         // Use the output bands temporarily for the derivative spectrum.
-        time_derivative_into(x, self.system.omega, result);
+        time_derivative_into(x, omega, result);
         synthesize_into(&result[..x.len()], rate, &mut grid.bins.f);
-        let max_rate = self.system.omega * (x.len() - 1) as f64;
+        let max_rate = omega * (x.len() - 1) as f64;
         let mut magnitudes = scale.as_ref().map(|_| vec![[0.; 3]; dim]);
         for (i, (g, c)) in jacobians.iter().enumerate() {
             samples[i].fill(0.);
@@ -207,7 +214,8 @@ impl Tangent {
         let shifted = shifted_harmonics(x, self.shift);
         let mut scale = vec![0.; self.blocks.pattern.n];
         let mut r = vec![vec![Z::default(); scale.len()]; self.check.len() / 2 + 1];
-        self.adjoint_spectrum(
+        Self::adjoint_spectrum(
+            self.system.omega,
             &shifted,
             &self.check,
             Some(&mut scale),

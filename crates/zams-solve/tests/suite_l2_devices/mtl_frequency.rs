@@ -442,11 +442,8 @@ fn mtl_cards_in_both_spice_readers() -> Result<()> {
         let drive = 1. / (110. - 4. / 114.);
         assert!((op[c.node("y").unwrap().0] + 100. * drive / 114.).abs() < 1e-12);
         let mut sim = Simulator::new(c, Config::default(), vec![], true)?;
-        assert!(sim
-            .advance(1e-10)
-            .unwrap_err()
-            .to_string()
-            .contains("RLGC-NONMODAL"));
+        sim.advance(1e-10)?;
+        assert!((sim.voltage(sim.circuit.node("y").unwrap()) + 100. * drive / 114.).abs() < 1e-10);
     }
     for bad in [
         body.replace("dc22=15p", "dc22=-15p"),
@@ -606,9 +603,12 @@ fn modal_off_diagonal_threshold_is_relative_to_each_coefficient() -> Result<()> 
         line.r[2] = line.r[1];
         let result = line.transient_model(None);
         if allowed {
-            result?;
+            assert!(matches!(result?, zams_solve::passive::RlgcModel::Modal(_)));
         } else {
-            assert!(result.unwrap_err().to_string().contains("RLGC-NONMODAL"));
+            assert!(matches!(
+                result?,
+                zams_solve::passive::RlgcModel::Fitted { .. }
+            ));
         }
     }
     Ok(())

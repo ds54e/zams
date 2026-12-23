@@ -208,24 +208,18 @@ pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
             || (resistor(fields[0]) && source(fields[4])))
 }
 
-// Select the analysis at the initial operating temperature. Device guards
-// must still be evaluated afresh at each scheduled temperature.
-pub(super) fn selected_dc_for_temperature(cards: &Cards, seed: u64) -> Result<Option<SpiceLine>> {
+// Select active cards before lowering a sweep. Keep the order across
+// conditional sections and includes, including repeated analyses.
+pub(super) fn selected_dc(cards: &Cards, seed: u64) -> Result<Vec<SpiceLine>> {
     select_dc(cards, DrawKey::new(seed, 0))
 }
 
-fn select_dc(cards: &Cards, key: DrawKey) -> Result<Option<SpiceLine>> {
-    let sweeps_temp = |cmd: &str, args: &str| {
-        cmd.eq_ignore_ascii_case(".dc")
-            && args
-                .split_whitespace()
-                .any(|s| s.eq_ignore_ascii_case("temp"))
-    };
+fn select_dc(cards: &Cards, key: DrawKey) -> Result<Vec<SpiceLine>> {
     if !cards.lines.iter().any(|line| {
-        let (cmd, args) = split(&line.text);
-        crate::cards::is_include(cmd) || sweeps_temp(cmd, args)
+        let cmd = split(&line.text).0;
+        crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case(".dc")
     }) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut root = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
     root.sourcepath = Some(&cards.preloaded.sourcepath);
@@ -246,20 +240,12 @@ fn select_dc(cards: &Cards, key: DrawKey) -> Result<Option<SpiceLine>> {
     }
     let [selected, _] = grid.select_declarations(&root, key, initial)?.sections;
     let active = Block::read(&mut selected.iter(), None)?;
-    // An include can supply a temperature sweep or a later replacement.
-    // Leave decks containing only ordinary source sweeps alone.
-    if !active.lines.iter().any(|line| {
-        let (cmd, args) = split(&line.text);
-        sweeps_temp(cmd, args)
-    }) {
-        return Ok(None);
-    }
     Ok(active
         .lines
         .into_iter()
-        .rev()
-        .find(|line| split(&line.text).0.eq_ignore_ascii_case(".dc"))
-        .cloned())
+        .filter(|line| split(&line.text).0.eq_ignore_ascii_case(".dc"))
+        .cloned()
+        .collect())
 }
 
 pub(super) struct DcRow<'a> {
@@ -2404,7 +2390,7 @@ impl<'a> Template<'a> {
             if c == ".step" {
                 // Give single axes the same located checks as nested ones.
                 // Keep "why"'s standalone lowered .dc temp on the DC path.
-                specialize |= seen_step || !cards.dc_replaced;
+                specialize |= seen_step || !cards.dc_replaced || cards.dc_resistor.is_some();
                 seen_step = true;
             }
             // Keep simple literal temperatures on the native path. Expressions
@@ -2663,7 +2649,7 @@ impl<'a> Template<'a> {
         // planner and control interpreter consume their own sweep cards.
         let rebuild_axis;
         let outer_axis;
-        let standalone = cards.invocation.command == Some("dc")
+        let standalone = (cards.invocation.command == Some("dc") || cards.scalar_dc)
             && cards.analysis.as_deref() == Some("dc")
             && !cards.dc_replaced;
         // Never preselect a guard that depends on a pending outer sweep
@@ -2682,7 +2668,7 @@ impl<'a> Template<'a> {
                     || split(&l.text).0.eq_ignore_ascii_case(".if")
             })
         {
-            select_dc(cards, seed)?
+            select_dc(cards, seed)?.pop()
         } else {
             let mut depth = 0usize;
             let mut selected = None;
@@ -2705,6 +2691,9 @@ impl<'a> Template<'a> {
             let nested = !list && fields.len() == 8;
             let inner_r = source.starts_with(['r', 'R']);
             let mixed = mixed_dc_axes(&fields);
+            if cards.scalar_dc && nested {
+                return Err(located(&line, "scalar DC measurements require a single sweep axis; use .step for the outer source").into());
+            }
             if inner_r || mixed {
                 let name = if inner_r { source } else { fields[4] };
                 root.dc_resistor = Some(name.to_ascii_lowercase());
@@ -2749,6 +2738,9 @@ impl<'a> Template<'a> {
                 root.changes
                     .retain(|l| !split(&l.text).0.eq_ignore_ascii_case(".dc"));
                 root.dc_replaced = true;
+                if root.dc_source.is_none() {
+                    root.dc_inner = Some(source.to_ascii_lowercase());
+                }
                 if split(&axis).0.eq_ignore_ascii_case("temp") {
                     root.step_parameters.insert("temp".into());
                 }
@@ -3062,6 +3054,32 @@ impl<'a> Template<'a> {
             _ => self.grid().point_count() * self.rows.map_or(1, |r| r.rows.len()),
         }
     }
+    // An inner temperature or resistance grid requires one fresh deck
+    // per sample, but remains one curve for measurements and MC trials.
+    pub(crate) fn dc_curve(&self, point: usize) -> Result<Option<(&str, std::ops::Range<usize>)>> {
+        let (case, local, _) = self.case(point)?;
+        if let Body::Specialized { root, .. } = &case.body {
+            if let Some(axis) = root.dc_inner.as_deref() {
+                let n = case.inner_axis_len(local, axis)?;
+                let start = point - local % n;
+                return Ok(Some((axis, start..start + n)));
+            }
+        }
+        Ok(None)
+    }
+
+    // Schedule one trial per outer point. Each trial owns all bias
+    // samples on its inner DC curve, including repeated LIST entries.
+    pub(crate) fn scalar_points(&self) -> Result<Vec<usize>> {
+        let mut points = Vec::new();
+        let mut i = 0;
+        while i < self.point_count() {
+            points.push(i);
+            i = self.dc_curve(i)?.map_or(i + 1, |(_, range)| range.end);
+        }
+        Ok(points)
+    }
+
     // A rebuilt DC sweep is appended last, so each contiguous run
     // of its coordinates belongs to one outer .step point.
     pub(super) fn inner_axis_len(&self, point: usize, axis: &str) -> Result<usize> {
@@ -3075,10 +3093,22 @@ impl<'a> Template<'a> {
     }
 
     pub fn axes(&self) -> Vec<String> {
+        self.output_axes(false)
+    }
+
+    pub(crate) fn scalar_axes(&self) -> Vec<String> {
+        self.output_axes(true)
+    }
+
+    fn output_axes(&self, scalar: bool) -> Vec<String> {
+        let inner = match &self.body {
+            Body::Specialized { root, .. } if scalar => root.dc_inner.as_ref(),
+            _ => None,
+        };
         match &self.body {
             Body::Alter { cases, .. } => {
                 let mut names = vec![String::from("alter")];
-                for k in cases.iter().flat_map(|(_, case)| case.axes()) {
+                for k in cases.iter().flat_map(|(_, case)| case.output_axes(scalar)) {
                     if !names.contains(&k) {
                         names.push(k);
                     }
@@ -3094,7 +3124,13 @@ impl<'a> Template<'a> {
                     self.rows
                         .into_iter()
                         .flat_map(|r| r.labels())
-                        .chain(self.grid().axes().iter().map(|(k, _)| k))
+                        .chain(
+                            self.grid()
+                                .axes()
+                                .iter()
+                                .map(|(k, _)| k)
+                                .filter(|name| Some(*name) != inner),
+                        )
                         .cloned(),
                 )
                 .collect(),
@@ -3594,7 +3630,6 @@ impl<'a> Template<'a> {
                         .is_some_and(|r| r.flicker != Some(false))
                 }))
         {
-            data.passives.flicker.check()?;
             for e in deck.elements().iter().filter(|e| e.kind == 'q') {
                 if let Some(model) = e.args.first().and_then(|name| deck.models.get(name)) {
                     if model.numeric.iter().any(|(k, x)| k == "kf" && *x != 0.) {
@@ -4402,6 +4437,10 @@ impl Parameters {
     }
 
     fn extend(&mut self, other: Self) {
+        if self.defs.is_empty() && self.origins.is_empty() {
+            *self = other;
+            return;
+        }
         self.origins.extend(other.origins);
         self.defs.extend(other.defs);
     }
@@ -4713,6 +4752,7 @@ struct Block<'a> {
     sourcepath: Option<&'a crate::cards::SourcePath>,
     dc_source: Option<SpiceLine>,
     dc_resistor: Option<String>,
+    dc_inner: Option<String>,
     dc_replaced: bool,
     swaps: Option<views::Swaps>,
     deferred_views: Option<&'a views::Config>,
@@ -7903,6 +7943,24 @@ impl<'a> Expansion<'a> {
         self.rf
             .resistor_nominals
             .append(&mut self.passives.resistor_nominals);
+        for (name, noise) in std::mem::take(&mut self.passives.noise) {
+            if let Some(model) = noise.resolve(
+                self.scale.unwrap_or(1.),
+                self.passives.resistor_offsets_per_side,
+            )? {
+                self.rf.resistor_noise.insert(name, model);
+            }
+        }
+        for (extra, _) in &mut self.extra {
+            if let Extra::Behavior {
+                name,
+                kind: crate::devices::BehaviorKind::Resistance { noise, .. },
+                ..
+            } = extra
+            {
+                *noise = self.rf.resistor_noise.remove(name);
+            }
+        }
         // Geometry binding supplies the resistance only after scale is final.
         if !self.model_resistor_offsets.is_empty() {
             let syntax = self.resistor_syntax();
@@ -8207,7 +8265,10 @@ impl<'a> Expansion<'a> {
             }
             let factor = factor / m / scope.multiplier;
             // A linear extra uses ambient temperature for thermal noise.
-            if dtemp.is_none() && resistance.independent(false) {
+            if dtemp.is_none()
+                && resistance.independent(false)
+                && !self.passives.noise.contains_key(&scope.name(&cmd))
+            {
                 let r = resistance.value(&[], 0.) * factor;
                 if exact_linear_resistance(r) {
                     self.extra.push((
@@ -8229,6 +8290,7 @@ impl<'a> Expansion<'a> {
                 p,
                 n,
                 kind: crate::devices::BehaviorKind::Resistance {
+                    noise: None,
                     kelvin: temp + 273.15,
                 },
                 expr: resistance,
@@ -9958,6 +10020,7 @@ impl<'a> Expansion<'a> {
                 }
                 _ if c.starts_with('y') => {
                     let crate::touchstone::SpiceArgs {
+                        clip,
                         pins,
                         file,
                         multiplier,
@@ -9971,6 +10034,11 @@ impl<'a> Expansion<'a> {
                         .map_err(|e| located(l, e))?;
                     if self.reference {
                         let option = local.map(|m| format!(" m={m:e}")).unwrap_or_default();
+                        let option = if clip {
+                            format!("{option} passivity=clip")
+                        } else {
+                            option
+                        };
                         out.push(rendered(format!(
                             "{c} {} nport file=\"{}\"{option}",
                             pins.join(" "),
@@ -9978,6 +10046,7 @@ impl<'a> Expansion<'a> {
                         )));
                     }
                     self.rf.nports.push(crate::touchstone::Instance {
+                        clip,
                         name: scope.name(&c),
                         multiplier: scope.multiplier * local.unwrap_or(1.),
                         pins: pins.iter().map(|n| scope.node(n, &self.globals)).collect(),
@@ -13648,7 +13717,7 @@ R2 a 0 35 tc1=.003 tc2=.00004",
         }
         let [(
             Extra::Behavior {
-                kind: crate::devices::BehaviorKind::Resistance { kelvin },
+                kind: crate::devices::BehaviorKind::Resistance { kelvin, .. },
                 ..
             },
             _,
@@ -13859,7 +13928,7 @@ Xexact p 0 ppolyf_u_1k r_temp=1 r0=1024 tc=0 m=2",
         let (_, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
         let [(
             Extra::Behavior {
-                kind: crate::devices::BehaviorKind::Resistance { kelvin },
+                kind: crate::devices::BehaviorKind::Resistance { kelvin, .. },
                 expr,
                 ..
             },

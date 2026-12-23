@@ -26,17 +26,18 @@ R1 in out 50
 N1 out 0 delayed
 .tran 0.1n 0.5n
 .ac lin 1 1G 1G
+.xf V(out) lin 1 1G 1G
 .noise V(out) Vdrive lin 1 1G 1G
 .end
 ",
     )
     .unwrap();
     // A native noise declaration still permits qualification and transient use.
-    let run = |analysis: &str| {
+    let run = |analysis: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
+            .args(analysis)
             .args([
-                analysis,
                 "--netlist",
                 "delay.sp",
                 "--osdi",
@@ -47,10 +48,18 @@ N1 out 0 delayed
             .output()
             .unwrap()
     };
-    let transient = run("sim");
+    let transient = run(&["sim"]);
     assert!(transient.status.success(), "{transient:?}");
     for analysis in ["ac", "noise"] {
-        let output = run(analysis);
+        let output = run(&[analysis]);
+        assert!(
+            output.status.success() && !output.stdout.is_empty(),
+            "{analysis}: {output:?}"
+        );
+    }
+    // XF and PZ still require a real, frequency-independent pencil.
+    for analysis in ["--xf", "--pz"] {
+        let output = run(&["ac", analysis]);
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success()

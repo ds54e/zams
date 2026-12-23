@@ -12,11 +12,11 @@ use std::sync::{Arc, Weak};
 #[derive(Debug, Default)]
 pub(super) struct FactorCaches {
     pub(super) sparse: [Option<CachedNewtonLu>; 2],
+    // Bordered factors have their own reload map, not a single CSC.
+    pub(super) partition_lu: Option<Box<CachedNewtonLu>>,
     pub(super) linear_hits: u64,
-    pub(super) refresh_linear: bool,
     pub(super) mutual_key: Option<LinearKey>,
-    pub(super) linear_stamp: Option<Box<LinearStamp>>,
-    alternate: Option<Box<AlternateLu>>,
+    linear: LinearSlots,
     // Promotion survives numeric cache invalidation, separately for jump
     // projection and ordinary Newton matrices.
     pub(super) dense_promoted: [bool; 2],
@@ -43,23 +43,46 @@ impl FactorCaches {
                 self.sparse[0] = None;
             }
         }
+        self.partition_lu = None;
         self.sparse[1] = None;
     }
 
-    pub(super) fn reject_linear_stage(&mut self) {
-        if self.linear_stamp.is_some() || self.mutual_key.is_some() {
-            // Keep the pivot schedule for update_linear, but a rejected
-            // stage cannot certify even a bitwise-identical retry.
-            self.refresh_linear = true;
-            self.drop_linear_factors();
+    pub(super) fn has_linear_stamp(&self) -> bool {
+        self.linear.current().stamp.is_some()
+    }
+
+    pub(super) fn take_linear_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.linear.current_mut().refresh)
+    }
+
+    pub(super) fn reset_failed_linear_trial(&mut self) {
+        if self.linear.current().touched {
+            self.reset_replay_caches();
+        } else {
+            self.sparse[1] = None;
         }
-        self.alternate = None;
+        self.reject_linear_stage();
+    }
+
+    pub(super) fn reject_linear_stage(&mut self) {
+        for slot in self.linear.slots_mut() {
+            if std::mem::take(&mut slot.touched) {
+                // Keep the symbolic schedule, but never certify a rejected RHS.
+                slot.stamp = None;
+                slot.linear = None;
+                slot.refresh = true;
+            }
+        }
+        self.clear_shared_factors();
     }
 
     pub(super) fn drop_linear_factors(&mut self) {
+        self.linear = LinearSlots::default();
+        self.clear_shared_factors();
+    }
+
+    fn clear_shared_factors(&mut self) {
         self.mutual_key = None;
-        self.linear_stamp = None;
-        self.alternate = None;
         self.cached_schur = None;
         self.linear_lu = None;
     }
@@ -285,7 +308,7 @@ impl LinearKey {
 }
 
 #[derive(Debug)]
-pub(super) struct LinearStamp {
+struct LinearStamp {
     key: LinearKey,
     // Flow sampling overwrites the assembly buffer with G. Keep the actual
     // factored matrix for the original strict residual and refinement checks.
@@ -293,9 +316,138 @@ pub(super) struct LinearStamp {
 }
 
 #[derive(Debug, Default)]
-struct AlternateLu {
+struct LinearSlot {
     stamp: Option<Box<LinearStamp>>,
+    // The selected slot lends its LU to sparse[0] for ordinary Newton dispatch.
     lu: Option<CachedNewtonLu>,
+    linear: Option<Box<CachedLinearLu>>,
+    // A key miss requires a numeric update even if G + kC rounds identically.
+    refresh: bool,
+    touched: bool,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct LinearSlots {
+    // LRU first. Scratch also serves the non-sparse paths.
+    protected: Vec<LinearSlot>,
+    scratch: LinearSlot,
+    in_scratch: bool,
+}
+
+impl LinearSlot {
+    fn matches(&self, key: &LinearKey) -> bool {
+        self.stamp.as_ref().is_some_and(|s| s.key.matches(key))
+    }
+}
+
+impl LinearSlots {
+    // Reserve 1 GiB for the rest of the circuit and solver in a 4 GiB run.
+    // A 13M-entry factor needs over 600 MiB at this accounting rate.
+    // Charge even shared structures to each slot. Include the cloned stamp,
+    // CSC maps and scaling, solve work, symbolic indices and numeric fill.
+    const BUDGET: usize = 3 * 1024 * 1024 * 1024;
+
+    fn estimate(a: &Matrix, stats: crate::sparse_lu::LuStats) -> usize {
+        let fill = stats.nnz_l + stats.nnz_u + stats.nnz_off_block;
+        a.frozen_bytes()
+            .saturating_add(a.dim().saturating_mul(512))
+            .saturating_add(a.nnz().saturating_mul(96))
+            .saturating_add(fill.saturating_mul(48))
+    }
+
+    fn current(&self) -> &LinearSlot {
+        if self.in_scratch {
+            &self.scratch
+        } else {
+            self.protected.last().unwrap_or(&self.scratch)
+        }
+    }
+
+    fn current_mut(&mut self) -> &mut LinearSlot {
+        if self.in_scratch {
+            &mut self.scratch
+        } else {
+            self.protected.last_mut().unwrap_or(&mut self.scratch)
+        }
+    }
+
+    fn slots_mut(&mut self) -> impl Iterator<Item = &mut LinearSlot> {
+        self.protected
+            .iter_mut()
+            .chain(std::iter::once(&mut self.scratch))
+    }
+
+    fn admit(&mut self, capacity: usize, bytes: usize) -> bool {
+        // Only sqrt2 adds slots beyond the baseline full/half-step pair.
+        self.current_mut().bytes = bytes;
+        if capacity > 2
+            && self
+                .slots_mut()
+                .map(|s| s.bytes)
+                .fold(0, usize::saturating_add)
+                > Self::BUDGET
+        {
+            self.current_mut().bytes = 0;
+            return false;
+        }
+        true
+    }
+
+    fn select<T>(
+        &mut self,
+        key: &LinearKey,
+        capacity: usize,
+        landing: bool,
+        active: &mut Option<T>,
+        factor: fn(&mut LinearSlot) -> &mut Option<T>,
+    ) {
+        if !landing && !self.in_scratch && self.protected.is_empty() {
+            // The first stage can inherit a compact symbolic plan on replay.
+            self.protected.push(LinearSlot::default());
+        }
+        if landing == self.in_scratch && self.current().matches(key) {
+            return;
+        }
+        *factor(self.current_mut()) = active.take();
+        self.in_scratch = landing;
+        if !landing {
+            let count = self.protected.len();
+            if let Some(i) = self.protected.iter().position(|slot| slot.matches(key)) {
+                self.protected[i..].rotate_left(1);
+            } else if let Some(i) = self.protected.iter().position(|s| s.stamp.is_none()) {
+                self.protected[i..].rotate_left(1);
+            } else {
+                // Reserve one slot for landings. Never evict a protected
+                // entry to make room for a one-off breakpoint coefficient.
+                let bytes = self
+                    .protected
+                    .iter()
+                    .map(|slot| slot.bytes)
+                    .max()
+                    .unwrap_or(0);
+                if count < capacity
+                    && (capacity <= 2 || bytes.saturating_mul(count + 2) <= Self::BUDGET)
+                {
+                    self.protected.push(LinearSlot::default());
+                } else {
+                    self.protected.rotate_left(1);
+                }
+            }
+        }
+        *active = factor(self.current_mut()).take();
+    }
+}
+
+impl Circuit {
+    pub(crate) fn begin_linear_trial(&mut self, landing: bool) {
+        self.linear_landing = landing;
+        if self.is_purely_linear_for_lu_reuse() {
+            for slot in self.workspace.lock().unwrap().sparse.linear.slots_mut() {
+                slot.touched = false;
+            }
+        }
+    }
 }
 
 impl Workspace {
@@ -311,49 +463,85 @@ impl Workspace {
             _ => None,
         };
         let Some(key) = key else {
-            cache.linear_stamp = None;
-            cache.alternate = None;
+            cache.linear = LinearSlots::default();
             return None;
         };
-        if !circuit.alternating_linear_stages {
-            cache.alternate = None;
-        }
-        if let Some(old) = &cache.linear_stamp {
-            if !old.key.same_system(&key) {
-                cache.reject_linear_stage();
-            } else if old.key.k != key.k
-                && circuit.alternating_linear_stages
-                && sparse_plan(plan, &old.matrix)
-            {
-                // Keep both full and half step LUs, including their separate
-                // pivot histories. On a miss refactor the older of the two.
-                let other = cache.alternate.get_or_insert_with(Default::default);
-                std::mem::swap(&mut other.stamp, &mut cache.linear_stamp);
-                std::mem::swap(&mut other.lu, &mut cache.sparse[0]);
-            }
-        }
+        // Partitioned factors have their own storage budget. Retain the
+        // full/half-step pair without allocating extra ladder or landing LUs.
+        let partition = crate::linear::partition_candidate(plan, &self.matrix);
+        let capacity = if partition {
+            circuit.linear_capacity.min(2)
+        } else {
+            circuit.linear_capacity
+        };
         if cache
-            .linear_stamp
+            .linear
+            .current()
+            .stamp
             .as_ref()
-            .is_some_and(|s| !s.key.matches(&key))
+            .is_some_and(|s| !s.key.same_system(&key))
+            || cache.linear.protected.len() > capacity
         {
-            cache.linear_stamp = None;
+            cache.drop_linear_factors();
+        }
+        if partition {
+            cache
+                .linear
+                .select(&key, capacity, false, &mut cache.linear_lu, |s| {
+                    &mut s.linear
+                });
+        } else if sparse_plan(plan, &self.matrix) && !circuit.traits().nonlinear() {
+            cache.linear.select(
+                &key,
+                capacity,
+                circuit.linear_landing,
+                &mut cache.sparse[0],
+                |s| &mut s.lu,
+            );
+        }
+        let slot = cache.linear.current_mut();
+        slot.touched = true;
+        if !slot.matches(&key) {
+            slot.stamp = None;
+            // A different k can round to the same G + kC. Still require
+            // a numeric update before it can become a certified slot.
+            slot.refresh = true;
         }
         Some(key)
     }
 
-    pub(super) fn remember_linear_stage(&mut self, key: LinearKey, eq: Equation) {
+    pub(super) fn remember_linear_stage(&mut self, key: LinearKey, eq: Equation, capacity: usize) {
         let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
         // Never promote an RHS-dependent retry or a value-dispatched star.
         let stored = match &key.backend {
             Backend::Schur { .. } => self.sparse.cached_schur.is_some(),
             plan if sparse_plan(plan, a) => {
-                !super::requires_numeric_dispatch(plan, a) && self.sparse.sparse[0].is_some()
+                if super::requires_numeric_dispatch(plan, a) {
+                    return;
+                }
+                let Some(factor) = self.sparse.sparse[0]
+                    .as_mut()
+                    .and_then(|lu| lu.factorization.sparse_numeric())
+                else {
+                    return;
+                };
+                let bytes = LinearSlots::estimate(a, factor.stats());
+                // Recheck actual fill after rematching before cloning the stamp.
+                if !self.sparse.linear.admit(capacity, bytes) {
+                    self.sparse.sparse[0] = None;
+                    return;
+                }
+                // Tied maxima can prevent partial updates at a different k.
+                // The completed LU is valid for any RHS at this exact key.
+                factor.certify_column_maxima();
+                true
             }
             _ => self.floating.is_none() && self.sparse.linear_lu.is_some(),
         };
         if stored {
-            self.sparse.linear_stamp = Some(Box::new(LinearStamp {
+            let slot = self.sparse.linear.current_mut();
+            slot.refresh = false;
+            slot.stamp = Some(Box::new(LinearStamp {
                 key,
                 matrix: a.clone(),
             }));
@@ -379,24 +567,17 @@ impl Workspace {
         }
         let assembly = start.elapsed();
         let cache = &mut self.sparse;
-        let stamp = cache.linear_stamp.as_ref()?;
+        let stamp = cache.linear.current().stamp.as_ref()?;
         let a = &stamp.matrix;
+        let factor = match &stamp.key.backend {
+            Backend::Schur { .. } => &mut cache.cached_schur.as_mut()?.factors,
+            plan if sparse_plan(plan, a) => &mut cache.sparse[0].as_mut()?.factorization,
+            _ => &mut cache.linear_lu.as_mut()?.lu.factorization,
+        };
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        let solved = match &stamp.key.backend {
-            Backend::Schur { .. } => cache.cached_schur.as_mut()?.factors.solve(a, &self.rhs),
-            plan if sparse_plan(plan, a) => cache.sparse[0].as_mut()?.factorization.solve_into(
-                a,
-                &self.rhs,
-                self.newton_scratch.take_iterate(),
-            ),
-            _ => cache
-                .linear_lu
-                .as_mut()?
-                .lu
-                .factorization
-                .solve_checked_into(a, &self.rhs, self.newton_scratch.take_iterate()),
-        };
+        // Leave any fresh factorization (including a sparse retry) to ordinary dispatch.
+        let solved = factor.solve_checked_into(a, &self.rhs, self.newton_scratch.take_iterate());
         self.timing.lu_solve_time += start.elapsed();
         let Ok((x, mut metrics)) = solved else {
             // Restamp for ordinary fallback dispatch and failure diagnostics.
@@ -422,13 +603,180 @@ impl Workspace {
 }
 
 fn sparse_plan(plan: &Backend, a: &Matrix) -> bool {
-    matches!(plan, Backend::Sparse) || (matches!(plan, Backend::Auto) && a.dim() > DENSE_MAX)
+    matches!(plan, Backend::Sparse)
+        || (matches!(plan, Backend::Auto)
+            && a.dim() > DENSE_MAX
+            && !crate::linear::partition_candidate(plan, a))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, GROUND};
+
+    #[test]
+    fn linear_budget_only_limits_multi_slot_reuse() {
+        let mut slots = LinearSlots::default();
+        let bytes = LinearSlots::BUDGET + 1;
+        assert!(slots.admit(1, bytes));
+        assert!(slots.admit(2, bytes));
+        assert!(!slots.admit(4, bytes));
+    }
+
+    #[test]
+    fn linear_lru_eviction_and_rejection_are_zero_ulp() -> Result<()> {
+        use crate::{Config, Method, Simulator, StepLadder};
+        let circuit =
+            crate::parse_netlist("I1 0 a 1m\nR1 a b 100\nR2 b 0 1k\nC1 a 0 1p\nC2 b 0 2p")?;
+        let mut reference = None;
+        for workers in [1, 12, 20] {
+            for capacity in [1, 2, 4] {
+                let mut sim = Simulator::new(
+                    circuit.worker_clone()?,
+                    Config {
+                        backend: Backend::Sparse,
+                        method: Method::SpiceTrap,
+                        step_ladder: true,
+                        step_ladder_policy: StepLadder::Sqrt2,
+                        osdi_workers: workers,
+                        ..Default::default()
+                    },
+                    vec![],
+                    true,
+                )?;
+                sim.step(1e-9)?;
+                let mark = sim.snapshot()?;
+                let mut disk = Vec::new();
+                sim.save_analog(&mut disk)?;
+                for replay in 0..3 {
+                    match replay {
+                        1 => sim.restore(&mark)?,
+                        2 => sim.restart_analog(&disk[..])?,
+                        _ => {}
+                    }
+                    let c = &mut sim.circuit;
+                    c.linear_capacity = capacity;
+                    let check = |c: &Circuit, k, hit| -> Result<()> {
+                        let before = c.linear_lu_hits();
+                        let run = |c: &Circuit| -> Result<_> {
+                            let (x, _) =
+                                c.stage(1., &[0.; 2], k, &[0.25, -0.5], &Backend::Sparse)?;
+                            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                        };
+                        let mut cold = c.worker_clone()?;
+                        cold.set_osdi_workers(1);
+                        cold.sparse_lu_mode = crate::SparseLuMode::FullFactorPerStage;
+                        let calls = c.sparse_calls();
+                        assert_eq!(run(c)?, run(&cold)?);
+                        assert_eq!(c.sparse_calls() == calls, hit);
+                        assert_eq!(
+                            c.linear_lu_hits() - before,
+                            u64::from(hit),
+                            "k={k} capacity={capacity}"
+                        );
+                        Ok(())
+                    };
+                    let charge_slot = |c: &Circuit, bytes| {
+                        let mut workspace = c.workspace.lock().unwrap();
+                        workspace.sparse.linear.current_mut().bytes = bytes;
+                    };
+                    let [a, b, d] = [1e9, 2e9, 4e9];
+                    for (k, hit) in [(a, false), (b, false), (a, capacity > 1), (d, false)] {
+                        c.begin_linear_trial(false);
+                        check(c, k, hit)?;
+                        if capacity == 2 && k == a {
+                            // Even an oversized full step must leave room for its half step.
+                            charge_slot(c, LinearSlots::BUDGET);
+                        }
+                    }
+                    if replay == 2 {
+                        c.reset_trial_caches(true);
+                    }
+                    c.restore_rejected_trial(&None)?;
+                    c.begin_linear_trial(false);
+                    check(c, a, capacity > 1)?;
+                    // More unique landings than available slots cannot evict A.
+                    for i in 1..=6 {
+                        c.begin_linear_trial(true);
+                        check(c, i as f64 * 8e9, false)?;
+                    }
+                    c.begin_linear_trial(false);
+                    check(c, a, true)?;
+                    check(c, d, false)?;
+                    c.restore_rejected_trial(&None)?;
+                    c.begin_linear_trial(false);
+                    check(c, a, false)?;
+                    if capacity == 4 {
+                        check(c, b, true)?;
+                        // Fill all four slots, refresh A, then evict B.
+                        check(c, d, false)?;
+                        check(c, 8e9, false)?;
+                        check(c, a, true)?;
+                        check(c, 16e9, false)?;
+                        check(c, a, true)?;
+                        check(c, b, false)?;
+                        // Charge two entries at a third of the budget each.
+                        // The remaining third belongs to scratch.
+                        c.reset_replay_caches();
+                        check(c, a, false)?;
+                        charge_slot(c, LinearSlots::BUDGET / 3);
+                        check(c, b, false)?;
+                        check(c, d, false)?;
+                        assert_eq!(c.workspace.lock().unwrap().sparse.linear.protected.len(), 2);
+                        check(c, b, true)?;
+                        check(c, a, false)?;
+                    }
+                    sim.advance(1e-10)?;
+                    assert_eq!(
+                        *reference.get_or_insert(sim.trajectory_hash),
+                        sim.trajectory_hash
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_slots_never_serve_nonlinear_or_near_keys() -> Result<()> {
+        let make = |diode| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            b.resistor(a, GROUND, 1.);
+            b.capacitor(a, GROUND, 1.);
+            if diode {
+                b.diode(a, GROUND, 1e-10, 1.);
+            }
+            let mut c = b.build()?;
+            c.linear_capacity = 4;
+            Ok(c)
+        };
+        let check = |c: &Circuit, k, hit| -> Result<()> {
+            let run = |c: &Circuit| -> Result<_> {
+                let (x, _) = c.stage(1., &[0.], k, &[0.5], &Backend::Sparse)?;
+                Ok(x[0].to_bits())
+            };
+            let before = c.linear_lu_hits();
+            let mut fresh = c.worker_clone()?;
+            fresh.sparse_lu_mode = crate::SparseLuMode::FullFactorPerStage;
+            assert_eq!(run(c)?, run(&fresh)?);
+            assert_eq!(c.linear_lu_hits() - before, u64::from(hit));
+            Ok(())
+        };
+        let mut c = make(false)?;
+        check(&c, 1., false)?;
+        check(&c, 1., true)?;
+        check(&c, 1_f64.next_up(), false)?;
+        check(&c, 1., true)?;
+        Arc::make_mut(&mut c.core).gmin = 1e-8;
+        check(&c, 1., false)?;
+        Arc::make_mut(&mut c.core).temperature += 10.;
+        check(&c, 1., false)?;
+        let diode = make(true)?;
+        assert!(!diode.is_purely_linear_for_lu_reuse());
+        check(&diode, 1., false)?;
+        check(&diode, 1., false)
+    }
 
     #[test]
     fn reset_and_restamp_retire_warm_linear_factors() -> Result<()> {

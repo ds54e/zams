@@ -1,5 +1,7 @@
 use super::{depletion, diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
 use crate::pnjlim;
+#[path = "mos1_derivative.rs"]
+mod derivative;
 
 // ngspice-47 physical constants for MOS1 thermal voltage.
 const K_OVER_Q: f64 = 1.38064852e-23 / 1.6021766208e-19;
@@ -541,6 +543,40 @@ impl MeyerGate {
 }
 
 impl DeviceEval for MeyerGate {
+    fn ac_jacobian_partial(&self, x: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
+        // At DC all three rate unknowns are zero. Only the mixed
+        // voltage/rate derivatives of fraction(V) * rate survive.
+        if self.initial.is_some() || x[4..].iter().any(|&v| v != 0.) {
+            return false;
+        }
+        out.clear(7);
+        let m = &self.model;
+        let sign = m.sign();
+        let vds = sign * (x[0] - x[2]);
+        let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };
+        let (von, body) = m.threshold(sign * (x[3] - x[s]));
+        let u = sign * (x[1] - x[s]) - von;
+        for (i, (_, du, dv)) in [d, s, 3].into_iter().zip(m.meyer_partition(u, vds.abs())) {
+            let k = Self::rate_row(i);
+            for (j, slope) in [
+                (d, dv),
+                (1, du),
+                (s, -dv - (1. + body) * du),
+                (3, body * du),
+            ] {
+                let col = if axis == k {
+                    j
+                } else if axis == j {
+                    k
+                } else {
+                    continue;
+                };
+                out.jf[7 + col] += sign * slope;
+                out.jf[7 * i + col] -= sign * slope;
+            }
+        }
+        true
+    }
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         // Only the UIC startup circuit registers this limiter. A floating
         // source can otherwise alternate between cutoff and inversion.
@@ -646,6 +682,10 @@ fn pair(matrix: &mut [f64], i: usize, j: usize, value: f64) {
 }
 
 impl DeviceEval for Mos1 {
+    fn ac_jacobian_partial(&self, x: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
+        self.ac_partial(x, axis, out);
+        true
+    }
     fn validate_parameters(&self) -> crate::Result<()> {
         if self.xqc != 0.4 && !(self.xqc > 0.5 && self.xqc <= 1.) {
             return Err(crate::error(

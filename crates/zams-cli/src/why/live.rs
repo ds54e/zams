@@ -1,5 +1,5 @@
 //! Run each active analysis with its own source bindings and fresh solver state.
-use super::{inspect, lower_temperature_sweep, report::Report, Flags, Parasitics, Solve};
+use super::{inspect, lower_dc, remove_dc, report::Report, Flags, Parasitics, Solve};
 use crate::{
     cards::Cards,
     deck::{DeckPlan, LoadedDeck, ModelCache},
@@ -44,25 +44,36 @@ pub(super) fn run(
         .map(|s| crate::integer(s))
         .transpose()?
         .unwrap_or(0);
-    let swept_temp = lower_temperature_sweep(cards, seed)?;
+    let sweeps = crate::front::selected_dc(cards, seed)?;
     let mut completed = Vec::new();
-    if let Some(original_len) = swept_temp {
-        let grid = plan(cards, flags, rc.clone())?;
-        if grid.template.axes() != ["temp"] {
-            return Err("this command requires a single deck point".into());
+    if !sweeps.is_empty() {
+        remove_dc(cards);
+        let base = cards.lines.len();
+        for line in sweeps {
+            let axis = lower_dc(cards, line)?;
+            let grid = plan(cards, flags, rc.clone())?;
+            if let Some(axis) = axis {
+                if grid.template.axes() != [axis.as_str()] {
+                    return Err("this command requires a single deck point".into());
+                }
+                for i in 0..grid.template.point_count() {
+                    let value = grid.template.point_parameters(i)?[&axis];
+                    grid.point(i, &cache)
+                        .and_then(|mut deck| inspect(&mut deck, flags, dc, None, report))
+                        .map_err(|e| format!("DC solve at {axis}={value}: {e}"))?;
+                }
+            } else {
+                if grid.template.point_count() != 1 {
+                    return Err("this command requires a single deck point".into());
+                }
+                inspect(&mut grid.point(0, &cache)?, flags, dc, None, report)?;
+            }
+            completed.push("Dc");
+            cards.lines.truncate(base);
+            cards.dc_resistor = None;
         }
-        for i in 0..grid.template.point_count() {
-            let temp = grid.template.point_parameters(i)?["temp"];
-            grid.point(i, &cache)
-                .and_then(|mut deck| inspect(&mut deck, flags, dc, None, report))
-                .map_err(|e| format!("DC solve at temp={temp}: {e}"))?;
-        }
-        completed.push("Dc");
-        // The lowered temperature axis applies only to .dc. Elaborate the
-        // remaining analyses at the original operating temperature.
-        cards.lines.truncate(original_len);
     }
-    if all || swept_temp.is_none() {
+    if all || completed.is_empty() {
         let single = |cards: &Cards| -> Result<LoadedDeck> {
             let mut plan = plan(cards, flags, rc.clone())?;
             // The first pass inventories all active analyses, including UIC.

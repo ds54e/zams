@@ -1,4 +1,4 @@
-use super::{linalg::eigen, PassiveModel};
+use super::{linalg::real_eigen, PassiveModel};
 use crate::{error, Complex64 as C, Result};
 
 pub(super) const GAIN_LIMIT: f64 = 1. + 64. * f64::EPSILON;
@@ -6,6 +6,9 @@ pub(super) const GAIN_LIMIT: f64 = 1. + 64. * f64::EPSILON;
 /// One-sided complex Jacobi SVD. Gershgorin on the final Gram matrix
 /// gives an upper bound even if a cluster did not fully diagonalize.
 pub(crate) fn sigma(h: &[C], n: usize) -> f64 {
+    jacobi(h, n, None)
+}
+fn jacobi(h: &[C], n: usize, mut vectors: Option<&mut [Vec<C>]>) -> f64 {
     if h.iter().any(|z| !z.is_finite()) {
         return f64::INFINITY;
     }
@@ -57,6 +60,14 @@ pub(crate) fn sigma(h: &[C], n: usize) -> f64 {
                     *v = x * c - y * s.conj();
                     *w = x * s + y * c;
                 }
+                if let Some(ref mut vectors) = vectors {
+                    let (l, r) = vectors.split_at_mut(j);
+                    for (vx, vy) in l[i].iter_mut().zip(&mut r[0]) {
+                        let (x, y) = (*vx, *vy);
+                        *vx = x * c - y * s.conj();
+                        *vy = x * s + y * c;
+                    }
+                }
                 norm[i] = (norm[i] - t * b).max(0.);
                 norm[j] += t * b;
                 changed = true;
@@ -89,16 +100,231 @@ pub(crate) fn sigma(h: &[C], n: usize) -> f64 {
     scale * bound.sqrt()
 }
 
+const DIRECT_LIMIT: f64 = 1. - 1e-4;
+
+fn eliminate(r: &mut [Vec<f64>], n: usize) -> Result<()> {
+    for k in 0..n {
+        let pivot = (k..n)
+            .max_by(|&i, &j| r[i][k].abs().total_cmp(&r[j][k].abs()))
+            .unwrap();
+        r.swap(k, pivot);
+        let d = r[k][k];
+        if d.abs() < 1e-12 {
+            return Err(error("singular Hamiltonian port block"));
+        }
+        for x in &mut r[k][k..] {
+            *x /= d;
+        }
+        let row = r[k].clone();
+        for (i, v) in r.iter_mut().enumerate() {
+            if i != k {
+                let f = v[k];
+                for (x, y) in v[k..].iter_mut().zip(&row[k..]) {
+                    *x -= f * y;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Track right rotations only when vectors are needed. Columns of H V
+// are sigma_i u_i, including the complete repeated singular subspaces.
+fn triplets(h: &[C], n: usize) -> Vec<(f64, Vec<C>, Vec<C>)> {
+    let mut v = vec![vec![C::default(); n]; n];
+    for (i, col) in v.iter_mut().enumerate() {
+        col[i].re = 1.;
+    }
+    jacobi(h, n, Some(&mut v));
+    v.into_iter()
+        .map(|v| {
+            let mut u: Vec<_> = h
+                .chunks_exact(n)
+                .map(|row| {
+                    row.iter()
+                        .zip(&v)
+                        .fold(C::default(), |s, (&h, &v)| s + h * v)
+                })
+                .collect();
+            let s = u.iter().fold(0_f64, |s, z| s.hypot(z.abs()));
+            if s > 0. {
+                for z in &mut u {
+                    *z = *z * (1. / s);
+                }
+            }
+            (s, u, v)
+        })
+        .collect()
+}
+fn project(h: &mut [C], n: usize, limit: f64) {
+    if sigma(h, n) <= limit {
+        return;
+    }
+    for (s, u, v) in triplets(h, n) {
+        if s > limit {
+            for (i, x) in h.iter_mut().enumerate() {
+                *x -= u[i / n] * v[i % n].conj() * (s - limit);
+            }
+        }
+    }
+}
+/// Project a measured matrix onto the spectral-norm unit ball.
+pub fn clip_scattering(h: &mut [C], n: usize) -> Result<()> {
+    super::scattering_sigma_max(n, h)?;
+    project(h, n, 1.);
+    Ok(())
+}
+
 impl PassiveModel {
-    // Imaginary eigenvalues of the scattering bounded-real Hamiltonian
-    // locate unit-singular-value crossings. For large systems its port
-    // Schur complement is I-H(jw)* H(jw); certify that form directly below.
-    fn hamiltonian_crossings(&self, unit: f64) -> Vec<f64> {
+    fn direct_complex(&self) -> Vec<C> {
+        self.direct.iter().map(|&x| C::new(x, 0.)).collect()
+    }
+    // A unit contact may belong to a smaller singular value when
+    // another channel is already active. Follow its ordered singular
+    // value locally, including for the top branch. The Gershgorin upper
+    // bound used for certification can sit above unity even at a genuine
+    // contact when the two largest singular values nearly coincide.
+    fn refine_contact(&self, unit: f64, w: f64, scale: f64) -> Result<Option<f64>> {
+        let n = self.ports();
+        let spectrum = |h: &[C]| {
+            let mut s: Vec<_> = triplets(h, n).into_iter().map(|t| t.0).collect();
+            s.sort_by(|x, y| y.total_cmp(x));
+            s
+        };
+        let s = spectrum(&self.core(unit * w));
+        let rank = (0..n)
+            .min_by(|&i, &j| (s[i] - 1.).abs().total_cmp(&(s[j] - 1.).abs()))
+            .unwrap();
+        let residual = |gain: f64| -> Result<f64> {
+            if !gain.is_finite() {
+                return Err(error("nonfinite Hamiltonian contact gain"));
+            }
+            Ok(gain - 1.)
+        };
+        let value = |x: f64| residual(spectrum(&self.core(unit * x))[rank]);
+        let f = residual(s[rank])?;
+        let mut below_unit = f < 0.;
+        let ulp = w.next_up() - w;
+        let mut radius = 16. * ulp.max(f64::EPSILON * scale);
+        // Expand in both directions from the eigenvalue, so even two
+        // close crossings on opposite sides of a resonance stay separate.
+        while radius <= 1e-4 * scale {
+            let lo = (w - radius).max(0.);
+            let hi = w + radius;
+            let (left, right) = (value(lo)?, value(hi)?);
+            below_unit &= left < 0. && right < 0.;
+            let slope = (right - left).abs() / (hi - lo);
+            // At a tangency there is no sign change. Only accept a
+            // residual consistent with roundoff at this local slope.
+            if f.abs() <= 64. * f64::EPSILON + 4. * ulp * slope {
+                return Ok(Some(w));
+            }
+            for (mut a, mut b, mut fa, mut fb) in [(lo, w, left, f), (w, hi, f, right)] {
+                if fa == 0. || fb == 0. {
+                    return Ok(Some(if fa == 0. { a } else { b }));
+                }
+                if fa.signum() == fb.signum() {
+                    continue;
+                }
+                for _ in 0..80 {
+                    let mid = a + 0.5 * (b - a);
+                    if mid == a || mid == b {
+                        return Ok(Some(if fa.abs() < fb.abs() { a } else { b }));
+                    }
+                    let fm = value(mid)?;
+                    if fm == 0. {
+                        return Ok(Some(mid));
+                    }
+                    if fm.signum() == fa.signum() {
+                        a = mid;
+                        fa = fm;
+                    } else {
+                        b = mid;
+                        fb = fm;
+                    }
+                }
+                return Err(error("Hamiltonian contact bisection did not converge"));
+            }
+            radius *= 2.;
+        }
+        // A damped high-Q mode can fall inside the axis tolerance even
+        // though its singular value stays below unity throughout the search.
+        if below_unit {
+            return Ok(None);
+        }
+        Err(error(format!(
+            "unresolved Hamiltonian unit contact near {} rad/s",
+            unit * w
+        )))
+    }
+
+    fn confirm(
+        &self,
+        unit: f64,
+        slowest: f64,
+        roots: impl Iterator<Item = f64>,
+    ) -> Result<Vec<f64>> {
+        let mut contacts = roots
+            .filter_map(|w| self.refine_contact(unit, w, w.max(slowest)).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        contacts.sort_by(f64::total_cmp);
+        contacts.dedup_by(|a, b| (*a - *b).abs() <= 8. * f64::EPSILON * a.abs());
+        Ok(contacts.into_iter().map(|w| w / (1. + w)).collect())
+    }
+    fn hamiltonian_crossings(&self, unit: f64) -> Result<Vec<f64>> {
+        self.crossings_with_budget(unit, 128)
+    }
+
+    pub(super) fn crossings_with_budget(&self, unit: f64, budget: usize) -> Result<Vec<f64>> {
         let n = self.ports();
         let states = self.pole_count() * n;
-        if states == 0 || states > 24 {
-            return vec![];
+        if states == 0 {
+            return Ok(vec![]);
         }
+        if sigma(&self.direct_complex(), n) > DIRECT_LIMIT + 1e-12 {
+            return Err(error("Hamiltonian feedthrough lacks margin"));
+        }
+        // Independent ports form an exact block permutation of P. Avoid
+        // mixing repeated eigenvalues from unrelated blocks in the QR sweep.
+        if n > 1
+            && (0..n * n).all(|k| {
+                k / n == k % n
+                    || (self.direct[k] == 0.
+                        && self.modes.iter().all(|m| m.residue[k] == C::default()))
+            })
+        {
+            let mut roots = vec![];
+            for k in (0..n * n).step_by(n + 1) {
+                let scalar = Self::validated(
+                    vec![0.],
+                    vec![self.direct[k]],
+                    self.modes
+                        .iter()
+                        .map(|m| super::Mode {
+                            pole: m.pole,
+                            residue: vec![m.residue[k]],
+                        })
+                        .collect(),
+                    None,
+                )?;
+                roots.extend(scalar.crossings_with_budget(unit, budget)?);
+            }
+            roots.sort_by(f64::total_cmp);
+            return Ok(roots);
+        }
+        // Allow sqrt(eps) splitting at tangencies on the root's own
+        // scale. Near DC use the slowest pole, in the same units as w.
+        let slowest = self
+            .modes
+            .iter()
+            .map(|m| m.pole.abs() / unit)
+            .fold(f64::INFINITY, f64::min);
+        let axis_tol = 8. * f64::EPSILON.sqrt();
+        let reciprocal = (0..n * n).all(|k| {
+            let j = k % n * n + k / n;
+            self.direct[k] == self.direct[j]
+                && self.modes.iter().all(|m| m.residue[k] == m.residue[j])
+        });
         let mut a = vec![vec![0.; states]; states];
         let mut b = vec![vec![0.; n]; states];
         let mut c = vec![vec![0.; states]; n];
@@ -125,9 +351,47 @@ impl PassiveModel {
                 offset += 1 + usize::from(pair);
             }
         }
-        // Eliminate u from u = B' z + D'(Cx + Du), using pivoted
-        // elimination on the port block. Feedthrough at unity is handled by
-        // the interval test, which is regular at infinity.
+        if reciprocal {
+            let factor = |shift: f64| -> Result<Vec<Vec<f64>>> {
+                let mut r = vec![vec![0.; n + states]; n];
+                for (i, row) in r.iter_mut().enumerate() {
+                    row[..n].copy_from_slice(&self.direct[i * n..(i + 1) * n]);
+                    row[i] += shift;
+                    row[n..].copy_from_slice(&c[i]);
+                }
+                eliminate(&mut r, n)?;
+                let mut out = a.clone();
+                for (row, weights) in out.iter_mut().zip(&b) {
+                    for (j, &w) in weights.iter().enumerate().filter(|(_, w)| **w != 0.) {
+                        for (x, y) in row.iter_mut().zip(&r[j][n..]) {
+                            *x -= w * y;
+                        }
+                    }
+                }
+                Ok(out)
+            };
+            let left = factor(-1.)?;
+            let right = factor(1.)?;
+            let mut product = vec![vec![0.; states]; states];
+            for (row, weights) in product.iter_mut().zip(left) {
+                for (w, r) in weights.into_iter().zip(&right).filter(|(w, _)| *w != 0.) {
+                    for (x, y) in row.iter_mut().zip(r) {
+                        *x += w * y;
+                    }
+                }
+            }
+            let roots = real_eigen(product, budget)?;
+            return self.confirm(
+                unit,
+                slowest,
+                roots
+                    .into_iter()
+                    .filter(|z| {
+                        z.re <= 0. && z.im.abs() <= axis_tol * z.re.abs().max(slowest * slowest)
+                    })
+                    .map(|z| (-z.re).sqrt()),
+            );
+        }
         let mut r = vec![vec![0.; n + 2 * states]; n];
         for (i, row) in r.iter_mut().enumerate() {
             for (j, v) in row[..n].iter_mut().enumerate() {
@@ -141,29 +405,8 @@ impl PassiveModel {
                 row[n + states + k] = b[k][i];
             }
         }
-        for k in 0..n {
-            let pivot = (k..n)
-                .max_by(|&i, &j| r[i][k].abs().total_cmp(&r[j][k].abs()))
-                .unwrap();
-            r.swap(k, pivot);
-            let d = r[k][k];
-            if d.abs() < 1e-10 {
-                return vec![];
-            }
-            for x in &mut r[k][k..] {
-                *x /= d;
-            }
-            let row = r[k].clone();
-            for (i, v) in r.iter_mut().enumerate() {
-                if i != k {
-                    let f = v[k];
-                    for (x, &y) in v[k..].iter_mut().zip(&row[k..]) {
-                        *x -= f * y;
-                    }
-                }
-            }
-        }
-        let mut ham = vec![vec![C::default(); 2 * states]; 2 * states];
+        eliminate(&mut r, n)?;
+        let mut ham = vec![vec![0.; 2 * states]; 2 * states];
         for j in 0..2 * states {
             let y: Vec<_> = (0..n)
                 .map(|i| {
@@ -174,18 +417,45 @@ impl PassiveModel {
                 })
                 .collect();
             for i in 0..states {
-                ham[i][j].re = if j < states { a[i][j] } else { 0. }
+                ham[i][j] = if j < states { a[i][j] } else { 0. }
                     + (0..n).map(|k| b[i][k] * r[k][n + j]).sum::<f64>();
-                ham[i + states][j].re = if j >= states { -a[j - states][i] } else { 0. }
+                ham[i + states][j] = if j >= states { -a[j - states][i] } else { 0. }
                     - (0..n).map(|k| c[k][i] * y[k]).sum::<f64>();
             }
         }
-        eigen(ham)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|z| z.im > 0. && z.re.abs() < 1e-7 * (1. + z.im))
-            .map(|z| z.im / (1. + z.im))
-            .collect()
+        // Balance the B B' and C' C blocks by a diagonal similarity.
+        // Narrow modes have tiny B but order-one C. Without balancing,
+        // roundoff in the upper block can exceed the resonance linewidth.
+        let norm = |rows: &[Vec<f64>], start: usize| {
+            rows.iter()
+                .flat_map(|r| &r[start..start + states])
+                .map(|x| x.abs())
+                .fold(0., f64::max)
+        };
+        let upper = norm(&ham[..states], states);
+        let lower = norm(&ham[states..], 0);
+        if upper > 0. && lower > 0. {
+            let scale = lower.sqrt() / upper.sqrt();
+            for row in &mut ham[..states] {
+                for x in &mut row[states..] {
+                    *x *= scale;
+                }
+            }
+            for row in &mut ham[states..] {
+                for x in &mut row[..states] {
+                    *x /= scale;
+                }
+            }
+        }
+        let roots = real_eigen(ham, budget)?;
+        self.confirm(
+            unit,
+            slowest,
+            roots
+                .into_iter()
+                .filter(|z| z.im >= 0. && z.re.abs() <= axis_tol * z.im.max(slowest))
+                .map(|z| z.im),
+        )
     }
 
     // A series-loss line has a nearly lossless even mode near DC. Small
@@ -303,12 +573,17 @@ impl PassiveModel {
     // In verification mode refine right up to unity, including near
     // a lossless DC endpoint. A sampled violation rejects a candidate
     // immediately. Otherwise estimate a conservative gain for rescaling.
-    fn gain_bound(&self, unit: f64, verify: bool) -> Result<f64> {
+    fn gain_bound(&self, unit: f64, verify: bool, peak: &mut f64) -> Result<f64> {
         let n = self.ports();
         let direct: Vec<_> = self.direct.iter().map(|&v| C::new(v, 0.)).collect();
         let at_inf = sigma(&direct, n);
         if !at_inf.is_finite() || !unit.is_finite() {
             return Err(error("unrepresentable passive realization"));
+        }
+        // A polynomial certificate also covers exact all-pass contacts for
+        // which positive chord error would require unbounded subdivision.
+        if verify && super::modal_bound::bounded(self, unit) {
+            return Ok(GAIN_LIMIT);
         }
         let mut upper = at_inf;
         let mut sampled = at_inf;
@@ -334,7 +609,7 @@ impl PassiveModel {
                 cuts.push(w / (1. + w));
             }
             if !verify {
-                cuts.extend(self.hamiltonian_crossings(unit));
+                cuts.extend(self.hamiltonian_crossings(unit)?);
             }
             cuts.sort_by(f64::total_cmp);
             cuts.dedup();
@@ -347,11 +622,19 @@ impl PassiveModel {
             };
             let mut left = value(0.);
             sampled = sampled.max(left);
+            let mut visits = 0;
             for pair in cuts.windows(2) {
                 let right = value(pair[1]);
+                if right > sampled {
+                    *peak = pair[1];
+                }
                 sampled = sampled.max(right);
                 let mut work = vec![(pair[0], pair[1], left, right, 0)];
                 while let Some((lo, hi, vl, vr, depth)) = work.pop() {
+                    visits += 1;
+                    if visits > 100_000 {
+                        return Err(error("unresolved passivity interval bound"));
+                    }
                     if verify && sampled.max(upper) > GAIN_LIMIT {
                         return Ok(sampled.max(upper));
                     }
@@ -383,6 +666,9 @@ impl PassiveModel {
                     } else {
                         let mid = (lo + hi) * 0.5;
                         let vm = value(mid);
+                        if vm > sampled {
+                            *peak = mid;
+                        }
                         sampled = sampled.max(vm);
                         upper = upper.max(vm);
                         work.push((mid, hi, vm, vr, depth + 1));
@@ -420,68 +706,189 @@ impl PassiveModel {
         }
     }
 
-    pub(super) fn enforce(&mut self, fitted_dc: Option<&[f64]>) -> Result<()> {
-        let unit = self.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
-        let upper = self.gain_bound(unit, false)?;
-        if upper <= GAIN_LIMIT {
-            return Ok(());
+    // Real residue coordinates. For a conjugate pair the two derivatives
+    // are a+b and j(a-b). Eliminate D so every update vanishes at DC.
+    fn derivatives(&self, omega: f64) -> Vec<C> {
+        let mut cols = Vec::new();
+        for m in &self.modes {
+            let p = m.pole;
+            let f = |pole: C| {
+                if omega.is_infinite() {
+                    C::default()
+                } else {
+                    C::new(-p.re, 0.) / (C::new(0., omega) - pole)
+                }
+            };
+            if p.im == 0. {
+                cols.push(f(p));
+            } else {
+                cols.push(f(p) + f(p.conj()));
+                cols.push(C::new(0., 1.) * (f(p) - f(p.conj())));
+            }
         }
-        let core_dc = self.core(0.);
-        let dc = match fitted_dc {
-            Some(values) => values.iter().map(|&v| C::new(v, 0.)).collect(),
-            None => core_dc.clone(),
+        cols
+    }
+    fn perturb(&mut self, omega: f64, target: f64) -> Result<()> {
+        let n = self.ports();
+        let dc = self.derivatives(0.);
+        let h = if omega.is_infinite() {
+            self.direct_complex()
+        } else {
+            self.core(omega)
         };
-        let margin = 1. - 64. * f64::EPSILON;
-        let scale = margin / upper;
-        if sigma(&dc, self.ports()) > GAIN_LIMIT {
-            // An active DC sample cannot be preserved.
-            self.scale_core(scale);
-            return Ok(());
+        let mut rows = Vec::new();
+        let mut rhs = Vec::new();
+        for (s, u, v) in triplets(&h, n) {
+            if s <= target {
+                continue;
+            }
+            let mut row = Vec::new();
+            for (b, d) in self.derivatives(omega).iter().zip(&dc) {
+                for x in &u {
+                    for y in &v {
+                        row.push((x.conj() * *y * (*b - *d)).re);
+                    }
+                }
+            }
+            let norm = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm == 0. {
+                return Err(error("singular DC-constrained residue update"));
+            }
+            for x in &mut row {
+                *x /= norm;
+            }
+            rows.push(row);
+            rhs.push((s - target) / norm);
         }
-
-        // Start the low-pass a decade below the slowest pole. At and
-        // above that pole it passes at most 1/10 of the DC correction.
-        // Reserving b of gain reduces the scale by b/upper, increasing
-        // the residual norm by at most b since ||H(0)|| <= upper.
-        // Thus (||dc - scale * H(0)|| + b) / 10 <= b suffices.
-        const RATIO: f64 = 10.;
-        let correction = |core: &[C], alpha: f64| -> Vec<C> {
-            dc.iter()
-                .zip(core)
-                .map(|(d, h)| C::new(d.re - alpha * h.re, 0.))
-                .collect()
-        };
-        let budget = sigma(&correction(&core_dc, scale), self.ports()) / (RATIO - 1.);
-        self.scale_core((margin - budget) / upper);
-
-        // Use the realized residual so cancellation in the fitted
-        // coefficients does not leak through a high-impedance DC load.
-        let residual = correction(&self.core(0.), 1.);
-        if residual.iter().all(|z| z.re == 0.) {
-            return Ok(());
-        }
-        let slowest = self.modes.iter().map(|m| m.pole.abs()).fold(unit, f64::min);
-        let mut rate = slowest / RATIO;
-        self.modes.push(super::Mode {
-            pole: C::new(-rate, 0.),
-            residue: residual,
-        });
-        // Lower the corner until the full-band bound also certifies
-        // the transition back to the original DC matrix.
-        for _ in 0..20 {
-            if rate <= 0. {
+        // Dual NNLS coordinate descent for min ||delta||²/2 subject to
+        // J delta <= -rhs. Maintain delta = -J' lambda incrementally.
+        let mut lambda = vec![0.; rows.len()];
+        let mut delta = vec![0.; dc.len() * n * n];
+        for _ in 0..256 {
+            let mut max_change = 0_f64;
+            for ((row, &r), l) in rows.iter().zip(&rhs).zip(&mut lambda) {
+                let gap = r + row.iter().zip(&delta).map(|(a, b)| a * b).sum::<f64>();
+                let step = gap.max(-*l);
+                *l += step;
+                max_change = max_change.max(step.abs());
+                for (d, a) in delta.iter_mut().zip(row) {
+                    *d -= step * a;
+                }
+            }
+            if max_change < 1e-14 {
                 break;
             }
-            self.modes.last_mut().unwrap().pole.re = -rate;
-            if self.gain_bound(unit, true)? <= GAIN_LIMIT {
+        }
+        let mut cols = delta.chunks_exact(n * n).zip(dc);
+        for m in &mut self.modes {
+            for imag in [false, true] {
+                if imag && m.pole.im == 0. {
+                    continue;
+                }
+                let (col, d) = cols.next().unwrap();
+                for ((r, a), &x) in m.residue.iter_mut().zip(&mut self.direct).zip(col) {
+                    if imag {
+                        r.im += x;
+                    } else {
+                        r.re += x;
+                    }
+                    *a -= d.re * x;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enforce(&mut self, fitted_dc: Option<&[f64]>) -> Result<()> {
+        let unit = self.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
+        let n = self.ports();
+        // Restore the measured DC after cancellation in a multi-pole fit.
+        if let Some(target) = fitted_dc {
+            let actual = self.core(0.);
+            for ((d, &want), got) in self.direct.iter_mut().zip(target).zip(actual) {
+                *d += want - got.re;
+            }
+        }
+        let mut dc = self.core(0.);
+        let original = sigma(&dc, n);
+        if original > GAIN_LIMIT {
+            let old_dc = dc.clone();
+            project(
+                &mut dc,
+                n,
+                if unit == 0. {
+                    1. - 64. * f64::EPSILON
+                } else {
+                    1. - 1e-6
+                },
+            );
+            for ((d, v), old) in self.direct.iter_mut().zip(dc).zip(old_dc) {
+                if unit == 0. {
+                    *d = v.re;
+                } else {
+                    *d += v.re - old.re;
+                }
+            }
+            self.scale = sigma(&self.core(0.), n) / original;
+        }
+        // Static contractions and exactly certified lossless channels need
+        // no Hamiltonian. This preserves ideal throughs and all-pass sections.
+        if unit == 0.
+            || (sigma(&self.direct_complex(), n) > DIRECT_LIMIT
+                && super::modal_bound::bounded(self, unit)
+                && self.gain_bound(unit, true, &mut 0.)? <= GAIN_LIMIT)
+        {
+            return Ok(());
+        }
+        let d = sigma(&self.direct_complex(), n);
+        if d > DIRECT_LIMIT && d <= 1.001 {
+            // Move the small feedthrough correction beyond the fitted
+            // band. Adding the removed part at a fast pole preserves DC.
+            let mut projected = self.direct_complex();
+            project(&mut projected, n, DIRECT_LIMIT - 1e-10);
+            let residue = self
+                .direct
+                .iter_mut()
+                .zip(projected)
+                .map(|(a, b)| {
+                    let r = C::new(*a - b.re, 0.);
+                    *a = b.re;
+                    r
+                })
+                .collect();
+            self.modes.push(super::Mode {
+                pole: C::new(-unit * 1e5, 0.),
+                residue,
+            });
+        }
+        let unit = self.modes.iter().map(|m| m.pole.abs()).fold(unit, f64::max);
+        for _ in 0..40 {
+            let d = sigma(&self.direct_complex(), n);
+            if d > DIRECT_LIMIT {
+                self.scale = self.scale.min(DIRECT_LIMIT / d);
+                self.perturb(f64::INFINITY, DIRECT_LIMIT - 1e-10)?;
+                continue;
+            }
+            let mut peak = 0.;
+            if self.gain_bound(unit, true, &mut peak)? <= GAIN_LIMIT {
                 return Ok(());
             }
-            rate /= RATIO;
+            let upper = self.gain_bound(unit, false, &mut peak)?;
+            self.scale = self.scale.min(1. / upper);
+            if upper <= 1. + 1e-6 {
+                self.scale_core((1. - 64. * f64::EPSILON) / upper);
+                if self.gain_bound(unit, true, &mut peak)? <= GAIN_LIMIT {
+                    return Ok(());
+                }
+            }
+            if peak <= 0. || peak >= 1. {
+                break;
+            }
+            self.perturb(unit * peak / (1. - peak), 1. - 1e-6)?;
         }
         Err(error("unresolved DC-preserving passivity correction"))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +940,23 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_active_contact_is_an_error() {
+        let raw = PassiveModel::validated(
+            vec![0.],
+            vec![0.],
+            vec![Mode {
+                pole: C::new(-1., 0.),
+                residue: vec![C::new(2., 0.)],
+            }],
+            None,
+        )
+        .unwrap();
+        // Gain is strictly above one around w = 1 and below it around w = 2.
+        assert!(raw.refine_contact(1., 1., 1.).is_err());
+        assert_eq!(raw.refine_contact(1., 2., 2.).unwrap(), None);
+    }
+
+    #[test]
     fn bounded_real_hamiltonian_finds_level_crossing() {
         // H_11(s) = 1/4 + 2/(1+s) reaches unit gain at sqrt(65/15).
         let raw = PassiveModel {
@@ -546,9 +970,10 @@ mod tests {
             delay_tap: None,
             through: None,
             rlgc: None,
+            sample_band: None,
         };
         let w = (65.0_f64 / 15.).sqrt();
-        let cuts = raw.hamiltonian_crossings(1.);
+        let cuts = raw.hamiltonian_crossings(1.).unwrap();
         assert!(
             cuts.iter().any(|u| (u - w / (1. + w)).abs() < 1e-11),
             "{cuts:?}"

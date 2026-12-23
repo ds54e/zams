@@ -74,7 +74,7 @@ fn wave_contraction(bound: &[Vec<f64>]) -> bool {
 }
 
 const MAX_DENSE_ORDER: usize = 256;
-const MAX_AUTONOMOUS_OR_WAVE_ORDER: usize = 64;
+const MAX_WAVE_ORDER: usize = 64;
 const MAX_STEP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DENSE_WORK: u128 = 1 << 36;
 
@@ -136,7 +136,7 @@ fn driven_rows(
     let limit = if ports.is_empty() {
         MAX_DENSE_ORDER
     } else {
-        MAX_AUTONOMOUS_OR_WAVE_ORDER
+        MAX_WAVE_ORDER
     };
     if n.max(ports.len()) > limit {
         return Err(error(
@@ -422,47 +422,88 @@ fn autonomous_multipliers(
     sample: &impl Fn(f64) -> Result<Jacobian>,
 ) -> Result<(Z, Vec<Z>)> {
     let n = rows.len();
-    let mut phi = vec![vec![0.; n]; n];
-    for (i, row) in phi.iter_mut().enumerate() {
-        row[i] = 1.;
-    }
+    // Keep sparse charge actions in phase order. Resolve every local
+    // mode before retaining the action, including fast growing modes
+    // that an implicit integrator could otherwise damp.
+    let mut bytes = 0usize;
+    let mut actions = Vec::with_capacity(2 * count);
     let mut scratch = StepScratch::new(dim, n, 0);
-    let mut step =
-        |site: usize, alpha, input: &[Vec<f64>], output: &mut [Vec<f64>]| -> Result<()> {
-            let theta = std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
-            let (g, c) = sample(theta)?;
-            // The initial charge subspace must cover every sampled storage row.
-            if (0..dim)
-                .any(|i| rows.binary_search(&i).is_err() && c.row(i).iter().any(|&(_, v)| v != 0.))
-            {
-                return Err(error("unresolved autonomous Floquet charge subspace"));
-            }
-            scratch.autonomous(&(g, c), rows, alpha)?;
-            check_resolved_step(&scratch.charge, count)?;
-            propagate(&scratch.charge, input, output);
-            Ok(())
-        };
-    let mut history = vec![vec![0.; n]; n];
-    for i in 0..count {
-        step(4 * i + 1, 4. * count as f64 * f0, &phi, &mut history)?;
-        for (h, x) in history.iter_mut().flatten().zip(phi.iter().flatten()) {
-            *h = (8. * *h - 5. * x) / 3.;
+    let mut step = |site: usize, alpha| -> Result<()> {
+        let theta = std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
+        let (g, c) = sample(theta)?;
+        // The initial charge subspace must cover every sampled storage row.
+        if (0..dim)
+            .any(|i| rows.binary_search(&i).is_err() && c.row(i).iter().any(|&(_, v)| v != 0.))
+        {
+            return Err(error("unresolved autonomous Floquet charge subspace"));
         }
-        step(4 * i + 4, 3. * count as f64 * f0, &history, &mut phi)?;
+        scratch.autonomous(&(g, c), rows, alpha)?;
+        check_resolved_step(&scratch.charge, count)?;
+        let mut offsets = vec![0];
+        let mut entries = Vec::new();
+        for row in &scratch.charge {
+            entries.extend(
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.re != 0.)
+                    .map(|(j, v)| (j, v.re)),
+            );
+            offsets.push(entries.len());
+        }
+        bytes += offsets.capacity() * size_of::<usize>()
+            + entries.capacity() * size_of::<(usize, f64)>();
+        if bytes > 256 * 1024 * 1024 {
+            return Err(error("autonomous Floquet refined mesh memory limit"));
+        }
+        actions.push((offsets, entries));
+        Ok(())
+    };
+    for i in 0..count {
+        step(4 * i + 1, 4. * count as f64 * f0)?;
+        step(4 * i + 4, 3. * count as f64 * f0)?;
     }
-    // Keep the original column-oriented input to the autonomous eigensolver.
-    let matrix: Vec<Vec<_>> = (0..n)
-        .map(|j| phi.iter().map(|row| Z::new(row[j], 0.)).collect())
-        .collect();
-    if matrix.iter().flatten().any(|z| !z.is_finite()) {
-        return Err(error("non-finite autonomous Floquet monodromy"));
-    }
-    let mut roots = eigen(matrix)?;
+    let mut history = vec![0.; n];
+    let mut apply = |v: &[f64]| {
+        let mut q = v.to_vec();
+        for (stage, (offsets, entries)) in actions.iter().enumerate() {
+            let product = |i: usize, x: &[f64]| {
+                entries[offsets[i]..offsets[i + 1]]
+                    .iter()
+                    .map(|&(j, a)| a * x[j])
+                    .sum::<f64>()
+            };
+            if stage % 2 == 0 {
+                for (i, h) in history.iter_mut().enumerate() {
+                    *h = (8. * product(i, &q) - 5. * q[i]) / 3.;
+                }
+            } else {
+                for (i, x) in q.iter_mut().enumerate() {
+                    *x = product(i, &history);
+                }
+            }
+        }
+        q
+    };
+    // When all modes fit in the requested eight, applying the map to
+    // coordinate vectors avoids the change of basis and retains the
+    // established column-wise rounding of the full spectrum.
+    let mut roots = if n <= 8 {
+        let mut columns = Vec::with_capacity(n);
+        for j in 0..n {
+            let mut axis = vec![0.; n];
+            axis[j] = 1.;
+            columns.push(apply(&axis).into_iter().map(|x| Z::new(x, 0.)).collect());
+        }
+        eigen(columns)?
+    } else {
+        crate::floquet::leading_multipliers(n, n, 24, |v| Ok(apply(v)))
+            .map_err(|e| error(e.to_string()))?
+    };
     if roots.iter().any(|z| !z.is_finite()) {
         return Err(error("non-finite autonomous Floquet multiplier"));
     }
     let one = Z::new(1., 0.);
-    let neutral = (0..n)
+    let neutral = (0..roots.len())
         .min_by(|&i, &j| (roots[i] - one).abs().total_cmp(&(roots[j] - one).abs()))
         .unwrap();
     let phase = roots.swap_remove(neutral);
@@ -475,11 +516,10 @@ pub(super) fn check_autonomous(
     sample: impl Fn(f64) -> Result<Jacobian>,
 ) -> Result<()> {
     let rows = charge_rows(samples);
-    if rows.is_empty() || rows.len() > MAX_AUTONOMOUS_OR_WAVE_ORDER {
-        return Err(error(
-            "autonomous Floquet charge dimension is empty or exceeds the dense dimension limit",
-        ));
+    if rows.is_empty() {
+        return Err(error("empty autonomous Floquet charge dimension"));
     }
+    batch_size(rows.len(), &samples[0], 1, 1)?;
     let spectrum = |count| autonomous_multipliers(&rows, samples[0].0.dim(), count, f0, &sample);
     let mut count = (samples.len() / 4).max(64);
     let mut previous = spectrum(count)?;
@@ -524,7 +564,7 @@ pub(in crate::circuit) struct Certificate {
 
 // A device can distinguish the sign of zero in a synthesized bias. Match
 // every coefficient bit, including the imaginary parts of zero harmonics.
-fn same_orbit(a: &HarmonicBalance, b: &HarmonicBalance) -> bool {
+pub(super) fn same_orbit(a: &HarmonicBalance, b: &HarmonicBalance) -> bool {
     a.frequency_hz.to_bits() == b.frequency_hz.to_bits()
         && a.harmonics.len() == b.harmonics.len()
         && a.harmonics.iter().zip(&b.harmonics).all(|(x, y)| {
@@ -1043,10 +1083,13 @@ mod tests {
             group: 0,
         }];
         let wave = certify(&samples, &samples, None, 1., &ports, 20, no_refinement).unwrap_err();
-        let auto = check_autonomous(&samples, 1., |_| unreachable!()).unwrap_err();
-        for err in [wave, auto] {
-            assert!(err.to_string().contains("dense dimension limit"), "{err}");
-        }
+        assert!(wave.to_string().contains("dense dimension limit"), "{wave}");
+        let auto = check_autonomous(&samples, 1., |_| Err(error("sampled autonomous pencil")))
+            .unwrap_err();
+        assert!(
+            auto.to_string().contains("sampled autonomous pencil"),
+            "{auto}"
+        );
         Ok(())
     }
 

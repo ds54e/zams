@@ -5,6 +5,7 @@ use crate::{
     quoted, Result,
 };
 use std::{io::Write, path::PathBuf};
+use zams_cli::json_envelope::v1_header;
 use zams_solve::SourceLine;
 
 #[derive(Default)]
@@ -29,10 +30,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         Ok(()) => ("pass", String::new()),
         Err(err) => report.failure(&err.to_string()),
     };
-    writeln!(
-        out,
-        r#"{{"causes":[{causes}],"schema":"zams.why/1","status":"{status}"}}"#
-    )?;
+    let header = v1_header(Some("zams.why/1"), status);
+    writeln!(out, r#"{{{header},"causes":[{causes}]}}"#)?;
     result
 }
 

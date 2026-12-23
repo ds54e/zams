@@ -311,7 +311,10 @@ impl Leading {
     fn multiply(&mut self, value: f64) {
         self.sign *= value.signum();
         self.log_abs += value.abs().ln();
-        self.product = self.product.map(|p| p * value.abs()).filter(|p| p.is_normal());
+        self.product = self
+            .product
+            .map(|p| p * value.abs())
+            .filter(|p| p.is_normal());
     }
 }
 

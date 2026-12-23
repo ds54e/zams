@@ -1,4 +1,4 @@
-//! Contract pins and deterministic malformed-input qualification.
+// Contract pins and deterministic malformed-input qualification.
 use std::{collections::BTreeMap, fs, io, path::Path, process::Command};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

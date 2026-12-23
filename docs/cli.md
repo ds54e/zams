@@ -10,7 +10,7 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.16.0
+  tag=v0.17.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -24,11 +24,11 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
 )
 ```
 
-If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.16.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.16.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
+If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.17.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.17.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
 
 On Apple silicon, look for `zams-<tag>-macos-aarch64.tar.gz` in the release assets. Compare the output of `shasum -a 256` for the archive with its entry in `SHA256SUMS` before extracting `zams`. The native macOS release includes the CLI only.
 
-To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.16.0`.
+To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.17.0`.
 
 ## Do this first
 
@@ -40,7 +40,9 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.16.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+Expect `zams 0.17.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+
+For adaptive transients, `zams sim --step-ladder sqrt2` uses two step sizes per octave. It promotes one level after three consecutive accepted steps with normalized error at most 0.28. The solver still checks each trial against the same error limit and lands on breakpoints. On a fixed linear circuit, including RLC networks and controlled or floating voltage sources, the solver can reuse a cached sparse LU when the realized integration coefficient matches exactly. Select the same policy when restarting a checkpoint. The default follows `--reduced-newton`, and `--step-ladder on` retains eight levels per octave.
 
 ## 18 primary commands
 
@@ -68,6 +70,8 @@ See the [v1.0 compatibility contract](contract-v1.md) and [agent JSON contracts]
 | `--preset mx` | Also SpiceTrap, liberal error control, reltol floor 2.5e-4, TICER reduction at 10 GHz | Recheck crossings and peaks against cx |
 
 With adaptive reduced Newton and no noise, mx scales the step ceiling by six. It enables transient device latency where supported with chord depth 1, except native `bsim4_ecl` uses latency off and depth 2. Explicit flags take precedence. For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
+
+`--reduced-newton` defaults to off with cx and on with ax and mx. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
 ## Output schemas and exits
 

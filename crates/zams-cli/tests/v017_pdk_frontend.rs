@@ -374,19 +374,33 @@ X1 a 0 0 ppolyf_u
         let last = data.lines().last().unwrap().split_once(',').unwrap();
         close(last.0.parse().unwrap(), 5e-9);
         close(last.1.parse().unwrap(), -0.1 / 3620.);
-        for (cmd, directive) in [
-            ("sim", ".options trannoise_fmax=1G"),
-            ("noise", ".noise V(a) V1 lin 1 1k 1k"),
-        ] {
-            let d = Deck::new(&format!("{body}\n{directive}"));
-            let (_, log) = d.run(cmd, kf == "0");
-            if kf != "0" {
-                assert!(
-                    log.contains("test.sp:5:") && log.contains("resistor model kf="),
-                    "{log}"
-                );
-            }
+        let d = Deck::new(&format!("{body}\n.options trannoise_fmax=1G"));
+        let (_, log) = d.run("sim", kf == "0");
+        if kf != "0" {
+            assert!(
+                log.contains("test.sp:5:") && log.contains("resistor model kf="),
+                "{log}"
+            );
         }
+        let loaded = body.replace("X1 a 0", "X1 a b");
+        let d = Deck::new(&format!(
+            "{loaded}\nRload b 0 1k\n.noise V(b) V1 lin 1 1k 1k"
+        ));
+        let csv = d.run("noise", true).0;
+        let output: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let thermal = 4. * 1.380649e-23 * 300.15 * 3620. * 1000. / 4620.;
+        let flicker = kf.parse::<f64>().unwrap() * (0.1_f64 / 4620.).powf(1.79) / 1e3
+            * (2. * 60. * 60. / 1e-12 + 3500. * 3500. / 1e-11)
+            * (1000_f64 / 4620.).powi(2);
+        assert!((output / (thermal + flicker) - 1.).abs() < 1e-12);
     }
 }
 

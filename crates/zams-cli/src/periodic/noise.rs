@@ -35,10 +35,23 @@ pub(crate) fn flicker(
         {
             return Err("flicker PNoise supports totals only (--top-k 0)".into());
         }
-    } else {
+    } else if flags.contains_key("--autonomous") {
         validate_white_models(deck)?;
+    } else {
+        validate_models(deck)?;
     }
     Ok(enabled)
+}
+
+pub(crate) fn use_model_noise(c: &Circuit, flicker: bool) -> bool {
+    if flicker {
+        return true;
+    }
+    if c.has_model_flicker() {
+        eprintln!("warning: white-only periodic noise excludes model 1/f flicker. Use --flicker or flicker=yes to include it.");
+        return true;
+    }
+    false
 }
 
 fn invalid(msg: impl Into<String>) -> AmsError {
@@ -241,6 +254,36 @@ pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
 
 pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
     validate_models(deck)?;
+    for e in deck.elements().iter().filter(|e| e.kind == 'r') {
+        if let Some(model) = deck.rf.resistor_noise.get(&e.name).filter(|m| m.kf != 0.) {
+            return Err(crate::front::located_at(
+                e.location.as_ref(),
+                format!(
+                    "resistor model kf={:e} requires explicit flicker noise selection",
+                    model.kf
+                ),
+            )
+            .into());
+        }
+    }
+    for (extra, location) in &deck.extra {
+        if let Extra::Behavior {
+            kind:
+                crate::devices::BehaviorKind::Resistance {
+                    noise: Some(model), ..
+                },
+            ..
+        } = extra
+        {
+            if model.kf != 0. {
+                return Err(crate::front::located_at(
+                    location.as_ref(),
+                    "behavioral resistor KF requires explicit flicker noise selection",
+                )
+                .into());
+            }
+        }
+    }
     // Circuit::has_diode_flicker is solver-private. Both compact and foundry
     // diodes take KF from the first argument's model after deck expansion.
     for e in deck.elements().iter().filter(|e| e.kind == 'd') {
@@ -250,7 +293,7 @@ pub(crate) fn validate_white_models(deck: &LoadedDeck) -> Result<()> {
             .is_some_and(|m| m.numeric.iter().any(|(k, v)| k == "kf" && *v != 0.))
         {
             return Err(format!(
-                "{}: non-white 1/f diode flicker noise (nonzero KF) is unsupported",
+                "{}: non-white 1/f diode flicker noise (nonzero KF) requires explicit flicker selection",
                 e.name
             )
             .into());
@@ -266,6 +309,9 @@ pub(crate) fn load(
 ) -> Result<Vec<Device>> {
     let kelvin = option(deck, "temp", 27.)? + 273.15;
     let resistor_noise = |name: &str, r: f64| {
+        if deck.rf.resistor_noise.get(name).is_some_and(|m| !m.enabled) {
+            return 0.;
+        }
         let temperature = deck.rf.resistor_kelvin.get(name).copied().unwrap_or(kelvin);
         4. * 1.380649e-23 * temperature / r
     };

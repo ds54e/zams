@@ -1,5 +1,7 @@
 # Zams v1.0 compatibility contract
 
+Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+
 This document defines the public interfaces for the 1.x line. Use
 `zams --version` to identify a build. Select a decoder by the command and
 the format version in its output. The package version, JSON schema, waveform
@@ -80,6 +82,12 @@ fields. For tables, check column names, units and row width against the
 requested analysis. The [schema v1 corpus](../crates/zams-cli/tests/schema_v1/README.md)
 contains per-analysis fixtures.
 
+The shared JSON writer uses `schema_version: "zams.envelope/1"` and a separate
+command `schema` ID. It records `zams_version`, `status` (`PASS`, `FAIL`, `UNKNOWN`,
+`INCONCLUSIVE` or `ERROR`), SI `units`, `provenance` (command, input name and
+SHA-256 when available, threads and deterministic mode) and a `payload` object.
+The existing commands below retain their flat layouts and status vocabularies.
+
 ### Deck and demo results
 
 `zams DECK --json`, `-o report.json` and `zams demo --json` use
@@ -117,8 +125,8 @@ rules and failure responses for compatibility checks, summaries and live solves.
 | `sim --soa` | One monitor object with `schema_version: 1` or an ordered array of such objects. |
 | `check --json` | `schema_version: 1`, boolean `passed`, counts `total`, `failed`, `completed` and ordered `cases`. Each case carries `name`, `status`, `max_abs_error`, `determinism_0_ulp`, `csv_sha256` and `wall_s`. Unavailable evidence can be null. |
 | `compat DECK --json` | `schema_version: 1` with dialect and per-card diagnostics. A `supported` report exits 0 and an `unsupported` report exits 1. |
-| `wave summary FILE.zwf --json` | `schema: zams.wave_summary/1` with axis bounds, point count and signal statistics on success or `error` on failure (exit 1). |
-| `why DECK --live --json` | `schema: zams.why/1` with `status` and ranked `causes`. Only `pass` exits 0. Both `fail` and `refusal` exit 1. |
+| `wave summary FILE.zwf --json` | `schema: zams.wave_summary/1` and `schema_version: 1` with `status: PASS`, axis bounds, point count and signal statistics on success or `status: ERROR` and `error` on failure (exit 1). |
+| `why DECK --live --json` | `schema: zams.why/1` and `schema_version: 1` with `status` and ranked `causes`. Only `pass` exits 0. Both `fail` and `refusal` exit 1. |
 | `pdk doctor --format json` | `schema: zams.pdk_doctor/1` and `schema_version: 1`. Read `ok`, `status` (`pass` or `fail`), `tools` and `pdks`. A full inventory includes `models`, `osdi_dir` and `cache_dir`. Failures include `error` and `hint`. Early failures can omit the inventory. Legacy discovery can return exit 0 with `ok: false`. |
 | `pvt mc --campaign DIR` | `report.json` has `schema: zams.campaign/1` and `schema_version: 1`, with `analysis`, `seed`, `variation`, `runs`, `specs`, ordered `points`, `overall` and `worst_point`. |
 
@@ -190,6 +198,7 @@ without the metadata checksum and `XWF2END!` without any checksums.
 For an external runner, select `--digital-protocol v2` to require V2.
 `auto` allows a V1 fallback during discovery. The runner advertises
 `ZAMS_COSIM_RUNNER_V2` via `--protocol-v2` or its default `--protocol` probe.
+Unknown version banners and contradictory probe replies fail negotiation.
 A dedicated V2 selection uses `--v2`. Exchange frames on stdio, keep logs on
 stderr and flush each line. A protocol error after negotiation fails the run.
 

@@ -20,6 +20,7 @@ pub struct Tline {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line {
     pub spec: Tline,
+    internal: bool,
     pub currents: [Node; 2],
 }
 
@@ -48,6 +49,22 @@ impl CircuitBuilder {
             self.delay_taps.push(tap);
         }
         Ok(tap)
+    }
+
+    // Loss cells mix all arriving modes. Propagating every smooth slope
+    // change through every internal junction creates exponentially many
+    // breakpoints. Limit the step across the cascade in refresh_line_bound instead.
+    // Continue scheduling true discontinuities at their exact arrivals.
+    pub(crate) fn internal_flights(
+        &mut self,
+        stamp: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let start = self.tlines.len();
+        stamp(self)?;
+        for line in &mut self.tlines[start..] {
+            line.internal = true;
+        }
+        Ok(())
     }
 
     /// Connect a differential lossless line and return its two port-current unknowns.
@@ -80,7 +97,11 @@ impl CircuitBuilder {
         for ((p, n), i) in [(p1, n1), (p2, n2)].into_iter().zip(currents) {
             self.stamp_vccs(p, n, i, GROUND, 1.);
         }
-        self.tlines.push(Line { spec, currents });
+        self.tlines.push(Line {
+            spec,
+            currents,
+            internal: false,
+        });
         Ok(currents)
     }
 }
@@ -218,6 +239,7 @@ pub(crate) struct LineHistory {
 
 #[derive(Default)]
 struct Corners {
+    internal: bool,
     current: bool,
     previous_strict: bool,
     // Departure of the accepted scalar launch from its endpoint secant.
@@ -375,10 +397,10 @@ impl LineHistory {
             }
             // Two consecutive secants locate the change at their shared endpoint.
             // At a known corner we can also propagate the end of a ramp immediately.
-            if kink && last.time + td >= t {
+            if !corners.internal && kink && last.time + td >= t {
                 self.schedule(last.time + td, false);
             }
-            if moving && corners.current {
+            if !corners.internal && moving && corners.current {
                 self.schedule(t + td, false);
             }
         }
@@ -470,6 +492,41 @@ impl Circuit {
             .delays()
             .chain(self.channels.iter().filter_map(|c| c.flight_time()))
             .fold(f64::INFINITY, f64::min);
+        // Each linear interpolation adds up to h²/4 of time variance.
+        // Across 33 flights keep the rms spread below 2.3% of a ramp.
+        let bound = if self.core.tlines.iter().any(|line| line.internal) {
+            let ramp = self
+                .core
+                .sources
+                .iter()
+                .map(|(_, _, source)| match source {
+                    Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
+                        // Dense samples of a smooth drive are not separate
+                        // full-scale transitions. Use swing / maximum slew.
+                        let (lo, hi) = points
+                            .iter()
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
+                                (lo.min(v), hi.max(v))
+                            });
+                        let slew = points
+                            .windows(2)
+                            .filter(|p| p[1].0 > p[0].0)
+                            .map(|p| (p[1].1 - p[0].1).abs() / (p[1].0 - p[0].0))
+                            .fold(0., f64::max);
+                        if slew > 0. {
+                            (hi - lo) / slew
+                        } else {
+                            f64::INFINITY
+                        }
+                    }
+                    _ => source.min_edge_time_before(f64::INFINITY),
+                })
+                .filter(|&t| t > 0.)
+                .fold(f64::INFINITY, f64::min);
+            bound.min(ramp / 128.)
+        } else {
+            bound
+        };
         if self.core.line_bound != bound {
             Arc::make_mut(&mut self.core).line_bound = bound;
         }
@@ -578,6 +635,7 @@ impl Circuit {
                 td,
                 self.core.tolerances,
                 Corners {
+                    internal: !tap && self.core.tlines[i].internal,
                     current: !tap && corner,
                     previous_strict: tap && previous_arrival,
                     curvature,

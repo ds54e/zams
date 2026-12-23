@@ -1285,13 +1285,15 @@ impl Declarations {
         pins: &str,
         file: &str,
         multiplier: Option<&str>,
+        clip: bool,
         origin: &zams_solve::SourceLine,
     ) -> Result<String> {
         let tag = self.grid_name("nport");
         self.grid_card = Some(format!(".model {tag} __cli_nport"));
-        self.device = Some(super::Device::Nport(crate::cards::nport_path(
-            file, origin,
-        )?));
+        self.device = Some(super::Device::Nport(
+            crate::cards::nport_path(file, origin)?,
+            clip,
+        ));
         // Native model elaboration combines a local m with the enclosing
         // instance factors, or supplies $mfactor when m is absent.
         let option = multiplier.map(|m| format!(" m={m}")).unwrap_or_default();
@@ -1804,12 +1806,18 @@ impl Declarations {
                     let mut params = Params::read(rest)?;
                     let file = params.raw("file")?;
                     let multiplier = params.contains("m").then(|| params.expr("m")).transpose()?;
+                    let policy = params
+                        .contains("passivity")
+                        .then(|| params.raw("passivity"))
+                        .transpose()?;
+                    let clip = crate::touchstone::clip_policy(policy.as_deref())?;
                     params.finish()?;
                     return spice(self.nport(
                         name,
                         pins,
                         &file,
                         multiplier.as_deref(),
+                        clip,
                         &line.origin,
                     )?);
                 }

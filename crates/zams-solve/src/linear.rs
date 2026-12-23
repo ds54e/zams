@@ -1,4 +1,7 @@
 //! Sparse assembly, pivoted direct solves and bordered block elimination.
+mod partition;
+pub(crate) use partition::partition_candidate;
+mod transpose;
 use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
 use std::cmp::Reverse;
@@ -6,6 +9,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+pub use transpose::{solve_transpose, LinearLu};
 
 pub(crate) const CHUNK_ROWS: usize = 2048;
 pub(crate) const CHUNK_CSC: usize = 4096;
@@ -1032,9 +1036,13 @@ fn check_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
     #[cfg(test)]
     CSC_RANK_CHECKS.set(CSC_RANK_CHECKS.get() + 1);
     let live = live_matrix(a, |s, _| values[slots[s]]);
-    let zero = vec![0.; a.dim()];
-    let refs = restore_reference(&live, &zero, &mut vec![0.; a.dim()]);
-    crate::sparse_lu::verify_blocks(&live, &zero, &zero, &zero, &refs, true, RankPolicy::Strict)
+    check_live_rank(&live)
+}
+
+fn check_live_rank(live: &Matrix) -> Result<()> {
+    let zero = vec![0.; live.dim()];
+    let refs = restore_reference(live, &zero, &mut vec![0.; live.dim()]);
+    crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, RankPolicy::Strict)
 }
 
 // A large global condition estimate is only a warning. Verify the actual
@@ -1980,12 +1988,16 @@ fn project_homogeneous(flat: &FlatRows, map: &[usize], csc: &[f64], b: &[f64], x
 
 impl SparseFactor {
     pub fn analyze(a: &Matrix) -> Result<Self> {
+        Self::analyze_limited(a, usize::MAX)
+    }
+
+    fn analyze_limited(a: &Matrix, limit: usize) -> Result<Self> {
         let slots = SparseSlots::analyze(a, false)?;
         let mut values = vec![0.; a.nnz()];
         for ((_, v), &dst) in a.rows().flatten().zip(&slots.csr_to_csc) {
             values[dst] = *v;
         }
-        let backend = HelixLu::analyze(&slots.pattern, &values, 1)?;
+        let backend = HelixLu::analyze_limited(&slots.pattern, Some(&values), 1, None, limit)?;
         Ok(Self::new(a, slots, backend, values, true))
     }
 
@@ -2083,11 +2095,15 @@ impl SparseFactor {
         self.csc_warning == Some(true)
     }
 
+    pub(crate) fn pivot_warning(&self, full_dim: usize) -> bool {
+        self.backend.rank_warning(full_dim)
+    }
+
     // If |delta S| has row sums bounded by eps * D, the relative
     // perturbation is bounded by eps * ||S^-1 D||_inf. Estimate this
     // as ||D S^-T||_1, independently of the Newton right-hand side.
     pub(crate) fn schur_rank_warning(&mut self, scales: &[f64], full_dim: usize) -> bool {
-        if self.backend.rank_warning(full_dim) {
+        if self.pivot_warning(full_dim) {
             return true;
         }
         // The pivot test and threshold depend on full_dim. Only the
@@ -2121,6 +2137,10 @@ impl SparseFactor {
         self.schur_scales.extend_from_slice(scales);
         self.schur_inverse = Some(estimate);
         estimate.recip() <= schur_warning_threshold(full_dim)
+    }
+
+    pub(crate) fn certify_column_maxima(&mut self) {
+        self.backend.certify_column_maxima(&self.values);
     }
 
     // Only for a numeric factor of this workspace's frozen pattern.
@@ -2617,6 +2637,11 @@ impl SparseFactor {
         self.backend.solve(rhs, work)
     }
 
+    /// Solve Aᵀ x = b in place with the current sparse LU.
+    pub fn solve_transpose(&self, rhs: &mut [f64], work: &mut [f64]) {
+        self.backend.solve_transpose(rhs, work)
+    }
+
     pub(crate) fn set_workers(&mut self, workers: usize) {
         self.backend.set_workers(workers);
     }
@@ -2698,6 +2723,7 @@ impl DirectStar {
 }
 
 enum Lu {
+    Chain(partition::Chain),
     Dense(Dense),
     Sparse(Box<SparseFactor>),
     Star(DirectStar),
@@ -2707,6 +2733,7 @@ impl Lu {
         match self {
             Self::Dense(f) => f.rcond <= rank_threshold(n),
             Self::Sparse(f) => f.backend.rank_warning(n),
+            Self::Chain(_) => false,
             Self::Star(f) => f.pivot.abs() <= schur_warning_threshold(n) * f.rail_scale,
         }
     }
@@ -2721,6 +2748,7 @@ impl Lu {
                 f.backend.rank_warning(full_dim)
                     || f.backend.estimate_kappa_1(&f.values).recip() <= threshold
             }
+            Self::Chain(_) => false,
             Self::Star(f) => f.pivot.abs() <= threshold * f.rail_scale,
         }
     }
@@ -2753,7 +2781,11 @@ impl Lu {
     }
 
     fn sparse(a: &Matrix, workers: usize) -> Result<Self> {
-        let mut factor = SparseFactor::analyze(a)?;
+        Self::sparse_limited(a, workers, usize::MAX)
+    }
+
+    fn sparse_limited(a: &Matrix, workers: usize, limit: usize) -> Result<Self> {
+        let mut factor = SparseFactor::analyze_limited(a, limit)?;
         factor.backend.set_workers(workers);
         // Analysis just assembled this exact CSC stamp for numeric matching.
         factor.backend.factor(&factor.values)?;
@@ -2768,12 +2800,14 @@ impl Lu {
                 }
                 f.solve_scaled(x, false, &mut [0.; DENSE_MAX][..f.n]);
             }
+            Self::Chain(c) => c.solve(x, false),
             Self::Star(f) => f.solve_in_place(x),
             Self::Sparse(f) => f.backend.solve(x, &mut f.work),
         }
     }
     fn nnz(&self) -> usize {
         match self {
+            Self::Chain(c) => c.nnz,
             Self::Star(f) => 3 * f.leaves.len() - 2,
             Self::Dense(f) => f.lu.iter().filter(|&&v| v != 0.).count(),
             Self::Sparse(f) => {
@@ -3427,13 +3461,17 @@ struct Star {
     rail_scale: f64,
 }
 struct Block {
+    reload: partition::Reload,
     ids: Vec<usize>,
     solution: Vec<f64>,
     lu: Lu,
     response: BTreeMap<usize, Vec<f64>>,
+    rank_warning: bool,
     coupling: Vec<(usize, usize, f64)>,
 }
 struct Bordered {
+    plan: Option<partition::Plan>,
+    weak_reference: Option<bool>,
     border: Vec<usize>,
     blocks: Vec<Block>,
     interface: Lu,
@@ -3485,6 +3523,15 @@ impl Factorization {
             ..Default::default()
         };
 
+        if partition_candidate(backend, a) {
+            if let Some(factors) = Self::partitioned(a, workers, &mut m) {
+                return Ok(Self {
+                    factors,
+                    metrics: m,
+                    workers,
+                });
+            }
+        }
         let factors = match backend {
             Backend::Schur {
                 border,
@@ -3752,25 +3799,43 @@ impl Factorization {
                 }
             }
         }
-        let mut loc = vec![None; a.dim()];
+        let mut visited = vec![false; a.dim()];
         let mut groups = Vec::new();
         for i in 0..a.dim() {
-            if boundary[i].is_some() || loc[i].is_some() {
+            if boundary[i].is_some() || visited[i] {
                 continue;
             }
             let mut ids = vec![i];
-            loc[i] = Some((groups.len(), 0));
+            visited[i] = true;
             let mut k = 0;
             while k < ids.len() {
                 for &j in &graph[ids[k]] {
-                    if loc[j].is_none() {
-                        loc[j] = Some((groups.len(), ids.len()));
+                    if !visited[j] {
+                        visited[j] = true;
                         ids.push(j);
                     }
                 }
                 k += 1;
             }
             groups.push(ids);
+        }
+        Self::factor_blocks(a, border, boundary, groups, workers, m, false)
+    }
+
+    fn factor_blocks(
+        a: &Matrix,
+        border: &[usize],
+        boundary: &[Option<usize>],
+        groups: Vec<Vec<usize>>,
+        workers: usize,
+        m: &mut Metrics,
+        automatic: bool,
+    ) -> Result<Factors> {
+        let mut loc = vec![None; a.dim()];
+        for (p, ids) in groups.iter().enumerate() {
+            for (l, &i) in ids.iter().enumerate() {
+                loc[i] = Some((p, l));
+            }
         }
         // A dense response vector per touched interface column can dwarf
         // the original matrix. Estimate its storage before allocating any.
@@ -3780,7 +3845,9 @@ impl Factorization {
         for (p, ids) in groups.iter().enumerate() {
             for &i in ids {
                 for &(j, v) in a.row(i) {
-                    if let Some(k) = boundary[j].filter(|&k| v != 0. && touched[k] != p) {
+                    if let Some(k) =
+                        boundary[j].filter(|&k| (automatic || v != 0.) && touched[k] != p)
+                    {
                         touched[k] = p;
                         interface_cols[p] += 1;
                         response_slots = response_slots.saturating_add(ids.len());
@@ -3794,45 +3861,93 @@ impl Factorization {
         let mut interface_terms = 0usize;
         for (k, &i) in border.iter().enumerate() {
             for &(j, v) in a.row(i) {
-                if let Some((p, _)) = loc[j].filter(|&(p, _)| v != 0. && last_row[p] != k) {
+                if let Some((p, _)) =
+                    loc[j].filter(|&(p, _)| (automatic || v != 0.) && last_row[p] != k)
+                {
                     last_row[p] = k;
                     interface_terms = interface_terms.saturating_add(interface_cols[p]);
                 }
             }
         }
-        if response_slots.max(interface_terms) > a.nnz().saturating_mul(8) {
+        // Include structural zeros in automatic sizing. Cap responses at
+        // 256 MiB and the outer products at two million terms.
+        let over_budget = if automatic {
+            response_slots > 32 * 1024 * 1024 || interface_terms > 2 * 1024 * 1024
+        } else {
+            response_slots.max(interface_terms) > a.nnz().saturating_mul(8)
+        };
+        if over_budget {
             return Err(error("Schur responses exceed sparse storage budget"));
         }
-        let mut blocks: Vec<_> = (0..groups.len()).map(|_| None).collect();
-        m.worker_wait += parallel(&mut blocks, workers, 4, |p, out| {
-            let ids = &groups[p];
-            let mut local = Matrix::new(ids.len());
-            let mut response = BTreeMap::new();
-            for (i, &global) in ids.iter().enumerate() {
-                for &(j, v) in a.row(global) {
-                    if v == 0. {
-                        continue;
-                    }
-                    if let Some(k) = boundary[j] {
-                        response.entry(k).or_insert_with(|| vec![0.; ids.len()])[i] = v;
-                    } else {
-                        local.add(i, loc[j].unwrap().1, v);
-                    }
-                }
-            }
-            let mut lu = Lu::new(&local, false)?;
-            for w in response.values_mut() {
-                lu.solve_in_place(w);
-            }
-            *out = Some(Block {
-                ids: ids.clone(),
-                solution: Vec::new(),
-                lu,
-                response,
-                coupling: vec![],
+        let bytes = partition::interior_bytes(a, border.len(), response_slots);
+        if automatic && bytes < (a.dim() as u64).saturating_mul(32) {
+            return Err(error("partition exceeds storage budget"));
+        }
+        let mut plan = a
+            .flat
+            .as_ref()
+            .filter(|_| automatic)
+            .map(|flat| partition::Plan {
+                offsets: flat.offsets.clone(),
+                interface: Vec::new(),
             });
-            Ok(())
-        })?;
+        let mut blocks: Vec<_> = (0..groups.len()).map(|_| None).collect();
+        m.worker_wait += parallel(
+            &mut blocks,
+            workers,
+            if automatic { 1 } else { 4 },
+            |p, out| {
+                let ids = &groups[p];
+                let mut reload = partition::Reload::default();
+                let mut local = Matrix::new(ids.len());
+                let mut response = BTreeMap::new();
+                for (i, &global) in ids.iter().enumerate() {
+                    for &(j, v) in a.row(global) {
+                        if v == 0. && !automatic {
+                            continue;
+                        }
+                        if let Some(k) = boundary[j] {
+                            response.entry(k).or_insert_with(|| vec![0.; ids.len()])[i] = v;
+                            if plan.is_some() {
+                                reload.input.push((k, i, a.slot(global, j)));
+                            }
+                        } else {
+                            local.rows[i].push((loc[j].unwrap().1, v));
+                        }
+                    }
+                    local.rows[i].sort_unstable_by_key(|e| e.0);
+                }
+                let chain = automatic
+                    .then(|| partition::Chain::factor(&local, a.dim()))
+                    .flatten();
+                let mut lu = if let Some(chain) = chain {
+                    Lu::Chain(chain)
+                } else if automatic {
+                    local.freeze();
+                    let share = bytes / (a.dim() - border.len()) as u64 * ids.len() as u64;
+                    let limit = crate::sparse_lu::storage_slots(share, ids.len(), local.nnz());
+                    Lu::sparse_limited(&local, 1, limit)?
+                } else {
+                    Lu::new(&local, false)?
+                };
+                for w in response.values_mut() {
+                    lu.solve_in_place(w);
+                }
+                if plan.is_some() {
+                    reload.bind(a, ids, &local, &lu);
+                }
+                *out = Some(Block {
+                    reload,
+                    ids: ids.clone(),
+                    rank_warning: lu.schur_warning(a.dim()),
+                    solution: Vec::new(),
+                    lu,
+                    response,
+                    coupling: vec![],
+                });
+                Ok(())
+            },
+        )?;
         let mut blocks: Vec<_> = blocks.into_iter().flatten().collect();
         let mut interface = Matrix::new(border.len());
         // Accumulate absolute contributions before cancellation, in the same
@@ -3846,19 +3961,47 @@ impl Factorization {
                     row_scale[k] += c.abs();
                     col_scale[l] += c.abs();
                     interface.add(k, l, c);
+                    if let Some(plan) = &mut plan {
+                        plan.interface.push((k, l, a.slot(i, j)));
+                    }
                 } else {
                     let (p, l) = loc[j].unwrap();
                     blocks[p].coupling.push((k, l, c));
+                    if plan.is_some() {
+                        blocks[p].reload.coupling.push(a.slot(i, j));
+                    }
                 }
             }
         }
+        let (interface, rank_warning) =
+            Self::form_interface(a, &blocks, interface, row_scale, col_scale, m, None)?;
+        Ok(Factors::Bordered(Bordered {
+            plan,
+            weak_reference: None,
+            border: border.to_vec(),
+            blocks,
+            interface,
+            rail: Vec::new(),
+            rank_warning,
+        }))
+    }
+
+    fn form_interface(
+        a: &Matrix,
+        blocks: &[Block],
+        mut interface: Matrix,
+        mut row_scale: Vec<f64>,
+        mut col_scale: Vec<f64>,
+        m: &mut Metrics,
+        previous: Option<Lu>,
+    ) -> Result<(Lu, bool)> {
         // Check cancellation while forming the Schur complement. A scalar
         // interface LU alone has condition number one even after rank loss.
         let mut rank_warning = false;
         // A weak interior tie can disappear behind a well-grounded border.
         // Screen each factor against the rank budget of the original system.
-        for block in &blocks {
-            rank_warning |= block.lu.schur_warning(a.dim());
+        for block in blocks {
+            rank_warning |= block.rank_warning;
             m.factor_nnz += block.lu.nnz()
                 + block.coupling.len()
                 + block
@@ -3877,7 +4020,7 @@ impl Factorization {
             }
         }
         let threshold = schur_warning_threshold(a.dim());
-        let mut max_col_interface = vec![0_f64; border.len()];
+        let mut max_col_interface = vec![0_f64; interface.dim()];
         for (row, scale) in interface.rows().zip(row_scale) {
             let mut maximum = 0_f64;
             for &(j, v) in row {
@@ -3890,16 +4033,21 @@ impl Factorization {
             .into_iter()
             .zip(col_scale)
             .any(|(maximum, scale)| maximum <= threshold * scale);
-        let interface = Lu::new(&interface, false)?;
+        // Zero crossings can change the assembled Schur pattern. A cached
+        // sparse interface must validate every coordinate before refactoring.
+        let interface = match previous {
+            Some(Lu::Sparse(mut f)) => {
+                if f.load(&interface).is_ok() && f.backend.update_linear(&f.values, None)? {
+                    Lu::Sparse(f)
+                } else {
+                    Lu::new(&interface, false)?
+                }
+            }
+            _ => Lu::new(&interface, false)?,
+        };
         rank_warning |= interface.schur_warning(a.dim());
         m.factor_nnz += interface.nnz();
-        Ok(Factors::Bordered(Bordered {
-            border: border.to_vec(),
-            blocks,
-            interface,
-            rail: Vec::new(),
-            rank_warning,
-        }))
+        Ok((interface, rank_warning))
     }
     #[cfg(test)]
     fn apply(&mut self, a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
@@ -3928,6 +4076,7 @@ impl Factorization {
                 Ok(x)
             }
             Factors::Direct(Lu::Dense(f)) => Ok(f.solve_into(b, x)),
+            Factors::Direct(Lu::Chain(_)) => unreachable!("chains are interior factors"),
             Factors::Direct(Lu::Star(f)) => {
                 x.clear();
                 x.extend_from_slice(b);
@@ -3969,7 +4118,7 @@ impl Factorization {
                 Ok(x)
             }
             Factors::Bordered(f) => {
-                parallel(&mut f.blocks, self.workers, 4, |_, block| {
+                parallel(&mut f.blocks, self.workers, 1, |_, block| {
                     block.solution.clear();
                     block.solution.extend(block.ids.iter().map(|&i| b[i]));
                     block.lu.solve_in_place(&mut block.solution);
@@ -3991,13 +4140,21 @@ impl Factorization {
                 }
                 for block in &f.blocks {
                     let y = &block.solution;
-                    for (l, &i) in block.ids.iter().enumerate() {
-                        x[i] = y[l]
-                            - block
-                                .response
-                                .iter()
-                                .map(|(&j, w)| w[l] * rail[j])
-                                .sum::<f64>();
+                    if block.response.len() == 1 {
+                        let (&j, w) = block.response.first_key_value().unwrap();
+                        let v = rail[j];
+                        for ((&i, &t), &r) in block.ids.iter().zip(y).zip(w) {
+                            x[i] = t - r * v;
+                        }
+                    } else {
+                        for (l, &i) in block.ids.iter().enumerate() {
+                            x[i] = y[l]
+                                - block
+                                    .response
+                                    .iter()
+                                    .map(|(&j, w)| w[l] * rail[j])
+                                    .sum::<f64>();
+                        }
                     }
                 }
                 Ok(x)
@@ -4096,6 +4253,14 @@ impl Factorization {
         self.solve_checked_impl::<true>(a, b, buffer, policy)
     }
 
+    fn rank_warning(&self, n: usize) -> bool {
+        match &self.factors {
+            Factors::Direct(f) => f.rank_warning(n),
+            Factors::Star(f) => f.pivot.abs() <= schur_warning_threshold(n) * f.rail_scale,
+            Factors::Bordered(f) => f.rank_warning,
+        }
+    }
+
     fn solve_checked_impl<const PRESCREEN: bool>(
         &mut self,
         a: &Matrix,
@@ -4113,13 +4278,13 @@ impl Factorization {
             f.row_warnings.expect("sparse apply checked this stamp")
         } else {
             let row = |i| a.row(i).iter().copied();
-            let rank = match &self.factors {
-                Factors::Direct(f) => f.rank_warning(n),
-                Factors::Star(f) => f.pivot.abs() <= schur_warning_threshold(n) * f.rail_scale,
-                Factors::Bordered(f) => f.rank_warning,
-            };
+            let rank = self.rank_warning(n);
             let weak = !rank
-                && if n <= DENSE_MAX {
+                && if let Factors::Bordered(f) = &mut self.factors {
+                    *f.weak_reference.get_or_insert_with(|| {
+                        weak_reference_warning(row, &mut vec![0.; n], &mut vec![0.; n])
+                    })
+                } else if n <= DENSE_MAX {
                     weak_reference_warning(row, &mut scratch[..n], &mut [0.; DENSE_MAX])
                 } else {
                     weak_reference_warning(row, &mut vec![0.; n], &mut vec![0.; n])

@@ -221,7 +221,7 @@ enum Device {
         input: Option<String>,
     },
     Port,
-    Nport(PathBuf),
+    Nport(PathBuf, bool),
     Mos1,
     Mtline,
     File(pwl::Points),
@@ -999,6 +999,7 @@ impl Template {
                             &args.pins.join(" "),
                             args.file,
                             args.multiplier,
+                            args.clip,
                             &line.origin,
                         )
                         .map_err(|e| located(Some(&line.origin), e))?;
@@ -1321,8 +1322,9 @@ impl Template {
                         );
                         continue;
                     }
-                    Device::Nport(file) => {
+                    Device::Nport(file, clip) => {
                         rf.nports.push(crate::touchstone::Instance {
+                            clip: *clip,
                             name: self
                                 .original(line, &element.name)
                                 .unwrap_or_else(|| element.name.clone()),
@@ -1458,17 +1460,6 @@ impl Template {
             &self.inner,
             self.row_text.as_ref().map(|t| t.inner.as_str()),
         )?;
-        for origin in deck
-            .option_origins
-            .values_mut()
-            .chain(deck.model_origins.values_mut())
-        {
-            if origin.file.as_ref() == Path::new(LOWERED) {
-                if let Some(Some(original)) = self.origins.get(origin.line - 1) {
-                    *origin = original.clone();
-                }
-            }
-        }
         if mos::scale(&deck)? != 1. && deck.elements().iter().any(|e| e.kind == 'm') {
             return Err(
                 "mixed-language .options scale is unsupported for native or OSDI MOS instances"
@@ -1698,6 +1689,18 @@ impl Template {
             }
         }
     }
+    pub fn restore_locations(&self, deck: &mut SpiceDeck) {
+        if !self.origins.is_empty() {
+            deck.remap_locations(|origin| {
+                if origin.file.as_ref() == Path::new(LOWERED) {
+                    if let Some(Some(original)) = self.origins.get(origin.line - 1) {
+                        *origin = original.clone();
+                    }
+                }
+            });
+        }
+    }
+
     pub fn aliases(&self, deck: &SpiceDeck) -> BTreeMap<String, String> {
         if self.names.is_empty() {
             return BTreeMap::new();

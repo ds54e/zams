@@ -228,7 +228,7 @@ pub(super) fn fit(
     delays: Option<&[f64]>,
     through: Option<super::Through>,
 ) -> Result<PassiveModel> {
-    if !(1..=16).contains(&n)
+    if !(1..=super::MAX_PORTS).contains(&n)
         || hz.len() < 2
         || order > 2 * hz.len() - 2
         || data.len() != hz.len() * n * n
@@ -347,71 +347,78 @@ fn fit_core(
         let f = w[index].max(lo);
         poles.push(C::new(-0.1 * f, f));
     }
-    // Tangential compression for pole identification. Four deterministic
-    // linear combinations see every transfer element. Only the common
-    // denominator is compressed; residues use all original matrix samples.
-    let mut seed = 712367u32;
-    let mut probes = vec![];
-    for _ in 0..4 {
-        let mut y = vec![0.; 2 * w.len()];
-        for r in &responses {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let weight = f64::from(seed) / f64::from(u32::MAX) - 0.5;
-            for (a, &b) in y.iter_mut().zip(r) {
-                *a += weight * b;
+    // Relaxed VF. Eliminate the free constant with mean Re(sigma)=1.
+    // The numerator basis is shared. Projecting it out before the second
+    // QR gives the R22 block without storing any per-entry numerator rows.
+    let probes: Vec<_> = responses
+        .iter()
+        .filter_map(|r| {
+            let mut y = r.clone();
+            for v in y.as_chunks_mut::<2>().0 {
+                v[0] -= r[0];
             }
-        }
-        let dc = y[0];
-        for v in y.as_chunks_mut::<2>().0 {
-            v[0] -= dc;
-        }
-        let max = y.iter().copied().map(f64::abs).fold(0., f64::max);
-        if max > peak * 1e-12 {
+            let scale = y.iter().copied().map(f64::abs).fold(0., f64::max);
+            if scale <= peak * 1e-12 {
+                return None;
+            }
             for v in &mut y {
-                *v /= max;
+                *v /= scale;
             }
-            probes.push(y);
-        }
-    }
+            Some(y)
+        })
+        .collect();
     let mut best = poles.clone();
     let mut best_error = f64::INFINITY;
-    for iter in 0..5 {
+    for iter in 0..10 {
         if order == 0 || probes.is_empty() {
             break;
         }
         let cols = basis(&poles, &w);
         let qr = Qr::new(cols.clone());
-        let mut rhs = vec![];
-        let mut lhs = vec![Vec::new(); order];
+        let means: Vec<f64> = cols
+            .iter()
+            .map(|c| c.iter().step_by(2).sum::<f64>() / w.len() as f64)
+            .collect();
+        let mut stack = vec![Vec::new(); order + 1];
+        let mut err = 0.;
         for y in &probes {
-            let mut residual = y.clone();
-            qr.project_out(&mut residual);
-            rhs.extend(residual);
-            for (col, dest) in cols.iter().zip(&mut lhs) {
+            let mut block = Vec::new();
+            for (j, col) in cols.iter().enumerate() {
                 let mut product: Vec<_> = col
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .zip(y.as_chunks::<2>().0)
-                    .flat_map(|(a, b)| [a[1] * b[1] - a[0] * b[0], -a[1] * b[0] - a[0] * b[1]])
+                    .flat_map(|(a, b)| {
+                        let x = if j == order { 1. } else { a[0] - means[j] };
+                        [x * b[0] - a[1] * b[1], x * b[1] + a[1] * b[0]]
+                    })
                     .collect();
                 qr.project_out(&mut product);
-                dest.extend(product);
+                if j == order {
+                    err += product.iter().map(|v| v * v).sum::<f64>();
+                }
+                block.push(product);
             }
+            Qr::new(block).stack(&mut stack);
         }
-        let err = rhs.iter().map(|v| v * v).sum::<f64>();
         if err < best_error {
             best_error = err;
             best = poles.clone();
         }
-        if err < 1e-22 || iter == 4 {
+        if err < 1e-22 * probes.len() as f64 || iter == 9 {
             break;
         }
-        let c = Qr::new(lhs).solve(&rhs);
-        let Ok(next) = relocated(&poles, &c) else {
+        let rhs = stack.pop().unwrap();
+        let mut c = Qr::new(stack).solve(&rhs);
+        let constant = 1. + means.iter().zip(&c).map(|(a, b)| a * b).sum::<f64>();
+        if constant.abs() < 1e-14 {
             break;
-        };
-        poles = next;
+        }
+        for x in &mut c {
+            *x /= -constant;
+        }
+        poles = relocated(&poles, &c)?;
     }
     // Eliminate the feedthrough using H(0) = D + sum r_j B_j(0).
     // Each free residue now multiplies B_j(w) - B_j(0), so the fit

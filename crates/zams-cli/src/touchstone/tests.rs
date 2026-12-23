@@ -4,7 +4,7 @@ use std::fs;
 
 #[test]
 fn all_port_counts_preserve_asymmetric_matrix_order_across_continuations() -> Result<()> {
-    for n in 1..=16 {
+    for n in 1..=zams_solve::passive::MAX_PORTS {
         let mut text = String::from("! Continuation lines have no frequency column\n# khZ S RI\n1");
         for k in 0..n * n {
             let index = if n == 2 { [0, 2, 1, 3][k] } else { k };
@@ -115,6 +115,7 @@ fn cache_shares_aliases_and_refits_changed_contents() -> Result<()> {
     let mut bind = |file: &Path| {
         cache.bind(
             Instance {
+                clip: false,
                 name: "y1".into(),
                 multiplier: 1.,
                 file: file.into(),

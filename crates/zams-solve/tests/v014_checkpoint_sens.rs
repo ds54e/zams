@@ -496,7 +496,31 @@ fn adaptive_backward_euler_is_rejected_before_advancing() -> Result<()> {
         adaptive: true,
         ..Config::default()
     };
-    assert_rejected_before_step(Simulator::new(c, config, vec![], true)?, "adaptive")
+    // Adaptive Euler supports deterministic replay. A stochastic ramp
+    // must still fail before the first step, with no change to the clock.
+    let noisy = Config {
+        white_noise_seed: Some(173),
+        noise_fmax: Some(1e9),
+        ..config.clone()
+    };
+    assert_rejected_before_step(
+        Simulator::new(c.worker_clone()?, noisy, vec![], true)?,
+        "noise",
+    )?;
+
+    // Check the deterministic ramp, including its initial bias.
+    let out = c.node("out").unwrap();
+    let mut sim = Simulator::new(c, config, vec![], true)?;
+    let result = checkpointed_transient_sensitivity(
+        &mut sim,
+        1e-9,
+        out,
+        &[TransientParameter::Primitive("I1".into())],
+        CheckpointSchedule::new(8)?,
+    )?;
+    assert_eq!(sim.time, 1e-9);
+    assert!((result.gradients[0].derivative - 1000.).abs() < 1e-8);
+    Ok(())
 }
 
 #[test]
@@ -705,7 +729,7 @@ Vg g 0 0.2"
     Ok(())
 }
 
-/// Independent observations use only sim.step and endpoint voltages. Include
+/// Independent observations use sim.step and bisect the dense crossing. Include
 /// a clipped first step (DC derivative) and a clipped last step in the window.
 fn check_objectives(
     build: impl Fn([f64; 2]) -> Result<Circuit>,
@@ -738,7 +762,7 @@ fn check_objectives(
         while sim.time < STOP {
             let a = sim.time;
             let x = sim.voltage(out);
-            sim.step(STOP)?;
+            let (step, _) = sim.step(STOP)?;
             let b = sim.time;
             let y = sim.voltage(out);
             grid.push(b.to_bits());
@@ -751,7 +775,16 @@ fn check_objectives(
                 && (y > x) == (direction == CrossingDirection::Rising)
                 && crossing.is_none()
             {
-                crossing = Some((a + (threshold - x) * (b - a) / (y - x), grid.len()));
+                let (mut lo, mut hi) = (0., 1.);
+                for _ in 0..55 {
+                    let u = (lo + hi) / 2.;
+                    if (step.node_at(out, u) < threshold) == (y > x) {
+                        lo = u;
+                    } else {
+                        hi = u;
+                    }
+                }
+                crossing = Some((step.time_at(hi), grid.len()));
             }
         }
         let (time, edge) = crossing.expect("expected an interior crossing");
@@ -838,7 +871,13 @@ fn check_objectives(
 
 #[test]
 fn rc_differential_integral_average_and_rising_crossing() -> Result<()> {
-    for method in [Method::TrBdf2, Method::Gear2] {
+    for method in [
+        Method::TrBdf2,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::Trapezoidal,
+        Method::SpiceTrap,
+    ] {
         check_objectives(
             |[r, bias]| {
                 parse_netlist(&format!(

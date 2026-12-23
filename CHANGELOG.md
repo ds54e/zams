@@ -1,5 +1,24 @@
 # Changelog
 
+**Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+
+## [0.17.0] - 2026-12-23
+
+- **M26 · Linear solves and CLI reports.** Deterministic partitioned LU supports block-bordered `solve_transpose`. SRAM and PDN qualification covers 100k–500k unknowns with 0 ULP variation at tested thread counts from 1T to 20T. The shared CLI JSON envelope carries `schema_version`, `status`, `units` and `provenance`. Existing flat reports retain their formats.
+- **M26 · Extracted circuits and transients.** Magic PEX retains negative capacitances that pass the exact positive semidefiniteness (PSD) test, subject to roundoff. GTH elimination keeps shunts separate from coupling terms. `LinearSlots` reuses exact LU matches in LRU order. Opt into two step sizes per octave with `--step-ladder sqrt2`. Coincident pulse corners from three sources now coalesce.
+- **M27 · Sensitivity and wire ranking.** Added checkpointed adaptive transient adjoints and DC, AC and noise adjoints. The 1,024-parameter transient test checks 0 ULP agreement with the forward result and a median runtime of at most 4× the forward solve. [Wire ranking](docs/sensitivity.md#rank-extracted-wires) traces `zams why --spec` and `zams sens --spef` results to SPEF and DSPF elements, including after Schur reduction of a 100k-stage ladder.
+- **M28 · Noise and oscillators.** Dyadic Brownian bridges accumulate exact `i128` increments for `.trannoise`. OSDI sources support generic `1/f^α` flicker noise. Scalable autonomous PSS and Floquet PPV jitter analysis extend oscillator coverage to at least 12 cases. AC and noise include the `absdelay` phase factor `e^{-jωτ}`.
+- **M29 · Channels and eyes.** Relaxed Vector Fitting supports up to 32 ports. Passivity enforcement uses a real half-size Hamiltonian and dual-NNLS residue perturbation. A subtracted Kramers–Kronig check rejects data with noncausal phase in the measured band. Use `passivity=clip` for explicit projection. Added causal, coupled `RLGC-NONMODAL` W-lines and statistical NRZ and PAM4 eye diagrams.
+- **M29.1 · Structural Reset IV.** Consolidated factor, checkpoint, noise, delay and report handling. The 3 GiB LU cache budget applies only to `sqrt2`. The `off` and `on` policies retain full and half steps without that cap.
+
+### v0.16.0 Post-Release Dogfood Fixes (#754–#779)
+
+All 26 fixes are included.
+
+- **CLI and parser.** Fixed analysis-specific data rows, pulse restarts, live DC checks, failed Monte Carlo rows, temperature and resistance sweeps, missing probes across `.alter` cases and Spectre initial-condition diagnostics.
+- **Waveforms and CoSim.** Preserved control plots and measurements, validated Norton arguments before launch and rejected ambiguous transient source steps. Corrected differential traces, corrupt-block handling, nested CSV order, trailing Spectre directives and write-error exits.
+- **Solver, RF and PDKs (#770–#779).** Fixed signed capacitance checks, inductor validation and parallel winding flux. Corrected PSP103 shooting, driven noise, phase unwrapping, zero diode `IBV` and BJT excess phase. SKY130, SG13G2 and GF180MCU regressions cover signed resistor noise, flicker scaling, isothermal operation and disabled noise.
+
 ## [0.16.0] - 2026-12-23
 
 - **CLI and automation.** Added `zams compat` for deck validation, JSON reports for `wave summary` and `why --live`, and resumable `pvt mc` campaigns. The [v1.0 contract](docs/contract-v1.md) describes the CLI, data formats and runner protocol.

@@ -188,12 +188,35 @@ fn fresh_simulators_do_not_inherit_native_state_or_lifecycle_counts() -> Result<
 
 #[test]
 fn absdelay_rejects_frequency_domain_analyses() -> Result<()> {
+    use zams_solve::floquet::{ForcedOrbit, Shooting};
     let (c, out) = circuit(true, 1, 0., false)?;
+    let sim = Simulator::new(c.worker_clone()?, config(1), vec![], true)?;
     for err in [
+        ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1.,
+                max_newton: 4,
+                atol: 1e-9,
+                rtol: 1e-8,
+            },
+        )
+        .err(),
         c.ac_jacobians(0., &c.initial()).err(),
         c.xf_sweep(&[1e9], (out, GROUND), &Backend::Auto).err(),
         c.pole_zero(None, (out, GROUND)).err(),
         c.harmonic_balance(1., 1).err(),
+        c.port_sweep(&[1e9], &Backend::Auto).err(),
+        c.stb_sweep(&[1e9], "test", &Backend::Auto).err(),
+        c.ac_sensitivity(&[1e9], (out, GROUND), &Backend::Auto)
+            .err(),
+        c.dc_sensitivity((out, GROUND), &Backend::Auto).err(),
+        c.noise_sensitivity(&[1e9], (out, GROUND), None, &Backend::Auto)
+            .err(),
+        c.wire_sensitivity((out, GROUND), &[], &[(out, GROUND)], &[], 1)
+            .err(),
+        c.wire_sensitivity((out, GROUND), &[1e9], &[(out, GROUND)], &[], 1)
+            .err(),
     ] {
         let message = err.expect("absdelay requires a phase stamp").to_string();
         assert!(message.contains("absdelay"), "{message}");
@@ -221,6 +244,69 @@ fn cosim_finishes_each_island_once_at_the_declared_stop() -> Result<()> {
     for i in 0..2 {
         let sim = bridge.group(i).unwrap();
         assert_eq!(&sim.accepted_osdi_states(0).unwrap()[2..4], &[1., 1.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn absdelay_matches_tap_in_feedback() -> Result<()> {
+    let path = native::build_dir().join("phase.osdi");
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_compat.c"),
+        &path,
+        &[
+            "-DSTRIDE=400",
+            "-DCONTRACT",
+            "-DCONTRACT_DELAY",
+            "-DAC_DELAY",
+            "-DNO_NOISE",
+        ],
+    );
+    for resistances in [&[500.][..], &[1000.], &[1000., 1250.]] {
+        let run = |native: bool| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            if native {
+                // SAFETY: compiled above from the repository fixture.
+                unsafe {
+                    b.load_osdi_library(&path)?;
+                }
+            }
+            let input = b.node("in");
+            let out = b.node("out");
+            b.named_voltage("vin", input, GROUND, Source::Dc(0.), Complex64::new(1., 0.))?;
+            b.resistor(input, out, 100.);
+            for &r in resistances {
+                if native {
+                    b.add_osdi_instance(
+                        "resistor_2",
+                        &[("R".into(), r)],
+                        &[],
+                        &[],
+                        &[out, GROUND],
+                        27.,
+                    )?;
+                } else {
+                    let tap = b.delay_tap((r - 500.) * 0.5e-12)?;
+                    b.vccs(tap.a, GROUND, out, GROUND, -1.);
+                    b.vccs(out, GROUND, out, GROUND, 1. / r);
+                    b.vccs(out, GROUND, tap.y, GROUND, -0.001);
+                }
+            }
+            let c = b.build()?;
+            let hz = [0., 1e9, 2e9, 40e9];
+            let ac = c.map_ac_frequencies(&hz, Some("vin"), 1, &Backend::Sparse, |p| p.x[out.0])?;
+            // Noise grids require positive Hz. Zero delay exercises phase zero.
+            let noise = c.noise_sweep(&hz[1..], (out, GROUND), "vin", &Backend::Sparse)?;
+            Ok((ac, noise))
+        };
+        let (a, n) = run(true)?;
+        let (b, m) = run(false)?;
+        for (x, y) in a.iter().zip(b) {
+            assert!((*x - y).abs() <= 1e-12, "{x:?} vs {y:?}");
+        }
+        for (x, y) in n.iter().zip(m) {
+            assert!((x.output_psd / y.output_psd - 1.).abs() <= 1e-12);
+        }
     }
     Ok(())
 }

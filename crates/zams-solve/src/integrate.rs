@@ -112,6 +112,14 @@ fn ladder_floor_stride(time: f64, raw: f64, slack: f64, stride: usize) -> f64 {
     }
 }
 
+/// Spacing and growth control when the adaptive step ladder is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepLadder {
+    #[default]
+    EighthOctave,
+    Sqrt2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Method {
     #[default]
@@ -191,9 +199,10 @@ pub struct Config {
     pub keep_noise_clock: bool,
     /// Enable trust-region affine latency for eligible native devices.
     pub tral: Option<crate::TralConfig>,
-    /// Round adaptive proposals and cutbacks to eight logarithmic steps
-    /// per octave (four for MX growth), preserving reachable stops and breakpoints.
+    /// Round adaptive proposals and cutbacks, preserving reachable stops and breakpoints.
     pub step_ladder: bool,
+    /// Defaults to eight logarithmic steps per octave.
+    pub step_ladder_policy: StepLadder,
     /// Hard upper bound on the difference between accepted transient times.
     pub max_step: f64,
     pub min_step: f64,
@@ -225,6 +234,7 @@ impl Default for Config {
             keep_noise_clock: false,
             tral: None,
             step_ladder: false,
+            step_ladder_policy: StepLadder::default(),
             max_step: 1e-9,
             min_step: 1e-21,
             initial_step: 1e-12,
@@ -237,8 +247,14 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub(crate) fn sqrt2_ladder(&self) -> bool {
+        self.step_ladder && self.step_ladder_policy == StepLadder::Sqrt2
+    }
+
     fn retry_step(&self, reduced: f64) -> f64 {
-        if self.step_ladder && self.adaptive {
+        if self.sqrt2_ladder() && self.adaptive {
+            ladder_floor_stride(0., reduced, 0., 4)
+        } else if self.step_ladder && self.adaptive {
             ladder_floor(reduced, 0.)
         } else {
             reduced
@@ -1069,6 +1085,7 @@ struct Controller {
     freeze_next_cell: bool,
     next_h: f64,
     previous_error: f64,
+    ladder_dwell: u8,
     // Trapezoidal tracks state increments, SpiceTrap tracks diffusion
     // rate increments. Both survive rollback and disk continuation.
     delta: Arc<[f64]>,
@@ -1120,6 +1137,7 @@ impl Controller {
 
     fn cut_history(&mut self, reset_alternating: bool) {
         self.previous_error = 1.;
+        self.ladder_dwell = 0;
         self.set_damping(0);
         self.charge_history.clear();
         self.previous = None;
@@ -2008,6 +2026,7 @@ impl Simulator {
         // A fresh run may consume a live simulator's circuit. Share the
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.
+        circuit.reject_bjt_delay()?;
         circuit = circuit.start_transient()?;
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
@@ -2170,6 +2189,7 @@ impl Simulator {
                 alternating: Arc::from_iter(std::iter::repeat_n(0, x.len())),
                 next_h,
                 previous_error: 1.,
+                ladder_dwell: 0,
                 damp: 0,
                 charge_history: Default::default(),
                 previous: None,
@@ -3946,7 +3966,72 @@ impl Simulator {
             };
         }
     }
-    #[cfg(test)]
+    pub(crate) fn prepare_adjoint_replay(&mut self) -> Result<()> {
+        let matched = self.matches_accepted();
+        self.circuit.disable_adjoint_bypass()?;
+        self.circuit.clear_stage_tangent();
+        self.config.chord_depth = 1;
+        self.circuit.chord_depth = 1;
+        if matched && !self.matches_accepted() {
+            // Private native arenas have new ownership, but the same DAE.
+            let initial_dc = self.accepted.initial_dc;
+            self.accepted = Accepted::sample(&self.circuit, self.time, self.x.clone())?;
+            self.accepted.initial_dc = initial_dc;
+        }
+        Ok(())
+    }
+
+    // Evaluate exactly one accepted stencil for frozen-grid verification.
+    // The usual trial builds both TR-BDF2 stages and the endpoint F/Q.
+    // Gear/SpiceTrap restarts are Euler without BE's ramp correction.
+    pub(crate) fn frozen_adjoint_step(&mut self, end: f64, method: Method) -> Result<DenseStep> {
+        if self.config.white_noise_seed.is_some() || self.config.tral.is_some() {
+            return Err(error("frozen grid requires deterministic exact stages"));
+        }
+        let restart = method == Method::BackwardEuler
+            && matches!(self.config.method, Method::Gear2 | Method::SpiceTrap);
+        let kind = if restart { self.config.method } else { method };
+        let trial = self
+            .trial(end, kind, restart, false, &[])
+            .map_err(|e| e.cause)?;
+        if trial.method != method || trial.source_jump {
+            return Err(error(
+                "incompatible frozen integration stencil or source jump",
+            ));
+        }
+        let step = DenseStep {
+            start: self.time,
+            end,
+            method,
+            first: trial.first,
+            stage: trial.stage,
+            middle: trial.middle,
+            last: trial.last.into(),
+        };
+        self.controller.previous = Some(ChargeSample {
+            time: self.time,
+            x: step.first.clone(),
+            q: self.accepted.q.clone(),
+        });
+        self.time = end;
+        self.x = step.last.clone();
+        let endpoint = &mut self.scratch.endpoint;
+        self.accepted = Accepted {
+            initial_dc: false,
+            startup_dc: None,
+            bound_step: endpoint.bound_step,
+            native: endpoint.native.take(),
+            tral: None,
+            truncation: None,
+            time: end,
+            x: self.x.clone(),
+            circuit: self.circuit.clone(),
+            q: endpoint.charge.clone().into(),
+            qdot: endpoint.flow.iter().map(|f| -f).collect(),
+        };
+        Ok(step)
+    }
+
     fn trial(
         &mut self,
         end: f64,
@@ -5234,10 +5319,16 @@ impl Simulator {
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.circuit.sparse_lu_mode = self.config.sparse_lu_mode;
-        // These methods solve both full and half steps. TR-BDF2 uses
-        // exactly the same k for its two stages and needs just one slot.
-        self.circuit.alternating_linear_stages = self.config.method == Method::Trapezoidal
-            || (self.config.adaptive && self.config.method == Method::BackwardEuler);
+        self.circuit.linear_capacity = if self.config.sqrt2_ladder() && self.config.adaptive {
+            4
+        } else if self.config.method == Method::Trapezoidal
+            || (self.config.adaptive && self.config.method == Method::BackwardEuler)
+        {
+            // Keep the existing full and half step pair.
+            2
+        } else {
+            1
+        };
         self.circuit.chord_depth = self.config.chord_depth;
         self.circuit.condense = self.config.condense;
         self.circuit.reduced_newton = self.config.reduced_newton;
@@ -5497,7 +5588,8 @@ impl Simulator {
             && self.time + proposal < cap
         {
             let slack = 2. * (self.time.next_up() - self.time);
-            ladder_floor_at(self.time, proposal, slack)
+            let stride = if self.config.sqrt2_ladder() { 4 } else { 1 };
+            ladder_floor_stride(self.time, proposal, slack, stride)
                 .max(self.config.min_step)
                 .min(self.config.max_step)
         } else {
@@ -5683,6 +5775,8 @@ impl Simulator {
             } else {
                 self.restore_retry(rejected_image)?;
             }
+            self.circuit
+                .begin_linear_trial(self.config.sqrt2_ladder() && end == cap);
             if let Some(config) = self.circuit.tral {
                 let c = &self.circuit;
                 let image = self
@@ -5772,7 +5866,7 @@ impl Simulator {
                 Ok(r) => r,
                 Err(e) => {
                     // Discard failed pivots and native stamp deltas before retry.
-                    self.circuit.reset_replay_caches();
+                    self.circuit.reset_trial_caches(true);
                     e.record(&mut self.stats.failures, h);
                     // A predictor can cross a cutoff even at the minimum step.
                     // Retry once from the accepted bias (or the TR stage), keeping
@@ -6589,10 +6683,6 @@ impl Simulator {
                 if reduced {
                     self.controller.previous_error = if corner { 1. } else { err.max(1e-12) };
                 }
-                if corner {
-                    self.controller.next_h =
-                        self.controller.next_h.min(0.1 * self.reference_max_step());
-                }
             } else if self.config.adaptive {
                 let e = err.max(1e-12);
                 let growth = (0.9 * e.powf(-0.23) * self.controller.previous_error.powf(0.08))
@@ -6600,6 +6690,30 @@ impl Simulator {
                 self.controller.next_h =
                     (h * growth).clamp(self.config.min_step, self.config.max_step);
                 self.controller.previous_error = e
+            }
+            if self.config.adaptive && self.config.sqrt2_ladder() {
+                // Three consecutive low estimates buy one rung. At cubic
+                // growth 0.28 * sqrt(2)^3 still leaves about 20% headroom.
+                if attempt != 0 || !smooth_end || corner || jumped || err > 0.28 {
+                    self.controller.ladder_dwell = 0;
+                } else {
+                    self.controller.ladder_dwell += 1;
+                }
+                let proposal = if self.controller.ladder_dwell == 3 {
+                    self.controller.ladder_dwell = 0;
+                    h * std::f64::consts::SQRT_2
+                } else if self.config.max_step - h <= 2. * (end.next_up() - end) {
+                    // The realized duration can round just below a non-rung
+                    // maximum. Keep the proposal at that ceiling.
+                    self.config.max_step
+                } else {
+                    h
+                };
+                self.controller.next_h = proposal.clamp(self.config.min_step, self.config.max_step);
+            }
+            if charge_control && corner {
+                self.controller.next_h =
+                    self.controller.next_h.min(0.1 * self.reference_max_step());
             }
             // A short landing can leave substantial LTE headroom. After the
             // history cut the BDF2 ratio limit no longer applies. Use cubic
@@ -10537,11 +10651,11 @@ S1 cap 0 ctl 0 0 1meg 0.5 0
         let ax = Some(crate::ReducedPreset::Ax);
         for (method, preset, trajectory, params) in [
             (Gear2, None, 0x3a0ded0a093de90c, 0x4522044ee7ca06cd),
-            (Gear2, ax, 0x4da6aa7f5eee3526, 0xf42ebe7fc4250bba),
-            (Gear2, mx, 0x4da6aa7f5eee3526, 0xf42ebe7fc4250bba),
+            (Gear2, ax, 0x4da6aa7f5eee3526, 0xd524ae956c8252c6),
+            (Gear2, mx, 0x4da6aa7f5eee3526, 0xd524ae956c8252c6),
             (SpiceTrap, None, 0xd8c3f707a20183ff, 0xf3117930bfc6a97e),
-            (SpiceTrap, ax, 0xd8c3f707a20183ff, 0x9ba23a2647fc07f1),
-            (SpiceTrap, mx, 0xd8c3f707a20183ff, 0x9ba23a2647fc07f1),
+            (SpiceTrap, ax, 0xd8c3f707a20183ff, 0xa2b3700d607c1da5),
+            (SpiceTrap, mx, 0xd8c3f707a20183ff, 0xa2b3700d607c1da5),
         ] {
             let mut c = crate::parse_netlist("R1 p 0 1\nC1 p 0 1\n.ic V(p)=1")?;
             c.set_reduced_preset(preset);

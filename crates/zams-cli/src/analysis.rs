@@ -32,6 +32,7 @@ mod sp;
 mod sweep;
 pub(super) use sweep::qualify_axes;
 mod tranmatch;
+pub(crate) mod wire;
 
 fn mismatch(command: &str) -> bool {
     matches!(
@@ -202,6 +203,9 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --jobs auto|N         MC workers within the thread budget (alias --workers)";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
+    if command == "sens" && args.iter().any(|a| a == "--spef") {
+        return wire::run(args);
+    }
     let command = if command == "sp"
         && args
             .iter()
@@ -242,6 +246,10 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         "sens" => (
             "Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
+  zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.
+  Use --probe v(out), vm(out), vp(out) (degrees) or vdb(out). AC defaults to magnitude.
+  --reduction none|schur|ticer selects wire reduction. --rc-fmax HZ selects TICER.
+  Without --parasitics, use the matching .spef or .dspf beside DECK.
   --probe EXPR overrides the readout; --start HZ [--stop HZ --points N --scale lin|log] selects AC.
   Parameters are flattened R/C/L, controlled gains, mutual couplings, diode Is/Vt, switch Ron/Roff,
   OSDI instance W/L (meters), source DC values and explicit AC magnitudes/phases (degrees).
@@ -707,6 +715,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         } else {
             crate::deck::load_inputs(path, &flags, meters, analysis)?
         };
+    cards.scalar_dc = mc_analysis == Some("dc");
     if command == "op" {
         cards.analysis = Some("op".into());
     }
@@ -1102,6 +1111,7 @@ pub(crate) struct Table {
     op_requests: std::sync::Arc<[raw::Request]>,
     op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,
+    dc_sample: Option<Box<DcSample>>,
 }
 impl Table {
     fn measure(&mut self, readings: &[crate::measure::Reading]) -> Result<()> {
@@ -1543,6 +1553,14 @@ impl DcHistory {
     }
 }
 
+struct DcSample {
+    specs: Vec<crate::measure::Measure>,
+    at: f64,
+    values: Vec<[f64; 2]>,
+    offset: usize,
+    last: bool,
+}
+
 // A .dc data= row without an inner source sweep is a single operating
 // point. Use the same zero coordinate as scalar DC in Monte Carlo.
 fn measure_dc_bias(
@@ -1551,6 +1569,14 @@ fn measure_dc_bias(
     x: &[f64],
     table: &mut Table,
 ) -> Result<()> {
+    if let Some(sample) = &mut table.dc_sample {
+        let readings = crate::measure::start(&sample.specs, "dc", c)?;
+        sample.values = readings
+            .iter()
+            .map(|m| m.values(|n| zams_solve::voltage(x, n)))
+            .collect();
+        return Ok(());
+    }
     let mut readings = crate::measure::start(specs, "dc", c)?;
     crate::measure::sample_state(&mut readings, 0., x);
     table.measure(&readings)

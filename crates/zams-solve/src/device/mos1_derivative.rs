@@ -1,0 +1,433 @@
+//! Mixed small-signal derivatives. Work in four terminal coordinates, before
+//! node aliasing. VTO acts like a negative gate voltage on intrinsic terms.
+use super::*;
+use std::array::from_fn;
+
+// Second-order forward differentiation for the intrinsic charge partition.
+// A fixed-size local Hessian is independent of the circuit and axis count.
+#[derive(Clone, Copy, Default)]
+struct Jet {
+    v: f64,
+    g: [f64; 4],
+    h: [[f64; 4]; 4],
+}
+impl Jet {
+    fn constant(v: f64) -> Self {
+        Self {
+            v,
+            ..Self::default()
+        }
+    }
+    fn map(self, v: f64, d: f64, dd: f64) -> Self {
+        Self {
+            v,
+            g: self.g.map(|x| x * d),
+            h: from_fn(|i| from_fn(|j| self.h[i][j] * d + self.g[i] * self.g[j] * dd)),
+        }
+    }
+    fn inv(self) -> Self {
+        let r = self.v.recip();
+        self.map(r, -r * r, 2. * r * r * r)
+    }
+    fn scale(self, d: f64) -> Self {
+        self.map(self.v * d, d, 0.)
+    }
+    fn square(self) -> Self {
+        self * self
+    }
+    fn ramp(self, width: Self) -> Self {
+        if self.v <= -width.v {
+            Self::default()
+        } else if self.v >= width.v {
+            self
+        } else {
+            (width + self).square() * width.inv().scale(0.25)
+        }
+    }
+}
+impl std::ops::Add for Jet {
+    type Output = Self;
+    fn add(self, r: Self) -> Self {
+        Self {
+            v: self.v + r.v,
+            g: from_fn(|i| self.g[i] + r.g[i]),
+            h: from_fn(|i| from_fn(|j| self.h[i][j] + r.h[i][j])),
+        }
+    }
+}
+impl std::ops::Sub for Jet {
+    type Output = Self;
+    fn sub(self, r: Self) -> Self {
+        self + r.scale(-1.)
+    }
+}
+#[allow(clippy::suspicious_arithmetic_impl)] // Second-order product rule.
+impl std::ops::Mul for Jet {
+    type Output = Self;
+    fn mul(self, r: Self) -> Self {
+        Self {
+            v: self.v * r.v,
+            g: from_fn(|i| self.g[i] * r.v + self.v * r.g[i]),
+            h: from_fn(|i| {
+                from_fn(|j| {
+                    self.h[i][j] * r.v
+                        + self.v * r.h[i][j]
+                        + self.g[i] * r.g[j]
+                        + self.g[j] * r.g[i]
+                })
+            }),
+        }
+    }
+}
+
+struct Channel {
+    d: usize,
+    s: usize,
+    u: Jet,
+    v: Jet,
+    vds: Jet,
+    current: Jet,
+}
+
+impl Mos1 {
+    pub(crate) fn check_ac_bias(&self, x: &[f64]) -> crate::Result<()> {
+        let ch = self.small_signal(x);
+        let Channel {
+            d, s, u, v, vds, ..
+        } = ch;
+        // Allow for rounding in the terminal differences and body correction.
+        let tol = 8. * f64::EPSILON * u.v.abs().max(vds.v).max(1.);
+        let tied = self.terminals[d] == self.terminals[s];
+        let reversal = vds.v <= tol && !tied;
+        let cutoff = u.v < -tol && v.v < -tol;
+        // Reversal cannot change the channel stamp when both ends are off
+        // or the two current rows always cancel on the same node.
+        if u.v.abs() <= tol || (u.v - vds.v).abs() <= tol || (reversal && !cutoff) {
+            return Err(crate::error(
+                "non-differentiable MOS1 small-signal response at a channel boundary",
+            ));
+        }
+
+        let intrinsic = self.cox != 0. && self.ac_charge_integrable();
+        if self.gamma != 0. {
+            // The forward continuation of threshold is C1 but not C2. A
+            // bulk tie fixes the bias. Otherwise only a nonzero dependence
+            // of current or charge on this endpoint exposes the jump.
+            for i in [s, d] {
+                if self.terminals[3] == self.terminals[i] || (x[3] - x[i]).abs() > tol {
+                    continue;
+                }
+                // Each intrinsic charge has its opposite on the gate.
+                // A terminal tied to the gate contributes no net charge.
+                let affects_charge = intrinsic
+                    && self
+                        .intrinsic_charge(&ch, x)
+                        .iter()
+                        .zip(self.terminals)
+                        .any(|(q, node)| node != self.terminals[1] && q.g[i] != 0.);
+                if (i == s && !tied && u.v > 0.) || affects_charge {
+                    return Err(crate::error(
+                        "non-differentiable MOS1 body effect at zero bias",
+                    ));
+                }
+            }
+        }
+        if self.cox != 0. || self.meyer_cox != 0. {
+            // Even in cutoff, swapping the active source changes the Meyer
+            // partition above accumulation and the Ward–Dutton sheet in its ramp.
+            if reversal {
+                let smooth = if intrinsic {
+                    u.v < -0.25 * MEYER_MIN_VDSAT - tol
+                } else {
+                    u.v <= -self.phi - tol
+                };
+                if !smooth {
+                    return Err(crate::error(
+                        "non-differentiable MOS1 gate charge at drain reversal",
+                    ));
+                }
+                // Meyer is fully accumulated. Ward–Dutton still needs the
+                // independent depletion check below.
+                if !intrinsic {
+                    return Ok(());
+                }
+            }
+            // Meyer uses source overdrive. Ward–Dutton uses the smoothed
+            // depletion coordinate, which can differ even in cutoff.
+            let dep = if intrinsic {
+                self.depletion_overdrive(&ch, x).v
+            } else {
+                u.v
+            };
+            // Only Meyer distributes the half-phi corner to the channel.
+            let gate_bulk = self.terminals[1] != self.terminals[3];
+            if ((gate_bulk || !intrinsic) && (dep + 0.5 * self.phi).abs() <= tol)
+                || (gate_bulk && (dep + self.phi).abs() <= tol)
+            {
+                return Err(crate::error(
+                    "non-differentiable MOS1 gate charge at a depletion boundary",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn small_signal(&self, x: &[f64]) -> Channel {
+        let sign = self.sign();
+        let (d, s) = if sign * (x[0] - x[2]) < 0. {
+            (2, 0)
+        } else {
+            (0, 2)
+        };
+        let x: [Jet; 4] = from_fn(|i| {
+            let mut z = Jet::constant(x[i]);
+            z.g[i] = 1.;
+            z
+        });
+        let overdrive = |i: usize| {
+            let b = (x[3] - x[i]).scale(sign);
+            let (von, body) = self.threshold(b.v);
+            let curve = if b.v < 0. {
+                0.5 * body / (self.phi - b.v)
+            } else {
+                0.
+            };
+            (x[1] - x[i]).scale(sign) - b.map(von, -body, -curve)
+        };
+        let (u, v) = (overdrive(s), overdrive(d));
+        let vds = (x[d] - x[s]).scale(sign);
+        let drop = if u.v < vds.v { u } else { vds };
+        let current = if u.v > 0. {
+            (drop * (u - drop.scale(0.5)) * (Jet::constant(1.) + vds.scale(self.lambda)))
+                .scale(self.kp * self.w / self.l)
+        } else {
+            Jet::default()
+        };
+        Channel {
+            d,
+            s,
+            u,
+            v,
+            vds,
+            current,
+        }
+    }
+
+    fn depletion_overdrive(&self, ch: &Channel, x: &[f64]) -> Jet {
+        let Channel { s, u, v, .. } = *ch;
+        if self.gamma == 0. {
+            let mut z = u;
+            z.v = self.sign() * (x[1] - x[3]) - self.vth;
+            z.g[s] = 0.;
+            z.g[3] = -self.sign();
+            z
+        } else {
+            let diff = u - v;
+            let r = diff.v.hypot(MEYER_MIN_VDSAT);
+            let smooth = diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3));
+            (u + v + smooth - Jet::constant(MEYER_MIN_VDSAT)).scale(0.5)
+        }
+    }
+
+    fn intrinsic_charge(&self, ch: &Channel, x: &[f64]) -> [Jet; 4] {
+        let Channel { d, s, u, v, .. } = *ch;
+        let mut charges = [Jet::default(); 4];
+        let k = Jet::constant;
+        let span = 0.5 * MEYER_MIN_VDSAT;
+        let dep = self.depletion_overdrive(ch, x);
+        let depth = if dep.v >= 0. {
+            k(0.)
+        } else if dep.v <= -self.phi {
+            k(1.)
+        } else {
+            dep.scale(-1. / self.phi)
+        };
+        let weak = (dep + k(0.25 * self.phi)).ramp(k(0.25 * self.phi));
+        let mobile = dep.ramp(k(0.5 * span));
+        let qgb =
+            dep * depth + depth.square().scale(0.5 * self.phi) + (weak - mobile).scale(2. / 3.);
+        charges[3] = qgb.scale(-1.);
+        let sheet = u.ramp(k(0.5 * span));
+        if sheet.v != 0. {
+            let ratio = (u - v).scale(1. / span);
+            let width = if ratio.v >= 1. {
+                k(0.)
+            } else {
+                (k(1.) - ratio.square()).scale(0.5 * span)
+            };
+            let end = v.ramp(width);
+            let inverse = (sheet + end).inv();
+            for (i, a, b) in [(d, end, sheet), (s, sheet, end)] {
+                let r = b * inverse;
+                charges[i] = (a.scale(3.) + b * r * (k(1.) + r)).scale(-2. / 15.);
+            }
+        }
+        charges[1] = (charges[0] + charges[2] + charges[3]).scale(-1.);
+        charges
+    }
+
+    /// Derivative of the local F, G and C stamps with respect to signed VTO,
+    /// KP or channel length modulation at fixed terminal voltages.
+    pub(crate) fn process_stamp(&self, x: &[f64], axis: &str, out: &mut LocalStamp) {
+        let ch = self.small_signal(x);
+        let Channel {
+            d,
+            s,
+            u,
+            vds,
+            current,
+            ..
+        } = ch;
+        let sign = self.sign();
+        out.clear(4);
+        if axis == "vth0" {
+            self.ac_partial(x, 1, out);
+            out.scale(-1.);
+            out.f[d] = -sign * self.multiplier * current.g[1];
+            out.f[s] = -out.f[d];
+            return;
+        }
+        if u.v <= 0. {
+            return;
+        }
+        let drop = if u.v < vds.v { u } else { vds };
+        let base = drop * (u - drop.scale(0.5));
+        let partial = if axis == "kp" {
+            base * (Jet::constant(1.) + vds.scale(self.lambda))
+        } else {
+            (base * vds).scale(self.kp)
+        };
+        let partial = partial.scale(sign * self.multiplier * self.w / self.l);
+        out.f[d] = partial.v;
+        out.f[s] = -partial.v;
+        for j in 0..4 {
+            out.jf[4 * d + j] = partial.g[j];
+            out.jf[4 * s + j] = -partial.g[j];
+        }
+    }
+
+    pub(super) fn ac_partial(&self, x: &[f64], axis: usize, out: &mut LocalStamp) {
+        let ch = self.small_signal(x);
+        let Channel {
+            d,
+            s,
+            u,
+            vds,
+            current,
+            ..
+        } = ch;
+        let sign = self.sign();
+        out.clear(4);
+        for j in 0..4 {
+            out.jf[4 * d + j] = sign * current.h[axis][j];
+            out.jf[4 * s + j] = -out.jf[4 * d + j];
+        }
+        if self.cox != 0. {
+            let c = sign * self.cox * self.w * self.l;
+            if self.ac_charge_integrable() {
+                for (i, q) in self.intrinsic_charge(&ch, x).iter().enumerate() {
+                    for j in 0..4 {
+                        out.jq[4 * i + j] = c * q.h[axis][j];
+                    }
+                }
+            } else {
+                for (i, (_, a, b)) in [d, s, 3].into_iter().zip(self.meyer_partition(u.v, vds.v)) {
+                    pair(
+                        &mut out.jq,
+                        1,
+                        i,
+                        sign * c * (a * u.g[axis] + b * vds.g[axis]),
+                    );
+                }
+            }
+        }
+        let vt = K_OVER_Q * self.kelvin();
+        for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
+            let dv = sign * (f64::from(axis == 3) - f64::from(axis == i));
+            if dv == 0. {
+                continue;
+            }
+            let v = sign * (x[3] - x[i]);
+            if v > -3. * vt {
+                pair(&mut out.jf, i, 3, dv * diode_tangent(v, isat, vt).2 / vt);
+            }
+            if self.cj != 0. {
+                let at = v.min(0.5 * self.pb);
+                let cap = depletion(at, self.cj, self.mj, self.pb, 0.5).1;
+                pair(&mut out.jq, i, 3, dv * cap * self.mj / (self.pb - at));
+            }
+        }
+        out.scale(self.multiplier);
+    }
+}
+type NoisePartials = ([f64; 4], Vec<(&'static str, f64)>);
+impl Mos1 {
+    // All currents here are per copy. The PSD returned by the device
+    // already includes the number of statistically independent copies.
+    pub(crate) fn noise_partials(
+        &self,
+        x: &[f64],
+        hz: f64,
+        oxide: Option<&Oxide>,
+    ) -> crate::Result<NoisePartials> {
+        // A shorted channel injects no noise. Both id and gm vanish,
+        // so the logarithmic derivatives below would be undefined.
+        if self.terminals[0] == self.terminals[2] {
+            return Ok(([0.; 4], Vec::new()));
+        }
+        let ch = self.small_signal(x);
+        let Channel {
+            u, current, vds, s, ..
+        } = ch;
+        let id = current.v;
+        let gm = current.g[1];
+        let white = self.white_noise_sources(x)?[0].2;
+        let flicker = self
+            .flicker_noise_sources(x)?
+            .first()
+            .map_or(Ok(0.), |(_, _, law)| law.density(hz))?;
+        let (di, dg) = if u.v <= 0. {
+            (0., 0.)
+        } else if self.nlev == 2 {
+            (0., (white + 2. * flicker) / gm)
+        } else {
+            (self.af * flicker / id, white / gm)
+        };
+        let dx = from_fn(|i| di * current.g[i] + dg * current.h[1][i]);
+        let scale = di * id + dg * gm;
+        let threshold = -dx[1];
+        let mut params = vec![
+            (
+                "w",
+                (scale - if self.nlev == 0 { 0. } else { flicker }) / self.w,
+            ),
+            (
+                "l",
+                (-scale
+                    - if self.nlev == 0 {
+                        2. * flicker
+                    } else {
+                        flicker
+                    })
+                    / self.l,
+            ),
+            ("vth0", threshold),
+            ("kp", scale / self.kp),
+            ("lambda", scale * vds.v / (1. + self.lambda * vds.v)),
+        ];
+        if let Some(o) = oxide {
+            let body_shift = if o.derived_gamma {
+                self.sign() * (x[1] - x[s]) - u.v - self.vth
+            } else {
+                0.
+            };
+            let gain = if o.derived_kp { scale } else { 0. };
+            params.push((
+                "tox",
+                (flicker - gain + threshold * self.sign() * (o.threshold_slope + body_shift))
+                    / o.tox,
+            ));
+        }
+        Ok((dx, params))
+    }
+}

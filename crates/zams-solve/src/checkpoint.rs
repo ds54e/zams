@@ -306,7 +306,9 @@ fn finish_key(
     if let Some(radius) = circuit.interior_probe_radius(config.condense) {
         params.words(&[u64::from_le_bytes(*b"INTPROBE"), radius.to_bits()]);
     }
-    if config.step_ladder {
+    if config.sqrt2_ladder() {
+        params.words(&[u64::from_le_bytes(*b"SQRT2GR1"), 2]);
+    } else if config.step_ladder {
         params.words(&[u64::from_le_bytes(*b"STEPGRID"), 8]);
     }
     // These settings may be checkpointed before the step copies them to the circuit.
@@ -322,7 +324,11 @@ fn finish_key(
     // Keep full Newton checkpoints compatible while distinguishing the request
     // even when the solver falls back to full Newton.
     if config.reduced_newton {
-        params.words(&[u64::from_le_bytes(*b"REDNEWTO"), 1]);
+        params.words(&[
+            u64::from_le_bytes(*b"REDNEWTO"),
+            1,
+            crate::circuit::PASSIVE_BORDER_TAG,
+        ]);
         // Match Simulator::reduced_step_control so inactive requests keep the old key.
         if config.reduced_step_control
             && config.adaptive

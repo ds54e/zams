@@ -1,33 +1,9 @@
 //! Per-worker storage for the variational pencil and its charge map.
-use super::{error, CscPattern, Jacobian, Matrix, Result, WavePort, Z};
+use super::{error, Jacobian, Matrix, Result, WavePort, Z};
 use crate::{
-    adjoint::StageCsc,
+    adjoint::PencilLu,
     sparse_lu::{GpLu, SparseLuBackend},
 };
-
-struct PencilLu {
-    stage: StageCsc,
-    cached: Option<(CscPattern, GpLu)>,
-}
-
-impl PencilLu {
-    fn factor(&mut self, g: &Matrix, c: &Matrix, alpha: f64) -> Result<&GpLu> {
-        let (pattern, values) = self.stage.pencil(g, c, alpha)?;
-        // Zero crossings (including underflow in alpha*C) can change the
-        // actual pattern even if the Jacobian stencils are frozen.
-        if self.cached.as_ref().is_none_or(|(p, _)| {
-            p.n != pattern.n || p.col_ptr != pattern.col_ptr || p.row_idx != pattern.row_idx
-        }) {
-            // Release the previous fill storage before allocating its replacement.
-            self.cached = None;
-            self.cached = Some((pattern.clone(), GpLu::analyze(pattern)?));
-        }
-        let (_, lu) = self.cached.as_mut().unwrap();
-        // Reuse the numeric buffers, but search for fresh pivots at every phase.
-        lu.factor(values)?;
-        Ok(lu)
-    }
-}
 
 pub(super) struct StepScratch {
     pencil: PencilLu,
@@ -40,10 +16,7 @@ pub(super) struct StepScratch {
 impl StepScratch {
     pub(super) fn new(dim: usize, n: usize, ports: usize) -> Self {
         Self {
-            pencil: PencilLu {
-                stage: StageCsc::new(),
-                cached: None,
-            },
+            pencil: PencilLu::new(),
             rhs: vec![0.; dim],
             work: vec![0.; dim],
             charge: vec![vec![Z::default(); n]; n],
