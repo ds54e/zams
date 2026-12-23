@@ -3115,6 +3115,15 @@ impl Simulator {
                     .zip(self.accepted.qdot.iter())
                     .map(|(v, d)| k * v + d),
             );
+            // The midpoint wave bias enters both Trap equations with
+            // the same sign, first in F(mid) and then in the history
+            // k*Q(mid) - F(mid). Leave the accepted delay cells intact.
+            let correct_midpoint = |rhs: &mut [f64]| {
+                for channel in c.channels.iter() {
+                    channel.correct_ringing_rhs(tm, end, rhs);
+                }
+            };
+            correct_midpoint(history);
             let (mid, report) = trap(tm, k, &self.x, history)?;
             // Reuse the first half's RHS for the second. Sample charge
             // before flow, retaining the original k*Q + (-F) rounding.
@@ -3130,6 +3139,7 @@ impl Simulator {
             for (b, &f) in history.iter_mut().zip(&scratch.residual.r) {
                 *b += -f;
             }
+            correct_midpoint(history);
             let last = c.midpoint_state(trap(end, k, &mid, history)?);
             c.recycle_solution(mid);
             c.flow_into(end, &last, &mut scratch.residual)?;

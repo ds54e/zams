@@ -1035,6 +1035,31 @@ impl Channel {
     pub fn supplied_energy(&self) -> f64 {
         self.state.supplied_energy() / self.energy_divisor
     }
+
+    // A projected delay stores cell means. When both probes see the same
+    // held wave, inverting the projection on the shorter interval gives
+    // the full endpoint already at mid-step. For the ringing check, sample
+    // the chord of the full trial instead. Only correct prescribed waves:
+    // keep the actual stamp for feedthrough and resolved changes in forcing.
+    pub(crate) fn correct_ringing_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
+        if self.arrivals.is_empty() || self.steady {
+            return;
+        }
+        let full = self.at(end);
+        let half = self.at(mid);
+        let core = self.state.core.read();
+        let fraction = (mid - self.state.time) / (end - self.state.time);
+        for (i, &delay) in self.state.model.delays.iter().enumerate() {
+            let lo = self.state.time - delay;
+            let hi = end - delay;
+            if lo >= 0. && core.at(lo).is_some_and(|k| hi <= core.ends()[k]) {
+                let left = self.state.last_output[i];
+                let right = full.output.bias[i];
+                rhs[self.waves[i].0] += half.output.bias[i] - (left + fraction * (right - left));
+            }
+        }
+    }
+
     pub(crate) fn needs_delay_resolution(&self) -> bool {
         !self.arrivals.is_empty()
     }
@@ -1470,6 +1495,38 @@ mod tests {
             }
             Ok(bits)
         })
+    }
+
+    #[test]
+    fn ringing_probe_refines_a_held_cell_without_changing_the_trial() -> Result<()> {
+        let model = PassiveModel::from_modes(
+            vec![1.],
+            vec![0.],
+            vec![crate::passive::Mode {
+                pole: C::new(-2., 0.),
+                residue: vec![C::new(0.5, 0.)],
+            }],
+        )?;
+        let mut channel = Channel::new(vec![Node(0)], 1., Arc::new(model));
+        channel.initialize(true, &[0.]);
+        for t in [1., 2.] {
+            let trial = channel.at(t);
+            channel.state.commit(&trial, &[1.])?;
+            channel.clear_cache();
+        }
+        // Both half and full trials receive the first nonzero core cell.
+        let full = channel.at(3.);
+        let y = full.output.bias[0];
+        assert!(y > 0.);
+        let mut rhs = [0.];
+        channel.correct_ringing_rhs(2.5, 3., &mut rhs);
+        assert_eq!(channel.at(2.5).output.bias[0] - rhs[0], y / 2.);
+        assert!(Arc::ptr_eq(&full, &channel.at(3.)));
+        // A probe spanning distinct cells must retain their actual averages.
+        let mut rhs = [0.];
+        channel.correct_ringing_rhs(3., 4., &mut rhs);
+        assert_eq!(rhs, [0.]);
+        Ok(())
     }
 
     #[test]

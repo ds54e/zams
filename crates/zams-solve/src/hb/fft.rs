@@ -139,6 +139,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_q_twiddles_match_rounded_binary64_angles() {
+        // These sines differ by one ulp between glibc and the Windows CRT.
+        for (j, sine) in [(4, 0.7071067811865475_f64), (11, 0.8314696123025455)] {
+            for synthesis in [false, true] {
+                let expected = if synthesis { sine } else { -sine };
+                let table = FftTwiddles::cached(32, synthesis).unwrap();
+                assert_eq!(table.roots[15 + j].im, expected);
+                assert_eq!(twiddle(j, 32, synthesis).im, expected);
+            }
+        }
+    }
+
+    #[test]
     fn twiddle_cache_is_bounded_and_direction_specific() {
         for n in [16, 17, 2048, 8192] {
             let forward = FftTwiddles::cached(n, false).unwrap();

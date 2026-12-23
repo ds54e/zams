@@ -113,6 +113,35 @@ pub struct HarmonicBalance {
 }
 
 fn phase(angle: f64) -> Z {
+    // The first five radix-two stages are shared by all larger HB grids.
+    // A one-ulp libm difference here can shift a high-Q Newton correction.
+    // Round cos and sin at the *binary64* angles TAU*j/32 (evaluated at
+    // 90 decimal digits), including their argument rounding near pi/2.
+    // Use the same values for cached butterflies and direct phase calls.
+    use std::f64::consts::FRAC_1_SQRT_2;
+    const ROOTS: [Z; 16] = [
+        Z::new(1., 0.),
+        Z::new(0.9807852804032304, 0.19509032201612825),
+        Z::new(0.9238795325112867, 0.3826834323650898),
+        Z::new(0.8314696123025452, 0.5555702330196022),
+        Z::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2.next_down()),
+        Z::new(0.5555702330196023, 0.8314696123025452),
+        Z::new(0.38268343236508984, 0.9238795325112867),
+        Z::new(0.19509032201612833, 0.9807852804032304),
+        Z::new(6.123233995736766e-17, 1.),
+        Z::new(-0.1950903220161282, 0.9807852804032304),
+        Z::new(-0.3826834323650897, 0.9238795325112867),
+        Z::new(-0.555570233019602, 0.8314696123025455),
+        Z::new(-FRAC_1_SQRT_2.next_down(), FRAC_1_SQRT_2),
+        Z::new(-0.8314696123025453, 0.5555702330196022),
+        Z::new(-0.9238795325112867, 0.3826834323650899),
+        Z::new(-0.9807852804032304, 0.1950903220161286),
+    ];
+    let j = (angle.abs() * (32. / TAU)).round() as usize;
+    if j < ROOTS.len() && angle.abs() == TAU * j as f64 / 32. {
+        let w = ROOTS[j];
+        return Z::new(w.re, w.im.copysign(angle));
+    }
     let (s, c) = angle.sin_cos();
     Z::new(c, s)
 }
